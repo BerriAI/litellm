@@ -7,10 +7,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter
 from collections.abc import Callable, Hashable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from itertools import chain
+from itertools import chain, product
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias, TypeVar
@@ -491,7 +492,9 @@ def prepare_pi(
     ids: Final = fetch_model_ids(base_url, api_key, get=get)
     if isinstance(ids, PiSyncError):
         raise AgentRunError(
-            f"{ids.message} pi would have nothing to run." if ids.kind is ListingFailure.EMPTY else ids.message
+            f"{ids.message} pi would have nothing to run."
+            if ids.kind in (ListingFailure.EMPTY, ListingFailure.UNNAMED)
+            else ids.message
         )
     limits: Final = fetch_model_limits(base_url, api_key, get=get)
     path: Final = models_json_path(base_env)
@@ -598,6 +601,7 @@ class ModelSyncLaunch:
 
     env: Mapping[str, str]
     args: tuple[str, ...]
+    notes: tuple[str, ...] = ()
 
 
 ModelSyncResult: TypeAlias = Mapping[str, str] | ModelSyncArgs | ModelSyncLaunch | ModelSyncSkipped
@@ -875,6 +879,7 @@ _NO_OPENCODE_CONFIG: Final[Mapping[str, JsonValue]] = MappingProxyType({})
 _OPENCODE_RESOLVED_CONFIG_ADAPTER: Final = TypeAdapter(Sequence[Mapping[str, JsonValue]])
 _OPENCODE_SUBSTITUTION: Final = re.compile(r"\{(?:env|file):[^}]*\}")
 _OPENCODE_PREFLIGHT_TIMEOUT_SECONDS: Final = 10.0
+_OPENCODE_VERSION: Final = re.compile(r"(?:^|[\sv])(\d+)\.\d+\.\d+")
 
 
 def _opencode_provider_filtered_out(config: Mapping[str, JsonValue]) -> bool:
@@ -945,6 +950,28 @@ def _defines_opencode_provider(config: JsonValue | Mapping[str, JsonValue]) -> b
     )
 
 
+def _opencode_major_version(
+    binary: str,
+    env: Mapping[str, str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> int | None:
+    """The major version `opencode --version` prints (`1.19.6`, `opencode v2.6.7`), or None when it cannot be read."""
+    try:
+        completed: Final = run(
+            _windows_command(binary, (binary, "--version")),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    found: Final = _OPENCODE_VERSION.search(completed.stdout) if completed.returncode == 0 else None
+    return int(found[1]) if found is not None else None
+
+
 def _opencode_files_define_provider(
     binary: str,
     env: Mapping[str, str],
@@ -954,23 +981,33 @@ def _opencode_files_define_provider(
     """Whether the config OpenCode resolves for this launch already has a `litellm` provider.
 
     `opencode debug config` prints one merged object on 1.x and one entry per source, each under `info`,
-    on 2.x. A failed or unreadable run counts as no provider, so the launch still gets the model list."""
+    on 2.x. 2.x answers it from a background service that it starts when none runs and that the launch
+    then shares, so without `--standalone` the launch would run on a service started without the proxy's
+    provider. 1.x has no such service and rejects the flag, and an unreadable version gets the flag.
+    The output goes to a file because 1.x exits before a pipe has taken a large config. A failed or
+    unreadable run counts as no provider, so the launch still gets the model list."""
+    isolated: Final = () if _opencode_major_version(binary, env, run=run) == 1 else ("--standalone",)
     try:
-        completed: Final = run(
-            _windows_command(binary, (binary, "debug", "config")),
-            env=dict(env),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            encoding="utf-8",
-            timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
-        )
+        with tempfile.TemporaryFile() as printed:
+            completed: Final = run(
+                _windows_command(binary, (binary, "debug", "config", *isolated)),
+                env=dict(env),
+                stdin=subprocess.DEVNULL,
+                stdout=printed,
+                stderr=subprocess.DEVNULL,
+                timeout=_OPENCODE_PREFLIGHT_TIMEOUT_SECONDS,
+            )
+            printed.seek(0)
+            output: Final = printed.read()
     except (OSError, subprocess.SubprocessError):
         return False
+    if completed.returncode != 0:
+        return False
     try:
-        sources: Final = _OPENCODE_RESOLVED_CONFIG_ADAPTER.validate_json(completed.stdout)
+        sources: Final = _OPENCODE_RESOLVED_CONFIG_ADAPTER.validate_json(output)
     except ValidationError:
         try:
-            return _defines_opencode_provider(_OPENCODE_CONFIG_ADAPTER.validate_json(completed.stdout))
+            return _defines_opencode_provider(_OPENCODE_CONFIG_ADAPTER.validate_json(output))
         except ValidationError:
             return False
     return any(
@@ -1088,13 +1125,25 @@ class _CopilotProvider(LiteLLMBaseModel):
     apiKeyCommand: str
 
 
+class _CopilotLimits(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    max_output_tokens: int
+
+
+class _CopilotCapabilities(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    limits: _CopilotLimits
+
+
 class _CopilotModel(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     id: str
     provider: str
     maxPromptTokens: int | None = None
-    maxOutputTokens: int | None = None
+    capabilities: _CopilotCapabilities | None = None
 
 
 class _CopilotProviders(LiteLLMBaseModel):
@@ -1106,6 +1155,19 @@ class _CopilotProviders(LiteLLMBaseModel):
 
 _COPILOT_MODEL_PREFIX: Final = COPILOT_PROVIDER_NAME + "/"
 _COPILOT_MODEL_FLAG_WITH_VALUE: Final = COPILOT_MODEL_FLAG + "="
+_COPILOT_AUTO_MODEL: Final = "auto"
+_COPILOT_NO_AUTO_UPDATE_FLAG: Final = "--no-auto-update"
+_COPILOT_KEY_COMMAND_SINCE: Final = (1, 0, 113)
+_COPILOT_PICKER_MODELS: Final = 50
+_COPILOT_STALE_FILE_SECONDS: Final = 7 * 24 * 60 * 60
+_COPILOT_VERSION: Final = re.compile(r"(\d+)\.(\d+)\.(\d+)")
+_COPILOT_PROVIDERS_FILE_NAME: Final = re.compile(re.escape(COPILOT_PROVIDERS_FILE_PREFIX) + r"[0-9a-f]{16}\.json")
+_COPILOT_SESSION_EVENT: Final = b'{"type":"session.'
+_COPILOT_SESSION_MODEL: Final = re.compile(
+    rb'"(?:selectedModel|newModel)":"' + re.escape(_COPILOT_MODEL_PREFIX.encode()) + rb'([^"]+)"'
+)
+_COPILOT_MODEL_MENTION: Final = re.compile(re.escape(_COPILOT_MODEL_PREFIX) + r"""([^\s"',\[\]]+)""")
+_COPILOT_REPO_AGENT_FOLDERS: Final = (".github/agents", ".claude/agents")
 
 
 def copilot_providers_path(env: Mapping[str, str], config: str, *, home: Callable[[], Path] = Path.home) -> Path:
@@ -1119,7 +1181,9 @@ def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> st
     """The providers file that lists the proxy's models in Copilot CLI's /model picker.
 
     Copilot CLI runs apiKeyCommand for the key, so the file holds no secret: the command prints the key
-    `lite copilot` already exports for the session.
+    `lite copilot` already exports for the session. The output cap goes under capabilities, where Copilot CLI
+    only uses it to decide when to summarize a long session. As maxOutputTokens it would be sent as max_tokens
+    on every request, and a provider rejects one above its own limit.
     """
     config: Final = _CopilotProviders(
         providers=(
@@ -1135,7 +1199,9 @@ def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> st
                 id=m.id,
                 provider=COPILOT_PROVIDER_NAME,
                 maxPromptTokens=m.max_input_tokens,
-                maxOutputTokens=m.max_output_tokens,
+                capabilities=_CopilotCapabilities(limits=_CopilotLimits(max_output_tokens=m.max_output_tokens))
+                if m.max_output_tokens is not None
+                else None,
             )
             for m in models
         ),
@@ -1160,6 +1226,102 @@ def _copilot_models_named(args: Sequence[str]) -> tuple[str, ...]:
     return (*after_flag, *joined)
 
 
+def _copilot_version(
+    binary: str,
+    env: Mapping[str, str],
+    args: Sequence[str],
+    *,
+    run: Callable[..., subprocess.CompletedProcess[str]],
+) -> tuple[int, int, int] | None:
+    """The version this launch will run, or None when `copilot --version` does not print one."""
+    pinned: Final = (_COPILOT_NO_AUTO_UPDATE_FLAG,) if _COPILOT_NO_AUTO_UPDATE_FLAG in args else ()
+    try:
+        completed: Final = run(
+            _windows_command(binary, (binary, *pinned, "--version")),
+            env=dict(env),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=_CODEX_PREFLIGHT_TIMEOUT_SECONDS,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    found: Final = _COPILOT_VERSION.search(completed.stdout) if completed.returncode == 0 else None
+    return (int(found[1]), int(found[2]), int(found[3])) if found is not None else None
+
+
+def _without_copilot_auto(args: Sequence[str], listed: frozenset[str]) -> tuple[str, ...]:
+    """The user's args without `--model auto`, which Copilot CLI refuses once a providers file is named."""
+    if _COPILOT_AUTO_MODEL in listed:
+        return tuple(args)
+    return tuple(
+        arg
+        for previous, arg, following in zip((None, *args), args, (*args[1:], None))
+        if not (
+            (arg == COPILOT_MODEL_FLAG and following == _COPILOT_AUTO_MODEL)
+            or (previous == COPILOT_MODEL_FLAG and arg == _COPILOT_AUTO_MODEL)
+            or arg == _COPILOT_MODEL_FLAG_WITH_VALUE + _COPILOT_AUTO_MODEL
+        )
+    )
+
+
+def _make_private_dirs(folder: Path) -> None:
+    """Create the missing folders the way Copilot CLI creates its home, readable by the user only."""
+    for missing in reversed(tuple(p for p in (folder, *folder.parents) if not p.exists())):
+        missing.mkdir(mode=0o700, exist_ok=True)
+
+
+def _remove_stale_copilot_files(current: Path, now: float) -> None:
+    for other in current.parent.glob(f"{COPILOT_PROVIDERS_FILE_PREFIX}*.json"):
+        if other == current or _COPILOT_PROVIDERS_FILE_NAME.fullmatch(other.name) is None:
+            continue
+        try:
+            if now - other.stat().st_mtime > _COPILOT_STALE_FILE_SECONDS:
+                other.unlink()
+        except OSError:
+            continue
+
+
+def _copilot_session_model(events: Path) -> str | None:
+    """The proxy model a saved session resumes on, or None when it runs on another provider's."""
+    try:
+        with events.open("rb") as lines:
+            chosen: Final = tuple(
+                found[1]
+                for line in lines
+                if line.startswith(_COPILOT_SESSION_EVENT)
+                and (found := _COPILOT_SESSION_MODEL.search(line)) is not None
+            )
+    except OSError:
+        return None
+    return chosen[-1].decode(errors="replace") if chosen else None
+
+
+def _copilot_agent_folders(copilot_home: Path, cwd: Path) -> tuple[Path, ...]:
+    """Where Copilot CLI loads custom agents from: its home, and each folder from cwd up to the repo root."""
+    ancestors: Final = (cwd, *cwd.parents)
+    repo_root: Final = next((i for i, folder in enumerate(ancestors) if (folder / ".git").exists()), 0)
+    return (
+        copilot_home / "agents",
+        *(folder / name for folder, name in product(ancestors[: repo_root + 1], _COPILOT_REPO_AGENT_FOLDERS)),
+    )
+
+
+def _copilot_models_mentioned(file: Path) -> tuple[str, ...]:
+    try:
+        return tuple(_COPILOT_MODEL_MENTION.findall(file.read_text(encoding="utf-8", errors="replace")))
+    except OSError:
+        return ()
+
+
+def _copilot_models_in_use(copilot_home: Path, cwd: Path) -> frozenset[str]:
+    """The proxy models saved sessions, custom agents and Copilot CLI's settings already run on."""
+    agents: Final = chain.from_iterable(folder.glob("*.md") for folder in _copilot_agent_folders(copilot_home, cwd))
+    mentioned: Final = map(_copilot_models_mentioned, (copilot_home / "settings.json", *agents))
+    resumable: Final = map(_copilot_session_model, copilot_home.glob("session-state/*/events.jsonl"))
+    return frozenset((*chain.from_iterable(mentioned), *(model for model in resumable if model is not None)))
+
+
 def _copilot_arg(previous: str | None, arg: str, listed: frozenset[str]) -> str:
     if previous == COPILOT_MODEL_FLAG:
         return _copilot_provider_model(arg, listed)
@@ -1175,9 +1337,13 @@ def copilot_model_sync_env(
     api_key: str,
     args: Sequence[str] = (),
     *,
+    binary: str = "copilot",
     get: Callable[..., requests.Response] = requests.get,
+    run: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     home: Callable[[], Path] = Path.home,
+    cwd: Callable[[], Path] = Path.cwd,
     os_name: str = os.name,
+    now: Callable[[], float] = time.time,
 ) -> Mapping[str, str] | ModelSyncLaunch | ModelSyncSkipped:
     """What starts Copilot CLI with the proxy's chat models in its /model picker, or why it could not.
 
@@ -1189,16 +1355,28 @@ def copilot_model_sync_env(
 
     A COPILOT_PROVIDER_* setting the user exported keeps the launch on the environment provider those
     settings tune, since Copilot CLI ignores them all once a providers file is named. So does Windows,
-    which has no printenv for the key command. There the picker stays empty and only the starting model
-    is set, unless COPILOT_MODEL already names one.
+    which has no printenv for the key command, and a Copilot CLI older than 1.0.113 or one whose version
+    cannot be read, since those send no key for a providers file. There the picker stays empty and only
+    the starting model is set, unless COPILOT_MODEL already names one.
+
+    The picker file lists the first 50 models, since Copilot CLI repeats every listed model in each request
+    it sends, plus any past those that a saved session, a custom agent or Copilot CLI's settings run on,
+    since Copilot CLI cannot resume a session or honor an agent on a model the file lacks. `auto` is dropped
+    when the proxy lists no model of that name, so the launch starts on the starting model. Picker files
+    older than a week are removed, and folders this creates are private to the user.
     """
     pinned: Final = base_env.get(COPILOT_MODEL_ENV)
     tuned_by_env: Final = any(
         name.startswith(COPILOT_PROVIDER_ENV_PREFIX) and name not in _COPILOT_SETTINGS_THAT_OUTRANK_THE_PROXY
         for name in base_env
     )
-    on_env_provider: Final = os_name == "nt" or tuned_by_env
-    if on_env_provider and pinned is not None:
+    reads_key_command: Final = (
+        os_name != "nt"
+        and not tuned_by_env
+        and (_copilot_version(binary, base_env, args, run=run) or (0, 0, 0)) >= _COPILOT_KEY_COMMAND_SINCE
+    )
+    on_env_provider: Final = not reads_key_command
+    if on_env_provider and pinned not in (None, _COPILOT_AUTO_MODEL):
         return _NO_EXTRA_ENV
     listing: Final = _fetch_model_listing(base_url, api_key, get=get)
     if isinstance(listing, ModelSyncSkipped):
@@ -1206,22 +1384,42 @@ def copilot_model_sync_env(
     chat_models: Final = _chat_models(listing)
     if not chat_models:
         return ModelSyncSkipped(f"{base_url.rstrip('/')}/v1/models lists no chat model for this key")
-    if on_env_provider:
-        return MappingProxyType({COPILOT_MODEL_ENV: chat_models[0].id})
     listed: Final = frozenset(m.id for m in chat_models)
-    named: Final = (*((pinned,) if pinned is not None else ()), *_copilot_models_named(args))
+    pinned_model: Final = None if pinned == _COPILOT_AUTO_MODEL and _COPILOT_AUTO_MODEL not in listed else pinned
+    if on_env_provider:
+        return _NO_EXTRA_ENV if pinned_model is not None else MappingProxyType({COPILOT_MODEL_ENV: chat_models[0].id})
+    launch_args: Final = _without_copilot_auto(args, listed)
+    named: Final = (*((pinned_model,) if pinned_model is not None else ()), *_copilot_models_named(launch_args))
     named_ids: Final = dict.fromkeys(
         _copilot_provider_model(name, listed).removeprefix(_COPILOT_MODEL_PREFIX) for name in named
     )
+    starting_model: Final = pinned_model if pinned_model is not None else chat_models[0].id
+    in_picker: Final = chat_models[:_COPILOT_PICKER_MODELS]
+    past_picker: Final = chat_models[_COPILOT_PICKER_MODELS:]
+    in_use: Final = (
+        _copilot_models_in_use(copilot_providers_path(base_env, "", home=home).parent, cwd())
+        if past_picker
+        else frozenset[str]()
+    )
     unlisted: Final = tuple(ListedModel(id=model_id) for model_id in named_ids if model_id not in listed)
-    starting_model: Final = pinned if pinned is not None else chat_models[0].id
-    config: Final = copilot_providers_config(base_url, (*chat_models, *unlisted))
+    added: Final = (*(m for m in past_picker if m.id in named_ids or m.id in in_use), *unlisted)
+    config: Final = copilot_providers_config(base_url, (*in_picker, *added))
     path: Final = copilot_providers_path(base_env, config, home=home)
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _make_private_dirs(path.parent)
         _replace_file(path, config)
     except OSError as e:
         return ModelSyncSkipped(f"could not write {path}: {e}", MappingProxyType({COPILOT_MODEL_ENV: starting_model}))
+    _remove_stale_copilot_files(path, now())
+    cap_note: Final = (
+        f"/model lists the first {len(in_picker)} of the proxy's {len(chat_models)} chat models; "
+        f"start on any other with {COPILOT_MODEL_FLAG} <name>"
+    )
+    auto_note: Final = (
+        f"the proxy lists no model named {_COPILOT_AUTO_MODEL}, so it is ignored; if the proxy serves one it does "
+        f"not list, use {COPILOT_MODEL_FLAG} {_COPILOT_MODEL_PREFIX}{_COPILOT_AUTO_MODEL}"
+    )
+    dropped_auto: Final = pinned_model != pinned or launch_args != tuple(args)
     return ModelSyncLaunch(
         MappingProxyType(
             {
@@ -1229,7 +1427,8 @@ def copilot_model_sync_env(
                 COPILOT_MODEL_ENV: _copilot_provider_model(starting_model, listed),
             }
         ),
-        tuple(_copilot_arg(previous, arg, listed) for previous, arg in zip((None, *args), args)),
+        tuple(_copilot_arg(previous, arg, listed) for previous, arg in zip((None, *launch_args), launch_args)),
+        (*((cap_note,) if past_picker else ()), *((auto_note,) if dropped_auto else ())),
     )
 
 
@@ -1487,7 +1686,7 @@ def agent_model_sync_env(
     if agent == "codex":
         return codex_model_sync_args(base_env, base_url, api_key, binary=binary, get=get, run=run)
     if agent == "copilot":
-        return copilot_model_sync_env(base_env, base_url, api_key, args, get=get)
+        return copilot_model_sync_env(base_env, base_url, api_key, args, binary=binary, get=get, run=run)
     return opencode_model_sync_env(base_env, base_url, api_key, binary=binary, get=get, run=run)
 
 
@@ -1692,6 +1891,8 @@ def run_agent(
     )
     if isinstance(synced, ModelSyncSkipped):
         warn(f"litellm: not syncing {display_name} models from the proxy: {synced.reason}")
+    for note in synced.notes if isinstance(synced, ModelSyncLaunch) else ():
+        warn(f"litellm: {note}")
 
     prepare: Final = None if subscription else preparers.get(os.path.basename(command[0]))
     prepared_args: Final = tuple(prepare(base_url, api_key, env_before_sync)) if prepare is not None else ()

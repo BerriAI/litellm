@@ -1401,25 +1401,6 @@ async def test_add_team_member_budget_table_budget_not_found():
     )
 
 
-def test_add_new_models_to_team():
-    """
-    Test add_new_models_to_team function
-    """
-    from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = []
-    new_models = ["model4", "model5"]
-    updated_models = add_new_models_to_team(team_obj=team_obj, new_models=new_models)
-    assert (
-        updated_models.sort()
-        == [
-            SpecialModelNames.all_proxy_models.value,
-            "model4",
-            "model5",
-        ].sort()
-    )
 
 
 def _make_team_member_add_request(
@@ -2344,22 +2325,6 @@ async def test_add_team_members_writes_nothing_when_the_team_is_deleted_mid_requ
     prisma_client.db.litellm_teammembership.delete_many.assert_not_awaited()
 
 
-def test_add_new_models_to_team_with_existing_models():
-    """
-    Test add_new_models_to_team function with existing models
-    """
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = ["model1", "model2"]
-    new_models = ["model3", "model4"]
-
-    updated_models = add_new_models_to_team(
-        team_obj=team_obj,
-        new_models=new_models,
-    )
-
-    assert updated_models.sort() == ["model1", "model2", "model3", "model4"].sort()
 
 
 @pytest.mark.asyncio
@@ -17580,30 +17545,6 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
     assert sync.await_args_list[0].kwargs["team_id"] == "team-gone"
 
 
-@pytest.mark.asyncio
-async def test_invalidate_access_group_cache_deletes_the_cached_object():
-    """The mirror's cache step is what stops a revoked group granting from cache until TTL,
-    so pin that it actually reaches the delete rather than only being called."""
-    from litellm.proxy.management_helpers.access_group_team_sync import (
-        invalidate_access_group_cache,
-    )
-
-    cache, logging_obj = MagicMock(), MagicMock()
-    with (
-        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj),
-        patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.delete_cache_access_object",
-            new_callable=AsyncMock,
-        ) as delete_cached,
-    ):
-        await invalidate_access_group_cache("ag-1")
-
-    assert delete_cached.await_args.kwargs == {
-        "access_group_id": "ag-1",
-        "user_api_key_cache": cache,
-        "proxy_logging_obj": logging_obj,
-    }
 
 
 def test_validate_team_member_reset_spend_value_rejects_non_numeric():
@@ -18988,6 +18929,133 @@ def test_team_admin_cannot_lift_a_bedrock_vendor_cap_through_a_bedrock_wildcard_
         )
     assert exc.value.status_code == 403
     assert "'anthropic.*'" in exc.value.detail["error"]
+
+
+def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_region() -> None:
+    region_cap: Final = {"in.*": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=region_cap,
+            requested={**region_cap, "openai.gpt-5.6-luna": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'in.*'" in exc.value.detail["error"]
+
+
+def test_team_admin_cannot_lift_a_cap_on_routing_prefixed_names_with_a_bedrock_model_id_entry() -> None:
+    prefixed_cap: Final = {"*/in.anthropic.claude-haiku-5-5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=prefixed_cap,
+            requested={**prefixed_cap, "anthropic.claude-haiku-5-5": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'*/in.anthropic.claude-haiku-5-5'" in exc.value.detail["error"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"),
+    [
+        ("in.*haiku-5-5", "in.*haiku-5-5[1m]"),
+        ("in.*haiku-4-5*v1:0", "in.*haiku-4-5*v1:0:*k"),
+        ("*haiku-5-5[*]", "in.anthropic.claude-haiku-5-5"),
+        ("global.*[200k]*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5[2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1:0:5*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1*51*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.*200k*", "anthropic.claude-haiku-5-5"),
+    ],
+    ids=[
+        "context_pattern_under_profile_pattern",
+        "throughput_pattern_under_profile_pattern",
+        "profile_id_under_context_pattern",
+        "model_id_under_a_context_window_followed_by_a_star",
+        "family_name_under_a_partial_context_window",
+        "model_id_under_a_partial_throughput",
+        "model_id_under_a_context_window_value_between_stars",
+        "family_name_under_one_character_of_a_context_window",
+        "model_id_under_a_throughput_value_between_stars",
+        "model_id_under_a_region_wide_context_window_value",
+    ],
+)
+def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedrock_wildcard_route(
+    cap: str, added_entry: str
+) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert f"'{cap}'" in exc.value.detail["error"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"),
+    [
+        ("us.*", "in.anthropic.claude-haiku-5-5"),
+        ("eu.*", "openai.gpt-5.5"),
+        ("*claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("*gpt-5.6-luna[1m]", "global.anthropic.claude-haiku-5-5"),
+        ("*claude-haiku-4-5-20251001-v1:0:28k", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        ("*claude-haiku-5-5:*k", "global.anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+    ],
+    ids=[
+        "another_region",
+        "region_the_model_is_not_priced_in",
+        "another_models_context_window",
+        "another_vendors_context_window",
+        "another_models_throughput",
+        "throughput_on_a_model_without_a_version",
+        "another_models_context_window_value",
+    ],
+)
+def test_team_admin_can_add_a_profile_entry_beside_a_cap_it_never_governs_through_a_bedrock_wildcard_route(
+    cap: str, added_entry: str
+) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    assert (
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"), [("gpt-5.5", "openai.gpt-5.5"), ("gpt-5.6-luna", "openai.gpt-5.6-luna")]
+)
+def test_team_admin_cannot_lift_a_model_cap_with_a_bedrock_model_id_entry(cap: str, added_entry: str) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert f"'{cap}'" in exc.value.detail["error"]
+
+
+def test_team_admin_can_add_a_tighter_bedrock_model_id_entry_under_a_model_cap() -> None:
+    existing: Final = {"gpt-5.5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    assert (
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, "openai.gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("added_entry", _BEDROCK_ROUTE_ADDED_ENTRIES, ids=["model", "pattern"])

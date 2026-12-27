@@ -233,13 +233,6 @@ class CodeExecutionToolCaller(TypedDict):
 ToolCaller = DirectToolCaller | CodeExecutionToolCaller
 
 
-class AnthropicContainer(TypedDict, total=False):
-    """Container metadata for code execution."""
-
-    id: Required[str]
-    expires_at: str | None  # ISO 8601 timestamp
-
-
 AllAnthropicToolsValues = (
     AnthropicComputerTool
     | AnthropicHostedTools
@@ -357,11 +350,6 @@ class AnthropicContentParamSourceText(TypedDict):
     data: ReadOnly[str]
 
 
-class AnthropicContentParamSourceContent(TypedDict):
-    type: ReadOnly[Literal["content"]]
-    content: ReadOnly[str | Sequence["AnthropicMessagesTextParam | AnthropicMessagesImageParam"]]
-
-
 class AnthropicMessagesContainerUploadParam(TypedDict, total=False):
     type: Required[Literal["container_upload"]]
     file_id: str
@@ -373,6 +361,11 @@ class AnthropicMessagesImageParam(TypedDict, total=False):
     source: Required[AnthropicContentParamSource | AnthropicContentParamSourceFileId | AnthropicContentParamSourceUrl]
     cache_control: dict | ChatCompletionCachedContent | None
     prompt_cache_breakpoint: ReadOnly[PromptCacheBreakpoint]
+
+
+class AnthropicContentParamSourceContent(TypedDict):
+    type: ReadOnly[Literal["content"]]
+    content: ReadOnly[str | Sequence[AnthropicMessagesTextParam | AnthropicMessagesImageParam]]
 
 
 class CitationsObject(TypedDict):
@@ -890,14 +883,6 @@ class AnthropicResponse(LiteLLMBaseModel):
 
     usage: AnthropicResponseUsageBlock
     """Billing and rate-limit usage."""
-
-
-from .openai import ChatCompletionUsageBlock
-
-
-class AnthropicChatCompletionUsageBlock(ChatCompletionUsageBlock, total=False):
-    cache_creation_input_tokens: int
-    cache_read_input_tokens: int
 
 
 ANTHROPIC_API_HEADERS: Final = {

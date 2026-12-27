@@ -8,7 +8,7 @@ from datetime import datetime
 from datetime import datetime as dt
 from functools import partial
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, Protocol, cast, runtime_checkable
+from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, cast, runtime_checkable
 
 from pydantic import BaseModel, JsonValue, TypeAdapter, ValidationError
 from typing_extensions import ReadOnly, TypedDict
@@ -794,6 +794,26 @@ async def _query_raw_rows(
     return await query_raw_within_statement_timeout(prisma_client, sql_query, *args)
 
 
+class SpendLogEqualityFilters(NamedTuple):
+    sql: str
+    params: tuple[str, ...]
+
+
+def spend_log_equality_filters(
+    team_id: str | None, customer_id: str | None, first_param: int
+) -> SpendLogEqualityFilters:
+    """Leaves an unset filter out of the SQL, since Postgres keeps planning around a `$n IS NULL OR` it cannot drop."""
+    chosen: Final = tuple(
+        (column, value)
+        for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id))
+        if value is not None
+    )
+    return SpendLogEqualityFilters(
+        sql="".join(f"AND {column} = ${index} " for index, (column, _) in enumerate(chosen, start=first_param)),
+        params=tuple(value for _, value in chosen),
+    )
+
+
 async def get_spend_by_team(
     start_date: dt,
     end_date: dt,
@@ -801,7 +821,8 @@ async def get_spend_by_team(
     prisma_client: PrismaClient,
     customer_id: str | None = None,
 ) -> Sequence[Mapping[str, object]]:
-    sql_query: Final = """
+    filters: Final = spend_log_equality_filters(team_id, customer_id, first_param=3)
+    sql_query: Final = f"""
     WITH SpendByModelApiKey AS (
         SELECT
             date_trunc('day', sl."startTime") AS group_by_day,
@@ -819,8 +840,7 @@ async def get_spend_by_team(
         WHERE
             sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
             AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-            AND ($3::text IS NULL OR sl.team_id = $3)
-            AND ($4::text IS NULL OR sl.end_user = $4)
+            {filters.sql}
         GROUP BY
             date_trunc('day', sl."startTime"),
             tt.team_alias,
@@ -857,7 +877,7 @@ async def get_spend_by_team(
             group_by_day;
     """
 
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, team_id, customer_id)
+    db_response: Final = await _query_raw_rows(prisma_client, sql_query, start_date, end_date, *filters.params)
     if db_response is None:
         return []
 
@@ -1343,8 +1363,8 @@ def sanitize_error_information_for_spend_logs(
     Scoped to the spend-log path — OTEL/Datadog/etc. callbacks still receive
     the untruncated error per ``LITELLM_TRUNCATION_DB_SAFEGUARD_NOTE``.
     """
-    if error_information is None:
-        return None
+    if not isinstance(error_information, Mapping):
+        return error_information
 
     persisted: Final = (
         {**error_information, "error_message": original_exception.spend_log_error_message}

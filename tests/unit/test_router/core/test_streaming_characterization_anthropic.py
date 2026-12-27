@@ -8,21 +8,28 @@ Scripted streams are async iterators of raw SSE byte frames (``streaming_helpers
 """
 
 import asyncio
+from datetime import datetime
+from unittest.mock import MagicMock
 from collections.abc import AsyncIterator, Callable, Mapping
 from typing import Final
 
+import httpx
 import pytest
 from pydantic import TypeAdapter
 
 import litellm
 from litellm.caching.caching import DualCache
 from litellm.exceptions import MidStreamFallbackError
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessing
+from litellm.proxy.pass_through_endpoints.streaming_handler import PassThroughStreamingHandler
 from litellm.proxy.utils import ProxyLogging
 from litellm.router_core import RouterCore
 from litellm.router_rust.invoke.streaming import FallbackAwareAnthropicMessagesStream
+from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import Usage
 from tests.unit.test_router.core.scripted_host import (
@@ -721,6 +728,181 @@ async def test_a_retry_after_a_live_message_start_logs_the_message_id_the_client
     assert logging_of(opened[-1]).streamed_anthropic_message_id == "msg_1"
 
 
+@pytest.mark.parametrize(
+    "retry_event_lines",
+    [
+        b"event:message_start\n",
+        b"id: 7\nevent: message_start\n",
+        b": note\r\nevent: message_start\r\n",
+        b"",
+        b"\nevent: message_start\n",
+        b"event: message\n",
+        b"event:\n",
+        b"event: ping\nevent: message_start\n",
+        b"event: message_start\nevent: ping\n",
+    ],
+    ids=[
+        "no-space-after-colon",
+        "id-line-first",
+        "comment-line-first-crlf",
+        "data-only",
+        "leading-empty-line",
+        "default-event-name",
+        "empty-event-name",
+        "last-event-line-wins",
+        "data-names-message-start-under-a-ping-event-line",
+    ],
+)
+async def test_a_retry_after_a_live_message_start_drops_its_own_in_any_valid_sse_spelling(
+    make_core: MakeCore, host: ScriptedHost, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "a"]
+
+
+async def test_a_retry_after_a_live_message_start_drops_its_data_only_one_when_its_type_is_json_escaped(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    escaped_message_start: Final = (
+        b'data: {"type": "message\\u005fstart", "message": {"id": "msg_2", "type": "message", "content": []}}\n\n'
+    )
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(escaped_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+
+
+@pytest.mark.parametrize(
+    "retry_keepalive",
+    [
+        b"id: 7\n" + PING,
+        b": note\n" + PING,
+        DATA_ONLY_PING,
+        b"retry: 3000\n\n",
+        b"id: 7\n\n",
+    ],
+    ids=[
+        "ping-id-line-first",
+        "ping-comment-line-first",
+        "ping-data-only",
+        "retry-field-only",
+        "id-field-only",
+    ],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
+)
+async def test_a_retry_after_a_live_message_start_drops_its_own_behind_a_keepalive_in_any_valid_sse_spelling(
+    make_core: MakeCore, host: ScriptedHost, retry_keepalive: bytes, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_keepalive, retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert b"".join(frames) == MESSAGE_START + retry_keepalive + text_delta("A") + MESSAGE_STOP
+    assert host.deployments_called() == ["a", "a"]
+
+
+@pytest.mark.parametrize(
+    "retry_first_start",
+    [
+        b"event: message_start\n\n",
+        b"event: ping\n" + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n"),
+    ],
+    ids=["start-event-line-without-data", "start-data-under-a-ping-event-line"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
+)
+async def test_a_retry_after_a_live_message_start_drops_every_start_it_sends_before_its_output(
+    make_core: MakeCore, host: ScriptedHost, retry_first_start: bytes, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_first_start, retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core: Final = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames: Final = await collect_bytes(await open_stream(core))
+    assert frames == [MESSAGE_START, text_delta("A"), MESSAGE_STOP]
+
+
+@pytest.mark.parametrize(
+    "retry_preamble",
+    [b'event: metadata\ndata: {"type": "metadata"}\n\n', b'data: {"type": "metadata"}\n\n'],
+    ids=["named-event", "data-only-event"],
+)
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["start-with-event-line", "start-data-only"]
+)
+async def test_a_retry_after_a_live_message_start_drops_its_own_behind_an_event_that_is_not_output(
+    make_core: MakeCore, host: ScriptedHost, retry_preamble: bytes, retry_event_lines: bytes
+) -> None:
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(MESSAGE_START, error_frame()),
+        anthropic_stream(retry_preamble, retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert b"".join(frames) == MESSAGE_START + retry_preamble + text_delta("A") + MESSAGE_STOP
+    assert host.deployments_called() == ["a", "a"]
+
+
+async def test_a_message_start_frame_whose_last_event_line_names_another_event_is_held_for_the_retry(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    start_relabeled_as_ping: Final = b"event: message_start\nevent: ping\n" + MESSAGE_START.removeprefix(
+        b"event: message_start\n"
+    )
+    host.answer(
+        "openai/a",
+        anthropic_stream(start_relabeled_as_ping, error_frame()),
+        anthropic_stream(RETRY_MESSAGE_START, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert b"".join(frames) == RETRY_MESSAGE_START + text_delta("A") + MESSAGE_STOP
+    assert host.deployments_called() == ["a", "a"]
+
+
+@pytest.mark.parametrize(
+    "retry_event_lines", [b"event: message_start\n", b""], ids=["retry-with-event-line", "retry-data-only"]
+)
+async def test_a_data_only_first_message_start_is_held_so_the_client_gets_the_retrys_own(
+    make_core: MakeCore, host: ScriptedHost, retry_event_lines: bytes
+) -> None:
+    data_only_message_start: Final = MESSAGE_START.removeprefix(b"event: message_start\n")
+    retry_message_start: Final = retry_event_lines + RETRY_MESSAGE_START.removeprefix(b"event: message_start\n")
+    host.answer(
+        "openai/a",
+        anthropic_stream(data_only_message_start, error_frame()),
+        anthropic_stream(retry_message_start, text_delta("A"), MESSAGE_STOP),
+    )
+    core = make_core(model_list=[deployment("a", "a")], num_retries=1)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [retry_message_start, text_delta("A"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "a"]
+
+
 async def test_a_keepalive_sharing_a_chunk_with_the_retrys_message_start_still_reaches_the_client(
     make_core: MakeCore, host: ScriptedHost
 ) -> None:
@@ -861,6 +1043,27 @@ async def test_a_stream_awaits_its_fallback_only_while_the_fallback_opens(
     assert hidden(stream)["model_id"] == "b-stream"
 
 
+async def test_a_stream_still_awaits_its_fallback_while_the_fallbacks_frames_before_content_are_held(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    streams: Final[list[FallbackAwareAnthropicMessagesStream]] = []
+    awaited_at_each_read: Final[list[bool]] = []
+
+    class RecordsEachRead(ByteStream):
+        async def __anext__(self) -> bytes:
+            awaited_at_each_read.append(streams[0].awaits_fallback)
+            return await super().__anext__()
+
+    host.answer("openai/a", anthropic_stream(error=context_window("a")))
+    host.answer("openai/b", lambda **_: RecordsEachRead((MESSAGE_START, text_delta("B"), MESSAGE_STOP), None, None))
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
+    streams.append(stream)
+    assert await collect_bytes(stream) == [MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert awaited_at_each_read[:3] == [True, True, False]
+
+
 async def test_no_keepalive_ping_is_sent_while_a_stream_awaits_its_fallback() -> None:
     ping_was_held: Final = asyncio.Event()
 
@@ -931,6 +1134,171 @@ async def test_a_bridged_context_window_error_frame_before_content_falls_back_th
     frames = await collect_bytes(await open_stream(core))
     assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
     assert host.deployments_called() == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        pytest.param({"context_window_fallbacks": [{"a": ["b"]}]}, id="the context window chain"),
+        pytest.param({"fallbacks": [{"a": ["b"]}]}, id="the regular chain"),
+    ],
+)
+async def test_a_context_window_error_raised_before_content_falls_back(
+    settings: dict[str, object], make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP))
+    core = make_core(model_list=GROUPS_AB, num_retries=0, **settings)
+    frames = await collect_bytes(await open_stream(core))
+    assert frames == [RETRY_MESSAGE_START, text_delta("B"), MESSAGE_STOP]
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_no_frame_reaches_the_client_when_the_fallback_also_overflows_before_content(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error=context_window("b")))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await anext(aiter(stream))
+    assert host.deployments_called() == ["a", "b"]
+
+
+@pytest.mark.parametrize("keepalive", [PING, SSE_COMMENT])
+async def test_a_keepalive_from_a_fallback_that_then_overflows_before_content_reaches_no_client_and_stays_awaited(
+    make_core: MakeCore, host: ScriptedHost, keepalive: bytes
+) -> None:
+    host.answer("openai/a", anthropic_stream(error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, keepalive, error=context_window("b")))
+    core: Final = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream: Final = await open_stream(core)
+    assert isinstance(stream, FallbackAwareAnthropicMessagesStream)
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await anext(aiter(stream))
+    assert stream.awaits_fallback is True
+
+
+async def test_no_frame_reaches_the_client_when_the_context_window_fallback_sends_an_error_frame_before_content(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame()))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    assert host.deployments_called() == ["a", "b"]
+
+
+class _OutcomeRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.outcomes: Final[list[str]] = []
+
+    async def async_log_success_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self.outcomes.append("success")
+
+    async def async_log_failure_event(self, kwargs: object, response_obj: object, start_time: object, end_time: object) -> None:
+        self.outcomes.append("failure")
+
+
+async def test_a_context_window_fallback_that_sends_an_error_frame_before_content_logs_no_success(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    recorder: Final = _OutcomeRecorder()
+    fallback_logging: Final = LiteLLMLogging(
+        model="claude-sonnet-5",
+        messages=MESSAGES,
+        stream=True,
+        call_type="anthropic_messages",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="fallback-error-frame",
+        function_id="fallback-error-frame",
+        dynamic_async_success_callbacks=[recorder],
+        dynamic_async_failure_callbacks=[recorder],
+    )
+
+    async def fallback_frames() -> AsyncIterator[bytes]:
+        yield RETRY_MESSAGE_START
+        yield error_frame()
+
+    upstream: Final = MagicMock(spec=httpx.Response)
+    upstream.status_code = 200
+    upstream.aiter_bytes = fallback_frames
+
+    def fallback_stream(**_request: object) -> AsyncIterator[bytes]:  # kwargs-ok: the host passes the request kwargs
+        return PassThroughStreamingHandler.chunk_processor(
+            response=upstream,
+            request_body={"model": "claude-sonnet-5", "stream": True},
+            litellm_logging_obj=fallback_logging,
+            endpoint_type=EndpointType.ANTHROPIC,
+            start_time=datetime(2026, 1, 1),
+            passthrough_success_handler_obj=MagicMock(),
+            url_route="/v1/messages",
+        )
+
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", fallback_stream)
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.InternalServerError, match="Overloaded"):
+        await anext(aiter(stream))
+    await asyncio.wait_for(GLOBAL_LOGGING_WORKER.flush(), timeout=10.0)
+    assert recorder.outcomes == ["failure"]
+
+
+async def test_the_provider_error_behind_a_bridged_error_frame_surfaces_when_the_context_window_fallback_fails(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("b")))
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = await open_stream(core)
+    with pytest.raises(litellm.ContextWindowExceededError, match="too long"):
+        await anext(aiter(stream))
+    assert host.deployments_called() == ["a", "b"]
+
+
+async def test_the_provider_error_surfaces_when_the_second_context_window_fallback_writes_the_bridged_error_frame(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("b")))
+    host.answer("openai/c", anthropic_stream(RETRY_MESSAGE_START, error_frame(), stream_failure=context_window("c")))
+    core = make_core(
+        model_list=[*GROUPS_AB, deployment("c", "c")],
+        context_window_fallbacks=[{"a": ["b"]}, {"b": ["c"]}],
+        num_retries=0,
+    )
+    stream = await open_stream(core)
+    with pytest.raises(litellm.ContextWindowExceededError, match="too long"):
+        await anext(aiter(stream))
+    assert host.deployments_called()[:3] == ["a", "b", "c"]
+
+
+async def test_the_fallback_message_start_still_reaches_the_client_when_an_error_frame_fallback_fails_before_content(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error_frame()))
+    host.answer("openai/b", anthropic_stream(RETRY_MESSAGE_START, error=context_window("b")))
+    core = make_core(model_list=GROUPS_AB, fallbacks=[{"a": ["b"]}], num_retries=0)
+    stream = aiter(await open_stream(core))
+    assert await anext(stream) == RETRY_MESSAGE_START
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await anext(stream)
+
+
+async def test_a_context_window_error_raised_before_content_reaches_the_caller_when_its_chain_has_no_target(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    host.answer("openai/a", anthropic_stream(MESSAGE_START, error=context_window("a")))
+    host.answer("openai/b", fallback_ok())
+    core = make_core(model_list=GROUPS_AB, context_window_fallbacks=[{"a": ["b"]}], max_fallbacks=0, num_retries=0)
+    with pytest.raises(litellm.ContextWindowExceededError):
+        await collect_bytes(await open_stream(core))
+    assert host.deployments_called() == ["a"]
 
 
 @pytest.mark.parametrize(

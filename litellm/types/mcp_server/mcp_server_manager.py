@@ -209,6 +209,10 @@ def _is_empty(value: object) -> bool:
     return not value
 
 
+def _is_unset(value: object) -> bool:
+    return value is None
+
+
 class MCPServer(LiteLLMBaseModel):
     auth_profile_id: str | None = Field(default=None, exclude=True)
     server_id: str
@@ -395,7 +399,8 @@ class MCPServer(LiteLLMBaseModel):
     allow_sampling: bool = False
     allow_elicitation: bool = False
     events: MCPServerEventsConfig | None = None
-    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_empty)
+    # () survives a dump: a server whose accounts were all removed still has accounts to refuse by.
+    additional_auth: MCPAuthProfiles | None = Field(default=None, exclude_if=_is_unset)
     auth_profiles_unreadable: bool = Field(default=False, exclude_if=_is_empty)
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
