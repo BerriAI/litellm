@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/hashicorp/go-cty/cty"
@@ -627,18 +628,20 @@ func TestTeamMemberAddUpdateOnlyRewritesMembersWhenASettingChanged(t *testing.T)
 		name        string
 		stateFlag   cty.Value
 		old         string
+		budget      string
 		extraDiff   map[string]*terraform.ResourceAttrDiff
 		wantUpdates int
 	}{
-		{"state from before the flag existed", cty.NullVal(cty.Bool), "", nil, 0},
-		{"an omitted budget became an explicit one", cty.False, "false", nil, 1},
-		{"older state and a changed limit", cty.NullVal(cty.Bool), "", map[string]*terraform.ResourceAttrDiff{"tpm_limit": {Old: "", New: "500"}}, 1},
+		{"state from before the flag existed", cty.NullVal(cty.Bool), "", "25", nil, 0},
+		{"older state and an explicit 0 budget", cty.NullVal(cty.Bool), "", "0", nil, 1},
+		{"an omitted budget became an explicit one", cty.False, "false", "25", nil, 1},
+		{"older state and a changed limit", cty.NullVal(cty.Bool), "", "25", map[string]*terraform.ResourceAttrDiff{"tpm_limit": {Old: "", New: "500"}}, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			attrs := map[string]string{
 				"team_id": "team-1", "member.#": "1", "member.1.user_id": "user-1", "member.1.user_email": "", "member.1.role": "user",
-				"allowed_models.#": "0", "max_budget_in_team": "25",
+				"allowed_models.#": "0", "max_budget_in_team": tc.budget,
 			}
 			if tc.old != "" {
 				attrs[memberBudgetConfiguredAttr] = tc.old
@@ -647,7 +650,10 @@ func TestTeamMemberAddUpdateOnlyRewritesMembersWhenASettingChanged(t *testing.T)
 			for k, v := range tc.extraDiff {
 				diffAttrs[k] = v
 			}
-			diff := &terraform.InstanceDiff{Attributes: diffAttrs, RawState: rawStateWithBudgetConfigured(res, tc.stateFlag)}
+			budget, _ := strconv.ParseFloat(tc.budget, 64)
+			rawConfig := rawStateWithBudgetConfigured(res, cty.NullVal(cty.Bool)).AsValueMap()
+			rawConfig["max_budget_in_team"] = cty.NumberFloatVal(budget)
+			diff := &terraform.InstanceDiff{Attributes: diffAttrs, RawState: rawStateWithBudgetConfigured(res, tc.stateFlag), RawConfig: cty.ObjectVal(rawConfig)}
 			d, err := schema.InternalMap(res.Schema).Data(&terraform.InstanceState{ID: "team-1", Attributes: attrs}, diff)
 			if err != nil {
 				t.Fatalf("building ResourceData returned error: %v", err)

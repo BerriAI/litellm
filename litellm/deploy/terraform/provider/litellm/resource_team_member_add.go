@@ -112,12 +112,18 @@ func trackMemberBudgetConfigured(_ context.Context, d *schema.ResourceDiff, _ in
 // State written before the configured flag existed has no value for it. The
 // first apply after the upgrade stores one, which changes nothing on the
 // proxy, so it must not count as a changed setting and rewrite the members.
+// An explicit 0 is the exception: that state cannot tell it from an omitted
+// budget and refresh skips it, so the block is still written.
 func recordsMemberBudgetConfigured(d *schema.ResourceData) bool {
 	state := d.GetRawState()
 	if state == cty.NilVal || state.IsNull() || !state.IsKnown() {
 		return false
 	}
-	return state.GetAttr(memberBudgetConfiguredAttr).IsNull()
+	if !state.GetAttr(memberBudgetConfiguredAttr).IsNull() {
+		return false
+	}
+	budget := configuredKeyFloat(d, "max_budget_in_team")
+	return budget == nil || *budget != 0
 }
 
 func memberBudgetConfiguredChanged(d *schema.ResourceData) bool {
