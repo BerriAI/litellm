@@ -494,7 +494,10 @@ class DeploymentAffinityCheck(CustomLogger):
         reads that team's pin alone, still saves it."""
         deployment_name: Final = self.get_served_deployment_name(request_kwargs)
         metadata_dicts: Final = self._iter_metadata_dicts(request_kwargs)
-        requested: Final = self._first_metadata_value(metadata_dicts, "model_group")
+        # An auto-router keeps its own name as ``model_group`` and records the route it picked.
+        requested: Final = self._first_metadata_value(
+            metadata_dicts, "pre_routing_selected_model"
+        ) or self._first_metadata_value(metadata_dicts, "model_group")
         if self.deployments_named is None or self.registered_deployment_ids is None:
             return False
         if deployment_name is None or requested is None:
