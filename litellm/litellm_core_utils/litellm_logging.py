@@ -1797,7 +1797,6 @@ class Logging(LiteLLMLoggingBaseClass):
         self.enqueue_deferred_logging: Callable[[], None] | None = None
         self._async_success_scheduled: bool = False
         self._async_success_enqueued: bool = False
-        self._parked_success_billed_on_failure: bool = False
         self._sync_success_scheduled: bool = False
         self._held_sync_success: _HeldSyncSuccess | None = None
         self.on_detached_stream_failure: Callable[[Logging, Exception], Awaitable[None]] | None = None
@@ -4404,32 +4403,22 @@ class Logging(LiteLLMLoggingBaseClass):
         self._async_success_scheduled = False
         return True
 
-    def bill_parked_success_on_failure(self) -> object | None:
+    def detach_parked_reply_for_failure(self) -> object | None:
         parked: Final = self.deferred_success_result
         if parked is None or self.prepared_cost is not None:
             return None
         if self.async_success_log_enqueued or self.success_logged_by_inner_completion:
             return None
-        if self.model_call_details.get("combined_usage_object") is not None:
+        if self.model_call_details.get("combined_usage_object") is not None or not self._bills_something(parked[0]):
             return None
-        served: Final = self.served_round(parked[0]) or self._priced_round_without_usage(parked[0])
-        if served is None:
-            return None
-        self.deferred_success_result = None
         self.enqueue_deferred_logging = None
-        self._parked_success_billed_on_failure = True
-        self.record_partial_usage_for_failure(*served)
         return parked[0]
 
-    def _priced_round_without_usage(self, response: object) -> ServedRound | None:
+    def _bills_something(self, response: object) -> bool:
+        if _billed_usage(response) is not None:
+            return True
         cost: Final = self._price_without_recording(response, cache_hit=None, ignore_stamped_cost=False).cost
-        if not isinstance(cost, int | float) or cost <= 0:
-            return None
-        return Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0), float(cost)
-
-    @property
-    def parked_success_billed_on_failure(self) -> bool:
-        return self._parked_success_billed_on_failure
+        return isinstance(cost, int | float) and cost > 0
 
     def mark_stash_billed_by_continuation(self) -> None:
         self._stash_billed_by_continuation = True

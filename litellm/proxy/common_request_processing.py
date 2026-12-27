@@ -76,6 +76,7 @@ from litellm.constants import (
     STREAM_SSE_KEEPALIVE_PING_BYTES,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
+from litellm.cost.shared.finalization import FinalizedCost
 from litellm.cost.shared.guardrail_cost import (
     guardrail_entries,
     guardrail_information_cost,
@@ -116,6 +117,7 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     finish_evidence_of,
     finite_cost,
+    get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
     has_attributes,
     http_error_status,
@@ -572,6 +574,20 @@ def _failed_finalization_guardrail_cost(
 
     billed: Final = reduce(append_bucket, buckets, ())
     return guardrail_information_cost(billed)
+
+
+async def finalize_failed_request_cost(
+    logging_obj: LiteLLMLoggingObj,
+    response: object,
+    request_data: Mapping[str, object],
+    general_settings: Mapping[str, object],
+) -> FinalizedCost | None:
+    metadata_bucket: Final = request_data.get(get_metadata_variable_name_from_kwargs(request_data))
+    return await finalize_proxy_response_cost(
+        logging_obj,
+        response,
+        _failed_finalization_guardrail_cost(request_data, metadata_bucket, logging_obj, general_settings),
+    )
 
 
 def resolve_litellm_call_id(client_call_id: str | None) -> str:
@@ -3141,8 +3157,6 @@ def _failed_request_response_cost(
         return failure_row_response_cost(request_data)
     if logging_obj is not None and logging_obj.finalized_cost is not None:
         return logging_obj.finalized_cost.amount
-    if logging_obj is not None and logging_obj.parked_success_billed_on_failure:
-        return failure_row_response_cost(request_data) or 0
     return (failure_row_response_cost(request_data) or 0) if request_data.get("call_type") in IMAGE_CALL_TYPES else 0
 
 

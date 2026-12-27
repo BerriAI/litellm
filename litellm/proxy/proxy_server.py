@@ -493,6 +493,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
     without_non_string_system_texts,
 )
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
+from litellm.llms.base_llm.guardrail_translation.utils import blocked_responses_api_usage
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
@@ -1202,6 +1203,7 @@ from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.responses.main import provider_stores_the_conversation
 from litellm.responses.streaming_iterator import drain_logging_tasks
+from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import (
     Deployment,
     LiteLLM_Params,
@@ -14844,7 +14846,9 @@ def _blocked_response_usage(original_response: object | None) -> "litellm.Usage"
     usage: Final = getattr(original_response, "usage", None) if original_response is not None else None
     if isinstance(usage, litellm.Usage):
         return usage
-    return litellm.Usage(prompt_tokens=0, completion_tokens=0, total_tokens=0)
+    return ResponseAPILoggingUtils.transform_response_api_usage_to_chat_usage(
+        blocked_responses_api_usage(original_response)
+    )
 
 
 def _passthrough_block_response(e: ModifyResponseException) -> ModelResponse:

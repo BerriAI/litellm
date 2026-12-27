@@ -3,7 +3,7 @@ import datetime as real_datetime
 import json
 import smtplib
 import traceback
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 
 import httpx
@@ -6688,22 +6688,32 @@ def _gemini_body(finish_reason: str, prompt_tokens: int, output_tokens: int) -> 
     }
 
 
-def _parking_logging_obj(monkeypatch: pytest.MonkeyPatch) -> Logging:
-    monkeypatch.setattr(litellm, "callbacks", [])
+def _parking_logging_obj(
+    monkeypatch: pytest.MonkeyPatch,
+    call_id: str = "parked-reply",
+    callbacks: tuple[CustomLogger, ...] = (),
+    model: str = "primary",
+) -> Logging:
+    monkeypatch.setattr(litellm, "callbacks", list(callbacks))
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     logging_obj, _ = function_setup(
         original_function="acompletion",
         rules_obj=Rules(),
         start_time=PARKED_START,
-        model="primary",
+        model=model,
         messages=list(PARKED_PROMPT),
-        litellm_call_id="parked-reply",
+        litellm_call_id=call_id,
     )
     logging_obj.defer_async_logging = True
     return logging_obj
 
 
-async def _route_to_gemini(logging_obj: Logging, primary_body: dict[str, object], max_fallbacks: int = 1) -> object:
+async def _route_to_gemini(
+    logging_obj: Logging,
+    primary_body: dict[str, object],
+    max_fallbacks: int = 1,
+    request_fields: Mapping[str, object] | None = None,
+) -> object:
     router: Final = litellm.Router(
         model_list=[
             {
@@ -6730,22 +6740,27 @@ async def _route_to_gemini(logging_obj: Logging, primary_body: dict[str, object]
             messages=list(PARKED_PROMPT),
             litellm_logging_obj=logging_obj,
             litellm_call_id=logging_obj.litellm_call_id,
+            **(request_fields or {}),
         )
 
 
-async def _fail(logging_obj: Logging, error: Exception) -> dict[str, object]:
-    request_data: Final[dict[str, object]] = {
-        "litellm_logging_obj": logging_obj,
-        "model": "primary",
-        "messages": list(PARKED_PROMPT),
-        "metadata": {},
-    }
-    await ProxyLogging(user_api_key_cache=DualCache()).post_call_failure_hook(
+def _parked_request(logging_obj: Logging) -> dict[str, object]:
+    return {"litellm_logging_obj": logging_obj, "model": "primary", "messages": list(PARKED_PROMPT), "metadata": {}}
+
+
+async def _fail_request(
+    request_data: dict[str, object], error: Exception, proxy_logging: ProxyLogging | None = None
+) -> dict[str, object]:
+    await (proxy_logging or ProxyLogging(user_api_key_cache=DualCache())).post_call_failure_hook(
         request_data=request_data,
         original_exception=error,
         user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
     )
     return request_data
+
+
+async def _fail(logging_obj: Logging, error: Exception) -> dict[str, object]:
+    return await _fail_request(_parked_request(logging_obj), error)
 
 
 def _billed_tokens(request_data: Mapping[str, object]) -> tuple[int, int]:
@@ -6927,6 +6942,9 @@ async def test_a_bridged_agentic_loop_that_fails_late_keeps_billing_every_reply_
     assert isinstance(billed_by_the_loop, Usage)
     assert _billed_tokens(request_data) == (billed_by_the_loop.prompt_tokens, billed_by_the_loop.completion_tokens)
     assert _billed_tokens(request_data) == (5 + 11, 3 + 4)
+    assert failure_row_response_cost(request_data) == pytest.approx(
+        (5 + 11) * PARKED_INPUT_COST_PER_TOKEN + (3 + 4) * PARKED_OUTPUT_COST_PER_TOKEN
+    )
 
 
 @pytest.mark.asyncio
@@ -6974,9 +6992,11 @@ async def test_a_parked_reply_priced_per_query_bills_that_price_on_the_failure_r
         logging_obj, HTTPException(status_code=400, detail="during_call guardrail blocked the request")
     )
 
+    ProxyBaseLLMRequestProcessing._flush_deferred_async_logging(logging_obj, exception_raised=False)
+
     assert success_price == pytest.approx(0.005)
     assert failure_row_response_cost(request_data) == pytest.approx(success_price)
-    assert logging_obj.deferred_success_result is None
+    assert not logging_obj.async_success_log_enqueued, "a reply billed on the failure row must not also log a success"
 
 
 @pytest.mark.asyncio
@@ -6987,9 +7007,7 @@ async def test_the_error_answering_a_billed_parked_reply_reports_that_reply_in_i
 
     logging_obj: Final = _parking_logging_obj(monkeypatch)
     await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
-    processing: Final = ProxyBaseLLMRequestProcessing(
-        data={"litellm_logging_obj": logging_obj, "model": "primary", "messages": list(PARKED_PROMPT), "metadata": {}}
-    )
+    processing: Final = ProxyBaseLLMRequestProcessing(data=_parked_request(logging_obj))
 
     with pytest.raises(ProxyException) as answered:
         await processing.handle_llm_api_exception(
@@ -7105,3 +7123,277 @@ async def test_a_failure_after_an_inner_completion_logged_the_parked_reply_does_
     )
 
     assert failure_row_response_cost(request_data) == 0.0
+
+
+PARKED_SEARCH_FEE_PER_QUERY: Final = 0.01
+GROUNDED_MODEL: Final = "gemini/gemini-parked-grounding"
+
+
+def _grounded_gemini_body() -> dict[str, object]:
+    return {
+        "candidates": [
+            {
+                "finishReason": "STOP",
+                "content": {"role": "model", "parts": [{"text": "Paris."}]},
+                "groundingMetadata": {
+                    "webSearchQueries": ["capital of France"],
+                    "groundingChunks": [{"web": {"uri": "https://example.com", "title": "x"}}],
+                },
+            }
+        ],
+        "usageMetadata": {"promptTokenCount": 20, "candidatesTokenCount": 3, "totalTokenCount": 23},
+    }
+
+
+async def _serve_grounded_reply(logging_obj: Logging) -> object:
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": GROUNDED_MODEL,
+                    "api_key": "test-key",
+                    "api_base": "https://grounded.invalid/v1",
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://grounded.invalid/").respond(200, json=_grounded_gemini_body())
+        return await router.acompletion(
+            model="primary",
+            messages=list(PARKED_PROMPT),
+            litellm_logging_obj=logging_obj,
+            litellm_call_id=logging_obj.litellm_call_id,
+        )
+
+
+def _proxy_with_a_search_allowance_counter(monkeypatch: pytest.MonkeyPatch) -> ProxyLogging:
+    from litellm.caching.in_memory_cache import InMemoryCache
+    from litellm.proxy import proxy_server
+
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=DualCache())
+    monkeypatch.setattr(proxy_logging.internal_usage_cache.dual_cache, "redis_cache", InMemoryCache())
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+    return proxy_logging
+
+
+@pytest.mark.asyncio
+async def test_a_late_block_of_a_grounded_reply_inside_the_search_free_tier_bills_what_a_post_call_block_bills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.spend_tracking.cost_finalization import finalize_proxy_response_cost
+
+    monkeypatch.setattr(litellm, "apply_search_free_tier", True)
+    monkeypatch.setitem(
+        litellm.model_cost,
+        GROUNDED_MODEL,
+        {
+            "litellm_provider": "gemini",
+            "mode": "chat",
+            "input_cost_per_token": PARKED_INPUT_COST_PER_TOKEN,
+            "output_cost_per_token": PARKED_OUTPUT_COST_PER_TOKEN,
+            "supports_web_search": True,
+            "web_search_billing_unit": "per_query",
+            "search_context_cost_per_query": {
+                size: PARKED_SEARCH_FEE_PER_QUERY
+                for size in ("search_context_size_low", "search_context_size_medium", "search_context_size_high")
+            },
+            "search_free_requests": {"count": 2, "period": "month", "shared_group": "parked-grounding"},
+        },
+    )
+    proxy_logging: Final = _proxy_with_a_search_allowance_counter(monkeypatch)
+    post_call_blocked: Final = _parking_logging_obj(monkeypatch, call_id="post-call-blocked")
+    served: Final = await _serve_grounded_reply(post_call_blocked)
+    post_call_request: Final = _parked_request(post_call_blocked)
+    prepare_response_cost(
+        post_call_blocked, served, real_datetime.datetime(2026, 1, 1, 12, 0, 2, tzinfo=real_datetime.UTC)
+    )
+    await finalize_proxy_response_cost(post_call_blocked, served, 0.0)
+    _flush_after_the_llm_call_raised(post_call_blocked)
+    post_call_row: Final = await _fail_request(
+        post_call_request,
+        HTTPException(status_code=400, detail="post_call guardrail blocked the response"),
+        proxy_logging,
+    )
+    late_blocked: Final = _parking_logging_obj(monkeypatch, call_id="late-blocked")
+    await _serve_grounded_reply(late_blocked)
+
+    late_row: Final = await _fail_request(
+        _parked_request(late_blocked),
+        HTTPException(status_code=400, detail="during_call guardrail blocked the request"),
+        proxy_logging,
+    )
+
+    tokens_only: Final = 20 * PARKED_INPUT_COST_PER_TOKEN + 3 * PARKED_OUTPUT_COST_PER_TOKEN
+    assert failure_row_response_cost(post_call_row) == pytest.approx(tokens_only), "the free tier waives the search fee"
+    assert failure_row_response_cost(late_row) == pytest.approx(failure_row_response_cost(post_call_row))
+    assert _billed_tokens(late_row) == _billed_tokens(post_call_row) == (20, 3)
+
+
+@pytest.mark.asyncio
+async def test_the_error_answering_a_late_block_charged_to_a_customer_adds_the_customer_margin_to_its_cost_header(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy._types import ProxyException
+
+    monkeypatch.setattr(litellm, "cost_margin_config", {"customer": 0.02})
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(
+        logging_obj,
+        _gemini_body("STOP", 23, 12),
+        request_fields={"metadata": {"user_api_key_customer_org_id": "customer-org"}},
+    )
+    processing: Final = ProxyBaseLLMRequestProcessing(data=_parked_request(logging_obj))
+
+    with pytest.raises(ProxyException) as answered:
+        await processing.handle_llm_api_exception(
+            e=HTTPException(status_code=400, detail="during_call guardrail blocked the request"),
+            user_api_key_dict=UserAPIKeyAuth(request_route="/chat/completions"),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+
+    charged: Final = (23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN) * 1.02
+    assert float(answered.value.headers["x-litellm-response-cost"]) == pytest.approx(charged)
+    assert failure_row_response_cost(processing.data) == pytest.approx(charged)
+
+
+class _FailureCostRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.failure_costs: tuple[object, ...] = ()
+
+    async def async_log_failure_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        payload: Final = kwargs.get("standard_logging_object")
+        self.failure_costs = (*self.failure_costs, payload.get("response_cost") if isinstance(payload, dict) else None)
+
+
+async def _refused_without_a_fallback(logging_obj: Logging) -> Exception:
+    with pytest.raises(ContentPolicyViolationError) as refused:
+        await _route_to_gemini(logging_obj, _gemini_body("SAFETY", 29, 0), max_fallbacks=0)
+    return refused.value
+
+
+async def _blocked_in_passthrough_after_the_reply(logging_obj: Logging) -> Exception:
+    from litellm.exceptions import ModifyResponseException
+
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    return ModifyResponseException(
+        message="flagged after the model answered", model="primary", request_data={}, guardrail_name="late-block"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("fail_after_the_reply", "billed"),
+    [
+        pytest.param(_refused_without_a_fallback, 29 * PARKED_INPUT_COST_PER_TOKEN, id="refusal_without_fallback"),
+        pytest.param(
+            _blocked_in_passthrough_after_the_reply,
+            23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN,
+            id="late_passthrough_block",
+        ),
+    ],
+)
+async def test_a_failure_callback_gets_the_billed_cost_of_a_parked_reply_the_request_failed_after(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_after_the_reply: Callable[[Logging], Awaitable[Exception]],
+    billed: float,
+) -> None:
+    recorder: Final = _FailureCostRecorder()
+    logging_obj: Final = _parking_logging_obj(monkeypatch, callbacks=(recorder,))
+    error: Final = await fail_after_the_reply(logging_obj)
+
+    request_data: Final = await _fail(logging_obj, error)
+    await drain_logging_tasks()
+    await GLOBAL_LOGGING_WORKER.flush()
+
+    assert recorder.failure_costs == (pytest.approx(billed),)
+    assert failure_row_response_cost(request_data) == pytest.approx(billed)
+
+
+RESPONSES_BRIDGED_REPLY: Final = {
+    "id": "resp_bridged",
+    "object": "response",
+    "created_at": 1,
+    "status": "completed",
+    "model": "gpt-5.4-mini",
+    "output": [
+        {
+            "type": "message",
+            "id": "msg_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Paris.", "annotations": []}],
+        }
+    ],
+    "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+    "parallel_tool_calls": True,
+    "tool_choice": "auto",
+    "tools": [],
+}
+
+
+@pytest.mark.asyncio
+async def test_a_passthrough_block_of_a_responses_bridged_reply_answers_with_the_usage_it_bills(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.exceptions import ModifyResponseException
+    from litellm.proxy.proxy_server import _passthrough_block_response
+
+    logging_obj: Final = _parking_logging_obj(monkeypatch, model="openai/responses/gpt-5.4-mini")
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "primary",
+                "litellm_params": {
+                    "model": "openai/responses/gpt-5.4-mini",
+                    "api_key": "test-key",
+                    "api_base": "https://bridged.invalid/v1",
+                    "input_cost_per_token": PARKED_INPUT_COST_PER_TOKEN,
+                    "output_cost_per_token": PARKED_OUTPUT_COST_PER_TOKEN,
+                },
+            }
+        ],
+        num_retries=0,
+    )
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post(url__startswith="https://bridged.invalid/v1/responses").respond(200, json=RESPONSES_BRIDGED_REPLY)
+        await router.acompletion(
+            model="primary",
+            messages=list(PARKED_PROMPT),
+            litellm_logging_obj=logging_obj,
+            litellm_call_id=logging_obj.litellm_call_id,
+        )
+    block: Final = ModifyResponseException(
+        message="flagged after the model answered", model="primary", request_data={}, guardrail_name="late-block"
+    )
+
+    request_data: Final = await _fail(logging_obj, block)
+
+    answered: Final = _passthrough_block_response(block).usage
+    assert (answered.prompt_tokens, answered.completion_tokens) == _billed_tokens(request_data) == (5, 3)
+
+
+@pytest.mark.asyncio
+async def test_a_late_block_bills_the_guardrail_charge_recorded_on_the_request_once_on_top_of_the_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.cost.shared.guardrail_cost import proxy_recorded
+
+    logging_obj: Final = _parking_logging_obj(monkeypatch)
+    await _route_to_gemini(logging_obj, _gemini_body("STOP", 23, 12))
+    charged_guardrail: Final = proxy_recorded(
+        {"guardrail_name": "late-block", "guardrail_cost": 0.002, "guardrail_status": "guardrail_intervened"}
+    )
+
+    request_data: Final = await _fail_request(
+        {**_parked_request(logging_obj), "metadata": {"standard_logging_guardrail_information": [charged_guardrail]}},
+        HTTPException(status_code=400, detail="during_call guardrail blocked the request"),
+    )
+
+    reply_cost: Final = 23 * PARKED_INPUT_COST_PER_TOKEN + 12 * PARKED_OUTPUT_COST_PER_TOKEN
+    assert failure_row_response_cost(request_data) == pytest.approx(reply_cost + 0.002)

@@ -2117,6 +2117,21 @@ def _usage_the_success_left_unbilled(logging_obj: Logging) -> tuple[Usage, float
 _EMPTY_LIFT: Final[Mapping[str, object]] = MappingProxyType({})
 
 
+async def _finalize_parked_reply_for_failure(
+    logging_obj: Logging, request_data: Mapping[str, object], original_exception: Exception
+) -> None:
+    reply: Final = logging_obj.detach_parked_reply_for_failure()
+    if reply is None:
+        return
+    if isinstance(original_exception, ModifyResponseException) and original_exception.original_response is None:
+        original_exception.original_response = reply  # rebind-ok: passthrough 200 shows billed usage
+    from litellm.proxy.common_request_processing import finalize_failed_request_cost
+    from litellm.proxy.proxy_server import current_general_settings
+
+    with anyio.CancelScope(shield=True):
+        await finalize_failed_request_cost(logging_obj, reply, request_data, current_general_settings())
+
+
 def _is_refused_stream(litellm_logging_obj: object) -> bool:
     return isinstance(litellm_logging_obj, Logging) and (
         litellm_logging_obj.stream_success_refused or litellm_logging_obj.stream_success_claimed
@@ -5413,9 +5428,11 @@ class ProxyLogging:
         logging_obj: Final[object] = request_data.get("litellm_logging_obj")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]  # legacy request data is narrowed to Logging below
         if isinstance(logging_obj, Logging):
             await logging_obj.stream_success_logged()
-            billed_reply: Final = logging_obj.bill_parked_success_on_failure()
-            if isinstance(original_exception, ModifyResponseException) and original_exception.original_response is None:
-                original_exception.original_response = billed_reply  # rebind-ok: passthrough 200 shows billed usage
+            await _finalize_parked_reply_for_failure(
+                logging_obj,
+                cast("Mapping[str, object]", request_data),  # cast-ok: read-only view of the untyped hook input
+                original_exception,
+            )
         if isinstance(logging_obj, Logging) and logging_obj.baseline_cache_context is not None:
             await logging_obj.invalidate_baseline_cache_estimate("failed_request", completed=True)
 
