@@ -27,6 +27,8 @@ from litellm.router import Router
 from litellm.types.search import SearchToolInfoResponse
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 client = TestClient(app)
 
 

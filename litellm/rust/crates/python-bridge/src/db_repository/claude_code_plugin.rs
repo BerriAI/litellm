@@ -232,4 +232,25 @@ impl RustClaudeCodePluginRepository {
             })?,
         )
     }
+    #[pyo3(signature = (sees_private, granted, *, use_writer=false))]
+    fn visible_plugins<'py>(
+        &self,
+        py: Python<'py>,
+        sees_private: bool,
+        granted: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .visible_plugins(sees_private, &granted, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

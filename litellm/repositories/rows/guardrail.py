@@ -1,8 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustGuardrailRepository
 
 if TYPE_CHECKING:
@@ -90,3 +91,156 @@ class GuardrailRowsRepository:
             guardrail_name, status, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_GuardrailsTable, stored)
+
+    async def insert_guardrail(self, values: Mapping[str, object]) -> "LiteLLM_GuardrailsTable":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.insert_guardrail(
+            encode_fields(
+                values,
+                (
+                    "guardrail_id",
+                    "guardrail_name",
+                    "activated_mounted_class",
+                    "litellm_params",
+                    "guardrail_info",
+                    "team_id",
+                    "created_at",
+                    "updated_at",
+                    "status",
+                    "submitted_at",
+                    "reviewed_at",
+                ),
+                ("litellm_params", "guardrail_info"),
+            )
+        )
+        result: Final = LiteLLM_GuardrailsTable.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def review_submission(
+        self, guardrail_id: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.review_submission(
+            guardrail_id, encode_fields(changes, ("status", "reviewed_at", "updated_at"))
+        )
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def review_if_pending(
+        self, guardrail_id: str, changes: Mapping[str, object], expected: datetime
+    ) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.review_if_pending(
+            guardrail_id, encode_fields(changes, ("status", "reviewed_at", "updated_at")), rust_database.utc(expected)
+        )
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def team_submissions(
+        self, teams: Sequence[str] | None, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_GuardrailsTable]":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        stored: Final = await self._repository.team_submissions(
+            list(teams) if teams is not None else None, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in stored]
+
+    async def save_if_older(
+        self, guardrail_id: str, changes: Mapping[str, object], expected: datetime
+    ) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.save_if_older(
+            guardrail_id,
+            encode_fields(
+                changes,
+                (
+                    "guardrail_name",
+                    "activated_mounted_class",
+                    "litellm_params",
+                    "guardrail_info",
+                    "team_id",
+                    "updated_at",
+                    "status",
+                    "submitted_at",
+                    "reviewed_at",
+                ),
+                ("litellm_params", "guardrail_info"),
+            ),
+            rust_database.utc(expected),
+        )
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def save_if_current(
+        self, guardrail_id: str, changes: Mapping[str, object], expected: datetime
+    ) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.save_if_current(
+            guardrail_id,
+            encode_fields(
+                changes,
+                (
+                    "guardrail_name",
+                    "activated_mounted_class",
+                    "litellm_params",
+                    "guardrail_info",
+                    "team_id",
+                    "updated_at",
+                    "status",
+                    "submitted_at",
+                    "reviewed_at",
+                ),
+                ("litellm_params", "guardrail_info"),
+            ),
+            rust_database.utc(expected),
+        )
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def save_version(self, guardrail_id: str, changes: Mapping[str, object]) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.save_version(
+            guardrail_id,
+            encode_fields(
+                changes,
+                (
+                    "guardrail_name",
+                    "activated_mounted_class",
+                    "litellm_params",
+                    "guardrail_info",
+                    "team_id",
+                    "updated_at",
+                    "status",
+                    "submitted_at",
+                    "reviewed_at",
+                ),
+                ("litellm_params", "guardrail_info"),
+            ),
+        )
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result

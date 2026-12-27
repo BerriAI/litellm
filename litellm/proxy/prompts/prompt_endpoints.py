@@ -3,7 +3,7 @@ CRUD ENDPOINTS FOR PROMPTS
 """
 
 import tempfile
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Protocol, cast
@@ -37,7 +37,6 @@ from litellm.proxy.prompts.prompt_registry import (
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import PromptRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.prompts.init_prompts import (
     ListPromptsResponse,
@@ -88,27 +87,6 @@ class _PromptRowData(LiteLLMBaseModel):
     prompt_info: str | Mapping[str, object] | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
-
-
-class _PromptTableActions(Protocol):
-    def find_many(
-        self,
-        *,
-        where: Mapping[str, str | int],
-        order: Mapping[str, str] = ...,
-        take: int = ...,
-        distinct: Sequence[str] = ...,
-    ) -> Awaitable[Sequence[_PromptRow]]: ...
-
-    def create(self, *, data: Mapping[str, str | int | None]) -> Awaitable[_PromptRow]: ...
-
-    def update(self, *, where: Mapping[str, str | int], data: Mapping[str, str]) -> Awaitable[_PromptRow | None]: ...
-
-    def delete_many(self, *, where: Mapping[str, str]) -> Awaitable[int]: ...
-
-
-def _prompt_table(prisma_client: "PrismaClient") -> _PromptTableActions:
-    return PromptRepository(prisma_client).table
 
 
 def get_latest_prompt_versions(prompts: list[PromptSpec]) -> list[PromptSpec]:
@@ -645,18 +623,16 @@ async def create_prompt(
         )
 
         # Store prompt in db with version
-        prompt_db_entry: Final = await _prompt_table(prisma_client).create(
-            data={
+        prompt_db_entry: Final = await database_rows.PromptRowsRepository(prisma_client).insert_prompt(
+            {
                 "prompt_id": request.prompt_id,
                 "version": new_version,
                 "environment": environment,
                 "created_by": user_api_key_dict.user_id,
                 "litellm_params": request.litellm_params.model_dump_json(),
-                "prompt_info": (
-                    request.prompt_info.model_dump_json()
-                    if request.prompt_info
-                    else PromptInfo(prompt_type="db").model_dump_json()
-                ),
+                "prompt_info": request.prompt_info.model_dump_json()
+                if request.prompt_info
+                else PromptInfo(prompt_type="db").model_dump_json(),
             }
         )
 
@@ -760,18 +736,16 @@ async def update_prompt(
         )
 
         # Store new version in db
-        prompt_db_entry: Final = await _prompt_table(prisma_client).create(
-            data={
+        prompt_db_entry: Final = await database_rows.PromptRowsRepository(prisma_client).insert_prompt(
+            {
                 "prompt_id": base_prompt_id,
                 "version": new_version,
                 "environment": environment,
                 "created_by": user_api_key_dict.user_id,
                 "litellm_params": request.litellm_params.model_dump_json(),
-                "prompt_info": (
-                    request.prompt_info.model_dump_json()
-                    if request.prompt_info
-                    else PromptInfo(prompt_type="db").model_dump_json()
-                ),
+                "prompt_info": request.prompt_info.model_dump_json()
+                if request.prompt_info
+                else PromptInfo(prompt_type="db").model_dump_json(),
             }
         )
 
@@ -847,11 +821,7 @@ async def delete_prompt(
                 detail="Cannot delete config prompts.",
             )
 
-        delete_where: Final[dict[str, str]] = {
-            "prompt_id": base_prompt_id,
-            **({"environment": environment} if environment else {}),
-        }
-        await _prompt_table(prisma_client).delete_many(where=delete_where)
+        await database_rows.PromptRowsRepository(prisma_client).remove_versions(base_prompt_id, environment or None)
         IN_MEMORY_PROMPT_REGISTRY.delete_prompts_by_base_id(
             base_prompt_id=base_prompt_id, environment=environment or None
         )
@@ -965,9 +935,8 @@ async def patch_prompt(
             update_data["created_by"] = user_api_key_dict.user_id
 
         # Update by primary key (id) to target exactly one row
-        updated_prompt_db_entry: Final = await _prompt_table(prisma_client).update(
-            where={"id": target_row.id},
-            data=update_data,
+        updated_prompt_db_entry: Final = await database_rows.PromptRowsRepository(prisma_client).edit_prompt(
+            target_row.id, update_data
         )
 
         if updated_prompt_db_entry is None:

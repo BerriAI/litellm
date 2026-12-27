@@ -8,7 +8,7 @@ by policy_attachments (see AttachmentRegistry).
 """
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from typing import (
     TYPE_CHECKING,
@@ -16,7 +16,6 @@ from typing import (
     Literal,
     Protocol,
     TypedDict,
-    cast,  # noqa: TID251  # prisma types the condition/pipeline Json columns as str, but reads return decoded values
 )
 
 from typing_extensions import ReadOnly
@@ -24,7 +23,6 @@ from typing_extensions import ReadOnly
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_get
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import PolicyRepository
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
     PipelineStep,
@@ -74,33 +72,6 @@ class _PolicyRow(Protocol):
     updated_at: datetime
     created_by: str | None
     updated_by: str | None
-
-
-class _PolicyTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> _PolicyRow: ...
-
-    async def find_unique(self, where: Mapping[str, object]) -> _PolicyRow | None: ...
-
-    async def find_many(
-        self,
-        where: Mapping[str, object] | None = None,
-        order: Mapping[str, str] | None = None,
-    ) -> Sequence[_PolicyRow]: ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> _PolicyRow: ...
-
-    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def delete(self, where: Mapping[str, object]) -> _PolicyRow | None: ...
-
-    async def delete_many(self, where: Mapping[str, object]) -> int: ...
-
-
-def _policy_table(prisma_client: "PrismaClient") -> _PolicyTableClient:
-    table: Final = PolicyRepository(prisma_client).table
-    return cast(  # cast-ok: prisma types Json columns as str; the client hands back the decoded condition/pipeline
-        "_PolicyTableClient", table
-    )
 
 
 def _row_to_policy_db_response(row: _PolicyRow) -> PolicyDBResponse:
@@ -401,7 +372,7 @@ class PolicyRegistry:
                 validated_pipeline: Final = GuardrailPipeline.model_validate(policy_request.pipeline)
                 data["pipeline"] = json.dumps(validated_pipeline.model_dump())
 
-            created_policy: Final = await _policy_table(prisma_client).create(data=data)
+            created_policy: Final = await database_rows.PolicyRowsRepository(prisma_client).insert_policy(data)
 
             # Also add to in-memory registry
             policy: Final = self.parse_policy(
@@ -476,9 +447,8 @@ class PolicyRegistry:
                 validated_pipeline: Final = GuardrailPipeline.model_validate(policy_request.pipeline)
                 update_data["pipeline"] = json.dumps(validated_pipeline.model_dump())
 
-            updated_policy: Final = await _policy_table(prisma_client).update(
-                where={"policy_id": policy_id},
-                data=update_data,
+            updated_policy: Final = await database_rows.PolicyRowsRepository(prisma_client).edit_policy(
+                policy_id, update_data
             )
 
             # Do NOT update in-memory registry: drafts are not loaded into memory.
@@ -597,14 +567,7 @@ class PolicyRegistry:
             List of PolicyDBResponse objects
         """
         try:
-            where: Final[dict[str, str]] = {}
-            if version_status is not None:
-                where["version_status"] = version_status
-
-            policies: Final = await _policy_table(prisma_client).find_many(
-                where=where if where else None,
-                order={"created_at": "desc"},
-            )
+            policies: Final = await database_rows.PolicyRowsRepository(prisma_client).policy_versions(version_status)
 
             return [_row_to_policy_db_response(p) for p in policies]
         except Exception as e:
@@ -836,7 +799,7 @@ class PolicyRegistry:
             if source.pipeline is not None:
                 data["pipeline"] = json.dumps(source.pipeline) if isinstance(source.pipeline, dict) else source.pipeline
 
-            created: Final = await _policy_table(prisma_client).create(data=data)
+            created: Final = await database_rows.PolicyRowsRepository(prisma_client).insert_policy(data)
             return _row_to_policy_db_response(created)
         except Exception as e:
             verbose_proxy_logger.exception("Error creating new version: %s", e)

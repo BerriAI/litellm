@@ -36,14 +36,10 @@ from litellm.proxy.management_helpers.audit_logs import create_object_audit_log
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import hash_password, run_off_loop_if_fips, verify_password
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_models
     from prisma import types as prisma_types
 
-    from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
 
@@ -61,13 +57,6 @@ def _is_password_login_session(user_api_key_dict: UserAPIKeyAuth) -> bool:
         return False
     key_metadata: Final = _KEY_METADATA.validate_python(user_api_key_dict.metadata)
     return all(key_metadata.get(k) == v for k, v in PASSWORD_SESSION_METADATA.items())
-
-
-def _user_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_UserTable]":
-    user_table: Final[TableActions[prisma_models.LiteLLM_UserTable]] = UserRepository(prisma_client).table
-    return user_table
 
 
 @router.post(
@@ -120,7 +109,6 @@ async def change_password(
             detail=_error_detail("No user is associated with this session, so there is no password to change."),
         )
 
-    find_user: Final[prisma_types.LiteLLM_UserTableWhereInput] = {"user_id": user_id}
     user_row: Final = await database_rows.UserRowsRepository(prisma_client).first_record_by_user_id(user_id)
     stored_password: Final = user_row.password if user_row is not None else None
     if stored_password is None:
@@ -149,7 +137,7 @@ async def change_password(
         "password_reset_required": False,
         "last_breach_check_at": None,
     }
-    await _user_table(prisma_client).update(where=find_user, data=password_update)
+    await database_rows.UserRowsRepository(prisma_client).replace_password(user_id, password_update)
 
     # The old password may have been compromised; revoke every other UI session
     # so a holder of a stolen session token is cut off. The caller's own session

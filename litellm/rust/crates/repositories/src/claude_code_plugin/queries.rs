@@ -136,6 +136,20 @@ pub(super) async fn plugin_metadata(
     .await?)
 }
 
+pub(super) async fn visible_plugins(
+    executor: impl sqlx::PgExecutor<'_>,
+    sees_private: bool,
+    granted: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/visible_plugins.sql",
+        sees_private,
+        granted
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

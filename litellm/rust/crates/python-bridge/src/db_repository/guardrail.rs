@@ -190,4 +190,147 @@ impl RustGuardrailRepository {
             })?,
         )
     }
+
+    fn insert_guardrail<'py>(
+        &self,
+        py: Python<'py>,
+        values: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_guardrail(&values)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn review_submission<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .review_submission(&guardrail_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn review_if_pending<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        changes: String,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .review_if_pending(&guardrail_id, &changes, expected)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (teams, *, use_writer=false))]
+    fn team_submissions<'py>(
+        &self,
+        py: Python<'py>,
+        teams: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_submissions(teams.as_deref(), super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn save_if_older<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        changes: String,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_if_older(&guardrail_id, &changes, expected)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn save_if_current<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        changes: String,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_if_current(&guardrail_id, &changes, expected)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn save_version<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_version(&guardrail_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

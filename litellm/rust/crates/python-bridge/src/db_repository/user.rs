@@ -1261,6 +1261,108 @@ impl RustUserRepository {
             })?,
         )
     }
+    #[pyo3(signature = (email, *, use_writer=false))]
+    fn login_by_email<'py>(
+        &self,
+        py: Python<'py>,
+        email: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .login_by_email(&email, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn note_breach_check<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .note_breach_check(&user_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn replace_password<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .replace_password(&user_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn refresh_sso_profile<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .refresh_sso_profile(&user_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, changes, subject))]
+    fn refresh_if_subject_matches<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        changes: String,
+        subject: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .refresh_if_subject_matches(&user_id, &changes, subject.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

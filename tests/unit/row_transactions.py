@@ -183,6 +183,15 @@ _WITH_RELATIONS: Final = MappingProxyType(
 )
 _CHANGES: Final = MappingProxyType(
     {
+        "insert_guardrail": ("create", (), None),
+        "save_version": ("update", ("guardrail_id",), None),
+        "insert_attachment": ("create", (), None),
+        "insert_policy": ("create", (), None),
+        "edit_policy": ("update", ("policy_id",), None),
+        "insert_prompt": ("create", (), None),
+        "edit_prompt": ("update", ("id",), None),
+        "note_breach_check": ("update", ("user_id",), None),
+        "replace_password": ("update", ("user_id",), None),
         "track_background_response": ("create", (), None),
         "create_skill": ("create", (), "file_content"),
         "record_attempt": ("create", (), None),
@@ -985,6 +994,15 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)
     routed: Final = name in {
+        "insert_guardrail",
+        "save_version",
+        "insert_attachment",
+        "insert_policy",
+        "edit_policy",
+        "insert_prompt",
+        "edit_prompt",
+        "note_breach_check",
+        "replace_password",
         "track_background_response",
         "create_skill",
         "record_attempt",
@@ -1020,6 +1038,57 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         )
     rows: Final = getattr(db, table)
     extras: Final = {"include": dict.fromkeys(_WITH_RELATIONS[name], True)} if name in _WITH_RELATIONS else {}
+    if table == "litellm_guardrailstable" and name == "review_submission":
+        return await client.db.litellm_guardrailstable.update(where={"guardrail_id": args[0]}, data=args[1])
+    if name in ("review_if_pending", "save_if_current", "save_if_older"):
+        change_table: Final = (
+            rows if name == "save_if_older" else _target(client, "writer", True).litellm_guardrailstable
+        )
+        return await change_table.update(
+            where={
+                "guardrail_id": args[0],
+                **({"status": "pending_review"} if name == "review_if_pending" else {}),
+                "updated_at": {"lt": args[2]} if name == "save_if_older" else args[2],
+            },
+            data=args[1],
+        )
+    if name == "team_submissions":
+        return await rows.find_many(
+            where={"team_id": {"not": None} if args[0] is None else {"in": args[0]}}, order={"created_at": "desc"}
+        )
+    if name == "policy_versions":
+        return await rows.find_many(
+            where={"version_status": args[0]} if args[0] is not None else None, order={"created_at": "desc"}
+        )
+    if name == "matching_aliases":
+        exact, patterns, cap = args
+        queries: Final = ([{"key_alias": {"in": list(exact)}}] if exact else []) + [
+            {"key_alias": {"startsWith": p[:-1]}} for p in patterns
+        ]
+        return await rows.find_many(
+            where={"OR": queries} if len(queries) > 1 else queries[0] if queries else {"key_alias": {"not": None}},
+            order={"created_at": "desc"},
+            take=cap,
+        )
+    if name == "remove_versions":
+        return await rows.delete_many(where={"prompt_id": args[0], **({"environment": args[1]} if args[1] else {})})
+    if name == "replace_stored_params":
+        return await rows.update_many(
+            where={"search_tool_id": args[0], "litellm_params": {"equals": args[1]}}, data={"litellm_params": args[2]}
+        )
+    if name == "visible_plugins":
+        public: Final = {"enabled": True}
+        return await rows.find_many(
+            where={} if args[0] else {"OR": [public, {"name": {"in": list(args[1])}}]} if args[1] else public
+        )
+    if name == "login_by_email":
+        return await rows.find_first(where={"user_email": {"equals": args[0], "mode": "insensitive"}})
+    if name == "refresh_sso_profile":
+        return await rows.update_many(where={"user_id": args[0]}, data=args[1])
+    if name == "refresh_if_subject_matches":
+        return await _target(client, "writer", True).litellm_usertable.update_many(
+            where={"user_id": args[0], "sso_user_id": args[2]}, data=args[1]
+        )
     if change := _CHANGES.get(name):
         method, fields, binary = change
         from prisma import Base64

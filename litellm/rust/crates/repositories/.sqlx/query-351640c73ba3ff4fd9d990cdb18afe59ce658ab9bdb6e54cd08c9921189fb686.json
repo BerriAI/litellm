@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_PolicyTable\" AS r (\"policy_id\", \"policy_name\", \"version_number\", \"version_status\", \"parent_version_id\", \"is_latest\", \"published_at\", \"production_at\", \"inherit\", \"description\", \"guardrails_add\", \"guardrails_remove\", \"condition\", \"pipeline\", \"created_at\", \"created_by\", \"updated_at\", \"updated_by\")\nSELECT CASE WHEN $1::jsonb ? 'policy_id' THEN v.\"policy_id\" ELSE gen_random_uuid()::text END,\n        v.\"policy_name\",\n        CASE WHEN $1::jsonb ? 'version_number' THEN v.\"version_number\" ELSE 1 END,\n        CASE WHEN $1::jsonb ? 'version_status' THEN v.\"version_status\" ELSE 'production' END,\n        v.\"parent_version_id\",\n        CASE WHEN $1::jsonb ? 'is_latest' THEN v.\"is_latest\" ELSE true END,\n        v.\"published_at\",\n        v.\"production_at\",\n        v.\"inherit\",\n        v.\"description\",\n        CASE WHEN $1::jsonb ? 'guardrails_add' THEN v.\"guardrails_add\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'guardrails_remove' THEN v.\"guardrails_remove\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'condition' THEN ($1::jsonb ->> 'condition')::jsonb ELSE '{}'::jsonb END,\n        ($1::jsonb ->> 'pipeline')::jsonb,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"updated_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_PolicyTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'published_at', to_char(r.\"published_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'production_at', to_char(r.\"production_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'guardrails_add', COALESCE(to_jsonb(r.\"guardrails_add\"), '[]'::jsonb),\n    'guardrails_remove', COALESCE(to_jsonb(r.\"guardrails_remove\"), '[]'::jsonb),\n    'condition', r.\"condition\"::text,\n    'pipeline', r.\"pipeline\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "351640c73ba3ff4fd9d990cdb18afe59ce658ab9bdb6e54cd08c9921189fb686"
+}

@@ -168,7 +168,6 @@ from litellm.proxy.utils import (
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.base_repository import is_unique_violation
-from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
 from litellm.secret_managers.main import async_get_secret_str_with_env_fallback, get_secret_bool, get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -221,11 +220,6 @@ _CLI_SSO_SECRET_KEY_FRAGMENTS: Final = frozenset(
 )
 
 
-class _UserMetadataRow(Protocol):
-    @property
-    def metadata(self) -> Mapping[str, object] | None: ...
-
-
 class _GenericSSOProvider(Protocol):
     def __enter__(self) -> object: ...
 
@@ -242,12 +236,6 @@ class _GenericSSOProvider(Protocol):
 @runtime_checkable
 class _CustomUISSOSignInHandler(Protocol):
     async def handle_custom_ui_sso_sign_in(self, request: Request) -> object: ...
-
-
-def _user_meta_db(repo: UserRepository) -> "TableActions[_UserMetadataRow]":
-    return cast(  # cast-ok: prisma types Json columns as str; the client hands back the deserialized value
-        "TableActions[_UserMetadataRow]", repo.table
-    )
 
 
 _SSO_TOKEN_CLAIMS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
@@ -2408,15 +2396,15 @@ async def _sync_admitted_cli_sso_user(
     repository: Final = UserRepository(prisma_client, use_writer=True)
     stored_sso_id: Final = user_info.sso_user_id
     try:
-        changed: Final = await repository.table.update_many(
-            where={"user_id": user_id, "sso_user_id": stored_sso_id},
-            data={**update_data, "sso_user_id": sso_user_id} if stored_sso_id is None else update_data,
+        changed: Final = await database_rows.UserRowsRepository(prisma_client).refresh_if_subject_matches(
+            user_id,
+            {**update_data, "sso_user_id": sso_user_id} if stored_sso_id is None else update_data,
+            stored_sso_id,
         )
         current: Final = await repository.find_by_id(user_id) if changed == 0 and stored_sso_id is None else None
         retried: Final = (
-            await repository.table.update_many(
-                where={"user_id": user_id, "sso_user_id": sso_user_id},
-                data=update_data,
+            await database_rows.UserRowsRepository(prisma_client).refresh_if_subject_matches(
+                user_id, update_data, sso_user_id
             )
             if current is not None and current.sso_user_id == sso_user_id
             else 0
@@ -4197,9 +4185,8 @@ class SSOAuthenticationHandler:
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
                 )
 
-                await _user_meta_db(UserRepository(prisma_client)).update_many(
-                    where={"user_id": user_id}, data=update_data
-                )
+                if user_id is not None:
+                    await database_rows.UserRowsRepository(prisma_client).refresh_sso_profile(user_id, update_data)
             else:
                 verbose_proxy_logger.info("user not in DB, inserting user into LiteLLM DB")
                 # user not in DB, insert User into LiteLLM DB

@@ -100,8 +100,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
     PII_ENTITY_CATEGORIES_MAP,
     ApplyGuardrailRequest,
@@ -281,12 +279,6 @@ async def _audit_guardrail_change(
     )
 
 
-def _guardrails_table(
-    prisma_client: "PrismaClient", *, use_writer: bool = False
-) -> "TableActions[LiteLLM_GuardrailsTable]":
-    return GuardrailsRepository(prisma_client, use_writer=use_writer).table
-
-
 def _reason(error: object, caller: UserAPIKeyAuth) -> str:
     """``error``'s own words for a proxy admin. Its text can quote stored settings, so anyone else is told who can
     see it, and it goes to the log."""
@@ -317,7 +309,7 @@ async def _decide_submission(
     now: Final = datetime.now(timezone.utc)
     data: Final = {"status": decision, "reviewed_at": now, "updated_at": now}
     if caller.user_role == LitellmUserRoles.PROXY_ADMIN:
-        return await _guardrails_table(prisma_client).update(where={"guardrail_id": row.guardrail_id}, data=data)
+        return await database_rows.GuardrailRowsRepository(prisma_client).review_submission(row.guardrail_id, data)
     if row.team_id is None:
         raise HTTPException(status_code=403, detail="Only team submissions can be reviewed by a role.")
     require(
@@ -337,8 +329,8 @@ async def _decide_submission(
     )
     if _as_time(expected_updated_at) != row.updated_at:
         raise changed
-    decided: Final = await _guardrails_table(prisma_client, use_writer=True).update(
-        where={"guardrail_id": row.guardrail_id, "status": "pending_review", "updated_at": row.updated_at}, data=data
+    decided: Final = await database_rows.GuardrailRowsRepository(prisma_client).review_if_pending(
+        row.guardrail_id, data, row.updated_at
     )
     if decided is None:
         raise changed
@@ -353,12 +345,12 @@ def _as_time(value: str | None) -> datetime | None:
 
 
 async def _create_guardrail_row(prisma_client: "PrismaClient", data: Mapping[str, object]) -> "LiteLLM_GuardrailsTable":
-    row: Final = await _guardrails_table(prisma_client).create(data=data)
+    row: Final = await database_rows.GuardrailRowsRepository(prisma_client).insert_guardrail(data)
     return row
 
 
-async def _delete_guardrail_row(prisma_client: "PrismaClient", where: Mapping[str, object]) -> None:
-    await _guardrails_table(prisma_client).delete(where=where)
+async def _delete_guardrail_row(prisma_client: "PrismaClient", where: Mapping[str, str]) -> None:
+    await database_rows.GuardrailRowsRepository(prisma_client).delete_by_guardrail_id(where["guardrail_id"])
 
 
 async def _is_still_saved_at(prisma_client: "PrismaClient", guardrail_id: str, saved_at: object) -> bool:
@@ -369,12 +361,9 @@ async def _is_still_saved_at(prisma_client: "PrismaClient", guardrail_id: str, s
 
 
 async def _find_team_guardrail_rows(
-    prisma_client: "PrismaClient", where: Mapping[str, object]
+    prisma_client: "PrismaClient", team_ids: Sequence[str] | None
 ) -> "Sequence[LiteLLM_GuardrailsTable]":
-    rows: Final = await _guardrails_table(prisma_client).find_many(
-        where=where,
-        order={"created_at": "desc"},
-    )
+    rows: Final = await database_rows.GuardrailRowsRepository(prisma_client).team_submissions(team_ids)
     return rows
 
 
@@ -1347,18 +1336,14 @@ async def list_guardrail_submissions(
         )
 
     try:
-        where_clause: Final[dict[str, object]] = {"team_id": {"not": None}}
-        if visible_team_ids is not None:
-            if not visible_team_ids:
-                # Non-admin with no team memberships: nothing visible.
-                return ListGuardrailSubmissionsResponse(
-                    submissions=[],
-                    summary=GuardrailSubmissionSummary(total=0, pending_review=0, active=0, rejected=0),
-                )
-            where_clause["team_id"] = {"in": visible_team_ids}
+        if visible_team_ids is not None and not visible_team_ids:
+            return ListGuardrailSubmissionsResponse(
+                submissions=[],
+                summary=GuardrailSubmissionSummary(total=0, pending_review=0, active=0, rejected=0),
+            )
 
         # Single query: fetch team guardrails visible to the caller
-        all_team_rows: Final = await _find_team_guardrail_rows(prisma_client, where_clause)
+        all_team_rows: Final = await _find_team_guardrail_rows(prisma_client, visible_team_ids)
 
         # Derive summary counts from the full result set
         total: Final = len(all_team_rows)

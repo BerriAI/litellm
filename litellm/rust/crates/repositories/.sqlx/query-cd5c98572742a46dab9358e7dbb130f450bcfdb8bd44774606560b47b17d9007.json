@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\" AS r\nSET (\"user_email\", \"user_alias\", \"user_role\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'user_email' THEN v.\"user_email\" ELSE r.\"user_email\" END,\n        CASE WHEN $2::jsonb ? 'user_alias' THEN v.\"user_alias\" ELSE r.\"user_alias\" END,\n        CASE WHEN $2::jsonb ? 'user_role' THEN v.\"user_role\" ELSE r.\"user_role\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_UserTable\", $2::jsonb) AS v\n)\nWHERE r.\"user_id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd5c98572742a46dab9358e7dbb130f450bcfdb8bd44774606560b47b17d9007"
+}

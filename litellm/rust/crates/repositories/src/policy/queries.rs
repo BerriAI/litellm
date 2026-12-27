@@ -167,6 +167,43 @@ pub(super) async fn promote_version(
     .await?)
 }
 
+pub(super) async fn insert_policy(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/policy/queries/insert_policy.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn policy_versions(
+    executor: impl sqlx::PgExecutor<'_>,
+    status: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/policy/queries/policy_versions.sql", status)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn edit_policy(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/policy/queries/edit_policy.sql",
+        policy_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

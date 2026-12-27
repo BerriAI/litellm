@@ -148,4 +148,57 @@ impl RustPromptRepository {
             })?,
         )
     }
+
+    fn insert_prompt<'py>(&self, py: Python<'py>, values: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let values = super::json_document("values", values)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.insert_prompt(&values).await.map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (prompt_id, environment))]
+    fn remove_versions<'py>(
+        &self,
+        py: Python<'py>,
+        prompt_id: String,
+        environment: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .remove_versions(&prompt_id, environment.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn edit_prompt<'py>(
+        &self,
+        py: Python<'py>,
+        record_id: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .edit_prompt(&record_id, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

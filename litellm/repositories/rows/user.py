@@ -561,3 +561,37 @@ class UserRowsRepository:
             ),
         )
         return LiteLLM_UserTable.model_validate_json(stored)
+
+    async def login_by_email(self, email: str, *, use_writer: bool = False) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.login_by_email(
+            email, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def note_breach_check(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.note_breach_check(
+            user_id, encode_fields(changes, ("last_breach_check_at", "password_reset_required"))
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def replace_password(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.replace_password(
+            user_id, encode_fields(changes, ("password", "password_reset_required", "last_breach_check_at"))
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def refresh_sso_profile(self, user_id: str, changes: Mapping[str, object]) -> int:
+        return await self._repository.refresh_sso_profile(
+            user_id, encode_fields(changes, ("user_email", "user_alias", "user_role"))
+        )
+
+    async def refresh_if_subject_matches(self, user_id: str, changes: Mapping[str, object], subject: str | None) -> int:
+        return await self._repository.refresh_if_subject_matches(
+            user_id, encode_fields(changes, ("user_email", "user_alias", "user_role", "sso_user_id")), subject
+        )

@@ -1595,4 +1595,26 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (exact, prefixes, max_rows, *, use_writer=false))]
+    fn matching_aliases<'py>(
+        &self,
+        py: Python<'py>,
+        exact: Vec<String>,
+        prefixes: Vec<String>,
+        max_rows: i32,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .matching_aliases(&exact, &prefixes, max_rows, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

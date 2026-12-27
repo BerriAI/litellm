@@ -21,9 +21,6 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.repositories import rows as database_rows
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.types.proxy.policy_engine import (
     AttachmentImpactResponse,
     PolicyAttachmentCreateRequest,
@@ -38,33 +35,6 @@ if TYPE_CHECKING:
 
 router: Final = APIRouter()
 _DECODED_METADATA: Final = TypeAdapter(object)
-
-
-def _build_alias_where(field: str, patterns: Sequence[str]) -> dict[str, object]:
-    """Build a Prisma ``where`` clause for alias patterns.
-
-    Supports exact matches and suffix wildcards (``prefix*``).
-    Returns something like:
-        {"OR": [{"field": {"in": ["a","b"]}}, {"field": {"startsWith": "dev-"}}]}
-    """
-    exact: Final[list[str]] = []
-    prefix_conditions: Final[list[dict[str, object]]] = []
-    for pat in patterns:
-        if pat.endswith("*"):
-            prefix_conditions.append({field: {"startsWith": pat[:-1]}})
-        else:
-            exact.append(pat)
-
-    conditions: Final[list[dict[str, object]]] = []
-    if exact:
-        conditions.append({field: {"in": exact}})
-    conditions.extend(prefix_conditions)
-
-    if not conditions:
-        return {field: {"not": None}}
-    if len(conditions) == 1:
-        return conditions[0]
-    return {"OR": conditions}
 
 
 def _parse_metadata(raw_metadata: object) -> dict:
@@ -192,10 +162,10 @@ async def _find_affected_keys_by_alias(
 
     affected: Final[list[str]] = []
 
-    keys: Final = await VerificationTokenRepository(prisma_client).table.find_many(
-        where=_build_alias_where("key_alias", key_patterns),
-        order={"created_at": "desc"},
-        take=MAX_POLICY_ESTIMATE_IMPACT_ROWS,
+    keys: Final = await database_rows.KeyLookupRowsRepository(prisma_client).matching_aliases(
+        tuple(p for p in key_patterns if not p.endswith("*")),
+        tuple(p[:-1] + "%" for p in key_patterns if p.endswith("*")),
+        MAX_POLICY_ESTIMATE_IMPACT_ROWS,
     )
     for key in keys:
         key_alias = key.key_alias or ""

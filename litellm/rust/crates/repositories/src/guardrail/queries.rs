@@ -101,6 +101,105 @@ pub(super) async fn first_record_by_guardrail_name_and_status(
     .await?)
 }
 
+pub(super) async fn insert_guardrail(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/insert_guardrail.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn review_submission(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/review_submission.sql",
+        guardrail_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn review_if_pending(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    changes: &serde_json::value::RawValue,
+    expected: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/review_if_pending.sql",
+        guardrail_id,
+        sqlx::types::Json(changes) as _,
+        expected
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn team_submissions(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: Option<&[String]>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/guardrail/queries/team_submissions.sql", teams)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn save_if_older(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    changes: &serde_json::value::RawValue,
+    expected: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/save_if_older.sql",
+        guardrail_id,
+        sqlx::types::Json(changes) as _,
+        expected
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn save_if_current(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    changes: &serde_json::value::RawValue,
+    expected: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/save_if_current.sql",
+        guardrail_id,
+        sqlx::types::Json(changes) as _,
+        expected
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn save_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/save_version.sql",
+        guardrail_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

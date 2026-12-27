@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_PromptTable\" WHERE prompt_id = $1 AND ($2::text IS NULL OR environment = $2)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6ca2de7877f6d3ebe580cf7022f6f4a705b01530a158d8b71959217704e6effc"
+}

@@ -17,7 +17,7 @@ from litellm.proxy.utils import PrismaClient
 from litellm.types.guardrails import Guardrail
 from tests.integration._support.client import eventually
 from tests.integration._support.database import read_rows, write_rows
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _REGISTRY: Final = GuardrailRegistry()
 
@@ -33,7 +33,7 @@ def _guardrail(name: str, description: str) -> Guardrail:
 @pytest_asyncio.fixture(loop_scope="function")
 async def stored() -> AsyncIterator[tuple[PrismaClient, str, str]]:
     name: Final = f"integration-conditional-{uuid.uuid4().hex}"
-    async with connected_proxy_prisma() as client:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         created: Final = await _REGISTRY.add_guardrail_to_db(_guardrail(name, "created"), client)
         try:
             yield client, str(created["guardrail_id"]), name
@@ -157,7 +157,7 @@ async def test_a_save_in_the_same_millisecond_makes_the_version_before_it_stale(
 @pytest.mark.asyncio
 async def test_a_conditional_update_of_a_deleted_guardrail_is_not_found() -> None:
     name: Final = f"integration-conditional-{uuid.uuid4().hex}"
-    async with connected_proxy_prisma() as client:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         created: Final = await _REGISTRY.add_guardrail_to_db(_guardrail(name, "created"), client)
         guardrail_id: Final = str(created["guardrail_id"])
         read_at: Final = (await _read(client, guardrail_id))["updated_at"]

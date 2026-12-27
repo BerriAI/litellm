@@ -82,6 +82,23 @@ pub(super) async fn update_search_tool(
     .await?)
 }
 
+pub(super) async fn replace_stored_params(
+    executor: impl sqlx::PgExecutor<'_>,
+    search_tool_id: &str,
+    expected: &str,
+    replacement: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/search_tools/queries/replace_stored_params.sql",
+        search_tool_id,
+        expected,
+        replacement
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

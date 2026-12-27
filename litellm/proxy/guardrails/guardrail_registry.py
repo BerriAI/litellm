@@ -53,8 +53,6 @@ from litellm.proxy.guardrails.guardrail_hooks.tool_permission import (
 from litellm.proxy.types_utils.utils import get_instance_fn, load_local_module
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.secret_managers.main import get_secret
 from litellm.types.guardrails import (
     Guardrail,
@@ -136,13 +134,6 @@ class _GuardrailRowLike(Protocol):
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
 
 
-def _guardrail_table(
-    prisma_client: PrismaClient, *, use_writer: bool = False
-) -> "TableActions[prisma_models.LiteLLM_GuardrailsTable]":
-    """Typed view of the guardrails table actions exposed by the Prisma repository."""
-    return GuardrailsRepository(prisma_client, use_writer=use_writer).table
-
-
 class GuardrailChangedMeanwhileError(Exception):
     """Someone else saved this guardrail after it was read, so writing the whole row would undo their change."""
 
@@ -170,6 +161,7 @@ def _version_after(stored: object) -> datetime:
     return max(now, earliest)
 
 
+_GUARDRAIL_VERSION: Final = TypeAdapter(datetime)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 _JSON_ARRAY: Final = TypeAdapter(list[object])
 
@@ -597,8 +589,10 @@ class GuardrailRegistry:
             guardrail_info: Final[str] = safe_dumps(guardrail.get("guardrail_info", {}))
 
             # Create guardrail in DB
-            created_guardrail: Final[_GuardrailRowLike] = await _guardrail_table(prisma_client).create(
-                data={
+            created_guardrail: Final[_GuardrailRowLike] = await database_rows.GuardrailRowsRepository(
+                prisma_client
+            ).insert_guardrail(
+                {
                     "guardrail_name": guardrail_name,
                     **(
                         {"activated_mounted_class": activated_mounted_class}
@@ -681,10 +675,9 @@ class GuardrailRegistry:
     async def _save_over_version_read(
         guardrail_id: str, fields: Mapping[str, object], prisma_client: PrismaClient, read_at: object
     ) -> "prisma_models.LiteLLM_GuardrailsTable":
-        table: Final = _guardrail_table(prisma_client, use_writer=True)
-        saved: Final = await table.update(
-            where={"guardrail_id": guardrail_id, "updated_at": read_at},
-            data={**fields, "updated_at": _version_after(read_at)},
+        expected: Final = _GUARDRAIL_VERSION.validate_python(read_at)
+        saved: Final = await database_rows.GuardrailRowsRepository(prisma_client).save_if_current(
+            guardrail_id, {**fields, "updated_at": _version_after(expected)}, expected
         )
         if saved is not None:
             return saved
@@ -705,26 +698,25 @@ class GuardrailRegistry:
     ) -> "prisma_models.LiteLLM_GuardrailsTable | None":
         """Saves whatever is stored at a version later than it, so a version read before this save stops matching."""
         saved_at: Final = _version_now()
-        saved: Final = await _guardrail_table(prisma_client).update(
-            where={"guardrail_id": guardrail_id, "updated_at": {"lt": saved_at}},
-            data={**fields, "updated_at": saved_at},
+        saved: Final = await database_rows.GuardrailRowsRepository(prisma_client).save_if_older(
+            guardrail_id, {**fields, "updated_at": saved_at}, saved_at
         )
         if saved is not None:
             return saved
-        table: Final = _guardrail_table(prisma_client, use_writer=True)
         for _ in range(_SAME_MILLISECOND_ATTEMPTS):
             stored = await database_rows.GuardrailRowsRepository(prisma_client).record_by_guardrail_id(
                 guardrail_id, use_writer=True
             )
             if stored is None:
                 return None
-            moved_on = await table.update(
-                where={"guardrail_id": guardrail_id, "updated_at": stored.updated_at},
-                data={**fields, "updated_at": _version_after(stored.updated_at)},
+            moved_on = await database_rows.GuardrailRowsRepository(prisma_client).save_if_current(
+                guardrail_id, {**fields, "updated_at": _version_after(stored.updated_at)}, stored.updated_at
             )
             if moved_on is not None:
                 return moved_on
-        return await table.update(where={"guardrail_id": guardrail_id}, data={**fields, "updated_at": _version_now()})
+        return await database_rows.GuardrailRowsRepository(prisma_client).save_version(
+            guardrail_id, {**fields, "updated_at": _version_now()}
+        )
 
     @staticmethod
     async def get_all_guardrails_from_db(

@@ -1021,6 +1021,22 @@ pub(super) async fn keys_in_group(
     )
 }
 
+pub(super) async fn matching_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+    exact: &[String],
+    prefixes: &[String],
+    max_rows: i32,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/matching_aliases.sql",
+        exact,
+        prefixes,
+        max_rows
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

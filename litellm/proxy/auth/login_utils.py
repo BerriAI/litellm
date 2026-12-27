@@ -48,7 +48,6 @@ from litellm.proxy.utils import (
     verify_password,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.proxy.ui_sso import ReturnedUITokenObject
 
@@ -101,9 +100,8 @@ async def screen_login_password_for_breach(
     }
     recheck_update: Final[prisma_types.LiteLLM_UserTableUpdateInput] = {"last_breach_check_at": checked_at}
     update_data: Final = breached_update if breached else recheck_update
-    find_user: Final[prisma_types.LiteLLM_UserTableWhereInput] = {"user_id": user_id}
     try:
-        await UserRepository(prisma_client).table.update(where=find_user, data=update_data)
+        await database_rows.UserRowsRepository(prisma_client).note_breach_check(user_id, update_data)
     except Exception as e:  # noqa: BLE001  # a failed stamp must never surface into the login
         verbose_proxy_logger.warning("Login-time breach screening could not update user %s: %s", user_id, e)
     return breached
@@ -338,9 +336,7 @@ async def _sign_in(
     if prisma_client is not None:
         _user_row = cast(
             LiteLLM_UserTable | None,
-            await UserRepository(prisma_client).table.find_first(
-                where={"user_email": {"equals": username, "mode": "insensitive"}}
-            ),
+            await database_rows.UserRowsRepository(prisma_client).login_by_email(username),
         )
 
     """

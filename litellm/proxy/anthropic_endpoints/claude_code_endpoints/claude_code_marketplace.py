@@ -65,7 +65,6 @@ from litellm.proxy.discovery_endpoints.skill_import import read_import_source
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
-from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 from litellm.types.proxy.claude_code_endpoints import (
     InstallationPreference,
@@ -391,9 +390,9 @@ async def get_marketplace(request: Request, key: str | None = None):
         prisma_client: Final = await get_prisma_client()
         caller: Final = await _marketplace_caller(request, key)
         visibility: Final[SkillVisibility] = await resolve_skill_visibility(caller)
-        plugins: Final[Sequence[_PluginRecord]] = await ClaudeCodePluginRepository(prisma_client).table.find_many(
-            where=visibility.where()
-        )
+        plugins: Final[Sequence[_PluginRecord]] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).visible_plugins(visibility.sees_private, sorted(visibility.granted))
 
         plugin_list: Final[list[_MarketplaceEntry]] = []
         for plugin in plugins:
@@ -714,8 +713,10 @@ async def list_visible_plugins(enabled_only: bool, user_api_key_dict: UserAPIKey
         prisma_client: Final = await get_prisma_client()
 
         visibility: Final[SkillVisibility] = await resolve_skill_visibility(user_api_key_dict)
-        plugins: Final[Sequence[_PluginRecord]] = await ClaudeCodePluginRepository(prisma_client).table.find_many(
-            where={"enabled": True} if enabled_only else visibility.where()
+        plugins: Final[Sequence[_PluginRecord]] = await database_rows.ClaudeCodePluginRowsRepository(
+            prisma_client
+        ).visible_plugins(
+            visibility.sees_private and not enabled_only, () if enabled_only else sorted(visibility.granted)
         )
 
         plugin_list: Final[list[PluginListItem]] = []

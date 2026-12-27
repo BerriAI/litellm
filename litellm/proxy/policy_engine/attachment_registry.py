@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Final, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import PolicyAttachmentRepository
 from litellm.types.proxy.policy_engine import (
     PolicyAttachment,
     PolicyAttachmentCreateRequest,
@@ -280,10 +279,10 @@ class AttachmentRegistry:
             PolicyAttachmentDBResponse with the created attachment
         """
         try:
-            created_attachment: Final[LiteLLM_PolicyAttachmentTable] = await PolicyAttachmentRepository(
-                prisma_client
-            ).table.create(
-                data={
+            created_attachment: Final[
+                LiteLLM_PolicyAttachmentTable
+            ] = await database_rows.PolicyAttachmentRowsRepository(prisma_client).insert_attachment(
+                {
                     "policy_name": attachment_request.policy_name,
                     "scope": attachment_request.scope,
                     "teams": attachment_request.teams or [],

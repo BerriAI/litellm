@@ -22,7 +22,6 @@ from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import SearchToolsRepository
 from litellm.types.search import SearchTool
 from litellm.types.utils import SearchProviders
 
@@ -34,33 +33,6 @@ class SearchToolRecord(Protocol):
     updated_at: datetime
 
     def __iter__(self) -> Iterator[tuple[str, object]]: ...
-
-
-class SearchToolTableClient(Protocol):
-    async def create(self, data: Mapping[str, object]) -> SearchToolRecord: ...
-
-    async def find_unique(self, where: Mapping[str, object]) -> SearchToolRecord | None: ...
-
-    async def find_many(self, order: Mapping[str, str] | None = None) -> Sequence[SearchToolRecord]: ...
-
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> SearchToolRecord: ...
-
-    async def update_many(self, where: Mapping[str, object], data: Mapping[str, object]) -> int: ...
-
-    async def delete(self, where: Mapping[str, object]) -> SearchToolRecord: ...
-
-
-class _SearchToolsRepositoryView(Protocol):
-    @property
-    def table(self) -> SearchToolTableClient: ...
-
-
-def _search_tools_table_of(repository: _SearchToolsRepositoryView) -> SearchToolTableClient:
-    return repository.table
-
-
-def _search_tools_table(prisma_client: PrismaClient) -> SearchToolTableClient:
-    return _search_tools_table_of(SearchToolsRepository(prisma_client))
 
 
 _STORED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
@@ -114,27 +86,26 @@ def _reencrypt_search_tool_value(value: object, encryption_key: str) -> object:
 
 
 async def _rotate_search_tool_row(
-    table: SearchToolTableClient, search_tool_id: str, stored_litellm_params: Mapping[str, object], encryption_key: str
+    repository: database_rows.SearchToolsRowsRepository,
+    search_tool_id: str,
+    stored_litellm_params: Mapping[str, object],
+    encryption_key: str,
 ) -> None:
     expected_litellm_params: Mapping[str, object] | None = stored_litellm_params
     while expected_litellm_params is not None:
-        rows_updated = await table.update_many(
-            where={
-                "search_tool_id": search_tool_id,
-                "litellm_params": {"equals": safe_dumps(expected_litellm_params)},
-            },
-            data={
-                "litellm_params": safe_dumps(
-                    {
-                        key: _reencrypt_search_tool_value(value, encryption_key)
-                        for key, value in expected_litellm_params.items()
-                    }
-                )
-            },
+        rows_updated = await repository.replace_stored_params(
+            search_tool_id,
+            safe_dumps(expected_litellm_params),
+            safe_dumps(
+                {
+                    key: _reencrypt_search_tool_value(value, encryption_key)
+                    for key, value in expected_litellm_params.items()
+                }
+            ),
         )
         if rows_updated:
             return
-        reread = await table.find_unique(where={"search_tool_id": search_tool_id})
+        reread = await repository.record_by_search_tool_id(search_tool_id)
         reread_litellm_params = None if reread is None else _stored_litellm_params(reread)
         if reread_litellm_params == expected_litellm_params:
             verbose_proxy_logger.warning(
@@ -154,11 +125,11 @@ async def rotate_search_tools_master_key(prisma_client: PrismaClient, new_master
     """
     salt_key: Final = os.environ.get(SALT_KEY_ENV_VAR)
     encryption_key: Final = new_master_key if salt_key is None else salt_key
-    table: Final = _search_tools_table(prisma_client)
-    for row in await database_rows.SearchToolsRowsRepository(prisma_client).records():
+    repository: Final = database_rows.SearchToolsRowsRepository(prisma_client)
+    for row in await repository.records():
         stored_litellm_params = _stored_litellm_params(row)
         if stored_litellm_params is not None:
-            await _rotate_search_tool_row(table, row.search_tool_id, stored_litellm_params, encryption_key)
+            await _rotate_search_tool_row(repository, row.search_tool_id, stored_litellm_params, encryption_key)
 
 
 _KNOWN_SEARCH_PROVIDERS: Final = frozenset(provider.value for provider in SearchProviders)

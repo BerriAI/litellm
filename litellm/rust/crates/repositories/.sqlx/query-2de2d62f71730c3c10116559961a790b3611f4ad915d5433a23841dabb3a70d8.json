@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SearchToolsTable\"\nSET litellm_params = $3::text::jsonb, updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\nWHERE search_tool_id = $1 AND litellm_params = $2::text::jsonb\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2de2d62f71730c3c10116559961a790b3611f4ad915d5433a23841dabb3a70d8"
+}

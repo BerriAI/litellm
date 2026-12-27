@@ -928,6 +928,77 @@ pub(super) async fn upsert_user(
     .await?)
 }
 
+pub(super) async fn login_by_email(
+    executor: impl sqlx::PgExecutor<'_>,
+    email: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/login_by_email.sql", email)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn note_breach_check(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/note_breach_check.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn replace_password(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/replace_password.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn refresh_sso_profile(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/refresh_sso_profile.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn refresh_if_subject_matches(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+    subject: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/refresh_if_subject_matches.sql",
+        user_id,
+        sqlx::types::Json(changes) as _,
+        subject
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

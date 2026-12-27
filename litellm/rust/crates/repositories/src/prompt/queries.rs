@@ -72,6 +72,47 @@ pub(super) async fn distinct_environments(
     )
 }
 
+pub(super) async fn insert_prompt(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/prompt/queries/insert_prompt.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn remove_versions(
+    executor: impl sqlx::PgExecutor<'_>,
+    prompt_id: &str,
+    environment: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/prompt/queries/remove_versions.sql",
+        prompt_id,
+        environment
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn edit_prompt(
+    executor: impl sqlx::PgExecutor<'_>,
+    record_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/prompt/queries/edit_prompt.sql",
+        record_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

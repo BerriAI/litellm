@@ -866,3 +866,13 @@ class KeyLookupRowsRepository:
             group_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def matching_aliases(
+        self, exact: Sequence[str], prefixes: Sequence[str], max_rows: int, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_VerificationToken]":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.matching_aliases(
+            list(exact), list(prefixes), max_rows, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]

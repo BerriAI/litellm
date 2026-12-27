@@ -250,4 +250,24 @@ impl ClaudeCodePluginRepository {
             })
             .await
     }
+    pub async fn visible_plugins(
+        &self,
+        sees_private: bool,
+        granted: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ClaudeCodePluginTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::visible_plugins(db, sees_private, granted).await
+                    })
+            })
+            .await
+    }
 }

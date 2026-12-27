@@ -1292,3 +1292,58 @@ async def test_shadow_sweep_releases_only_elapsed_or_exhausted_slots_and_reports
         assert {row["grp"] for row in await attempts.attempts_by_leg(ids)} == {capped, spent, running}
         assert (await attempts.attempts_by_model(ids))[0]["shadow_wins"] == 3
         assert (await attempts.attempts_by_tier(ids))[0]["shadow_wins"] == 3
+
+
+@pytest.mark.asyncio
+async def test_an_sso_subject_claim_cannot_replace_a_winner_or_clear_a_pending_password_reset(writer: str) -> None:
+    from litellm.repositories.rows import UserRowsRepository
+
+    user, first, second = (uuid.uuid4().hex for _ in range(3))
+    address: Final = user + "A@example.invalid"
+    checked: Final = datetime.now(timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        users: Final = UserRowsRepository(client)
+        await users.create_user_record({"user_id": user, "user_email": address})
+        original: Final = await users.login_by_email(address.lower())
+        assert original is not None and original.user_id == user
+        await users.note_breach_check(user, {"password_reset_required": True, "last_breach_check_at": checked})
+        await users.note_breach_check(user, {"last_breach_check_at": checked + timedelta(seconds=1)})
+        claims: Final = await asyncio.gather(
+            *(
+                users.refresh_if_subject_matches(user, {"sso_user_id": subject, "user_alias": subject}, None)
+                for subject in (first, second)
+            )
+        )
+        assert sorted(claims) == [0, 1]
+        winner: Final = (first, second)[claims.index(1)]
+        assert await users.refresh_if_subject_matches(user, {"user_email": None}, winner) == 1
+        saved: Final = await users.record_by_user_id(user)
+        assert saved is not None and saved.user_email is None and saved.sso_user_id == saved.user_alias == winner
+        assert saved.password_reset_required and saved.last_breach_check_at is not None
+        replacement: Final = uuid.uuid4().hex
+        updated: Final = await users.replace_password(
+            user, {"password": replacement, "password_reset_required": False, "last_breach_check_at": None}
+        )
+        assert updated is not None and updated.password == replacement and updated.sso_user_id == winner
+        assert updated.password_reset_required is False and updated.last_breach_check_at is None
+
+
+@pytest.mark.asyncio
+async def test_rotating_a_search_tool_checks_stored_json_and_preserves_a_simultaneous_edit(writer: str) -> None:
+    from litellm.repositories.rows import SearchToolsRowsRepository
+
+    now: Final = datetime.now(timezone.utc)
+    original: Final = {"provider": "local", "limit": 2}
+    replacement: Final = {"provider": "local", "limit": 3}
+    async with connected_proxy_database(writer) as client:
+        tools: Final = SearchToolsRowsRepository(client)
+        row: Final = await tools.insert_record(uuid.uuid4().hex, json.dumps(original), None, now, now)
+        assert (
+            await tools.replace_stored_params(
+                row.search_tool_id, json.dumps(original, sort_keys=True), json.dumps(replacement)
+            )
+            == 1
+        )
+        assert await tools.replace_stored_params(row.search_tool_id, json.dumps(original), "{}") == 0
+        current: Final = await tools.record_by_search_tool_id(row.search_tool_id)
+        assert current is not None and current.litellm_params == replacement

@@ -88,3 +88,10 @@ class SearchToolsRowsRepository:
         result: Final = rust_database.decode(LiteLLM_SearchToolsTable, stored)
         await publish_config_change_for_object_type("litellm_searchtoolstable")
         return result
+
+    async def replace_stored_params(self, search_tool_id: str, expected: str, replacement: str) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        result: Final = await self._repository.replace_stored_params(search_tool_id, expected, replacement)
+        await publish_config_change_for_object_type("litellm_searchtoolstable")
+        return result

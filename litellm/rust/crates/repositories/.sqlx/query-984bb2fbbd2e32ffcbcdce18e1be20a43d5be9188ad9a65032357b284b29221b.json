@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_GuardrailsTable\" AS r (\"guardrail_id\", \"guardrail_name\", \"activated_mounted_class\", \"litellm_params\", \"guardrail_info\", \"team_id\", \"created_at\", \"updated_at\", \"status\", \"submitted_at\", \"reviewed_at\")\nSELECT CASE WHEN $1::jsonb ? 'guardrail_id' THEN v.\"guardrail_id\" ELSE gen_random_uuid()::text END,\n        v.\"guardrail_name\",\n        v.\"activated_mounted_class\",\n        ($1::jsonb ->> 'litellm_params')::jsonb,\n        ($1::jsonb ->> 'guardrail_info')::jsonb,\n        v.\"team_id\",\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'status' THEN v.\"status\" ELSE 'active' END,\n        v.\"submitted_at\",\n        v.\"reviewed_at\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_GuardrailsTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'guardrail_info', r.\"guardrail_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'submitted_at', to_char(r.\"submitted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'reviewed_at', to_char(r.\"reviewed_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "984bb2fbbd2e32ffcbcdce18e1be20a43d5be9188ad9a65032357b284b29221b"
+}

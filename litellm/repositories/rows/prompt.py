@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustPromptRepository
 
 if TYPE_CHECKING:
@@ -67,3 +68,49 @@ class PromptRowsRepository:
             prompt_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_PromptTable.model_validate_json(row) for row in stored]
+
+    async def insert_prompt(self, values: Mapping[str, object]) -> "LiteLLM_PromptTable":
+        from prisma.models import LiteLLM_PromptTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.insert_prompt(
+            encode_fields(
+                values,
+                (
+                    "id",
+                    "prompt_id",
+                    "version",
+                    "environment",
+                    "created_by",
+                    "litellm_params",
+                    "prompt_info",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("litellm_params", "prompt_info"),
+            )
+        )
+        result: Final = LiteLLM_PromptTable.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_prompttable")
+        return result
+
+    async def remove_versions(self, prompt_id: str, environment: str | None) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        result: Final = await self._repository.remove_versions(prompt_id, environment)
+        await publish_config_change_for_object_type("litellm_prompttable")
+        return result
+
+    async def edit_prompt(self, record_id: str, changes: Mapping[str, object]) -> "LiteLLM_PromptTable | None":
+        from prisma.models import LiteLLM_PromptTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.edit_prompt(
+            record_id,
+            encode_fields(changes, ("litellm_params", "prompt_info", "created_by"), ("litellm_params", "prompt_info")),
+        )
+        result: Final = rust_database.decode(LiteLLM_PromptTable, stored)
+        await publish_config_change_for_object_type("litellm_prompttable")
+        return result

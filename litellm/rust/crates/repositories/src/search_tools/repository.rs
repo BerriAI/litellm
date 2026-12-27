@@ -155,4 +155,28 @@ impl SearchToolsRepository {
             })
             .await
     }
+    pub async fn replace_stored_params(
+        &self,
+        search_tool_id: &str,
+        expected: &str,
+        replacement: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_SearchToolsTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::replace_stored_params(db, search_tool_id, expected, replacement)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
 }

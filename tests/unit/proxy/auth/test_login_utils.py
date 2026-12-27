@@ -705,7 +705,7 @@ def _known_user(email: str = "known@example.com"):
     user.user_role = "internal_user"
     user.password = "scrypt:stored"
     repo = MagicMock()
-    repo.return_value.table.find_first = AsyncMock(return_value=user)
+    repo.return_value.login_by_email = AsyncMock(return_value=user)
     return repo
 
 
@@ -715,7 +715,7 @@ async def _db_login(throttle, username: str, password: str, *, correct: bool):
 
     with (
         patch(  # test-quality-ok: the user lookup is the database boundary; faked so no DB is needed
-            "litellm.proxy.auth.login_utils.UserRepository", _known_user(username)
+            "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", _known_user(username)
         ),
         patch(  # test-quality-ok: reaches the known-DB-user branch without a database
             "litellm.proxy.auth.login_utils.verify_password", return_value=correct
@@ -782,7 +782,7 @@ async def test_a_blocked_key_is_refused_before_the_password_is_looked_at(monkeyp
     verify = MagicMock(return_value=True)
     with (
         patch(  # test-quality-ok: the user lookup is the database boundary; a blocked attempt must not reach it
-            "litellm.proxy.auth.login_utils.UserRepository", lookup
+            "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", lookup
         ),
         patch(  # test-quality-ok: the password check is the expensive step; a blocked attempt must not reach it
             "litellm.proxy.auth.login_utils.verify_password", verify
@@ -798,7 +798,7 @@ async def test_a_blocked_key_is_refused_before_the_password_is_looked_at(monkeyp
         )
 
     assert refused.value.code == "429"
-    assert lookup.return_value.table.find_first.await_count == 0
+    assert lookup.return_value.login_by_email.await_count == 0
     assert verify.call_count == 0
 
 
@@ -1279,10 +1279,10 @@ async def test_a_user_with_no_password_set_does_not_consume_the_budget(monkeypat
     passwordless.user_role = "internal_user"
     passwordless.password = None
     repo = MagicMock()
-    repo.return_value.table.find_first = AsyncMock(return_value=passwordless)
+    repo.return_value.login_by_email = AsyncMock(return_value=passwordless)
 
     with patch(  # test-quality-ok: reaches the passwordless-DB-user branch without a database
-        "litellm.proxy.auth.login_utils.UserRepository", repo
+        "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", repo
     ):
         for _ in range(5):
             with pytest.raises(ProxyException) as exc:
@@ -1814,7 +1814,11 @@ class TestDisablePasswordLoginWhenSSOEnabled:
         throttle: Final = _throttle(source_limit=1, user_limit=10)
 
         with patch.dict(os.environ, {"MICROSOFT_CLIENT_ID": "ms-client", "MICROSOFT_TENANT": "ms-tenant"}, clear=True):
-            for username, expected_status in (("first", rejected_status), ("second", rejected_status), ("third", "429")):
+            for username, expected_status in (
+                ("first", rejected_status),
+                ("second", rejected_status),
+                ("third", "429"),
+            ):
                 with pytest.raises(ProxyException) as rejected:
                     await authenticate_user(
                         username=username,
@@ -2455,11 +2459,11 @@ async def test_fips_login_runs_one_pbkdf2_off_the_event_loop_and_writes_no_row(
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
     repository: Final = _known_user("user@corp.com")
-    repository.return_value.table.find_first.return_value.password = _PBKDF2_ROW
-    repository.return_value.table.update = AsyncMock()
+    repository.return_value.login_by_email.return_value.password = _PBKDF2_ROW
+    repository.return_value.update_password_by_user_id = AsyncMock()
     with (
         patch(  # test-quality-ok: the user lookup and rehash write are the database boundary
-            "litellm.proxy.auth.login_utils.UserRepository", repository
+            "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", repository
         ),
         patch(  # test-quality-ok: the rehash reads proxy_server's prisma_client global; no injection seam
             "litellm.proxy.proxy_server.prisma_client", MagicMock()
@@ -2479,7 +2483,7 @@ async def test_fips_login_runs_one_pbkdf2_off_the_event_loop_and_writes_no_row(
 
     assert result.key == "sk-ui"
     assert pbkdf2_on_event_loop == [False]
-    repository.return_value.table.update.assert_not_awaited()
+    repository.return_value.update_password_by_user_id.assert_not_awaited()
 
 
 async def _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch: pytest.MonkeyPatch, row: str):
@@ -2487,19 +2491,19 @@ async def _login_whose_user_gets_blocked_during_the_row_lookup(monkeypatch: pyte
 
     throttle: Final = _throttle(user_limit=1)
     repository: Final = _known_user()
-    user: Final = repository.return_value.table.find_first.return_value
+    user: Final = repository.return_value.login_by_email.return_value
     user.password = row
 
-    async def block_the_user_then_return_the_row(**_: object) -> MagicMock:
+    async def block_the_user_then_return_the_row(_email: str) -> MagicMock:
         await throttle.record_failure("known@example.com")
         await throttle.record_failure("known@example.com")
         return user
 
-    repository.return_value.table.find_first = AsyncMock(side_effect=block_the_user_then_return_the_row)
+    repository.return_value.login_by_email = AsyncMock(side_effect=block_the_user_then_return_the_row)
     monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
     with (
         patch(  # test-quality-ok: the user lookup is the database boundary
-            "litellm.proxy.auth.login_utils.UserRepository", repository
+            "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", repository
         ),
         patch(  # test-quality-ok: the rehash reads proxy_server's prisma_client global; no injection seam
             "litellm.proxy.proxy_server.prisma_client", MagicMock()
@@ -2541,10 +2545,10 @@ async def test_fips_burst_of_wrong_passwords_stops_deriving_once_its_user_is_blo
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://stub")
     repository: Final = _known_user()
-    repository.return_value.table.find_first.return_value.password = _PBKDF2_ROW
+    repository.return_value.login_by_email.return_value.password = _PBKDF2_ROW
     throttle: Final = _throttle(user_limit=1)
     with patch(  # test-quality-ok: the user lookup is the database boundary
-        "litellm.proxy.auth.login_utils.UserRepository", repository
+        "litellm.proxy.auth.login_utils.database_rows.UserRowsRepository", repository
     ):
         refusals: Final = await asyncio.gather(
             *(

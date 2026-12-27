@@ -158,4 +158,25 @@ impl RustSearchToolsRepository {
             })?,
         )
     }
+
+    fn replace_stored_params<'py>(
+        &self,
+        py: Python<'py>,
+        search_tool_id: String,
+        expected: String,
+        replacement: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .replace_stored_params(&search_tool_id, &expected, &replacement)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

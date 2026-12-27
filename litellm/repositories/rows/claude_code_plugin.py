@@ -100,3 +100,13 @@ class ClaudeCodePluginRowsRepository:
             enabled, after, take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in stored]
+
+    async def visible_plugins(
+        self, sees_private: bool, granted: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_ClaudeCodePluginTable]":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.visible_plugins(
+            sees_private, list(granted), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in stored]

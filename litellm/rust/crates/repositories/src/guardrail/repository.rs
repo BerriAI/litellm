@@ -189,4 +189,153 @@ impl GuardrailRepository {
             })
             .await
     }
+    pub async fn insert_guardrail(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::insert_guardrail(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn review_submission(
+        &self,
+        guardrail_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::review_submission(db, guardrail_id, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn review_if_pending(
+        &self,
+        guardrail_id: &str,
+        changes: &serde_json::value::RawValue,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::review_if_pending(db, guardrail_id, changes, expected).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn team_submissions(
+        &self,
+        teams: Option<&[String]>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::team_submissions(db, teams).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn save_if_older(
+        &self,
+        guardrail_id: &str,
+        changes: &serde_json::value::RawValue,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::save_if_older(db, guardrail_id, changes, expected).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn save_if_current(
+        &self,
+        guardrail_id: &str,
+        changes: &serde_json::value::RawValue,
+        expected: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::save_if_current(db, guardrail_id, changes, expected).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn save_version(
+        &self,
+        guardrail_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::save_version(db, guardrail_id, changes).await,
+                )
+            })
+            .await
+    }
 }
