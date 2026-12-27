@@ -36,6 +36,116 @@ pub(super) async fn records_by_server_id_in(
     .await?)
 }
 
+pub(super) async fn delete_rows_by_user_id_and_server_id_and_credential_b64(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+    credential_b64: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!("src/mcp_user_credentials/queries/delete_rows_by_user_id_and_server_id_and_credential_b64.sql", user_id, server_id, credential_b64).execute(executor).await?.rows_affected())
+}
+
+pub(super) async fn replace_credential_if_unchanged(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+    credential_b64: &str,
+    new_credential_b64: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_user_credentials/queries/replace_credential_if_unchanged.sql",
+        user_id,
+        server_id,
+        credential_b64,
+        new_credential_b64
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn upsert_user_id_and_server_id_and_credential_b64(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+    credential_b64: &str,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_user_credentials/queries/upsert_user_id_and_server_id_and_credential_b64.sql",
+        user_id,
+        server_id,
+        credential_b64
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn rotate_credential_if_unchanged(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+    credential_b64: &str,
+    new_credential_b64: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_user_credentials/queries/rotate_credential_if_unchanged.sql",
+        user_id,
+        server_id,
+        credential_b64,
+        new_credential_b64,
+        updated_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn delete_by_user_id_and_server_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_user_credentials/queries/delete_by_user_id_and_server_id.sql",
+        user_id,
+        server_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_server_id_and_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    user_id_in: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_user_credentials/queries/delete_rows_by_server_id_and_user_id_in.sql",
+        server_id,
+        user_id_in
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_credential_b64_by_user_id_and_server_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    server_id: &str,
+    credential_b64: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_user_credentials/queries/update_credential_b64_by_user_id_and_server_id.sql",
+        user_id,
+        server_id,
+        credential_b64
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

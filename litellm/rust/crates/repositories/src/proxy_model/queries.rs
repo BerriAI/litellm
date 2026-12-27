@@ -161,6 +161,17 @@ pub(super) async fn records_by_model_name(
     .await?)
 }
 
+pub(super) async fn delete_by_model_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/delete_by_model_id.sql", model_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

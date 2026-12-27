@@ -101,3 +101,55 @@ class ManagedObjectRowsRepository:
 
         row: Final = await self._repository.first_record_by_model_object_id(model_object_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ManagedObjectTable, row)
+
+    async def set_batch_status_if_unprocessed(
+        self, id_value: str, batch_processed: bool, new_batch_processed: bool, status: str | None, file_object: str
+    ) -> int:
+        return await self._repository.set_batch_status_if_unprocessed(
+            id_value, batch_processed, new_batch_processed, status, file_object
+        )
+
+    async def update_status_and_file_object_by_id(
+        self, id_value: str, status: str | None, file_object: str
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.update_status_and_file_object_by_id(id_value, status, file_object)
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def update_rows_status_by_id_and_status_in(
+        self, id_value: str, status_in: Sequence[str], status: str | None
+    ) -> int:
+        return await self._repository.update_rows_status_by_id_and_status_in(id_value, list(status_in), status)
+
+    async def update_rows_model_object_id_by_id(self, id_value: str, model_object_id: str) -> int:
+        return await self._repository.update_rows_model_object_id_by_id(id_value, model_object_id)
+
+    async def update_rows_status_by_id_and_status(
+        self, id_value: str, status: str | None, new_status: str | None
+    ) -> int:
+        return await self._repository.update_rows_status_by_id_and_status(id_value, status, new_status)
+
+    async def update_rows_status_by_id_in(self, id_in: Sequence[str], status: str | None) -> int:
+        return await self._repository.update_rows_status_by_id_in(list(id_in), status)
+
+    async def update_container_owner(
+        self, model_object_id: str, unified_object_id: str, file_object: str, updated_by: str | None
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.update_container_owner(
+            model_object_id, unified_object_id, file_object, updated_by
+        )
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def update_file_object(
+        self, unified_object_id: str, file_object: str, updated_by: str | None
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.update_file_object(unified_object_id, file_object, updated_by)
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def touch_object(self, unified_object_id: str, updated_by: str | None) -> int:
+        return await self._repository.touch_object(unified_object_id, updated_by)

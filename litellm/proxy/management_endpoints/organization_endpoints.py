@@ -1155,9 +1155,8 @@ async def delete_organization(
             proxy_logging_obj=proxy_logging_obj,
         )
         # delete the organization
-        deleted_org = await _table(OrganizationRepository(prisma_client)).delete(
-            where={"organization_id": organization_id},
-            include={"members": True, "teams": True, "litellm_budget_table": True},
+        deleted_org = await database_rows.OrganizationRowsRepository(prisma_client).delete_by_organization_id(
+            organization_id
         )
         if deleted_org is None:
             raise HTTPException(
@@ -1684,15 +1683,9 @@ async def organization_member_update(
 
         # Update member role
         if data.role is not None:
-            await _table(OrganizationMembershipRepository(prisma_client)).update(
-                where={
-                    "user_id_organization_id": {
-                        "user_id": data.user_id,
-                        "organization_id": data.organization_id,
-                    }
-                },
-                data={"user_role": data.role},
-            )
+            await database_rows.OrganizationMembershipRowsRepository(
+                prisma_client
+            ).update_user_role_by_user_id_and_organization_id(data.user_id, data.organization_id, data.role)
         if data.max_budget_in_organization is not None:
             # if budget_id is None, create a new budget
             budget_id: Final = existing_organization_membership.budget_id or str(uuid.uuid4())
@@ -1707,15 +1700,9 @@ async def organization_member_update(
                 )
 
             # update organization membership with new budget_id
-            await _table(OrganizationMembershipRepository(prisma_client)).update(
-                where={
-                    "user_id_organization_id": {
-                        "user_id": data.user_id,
-                        "organization_id": data.organization_id,
-                    }
-                },
-                data={"budget_id": budget_id},
-            )
+            await database_rows.OrganizationMembershipRowsRepository(
+                prisma_client
+            ).update_budget_id_by_user_id_and_organization_id(data.user_id, data.organization_id, budget_id)
         final_organization_membership = await _table(OrganizationMembershipRepository(prisma_client)).find_unique(
             where={
                 "user_id_organization_id": {
@@ -1780,14 +1767,9 @@ async def organization_member_delete(
             prisma_client=prisma_client,
         )
 
-        member_to_delete: Final = await _table(OrganizationMembershipRepository(prisma_client)).delete(
-            where={
-                "user_id_organization_id": {
-                    "user_id": member_user_id,
-                    "organization_id": data.organization_id,
-                }
-            }
-        )
+        member_to_delete: Final = await database_rows.OrganizationMembershipRowsRepository(
+            prisma_client
+        ).delete_by_user_id_and_organization_id(member_user_id, data.organization_id)
         return member_to_delete
 
     except Exception as e:

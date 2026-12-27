@@ -22,3 +22,19 @@ class ConfigOverridesRowsRepository:
 
         row: Final = await self._repository.record_by_config_type(config_type, use_writer=use_writer)
         return rust_database.decode(ConfigOverrideRow, row)
+
+    async def upsert_config_type_and_config_value(self, config_type: str, config_value: str) -> ConfigOverrideRow:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.upsert_config_type_and_config_value(config_type, config_value)
+        result: Final = ConfigOverrideRow.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_configoverrides")
+        return result
+
+    async def delete_by_config_type(self, config_type: str) -> ConfigOverrideRow | None:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_config_type(config_type)
+        result: Final = rust_database.decode(ConfigOverrideRow, stored)
+        await publish_config_change_for_object_type("litellm_configoverrides")
+        return result

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -31,3 +32,55 @@ class SearchToolsRowsRepository:
 
         rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_SearchToolsTable.model_validate_json(row) for row in rows]
+
+    async def insert_record(
+        self,
+        search_tool_name: str,
+        litellm_params: str,
+        search_tool_info: str | None,
+        created_at: datetime,
+        updated_at: datetime,
+    ) -> "LiteLLM_SearchToolsTable":
+        from prisma.models import LiteLLM_SearchToolsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.insert_record(
+            search_tool_name,
+            litellm_params,
+            search_tool_info,
+            rust_database.utc(created_at),
+            rust_database.utc(updated_at),
+        )
+        result: Final = LiteLLM_SearchToolsTable.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_searchtoolstable")
+        return result
+
+    async def delete_by_search_tool_id(self, search_tool_id: str) -> "LiteLLM_SearchToolsTable | None":
+        from prisma.models import LiteLLM_SearchToolsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_search_tool_id(search_tool_id)
+        result: Final = rust_database.decode(LiteLLM_SearchToolsTable, stored)
+        await publish_config_change_for_object_type("litellm_searchtoolstable")
+        return result
+
+    async def update_search_tool(
+        self,
+        search_tool_id: str,
+        search_tool_name: str,
+        litellm_params: str,
+        search_tool_info: str | None,
+        updated_at: datetime,
+    ) -> "LiteLLM_SearchToolsTable | None":
+        from prisma.models import LiteLLM_SearchToolsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.update_search_tool(
+            search_tool_id, search_tool_name, litellm_params, search_tool_info, rust_database.utc(updated_at)
+        )
+        result: Final = rust_database.decode(LiteLLM_SearchToolsTable, stored)
+        await publish_config_change_for_object_type("litellm_searchtoolstable")
+        return result

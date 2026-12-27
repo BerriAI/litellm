@@ -177,4 +177,45 @@ impl EndUserRepository {
             })
             .await
     }
+
+    pub async fn upsert_user_id_and_blocked(
+        &self,
+        user_id: &str,
+        blocked: bool,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::upsert_user_id_and_blocked(db, user_id, blocked).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_rows_by_user_id_in(
+        &self,
+        user_id_in: &[String],
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_user_id_in(db, user_id_in).await,
+                )
+            })
+            .await
+    }
 }

@@ -57,3 +57,27 @@ class ManagedVectorStoresRowsRepository:
             list(vector_store_id_in), use_writer=use_writer
         )
         return [LiteLLM_ManagedVectorStoresTable.model_validate_json(row) for row in rows]
+
+    async def update_vector_store_metadata_by_vector_store_id(
+        self, vector_store_id: str, vector_store_metadata: str | None
+    ) -> "LiteLLM_ManagedVectorStoresTable | None":
+        from prisma.models import LiteLLM_ManagedVectorStoresTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.update_vector_store_metadata_by_vector_store_id(
+            vector_store_id, vector_store_metadata
+        )
+        result: Final = rust_database.decode(LiteLLM_ManagedVectorStoresTable, stored)
+        await publish_config_change_for_object_type("litellm_managedvectorstorestable")
+        return result
+
+    async def delete_by_vector_store_id(self, vector_store_id: str) -> "LiteLLM_ManagedVectorStoresTable | None":
+        from prisma.models import LiteLLM_ManagedVectorStoresTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_vector_store_id(vector_store_id)
+        result: Final = rust_database.decode(LiteLLM_ManagedVectorStoresTable, stored)
+        await publish_config_change_for_object_type("litellm_managedvectorstorestable")
+        return result

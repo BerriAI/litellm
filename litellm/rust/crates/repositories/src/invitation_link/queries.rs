@@ -21,6 +21,17 @@ pub(super) async fn record_by_id(
     )
 }
 
+pub(super) async fn delete_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/invitation_link/queries/delete_by_id.sql", id_value)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

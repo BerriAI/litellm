@@ -49,4 +49,24 @@ impl McpToolsetRepository {
             })
             .await
     }
+
+    pub async fn delete_by_toolset_id(
+        &self,
+        toolset_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_MCPToolsetTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_toolset_id(db, toolset_id).await,
+                )
+            })
+            .await
+    }
 }

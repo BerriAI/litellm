@@ -1112,10 +1112,9 @@ class TeamMemberBudgetHandler:
         # Heal existing membership rows that predate the team_member_budget
         # configuration: populate budget_id where it is currently NULL.
         # Rows with an explicit budget_id (per-member override) are left alone.
-        updated: Final = await _team_membership_db(prisma_client).update_many(
-            where={"team_id": team_id, "budget_id": None},
-            data={"budget_id": team_member_budget_id},
-        )
+        updated: Final = await database_rows.TeamMembershipRowsRepository(
+            prisma_client
+        ).update_rows_budget_id_by_team_id(team_id, team_member_budget_id)
         if updated:
             verbose_proxy_logger.info(
                 "Populated budget_id on %d existing team_memberships for team %s with budget %s",
@@ -7443,10 +7442,8 @@ async def append_team_models(
     # the writer and lets Prisma bump updated_at.
     # `include` mirrors the relations the auth path consumes off the cached
     # team object so that `_refresh_cached_team` doesn't null them out.
-    updated_team: Final = await _team_db(prisma_client).update(
-        where={"team_id": data.team_id},
-        data={"updated_at": datetime.now(timezone.utc)},
-        include={"litellm_model_table": True, "object_permission": True},
+    updated_team: Final = await database_rows.TeamRowsRepository(prisma_client).update_updated_at_by_team_id(
+        data.team_id, datetime.now(timezone.utc)
     )
     if updated_team is None:
         raise HTTPException(
@@ -7526,11 +7523,9 @@ async def team_model_delete(
     updated_models: Final = [m for m in current_models if m not in data.models]
 
     # Update team. See team_model_add for the rationale on `include`.
-    updated_team: Final = await _team_db(prisma_client).update(
-        where={"team_id": data.team_id},
-        data={"models": updated_models},
-        include={"litellm_model_table": True, "object_permission": True},
-    )
+    updated_team: Final = await database_rows.TeamRowsRepository(
+        prisma_client
+    ).update_models_by_team_id_with_model_object_permission(data.team_id, updated_models)
     if updated_team is None:
         raise HTTPException(
             status_code=404,
@@ -7660,10 +7655,9 @@ async def update_team_member_permissions(
             },
         )
     # Update the team member permissions
-    updated_team: Final = await _team_db(prisma_client).update(
-        where={"team_id": data.team_id},
-        data={"team_member_permissions": data.team_member_permissions},
-    )
+    updated_team: Final = await database_rows.TeamRowsRepository(
+        prisma_client
+    ).update_team_member_permissions_by_team_id(data.team_id, data.team_member_permissions)
     if updated_team is None:
         raise HTTPException(
             status_code=404,

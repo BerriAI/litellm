@@ -10,6 +10,32 @@ pub(super) async fn record_by_config_type(
     .await?)
 }
 
+pub(super) async fn upsert_config_type_and_config_value(
+    executor: impl sqlx::PgExecutor<'_>,
+    config_type: &str,
+    config_value: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config_overrides/queries/upsert_config_type_and_config_value.sql",
+        config_type,
+        sqlx::types::Json(config_value) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_config_type(
+    executor: impl sqlx::PgExecutor<'_>,
+    config_type: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config_overrides/queries/delete_by_config_type.sql",
+        config_type
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

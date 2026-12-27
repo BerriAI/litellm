@@ -30,6 +30,58 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn insert_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    search_tool_name: &str,
+    litellm_params: &serde_json::value::RawValue,
+    search_tool_info: Option<&serde_json::value::RawValue>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/search_tools/queries/insert_record.sql",
+        search_tool_name,
+        sqlx::types::Json(litellm_params) as _,
+        search_tool_info.map(sqlx::types::Json) as _,
+        created_at,
+        updated_at
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_search_tool_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    search_tool_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/search_tools/queries/delete_by_search_tool_id.sql",
+        search_tool_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_search_tool(
+    executor: impl sqlx::PgExecutor<'_>,
+    search_tool_id: &str,
+    search_tool_name: &str,
+    litellm_params: &serde_json::value::RawValue,
+    search_tool_info: Option<&serde_json::value::RawValue>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/search_tools/queries/update_search_tool.sql",
+        search_tool_id,
+        search_tool_name,
+        sqlx::types::Json(litellm_params) as _,
+        search_tool_info.map(sqlx::types::Json) as _,
+        updated_at
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

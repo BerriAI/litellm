@@ -62,3 +62,9 @@ class OrganizationRowsRepository:
             list(organization_id_in), use_writer=use_writer
         )
         return [LiteLLM_OrganizationTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_organization_id(self, organization_id: str) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.delete_by_organization_id(organization_id)
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)

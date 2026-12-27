@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SearchToolsTable\" AS r (\"search_tool_name\", \"litellm_params\", \"search_tool_info\", \"created_at\", \"updated_at\", \"search_tool_id\")\nVALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), ($5::timestamptz AT TIME ZONE 'UTC'), gen_random_uuid()::text)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'search_tool_info', r.\"search_tool_info\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0cb577930fdb6e0491099826690edba067916ee40e34cc191dcf079153da220d"
+}

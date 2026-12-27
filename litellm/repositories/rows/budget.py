@@ -39,3 +39,9 @@ class BudgetRowsRepository:
 
         row: Final = await self._repository.record_by_budget_id(budget_id, use_writer=use_writer)
         return rust_database.decode(LiteLLM_BudgetTable, row)
+
+    async def delete_by_budget_id(self, budget_id: str) -> "LiteLLM_BudgetTable | None":
+        from prisma.models import LiteLLM_BudgetTable
+
+        stored: Final = await self._repository.delete_by_budget_id(budget_id)
+        return rust_database.decode(LiteLLM_BudgetTable, stored)

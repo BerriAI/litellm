@@ -155,6 +155,26 @@ impl JwtKeyMappingRepository {
             })
             .await
     }
+
+    pub async fn delete_by_id(
+        &self,
+        id_value: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_id(db, id_value).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The insert, then on a conflict a read of the mapping that won, in a statement of its own because the insert

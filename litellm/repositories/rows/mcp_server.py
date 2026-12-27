@@ -67,3 +67,16 @@ class McpServerRowsRepository:
 
         row: Final = await self._repository.first_record_by_auth_type(auth_type, use_writer=use_writer)
         return rust_database.decode(LiteLLM_MCPServerTable, row)
+
+    async def assign_missing_oauth_flow(
+        self, server_id_in: Sequence[str], oauth2_flow: str | None, updated_by: str | None
+    ) -> int:
+        return await self._repository.assign_missing_oauth_flow(list(server_id_in), oauth2_flow, updated_by)
+
+    async def set_issuer(
+        self, server_id: str, issuer: str | None, updated_by: str | None
+    ) -> "LiteLLM_MCPServerTable | None":
+        from prisma.models import LiteLLM_MCPServerTable
+
+        stored: Final = await self._repository.set_issuer(server_id, issuer, updated_by)
+        return rust_database.decode(LiteLLM_MCPServerTable, stored)

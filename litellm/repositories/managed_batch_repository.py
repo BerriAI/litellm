@@ -38,10 +38,7 @@ class ManagedBatchRepository(PrismaTableRepository["prisma_models.LiteLLM_Manage
         return updated_rows > 0
 
     async def touch(self, unified_batch_id: str, updated_by: str | None) -> None:
-        await self.table.update_many(
-            where={"unified_object_id": unified_batch_id},
-            data={"updated_by": updated_by},
-        )
+        await database_rows.ManagedObjectRowsRepository(self._prisma_client).touch_object(unified_batch_id, updated_by)
 
     async def _find_row(self, unified_batch_id: str) -> "prisma_models.LiteLLM_ManagedObjectTable | None":
         return await database_rows.ManagedObjectRowsRepository(self._prisma_client).first_record_by_unified_object_id(

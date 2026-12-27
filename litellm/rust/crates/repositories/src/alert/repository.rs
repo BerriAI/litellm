@@ -49,4 +49,26 @@ impl AlertRepository {
             })
             .await
     }
+
+    pub async fn set_alert_status(
+        &self,
+        id_value: i64,
+        status: &str,
+        updated_by: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_Alert"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::set_alert_status(db, id_value, status, updated_by).await,
+                )
+            })
+            .await
+    }
 }

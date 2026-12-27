@@ -98,4 +98,88 @@ impl OrganizationMembershipRepository {
             })
             .await
     }
+
+    pub async fn delete_by_user_id_and_organization_id(
+        &self,
+        user_id: &str,
+        organization_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::delete_by_user_id_and_organization_id(db, user_id, organization_id)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_user_role_by_user_id_and_organization_id(
+        &self,
+        user_id: &str,
+        organization_id: &str,
+        user_role: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_user_role_by_user_id_and_organization_id(
+                            db,
+                            user_id,
+                            organization_id,
+                            user_role,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_budget_id_by_user_id_and_organization_id(
+        &self,
+        user_id: &str,
+        organization_id: &str,
+        budget_id: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_OrganizationMembership"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_budget_id_by_user_id_and_organization_id(
+                            db,
+                            user_id,
+                            organization_id,
+                            budget_id,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }

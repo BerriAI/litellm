@@ -231,13 +231,8 @@ async def record_container_owner(
             raise HTTPException(status_code=500, detail="Unable to track container")
         if not user_can_access_resource_owner(getattr(existing, "created_by", None), user_api_key_dict):
             raise HTTPException(status_code=403, detail="Forbidden")
-        await table.update(
-            where={"model_object_id": model_object_id},
-            data={
-                "unified_object_id": container_id,
-                "file_object": file_object_json,
-                "updated_by": owner,
-            },
+        await database_rows.ManagedObjectRowsRepository(prisma_client).update_container_owner(
+            model_object_id, container_id, file_object_json, owner
         )
     else:
         await table.create(

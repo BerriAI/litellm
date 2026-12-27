@@ -57,4 +57,23 @@ impl RustPolicyAttachmentRepository {
             })?,
         )
     }
+
+    fn delete_by_attachment_id<'py>(
+        &self,
+        py: Python<'py>,
+        attachment_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_attachment_id(&attachment_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

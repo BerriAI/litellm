@@ -116,4 +116,46 @@ impl RustObjectPermissionRepository {
             })?,
         )
     }
+
+    fn update_blocked_tools_by_object_permission_id<'py>(
+        &self,
+        py: Python<'py>,
+        object_permission_id: String,
+        blocked_tools: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_blocked_tools_by_object_permission_id(
+                        &object_permission_id,
+                        &blocked_tools,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn delete_by_object_permission_id<'py>(
+        &self,
+        py: Python<'py>,
+        object_permission_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_object_permission_id(&object_permission_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamTable\" AS r\nSET \"object_permission_id\" = $2,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"team_id\" = $1\n  AND r.\"object_permission_id\" IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "87b91fc4bd44fbcf6f72edb84a8dacc72b38c47a4f96b0add4ef01464ce88c7f"
+}

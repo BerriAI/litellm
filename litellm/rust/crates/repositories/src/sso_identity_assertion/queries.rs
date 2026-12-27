@@ -20,6 +20,34 @@ pub(super) async fn records(
     )
 }
 
+pub(super) async fn upsert_user_id_and_assertion_b64(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    assertion_b64: &str,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/sso_identity_assertion/queries/upsert_user_id_and_assertion_b64.sql",
+        user_id,
+        assertion_b64
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn update_assertion_b64_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    assertion_b64: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/sso_identity_assertion/queries/update_assertion_b64_by_user_id.sql",
+        user_id,
+        assertion_b64
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

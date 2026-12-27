@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SSOConfig\" AS r\nSET \"sso_settings\" = $2,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'sso_settings', r.\"sso_settings\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6059faf50df78aca4657189e9e9a62f3b07cb80c674b652ebe67ee9ab33810dc"
+}

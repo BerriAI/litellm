@@ -27,3 +27,13 @@ class PolicyAttachmentRowsRepository:
 
         rows: Final = await self._repository.records_by_created_at_desc(use_writer=use_writer)
         return [LiteLLM_PolicyAttachmentTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_attachment_id(self, attachment_id: str) -> "LiteLLM_PolicyAttachmentTable | None":
+        from prisma.models import LiteLLM_PolicyAttachmentTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_attachment_id(attachment_id)
+        result: Final = rust_database.decode(LiteLLM_PolicyAttachmentTable, stored)
+        await publish_config_change_for_object_type("litellm_policyattachmenttable")
+        return result

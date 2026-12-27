@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_MCPUserCredentials\" AS r\nWHERE r.\"server_id\" = $1\n  AND r.\"user_id\" = ANY($2::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1efd69ca238ab4d72503399c8b8a8e8d28198d68339c65ea38e8f380c3a19587"
+}

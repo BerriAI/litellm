@@ -25,3 +25,19 @@ class SsoIdentityAssertionRowsRepository:
 
         rows: Final = await self._repository.records(use_writer=use_writer)
         return [LiteLLM_SSOIdentityAssertion.model_validate_json(row) for row in rows]
+
+    async def upsert_user_id_and_assertion_b64(
+        self, user_id: str, assertion_b64: str
+    ) -> "LiteLLM_SSOIdentityAssertion":
+        from prisma.models import LiteLLM_SSOIdentityAssertion
+
+        stored: Final = await self._repository.upsert_user_id_and_assertion_b64(user_id, assertion_b64)
+        return LiteLLM_SSOIdentityAssertion.model_validate_json(stored)
+
+    async def update_assertion_b64_by_user_id(
+        self, user_id: str, assertion_b64: str
+    ) -> "LiteLLM_SSOIdentityAssertion | None":
+        from prisma.models import LiteLLM_SSOIdentityAssertion
+
+        stored: Final = await self._repository.update_assertion_b64_by_user_id(user_id, assertion_b64)
+        return rust_database.decode(LiteLLM_SSOIdentityAssertion, stored)

@@ -22,8 +22,8 @@ from typing import TYPE_CHECKING, Final
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import hash_token
+from litellm.repositories import rows as database_rows
 from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
-from litellm.repositories.verification_token_repository import VerificationTokenRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -98,7 +98,7 @@ async def create_key_mapping(
 async def _delete_orphan(prisma_client: PrismaClient, token_hash: str) -> None:
     try:
         async with db_span("delete_orphaned_jwt_key", "LiteLLM_VerificationToken"):
-            await VerificationTokenRepository(prisma_client).table.delete(where={"token": token_hash})
+            await database_rows.KeyLookupRowsRepository(prisma_client).delete_by_token(token_hash)
     except Exception as delete_err:  # noqa: BLE001  # an unmapped orphan is inert, so a failed cleanup only logs
         verbose_proxy_logger.warning(
             "JWT Key Mapping (auto_register): failed to delete orphaned key after race: %s", delete_err

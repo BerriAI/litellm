@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ManagedVectorStoresTable\" AS r\nWHERE r.\"vector_store_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'vector_store_metadata', r.\"vector_store_metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_params', r.\"litellm_params\"::text\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "15bb8fa02aefab718e43b4fad943090ccfbdc6b4d9f48b9b20bff34c718c14f1"
+}

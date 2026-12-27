@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_GuardrailsTable\" AS r\nSET \"litellm_params\" = $3,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"guardrail_id\" = $1\n  AND r.\"updated_at\" = ($2::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "af44283cfee0df4ee5ad39d2d3d39760f066bd36cbe116864065ac4e410f5849"
+}

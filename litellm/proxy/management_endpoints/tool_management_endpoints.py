@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias, TypeVar
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import Field, TypeAdapter
 
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -544,12 +545,11 @@ async def _resolve_key_hash_to_object_permission_id(
     await _typed_table(ObjectPermissionRepository(prisma_client)).create(
         data={"object_permission_id": new_id, "blocked_tools": []}
     )
-    updated_count: Final = await _typed_table(VerificationTokenRepository(prisma_client)).update_many(
-        where={"token": hashed, "object_permission_id": None},
-        data={"object_permission_id": new_id},
-    )
+    updated_count: Final = await database_rows.KeyLookupRowsRepository(
+        prisma_client
+    ).update_rows_object_permission_id_by_token(hashed, new_id)
     if updated_count == 0:
-        await _typed_table(ObjectPermissionRepository(prisma_client)).delete(where={"object_permission_id": new_id})
+        await database_rows.ObjectPermissionRowsRepository(prisma_client).delete_by_object_permission_id(new_id)
         row = await _typed_table(VerificationTokenRepository(prisma_client)).find_unique(where={"token": hashed})
         return row.object_permission_id if row else None
     return new_id
@@ -573,12 +573,11 @@ async def _resolve_team_id_to_object_permission_id(
     await _typed_table(ObjectPermissionRepository(prisma_client)).create(
         data={"object_permission_id": new_id, "blocked_tools": []}
     )
-    updated_count: Final = await _typed_table(TeamRepository(prisma_client)).update_many(
-        where={"team_id": team_id_clean, "object_permission_id": None},
-        data={"object_permission_id": new_id},
-    )
+    updated_count: Final = await database_rows.TeamRowsRepository(
+        prisma_client
+    ).update_rows_object_permission_id_by_team_id(team_id_clean, new_id)
     if updated_count == 0:
-        await _typed_table(ObjectPermissionRepository(prisma_client)).delete(where={"object_permission_id": new_id})
+        await database_rows.ObjectPermissionRowsRepository(prisma_client).delete_by_object_permission_id(new_id)
         row = await _typed_table(TeamRepository(prisma_client)).find_unique(where={"team_id": team_id_clean})
         return row.object_permission_id if row else None
     return new_id

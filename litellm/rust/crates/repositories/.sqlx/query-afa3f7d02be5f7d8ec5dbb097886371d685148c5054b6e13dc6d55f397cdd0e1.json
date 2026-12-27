@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SSOIdentityAssertion\" AS r (\"user_id\", \"assertion_b64\", \"updated_at\")\nVALUES ($1, $2, (now() AT TIME ZONE 'UTC'))\nON CONFLICT (\"user_id\") DO UPDATE\nSET \"assertion_b64\" = EXCLUDED.\"assertion_b64\",\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "afa3f7d02be5f7d8ec5dbb097886371d685148c5054b6e13dc6d55f397cdd0e1"
+}

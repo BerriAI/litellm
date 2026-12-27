@@ -10,6 +10,19 @@ pub(super) async fn record_by_token(
     .await?)
 }
 
+pub(super) async fn delete_rows_by_revoke_at_lt(
+    executor: impl sqlx::PgExecutor<'_>,
+    revoke_at_lt: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/deprecated_verification_token/queries/delete_rows_by_revoke_at_lt.sql",
+        revoke_at_lt
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

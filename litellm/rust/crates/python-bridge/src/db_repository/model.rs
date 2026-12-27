@@ -36,4 +36,27 @@ impl RustModelRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (id_value, model_aliases))]
+    fn update_model_aliases_by_id<'py>(
+        &self,
+        py: Python<'py>,
+        id_value: i32,
+        model_aliases: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let model_aliases = model_aliases
+            .map(|s| super::json_document("model_aliases", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_model_aliases_by_id(id_value, model_aliases.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

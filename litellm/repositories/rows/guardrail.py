@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -51,3 +52,25 @@ class GuardrailRowsRepository:
             list(guardrail_name_in), status, use_writer=use_writer
         )
         return [LiteLLM_GuardrailsTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_guardrail_id(self, guardrail_id: str) -> "LiteLLM_GuardrailsTable | None":
+        from prisma.models import LiteLLM_GuardrailsTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_guardrail_id(guardrail_id)
+        result: Final = rust_database.decode(LiteLLM_GuardrailsTable, stored)
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result
+
+    async def update_rows_litellm_params_by_guardrail_id_and_updated_at(
+        self, guardrail_id: str, updated_at: datetime, litellm_params: str
+    ) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.update_rows_litellm_params_by_guardrail_id_and_updated_at(
+            guardrail_id, rust_database.utc(updated_at), litellm_params
+        )
+        result: Final = stored
+        await publish_config_change_for_object_type("litellm_guardrailstable")
+        return result

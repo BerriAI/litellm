@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\" AS r\nSET \"status\" = $2,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"id\" = ANY($1::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f05416201a681202cfa2e2d114b67342277e4bbad9d0cff73755049cea89b1fa"
+}

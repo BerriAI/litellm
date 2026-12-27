@@ -58,6 +58,35 @@ pub(super) async fn records_by_guardrail_name_in_and_status(
     .await?)
 }
 
+pub(super) async fn delete_by_guardrail_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/guardrail/queries/delete_by_guardrail_id.sql",
+        guardrail_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_litellm_params_by_guardrail_id_and_updated_at(
+    executor: impl sqlx::PgExecutor<'_>,
+    guardrail_id: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    litellm_params: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/guardrail/queries/update_rows_litellm_params_by_guardrail_id_and_updated_at.sql",
+        guardrail_id,
+        updated_at,
+        sqlx::types::Json(litellm_params) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

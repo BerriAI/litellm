@@ -73,6 +73,17 @@ pub(super) async fn records_by_tag_name_in(
     )
 }
 
+pub(super) async fn delete_by_tag_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/tag/queries/delete_by_tag_name.sql", tag_name)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

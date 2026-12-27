@@ -534,4 +534,130 @@ impl KeyLookupRepository {
             })
             .await
     }
+
+    pub async fn delete_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_token(db, token).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn record_rotation(
+        &self,
+        token: &str,
+        rotation_count: Option<i32>,
+        last_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+        key_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::record_rotation(
+                            db,
+                            token,
+                            rotation_count,
+                            last_rotation_at,
+                            key_rotation_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_spend_by_token(
+        &self,
+        token: &str,
+        spend: f64,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_spend_by_token(db, token, spend).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_blocked_and_metadata_by_token(
+        &self,
+        token: &str,
+        blocked: Option<bool>,
+        metadata: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_blocked_and_metadata_by_token(db, token, blocked, metadata)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_object_permission_id_by_token(
+        &self,
+        token: &str,
+        object_permission_id: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_object_permission_id_by_token(
+                            db,
+                            token,
+                            object_permission_id,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }

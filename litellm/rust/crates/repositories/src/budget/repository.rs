@@ -143,4 +143,24 @@ impl BudgetRepository {
             })
             .await
     }
+
+    pub async fn delete_by_budget_id(
+        &self,
+        budget_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_budget_id(db, budget_id).await,
+                )
+            })
+            .await
+    }
 }

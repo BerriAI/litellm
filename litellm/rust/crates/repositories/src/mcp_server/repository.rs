@@ -184,4 +184,56 @@ impl McpServerRepository {
             })
             .await
     }
+
+    pub async fn assign_missing_oauth_flow(
+        &self,
+        server_id_in: &[String],
+        oauth2_flow: Option<&str>,
+        updated_by: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::assign_missing_oauth_flow(
+                            db,
+                            server_id_in,
+                            oauth2_flow,
+                            updated_by,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn set_issuer(
+        &self,
+        server_id: &str,
+        issuer: Option<&str>,
+        updated_by: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::set_issuer(db, server_id, issuer, updated_by).await,
+                )
+            })
+            .await
+    }
 }

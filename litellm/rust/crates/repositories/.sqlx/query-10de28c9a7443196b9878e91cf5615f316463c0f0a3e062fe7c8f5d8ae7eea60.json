@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_MCPServerOAuthClient\" AS r (\"server_id\", \"credentials\", \"updated_at\")\nVALUES ($1, $2, (now() AT TIME ZONE 'UTC'))\nON CONFLICT DO NOTHING\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'credentials', r.\"credentials\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "10de28c9a7443196b9878e91cf5615f316463c0f0a3e062fe7c8f5d8ae7eea60"
+}

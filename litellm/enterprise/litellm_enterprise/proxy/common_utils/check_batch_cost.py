@@ -357,13 +357,14 @@ class CheckBatchCost:
         from litellm_enterprise.proxy.hooks.managed_files import postgres_storable_json
 
         try:
-            claimed: Final = await _managed_object_table(self.prisma_client).update_many(
-                where={"id": job.id, "batch_processed": False},
-                data={
-                    "batch_processed": True,
-                    "status": response.status if response.status != "completed" else "complete",
-                    "file_object": postgres_storable_json(response),
-                },
+            claimed: Final = await database_rows.ManagedObjectRowsRepository(
+                self.prisma_client
+            ).set_batch_status_if_unprocessed(
+                job.id,
+                False,
+                True,
+                response.status if response.status != "completed" else "complete",
+                postgres_storable_json(response),
             )
         except Exception as db_err:
             verbose_proxy_logger.error(f"CheckBatchCost: failed to claim job {job.id} for cost tracking: {db_err}")
@@ -382,13 +383,8 @@ class CheckBatchCost:
         if not self._has_batch_processed_column:
             return
         try:
-            await _managed_object_table(self.prisma_client).update_many(
-                where={"id": job.id, "batch_processed": True},
-                data={
-                    "batch_processed": False,
-                    "status": original_status,
-                    "file_object": json.dumps(original_file_object),
-                },
+            await database_rows.ManagedObjectRowsRepository(self.prisma_client).set_batch_status_if_unprocessed(
+                job.id, True, False, original_status, json.dumps(original_file_object)
             )
         except Exception as db_err:
             verbose_proxy_logger.error(
@@ -1290,12 +1286,12 @@ class CheckBatchCost:
 
                 if not self._has_batch_processed_column:
                     try:
-                        await _managed_object_table(self.prisma_client).update(
-                            where={"id": job.id},
-                            data={
-                                "status": response.status if response.status != "completed" else "complete",
-                                "file_object": response.model_dump_json(),
-                            },
+                        await database_rows.ManagedObjectRowsRepository(
+                            self.prisma_client
+                        ).update_status_and_file_object_by_id(
+                            job.id,
+                            response.status if response.status != "completed" else "complete",
+                            response.model_dump_json(),
                         )
                     except Exception as db_err:
                         verbose_proxy_logger.error(

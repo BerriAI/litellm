@@ -96,16 +96,7 @@ async def _save_email_settings(prisma_client, settings: Dict[str, bool]):
 
         # Save updated general settings
         async with db_span("save_email_settings", "LiteLLM_Config"):
-            await prisma_client.db.litellm_config.upsert(
-                where={"param_name": "general_settings"},
-                data={
-                    "create": {
-                        "param_name": "general_settings",
-                        "param_value": json_settings,
-                    },
-                    "update": {"param_value": json_settings},
-                },
-            )
+            await database_rows.ConfigRowsRepository(prisma_client).upsert_setting("general_settings", json_settings)
     except Exception as e:
         raise HTTPException(
             status_code=500,

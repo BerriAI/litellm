@@ -261,9 +261,8 @@ async def _migrate_config_settings_row(
 
     if changed and not dry_run:
         async with db_span("migrate_config_credentials", "LiteLLM_Config"):
-            await prisma_client.db.litellm_config.update(
-                where={"param_name": param_name},
-                data={"param_value": json.dumps(settings)},
+            await database_rows.ConfigRowsRepository(prisma_client).update_param_value_by_param_name(
+                param_name, json.dumps(settings)
             )
     return report
 
@@ -314,9 +313,8 @@ async def _migrate_sso_config(prisma_client: object, dry_run: bool) -> LocationR
 
     if changed and not dry_run:
         async with db_span("migrate_sso_credentials", "LiteLLM_SSOConfig"):
-            await prisma_client.db.litellm_ssoconfig.update(
-                where={"id": "sso_config"},
-                data={"sso_settings": json.dumps(new_settings)},
+            await database_rows.SsoConfigRowsRepository(prisma_client).update_sso_settings_by_id(
+                "sso_config", json.dumps(new_settings)
             )
     return report
 

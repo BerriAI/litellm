@@ -12,7 +12,7 @@ import asyncio
 import json
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import Field, TypeAdapter
@@ -33,7 +33,6 @@ from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import CacheConfigRepository
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints import (
@@ -48,21 +47,6 @@ if TYPE_CHECKING:
 router: Final = APIRouter()
 
 _STORED_CACHE_SETTINGS_ADAPTER: Final = TypeAdapter(dict[str, object])
-
-
-class _CacheConfigRow(Protocol):
-    @property
-    def cache_settings(self) -> str | Mapping[str, object] | None: ...
-
-
-class _CacheConfigTable(Protocol):
-    async def find_unique(self, where: Mapping[str, str]) -> _CacheConfigRow | None: ...
-
-    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> _CacheConfigRow: ...
-
-
-def _cache_config_table(prisma_client: "PrismaClient") -> _CacheConfigTable:
-    return CacheConfigRepository(prisma_client).table
 
 
 # Cache fields holding credentials. Masked on read so plaintext Redis /
@@ -652,17 +636,8 @@ async def update_cache_settings(
         encrypted_settings: Final = proxy_config.encrypt_env_variables(environment_variables=cache_settings)
 
         # Save to database
-        await _cache_config_table(prisma_client).upsert(
-            where={"id": "cache_config"},
-            data={
-                "create": {
-                    "id": "cache_config",
-                    "cache_settings": json.dumps(encrypted_settings),
-                },
-                "update": {
-                    "cache_settings": json.dumps(encrypted_settings),
-                },
-            },
+        await database_rows.CacheConfigRowsRepository(prisma_client).upsert_id_and_cache_settings_with_replacement(
+            "cache_config", json.dumps(encrypted_settings), json.dumps(encrypted_settings)
         )
 
         # Reinitialize cache with new settings

@@ -48,4 +48,50 @@ impl SsoIdentityAssertionRepository {
             })
             .await
     }
+
+    pub async fn upsert_user_id_and_assertion_b64(
+        &self,
+        user_id: &str,
+        assertion_b64: &str,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_SSOIdentityAssertion"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::upsert_user_id_and_assertion_b64(db, user_id, assertion_b64).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_assertion_b64_by_user_id(
+        &self,
+        user_id: &str,
+        assertion_b64: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_SSOIdentityAssertion"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_assertion_b64_by_user_id(db, user_id, assertion_b64).await
+                    },
+                )
+            })
+            .await
+    }
 }

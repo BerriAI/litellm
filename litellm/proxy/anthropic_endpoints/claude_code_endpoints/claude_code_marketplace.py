@@ -991,9 +991,8 @@ async def enable_plugin(
                 detail={"error": f"Plugin '{plugin_name}' not found"},
             )
 
-        await ClaudeCodePluginRepository(prisma_client).table.update(
-            where={"name": plugin_name},
-            data={"enabled": True, "updated_at": datetime.now(timezone.utc)},
+        await database_rows.ClaudeCodePluginRowsRepository(prisma_client).update_enabled_and_updated_at_by_name(
+            plugin_name, True, datetime.now(timezone.utc)
         )
 
         verbose_proxy_logger.info("Plugin %s enabled", plugin_name)
@@ -1040,9 +1039,8 @@ async def disable_plugin(
                 detail={"error": f"Plugin '{plugin_name}' not found"},
             )
 
-        await ClaudeCodePluginRepository(prisma_client).table.update(
-            where={"name": plugin_name},
-            data={"enabled": False, "updated_at": datetime.now(timezone.utc)},
+        await database_rows.ClaudeCodePluginRowsRepository(prisma_client).update_enabled_and_updated_at_by_name(
+            plugin_name, False, datetime.now(timezone.utc)
         )
 
         verbose_proxy_logger.info("Plugin %s disabled", plugin_name)
@@ -1089,7 +1087,7 @@ async def delete_plugin(
                 detail={"error": f"Plugin '{plugin_name}' not found"},
             )
 
-        await ClaudeCodePluginRepository(prisma_client).table.delete(where={"name": plugin_name})
+        await database_rows.ClaudeCodePluginRowsRepository(prisma_client).delete_by_name(plugin_name)
 
         verbose_proxy_logger.info("Plugin %s deleted", plugin_name)
         return {"status": "success", "message": f"Plugin '{plugin_name}' deleted"}

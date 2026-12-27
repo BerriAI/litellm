@@ -21,6 +21,22 @@ pub(super) async fn record_by_detection_key(
     .await?)
 }
 
+pub(super) async fn set_alert_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: i64,
+    status: &str,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/alert/queries/set_alert_status.sql",
+        id_value,
+        status,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

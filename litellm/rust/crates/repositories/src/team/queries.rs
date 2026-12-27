@@ -374,6 +374,116 @@ pub(super) async fn records_by_organization_id_in(
     .await?)
 }
 
+pub(super) async fn update_models_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    models: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_models_by_team_id.sql",
+        team_id,
+        models
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/delete_by_team_id.sql", team_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn update_members_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    members: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_members_by_team_id.sql",
+        team_id,
+        members
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_metadata_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    metadata: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_metadata_by_team_id.sql",
+        team_id,
+        sqlx::types::Json(metadata) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_updated_at_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_updated_at_by_team_id.sql",
+        team_id,
+        updated_at
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_models_by_team_id_with_model_object_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    models: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_models_by_team_id_with_model_object_permission.sql",
+        team_id,
+        models
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_team_member_permissions_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    team_member_permissions: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_team_member_permissions_by_team_id.sql",
+        team_id,
+        team_member_permissions
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_object_permission_id_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    object_permission_id: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team/queries/update_rows_object_permission_id_by_team_id.sql",
+        team_id,
+        object_permission_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

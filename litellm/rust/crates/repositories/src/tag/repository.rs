@@ -98,4 +98,24 @@ impl TagRepository {
             })
             .await
     }
+
+    pub async fn delete_by_tag_name(
+        &self,
+        tag_name: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_TagTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_tag_name(db, tag_name).await,
+                )
+            })
+            .await
+    }
 }

@@ -25,3 +25,9 @@ class InvitationLinkRowsRepository:
 
         row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(LiteLLM_InvitationLink, row)
+
+    async def delete_by_id(self, id_value: str) -> "LiteLLM_InvitationLink | None":
+        from prisma.models import LiteLLM_InvitationLink
+
+        stored: Final = await self._repository.delete_by_id(id_value)
+        return rust_database.decode(LiteLLM_InvitationLink, stored)

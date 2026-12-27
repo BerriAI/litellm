@@ -269,7 +269,9 @@ class AlertRepository:
         return None if row is None else _alert(row)
 
     async def set_status(self, alert_id: int, status: AlertStatus, actor: str) -> Alert | None:
-        row: Final = await self._table.update(where={"id": alert_id}, data={"status": status, "updated_by": actor})
+        row: Final = await database_rows.AlertRowsRepository(self._prisma_client).set_alert_status(
+            alert_id, status, actor
+        )
         return None if row is None else _alert(row)
 
     async def set_open_status(self, data: AlertBulkUpdate, actor: str) -> int:

@@ -935,16 +935,8 @@ async def _db_find_user_credential_rows(
 async def _db_upsert_user_credential_row(
     prisma_client: PrismaClient, user_id: str, server_id: str, credential_b64: str
 ) -> None:
-    await _user_credential_actions(prisma_client).upsert(
-        where={"user_id_server_id": {"user_id": user_id, "server_id": server_id}},
-        data={
-            "create": {
-                "user_id": user_id,
-                "server_id": server_id,
-                "credential_b64": credential_b64,
-            },
-            "update": {"credential_b64": credential_b64},
-        },
+    await database_rows.McpUserCredentialsRowsRepository(prisma_client).upsert_user_id_and_server_id_and_credential_b64(
+        user_id, server_id, credential_b64
     )
 
 
@@ -1764,12 +1756,8 @@ async def upsert_mcp_server_oauth_client_credentials(
 
     encrypted: Final = encrypt_credentials(credentials=MCPCredentials(**credentials), encryption_key=get_salt_key())
     blob: Final = safe_dumps(encrypted)
-    await _oauth_client_table_actions(prisma_client).upsert(
-        where={"server_id": server_id},
-        data={
-            "create": {"server_id": server_id, "credentials": blob},
-            "update": {"credentials": blob},
-        },
+    await database_rows.McpServerOauthClientRowsRepository(prisma_client).upsert_server_id_and_credentials(
+        server_id, blob
     )
 
 
@@ -1779,18 +1767,13 @@ async def create_mcp_server_oauth_client_credentials_if_absent(
     """Insert a server's DCR client into the server-scoped store only when no row exists yet, so two
     first registrations racing each other cannot overwrite one another. Returns False when another
     writer already holds the row, in which case the caller adopts that client."""
-    from prisma.errors import UniqueViolationError  # noqa: PLC0415  # prisma client is generated at build time
-
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps  # noqa: PLC0415  # avoids circular import
 
     encrypted: Final = encrypt_credentials(credentials=MCPCredentials(**credentials), encryption_key=get_salt_key())
-    try:
-        await _oauth_client_table_actions(prisma_client).create(
-            data={"server_id": server_id, "credentials": safe_dumps(encrypted)}
-        )
-    except UniqueViolationError:
-        return False
-    return True
+    created: Final = await database_rows.McpServerOauthClientRowsRepository(prisma_client).insert_if_absent(
+        server_id, safe_dumps(encrypted)
+    )
+    return created is not None
 
 
 def _reencrypt_mcp_credentials_blob(
@@ -1852,9 +1835,8 @@ async def rotate_mcp_server_credentials_master_key(prisma_client: PrismaClient, 
         rotated_credentials = _reencrypt_mcp_credentials_blob(oauth_client.credentials, new_master_key)
         if rotated_credentials is None:
             continue
-        await _oauth_client_table_actions(prisma_client).update(
-            where={"server_id": oauth_client.server_id},
-            data={"credentials": rotated_credentials},
+        await database_rows.McpServerOauthClientRowsRepository(prisma_client).update_credentials_by_server_id(
+            oauth_client.server_id, rotated_credentials
         )
         oauth_updated += 1
 
@@ -1949,15 +1931,9 @@ async def rotate_mcp_user_credentials_master_key(prisma_client: PrismaClient, ne
             skipped += 1
             continue
         re_encrypted = encrypt_value_helper(plaintext, new_encryption_key=new_master_key)
-        await _user_credential_actions(prisma_client).update(
-            where={
-                "user_id_server_id": {
-                    "user_id": row.user_id,
-                    "server_id": row.server_id,
-                }
-            },
-            data={"credential_b64": re_encrypted},
-        )
+        await database_rows.McpUserCredentialsRowsRepository(
+            prisma_client
+        ).update_credential_b64_by_user_id_and_server_id(row.user_id, row.server_id, re_encrypted)
         rotated += 1
     verbose_proxy_logger.info(
         "rotate_mcp_user_credentials_master_key: rotated %d row(s), skipped %d",
@@ -2051,8 +2027,8 @@ async def delete_user_credential(
     server_id: str,
 ) -> None:
     """Delete the user's stored credential for a BYOK MCP server."""
-    await _user_credential_actions(prisma_client).delete(
-        where={"user_id_server_id": {"user_id": user_id, "server_id": server_id}}
+    await database_rows.McpUserCredentialsRowsRepository(prisma_client).delete_by_user_id_and_server_id(
+        user_id, server_id
     )
 
 
@@ -2157,9 +2133,10 @@ async def _store_refreshed_oauth_credential(
             if key not in ("connected_at", "grant_id") or key in grant
         }
     )
-    written: Final = await _user_credential_actions(prisma_client).update_many(
-        where={"user_id": row.user_id, "server_id": row.server_id, "credential_b64": row.credential_b64},
-        data={"credential_b64": encrypt_value_helper(json.dumps(refreshed))},
+    written: Final = await database_rows.McpUserCredentialsRowsRepository(
+        prisma_client
+    ).replace_credential_if_unchanged(
+        row.user_id, row.server_id, row.credential_b64, encrypt_value_helper(json.dumps(refreshed))
     )
     if written > 0:
         return True
@@ -2266,9 +2243,10 @@ async def _compare_and_invalidate_user_oauth_credential(
     if grant.get("access_token") != access_token or grant.get("refresh_token") != refresh_token:
         return False
     invalidated: Final = _OAUTH_CREDENTIAL_PAYLOAD_ADAPTER.validate_python({**grant, "access_token": ""})
-    written: Final = await _user_credential_actions(prisma_client).update_many(
-        where={"user_id": user_id, "server_id": server_id, "credential_b64": row.credential_b64},
-        data={"credential_b64": encrypt_value_helper(json.dumps(invalidated))},
+    written: Final = await database_rows.McpUserCredentialsRowsRepository(
+        prisma_client
+    ).replace_credential_if_unchanged(
+        user_id, server_id, row.credential_b64, encrypt_value_helper(json.dumps(invalidated))
     )
     return True if written > 0 else None
 
@@ -2302,9 +2280,9 @@ async def _compare_and_delete_user_oauth_credential(
         return "missing"
     if _oauth_grant_generation(grant) != grant_generation:
         return "changed"
-    deleted: Final = await _user_credential_actions(prisma_client).delete_many(
-        where={"user_id": user_id, "server_id": server_id, "credential_b64": row.credential_b64}
-    )
+    deleted: Final = await database_rows.McpUserCredentialsRowsRepository(
+        prisma_client
+    ).delete_rows_by_user_id_and_server_id_and_credential_b64(user_id, server_id, row.credential_b64)
     return "deleted" if deleted > 0 else "rewritten"
 
 
@@ -2327,12 +2305,12 @@ async def _record_oauth_scope_refusal(
     refused: Final = tuple(name for name in dict.fromkeys(scope.split() or ("",)) if name not in waiting)
     if not refused:
         return
-    written: Final = await _user_credential_actions(prisma_client).update_many(
-        where={"user_id": row.user_id, "server_id": row.server_id, "credential_b64": row.credential_b64},
-        data={
-            "credential_b64": encrypt_value_helper(json.dumps({**grant, "needs_scopes": [*waiting, *refused]})),
-            "updated_at": row.updated_at,
-        },
+    written: Final = await database_rows.McpUserCredentialsRowsRepository(prisma_client).rotate_credential_if_unchanged(
+        row.user_id,
+        row.server_id,
+        row.credential_b64,
+        encrypt_value_helper(json.dumps({**grant, "needs_scopes": [*waiting, *refused]})),
+        row.updated_at,
     )
     if written > 0:
         return
@@ -2473,9 +2451,9 @@ async def purge_user_oauth_credentials_for_server(
     oauth_rows: Final = [row for row in rows if decode_oauth_payload(row.credential_b64) is not None]
     if not oauth_rows:
         return 0
-    deleted_count: Final = await _user_credential_actions(prisma_client).delete_many(
-        where={"server_id": server_id, "user_id": {"in": [row.user_id for row in oauth_rows]}}
-    )
+    deleted_count: Final = await database_rows.McpUserCredentialsRowsRepository(
+        prisma_client
+    ).delete_rows_by_server_id_and_user_id_in(server_id, [row.user_id for row in oauth_rows])
     if invalidate_token_cache is None:
         from litellm.proxy.mcp_server.mcp_server_manager import (
             global_mcp_server_manager,

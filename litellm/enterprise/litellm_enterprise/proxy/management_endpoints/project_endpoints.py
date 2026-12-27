@@ -1269,9 +1269,9 @@ async def delete_project(
                 )
 
             # Delete the project
-            deleted_project: prisma_models.LiteLLM_ProjectTable | None = await _project_table(prisma_client).delete(
-                where={"project_id": project_id}
-            )
+            deleted_project: prisma_models.LiteLLM_ProjectTable | None = await database_rows.ProjectRowsRepository(
+                prisma_client
+            ).delete_by_project_id(project_id)
 
             await delete_cached_project_object(
                 project_id=project_id,

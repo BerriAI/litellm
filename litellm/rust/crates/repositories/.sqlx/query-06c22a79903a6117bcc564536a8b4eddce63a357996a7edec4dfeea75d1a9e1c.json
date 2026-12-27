@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_PolicyTable\" AS r\nSET \"version_status\" = $2,\n    \"production_at\" = ($3::timestamptz AT TIME ZONE 'UTC'),\n    \"updated_at\" = ($4::timestamptz AT TIME ZONE 'UTC'),\n    \"updated_by\" = $5\nWHERE r.\"policy_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'published_at', to_char(r.\"published_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'production_at', to_char(r.\"production_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'guardrails_add', COALESCE(to_jsonb(r.\"guardrails_add\"), '[]'::jsonb),\n    'guardrails_remove', COALESCE(to_jsonb(r.\"guardrails_remove\"), '[]'::jsonb),\n    'condition', r.\"condition\"::text,\n    'pipeline', r.\"pipeline\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "06c22a79903a6117bcc564536a8b4eddce63a357996a7edec4dfeea75d1a9e1c"
+}

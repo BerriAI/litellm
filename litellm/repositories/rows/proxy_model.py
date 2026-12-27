@@ -61,3 +61,18 @@ class ProxyModelRowsRepository:
 
         rows: Final = await self._repository.records_by_model_name(model_name, use_writer=use_writer)
         return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_model_id(self, model_id: str) -> "LiteLLM_ProxyModelTable | None":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import (
+            publish_config_change_for_object_type,
+            written_model_ids,
+        )
+
+        stored: Final = await self._repository.delete_by_model_id(model_id)
+        result: Final = rust_database.decode(LiteLLM_ProxyModelTable, stored)
+        await publish_config_change_for_object_type(
+            "litellm_proxymodeltable", written_model_ids("litellm_proxymodeltable", "delete", result)
+        )
+        return result

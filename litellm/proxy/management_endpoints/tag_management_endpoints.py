@@ -804,7 +804,7 @@ async def delete_tag(
             raise HTTPException(status_code=404, detail=f"Tag {data.name} not found")
 
         # Delete tag from database
-        await _table(TagRepository(prisma_client)).delete(where={"tag_name": data.name})
+        await database_rows.TagRowsRepository(prisma_client).delete_by_tag_name(data.name)
 
         await _evict_tag_cache_keys((AuthObject.tag(data.name).key, AuthObject.tag_registry().key))
 

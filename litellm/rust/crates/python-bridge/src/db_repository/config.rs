@@ -102,4 +102,225 @@ impl RustConfigRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (param_name, param_value))]
+    fn upsert_setting<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        param_value: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_setting(&param_name, param_value.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, last_run_at, param_value, new_last_run_at))]
+    fn claim_reload_if_unchanged<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+        param_value: Option<String>,
+        new_last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .claim_reload_if_unchanged(
+                        &param_name,
+                        last_run_at,
+                        param_value.as_deref(),
+                        new_last_run_at,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, param_value))]
+    fn update_rows_param_value_by_param_name<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        param_value: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_param_value_by_param_name(&param_name, param_value.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, last_run_at, reload_revision, new_reload_revision))]
+    fn advance_reload_revision<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+        reload_revision: i64,
+        new_reload_revision: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .advance_reload_revision(
+                        &param_name,
+                        last_run_at,
+                        reload_revision,
+                        new_reload_revision,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, last_run_at))]
+    fn update_rows_last_run_at_by_param_name<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_last_run_at_by_param_name(&param_name, last_run_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, param_value))]
+    fn update_param_value_by_param_name<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        param_value: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_param_value_by_param_name(&param_name, param_value.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, param_value))]
+    fn insert_if_absent<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        param_value: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_if_absent(&param_name, param_value.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (param_name, param_value, new_param_value))]
+    fn upsert_setting_with_replacement<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+        param_value: Option<String>,
+        new_param_value: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let param_value = param_value
+            .map(|s| super::json_document("param_value", s))
+            .transpose()?;
+        let new_param_value = new_param_value
+            .map(|s| super::json_document("new_param_value", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_setting_with_replacement(
+                        &param_name,
+                        param_value.as_deref(),
+                        new_param_value.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn delete_by_param_name<'py>(
+        &self,
+        py: Python<'py>,
+        param_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_param_name(&param_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

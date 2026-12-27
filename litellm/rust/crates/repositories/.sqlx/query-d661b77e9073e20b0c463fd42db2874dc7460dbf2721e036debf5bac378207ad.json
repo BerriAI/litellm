@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ClaudeCodePluginTable\" AS r\nSET \"manifest_json\" = $3,\n    \"updated_at\" = ($4::timestamptz AT TIME ZONE 'UTC')\nWHERE r.\"id\" = $1\n  AND r.\"updated_at\" IS NOT DISTINCT FROM ($2::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d661b77e9073e20b0c463fd42db2874dc7460dbf2721e036debf5bac378207ad"
+}

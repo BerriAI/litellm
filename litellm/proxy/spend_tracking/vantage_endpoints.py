@@ -19,7 +19,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.proxy.vantage_endpoints import (
     VantageDryRunRequest,
     VantageExportRequest,
@@ -66,15 +65,8 @@ async def _set_vantage_settings(api_key: str, integration_token: str, base_url: 
         "base_url": base_url,
     }
 
-    await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": VANTAGE_SETTINGS_PARAM_NAME},
-        data={
-            "create": {
-                "param_name": VANTAGE_SETTINGS_PARAM_NAME,
-                "param_value": json.dumps(vantage_settings),
-            },
-            "update": {"param_value": json.dumps(vantage_settings)},
-        },
+    await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+        VANTAGE_SETTINGS_PARAM_NAME, json.dumps(vantage_settings), json.dumps(vantage_settings)
     )
 
 
@@ -544,7 +536,7 @@ async def delete_vantage_settings(
                 detail={"error": "Vantage settings not found"},
             )
 
-        await ConfigRepository(prisma_client).table.delete(where={"param_name": VANTAGE_SETTINGS_PARAM_NAME})
+        await database_rows.ConfigRowsRepository(prisma_client).delete_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
 
         # Deregister in-memory VantageLogger so the scheduler stops firing
         from litellm.integrations.vantage.vantage_logger import VantageLogger

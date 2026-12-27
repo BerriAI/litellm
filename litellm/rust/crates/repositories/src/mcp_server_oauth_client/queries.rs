@@ -32,6 +32,48 @@ pub(super) async fn records_by_server_id_in(
     .await?)
 }
 
+pub(super) async fn insert_if_absent(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    credentials: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server_oauth_client/queries/insert_if_absent.sql",
+        server_id,
+        credentials.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_credentials_by_server_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    credentials: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server_oauth_client/queries/update_credentials_by_server_id.sql",
+        server_id,
+        credentials.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_server_id_and_credentials(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    credentials: Option<&serde_json::value::RawValue>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server_oauth_client/queries/upsert_server_id_and_credentials.sql",
+        server_id,
+        credentials.map(sqlx::types::Json) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

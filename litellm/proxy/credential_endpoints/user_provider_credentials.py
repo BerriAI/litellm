@@ -122,17 +122,8 @@ async def upsert_user_provider_credential(
     provider: str,
     payload: GithubCopilotUserConnectionPayload | ClaudeCodeIdentity,
 ) -> None:
-    await _table(prisma_client).upsert(
-        where={"user_id_credential_name": {"user_id": user_id, "credential_name": credential_name}},
-        data={
-            "create": {
-                "user_id": user_id,
-                "credential_name": credential_name,
-                "provider": provider,
-                "credential_b64": _encode(payload),
-            },
-            "update": {"credential_b64": _encode(payload), "provider": provider},
-        },
+    await database_rows.UserProviderCredentialsRowsRepository(prisma_client).upsert_user_credential(
+        user_id, credential_name, provider, _encode(payload), _encode(payload)
     )
 
 
@@ -151,9 +142,9 @@ async def get_user_provider_credential(
 
 async def delete_claude_code_identity(prisma_client: "PrismaClient", user_id: str, credential_name: str) -> None:
     """Remove only a database-backed identity, never a cached Copilot login."""
-    await _table(prisma_client).delete_many(
-        where={"user_id": user_id, "credential_name": credential_name, "provider": "anthropic"}
-    )
+    await database_rows.UserProviderCredentialsRowsRepository(
+        prisma_client
+    ).delete_rows_by_user_id_and_credential_name_and_provider(user_id, credential_name, "anthropic")
 
 
 async def delete_user_provider_credential(
@@ -162,7 +153,9 @@ async def delete_user_provider_credential(
     credential_name: str,
 ) -> GithubCopilotUserConnectionPayload | None:
     existing: Final = await get_user_provider_credential(prisma_client, user_id, credential_name)
-    await _table(prisma_client).delete_many(where={"user_id": user_id, "credential_name": credential_name})
+    await database_rows.UserProviderCredentialsRowsRepository(prisma_client).delete_rows_by_user_id_and_credential_name(
+        user_id, credential_name
+    )
     return existing
 
 
@@ -176,7 +169,9 @@ async def delete_user_provider_credentials_for_credential(
         credential_name, use_writer=True
     )
     user_ids: Final = tuple(dict.fromkeys(row.user_id for row in rows))
-    await _table(prisma_client).delete_many(where={"credential_name": credential_name})
+    await database_rows.UserProviderCredentialsRowsRepository(prisma_client).delete_rows_by_credential_name(
+        credential_name
+    )
     return user_ids
 
 

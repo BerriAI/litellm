@@ -254,7 +254,6 @@ from litellm.repositories.budget_limits_repository import (
 )
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.config_repository import ConfigParam, ConfigRepository
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -406,19 +405,6 @@ class _KeyUpdateTx(BudgetLimitsTransaction, Protocol):
     ) -> "TableActions[prisma_models.LiteLLM_DeprecatedVerificationToken]": ...
 
 
-class _ConfigTableActions(Protocol):
-    """Config table surface this module needs; the shared repository seam exposes no ``update``."""
-
-    async def find_many(self) -> Sequence[ConfigParam]: ...
-
-    async def update(
-        self,
-        *,
-        where: Mapping[str, object],
-        data: Mapping[str, object],
-    ) -> ConfigParam | None: ...
-
-
 def _prisma_table(
     repository: BaseRepository[_RepositoryModelT],
 ) -> TableActions[_RepositoryModelT]:
@@ -456,12 +442,6 @@ def _deleted_verification_token_table(
 
 def _model_reencrypt_transaction(prisma_client: PrismaClient) -> _ModelReencryptTransaction:
     return prisma_client.db.tx(timeout=timedelta(minutes=2))
-
-
-def _config_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> _ConfigTableActions:
-    return cast(  # cast-ok: ConfigRepository.table hides the write actions this module needs on that same object
-        "_ConfigTableActions", ConfigRepository(prisma_client, use_writer=use_writer).table
-    )
 
 
 class _CustomKeyHooksModule(Protocol):
@@ -2206,11 +2186,11 @@ async def _common_key_generation_helper(
     except (KeyProjectBindingError, KeyPersistenceError, KeyAliasConflictError):
         if prisma_client is not None:
             if created_object_permission_id is not None:
-                await ObjectPermissionRepository(prisma_client).table.delete(
-                    where={"object_permission_id": created_object_permission_id}
+                await database_rows.ObjectPermissionRowsRepository(prisma_client).delete_by_object_permission_id(
+                    created_object_permission_id
                 )
             if created_budget_id is not None:
-                await BudgetRepository(prisma_client).table.delete(where={"budget_id": created_budget_id})
+                await database_rows.BudgetRowsRepository(prisma_client).delete_by_budget_id(created_budget_id)
         raise
 
     response["soft_budget"] = data.soft_budget  # include the user-input soft budget in the response
@@ -7052,9 +7032,8 @@ async def reencrypt_credentials_for_aes_migration(
             )
 
             if encrypted_env_vars:
-                await _config_table(prisma_client).update(
-                    where={"param_name": "environment_variables"},
-                    data={"param_value": prisma.Json({**environment_variables_dict, **encrypted_env_vars})},
+                await database_rows.ConfigRowsRepository(prisma_client).update_param_value_by_param_name(
+                    "environment_variables", json.dumps({**environment_variables_dict, **encrypted_env_vars})
                 )
 
     try:
@@ -8071,9 +8050,8 @@ async def reset_key_spend_fn(
             user_api_key_cache=user_api_key_cache,
         )
 
-        updated_key: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).update(
-            where={"token": hashed_api_key},
-            data={"spend": reset_to},
+        updated_key: Final = await database_rows.KeyLookupRowsRepository(prisma_client).update_spend_by_token(
+            hashed_api_key, reset_to
         )
 
         if updated_key is None:

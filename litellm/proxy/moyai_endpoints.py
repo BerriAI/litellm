@@ -33,8 +33,6 @@ from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET
 from litellm.repositories import rows as database_rows
-from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.table_repositories import UISettingsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -190,16 +188,10 @@ async def moyai_connect_start(
 
 
 async def _claim_connect_nonce(prisma_client: "PrismaClient", nonce: str, exp: int) -> None:
-    from prisma.errors import UniqueViolationError
-
-    try:
-        await ConfigRepository(prisma_client, use_writer=True).table.create(
-            data={
-                "param_name": f"{_MOYAI_NONCE_CONFIG_PREFIX}{nonce}",
-                "param_value": json.dumps({"exp": exp}),
-            }
-        )
-    except UniqueViolationError:
+    created: Final = await database_rows.ConfigRowsRepository(prisma_client).insert_if_absent(
+        f"{_MOYAI_NONCE_CONFIG_PREFIX}{nonce}", json.dumps({"exp": exp})
+    )
+    if created is None:
         raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
 
 
@@ -229,12 +221,8 @@ async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> N
     )
 
     ui_settings: Final = {**existing, "moyai_url": moyai_url}
-    await UISettingsRepository(prisma_client).table.upsert(
-        where={"id": "ui_settings"},
-        data={
-            "create": {"id": "ui_settings", "ui_settings": json.dumps(ui_settings)},
-            "update": {"ui_settings": json.dumps(ui_settings)},
-        },
+    await database_rows.UiSettingsRowsRepository(prisma_client).upsert_id_and_ui_settings_with_replacement(
+        "ui_settings", json.dumps(ui_settings), json.dumps(ui_settings)
     )
     await ui_settings_cache.async_set_cache(key=UI_SETTINGS_CACHE_KEY, value=ui_settings, ttl=UI_SETTINGS_CACHE_TTL)
 

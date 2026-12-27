@@ -66,9 +66,12 @@ class _Table:
     methods: Mapping[str, _Read]
 
     def __getattr__(self, name: str) -> Callable[..., Awaitable[object]]:
-        if name not in self.methods:
+        from tests.unit.row_changes import WRITES
+
+        action: Final = self.methods.get(name) or WRITES.get((self.table, name))
+        if action is None:
             raise AttributeError(name)
-        return partial(self.methods[name].answer, self.client, self.table)
+        return partial(action.answer, self.client, self.table)
 
 
 _STORES: Final = MappingProxyType(

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ManagedFileTable\" AS r\nWHERE r.\"unified_file_id\" = ANY($1::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5776e146effe6874a7eb67bf3ee01144708174b8c4cd5979ae8cef7a93b7f376"
+}

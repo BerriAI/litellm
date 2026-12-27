@@ -41,3 +41,9 @@ class ProjectRowsRepository:
 
         rows: Final = await self._repository.records_by_team_id(team_id, use_writer=use_writer)
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_project_id(self, project_id: str) -> "LiteLLM_ProjectTable | None":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.delete_by_project_id(project_id)
+        return rust_database.decode(LiteLLM_ProjectTable, stored)

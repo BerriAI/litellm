@@ -516,7 +516,7 @@ class PolicyRegistry:
             policy_name: Final = policy.policy_name
 
             # Delete from DB
-            await _policy_table(prisma_client).delete(where={"policy_id": policy_id})
+            await database_rows.PolicyRowsRepository(prisma_client).delete_by_policy_id(policy_id)
 
             result: Final[dict[str, str]] = {"message": f"Policy {policy_id} deleted successfully"}
 
@@ -807,9 +807,8 @@ class PolicyRegistry:
 
             now: Final = datetime.now(timezone.utc)
             # Set is_latest=False on all existing versions for this policy_name
-            await _policy_table(prisma_client).update_many(
-                where={"policy_name": policy_name},
-                data={"is_latest": False},
+            await database_rows.PolicyRowsRepository(prisma_client).update_rows_is_latest_by_policy_name(
+                policy_name, False
             )
 
             data: Final[dict[str, object]] = {
@@ -882,14 +881,8 @@ class PolicyRegistry:
             if new_status == "published":
                 if current != "draft":
                     raise Exception(f"Only draft versions can be published. Current status: '{current}'.")
-                updated = await _policy_table(prisma_client).update(
-                    where={"policy_id": policy_id},
-                    data={
-                        "version_status": "published",
-                        "published_at": now,
-                        "updated_at": now,
-                        "updated_by": updated_by,
-                    },
+                updated = await database_rows.PolicyRowsRepository(prisma_client).publish_version(
+                    policy_id, "published", now, now, updated_by
                 )
                 return _row_to_policy_db_response(updated)
 
@@ -903,27 +896,13 @@ class PolicyRegistry:
                 raise Exception("Cannot promote draft directly to production. Publish the version first.")
 
             # Demote current production to published
-            await _policy_table(prisma_client).update_many(
-                where={
-                    "policy_name": policy_name,
-                    "version_status": "production",
-                },
-                data={
-                    "version_status": "published",
-                    "updated_at": now,
-                    "updated_by": updated_by,
-                },
+            await database_rows.PolicyRowsRepository(prisma_client).retire_versions(
+                policy_name, "production", "published", now, updated_by
             )
 
             # Promote this version to production
-            updated = await _policy_table(prisma_client).update(
-                where={"policy_id": policy_id},
-                data={
-                    "version_status": "production",
-                    "production_at": now,
-                    "updated_at": now,
-                    "updated_by": updated_by,
-                },
+            updated = await database_rows.PolicyRowsRepository(prisma_client).promote_version(
+                policy_id, "production", now, now, updated_by
             )
 
             # Update in-memory registry: remove old production (by name), add this one
@@ -1017,7 +996,7 @@ class PolicyRegistry:
             Dict with "message" and optional "warning" if a config-defined policy took over.
         """
         try:
-            await _policy_table(prisma_client).delete_many(where={"policy_name": policy_name})
+            await database_rows.PolicyRowsRepository(prisma_client).delete_rows_by_policy_name(policy_name)
             self.remove_policy(policy_name)
             message: Final = f"All versions of policy '{policy_name}' deleted successfully"
             if self.get_source(policy_name) == "config":

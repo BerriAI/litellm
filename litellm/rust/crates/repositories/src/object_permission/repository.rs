@@ -116,4 +116,54 @@ impl ObjectPermissionRepository {
             })
             .await
     }
+
+    pub async fn update_blocked_tools_by_object_permission_id(
+        &self,
+        object_permission_id: &str,
+        blocked_tools: &[String],
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_blocked_tools_by_object_permission_id(
+                            db,
+                            object_permission_id,
+                            blocked_tools,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_by_object_permission_id(
+        &self,
+        object_permission_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::delete_by_object_permission_id(db, object_permission_id).await
+                    },
+                )
+            })
+            .await
+    }
 }

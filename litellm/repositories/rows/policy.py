@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -63,3 +64,92 @@ class PolicyRowsRepository:
             list(version_status_in), use_writer=use_writer
         )
         return [LiteLLM_PolicyTable.model_validate_json(row) for row in rows]
+
+    async def update_rows_is_latest_by_policy_name(self, policy_name: str, is_latest: bool) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.update_rows_is_latest_by_policy_name(policy_name, is_latest)
+        result: Final = stored
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result
+
+    async def delete_rows_by_policy_name(self, policy_name: str) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_rows_by_policy_name(policy_name)
+        result: Final = stored
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result
+
+    async def delete_by_policy_id(self, policy_id: str) -> "LiteLLM_PolicyTable | None":
+        from prisma.models import LiteLLM_PolicyTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.delete_by_policy_id(policy_id)
+        result: Final = rust_database.decode(LiteLLM_PolicyTable, stored)
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result
+
+    async def publish_version(
+        self,
+        policy_id: str,
+        version_status: str,
+        published_at: datetime | None,
+        updated_at: datetime,
+        updated_by: str | None,
+    ) -> "LiteLLM_PolicyTable | None":
+        from prisma.models import LiteLLM_PolicyTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.publish_version(
+            policy_id,
+            version_status,
+            rust_database.utc(published_at) if published_at is not None else None,
+            rust_database.utc(updated_at),
+            updated_by,
+        )
+        result: Final = rust_database.decode(LiteLLM_PolicyTable, stored)
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result
+
+    async def retire_versions(
+        self,
+        policy_name: str,
+        version_status: str,
+        new_version_status: str,
+        updated_at: datetime,
+        updated_by: str | None,
+    ) -> int:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.retire_versions(
+            policy_name, version_status, new_version_status, rust_database.utc(updated_at), updated_by
+        )
+        result: Final = stored
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result
+
+    async def promote_version(
+        self,
+        policy_id: str,
+        version_status: str,
+        production_at: datetime | None,
+        updated_at: datetime,
+        updated_by: str | None,
+    ) -> "LiteLLM_PolicyTable | None":
+        from prisma.models import LiteLLM_PolicyTable
+
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.promote_version(
+            policy_id,
+            version_status,
+            rust_database.utc(production_at) if production_at is not None else None,
+            rust_database.utc(updated_at),
+            updated_by,
+        )
+        result: Final = rust_database.decode(LiteLLM_PolicyTable, stored)
+        await publish_config_change_for_object_type("litellm_policytable")
+        return result

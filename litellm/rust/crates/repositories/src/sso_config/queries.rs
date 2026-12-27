@@ -9,6 +9,36 @@ pub(super) async fn record_by_id(
     )
 }
 
+pub(super) async fn update_sso_settings_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    sso_settings: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/sso_config/queries/update_sso_settings_by_id.sql",
+        id_value,
+        sqlx::types::Json(sso_settings) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_id_and_sso_settings_with_replacement(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    sso_settings: &serde_json::value::RawValue,
+    new_sso_settings: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/sso_config/queries/upsert_id_and_sso_settings_with_replacement.sql",
+        id_value,
+        sqlx::types::Json(sso_settings) as _,
+        sqlx::types::Json(new_sso_settings) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

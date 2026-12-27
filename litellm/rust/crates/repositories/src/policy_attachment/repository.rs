@@ -48,4 +48,24 @@ impl PolicyAttachmentRepository {
             })
             .await
     }
+
+    pub async fn delete_by_attachment_id(
+        &self,
+        attachment_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_PolicyAttachmentTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_attachment_id(db, attachment_id).await,
+                )
+            })
+            .await
+    }
 }

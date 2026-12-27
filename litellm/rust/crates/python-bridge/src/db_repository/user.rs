@@ -535,6 +535,94 @@ impl RustUserRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (user_id, password))]
+    fn update_password_by_user_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        password: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_password_by_user_id(&user_id, password.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_rows_metadata_by_user_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        metadata: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let metadata = super::json_document("metadata", metadata)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_metadata_by_user_id(&user_id, &metadata)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, user_role))]
+    fn update_user_role_by_user_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        user_role: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_user_role_by_user_id(&user_id, user_role.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, budget_reset_at, spend))]
+    fn update_rows_budget_reset_at_and_spend_by_user_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        budget_reset_at: Option<chrono::DateTime<chrono::Utc>>,
+        spend: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_budget_reset_at_and_spend_by_user_id(
+                        &user_id,
+                        budget_reset_at,
+                        spend,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }
 
 fn json_argument(name: &str, text: Option<&str>) -> PyResult<Option<serde_json::Value>> {

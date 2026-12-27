@@ -574,6 +574,101 @@ impl UserRepository {
             })
             .await
     }
+
+    pub async fn update_password_by_user_id(
+        &self,
+        user_id: &str,
+        password: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_password_by_user_id(db, user_id, password).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_metadata_by_user_id(
+        &self,
+        user_id: &str,
+        metadata: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_metadata_by_user_id(db, user_id, metadata).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_user_role_by_user_id(
+        &self,
+        user_id: &str,
+        user_role: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_user_role_by_user_id(db, user_id, user_role).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_budget_reset_at_and_spend_by_user_id(
+        &self,
+        user_id: &str,
+        budget_reset_at: Option<chrono::DateTime<chrono::Utc>>,
+        spend: f64,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_budget_reset_at_and_spend_by_user_id(
+                            db,
+                            user_id,
+                            budget_reset_at,
+                            spend,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

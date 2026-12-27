@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ConfigOverrides\" AS r (\"config_type\", \"config_value\", \"updated_at\")\nVALUES ($1, $2, (now() AT TIME ZONE 'UTC'))\nON CONFLICT (\"config_type\") DO UPDATE\nSET \"config_value\" = EXCLUDED.\"config_value\",\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'config_value', r.\"config_value\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8eb695a85bd4fcb8726f3acff39e4e50538f4717a247992265e54d5377fa7c6c"
+}

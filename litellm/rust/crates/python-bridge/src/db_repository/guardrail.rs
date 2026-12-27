@@ -121,4 +121,48 @@ impl RustGuardrailRepository {
             })?,
         )
     }
+
+    fn delete_by_guardrail_id<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_guardrail_id(&guardrail_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_rows_litellm_params_by_guardrail_id_and_updated_at<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        litellm_params: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let litellm_params = super::json_document("litellm_params", litellm_params)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_litellm_params_by_guardrail_id_and_updated_at(
+                        &guardrail_id,
+                        updated_at,
+                        &litellm_params,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

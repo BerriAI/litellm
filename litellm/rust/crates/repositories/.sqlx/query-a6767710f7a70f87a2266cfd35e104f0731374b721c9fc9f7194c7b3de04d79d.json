@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\" AS r\nSET \"metadata\" = $2,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"user_id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a6767710f7a70f87a2266cfd35e104f0731374b721c9fc9f7194c7b3de04d79d"
+}

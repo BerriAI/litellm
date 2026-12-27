@@ -37,4 +37,43 @@ impl RustConfigOverridesRepository {
             })?,
         )
     }
+
+    fn upsert_config_type_and_config_value<'py>(
+        &self,
+        py: Python<'py>,
+        config_type: String,
+        config_value: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let config_value = super::json_document("config_value", config_value)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_config_type_and_config_value(&config_type, &config_value)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn delete_by_config_type<'py>(
+        &self,
+        py: Python<'py>,
+        config_type: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_config_type(&config_type)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

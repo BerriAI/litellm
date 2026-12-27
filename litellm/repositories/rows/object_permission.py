@@ -35,3 +35,19 @@ class ObjectPermissionRowsRepository:
             blocked_tools_has, use_writer=use_writer
         )
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in rows]
+
+    async def update_blocked_tools_by_object_permission_id(
+        self, object_permission_id: str, blocked_tools: Sequence[str]
+    ) -> "LiteLLM_ObjectPermissionTable | None":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.update_blocked_tools_by_object_permission_id(
+            object_permission_id, list(blocked_tools)
+        )
+        return rust_database.decode(LiteLLM_ObjectPermissionTable, stored)
+
+    async def delete_by_object_permission_id(self, object_permission_id: str) -> "LiteLLM_ObjectPermissionTable | None":
+        from prisma.models import LiteLLM_ObjectPermissionTable
+
+        stored: Final = await self._repository.delete_by_object_permission_id(object_permission_id)
+        return rust_database.decode(LiteLLM_ObjectPermissionTable, stored)

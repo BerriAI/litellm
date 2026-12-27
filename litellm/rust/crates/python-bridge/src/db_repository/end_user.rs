@@ -175,4 +175,43 @@ impl RustEndUserRepository {
             })?,
         )
     }
+
+    fn upsert_user_id_and_blocked<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        blocked: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_user_id_and_blocked(&user_id, blocked)
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn delete_rows_by_user_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        user_id_in: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_in(&user_id_in)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

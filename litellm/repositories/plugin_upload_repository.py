@@ -122,12 +122,13 @@ class PluginUploadRepository:
 
     async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
         """False when the skill was published again after the snapshot was read"""
-        updated: Final = await self._plugins.update_many(
-            where={"id": snapshot.id, "updated_at": snapshot.updated_at},
-            data={
-                "manifest_json": json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
-                "updated_at": datetime.now(timezone.utc),
-            },
+        updated: Final = await database_rows.ClaudeCodePluginRowsRepository(
+            self._prisma_client
+        ).update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+            snapshot.id,
+            snapshot.updated_at,
+            json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
+            datetime.now(timezone.utc),
         )
         return updated == 1
 

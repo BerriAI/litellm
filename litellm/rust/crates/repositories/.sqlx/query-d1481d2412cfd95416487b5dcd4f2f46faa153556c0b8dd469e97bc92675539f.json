@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\" AS r\nSET \"batch_processed\" = $3,\n    \"status\" = $4,\n    \"file_object\" = $5,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"id\" = $1\n  AND r.\"batch_processed\" = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool",
+        "Bool",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d1481d2412cfd95416487b5dcd4f2f46faa153556c0b8dd469e97bc92675539f"
+}

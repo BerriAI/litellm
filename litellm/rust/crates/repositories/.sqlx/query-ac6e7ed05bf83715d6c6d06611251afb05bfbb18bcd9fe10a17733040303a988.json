@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ObjectPermissionTable\" AS r\nSET \"blocked_tools\" = $2\nWHERE r.\"object_permission_id\" = $1\nRETURNING (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(\n    'mcp_servers', COALESCE(to_jsonb(r.\"mcp_servers\"), '[]'::jsonb),\n    'mcp_access_groups', COALESCE(to_jsonb(r.\"mcp_access_groups\"), '[]'::jsonb),\n    'mcp_tool_permissions', r.\"mcp_tool_permissions\"::text,\n    'vector_stores', COALESCE(to_jsonb(r.\"vector_stores\"), '[]'::jsonb),\n    'agents', COALESCE(to_jsonb(r.\"agents\"), '[]'::jsonb),\n    'agent_access_groups', COALESCE(to_jsonb(r.\"agent_access_groups\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'blocked_tools', COALESCE(to_jsonb(r.\"blocked_tools\"), '[]'::jsonb),\n    'mcp_toolsets', COALESCE(to_jsonb(r.\"mcp_toolsets\"), '[]'::jsonb),\n    'search_tools', COALESCE(to_jsonb(r.\"search_tools\"), '[]'::jsonb),\n    'skills', COALESCE(to_jsonb(r.\"skills\"), '[]'::jsonb),\n    'apps', COALESCE(to_jsonb(r.\"apps\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ac6e7ed05bf83715d6c6d06611251afb05bfbb18bcd9fe10a17733040303a988"
+}

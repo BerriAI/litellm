@@ -674,9 +674,8 @@ async def _persist_cli_sso_user_metadata(
             existing_metadata=existing_metadata,
             attribution_metadata=attribution_metadata,
         )
-        await _user_meta_db(UserRepository(prisma_client)).update_many(
-            where={"user_id": user_id},
-            data={"metadata": json.dumps(merged_metadata)},
+        await database_rows.UserRowsRepository(prisma_client).update_rows_metadata_by_user_id(
+            user_id, json.dumps(merged_metadata)
         )
         verbose_proxy_logger.info(
             "Persisted CLI SSO attribution metadata for user %s: %s",
@@ -2517,9 +2516,8 @@ async def _sync_user_role_from_jwt_role_map(
 
     # Update existing DB record if role differs
     if user_info is not None and user_info.user_role != mapped_role.value:
-        await _user_meta_db(UserRepository(prisma_client)).update(
-            where={"user_id": user_info.user_id},
-            data={"user_role": mapped_role.value},
+        await database_rows.UserRowsRepository(prisma_client).update_user_role_by_user_id(
+            user_info.user_id, mapped_role.value
         )
         user_info.user_role = mapped_role.value
         if user_info.user_id is not None:
@@ -2574,9 +2572,8 @@ async def check_and_update_if_proxy_admin_id(user_role: str, user_id: str, prism
             return user_role
 
         if prisma_client:
-            await _user_meta_db(UserRepository(prisma_client)).update(
-                where={"user_id": user_id},
-                data={"user_role": LitellmUserRoles.PROXY_ADMIN.value},
+            await database_rows.UserRowsRepository(prisma_client).update_user_role_by_user_id(
+                user_id, LitellmUserRoles.PROXY_ADMIN.value
             )
 
         user_role = LitellmUserRoles.PROXY_ADMIN.value

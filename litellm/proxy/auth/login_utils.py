@@ -47,6 +47,7 @@ from litellm.proxy.utils import (
     run_off_loop_if_fips,
     verify_password,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.proxy.ui_sso import ReturnedUITokenObject
@@ -127,9 +128,8 @@ async def _rehash_password_if_needed(user_id: str, password: str, stored: str) -
     from litellm.proxy.proxy_server import prisma_client
 
     if prisma_client is not None:
-        await UserRepository(prisma_client).table.update(
-            where={"user_id": user_id},
-            data={"password": hash_password(password)},
+        await database_rows.UserRowsRepository(prisma_client).update_password_by_user_id(
+            user_id, hash_password(password)
         )
 
 

@@ -53,4 +53,30 @@ impl RustUiSettingsRepository {
             })?,
         )
     }
+
+    fn upsert_id_and_ui_settings_with_replacement<'py>(
+        &self,
+        py: Python<'py>,
+        id_value: String,
+        ui_settings: String,
+        new_ui_settings: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let ui_settings = super::json_document("ui_settings", ui_settings)?;
+        let new_ui_settings = super::json_document("new_ui_settings", new_ui_settings)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_id_and_ui_settings_with_replacement(
+                        &id_value,
+                        &ui_settings,
+                        &new_ui_settings,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

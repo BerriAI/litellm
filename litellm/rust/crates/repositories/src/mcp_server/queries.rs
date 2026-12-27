@@ -97,6 +97,39 @@ pub(super) async fn first_record_by_auth_type(
     .await?)
 }
 
+pub(super) async fn assign_missing_oauth_flow(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id_in: &[String],
+    oauth2_flow: Option<&str>,
+    updated_by: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/mcp_server/queries/assign_missing_oauth_flow.sql",
+        server_id_in,
+        oauth2_flow,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn set_issuer(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+    issuer: Option<&str>,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/set_issuer.sql",
+        server_id,
+        issuer,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

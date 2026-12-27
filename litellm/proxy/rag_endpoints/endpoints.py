@@ -80,7 +80,6 @@ from litellm.rag.ingestion.vertex_ai_ingestion import DEFAULT_VERTEX_RAG_LOCATIO
 from litellm.rag.main import get_ingestion_class
 from litellm.rag.rag_query import RAGQuery
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import ManagedVectorStoresRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.rag import RAGIngestResponse
@@ -680,10 +679,9 @@ async def _save_vector_store_to_db_from_rag_ingest(
             # Update the vector store
             from litellm.proxy.utils import safe_dumps
 
-            await ManagedVectorStoresRepository(prisma_client).table.update(
-                where={"vector_store_id": vector_store_id},
-                data={"vector_store_metadata": safe_dumps(existing_metadata)},
-            )
+            await database_rows.ManagedVectorStoresRowsRepository(
+                prisma_client
+            ).update_vector_store_metadata_by_vector_store_id(vector_store_id, safe_dumps(existing_metadata))
 
             verbose_proxy_logger.info(
                 "Added file %s to vector store %s metadata",

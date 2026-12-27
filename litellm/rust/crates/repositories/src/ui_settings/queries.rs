@@ -28,6 +28,22 @@ pub(super) async fn record_by_id(
     )
 }
 
+pub(super) async fn upsert_id_and_ui_settings_with_replacement(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    ui_settings: &serde_json::value::RawValue,
+    new_ui_settings: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/ui_settings/queries/upsert_id_and_ui_settings_with_replacement.sql",
+        id_value,
+        sqlx::types::Json(ui_settings) as _,
+        sqlx::types::Json(new_ui_settings) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

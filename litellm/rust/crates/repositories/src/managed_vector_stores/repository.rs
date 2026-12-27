@@ -114,4 +114,52 @@ impl ManagedVectorStoresRepository {
             })
             .await
     }
+
+    pub async fn update_vector_store_metadata_by_vector_store_id(
+        &self,
+        vector_store_id: &str,
+        vector_store_metadata: Option<&serde_json::value::RawValue>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedVectorStoresTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_vector_store_metadata_by_vector_store_id(
+                            db,
+                            vector_store_id,
+                            vector_store_metadata,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_by_vector_store_id(
+        &self,
+        vector_store_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_ManagedVectorStoresTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_vector_store_id(db, vector_store_id).await,
+                )
+            })
+            .await
+    }
 }

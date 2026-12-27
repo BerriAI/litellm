@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_MCPServerTable\" AS r\nSET \"oauth2_flow\" = $2,\n    \"updated_by\" = $3,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"server_id\" = ANY($1::text[])\n  AND r.\"oauth2_flow\" IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b29fe9525b6d9825270ee7745e21cc1273e5c7457c5db2b6d2b55b6330a2cd5"
+}

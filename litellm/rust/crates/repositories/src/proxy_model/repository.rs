@@ -235,4 +235,24 @@ impl ProxyModelRepository {
             })
             .await
     }
+
+    pub async fn delete_by_model_id(
+        &self,
+        model_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_model_id(db, model_id).await,
+                )
+            })
+            .await
+    }
 }

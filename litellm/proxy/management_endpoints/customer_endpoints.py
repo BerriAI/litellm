@@ -195,13 +195,7 @@ async def block_user(data: BlockUsers):
         records: Final[list[PrismaEndUserRow]] = []
         if prisma_client is not None:
             for id in data.user_ids:
-                record = await _typed_table(EndUserRepository(prisma_client)).upsert(
-                    where={"user_id": id},
-                    data={
-                        "create": {"user_id": id, "blocked": True},
-                        "update": {"blocked": True},
-                    },
-                )
+                record = await database_rows.EndUserRowsRepository(prisma_client).upsert_user_id_and_blocked(id, True)
                 records.append(record)
             await _evict_end_user_cache_keys(_end_user_cache_keys(data.user_ids))
         else:
@@ -867,8 +861,8 @@ async def delete_end_user(
                 )
 
             # All users exist, proceed with deletion
-            response: Final = await _typed_table(EndUserRepository(prisma_client)).delete_many(
-                where={"user_id": {"in": data.user_ids}}
+            response: Final = await database_rows.EndUserRowsRepository(prisma_client).delete_rows_by_user_id_in(
+                data.user_ids
             )
             verbose_proxy_logger.debug("received response from updating prisma client. response=%s", response)
 

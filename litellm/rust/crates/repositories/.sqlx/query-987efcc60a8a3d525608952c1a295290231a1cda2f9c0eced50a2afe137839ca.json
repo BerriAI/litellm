@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamMembership\" AS r\nSET \"budget_id\" = $2\nWHERE r.\"team_id\" = $1\n  AND r.\"budget_id\" IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "987efcc60a8a3d525608952c1a295290231a1cda2f9c0eced50a2afe137839ca"
+}

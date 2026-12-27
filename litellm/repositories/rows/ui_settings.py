@@ -28,3 +28,15 @@ class UiSettingsRowsRepository:
 
         row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(UiSettingsRow, row)
+
+    async def upsert_id_and_ui_settings_with_replacement(
+        self, id_value: str, ui_settings: str, new_ui_settings: str
+    ) -> UiSettingsRow:
+        from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
+
+        stored: Final = await self._repository.upsert_id_and_ui_settings_with_replacement(
+            id_value, ui_settings, new_ui_settings
+        )
+        result: Final = UiSettingsRow.model_validate_json(stored)
+        await publish_config_change_for_object_type("litellm_uisettings")
+        return result

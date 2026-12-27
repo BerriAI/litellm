@@ -308,7 +308,7 @@ async def delete_jwt_key_mapping(
         if old_mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
 
-        await _mapping_table(prisma_client).delete(where={"id": data.id})
+        await database_rows.JwtKeyMappingRowsRepository(prisma_client).delete_by_id(data.id)
 
         # Evict only after the row is gone, else a concurrent request can
         # re-cache the deleted mapping and keep it authorized until TTL.

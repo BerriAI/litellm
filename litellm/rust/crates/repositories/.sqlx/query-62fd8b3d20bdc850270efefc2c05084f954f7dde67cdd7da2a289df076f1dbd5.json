@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_DeprecatedVerificationToken\" AS r\nWHERE r.\"revoke_at\" < ($1::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "62fd8b3d20bdc850270efefc2c05084f954f7dde67cdd7da2a289df076f1dbd5"
+}

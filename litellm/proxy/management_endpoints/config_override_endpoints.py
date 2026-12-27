@@ -37,7 +37,6 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.repositories.table_repositories import ConfigOverridesRepository
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.management_endpoints.config_overrides import (
     ConfigOverrideSettingsResponse,
@@ -50,23 +49,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 router: Final = APIRouter()
-
-
-class _ConfigOverrideRow(Protocol):
-    @property
-    def config_value(self) -> str | Mapping[str, object] | None: ...
-
-
-class _ConfigOverridesTableClient(Protocol):
-    async def find_unique(self, where: Mapping[str, str]) -> _ConfigOverrideRow | None: ...
-
-    async def upsert(self, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> object: ...
-
-    async def delete(self, where: Mapping[str, str]) -> object: ...
-
-
-def _config_overrides_table(prisma_client: "PrismaClient") -> _ConfigOverridesTableClient:
-    return ConfigOverridesRepository(prisma_client).table
 
 
 _AUDIT_REDACTED: Final = "***REDACTED***"
@@ -335,17 +317,8 @@ async def _persist_cyberark_config(
     """Encrypt and upsert the CyberArk config row; returns the stored (encrypted) payload."""
     encrypted_data: Final = proxy_config._encrypt_env_variables(dict(config_data))  # pyright: ignore[reportPrivateUsage]  # proxy-internal helper, mirrors hashicorp endpoint usage
     config_value: Final = safe_dumps(encrypted_data)
-    await _config_overrides_table(prisma_client).upsert(
-        where={"config_type": "cyberark"},
-        data={
-            "create": {
-                "config_type": "cyberark",
-                "config_value": config_value,
-            },
-            "update": {
-                "config_value": config_value,
-            },
-        },
+    await database_rows.ConfigOverridesRowsRepository(prisma_client).upsert_config_type_and_config_value(
+        "cyberark", config_value
     )
     return _STORED_CONFIG_VALUE.validate_python(safe_json_loads(config_value))
 
@@ -454,17 +427,8 @@ async def update_hashicorp_vault_config(
     # Only persist to DB after successful init
     encrypted_data: Final = proxy_config.encrypt_env_variables(config_data)
     config_value: Final = safe_dumps(encrypted_data)
-    await _config_overrides_table(prisma_client).upsert(
-        where={"config_type": "hashicorp_vault"},
-        data={
-            "create": {
-                "config_type": "hashicorp_vault",
-                "config_value": config_value,
-            },
-            "update": {
-                "config_value": config_value,
-            },
-        },
+    await database_rows.ConfigOverridesRowsRepository(prisma_client).upsert_config_type_and_config_value(
+        "hashicorp_vault", config_value
     )
 
     # Update change-detection cache so the background reload doesn't redundantly re-init
@@ -597,7 +561,7 @@ async def delete_hashicorp_vault_config(
     # Delete DB record if it exists — ignore if not found
     deleted = False
     try:
-        await _config_overrides_table(prisma_client).delete(where={"config_type": "hashicorp_vault"})
+        await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type("hashicorp_vault")
         deleted = True
     except RecordNotFoundError:
         verbose_proxy_logger.debug("No existing Hashicorp Vault config record to delete")
@@ -895,7 +859,7 @@ async def delete_cyberark_config(
 
     deleted = False  # rebind-ok: set true once the DB row is removed
     try:
-        await _config_overrides_table(prisma_client).delete(where={"config_type": "cyberark"})
+        await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type("cyberark")
         deleted = True  # rebind-ok: set true once the DB row is removed
     except RecordNotFoundError:
         verbose_proxy_logger.debug("No existing CyberArk config record to delete")

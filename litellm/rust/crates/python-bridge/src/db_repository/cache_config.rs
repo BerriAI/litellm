@@ -37,4 +37,30 @@ impl RustCacheConfigRepository {
             })?,
         )
     }
+
+    fn upsert_id_and_cache_settings_with_replacement<'py>(
+        &self,
+        py: Python<'py>,
+        id_value: String,
+        cache_settings: String,
+        new_cache_settings: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let cache_settings = super::json_document("cache_settings", cache_settings)?;
+        let new_cache_settings = super::json_document("new_cache_settings", new_cache_settings)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_id_and_cache_settings_with_replacement(
+                        &id_value,
+                        &cache_settings,
+                        &new_cache_settings,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

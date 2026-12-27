@@ -37,4 +37,23 @@ impl RustArtifactRepository {
             })?,
         )
     }
+
+    fn delete_by_artifact_id<'py>(
+        &self,
+        py: Python<'py>,
+        artifact_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_artifact_id(&artifact_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

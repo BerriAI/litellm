@@ -218,4 +218,245 @@ impl ManagedObjectRepository {
             })
             .await
     }
+
+    pub async fn set_batch_status_if_unprocessed(
+        &self,
+        id_value: &str,
+        batch_processed: bool,
+        new_batch_processed: bool,
+        status: Option<&str>,
+        file_object: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::set_batch_status_if_unprocessed(
+                            db,
+                            id_value,
+                            batch_processed,
+                            new_batch_processed,
+                            status,
+                            file_object,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_status_and_file_object_by_id(
+        &self,
+        id_value: &str,
+        status: Option<&str>,
+        file_object: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_status_and_file_object_by_id(
+                            db,
+                            id_value,
+                            status,
+                            file_object,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_status_by_id_and_status_in(
+        &self,
+        id_value: &str,
+        status_in: &[String],
+        status: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_status_by_id_and_status_in(
+                            db, id_value, status_in, status,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_model_object_id_by_id(
+        &self,
+        id_value: &str,
+        model_object_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_model_object_id_by_id(db, id_value, model_object_id)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_status_by_id_and_status(
+        &self,
+        id_value: &str,
+        status: Option<&str>,
+        new_status: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_status_by_id_and_status(
+                            db, id_value, status, new_status,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_status_by_id_in(
+        &self,
+        id_in: &[String],
+        status: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_rows_status_by_id_in(db, id_in, status).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_container_owner(
+        &self,
+        model_object_id: &str,
+        unified_object_id: &str,
+        file_object: &serde_json::value::RawValue,
+        updated_by: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_container_owner(
+                            db,
+                            model_object_id,
+                            unified_object_id,
+                            file_object,
+                            updated_by,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_file_object(
+        &self,
+        unified_object_id: &str,
+        file_object: &serde_json::value::RawValue,
+        updated_by: Option<&str>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_file_object(db, unified_object_id, file_object, updated_by)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn touch_object(
+        &self,
+        unified_object_id: &str,
+        updated_by: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::touch_object(db, unified_object_id, updated_by).await,
+                )
+            })
+            .await
+    }
 }

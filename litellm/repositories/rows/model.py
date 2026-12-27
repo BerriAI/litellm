@@ -17,3 +17,9 @@ class ModelRowsRepository:
 
         rows: Final = await self._repository.records_with_team(use_writer=use_writer)
         return [LiteLLM_ModelTable.model_validate_json(row) for row in rows]
+
+    async def update_model_aliases_by_id(self, id_value: int, model_aliases: str | None) -> "LiteLLM_ModelTable | None":
+        from prisma.models import LiteLLM_ModelTable
+
+        stored: Final = await self._repository.update_model_aliases_by_id(id_value, model_aliases)
+        return rust_database.decode(LiteLLM_ModelTable, stored)

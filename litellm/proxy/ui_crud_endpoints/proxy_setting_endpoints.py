@@ -79,9 +79,6 @@ from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import (
-    SSOConfigRepository,
-)
 from litellm.repositories.team_repository import TeamRepository
 from litellm.secret_managers.main import get_secret
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -124,29 +121,9 @@ class JsonSchemaPropertyEntry(TypedDict):
     items: NotRequired[ReadOnly["JsonSchemaItems"]]
 
 
-class _StoredSsoSettingsRow(Protocol):
-    @property
-    def sso_settings(self) -> object: ...
-
-
-def _stored_sso_settings_db(repo: SSOConfigRepository) -> TableActions[_StoredSsoSettingsRow]:
-    return repo.table
-
-
 class _UiSettingsRow(Protocol):
     @property
     def ui_settings(self) -> str | Mapping[str, JsonValue] | None: ...
-
-
-class _ConfigParamRow(Protocol):
-    @property
-    def param_value(self) -> str | Mapping[str, object] | None: ...
-
-
-def _config_param_db(repo: ConfigRepository) -> TableActions[_ConfigParamRow]:
-    return cast(  # cast-ok: prisma's LiteLLM_Config actions object, whose Json column parses to a mapping
-        "TableActions[_ConfigParamRow]", repo.table
-    )
 
 
 # Maps each UIThemeConfig field to the env var the UI branding path reads it
@@ -1535,17 +1512,8 @@ async def update_sso_settings(
     encrypted_sso_data: Final = proxy_config.encrypt_env_variables(environment_variables=sso_data)
 
     # Save to dedicated SSO table
-    await _stored_sso_settings_db(SSOConfigRepository(prisma_client)).upsert(
-        where={"id": "sso_config"},
-        data={
-            "create": {
-                "id": "sso_config",
-                "sso_settings": json.dumps(encrypted_sso_data),
-            },
-            "update": {
-                "sso_settings": json.dumps(encrypted_sso_data),
-            },
-        },
+    await database_rows.SsoConfigRowsRepository(prisma_client).upsert_id_and_sso_settings_with_replacement(
+        "sso_config", json.dumps(encrypted_sso_data), json.dumps(encrypted_sso_data)
     )
 
     asyncio.create_task(
@@ -1572,11 +1540,8 @@ async def update_sso_settings(
                 key: value for key, value in environment_variables_param.items() if key not in env_vars_to_remove
             }
 
-            await _config_param_db(ConfigRepository(prisma_client)).update(
-                where={"param_name": "environment_variables"},
-                data={
-                    "param_value": json.dumps(filtered_env_vars, default=str),
-                },
+            await database_rows.ConfigRowsRepository(prisma_client).update_param_value_by_param_name(
+                "environment_variables", json.dumps(filtered_env_vars, default=str)
             )
             await invalidate_config_param("environment_variables")
         except Exception as e:

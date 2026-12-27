@@ -1284,9 +1284,8 @@ async def _set_user_keys_blocked(user_id: str, blocked: bool) -> int:
             new_metadata = {**current_metadata, SCIM_BLOCKED_METADATA_KEY: True}
         else:
             new_metadata = {k: v for k, v in current_metadata.items() if k != SCIM_BLOCKED_METADATA_KEY}
-        await _table(VerificationTokenRepository(prisma_client)).update(
-            where={"token": key_row.token},
-            data={"blocked": blocked, "metadata": safe_dumps(new_metadata)},
+        await database_rows.KeyLookupRowsRepository(prisma_client).update_blocked_and_metadata_by_token(
+            key_row.token, blocked, safe_dumps(new_metadata)
         )
 
     for key_row in affected_keys:
@@ -2088,8 +2087,8 @@ async def delete_user(
             current_members: Sequence[str] = team.members or []
             if user_id in current_members:
                 new_members = [m for m in current_members if m != user_id]
-                await _table(TeamRepository(prisma_client)).update(
-                    where={"team_id": team.team_id}, data={"members": new_members}
+                await database_rows.TeamRowsRepository(prisma_client).update_members_by_team_id(
+                    team.team_id, new_members
                 )
 
             team_row = LiteLLM_TeamTable.model_validate(team.model_dump())
@@ -3514,7 +3513,7 @@ async def _fill_new_group(group_id: str, member_ids: frozenset[str], prisma_clie
             group_id, RosterDelta(add=member_ids, remove=frozenset()), "scim_group_membership", prisma_client
         )
     except Exception:
-        _ = await _table(TeamRepository(prisma_client)).delete(where={"team_id": group_id})
+        _ = await database_rows.TeamRowsRepository(prisma_client).delete_by_team_id(group_id)
         raise
 
 

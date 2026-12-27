@@ -543,7 +543,9 @@ async def delete_vector_store(
 
         # Delete from database if exists
         if db_vector_store_exists:
-            await _vector_store_table(prisma_client).delete(where={"vector_store_id": data.vector_store_id})
+            await database_rows.ManagedVectorStoresRowsRepository(prisma_client).delete_by_vector_store_id(
+                data.vector_store_id
+            )
 
         # Delete from in-memory registry if exists
         if memory_vector_store_exists and litellm.vector_store_registry is not None:

@@ -2964,12 +2964,6 @@ class _InvitationAcceptTxManager(Protocol):
 _ProxyModelRow: TypeAlias = "prisma_models.LiteLLM_ProxyModelTable"
 
 
-def _config_param_table(client: PrismaClient | None, *, use_writer: bool = False) -> TableActions[_ConfigParamRow]:
-    return cast(  # cast-ok: this is prisma's LiteLLM_Config actions object, which parses its Json column to a mapping
-        "TableActions[_ConfigParamRow]", ConfigRepository(client, use_writer=use_writer).table
-    )
-
-
 async def _query_raw_rows(
     prisma_client: PrismaClient, sql_query: str, *args: object
 ) -> Sequence[Mapping[str, object]] | None:
@@ -6994,13 +6988,7 @@ class ProxyConfig:
         merged: Final = {**{k: v for k, v in existing.items() if k not in deleted_keys}, **encrypted}
 
         serialized: Final = json.dumps(merged)
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "environment_variables"},
-            data={
-                "create": {"param_name": "environment_variables", "param_value": serialized},
-                "update": {"param_value": serialized},
-            },
-        )
+        await database_rows.ConfigRowsRepository(prisma_client).upsert_setting("environment_variables", serialized)
         await invalidate_config_param("environment_variables")
 
     def _check_for_os_environ_vars(
@@ -10966,27 +10954,10 @@ class ProxyConfig:
                 last_anthropic_beta_headers_reload = current_time.isoformat()
 
                 # Clear force reload flag in database
-                await ConfigRepository(prisma_client).table.upsert(
-                    where={"param_name": "anthropic_beta_headers_reload_config"},
-                    data={
-                        "create": {
-                            "param_name": "anthropic_beta_headers_reload_config",
-                            "param_value": safe_dumps(
-                                {
-                                    "interval_hours": interval_hours,
-                                    "force_reload": False,
-                                }
-                            ),
-                        },
-                        "update": {
-                            "param_value": safe_dumps(
-                                {
-                                    "interval_hours": interval_hours,
-                                    "force_reload": False,
-                                }
-                            )
-                        },
-                    },
+                await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+                    "anthropic_beta_headers_reload_config",
+                    safe_dumps({"interval_hours": interval_hours, "force_reload": False}),
+                    safe_dumps({"interval_hours": interval_hours, "force_reload": False}),
                 )
                 await evict_config_param("anthropic_beta_headers_reload_config")
 
@@ -12968,15 +12939,8 @@ class ProxyStartupEvent:
         # spend cap blocks forever once it's hit.
         if prisma_client is not None and litellm.budget_duration is not None:
             try:
-                await UserRepository(prisma_client).table.update_many(
-                    where={
-                        "user_id": LITELLM_PROXY_BUDGET_NAME,
-                        "budget_reset_at": None,
-                    },
-                    data={
-                        "budget_reset_at": get_budget_reset_time(budget_duration=litellm.budget_duration),
-                        "spend": 0,
-                    },
+                await database_rows.UserRowsRepository(prisma_client).update_rows_budget_reset_at_and_spend_by_user_id(
+                    LITELLM_PROXY_BUDGET_NAME, get_budget_reset_time(budget_duration=litellm.budget_duration), 0
                 )
             except Exception as e:
                 verbose_proxy_logger.warning("Failed to backfill budget_reset_at on proxy admin row: %s", e)
@@ -13035,10 +12999,7 @@ class ProxyStartupEvent:
         cls, prisma_client: PrismaClient, deployments: Sequence[Mapping[str, object]]
     ) -> Mapping[str, str] | None:
         """Read the recorded tuning baselines, recording current routers on the first boot."""
-        from prisma.errors import UniqueViolationError
-
         try:
-            config_table: Final[TableActions[_ConfigParamValueRow]] = _config_param_table(prisma_client)
             row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
                 TUNING_BASELINE_PARAM_NAME
             )
@@ -13054,33 +13015,27 @@ class ProxyStartupEvent:
                     }
                 )
             snapshot: Final = snapshot_tuning_baselines(deployments)
-            try:
-                await config_table.create(
-                    data={
-                        "param_name": TUNING_BASELINE_PARAM_NAME,
-                        "param_value": json.dumps(dict(snapshot)),
-                    }
-                )
+            created: Final = await database_rows.ConfigRowsRepository(prisma_client).insert_if_absent(
+                TUNING_BASELINE_PARAM_NAME, json.dumps(dict(snapshot))
+            )
+            if created is not None:
                 verbose_proxy_logger.info("Recorded heuristic-v1 tuning baseline for %s auto-router(s)", len(snapshot))
                 return snapshot
-            except UniqueViolationError:
-                competing_row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
-                    TUNING_BASELINE_PARAM_NAME
-                )
-                competing_value: Final = None if competing_row is None else competing_row.param_value
-                competing_decoded: Final = as_str_mapping(
-                    _UNTYPED_VALUE.validate_python(json.loads(competing_value))
-                    if isinstance(competing_value, str)
-                    else competing_value
-                )
-                return MappingProxyType(
-                    {
-                        str(identity): str(fingerprint)
-                        for identity, fingerprint in (
-                            competing_decoded.items() if competing_decoded is not None else ()
-                        )
-                    }
-                )
+            competing_row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
+                TUNING_BASELINE_PARAM_NAME
+            )
+            competing_value: Final = None if competing_row is None else competing_row.param_value
+            competing_decoded: Final = as_str_mapping(
+                _UNTYPED_VALUE.validate_python(json.loads(competing_value))
+                if isinstance(competing_value, str)
+                else competing_value
+            )
+            return MappingProxyType(
+                {
+                    str(identity): str(fingerprint)
+                    for identity, fingerprint in (competing_decoded.items() if competing_decoded is not None else ())
+                }
+            )
         except Exception as e:  # noqa: BLE001  # enforcement is skipped for this boot; refusing every tuned router on a DB blip is the one outcome the gate forbids
             verbose_proxy_logger.warning("Heuristic-v1 tuning baseline unavailable, gate not enforced this boot: %s", e)
             return None
@@ -16430,7 +16385,6 @@ from litellm.repositories.table_repositories import (
     InvitationLinkRepository,
 )
 from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
@@ -23061,8 +23015,8 @@ async def invitation_delete(
                 detail={"error": "Organization admins can only delete invitations they created."},
             )
 
-    response: Final[object] = await InvitationLinkRepository(prisma_client).table.delete(
-        where={"id": data.invitation_id}
+    response: Final[object] = await database_rows.InvitationLinkRowsRepository(prisma_client).delete_by_id(
+        data.invitation_id
     )
 
     if response is None:
@@ -23184,13 +23138,7 @@ async def update_config(
 
         async def _upsert_section(param_name: str, value: dict) -> None:
             serialized: Final = json.dumps(value)
-            await ConfigRepository(prisma_client).table.upsert(
-                where={"param_name": param_name},
-                data={
-                    "create": {"param_name": param_name, "param_value": serialized},
-                    "update": {"param_value": serialized},
-                },
-            )
+            await database_rows.ConfigRowsRepository(prisma_client).upsert_setting(param_name, serialized)
             # invalidate the DualCache entry so the next reader (this process
             # or any other proxy in the cluster) goes to DB.
             await invalidate_config_param(param_name)
@@ -23489,15 +23437,8 @@ async def update_config_general_settings(
 
     general_settings[data.field_name] = cast(JsonValue, field_value)  # cast-ok: ConfigGeneralSettings validated it
 
-    response: Final = await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": "general_settings"},
-        data={
-            "create": {
-                "param_name": "general_settings",
-                "param_value": json.dumps(general_settings),
-            },
-            "update": {"param_value": json.dumps(general_settings)},
-        },
+    response: Final = await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+        "general_settings", json.dumps(general_settings), json.dumps(general_settings)
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", general_settings)
@@ -24158,15 +24099,8 @@ async def delete_config_general_settings(
         )
 
     remaining: Final = {key: value for key, value in stored.items() if key != data.field_name}
-    response: Final = await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": "general_settings"},
-        data={
-            "create": {
-                "param_name": "general_settings",
-                "param_value": json.dumps(remaining),
-            },
-            "update": {"param_value": json.dumps(remaining)},
-        },
+    response: Final = await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+        "general_settings", json.dumps(remaining), json.dumps(remaining)
     )
     await invalidate_config_param("general_settings")
     proxy_config.settings.apply_db_row("general_settings", remaining)
@@ -24908,17 +24842,10 @@ async def reload_anthropic_beta_headers(
             else None
         )
         try:
-            await ConfigRepository(prisma_client).table.upsert(
-                where={"param_name": "anthropic_beta_headers_reload_config"},
-                data={
-                    "create": {
-                        "param_name": "anthropic_beta_headers_reload_config",
-                        "param_value": safe_dumps({"interval_hours": None, "force_reload": True}),
-                    },
-                    "update": {
-                        "param_value": safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True})
-                    },
-                },
+            await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+                "anthropic_beta_headers_reload_config",
+                safe_dumps({"interval_hours": None, "force_reload": True}),
+                safe_dumps({"interval_hours": existing_beta_interval, "force_reload": True}),
             )
         except Exception as e:
             beta_detail: Final = (
@@ -24984,15 +24911,10 @@ async def schedule_anthropic_beta_headers_reload(
             raise HTTPException(status_code=500, detail="Database connection not available")
 
         # Update database with new reload configuration
-        await ConfigRepository(prisma_client).table.upsert(
-            where={"param_name": "anthropic_beta_headers_reload_config"},
-            data={
-                "create": {
-                    "param_name": "anthropic_beta_headers_reload_config",
-                    "param_value": safe_dumps({"interval_hours": hours, "force_reload": False}),
-                },
-                "update": {"param_value": safe_dumps({"interval_hours": hours, "force_reload": False})},
-            },
+        await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+            "anthropic_beta_headers_reload_config",
+            safe_dumps({"interval_hours": hours, "force_reload": False}),
+            safe_dumps({"interval_hours": hours, "force_reload": False}),
         )
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
@@ -25038,7 +24960,9 @@ async def cancel_anthropic_beta_headers_reload(
             raise HTTPException(status_code=500, detail="Database connection not available")
 
         # Remove reload configuration from database
-        await ConfigRepository(prisma_client).table.delete(where={"param_name": "anthropic_beta_headers_reload_config"})
+        await database_rows.ConfigRowsRepository(prisma_client).delete_by_param_name(
+            "anthropic_beta_headers_reload_config"
+        )
         await invalidate_config_param("anthropic_beta_headers_reload_config")
 
         verbose_proxy_logger.info("Anthropic beta headers reload schedule cancelled")

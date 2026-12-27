@@ -58,4 +58,26 @@ impl RustAlertRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (id_value, status, updated_by))]
+    fn set_alert_status<'py>(
+        &self,
+        py: Python<'py>,
+        id_value: i64,
+        status: String,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_alert_status(id_value, &status, updated_by.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

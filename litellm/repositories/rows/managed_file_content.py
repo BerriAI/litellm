@@ -18,3 +18,15 @@ class ManagedFileContentRowsRepository:
 
         row: Final = await self._repository.record_by_id(id_value, use_writer=use_writer)
         return rust_database.decode(LiteLLM_ManagedFileContentTable, row)
+
+    async def delete_by_id(self, id_value: str) -> "LiteLLM_ManagedFileContentTable | None":
+        from prisma.models import LiteLLM_ManagedFileContentTable
+
+        stored: Final = await self._repository.delete_by_id(id_value)
+        return rust_database.decode(LiteLLM_ManagedFileContentTable, stored)
+
+    async def insert_record(self, content: bytes) -> "LiteLLM_ManagedFileContentTable":
+        from prisma.models import LiteLLM_ManagedFileContentTable
+
+        stored: Final = await self._repository.insert_record(content)
+        return LiteLLM_ManagedFileContentTable.model_validate_json(stored)

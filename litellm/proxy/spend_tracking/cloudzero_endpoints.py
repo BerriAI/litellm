@@ -18,7 +18,6 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     user_api_key_has_admin_view,
 )
 from litellm.repositories import rows as database_rows
-from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.proxy.cloudzero_endpoints import (
     CloudZeroExportRequest,
     CloudZeroExportResponse,
@@ -61,15 +60,8 @@ async def _set_cloudzero_settings(api_key: str, connection_id: str, timezone: st
         "timezone": timezone,
     }
 
-    await ConfigRepository(prisma_client).table.upsert(
-        where={"param_name": "cloudzero_settings"},
-        data={
-            "create": {
-                "param_name": "cloudzero_settings",
-                "param_value": json.dumps(cloudzero_settings),
-            },
-            "update": {"param_value": json.dumps(cloudzero_settings)},
-        },
+    await database_rows.ConfigRowsRepository(prisma_client).upsert_setting_with_replacement(
+        "cloudzero_settings", json.dumps(cloudzero_settings), json.dumps(cloudzero_settings)
     )
 
 
@@ -547,7 +539,7 @@ async def delete_cloudzero_settings(
 
         # Delete only the CloudZero settings entry
         # This uses a specific where clause to target only the cloudzero_settings row
-        await ConfigRepository(prisma_client).table.delete(where={"param_name": "cloudzero_settings"})
+        await database_rows.ConfigRowsRepository(prisma_client).delete_by_param_name("cloudzero_settings")
 
         verbose_proxy_logger.info("CloudZero settings deleted successfully")
 

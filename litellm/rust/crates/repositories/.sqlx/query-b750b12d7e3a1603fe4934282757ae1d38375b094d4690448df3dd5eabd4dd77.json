@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\" AS r\nSET \"budget_reset_at\" = ($2::timestamptz AT TIME ZONE 'UTC'),\n    \"spend\" = $3,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"user_id\" = $1\n  AND r.\"budget_reset_at\" IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b750b12d7e3a1603fe4934282757ae1d38375b094d4690448df3dd5eabd4dd77"
+}

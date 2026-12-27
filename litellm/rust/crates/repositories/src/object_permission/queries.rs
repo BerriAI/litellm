@@ -94,6 +94,32 @@ pub(super) async fn records_by_blocked_tools_has_with_verification_tokens_and_te
     Ok(sqlx::query_file_scalar!("src/object_permission/queries/records_by_blocked_tools_has_with_verification_tokens_and_teams.sql", blocked_tools_has).fetch_all(executor).await?)
 }
 
+pub(super) async fn update_blocked_tools_by_object_permission_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id: &str,
+    blocked_tools: &[String],
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/update_blocked_tools_by_object_permission_id.sql",
+        object_permission_id,
+        blocked_tools
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_object_permission_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/delete_by_object_permission_id.sql",
+        object_permission_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

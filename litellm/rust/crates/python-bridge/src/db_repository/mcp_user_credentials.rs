@@ -84,4 +84,175 @@ impl RustMcpUserCredentialsRepository {
             })?,
         )
     }
+
+    fn delete_rows_by_user_id_and_server_id_and_credential_b64<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+        credential_b64: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_and_server_id_and_credential_b64(
+                        &user_id,
+                        &server_id,
+                        &credential_b64,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn replace_credential_if_unchanged<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+        credential_b64: String,
+        new_credential_b64: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .replace_credential_if_unchanged(
+                        &user_id,
+                        &server_id,
+                        &credential_b64,
+                        &new_credential_b64,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn upsert_user_id_and_server_id_and_credential_b64<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+        credential_b64: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_user_id_and_server_id_and_credential_b64(
+                        &user_id,
+                        &server_id,
+                        &credential_b64,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
+
+    fn rotate_credential_if_unchanged<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+        credential_b64: String,
+        new_credential_b64: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .rotate_credential_if_unchanged(
+                        &user_id,
+                        &server_id,
+                        &credential_b64,
+                        &new_credential_b64,
+                        updated_at,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_by_user_id_and_server_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_user_id_and_server_id(&user_id, &server_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn delete_rows_by_server_id_and_user_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        user_id_in: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_server_id_and_user_id_in(&server_id, &user_id_in)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn update_credential_b64_by_user_id_and_server_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        server_id: String,
+        credential_b64: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_credential_b64_by_user_id_and_server_id(
+                        &user_id,
+                        &server_id,
+                        &credential_b64,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

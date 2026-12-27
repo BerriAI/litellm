@@ -98,6 +98,17 @@ pub(super) async fn record_by_budget_id(
     )
 }
 
+pub(super) async fn delete_by_budget_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/delete_by_budget_id.sql", budget_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -193,7 +193,7 @@ class LiteLLMSkillsHandler:
         if skill is None or not user_can_access_resource_owner(getattr(skill, "created_by", None), user_api_key_dict):
             raise ValueError(f"Skill not found: {skill_id}")
 
-        await SkillsRepository(prisma_client).table.delete(where={"skill_id": skill_id})
+        await database_rows.SkillsRowsRepository(prisma_client).delete_by_skill_id(skill_id)
         _SKILL_CACHE.set_cache(skill_id, _NEGATIVE_SKILL_SENTINEL)
 
         return {"id": skill_id, "type": "skill_deleted"}

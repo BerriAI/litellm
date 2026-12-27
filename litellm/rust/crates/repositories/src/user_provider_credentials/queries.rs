@@ -36,6 +36,63 @@ pub(super) async fn records_by_credential_name_in_and_user_id(
     .await?)
 }
 
+pub(super) async fn delete_rows_by_user_id_and_credential_name_and_provider(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    credential_name: &str,
+    provider: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!("src/user_provider_credentials/queries/delete_rows_by_user_id_and_credential_name_and_provider.sql", user_id, credential_name, provider).execute(executor).await?.rows_affected())
+}
+
+pub(super) async fn delete_rows_by_user_id_and_credential_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    credential_name: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user_provider_credentials/queries/delete_rows_by_user_id_and_credential_name.sql",
+        user_id,
+        credential_name
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn delete_rows_by_credential_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    credential_name: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user_provider_credentials/queries/delete_rows_by_credential_name.sql",
+        credential_name
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn upsert_user_credential(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    credential_name: &str,
+    provider: &str,
+    credential_b64: &str,
+    new_credential_b64: &str,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user_provider_credentials/queries/upsert_user_credential.sql",
+        user_id,
+        credential_name,
+        provider,
+        credential_b64,
+        new_credential_b64
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

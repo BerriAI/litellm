@@ -109,6 +109,156 @@ pub(super) async fn first_record_by_model_object_id(
     .await?)
 }
 
+pub(super) async fn set_batch_status_if_unprocessed(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    batch_processed: bool,
+    new_batch_processed: bool,
+    status: Option<&str>,
+    file_object: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/set_batch_status_if_unprocessed.sql",
+        id_value,
+        batch_processed,
+        new_batch_processed,
+        status,
+        sqlx::types::Json(file_object) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_status_and_file_object_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    status: Option<&str>,
+    file_object: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/update_status_and_file_object_by_id.sql",
+        id_value,
+        status,
+        sqlx::types::Json(file_object) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_status_by_id_and_status_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    status_in: &[String],
+    status: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/update_rows_status_by_id_and_status_in.sql",
+        id_value,
+        status_in,
+        status
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_rows_model_object_id_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    model_object_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/update_rows_model_object_id_by_id.sql",
+        id_value,
+        model_object_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_rows_status_by_id_and_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    status: Option<&str>,
+    new_status: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/update_rows_status_by_id_and_status.sql",
+        id_value,
+        status,
+        new_status
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_rows_status_by_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_in: &[String],
+    status: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/update_rows_status_by_id_in.sql",
+        id_in,
+        status
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_container_owner(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_object_id: &str,
+    unified_object_id: &str,
+    file_object: &serde_json::value::RawValue,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/update_container_owner.sql",
+        model_object_id,
+        unified_object_id,
+        sqlx::types::Json(file_object) as _,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_file_object(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_object_id: &str,
+    file_object: &serde_json::value::RawValue,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_object/queries/update_file_object.sql",
+        unified_object_id,
+        sqlx::types::Json(file_object) as _,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn touch_object(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_object_id: &str,
+    updated_by: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/touch_object.sql",
+        unified_object_id,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

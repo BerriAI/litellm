@@ -59,3 +59,12 @@ class ManagedFileRowsRepository:
             list(unified_file_id_in), use_writer=use_writer
         )
         return [LiteLLM_ManagedFileTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_unified_file_id(self, unified_file_id: str) -> "LiteLLM_ManagedFileTable | None":
+        from prisma.models import LiteLLM_ManagedFileTable
+
+        stored: Final = await self._repository.delete_by_unified_file_id(unified_file_id)
+        return rust_database.decode(LiteLLM_ManagedFileTable, stored)
+
+    async def delete_rows_by_unified_file_id_in(self, unified_file_id_in: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_unified_file_id_in(list(unified_file_id_in))

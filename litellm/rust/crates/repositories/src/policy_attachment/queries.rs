@@ -20,6 +20,18 @@ pub(super) async fn records_by_created_at_desc(
     )
 }
 
+pub(super) async fn delete_by_attachment_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    attachment_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/policy_attachment/queries/delete_by_attachment_id.sql",
+        attachment_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

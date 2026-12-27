@@ -84,4 +84,97 @@ impl RustUserProviderCredentialsRepository {
             })?,
         )
     }
+
+    fn delete_rows_by_user_id_and_credential_name_and_provider<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        credential_name: String,
+        provider: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_and_credential_name_and_provider(
+                        &user_id,
+                        &credential_name,
+                        &provider,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_user_id_and_credential_name<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        credential_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_user_id_and_credential_name(&user_id, &credential_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_credential_name<'py>(
+        &self,
+        py: Python<'py>,
+        credential_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_credential_name(&credential_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn upsert_user_credential<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        credential_name: String,
+        provider: String,
+        credential_b64: String,
+        new_credential_b64: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_user_credential(
+                        &user_id,
+                        &credential_name,
+                        &provider,
+                        &credential_b64,
+                        &new_credential_b64,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

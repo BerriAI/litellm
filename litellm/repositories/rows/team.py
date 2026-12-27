@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -122,3 +123,56 @@ class TeamRowsRepository:
             list(organization_id_in), use_writer=use_writer
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in rows]
+
+    async def update_models_by_team_id(self, team_id: str, models: Sequence[str]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_models_by_team_id(team_id, list(models))
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def delete_by_team_id(self, team_id: str) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.delete_by_team_id(team_id)
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_members_by_team_id(self, team_id: str, members: Sequence[str]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_members_by_team_id(team_id, list(members))
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_metadata_by_team_id(self, team_id: str, metadata: str) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_metadata_by_team_id(team_id, metadata)
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_updated_at_by_team_id(self, team_id: str, updated_at: datetime) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_updated_at_by_team_id(team_id, rust_database.utc(updated_at))
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_models_by_team_id_with_model_object_permission(
+        self, team_id: str, models: Sequence[str]
+    ) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_models_by_team_id_with_model_object_permission(
+            team_id, list(models)
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_team_member_permissions_by_team_id(
+        self, team_id: str, team_member_permissions: Sequence[str]
+    ) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_team_member_permissions_by_team_id(
+            team_id, list(team_member_permissions)
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def update_rows_object_permission_id_by_team_id(self, team_id: str, object_permission_id: str | None) -> int:
+        return await self._repository.update_rows_object_permission_id_by_team_id(team_id, object_permission_id)

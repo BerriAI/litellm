@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_Config\" AS r\nWHERE r.\"param_name\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'param_value', r.\"param_value\"::text,\n    'last_run_at', to_char(r.\"last_run_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0abf2725fd09580b6fb7c6e85517c5642ec0a337f0be299f0129b5575301e1b6"
+}

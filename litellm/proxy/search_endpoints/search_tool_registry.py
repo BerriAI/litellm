@@ -257,14 +257,12 @@ class SearchToolRegistry:
             search_tool_info: Final[str] = safe_dumps(search_tool.get("search_tool_info", {}))
 
             # Create search tool in DB
-            created_search_tool: Final = await _search_tools_table(prisma_client).create(
-                data={
-                    "search_tool_name": search_tool_name,
-                    "litellm_params": litellm_params,
-                    "search_tool_info": search_tool_info,
-                    "created_at": datetime.now(timezone.utc),
-                    "updated_at": datetime.now(timezone.utc),
-                }
+            created_search_tool: Final = await database_rows.SearchToolsRowsRepository(prisma_client).insert_record(
+                search_tool_name,
+                litellm_params,
+                search_tool_info,
+                datetime.now(timezone.utc),
+                datetime.now(timezone.utc),
             )
 
             # Add search_tool_id to the returned search tool object
@@ -299,7 +297,7 @@ class SearchToolRegistry:
                 raise Exception(f"Search tool with ID {search_tool_id} not found")
 
             # Delete from DB
-            await _search_tools_table(prisma_client).delete(where={"search_tool_id": search_tool_id})
+            await database_rows.SearchToolsRowsRepository(prisma_client).delete_by_search_tool_id(search_tool_id)
 
             return {
                 "message": f"Search tool {search_tool_id} deleted successfully",
@@ -329,14 +327,10 @@ class SearchToolRegistry:
             search_tool_info: Final[str] = safe_dumps(search_tool.get("search_tool_info", {}))
 
             # Update in DB
-            updated_search_tool: Final = await _search_tools_table(prisma_client).update(
-                where={"search_tool_id": search_tool_id},
-                data={
-                    "search_tool_name": search_tool_name,
-                    "litellm_params": litellm_params,
-                    "search_tool_info": search_tool_info,
-                    "updated_at": datetime.now(timezone.utc),
-                },
+            updated_search_tool: Final = await database_rows.SearchToolsRowsRepository(
+                prisma_client
+            ).update_search_tool(
+                search_tool_id, search_tool_name, litellm_params, search_tool_info, datetime.now(timezone.utc)
             )
 
             # Convert to dict with ISO formatted datetimes

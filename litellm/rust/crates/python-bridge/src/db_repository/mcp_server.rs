@@ -166,4 +166,52 @@ impl RustMcpServerRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (server_id_in, oauth2_flow, updated_by))]
+    fn assign_missing_oauth_flow<'py>(
+        &self,
+        py: Python<'py>,
+        server_id_in: Vec<String>,
+        oauth2_flow: Option<String>,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .assign_missing_oauth_flow(
+                        &server_id_in,
+                        oauth2_flow.as_deref(),
+                        updated_by.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (server_id, issuer, updated_by))]
+    fn set_issuer<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        issuer: Option<String>,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .set_issuer(&server_id, issuer.as_deref(), updated_by.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

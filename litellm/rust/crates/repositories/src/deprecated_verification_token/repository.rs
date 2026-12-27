@@ -29,4 +29,24 @@ impl DeprecatedVerificationTokenRepository {
             })
             .await
     }
+
+    pub async fn delete_rows_by_revoke_at_lt(
+        &self,
+        revoke_at_lt: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete_many",
+            table: Some("LiteLLM_DeprecatedVerificationToken"),
+            operation: Some("delete_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_rows_by_revoke_at_lt(db, revoke_at_lt).await,
+                )
+            })
+            .await
+    }
 }

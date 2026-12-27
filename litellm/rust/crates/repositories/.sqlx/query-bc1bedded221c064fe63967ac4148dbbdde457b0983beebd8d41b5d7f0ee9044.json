@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserProviderCredentials\" AS r (\"user_id\", \"credential_name\", \"provider\", \"credential_b64\", \"id\", \"updated_at\")\nVALUES ($1, $2, $3, $4, gen_random_uuid()::text, (now() AT TIME ZONE 'UTC'))\nON CONFLICT (\"user_id\", \"credential_name\") DO UPDATE\nSET \"credential_b64\" = $5,\n    \"provider\" = EXCLUDED.\"provider\",\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bc1bedded221c064fe63967ac4148dbbdde457b0983beebd8d41b5d7f0ee9044"
+}

@@ -559,4 +559,108 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+
+    fn delete_by_token<'py>(&self, py: Python<'py>, token: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_token(&token)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (token, rotation_count, last_rotation_at, key_rotation_at))]
+    fn record_rotation<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        rotation_count: Option<i32>,
+        last_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+        key_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_rotation(&token, rotation_count, last_rotation_at, key_rotation_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_spend_by_token<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        spend: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_spend_by_token(&token, spend)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (token, blocked, metadata))]
+    fn update_blocked_and_metadata_by_token<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        blocked: Option<bool>,
+        metadata: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let metadata = super::json_document("metadata", metadata)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_blocked_and_metadata_by_token(&token, blocked, &metadata)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (token, object_permission_id))]
+    fn update_rows_object_permission_id_by_token<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        object_permission_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_object_permission_id_by_token(
+                        &token,
+                        object_permission_id.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

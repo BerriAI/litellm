@@ -101,6 +101,17 @@ pub(super) async fn count_records(
     )
 }
 
+pub(super) async fn delete_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/jwt_key_mapping/queries/delete_by_id.sql", id_value)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -95,6 +95,17 @@ pub(super) async fn records_by_team_id(
     )
 }
 
+pub(super) async fn delete_by_project_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/delete_by_project_id.sql", project_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

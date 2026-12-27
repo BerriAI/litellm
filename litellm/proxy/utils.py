@@ -8460,13 +8460,7 @@ class PrismaClient:
                 for k, v in data.items():
                     updated_data = v
                     updated_data = json.dumps(updated_data)
-                    updated_table_row = ConfigRepository(self).table.upsert(
-                        where={"param_name": k},
-                        data={
-                            "create": {"param_name": k, "param_value": updated_data},
-                            "update": {"param_value": updated_data},
-                        },
-                    )
+                    updated_table_row = database_rows.ConfigRowsRepository(self).upsert_setting(k, updated_data)
 
                     tasks.append(updated_table_row)
                 await asyncio.gather(*tasks)
@@ -10407,9 +10401,8 @@ async def migrate_passwords_to_scrypt_async(prisma_client: "PrismaClient") -> st
         return "No plaintext passwords found"
 
     for user_id, plaintext_password in plaintext_users:
-        await UserRepository(prisma_client).table.update(
-            where={"user_id": user_id},
-            data={"password": hash_password(plaintext_password)},
+        await database_rows.UserRowsRepository(prisma_client).update_password_by_user_id(
+            user_id, hash_password(plaintext_password)
         )
     return f"Migrated {len(plaintext_users)} plaintext passwords to scrypt"
 

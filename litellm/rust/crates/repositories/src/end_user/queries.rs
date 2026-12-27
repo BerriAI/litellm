@@ -125,6 +125,33 @@ pub(super) async fn records_by_budget_id_in(
     .await?)
 }
 
+pub(super) async fn upsert_user_id_and_blocked(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    blocked: bool,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/upsert_user_id_and_blocked.sql",
+        user_id,
+        blocked
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id_in: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/end_user/queries/delete_rows_by_user_id_in.sql",
+        user_id_in
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

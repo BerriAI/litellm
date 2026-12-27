@@ -9,6 +9,17 @@ pub(super) async fn record_by_skill_id(
     )
 }
 
+pub(super) async fn delete_by_skill_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    skill_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/skills/queries/delete_by_skill_id.sql", skill_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

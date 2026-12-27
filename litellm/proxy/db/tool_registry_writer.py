@@ -32,7 +32,6 @@ from litellm.proxy.db.exception_handler import (
 from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
 from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert, tool_upsert_chunks
 from litellm.repositories import rows as database_rows
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import ToolRepository
 from litellm.repositories.user_repository import UserRepository
@@ -58,15 +57,6 @@ _ROW_DICT: Final = TypeAdapter(dict)
 
 def _tool_table_actions(prisma_client: "PrismaClient") -> "TableActions[prisma_db_models.LiteLLM_ToolTable]":
     table: Final[TableActions[prisma_db_models.LiteLLM_ToolTable]] = ToolRepository(prisma_client).table
-    return table
-
-
-def _object_permission_table_actions(
-    prisma_client: "PrismaClient",
-) -> "TableActions[prisma_db_models.LiteLLM_ObjectPermissionTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_ObjectPermissionTable]] = ObjectPermissionRepository(
-        prisma_client
-    ).table
     return table
 
 
@@ -519,9 +509,8 @@ async def add_tool_to_object_permission_blocked(
         current: Final[Sequence[str]] = getattr(row, "blocked_tools", []) or []
         if tool_name in current:
             return True
-        await _object_permission_table_actions(prisma_client).update(
-            where={"object_permission_id": object_permission_id},
-            data={"blocked_tools": [*current, tool_name]},
+        await database_rows.ObjectPermissionRowsRepository(prisma_client).update_blocked_tools_by_object_permission_id(
+            object_permission_id, [*current, tool_name]
         )
         return True
     except Exception as e:
@@ -546,9 +535,8 @@ async def remove_tool_from_object_permission_blocked(
         current: Final[Sequence[str]] = getattr(row, "blocked_tools", []) or []
         if tool_name not in current:
             return False
-        await _object_permission_table_actions(prisma_client).update(
-            where={"object_permission_id": object_permission_id},
-            data={"blocked_tools": [t for t in current if t != tool_name]},
+        await database_rows.ObjectPermissionRowsRepository(prisma_client).update_blocked_tools_by_object_permission_id(
+            object_permission_id, [t for t in current if t != tool_name]
         )
         return True
     except Exception as e:

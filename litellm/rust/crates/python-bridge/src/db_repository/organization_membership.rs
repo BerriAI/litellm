@@ -108,4 +108,76 @@ impl RustOrganizationMembershipRepository {
             })?,
         )
     }
+
+    fn delete_by_user_id_and_organization_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        organization_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_user_id_and_organization_id(&user_id, &organization_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, organization_id, user_role))]
+    fn update_user_role_by_user_id_and_organization_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        organization_id: String,
+        user_role: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_user_role_by_user_id_and_organization_id(
+                        &user_id,
+                        &organization_id,
+                        user_role.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (user_id, organization_id, budget_id))]
+    fn update_budget_id_by_user_id_and_organization_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        organization_id: String,
+        budget_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_budget_id_by_user_id_and_organization_id(
+                        &user_id,
+                        &organization_id,
+                        budget_id.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

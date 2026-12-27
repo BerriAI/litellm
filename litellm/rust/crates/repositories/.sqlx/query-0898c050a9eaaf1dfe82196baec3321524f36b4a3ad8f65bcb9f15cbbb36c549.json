@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\" AS r\nSET \"object_permission_id\" = $2,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"token\" = $1\n  AND r.\"object_permission_id\" IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0898c050a9eaaf1dfe82196baec3321524f36b4a3ad8f65bcb9f15cbbb36c549"
+}

@@ -8,6 +8,20 @@ pub(super) async fn records_with_team(
     )
 }
 
+pub(super) async fn update_model_aliases_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: i32,
+    model_aliases: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/model/queries/update_model_aliases_by_id.sql",
+        id_value,
+        model_aliases.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

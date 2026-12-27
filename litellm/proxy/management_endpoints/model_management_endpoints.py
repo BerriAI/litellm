@@ -50,7 +50,6 @@ from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     decoded_json_object,
-    require_attributes,
 )
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
@@ -159,9 +158,7 @@ from litellm.repositories import rows as database_rows
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.model_repository import ModelRepository
-from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.table_repositories import ModelTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.router import Router
 from litellm.router_api import ChangeSet
@@ -419,36 +416,12 @@ class _TeamLookupTable(Protocol):
     async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_TeamRow]: ...
 
 
-class _TeamTable(_TeamLookupTable, Protocol):
-    def update(
-        self, *, where: Mapping[str, object], data: Mapping[str, object], include: Mapping[str, bool]
-    ) -> Awaitable[LiteLLM_TeamTable]: ...
-
-
-class _TeamTableDatabase(Protocol):
-    @property
-    def litellm_teamtable(self) -> _TeamTable: ...
-
-
-class _TeamTableClient(Protocol):
-    @property
-    def db(self) -> _TeamTableDatabase: ...
-
-
 def _proxy_model_table(prisma_client: PrismaClient) -> _ProxyModelTable:
     return ModelRepository(prisma_client).table
 
 
 def _repo_team_table(prisma_client: PrismaClient) -> _TeamLookupTable:
     return TeamRepository(WriterPinnedClient(prisma_client.db)).table
-
-
-def _db_team_table(prisma_client: PrismaClient) -> _TeamTable:
-    return require_attributes(prisma_client, _TeamTableClient, "db").db.litellm_teamtable
-
-
-def _model_alias_table(prisma_client: PrismaClient) -> "TableActions[prisma_models.LiteLLM_ModelTable]":
-    return ModelTableRepository(prisma_client).table
 
 
 @dataclass(frozen=True, slots=True)
@@ -2876,11 +2849,9 @@ async def _remove_unbacked_team_models(
     if existing_team_row is None:
         return
 
-    updated_team_row: Final[LiteLLM_TeamTable] = await _db_team_table(prisma_client).update(
-        where={"team_id": team_id},
-        data={"models": [model for model in existing_team_row.models if model not in names_to_remove]},
-        include={"object_permission": True},
-    )
+    updated_team_row: Final[LiteLLM_TeamTable] = await database_rows.TeamRowsRepository(
+        prisma_client
+    ).update_models_by_team_id(team_id, [model for model in existing_team_row.models if model not in names_to_remove])
     await refresh_cached_team(
         team_row=updated_team_row,
         user_api_key_cache=user_api_key_cache,
@@ -3400,7 +3371,9 @@ async def delete_model(
             - store keys separately
             """
             # encrypt litellm params #
-            result: Final = await _proxy_model_table(prisma_client).delete(where={"model_id": model_info.id})
+            result: Final = await database_rows.ProxyModelRowsRepository(prisma_client).delete_by_model_id(
+                model_info.id
+            )
 
             if result is None:
                 raise HTTPException(
@@ -3490,9 +3463,8 @@ async def delete_team_model_alias(
                 removed_model_aliases.append((team_model_alias.team.team_id, key))
             del model_aliases[key]
             tasks.append(
-                _model_alias_table(prisma_client).update(
-                    where={"id": id},
-                    data={"model_aliases": json.dumps(model_aliases)},
+                database_rows.ModelRowsRepository(prisma_client).update_model_aliases_by_id(
+                    id, json.dumps(model_aliases)
                 )
             )
     await asyncio.gather(*tasks)

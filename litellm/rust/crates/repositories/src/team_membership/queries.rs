@@ -347,6 +347,21 @@ pub(super) async fn records_by_team_id_in_and_user_id_with_budget(
     .await?)
 }
 
+pub(super) async fn update_rows_budget_id_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    budget_id: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/update_rows_budget_id_by_team_id.sql",
+        team_id,
+        budget_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

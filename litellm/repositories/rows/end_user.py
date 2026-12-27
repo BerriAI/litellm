@@ -57,3 +57,12 @@ class EndUserRowsRepository:
 
         rows: Final = await self._repository.records_by_budget_id_in(list(budget_id_in), use_writer=use_writer)
         return [LiteLLM_EndUserTable.model_validate_json(row) for row in rows]
+
+    async def upsert_user_id_and_blocked(self, user_id: str, blocked: bool) -> "LiteLLM_EndUserTable":
+        from prisma.models import LiteLLM_EndUserTable
+
+        stored: Final = await self._repository.upsert_user_id_and_blocked(user_id, blocked)
+        return LiteLLM_EndUserTable.model_validate_json(stored)
+
+    async def delete_rows_by_user_id_in(self, user_id_in: Sequence[str]) -> int:
+        return await self._repository.delete_rows_by_user_id_in(list(user_id_in))

@@ -386,17 +386,14 @@ class CheckResponsesCost:
         )
 
     async def _claim_for_billing(self, job: ManagedObjectRow) -> bool:
-        claimed: Final = await _managed_object_table(self.prisma_client).update_many(
-            # bounded-ok: PENDING_RESPONSE_STATUSES is a two-value constant tuple
-            where={"id": job.id, "status": {"in": list(PENDING_RESPONSE_STATUSES)}},
-            data={"status": "completed"},
-        )
+        claimed: Final = await database_rows.ManagedObjectRowsRepository(
+            self.prisma_client
+        ).update_rows_status_by_id_and_status_in(job.id, list(PENDING_RESPONSE_STATUSES), "completed")
         return claimed > 0
 
     async def _release_billing_claim(self, job: ManagedObjectRow) -> None:
-        await _managed_object_table(self.prisma_client).update_many(
-            where={"id": job.id, "status": "completed"},
-            data={"status": job.status or PENDING_RESPONSE_STATUSES[0]},
+        await database_rows.ManagedObjectRowsRepository(self.prisma_client).update_rows_status_by_id_and_status(
+            job.id, "completed", job.status or PENDING_RESPONSE_STATUSES[0]
         )
 
     def _billed_response(
@@ -464,8 +461,8 @@ class CheckResponsesCost:
         ).first_record_by_model_object_id_and_file_purpose(provider_response_id, "response")
 
     async def _rekey_by_provider_id(self, job: ManagedObjectRow) -> None:
-        await _managed_object_table(self.prisma_client).update_many(
-            where={"id": job.id}, data={"model_object_id": decrypted_response_id(job.model_object_id)}
+        await database_rows.ManagedObjectRowsRepository(self.prisma_client).update_rows_model_object_id_by_id(
+            job.id, decrypted_response_id(job.model_object_id)
         )
 
     async def _tracked_job(self, response_id: str) -> ManagedObjectRow | None:
@@ -593,9 +590,7 @@ class CheckResponsesCost:
                 continue
 
         if len(expired_jobs) > 0:
-            await _managed_object_table(self.prisma_client).update_many(
-                # bounded-ok: at most MAX_OBJECTS_PER_POLL_CYCLE rows per cycle, the find_many take above
-                where={"id": {"in": [job.id for job in expired_jobs]}},
-                data={"status": "stale_expired"},
+            await database_rows.ManagedObjectRowsRepository(self.prisma_client).update_rows_status_by_id_in(
+                [job.id for job in expired_jobs], "stale_expired"
             )
             verbose_proxy_logger.debug(f"Marked {len(expired_jobs)} response jobs as stale_expired")

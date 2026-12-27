@@ -15,15 +15,12 @@ whether that request predates the prices it fetched at import. Interval reloads 
 per-pod, driven by when that pod's own copy of the data was loaded.
 """
 
-from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import (
     TYPE_CHECKING,
     Final,
-    Protocol,
     TypedDict,
-    cast,  # noqa: TID251  # prisma table access is untyped (PrismaWrapper.__getattr__)
 )
 
 from pydantic import ConfigDict, ValidationError
@@ -32,45 +29,14 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.utils import PrismaClient, evict_config_param
 from litellm.repositories import rows as database_rows
-from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_Config
+    from litellm.repositories.rows.config import ConfigRow
 
 MODEL_COST_MAP_RELOAD_PARAM_NAME = "model_cost_map_reload_config"
 SKILL_HUB_REFRESH_PARAM_NAME: Final = "skill_hub_refresh_config"
 SKILL_HUB_REFRESH_RESULT_PARAM_NAME: Final = "skill_hub_refresh_last_result"
-
-
-class _RevisionIncrement(TypedDict):
-    increment: int
-
-
-class _ConfigRowWrite(TypedDict, total=False):
-    param_name: str
-    param_value: str
-    last_run_at: datetime
-    reload_revision: int | _RevisionIncrement
-
-
-class _ConfigUpsertData(TypedDict):
-    create: _ConfigRowWrite
-    update: _ConfigRowWrite
-
-
-class _ConfigTable(Protocol):
-    async def find_unique(self, where: Mapping[str, str]) -> "LiteLLM_Config | None": ...
-
-    async def upsert(self, where: Mapping[str, str], data: _ConfigUpsertData) -> "LiteLLM_Config": ...
-
-    async def update_many(
-        self, data: _ConfigRowWrite, where: Mapping[str, str | datetime | Mapping[str, str] | None]
-    ) -> int: ...
-
-
-def _config_table(prisma_client: PrismaClient) -> _ConfigTable:
-    return cast(_ConfigTable, ConfigRepository(prisma_client).table)  # cast-ok: prisma table is untyped (Any)
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +81,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
     return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
 
 
-def parse_reload_schedule(row: "LiteLLM_Config") -> ReloadSchedule:
+def parse_reload_schedule(row: "ConfigRow") -> ReloadSchedule:
     return ReloadSchedule(
         interval_hours=_parse_interval_hours(row.param_value),
         reload_revision=int(row.reload_revision or 0),
@@ -196,13 +162,7 @@ async def read_reload_schedule(prisma_client: PrismaClient, param_name: str) -> 
 async def write_reload_interval(prisma_client: PrismaClient, param_name: str, interval_hours: int) -> None:
     """Admin-owned write: replaces ``param_value`` without touching the job-owned columns"""
     param_value = safe_dumps({"interval_hours": interval_hours})
-    await _config_table(prisma_client).upsert(
-        where={"param_name": param_name},
-        data={
-            "create": {"param_name": param_name, "param_value": param_value},
-            "update": {"param_value": param_value},
-        },
-    )
+    await database_rows.ConfigRowsRepository(prisma_client).upsert_setting(param_name, param_value)
     await evict_config_param(param_name)
 
 
@@ -212,9 +172,8 @@ async def clear_reload_interval(prisma_client: PrismaClient, param_name: str) ->
     the row restarts it, and a reissued revision matches what pods already applied, so their
     next manual reload is silently skipped. The interval is nulled inside the JSON rather
     than by nulling the column, which prisma rejects for a ``Json?`` field"""
-    await _config_table(prisma_client).update_many(
-        data={"param_value": safe_dumps({"interval_hours": None})},
-        where={"param_name": param_name},
+    await database_rows.ConfigRowsRepository(prisma_client).update_rows_param_value_by_param_name(
+        param_name, safe_dumps({"interval_hours": None})
     )
     await evict_config_param(param_name)
 
@@ -222,10 +181,7 @@ async def clear_reload_interval(prisma_client: PrismaClient, param_name: str) ->
 async def record_reload_run(prisma_client: PrismaClient, param_name: str, ran_at: datetime) -> None:
     """Job-owned write after this pod reloaded: stamps the shared last run only if the row
     still exists, so a schedule deleted mid-poll is not resurrected"""
-    await _config_table(prisma_client).update_many(
-        data={"last_run_at": ran_at},
-        where={"param_name": param_name},
-    )
+    await database_rows.ConfigRowsRepository(prisma_client).update_rows_last_run_at_by_param_name(param_name, ran_at)
     await evict_config_param(param_name)
 
 
@@ -236,13 +192,7 @@ async def record_manual_reload(prisma_client: PrismaClient, param_name: str, ran
     distinct revision instead of overwriting one another. Returns the published revision so
     the serving pod can adopt it rather than reloading again on its next poll
     """
-    row = await _config_table(prisma_client).upsert(
-        where={"param_name": param_name},
-        data={
-            "create": {"param_name": param_name, "last_run_at": ran_at, "reload_revision": 1},
-            "update": {"last_run_at": ran_at, "reload_revision": {"increment": 1}},
-        },
-    )
+    row = await database_rows.ConfigRowsRepository(prisma_client).advance_reload_revision(param_name, ran_at, 1, 1)
     await evict_config_param(param_name)
     return int(row.reload_revision)
 
@@ -253,13 +203,8 @@ async def claim_shared_run(
     """Job-owned write before a shared run: stamps the last run only while the row still holds the last run
     and the interval this pod read, so of the pods and workers that find the same interval due exactly one
     runs it, and none runs a schedule an admin cancelled or changed after it was read"""
-    claimed: Final = await _config_table(prisma_client).update_many(
-        data={"last_run_at": ran_at},
-        where={
-            "param_name": param_name,
-            "last_run_at": schedule.last_run_at,
-            "param_value": {"equals": safe_dumps({"interval_hours": schedule.interval_hours})},
-        },
+    claimed: Final = await database_rows.ConfigRowsRepository(prisma_client).claim_reload_if_unchanged(
+        param_name, schedule.last_run_at, safe_dumps({"interval_hours": schedule.interval_hours}), ran_at
     )
     await evict_config_param(param_name)
     return claimed == 1

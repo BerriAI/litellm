@@ -58,4 +58,66 @@ impl RustClaudeCodePluginRepository {
             })?,
         )
     }
+
+    fn delete_by_name<'py>(&self, py: Python<'py>, name: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.delete_by_name(&name).await.map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (name, enabled, updated_at))]
+    fn update_enabled_and_updated_at_by_name<'py>(
+        &self,
+        py: Python<'py>,
+        name: String,
+        enabled: bool,
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_enabled_and_updated_at_by_name(&name, enabled, updated_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (id_value, updated_at, manifest_json, new_updated_at))]
+    fn update_rows_manifest_json_and_updated_at_by_id_and_updated_at<'py>(
+        &self,
+        py: Python<'py>,
+        id_value: String,
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        manifest_json: Option<String>,
+        new_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+                        &id_value,
+                        updated_at,
+                        manifest_json.as_deref(),
+                        new_updated_at,
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

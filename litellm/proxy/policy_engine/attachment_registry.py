@@ -356,7 +356,7 @@ class AttachmentRegistry:
                 raise Exception(f"Attachment with ID {attachment_id} not found")
 
             # Delete from DB
-            await PolicyAttachmentRepository(prisma_client).table.delete(where={"attachment_id": attachment_id})
+            await database_rows.PolicyAttachmentRowsRepository(prisma_client).delete_by_attachment_id(attachment_id)
 
             # Note: In-memory attachments don't have IDs, so we need to sync from DB
             # to properly update in-memory state

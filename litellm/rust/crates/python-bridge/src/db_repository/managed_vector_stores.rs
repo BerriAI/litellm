@@ -129,4 +129,49 @@ impl RustManagedVectorStoresRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (vector_store_id, vector_store_metadata))]
+    fn update_vector_store_metadata_by_vector_store_id<'py>(
+        &self,
+        py: Python<'py>,
+        vector_store_id: String,
+        vector_store_metadata: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let vector_store_metadata = vector_store_metadata
+            .map(|s| super::json_document("vector_store_metadata", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_vector_store_metadata_by_vector_store_id(
+                        &vector_store_id,
+                        vector_store_metadata.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn delete_by_vector_store_id<'py>(
+        &self,
+        py: Python<'py>,
+        vector_store_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_vector_store_id(&vector_store_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

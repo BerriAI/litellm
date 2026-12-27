@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\" AS r\nSET \"file_object\" = $2,\n    \"updated_by\" = $3,\n    \"updated_at\" = (now() AT TIME ZONE 'UTC')\nWHERE r.\"unified_object_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'request_tags', r.\"request_tags\"::text,\n    'creator_billing_context', r.\"creator_billing_context\"::text,\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "adceeec6a0ec326b80dd4d69cb677ffb5d96479879a4664656adf0b5e70f7c07"
+}

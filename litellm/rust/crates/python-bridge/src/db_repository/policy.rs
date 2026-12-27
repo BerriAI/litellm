@@ -151,4 +151,152 @@ impl RustPolicyRepository {
             })?,
         )
     }
+
+    fn update_rows_is_latest_by_policy_name<'py>(
+        &self,
+        py: Python<'py>,
+        policy_name: String,
+        is_latest: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_is_latest_by_policy_name(&policy_name, is_latest)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_rows_by_policy_name<'py>(
+        &self,
+        py: Python<'py>,
+        policy_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_policy_name(&policy_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_by_policy_id<'py>(
+        &self,
+        py: Python<'py>,
+        policy_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_policy_id(&policy_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (policy_id, version_status, published_at, updated_at, updated_by))]
+    fn publish_version<'py>(
+        &self,
+        py: Python<'py>,
+        policy_id: String,
+        version_status: String,
+        published_at: Option<chrono::DateTime<chrono::Utc>>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .publish_version(
+                        &policy_id,
+                        &version_status,
+                        published_at,
+                        updated_at,
+                        updated_by.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (policy_name, version_status, new_version_status, updated_at, updated_by))]
+    fn retire_versions<'py>(
+        &self,
+        py: Python<'py>,
+        policy_name: String,
+        version_status: String,
+        new_version_status: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .retire_versions(
+                        &policy_name,
+                        &version_status,
+                        &new_version_status,
+                        updated_at,
+                        updated_by.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (policy_id, version_status, production_at, updated_at, updated_by))]
+    fn promote_version<'py>(
+        &self,
+        py: Python<'py>,
+        policy_id: String,
+        version_status: String,
+        production_at: Option<chrono::DateTime<chrono::Utc>>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        updated_by: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .promote_version(
+                        &policy_id,
+                        &version_status,
+                        production_at,
+                        updated_at,
+                        updated_by.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

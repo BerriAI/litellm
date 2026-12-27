@@ -22,3 +22,9 @@ class AlertRowsRepository:
 
         row: Final = await self._repository.record_by_detection_key(detection_key, use_writer=use_writer)
         return rust_database.decode(LiteLLM_Alert, row)
+
+    async def set_alert_status(self, id_value: int, status: str, updated_by: str | None) -> "LiteLLM_Alert | None":
+        from prisma.models import LiteLLM_Alert
+
+        stored: Final = await self._repository.set_alert_status(id_value, status, updated_by)
+        return rust_database.decode(LiteLLM_Alert, stored)

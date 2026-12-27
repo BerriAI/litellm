@@ -39,4 +39,23 @@ impl RustDeprecatedVerificationTokenRepository {
             })?,
         )
     }
+
+    fn delete_rows_by_revoke_at_lt<'py>(
+        &self,
+        py: Python<'py>,
+        revoke_at_lt: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_rows_by_revoke_at_lt(revoke_at_lt)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

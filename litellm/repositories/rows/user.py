@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -90,3 +91,25 @@ class UserRowsRepository:
             list(user_id_in), user_email, use_writer=use_writer
         )
         return [LiteLLM_UserTable.model_validate_json(row) for row in rows]
+
+    async def update_password_by_user_id(self, user_id: str, password: str | None) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.update_password_by_user_id(user_id, password)
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def update_rows_metadata_by_user_id(self, user_id: str, metadata: str) -> int:
+        return await self._repository.update_rows_metadata_by_user_id(user_id, metadata)
+
+    async def update_user_role_by_user_id(self, user_id: str, user_role: str | None) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.update_user_role_by_user_id(user_id, user_role)
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def update_rows_budget_reset_at_and_spend_by_user_id(
+        self, user_id: str, budget_reset_at: datetime | None, spend: float
+    ) -> int:
+        return await self._repository.update_rows_budget_reset_at_and_spend_by_user_id(
+            user_id, rust_database.utc(budget_reset_at) if budget_reset_at is not None else None, spend
+        )

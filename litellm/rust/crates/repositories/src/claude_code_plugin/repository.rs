@@ -49,4 +49,83 @@ impl ClaudeCodePluginRepository {
             })
             .await
     }
+
+    pub async fn delete_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_ClaudeCodePluginTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_name(db, name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_enabled_and_updated_at_by_name(
+        &self,
+        name: &str,
+        enabled: bool,
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ClaudeCodePluginTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_enabled_and_updated_at_by_name(
+                            db, name, enabled, updated_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+        &self,
+        id_value: &str,
+        updated_at: Option<chrono::DateTime<chrono::Utc>>,
+        manifest_json: Option<&str>,
+        new_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ClaudeCodePluginTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+                            db,
+                            id_value,
+                            updated_at,
+                            manifest_json,
+                            new_updated_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }

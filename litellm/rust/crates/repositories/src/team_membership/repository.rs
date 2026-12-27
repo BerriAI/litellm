@@ -279,6 +279,29 @@ impl TeamMembershipRepository {
             })
             .await
     }
+
+    pub async fn update_rows_budget_id_by_team_id(
+        &self,
+        team_id: &str,
+        budget_id: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_budget_id_by_team_id(db, team_id, budget_id).await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 /// The steps every member add starts with, in the lock order the management endpoints use: the team's advisory

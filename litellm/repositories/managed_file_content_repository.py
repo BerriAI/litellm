@@ -11,9 +11,7 @@ class ManagedFileContentRepository(PrismaTableRepository["prisma_models.LiteLLM_
     table_name = "litellm_managedfilecontenttable"
 
     async def store(self, content: bytes) -> str:
-        from prisma import Base64
-
-        row: Final = await self.table.create(data={"content": Base64.encode(content)})
+        row: Final = await database_rows.ManagedFileContentRowsRepository(self._prisma_client).insert_record(content)
         return row.id
 
     async def load(self, row_id: str) -> bytes | None:
@@ -25,9 +23,4 @@ class ManagedFileContentRepository(PrismaTableRepository["prisma_models.LiteLLM_
         return None if row is None else row.content.decode()
 
     async def delete(self, row_id: str) -> None:
-        from prisma.errors import RecordNotFoundError
-
-        try:
-            await self.table.delete(where={"id": row_id})
-        except RecordNotFoundError:
-            return
+        await database_rows.ManagedFileContentRowsRepository(self._prisma_client).delete_by_id(row_id)

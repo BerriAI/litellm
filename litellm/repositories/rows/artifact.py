@@ -1,7 +1,10 @@
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustArtifactRepository
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_ArtifactTable
 
 
 class ArtifactRowsRepository:
@@ -10,3 +13,9 @@ class ArtifactRowsRepository:
 
     async def count_records_by_user_id(self, user_id: str, *, use_writer: bool = False) -> int:
         return await self._repository.count_records_by_user_id(user_id, use_writer=use_writer)
+
+    async def delete_by_artifact_id(self, artifact_id: str) -> "LiteLLM_ArtifactTable | None":
+        from prisma.models import LiteLLM_ArtifactTable
+
+        stored: Final = await self._repository.delete_by_artifact_id(artifact_id)
+        return rust_database.decode(LiteLLM_ArtifactTable, stored)

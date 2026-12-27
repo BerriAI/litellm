@@ -58,6 +58,31 @@ pub(super) async fn records_by_unified_file_id_in(
     .await?)
 }
 
+pub(super) async fn delete_by_unified_file_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_file_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/delete_by_unified_file_id.sql",
+        unified_file_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_rows_by_unified_file_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    unified_file_id_in: &[String],
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_file/queries/delete_rows_by_unified_file_id_in.sql",
+        unified_file_id_in
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

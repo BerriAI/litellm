@@ -228,7 +228,7 @@ async def delete_mcp_toolset(
     toolset_id: str,
 ) -> MCPToolset | None:
     try:
-        row: Final = await _toolset_table(prisma_client).delete(where={"toolset_id": toolset_id})
+        row: Final = await database_rows.McpToolsetRowsRepository(prisma_client).delete_by_toolset_id(toolset_id)
     except Exception as e:
         from prisma.errors import RecordNotFoundError
 

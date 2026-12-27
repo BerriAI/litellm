@@ -140,13 +140,7 @@ class ConfigRepository:
     async def set_param(self, param_name: str, param_value: object) -> ConfigParam:
         """Set a config parameter in the database."""
         value_json: Final = json.dumps(param_value) if not isinstance(param_value, str) else param_value
-        await self._config_table.upsert(
-            where={"param_name": param_name},
-            data={
-                "create": {"param_name": param_name, "param_value": value_json},
-                "update": {"param_value": value_json},
-            },
-        )
+        await database_rows.ConfigRowsRepository(self._prisma_client).upsert_setting(param_name, value_json)
         return ConfigParam(param_name=param_name, param_value=param_value)
 
     async def model_deprecations_enabled(self) -> bool:

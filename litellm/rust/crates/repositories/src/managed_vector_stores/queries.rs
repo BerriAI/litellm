@@ -60,6 +60,32 @@ pub(super) async fn records_by_vector_store_id_in(
     .await?)
 }
 
+pub(super) async fn update_vector_store_metadata_by_vector_store_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    vector_store_id: &str,
+    vector_store_metadata: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_stores/queries/update_vector_store_metadata_by_vector_store_id.sql",
+        vector_store_id,
+        vector_store_metadata.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_vector_store_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    vector_store_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_vector_stores/queries/delete_by_vector_store_id.sql",
+        vector_store_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

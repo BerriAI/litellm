@@ -45,3 +45,31 @@ class OrganizationMembershipRowsRepository:
             user_id, organization_id, user_role, use_writer=use_writer
         )
         return [LiteLLM_OrganizationMembership.model_validate_json(row) for row in rows]
+
+    async def delete_by_user_id_and_organization_id(
+        self, user_id: str, organization_id: str
+    ) -> "LiteLLM_OrganizationMembership | None":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.delete_by_user_id_and_organization_id(user_id, organization_id)
+        return rust_database.decode(LiteLLM_OrganizationMembership, stored)
+
+    async def update_user_role_by_user_id_and_organization_id(
+        self, user_id: str, organization_id: str, user_role: str | None
+    ) -> "LiteLLM_OrganizationMembership | None":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.update_user_role_by_user_id_and_organization_id(
+            user_id, organization_id, user_role
+        )
+        return rust_database.decode(LiteLLM_OrganizationMembership, stored)
+
+    async def update_budget_id_by_user_id_and_organization_id(
+        self, user_id: str, organization_id: str, budget_id: str | None
+    ) -> "LiteLLM_OrganizationMembership | None":
+        from prisma.models import LiteLLM_OrganizationMembership
+
+        stored: Final = await self._repository.update_budget_id_by_user_id_and_organization_id(
+            user_id, organization_id, budget_id
+        )
+        return rust_database.decode(LiteLLM_OrganizationMembership, stored)

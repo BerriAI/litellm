@@ -67,4 +67,92 @@ impl SearchToolsRepository {
             })
             .await
     }
+
+    pub async fn insert_record(
+        &self,
+        search_tool_name: &str,
+        litellm_params: &serde_json::value::RawValue,
+        search_tool_info: Option<&serde_json::value::RawValue>,
+        created_at: chrono::DateTime<chrono::Utc>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_SearchToolsTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::insert_record(
+                            db,
+                            search_tool_name,
+                            litellm_params,
+                            search_tool_info,
+                            created_at,
+                            updated_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_by_search_tool_id(
+        &self,
+        search_tool_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_SearchToolsTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_search_tool_id(db, search_tool_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_search_tool(
+        &self,
+        search_tool_id: &str,
+        search_tool_name: &str,
+        litellm_params: &serde_json::value::RawValue,
+        search_tool_info: Option<&serde_json::value::RawValue>,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_SearchToolsTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_search_tool(
+                            db,
+                            search_tool_id,
+                            search_tool_name,
+                            litellm_params,
+                            search_tool_info,
+                            updated_at,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }

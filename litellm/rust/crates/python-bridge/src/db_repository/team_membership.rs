@@ -176,4 +176,25 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (team_id, budget_id))]
+    fn update_rows_budget_id_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        budget_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_budget_id_by_team_id(&team_id, budget_id.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

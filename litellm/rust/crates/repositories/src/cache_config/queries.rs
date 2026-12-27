@@ -9,6 +9,22 @@ pub(super) async fn record_by_id(
     )
 }
 
+pub(super) async fn upsert_id_and_cache_settings_with_replacement(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    cache_settings: &serde_json::value::RawValue,
+    new_cache_settings: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/cache_config/queries/upsert_id_and_cache_settings_with_replacement.sql",
+        id_value,
+        sqlx::types::Json(cache_settings) as _,
+        sqlx::types::Json(new_cache_settings) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

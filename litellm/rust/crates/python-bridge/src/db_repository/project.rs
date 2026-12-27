@@ -121,4 +121,23 @@ impl RustProjectRepository {
             })?,
         )
     }
+
+    fn delete_by_project_id<'py>(
+        &self,
+        py: Python<'py>,
+        project_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_project_id(&project_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

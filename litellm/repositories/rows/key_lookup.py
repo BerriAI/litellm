@@ -185,3 +185,43 @@ class KeyLookupRowsRepository:
 
         rows: Final = await self._repository.records_by_key_alias(key_alias, use_writer=use_writer)
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in rows]
+
+    async def delete_by_token(self, token: str) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.delete_by_token(token)
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def record_rotation(
+        self,
+        token: str,
+        rotation_count: int | None,
+        last_rotation_at: datetime | None,
+        key_rotation_at: datetime | None,
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.record_rotation(
+            token,
+            rotation_count,
+            rust_database.utc(last_rotation_at) if last_rotation_at is not None else None,
+            rust_database.utc(key_rotation_at) if key_rotation_at is not None else None,
+        )
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def update_spend_by_token(self, token: str, spend: float) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.update_spend_by_token(token, spend)
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def update_blocked_and_metadata_by_token(
+        self, token: str, blocked: bool | None, metadata: str
+    ) -> "LiteLLM_VerificationToken | None":
+        from prisma.models import LiteLLM_VerificationToken
+
+        stored: Final = await self._repository.update_blocked_and_metadata_by_token(token, blocked, metadata)
+        return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def update_rows_object_permission_id_by_token(self, token: str, object_permission_id: str | None) -> int:
+        return await self._repository.update_rows_object_permission_id_by_token(token, object_permission_id)

@@ -390,4 +390,167 @@ impl RustTeamRepository {
             })?,
         )
     }
+
+    fn update_models_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        models: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_models_by_team_id(&team_id, &models)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn delete_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_by_team_id(&team_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_members_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        members: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_members_by_team_id(&team_id, &members)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_metadata_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        metadata: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let metadata = super::json_document("metadata", metadata)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_metadata_by_team_id(&team_id, &metadata)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_updated_at_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_updated_at_by_team_id(&team_id, updated_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_models_by_team_id_with_model_object_permission<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        models: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_models_by_team_id_with_model_object_permission(&team_id, &models)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    fn update_team_member_permissions_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        team_member_permissions: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_team_member_permissions_by_team_id(&team_id, &team_member_permissions)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_id, object_permission_id))]
+    fn update_rows_object_permission_id_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        object_permission_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_rows_object_permission_id_by_team_id(
+                        &team_id,
+                        object_permission_id.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

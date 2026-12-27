@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -25,3 +26,29 @@ class ClaudeCodePluginRowsRepository:
 
         rows: Final = await self._repository.records_by_enabled(enabled, use_writer=use_writer)
         return [LiteLLM_ClaudeCodePluginTable.model_validate_json(row) for row in rows]
+
+    async def delete_by_name(self, name: str) -> "LiteLLM_ClaudeCodePluginTable | None":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.delete_by_name(name)
+        return rust_database.decode(LiteLLM_ClaudeCodePluginTable, stored)
+
+    async def update_enabled_and_updated_at_by_name(
+        self, name: str, enabled: bool, updated_at: datetime | None
+    ) -> "LiteLLM_ClaudeCodePluginTable | None":
+        from prisma.models import LiteLLM_ClaudeCodePluginTable
+
+        stored: Final = await self._repository.update_enabled_and_updated_at_by_name(
+            name, enabled, rust_database.utc(updated_at) if updated_at is not None else None
+        )
+        return rust_database.decode(LiteLLM_ClaudeCodePluginTable, stored)
+
+    async def update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+        self, id_value: str, updated_at: datetime | None, manifest_json: str | None, new_updated_at: datetime | None
+    ) -> int:
+        return await self._repository.update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+            id_value,
+            rust_database.utc(updated_at) if updated_at is not None else None,
+            manifest_json,
+            rust_database.utc(new_updated_at) if new_updated_at is not None else None,
+        )

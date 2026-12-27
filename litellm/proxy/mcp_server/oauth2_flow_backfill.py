@@ -94,17 +94,6 @@ class _MCPUserCredentialRow(Protocol):
     def credential_b64(self) -> str: ...
 
 
-class _MCPServerTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object]) -> Sequence[_MCPServerRow]: ...
-
-    async def update_many(self, *, where: Mapping[str, object], data: Mapping[str, str]) -> object: ...
-
-
-def _mcp_server_table(prisma_client: PrismaClient) -> _MCPServerTable:
-    """The MCP server table, typed so the untyped prisma client surface stops here."""
-    return prisma_client.db.litellm_mcpservertable
-
-
 def _decrypted_credentials(raw_credentials: str | Mapping[str, JsonValue] | None) -> MCPCredentials | None:
     if raw_credentials is None:
         return None
@@ -192,9 +181,8 @@ async def backfill_null_oauth2_flows(prisma_client: PrismaClient) -> dict[Backfi
     stamped_flows: Final = {flow for _, (flow, _) in classified if flow is not None}
     for stamped_flow in stamped_flows:
         server_ids_for_flow = [row.server_id for row, (row_flow, _) in classified if row_flow == stamped_flow]
-        await _mcp_server_table(prisma_client).update_many(
-            where={"server_id": {"in": server_ids_for_flow}, "oauth2_flow": None},
-            data={"oauth2_flow": stamped_flow, "updated_by": _BACKFILL_AUDIT_ACTOR},
+        await database_rows.McpServerRowsRepository(prisma_client).assign_missing_oauth_flow(
+            server_ids_for_flow, stamped_flow, _BACKFILL_AUDIT_ACTOR
         )
 
     counts: Final[dict[BackfillRule, int]] = dict(Counter(rule for _, (_, rule) in classified))

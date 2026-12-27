@@ -118,9 +118,8 @@ async def backfill_discovery_stamped_issuers(prisma_client: PrismaClient) -> int
     for row in stamped:
         try:
             async with db_span("backfill_mcp_oauth_issuer", "LiteLLM_MCPServerTable"):
-                await prisma_client.db.litellm_mcpservertable.update(
-                    where={"server_id": row.server_id},
-                    data={"issuer": None, "updated_by": _BACKFILL_ACTOR},
+                await database_rows.McpServerRowsRepository(prisma_client).set_issuer(
+                    row.server_id, None, _BACKFILL_ACTOR
                 )
         except Exception as exc:  # noqa: BLE001 - per-row best effort; the next boot retries
             verbose_proxy_logger.warning(

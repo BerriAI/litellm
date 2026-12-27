@@ -1563,8 +1563,6 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
     async def delete_unified_file_id(
         self, file_id: str, litellm_parent_otel_span: Optional[Span] = None
     ) -> OpenAIFileObject:
-        file_table: Final = _managed_file_table(self.prisma_client)
-        ## get old value
         initial_value = await database_rows.ManagedFileRowsRepository(
             self.prisma_client
         ).first_record_by_unified_file_id(file_id)
@@ -1576,7 +1574,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             value=None,
             litellm_parent_otel_span=litellm_parent_otel_span,
         )
-        await file_table.delete(where={"unified_file_id": file_id})
+        await database_rows.ManagedFileRowsRepository(self.prisma_client).delete_by_unified_file_id(file_id)
         return initial_value.file_object
 
     @with_service_target(_MANAGED_FILES_TARGET)
@@ -1597,8 +1595,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             await self.internal_usage_cache.async_set_cache(
                 key=forgotten_id, value=None, litellm_parent_otel_span=litellm_parent_otel_span
             )
-        await file_table.delete_many(
-            where={"unified_file_id": {"in": forgotten_ids}}  # bounded-ok: single-copy rows of one file id
+        await database_rows.ManagedFileRowsRepository(self.prisma_client).delete_rows_by_unified_file_id_in(
+            forgotten_ids
         )
 
     async def can_user_call_unified_file_id(self, unified_file_id: str, user_api_key_dict: UserAPIKeyAuth) -> bool:

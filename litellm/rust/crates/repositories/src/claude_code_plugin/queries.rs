@@ -21,6 +21,43 @@ pub(super) async fn records_by_enabled(
     .await?)
 }
 
+pub(super) async fn delete_by_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/claude_code_plugin/queries/delete_by_name.sql", name)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn update_enabled_and_updated_at_by_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    name: &str,
+    enabled: bool,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/update_enabled_and_updated_at_by_name.sql",
+        name,
+        enabled,
+        updated_at
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_manifest_json_and_updated_at_by_id_and_updated_at(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+    updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    manifest_json: Option<&str>,
+    new_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!("src/claude_code_plugin/queries/update_rows_manifest_json_and_updated_at_by_id_and_updated_at.sql", id_value, updated_at, manifest_json, new_updated_at).execute(executor).await?.rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

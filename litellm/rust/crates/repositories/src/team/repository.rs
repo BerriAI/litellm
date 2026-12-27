@@ -416,6 +416,192 @@ impl TeamRepository {
             })
             .await
     }
+
+    pub async fn update_models_by_team_id(
+        &self,
+        team_id: &str,
+        models: &[String],
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_models_by_team_id(db, team_id, models).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_by_team_id(
+        &self,
+        team_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_team_id(db, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_members_by_team_id(
+        &self,
+        team_id: &str,
+        members: &[String],
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_members_by_team_id(db, team_id, members).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_metadata_by_team_id(
+        &self,
+        team_id: &str,
+        metadata: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_metadata_by_team_id(db, team_id, metadata).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_updated_at_by_team_id(
+        &self,
+        team_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_updated_at_by_team_id(db, team_id, updated_at).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_models_by_team_id_with_model_object_permission(
+        &self,
+        team_id: &str,
+        models: &[String],
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_models_by_team_id_with_model_object_permission(
+                            db, team_id, models,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_team_member_permissions_by_team_id(
+        &self,
+        team_id: &str,
+        team_member_permissions: &[String],
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_team_member_permissions_by_team_id(
+                            db,
+                            team_id,
+                            team_member_permissions,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_object_permission_id_by_team_id(
+        &self,
+        team_id: &str,
+        object_permission_id: Option<&str>,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_object_permission_id_by_team_id(
+                            db,
+                            team_id,
+                            object_permission_id,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

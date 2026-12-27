@@ -10,6 +10,30 @@ pub(super) async fn record_by_id(
     .await?)
 }
 
+pub(super) async fn delete_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file_content/queries/delete_by_id.sql",
+        id_value
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn insert_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    content: &[u8],
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file_content/queries/insert_record.sql",
+        content
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

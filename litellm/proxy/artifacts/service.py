@@ -1620,7 +1620,7 @@ async def delete(
     from prisma.errors import RecordNotFoundError
 
     try:
-        deleted: Final = await _table(prisma_client).delete(where={"artifact_id": artifact_id})
+        deleted: Final = await database_rows.ArtifactRowsRepository(prisma_client).delete_by_artifact_id(artifact_id)
     except RecordNotFoundError:
         return NOT_FOUND
     if deleted is None:

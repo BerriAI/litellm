@@ -28,3 +28,9 @@ class JwtKeyMappingRowsRepository:
 
     async def count_records(self, *, use_writer: bool = False) -> int:
         return await self._repository.count_records(use_writer=use_writer)
+
+    async def delete_by_id(self, id_value: str) -> "LiteLLM_JWTKeyMapping | None":
+        from prisma.models import LiteLLM_JWTKeyMapping
+
+        stored: Final = await self._repository.delete_by_id(id_value)
+        return rust_database.decode(LiteLLM_JWTKeyMapping, stored)

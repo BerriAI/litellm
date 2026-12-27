@@ -346,6 +346,80 @@ pub(super) async fn records_by_key_alias(
     )
 }
 
+pub(super) async fn delete_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/delete_by_token.sql", token)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_rotation(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    rotation_count: Option<i32>,
+    last_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+    key_rotation_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/record_rotation.sql",
+        token,
+        rotation_count,
+        last_rotation_at,
+        key_rotation_at
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_spend_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    spend: f64,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/update_spend_by_token.sql",
+        token,
+        spend
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_blocked_and_metadata_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    blocked: Option<bool>,
+    metadata: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/update_blocked_and_metadata_by_token.sql",
+        token,
+        blocked,
+        sqlx::types::Json(metadata) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_object_permission_id_by_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    object_permission_id: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/update_rows_object_permission_id_by_token.sql",
+        token,
+        object_permission_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

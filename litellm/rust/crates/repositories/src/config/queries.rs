@@ -60,6 +60,142 @@ pub(super) async fn first_record_by_param_name(
     .await?)
 }
 
+pub(super) async fn upsert_setting(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    param_value: Option<&serde_json::value::RawValue>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/upsert_setting.sql",
+        param_name,
+        param_value.map(sqlx::types::Json) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn claim_reload_if_unchanged(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    param_value: Option<&serde_json::value::RawValue>,
+    new_last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/claim_reload_if_unchanged.sql",
+        param_name,
+        last_run_at,
+        param_value.map(sqlx::types::Json) as _,
+        new_last_run_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_rows_param_value_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    param_value: Option<&serde_json::value::RawValue>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/update_rows_param_value_by_param_name.sql",
+        param_name,
+        param_value.map(sqlx::types::Json) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn advance_reload_revision(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+    reload_revision: i64,
+    new_reload_revision: i64,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/advance_reload_revision.sql",
+        param_name,
+        last_run_at,
+        reload_revision,
+        new_reload_revision
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_last_run_at_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    last_run_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/update_rows_last_run_at_by_param_name.sql",
+        param_name,
+        last_run_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_param_value_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    param_value: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/update_param_value_by_param_name.sql",
+        param_name,
+        param_value.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn insert_if_absent(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    param_value: Option<&serde_json::value::RawValue>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/insert_if_absent.sql",
+        param_name,
+        param_value.map(sqlx::types::Json) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn upsert_setting_with_replacement(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    param_value: Option<&serde_json::value::RawValue>,
+    new_param_value: Option<&serde_json::value::RawValue>,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/upsert_setting_with_replacement.sql",
+        param_name,
+        param_value.map(sqlx::types::Json) as _,
+        new_param_value.map(sqlx::types::Json) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/delete_by_param_name.sql", param_name)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

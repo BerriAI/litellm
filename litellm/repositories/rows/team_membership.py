@@ -37,3 +37,6 @@ class TeamMembershipRowsRepository:
             list(team_id_in), user_id, use_writer=use_writer
         )
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in rows]
+
+    async def update_rows_budget_id_by_team_id(self, team_id: str, budget_id: str | None) -> int:
+        return await self._repository.update_rows_budget_id_by_team_id(team_id, budget_id)

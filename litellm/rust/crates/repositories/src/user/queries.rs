@@ -472,6 +472,66 @@ pub(super) async fn records_by_user_id_in_and_user_email(
     .await?)
 }
 
+pub(super) async fn update_password_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    password: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/update_password_by_user_id.sql",
+        user_id,
+        password
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_metadata_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    metadata: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/update_rows_metadata_by_user_id.sql",
+        user_id,
+        sqlx::types::Json(metadata) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn update_user_role_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    user_role: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/update_user_role_by_user_id.sql",
+        user_id,
+        user_role
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_rows_budget_reset_at_and_spend_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    budget_reset_at: Option<chrono::DateTime<chrono::Utc>>,
+    spend: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/user/queries/update_rows_budget_reset_at_and_spend_by_user_id.sql",
+        user_id,
+        budget_reset_at,
+        spend
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

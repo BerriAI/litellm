@@ -25,9 +25,7 @@ from litellm.proxy.management_endpoints.key_management_endpoints import (  # noq
     regenerate_key_fn,
 )
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.table_repositories import (
-    DeprecatedVerificationTokenRepository,
-)
+from litellm.repositories import rows as database_rows
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
@@ -140,9 +138,9 @@ class KeyRotationManager:
         """
         try:
             now: Final = datetime.now(timezone.utc)
-            result: Final = await DeprecatedVerificationTokenRepository(self.prisma_client).table.delete_many(
-                where={"revoke_at": {"lt": now}}
-            )
+            result: Final = await database_rows.DeprecatedVerificationTokenRowsRepository(
+                self.prisma_client
+            ).delete_rows_by_revoke_at_lt(now)
             if result > 0:
                 verbose_proxy_logger.debug("Cleaned up %s expired deprecated key(s)", result)
         except Exception as e:
@@ -176,13 +174,8 @@ class KeyRotationManager:
             # Calculate next rotation time using helper function
             now: Final = datetime.now(timezone.utc)
             next_rotation_time: Final = calculate_key_rotation_time(key.rotation_interval)
-            await VerificationTokenRepository(self.prisma_client).table.update(
-                where={"token": response.token_id},
-                data={
-                    "rotation_count": (key.rotation_count or 0) + 1,
-                    "last_rotation_at": now,
-                    "key_rotation_at": next_rotation_time,
-                },
+            await database_rows.KeyLookupRowsRepository(self.prisma_client).record_rotation(
+                response.token_id, (key.rotation_count or 0) + 1, now, next_rotation_time
             )
 
         # Call the existing rotation hook for notifications, audit logs, etc.

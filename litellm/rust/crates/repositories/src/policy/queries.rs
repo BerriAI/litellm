@@ -67,6 +67,106 @@ pub(super) async fn records_by_version_status_in_by_created_at_desc(
     .await?)
 }
 
+pub(super) async fn update_rows_is_latest_by_policy_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_name: &str,
+    is_latest: bool,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/policy/queries/update_rows_is_latest_by_policy_name.sql",
+        policy_name,
+        is_latest
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn delete_rows_by_policy_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_name: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/policy/queries/delete_rows_by_policy_name.sql",
+        policy_name
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn delete_by_policy_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/policy/queries/delete_by_policy_id.sql", policy_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn publish_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_id: &str,
+    version_status: &str,
+    published_at: Option<chrono::DateTime<chrono::Utc>>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/policy/queries/publish_version.sql",
+        policy_id,
+        version_status,
+        published_at,
+        updated_at,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn retire_versions(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_name: &str,
+    version_status: &str,
+    new_version_status: &str,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: Option<&str>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/policy/queries/retire_versions.sql",
+        policy_name,
+        version_status,
+        new_version_status,
+        updated_at,
+        updated_by
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn promote_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    policy_id: &str,
+    version_status: &str,
+    production_at: Option<chrono::DateTime<chrono::Utc>>,
+    updated_at: chrono::DateTime<chrono::Utc>,
+    updated_by: Option<&str>,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/policy/queries/promote_version.sql",
+        policy_id,
+        version_status,
+        production_at,
+        updated_at,
+        updated_by
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

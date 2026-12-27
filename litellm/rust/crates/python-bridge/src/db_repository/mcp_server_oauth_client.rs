@@ -74,4 +74,73 @@ impl RustMcpServerOauthClientRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (server_id, credentials))]
+    fn insert_if_absent<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        credentials: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let credentials = credentials
+            .map(|s| super::json_document("credentials", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_if_absent(&server_id, credentials.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (server_id, credentials))]
+    fn update_credentials_by_server_id<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        credentials: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let credentials = credentials
+            .map(|s| super::json_document("credentials", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .update_credentials_by_server_id(&server_id, credentials.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (server_id, credentials))]
+    fn upsert_server_id_and_credentials<'py>(
+        &self,
+        py: Python<'py>,
+        server_id: String,
+        credentials: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let credentials = credentials
+            .map(|s| super::json_document("credentials", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .upsert_server_id_and_credentials(&server_id, credentials.as_deref())
+                    .await
+                    .map_err(map_error)?;
+                Ok(super::record_json(row))
+            })?,
+        )
+    }
 }

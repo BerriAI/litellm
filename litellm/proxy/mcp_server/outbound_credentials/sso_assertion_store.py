@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import base64
 import json
-from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
@@ -31,12 +30,9 @@ from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import MCP_OAUTH2_TOKEN_CACHE_MAX_SIZE, MCP_SSO_ASSERTION_CACHE_TTL_SECONDS
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
-    from prisma.models import LiteLLM_SSOIdentityAssertion
-
     from litellm.proxy.utils import PrismaClient
 
 """What a Google or Microsoft authorization request has to carry for the IdP to issue a refresh token
@@ -50,27 +46,6 @@ _ASSERTION_DECRYPT_LOG_KEY: Final = "sso_identity_assertion"
 SAML2_SUBJECT_TOKEN_TYPE: Final = "urn:ietf:params:oauth:token-type:saml2"
 _STR_ADAPTER: Final[TypeAdapter[str]] = TypeAdapter(str)
 _MAYBE_STR_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
-
-
-class _SSOAssertionTable(Protocol):
-    """The ``LiteLLM_SSOIdentityAssertion`` table operations this store calls."""
-
-    async def find_unique(self, *, where: Mapping[str, str]) -> LiteLLM_SSOIdentityAssertion | None: ...
-
-    async def find_many(self) -> Sequence[LiteLLM_SSOIdentityAssertion]: ...
-
-    async def upsert(self, *, where: Mapping[str, str], data: Mapping[str, Mapping[str, str]]) -> object: ...
-
-    async def update(self, *, where: Mapping[str, str], data: Mapping[str, str]) -> object: ...
-
-
-class _SSOAssertionRepository(PrismaTableRepository["LiteLLM_SSOIdentityAssertion"]):
-    table_name = "litellm_ssoidentityassertion"
-
-
-def _assertion_table(prisma_client: PrismaClient) -> _SSOAssertionTable:
-    """The SSO assertion table, typed so the untyped prisma client surface stops here."""
-    return _SSOAssertionRepository(prisma_client).table
 
 
 class SSOIdentityAssertion(LiteLLMBaseModel):
@@ -342,12 +317,8 @@ async def persist_sso_identity_assertion(
         ),
     }
     encoded: Final = _STR_ADAPTER.validate_python(encrypt_value_helper(json.dumps(payload)))
-    await _assertion_table(prisma_client).upsert(
-        where={"user_id": user_id},
-        data={
-            "create": {"user_id": user_id, "assertion_b64": encoded},
-            "update": {"assertion_b64": encoded},
-        },
+    await database_rows.SsoIdentityAssertionRowsRepository(prisma_client).upsert_user_id_and_assertion_b64(
+        user_id, encoded
     )
     cache.invalidate(user_id)
 
@@ -482,9 +453,8 @@ async def rotate_sso_identity_assertions_master_key(prisma_client: PrismaClient,
         re_encrypted: Final = _STR_ADAPTER.validate_python(
             encrypt_value_helper(plaintext, new_encryption_key=new_master_key)
         )
-        await _assertion_table(prisma_client).update(
-            where={"user_id": row.user_id},
-            data={"assertion_b64": re_encrypted},
+        await database_rows.SsoIdentityAssertionRowsRepository(prisma_client).update_assertion_b64_by_user_id(
+            row.user_id, re_encrypted
         )
         return True
 

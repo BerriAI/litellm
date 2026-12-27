@@ -353,9 +353,10 @@ async def _rotate_guardrail_row(
     )
     if rotated_params == row.litellm_params:
         return 0
-    if await _guardrail_table(prisma_client).update_many(
-        where={"guardrail_id": row.guardrail_id, "updated_at": row.updated_at},
-        data={"litellm_params": safe_dumps(rotated_params)},
+    if await database_rows.GuardrailRowsRepository(
+        prisma_client
+    ).update_rows_litellm_params_by_guardrail_id_and_updated_at(
+        row.guardrail_id, row.updated_at, safe_dumps(rotated_params)
     ):
         return 1
     if attempts_left <= 1:
@@ -623,7 +624,7 @@ class GuardrailRegistry:
         """
         try:
             # Delete from DB
-            await _guardrail_table(prisma_client).delete(where={"guardrail_id": guardrail_id})
+            await database_rows.GuardrailRowsRepository(prisma_client).delete_by_guardrail_id(guardrail_id)
 
             return {"message": f"Guardrail {guardrail_id} deleted successfully"}
         except Exception as e:

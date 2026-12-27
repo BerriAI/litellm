@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_EndUserTable\" AS r (\"user_id\", \"blocked\")\nVALUES ($1, $2)\nON CONFLICT (\"user_id\") DO UPDATE\nSET \"blocked\" = EXCLUDED.\"blocked\"\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "21858fff46849029092c139d220ab816eba3af8f8c630331c0a7367ccfbce730"
+}

@@ -37,3 +37,26 @@ class UserProviderCredentialsRowsRepository:
             list(credential_name_in), user_id, use_writer=use_writer
         )
         return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
+
+    async def delete_rows_by_user_id_and_credential_name_and_provider(
+        self, user_id: str, credential_name: str, provider: str
+    ) -> int:
+        return await self._repository.delete_rows_by_user_id_and_credential_name_and_provider(
+            user_id, credential_name, provider
+        )
+
+    async def delete_rows_by_user_id_and_credential_name(self, user_id: str, credential_name: str) -> int:
+        return await self._repository.delete_rows_by_user_id_and_credential_name(user_id, credential_name)
+
+    async def delete_rows_by_credential_name(self, credential_name: str) -> int:
+        return await self._repository.delete_rows_by_credential_name(credential_name)
+
+    async def upsert_user_credential(
+        self, user_id: str, credential_name: str, provider: str, credential_b64: str, new_credential_b64: str
+    ) -> "LiteLLM_UserProviderCredentials":
+        from prisma.models import LiteLLM_UserProviderCredentials
+
+        stored: Final = await self._repository.upsert_user_credential(
+            user_id, credential_name, provider, credential_b64, new_credential_b64
+        )
+        return LiteLLM_UserProviderCredentials.model_validate_json(stored)

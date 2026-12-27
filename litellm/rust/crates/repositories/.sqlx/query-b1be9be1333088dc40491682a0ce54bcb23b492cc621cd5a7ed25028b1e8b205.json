@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_UserProviderCredentials\" AS r\nWHERE r.\"user_id\" = $1\n  AND r.\"credential_name\" = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b1be9be1333088dc40491682a0ce54bcb23b492cc621cd5a7ed25028b1e8b205"
+}

@@ -114,4 +114,54 @@ impl GuardrailRepository {
             })
             .await
     }
+
+    pub async fn delete_by_guardrail_id(
+        &self,
+        guardrail_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_by_guardrail_id(db, guardrail_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_rows_litellm_params_by_guardrail_id_and_updated_at(
+        &self,
+        guardrail_id: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+        litellm_params: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const WRITE: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_GuardrailsTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(WRITE, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::update_rows_litellm_params_by_guardrail_id_and_updated_at(
+                            db,
+                            guardrail_id,
+                            updated_at,
+                            litellm_params,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }
