@@ -47,6 +47,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+from openai.types.responses import ResponseInputText
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.router_api import RoutingContext
 from litellm.router_utils.cooldown_handlers import _should_cooldown_deployment
@@ -1772,17 +1773,58 @@ def test_sync_bridged_responses_past_max_messages_neither_read_nor_write_the_cac
     assert anthropic_messages_route.call_count == 3, "a request past max_messages used the cache"
 
 
-_FRENCH_PART: Final = {"type": "text", "text": "Reply only with the word FRENCH."}
+_FRENCH: Final = "Reply only with the word FRENCH."
+_FRENCH_PART: Final = {"type": "text", "text": _FRENCH}
+_FRENCH_INPUT_TEXT: Final = ResponseInputText(type="input_text", text=_FRENCH)
 
 
-@pytest.mark.parametrize("instructions", [[_FRENCH_PART], (_FRENCH_PART,)], ids=["list", "tuple"])
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        pytest.param([_FRENCH_PART], id="list"),
+        pytest.param((_FRENCH_PART,), id="tuple"),
+        pytest.param([_FRENCH_INPUT_TEXT], id="list_of_sdk_part_objects"),
+        pytest.param((_FRENCH_INPUT_TEXT,), id="tuple_of_sdk_part_objects"),
+    ],
+)
 def test_bridged_anthropic_turn_sends_instruction_parts_as_its_system_prompt(
-    anthropic_messages_route: respx.Route, instructions: Sequence[Mapping[str, str]]
+    anthropic_messages_route: respx.Route, instructions: Sequence[object]
 ) -> None:
     litellm.responses(model="anthropic/claude-sonnet-5-5", input="Which language?", instructions=instructions)
 
     sent: Final = json.loads(anthropic_messages_route.calls.last.request.content)
-    assert [block["text"] for block in sent["system"]] == ["Reply only with the word FRENCH."]
+    assert [(block["type"], block["text"]) for block in sent["system"]] == [("text", _FRENCH)]
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
+        pytest.param({"type": "input_text", "text": _FRENCH}, id="input_text"),
+        pytest.param({"type": "guarded_text", "text": _FRENCH}, id="guarded_text"),
+        pytest.param({**_FRENCH_PART, "cache_control": None}, id="null_cache_control"),
+    ],
+)
+def test_a_tuple_of_dict_instruction_parts_is_sent_like_the_same_list(
+    anthropic_messages_route: respx.Route, part: Mapping[str, object]
+) -> None:
+    def sent_system(instructions: Sequence[object]) -> object:
+        litellm.responses(model="anthropic/claude-sonnet-5-5", input="Which language?", instructions=instructions)
+        return json.loads(anthropic_messages_route.calls.last.request.content)["system"]
+
+    assert sent_system((part,)) == sent_system([part])
+
+
+def test_bridged_anthropic_turn_keeps_cache_control_on_a_tuple_instruction_part(
+    anthropic_messages_route: respx.Route,
+) -> None:
+    litellm.responses(
+        model="anthropic/claude-sonnet-5-5",
+        input="Which language?",
+        instructions=({**_FRENCH_PART, "cache_control": {"type": "ephemeral"}},),
+    )
+
+    sent: Final = json.loads(anthropic_messages_route.calls.last.request.content)
+    assert [block.get("cache_control") for block in sent["system"]] == [{"type": "ephemeral"}]
 
 
 @pytest.mark.asyncio
@@ -1815,8 +1857,18 @@ async def test_router_never_cools_down_a_deployment_for_a_malformed_bridge_field
     assert sum(route.call_count for route in routes.values()) == 1
 
 
-@pytest.mark.parametrize("instructions", [5, True, 5.5], ids=["int", "bool", "float"])
-def test_pre_call_hooks_still_read_a_request_whose_instructions_are_not_iterable(instructions: object) -> None:
+@pytest.mark.parametrize(
+    "instructions",
+    [
+        pytest.param(5, id="int"),
+        pytest.param(True, id="bool"),
+        pytest.param(5.5, id="float"),
+        pytest.param(["Reply only with the word FRENCH."], id="list_of_strings"),
+        pytest.param([1, 2], id="list_of_numbers"),
+        pytest.param([{"type": "text", "text": "Reply in French."}, "That word is FRENCH."], id="part_then_string"),
+    ],
+)
+def test_pre_call_hooks_still_read_a_request_whose_instructions_the_bridge_refuses(instructions: object) -> None:
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
         input="Which language?", responses_api_request={"instructions": instructions}
     )

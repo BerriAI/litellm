@@ -308,6 +308,27 @@ class _InstructionPartObject(BaseModel):
 _INSTRUCTION_PARTS_ADAPTER: Final = TypeAdapter(list[_InstructionPart | _InstructionPartObject])
 
 
+def _is_dict_part(part: object) -> bool:
+    return isinstance(part, Mapping)
+
+
+def _as_chat_text_part(part: object) -> object:
+    if _is_dict_part(part):
+        return part
+    return {"type": "text", "text": _InstructionPartObject.model_validate(part).text}
+
+
+def _sdk_instruction_parts(instructions: object) -> tuple[object, ...]:
+    if not isinstance(instructions, (tuple, list)):
+        return ()
+    parts: Final = _OBJECT_LIST_ADAPTER.validate_python(instructions)
+    if not _is_instruction_part_list(parts):
+        return ()
+    if isinstance(instructions, list) and all(_is_dict_part(part) for part in parts):
+        return ()
+    return tuple(_as_chat_text_part(part) for part in parts)
+
+
 def _is_instruction_part_list(value: object) -> bool:
     try:
         _ = _INSTRUCTION_PARTS_ADAPTER.validate_python(value)
@@ -3795,8 +3816,11 @@ class LiteLLMCompletionResponsesConfig:
         """
         Transform a Instructions into a system message
         """
+        sdk_parts: Final = _sdk_instruction_parts(instructions)
+        if sdk_parts:
+            return ChatCompletionSystemMessage(role="system", content=list(sdk_parts))
         if isinstance(instructions, tuple):
-            return ChatCompletionSystemMessage(role="system", content=list(instructions))
+            return ChatCompletionSystemMessage(role="system", content=list(instructions) or "")
         return ChatCompletionSystemMessage(role="system", content=instructions or "")
 
     @staticmethod
