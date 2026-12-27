@@ -10,6 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial, reduce
+from http import HTTPStatus
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -100,10 +101,12 @@ _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
         "watsonx",
     )
 )
+_DOCS_PAGE_NAMES: Final = frozenset(("scalar", "swagger"))
 _STATIC_KEY_HEADERS: Final = frozenset((MCP_API_KEY_HEADER, "authorization"))
 _LITE_EXECUTABLES: Final = frozenset(("lite", "lite.exe"))
 _LITE_HELPER_ARGS: Final = ("auth", "print-token", MCP_HEADERS_FLAG)
 _GET_WITHOUT_REDIRECTS: Final = partial(requests.get, allow_redirects=False)
+_POST_WITHOUT_REDIRECTS: Final = partial(requests.post, allow_redirects=False)
 
 
 class _ListedServer(LiteLLMBaseModel):
@@ -178,6 +181,15 @@ def fetch_mcp_server_names(
         return PiSyncError(f"Unexpected /v1/mcp/server response from the proxy: {error}", kind=ListingFailure.BAD_BODY)
     names: Final = (server.alias or server.server_name or server.server_id for server in listed)
     return tuple(name for name in names if name)
+
+
+def _docs_page_answers(url: str, post: Callable[..., requests.Response]) -> bool:
+    """The gateway's docs pages are static files, which refuse the POST every MCP call makes. The probe carries
+    no key."""
+    try:
+        return post(url, timeout=10).status_code == HTTPStatus.METHOD_NOT_ALLOWED
+    except requests.RequestException:
+        return False
 
 
 def _listing_error(gateway: str, error: PiSyncError, credential: ClaudeCredential) -> str:
@@ -577,6 +589,7 @@ def configure_mcp_servers(
     vault: SecretVault,
     *,
     get: Callable[..., requests.Response] = _GET_WITHOUT_REDIRECTS,
+    post: Callable[..., requests.Response] = _POST_WITHOUT_REDIRECTS,
     helper: Callable[[str], ApiKeyHelper | None] = lite_api_key_helper,
     codex_version: Callable[[], str | None] = installed_codex_version,
     codex_login: Callable[[], str | None] = codex_login_refusal,
@@ -601,13 +614,20 @@ def configure_mcp_servers(
         if "/" not in name and (name in _MISROUTED_NAMES or not _MISROUTED_CHARACTERS.isdisjoint(name))
     )
     taken: Final = tuple(name for name in listed if name in _NAMES_OF_OTHER_GATEWAY_APIS)
+    docs_pages: Final = tuple(
+        name
+        for name in listed
+        if name in _DOCS_PAGE_NAMES and _docs_page_answers(f"{gateway}/{quote(name, safe='')}/mcp", post)
+    )
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
     if misrouted:
         click.echo(f"Skipped {', '.join(misrouted)}, since the gateway would route that URL beyond that one server.")
     if taken:
         click.echo(f"Skipped {', '.join(taken)}, since the gateway serves another of its APIs at that URL.")
-    skipped: Final = frozenset((*unroutable, *misrouted, *taken))
+    if docs_pages:
+        click.echo(f"Skipped {', '.join(docs_pages)}, since the gateway's docs pages answer at that URL.")
+    skipped: Final = frozenset((*unroutable, *misrouted, *taken, *docs_pages))
     urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if name not in skipped}
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     _write(plans, commit)

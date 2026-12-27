@@ -1598,13 +1598,65 @@ def test_no_entry_is_written_for_a_name_the_gateway_route_table_gives_to_another
 ) -> None:
     answered_elsewhere: Final = _names_another_route_answers(load_route_table())
     assert {"openai", "anthropic", "langfuse", "search"} <= set(answered_elsewhere)
-    taken_only_while_the_docs_pages_are_on: Final = ("scalar", "swagger")
 
-    _refresh_docs_with_a_key((*answered_elsewhere, *taken_only_while_the_docs_pages_are_on, "docs"))
+    _refresh_docs_with_a_key((*answered_elsewhere, "docs"))
 
-    assert list(tools.claude_servers()) == [*taken_only_while_the_docs_pages_are_on, "docs"]
-    assert list(tools.codex_servers()) == [*taken_only_while_the_docs_pages_are_on, "docs"]
+    assert list(tools.claude_servers()) == ["docs"]
+    assert list(tools.codex_servers()) == ["docs"]
     assert f"Skipped {', '.join(answered_elsewhere)}, since the gateway serves another" in capsys.readouterr().out
+
+
+@dataclass(frozen=True)
+class _EntryUrls:
+    """The gateway answering a POST with no key at each entry URL, and recording what was sent."""
+
+    answer: Callable[[str], _Answer]
+    sent: list[tuple[str, dict[str, object]]] = field(default_factory=list)
+
+    def __call__(self, url: str, **request: object) -> _Answer:
+        self.sent.append((url, request))
+        return self.answer(url)
+
+
+def _docs_pages_on(url: str) -> _Answer:
+    return _Answer(405)
+
+
+def _docs_pages_off(url: str) -> _Answer:
+    return _Answer(401)
+
+
+def _no_answer(url: str) -> _Answer:
+    raise requests.ConnectionError("connection refused")
+
+
+@pytest.mark.parametrize(
+    ("answer", "written"),
+    [
+        pytest.param(_docs_pages_on, ["docs"], id="docs pages on"),
+        pytest.param(_docs_pages_off, ["scalar", "swagger", "docs"], id="docs pages off"),
+        pytest.param(_no_answer, ["scalar", "swagger", "docs"], id="no answer"),
+    ],
+)
+def test_a_server_named_after_a_docs_page_is_skipped_only_while_the_gateway_serves_that_page_at_its_url(
+    tools: _Tools, capsys: pytest.CaptureFixture[str], answer: Callable[[str], _Answer], written: list[str]
+) -> None:
+    entry_urls: Final = _EntryUrls(answer)
+
+    configure_mcp_servers(
+        _context(api_key=VIRTUAL_KEY),
+        FakeSecretVault(),
+        get=_serving("scalar", "swagger", "docs"),
+        post=entry_urls,
+        codex_version=_codex_with_helpers,
+        codex_login=_login_readable,
+    )
+
+    assert list(tools.claude_servers()) == written
+    assert list(tools.codex_servers()) == written
+    assert entry_urls.sent == [(f"{GATEWAY}/{name}/mcp", {"timeout": 10}) for name in ("scalar", "swagger")]
+    note: Final = "Skipped scalar, swagger, since the gateway's docs pages answer at that URL."
+    assert (note in capsys.readouterr().out) == (written == ["docs"])
 
 
 @pytest.mark.parametrize(
