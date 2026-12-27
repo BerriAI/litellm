@@ -4334,6 +4334,56 @@ class RustDailyCustomerMemberSpendRepository:
     def __new__(cls, database: RustDatabase) -> RustDailyCustomerMemberSpendRepository: ...
     def upsert_daily_customer_member(self, rows: str) -> Future[int]: ...
 
+_ActivityFilters = tuple[str, str, str, list[str] | None, list[str], list[str] | None, str]
+
+@final
+class RustDailyActivityRepository:
+    def __new__(cls, database: RustDatabase) -> RustDailyActivityRepository: ...
+    def report_rows(
+        self,
+        scope: _ActivityFilters,
+        kind: str,
+        limit: int,
+        page_dates: tuple[str, str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def report_pages(
+        self, scope: _ActivityFilters, kind: str, limit: int, *, use_writer: bool = False
+    ) -> Future[tuple[list[tuple[str | None, bytes]], list[str], list[str]]]: ...
+    def daily_count(self, scope: _ActivityFilters, *, use_writer: bool = False) -> Future[int]: ...
+    def daily_page(
+        self, scope: _ActivityFilters, limit: int, offset: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def key_page(
+        self, scope: _ActivityFilters, limit: int, offset: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def user_page(
+        self, scope: _ActivityFilters, limit: int, offset: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def search_keys(
+        self, scope: _ActivityFilters, search: str, limit: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def top_keys_for_model(
+        self, scope: _ActivityFilters, by_group: bool, model: str, limit: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def cache_leakage(self, scope: _ActivityFilters, limit: int, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def customer_teams(
+        self, scope: _ActivityFilters, row_ids: list[str] | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def customer_rows(
+        self, scope: _ActivityFilters, offset: int, limit: int, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def export_daily(
+        self,
+        scope: _ActivityFilters,
+        kind: str,
+        page: tuple[tuple[str, str, str] | None, int],
+        redact: list[str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+
 @final
 class RustDailyUserSpendRepository:
     def __new__(cls, database: RustDatabase) -> RustDailyUserSpendRepository: ...
@@ -5887,6 +5937,7 @@ __all__ = [
     "RustDailyTagSpendRepository",
     "RustDailyTeamSpendRepository",
     "RustDailyToolSpendRepository",
+    "RustDailyActivityRepository",
     "RustDailyUserSpendRepository",
     "RustDatabase",
     "RustDatabaseFailure",

@@ -1,0 +1,14 @@
+WITH scoped AS NOT MATERIALIZED (
+    SELECT r.*, tag AS scope_entity
+    FROM "LiteLLM_DailyTagSpend" r
+    WHERE date >= $1::text AND date <= $2::text
+      AND ($3::text[] IS NULL OR tag = ANY($3))
+      AND (tag IS NULL OR tag <> ALL($4::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')
+           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))
+)
+, activity AS NOT MATERIALIZED (SELECT * FROM scoped)
+SELECT (to_jsonb(activity) - 'scope_entity') AS "row!: crate::RawJson"
+FROM activity ORDER BY date DESC, id ASC
+LIMIT $7 OFFSET $8

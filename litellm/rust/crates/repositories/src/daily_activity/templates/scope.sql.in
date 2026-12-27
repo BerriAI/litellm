@@ -1,0 +1,10 @@
+WITH scoped AS NOT MATERIALIZED (
+    SELECT r.*, @entity@ AS scope_entity
+    FROM "@table@" r
+    WHERE date >= $1::text AND date <= $2::text
+      AND ($3::text[] IS NULL OR @entity@ = ANY($3))
+      AND (@entity@ IS NULL OR @entity@ <> ALL($4::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')
+           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))@apps@
+)

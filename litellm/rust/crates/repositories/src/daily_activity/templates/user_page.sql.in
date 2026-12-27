@@ -1,0 +1,13 @@
+, ranked AS (
+    SELECT NULLIF(scope_entity, '') AS user_id, @user_metrics@, SUM(spend::numeric) AS rank_spend
+    FROM activity GROUP BY NULLIF(scope_entity, '')
+)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT (SELECT COUNT(*) FROM ranked)::bigint AS total_users, page.*
+    FROM (SELECT 1) AS one
+    LEFT JOIN LATERAL (
+        SELECT * FROM ranked ORDER BY rank_spend DESC, user_id ASC NULLS LAST
+        LIMIT $7 OFFSET $8
+    ) AS page ON TRUE
+) result

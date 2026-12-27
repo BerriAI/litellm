@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, end_user_id AS scope_entity\n    FROM \"LiteLLM_DailyEndUserSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR end_user_id = ANY($3))\n      AND (end_user_id IS NULL OR end_user_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, scoped_keys AS MATERIALIZED (\n    SELECT DISTINCT api_key FROM scoped\n), direct AS MATERIALIZED (\n    SELECT s.api_key, k.token, k.team_id\n    FROM scoped_keys s\n    LEFT JOIN LATERAL (\n        SELECT v.token, v.team_id FROM (\n            SELECT token, team_id, 0 AS priority, NULL::timestamp AS deleted_at\n            FROM \"LiteLLM_VerificationToken\"\n            UNION ALL\n            SELECT token, team_id, 1 AS priority, deleted_at\n            FROM \"LiteLLM_DeletedVerificationToken\"\n        ) v\n        WHERE v.token = s.api_key ORDER BY priority, deleted_at DESC LIMIT 1\n    ) k ON TRUE\n), missing AS MATERIALIZED (\n    SELECT api_key FROM direct WHERE token IS NULL AND api_key ~ '^[0-9a-f]{64}$'\n), active_recovered AS MATERIALIZED (\n    SELECT encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM missing))\n), still_missing AS MATERIALIZED (\n    SELECT api_key FROM missing WHERE NOT EXISTS (\n        SELECT 1 FROM active_recovered WHERE digest = missing.api_key\n    )\n), deleted_recovered AS MATERIALIZED (\n    SELECT DISTINCT ON (token) encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_DeletedVerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM still_missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM still_missing))\n    ORDER BY token, deleted_at DESC\n), customer_keys AS MATERIALIZED (\n    SELECT d.api_key, COALESCE(NULLIF(\n        CASE WHEN d.token IS NOT NULL THEN d.team_id ELSE COALESCE(a.team_id, h.team_id) END,\n        ''), 'Unassigned') AS team_id\n    FROM direct d LEFT JOIN active_recovered a ON d.api_key = a.digest\n    LEFT JOIN deleted_recovered h ON d.api_key = h.digest\n), activity AS NOT MATERIALIZED (\n    SELECT scoped.* FROM scoped\n    WHERE ($6 -> 'team_ids') IS NULL OR api_key IN (\n        SELECT api_key FROM customer_keys\n        WHERE team_id IN (SELECT jsonb_array_elements_text($6 -> 'team_ids'))\n    )\n)\n, ranked AS (\n    SELECT api_key, COALESCE(SUM(spend), 0)::float AS spend,\n                    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,\n                    COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,\n                    (COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0))::bigint AS total_tokens,\n                    COALESCE(SUM(api_requests), 0)::bigint AS api_requests,\n                    COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,\n                    COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,\n                    COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,\n                    COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens, SUM(spend::numeric) AS rank_spend\n    FROM activity WHERE api_key <> ($6 ->> 'sentinel') GROUP BY api_key\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT (SELECT COUNT(*) FROM ranked)::bigint AS total_api_keys, page.*\n    FROM (SELECT 1) AS one\n    LEFT JOIN LATERAL (\n        SELECT * FROM ranked ORDER BY rank_spend DESC, CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                                       WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n        LIMIT $7 OFFSET $8\n    ) AS page ON TRUE\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "52d59d34420ccf5f748e519baafa67230374bbea195660915d5d47cd31dc7686"
+}

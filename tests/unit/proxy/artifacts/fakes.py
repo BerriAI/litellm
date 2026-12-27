@@ -365,40 +365,6 @@ class FakeTransaction:
         self.litellm_teamtable = database.litellm_teamtable
         self.litellm_organizationmembership = database.litellm_organizationmembership
         self.users = users
-        self._tx_id: str | None = None
-
-    @property
-    def _engine(self) -> "FakeTransaction":
-        return self
-
-    async def start_transaction(self, *, content: str) -> str:
-        if json.loads(content)["isolation_level"] == "RepeatableRead":
-            (
-                self.litellm_artifacttable,
-                self.litellm_config,
-                self.litellm_teamtable,
-                self.litellm_organizationmembership,
-            ) = deepcopy(
-                (
-                    self.litellm_artifacttable,
-                    self.litellm_config,
-                    self.litellm_teamtable,
-                    self.litellm_organizationmembership,
-                )
-            )
-        return "listing"
-
-    async def commit_transaction(self, tx_id: str) -> None:
-        return None
-
-    async def rollback_transaction(self, tx_id: str) -> None:
-        return None
-
-    async def execute_raw(self, statement: str) -> int:
-        """Postgres behind Prisma's pgbouncer mode, where Prisma has run a statement before the caller's first."""
-        if "ISOLATION LEVEL" in statement:
-            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-        return 0
 
     async def __aenter__(self) -> "FakeTransaction":
         return self
@@ -423,6 +389,8 @@ class FakeTransaction:
         return sorted(named, key=lambda row: row["user_id"])[:limit]
 
     async def query_raw(self, query: str, *parameters: object) -> list[dict[str, object]]:
+        if "pg_advisory_xact_lock" in query:
+            return await self.litellm_config.query_raw(query, *parameters)
         if "FOR NO KEY UPDATE" in query:
             await self.litellm_artifacttable.land_the_other_request()
             return []
@@ -464,7 +432,7 @@ def fake_prisma(
         tx=lambda: config,
     )
     transaction = partial(FakeTransaction, database, people)
-    database._copy = transaction
+    database.snapshot = lambda: deepcopy(transaction())
     return SimpleNamespace(db=database, writer_db=database, tx=transaction, users=people)
 
 

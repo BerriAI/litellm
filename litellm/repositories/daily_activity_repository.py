@@ -1,50 +1,30 @@
 import asyncio
 import re
 import zlib
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import Final, Generic, Protocol, TypeVar
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter, ValidationError
-from typing_extensions import assert_never
 
 from litellm import constants
 from litellm._logging import verbose_proxy_logger
-from litellm.constants import UNKNOWN_MODEL_SPEND_LOG_MODEL
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker, redact_credentials_in_payload
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.repositories.daily_activity_sql import (
     EXPORT_METADATA_DROPPED_KEYS,
+    ActivityFilters,
     ExportCursor,
-    SqlQuery,
-    adjust_dates_for_timezone,
-    build_aggregated_sql,
-    build_cache_leakage_keys_sql,
-    build_customer_daily_rows_sql,
-    build_customer_team_rollup_sql,
-    build_entity_rollup_sql,
-    build_export_sql,
-    build_guardrail_spend_sql,
-    build_key_page_sql,
-    build_key_search_sql,
-    build_model_top_keys_sql,
-    build_user_page_sql,
-)
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.repeatable_read_transaction import (
-    RepeatableReadConnection,
-    RepeatableReadTransaction,
-    repeatable_read_transaction,
 )
 from litellm.types.repositories.daily_activity import (
     AggregatedRows,
     CustomerTeamRollupRow,
     DailyActivityProxyReads,
-    DailyActivityRow,
     DailyActivityScope,
     DailyActivityTable,
     DailyRowsPage,
@@ -79,41 +59,9 @@ _ACTIVE_TOKENS: Final = TypeAdapter(tuple[_VerificationTokenRow, ...])
 _DELETED_TOKENS: Final = TypeAdapter(tuple[_DeletedVerificationTokenRow, ...])
 
 
-class _QueryRaw(Protocol):
-    async def __call__(self, query: str, *values: object) -> Sequence[Mapping[str, object]] | None: ...
-
-
-class _DailyActivityDatabase(Protocol):
-    query_raw: _QueryRaw
-
-    @property
-    def litellm_dailyuserspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailyteamspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailytagspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailyorganizationspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailyenduserspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailycustomermemberspend(self) -> TableActions[DailyActivityRow]: ...
-
-    @property
-    def litellm_dailyagentspend(self) -> TableActions[DailyActivityRow]: ...
-
-
 class DailyActivityDatabase(Protocol):
     @property
-    def read_db(self) -> RepeatableReadConnection: ...
-
-    @property
-    def db(self) -> _DailyActivityDatabase: ...
+    def db(self) -> object: ...
 
 
 _GROUPING_ADAPTER: Final = TypeAdapter(tuple[GroupingSetsRow, ...])
@@ -175,27 +123,6 @@ def _metadata_tags(value: object) -> tuple[str, ...]:
         return tuple(_METADATA_TAGS_ADAPTER.validate_python(stable_value))
     except ValidationError:
         return ()
-
-
-def _daily_rows_table(
-    prisma_client: DailyActivityDatabase, table: DailyActivityTable
-) -> TableActions[DailyActivityRow]:
-    if table is DailyActivityTable.USER:
-        return prisma_client.db.litellm_dailyuserspend
-    if table is DailyActivityTable.TEAM:
-        return prisma_client.db.litellm_dailyteamspend
-    if table is DailyActivityTable.TAG:
-        return prisma_client.db.litellm_dailytagspend
-    if table is DailyActivityTable.ORGANIZATION:
-        return prisma_client.db.litellm_dailyorganizationspend
-    if table is DailyActivityTable.CUSTOMER:
-        return prisma_client.db.litellm_dailyenduserspend
-    if table is DailyActivityTable.CUSTOMER_MEMBER:
-        return prisma_client.db.litellm_dailycustomermemberspend
-    if table is DailyActivityTable.AGENT:
-        return prisma_client.db.litellm_dailyagentspend
-    assert_never(table)
-    raise AssertionError("unreachable")
 
 
 _EXPORT_UNSEPARATED_CREDENTIAL_NAMES: Final[frozenset[str]] = frozenset(
@@ -286,16 +213,6 @@ def _next_export_cursor(batch: tuple[ExportRow, ...], export_type: ExportType) -
     return ExportCursor(date=last.date, entity_id=last.entity_id, group_key=cursor_key or "")
 
 
-@dataclass(frozen=True, slots=True)
-class _CursorRow:
-    date: str | None
-    api_key: str | None
-    entity_id: str | None
-    payload: str
-
-
-_CURSOR_ROWS: Final = TypeAdapter(tuple[_CursorRow, ...])
-_REPORT_PAGE_SIZE: Final = 256
 _ReportRow = TypeVar("_ReportRow")
 
 
@@ -313,59 +230,34 @@ class PackedDailyRollups(Generic[_ReportRow]):
         return tuple(chain.from_iterable(chunks))
 
 
-@dataclass(frozen=True, slots=True)
-class _PackedPage:
-    day: str | None
-    payload: bytes
-    api_keys: frozenset[str]
-    entity_ids: frozenset[str]
+def _validate_report_limit(api_key_limit: int) -> None:
+    if not 1 <= api_key_limit <= constants.USAGE_TOP_API_KEYS_MAX:
+        raise ValueError(f"api_key_limit must be between 1 and {constants.USAGE_TOP_API_KEYS_MAX}")
 
 
-def _pack_page(day: str | None, rows: tuple[_CursorRow, ...]) -> _PackedPage:
-    return _PackedPage(
-        day,
-        zlib.compress(("[" + ",".join(row.payload for row in rows) + "]").encode(), level=1),
-        frozenset(row.api_key for row in rows if row.api_key),
-        frozenset(row.entity_id for row in rows if row.entity_id),
-    )
+def _validate_page(offset: int, limit: int, maximum: int) -> None:
+    if not 1 <= limit <= maximum:
+        raise ValueError(f"limit must be between 1 and {maximum}")
+    if offset < 0:
+        raise ValueError("offset must be non-negative")
 
 
 async def _read_rollup_pages(
-    transaction: RepeatableReadTransaction, query: SqlQuery, with_entity_ids: bool
-) -> AsyncIterator[_PackedPage]:
-    from litellm.proxy.db.db_span import db_span
-    from litellm.proxy.db.prisma_query_span import sql_relation
-
-    async with db_span("daily_activity_query", sql_relation(query.sql)):
-        entity: Final = "r.entity_id" if with_entity_ids else "NULL::text"
-        await transaction.execute_raw(
-            f"DECLARE daily_activity NO SCROLL CURSOR FOR "
-            f"SELECT r.date, r.api_key, {entity} AS entity_id, row_to_json(r)::text AS payload FROM ({query.sql}) r "
-            "ORDER BY r.date DESC NULLS FIRST",
-            *query.params,
-        )
-        while batch := _CURSOR_ROWS.validate_python(
-            await transaction.query_raw(f"FETCH FORWARD {_REPORT_PAGE_SIZE} FROM daily_activity") or ()
-        ):
-            for day, day_rows in groupby(batch, key=lambda row: row.date):
-                yield _pack_page(day, tuple(day_rows))
-            if len(batch) < _REPORT_PAGE_SIZE:
-                break
-        await transaction.execute_raw("CLOSE daily_activity")
-
-
-async def _pack_rollups(
-    transaction: RepeatableReadTransaction,
-    query: SqlQuery,
+    transaction: database_transactions.QueryTransaction,
+    scope: DailyActivityScope,
+    kind: str,
+    limit: int,
     adapter: TypeAdapter[tuple[_ReportRow, ...]],
-    *,
-    with_entity_ids: bool = False,
 ) -> PackedDailyRollups[_ReportRow]:
-    pages: Final = tuple([page async for page in _read_rollup_pages(transaction, query, with_entity_ids)])
+    pages, keys, entities = await database_rows.DailyActivityRowsRepository(transaction).report_pages(
+        ActivityFilters(scope), kind, limit
+    )
     return PackedDailyRollups(
-        MappingProxyType({day: tuple(p.payload for p in group) for day, group in groupby(pages, key=lambda p: p.day)}),
-        frozenset(chain.from_iterable(p.api_keys for p in pages)),
-        frozenset(chain.from_iterable(p.entity_ids for p in pages)),
+        MappingProxyType(
+            {day: tuple(data for _, data in group) for day, group in groupby(pages, key=lambda page: page[0])}
+        ),
+        frozenset(keys),
+        frozenset(entities),
         adapter,
     )
 
@@ -382,64 +274,36 @@ class DailyActivityRepository:
         self._prisma_client = prisma_client
         self._proxy_reads = proxy_reads
 
-    async def _query(self, query: SqlQuery) -> tuple[Mapping[str, object], ...]:
-        from litellm.proxy.db.db_span import db_span
-        from litellm.proxy.db.prisma_query_span import sql_relation
-
-        first_line: Final = query.sql.lstrip().splitlines()[0].lstrip("(").strip()
-        verbose_proxy_logger.debug("DailyActivityRepository query: %s", first_line)
-        async with db_span("daily_activity_query", sql_relation(query.sql)):
-            result: Sequence[Mapping[str, object]] | None = await self._prisma_client.db.query_raw(
-                query.sql, *query.params
-            )
-        if result is None:
-            return ()
-        return tuple(result)
-
     async def report_snapshot(
         self, scope: DailyActivityScope, *, api_key_limit: int, include_entity_breakdown: bool, include_guardrails: bool
     ) -> DailyReportSnapshot:
-        from prisma.errors import PrismaError
-
-        from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with repeatable_read_transaction(
-            self._prisma_client.read_db,
-            max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
-            timeout=timedelta(minutes=5),
+        _validate_report_limit(api_key_limit)
+        async with database_transactions.transaction(
+            self._prisma_client,
+            mode="snapshot",
+            max_wait_ms=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS * 1000,
+            timeout_ms=300000,
         ) as transaction:
-            async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SET TRANSACTION READ ONLY")
-            groups: Final = await _pack_rollups(
-                transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
-            )
+            groups: Final = await _read_rollup_pages(transaction, scope, "grouped", api_key_limit, _GROUPING_ADAPTER)
             entities: Final = (
-                await _pack_rollups(
-                    transaction,
-                    build_entity_rollup_sql(scope, api_key_limit=api_key_limit),
-                    _ENTITY_ADAPTER,
-                    with_entity_ids=True,
-                )
+                await _read_rollup_pages(transaction, scope, "entities", api_key_limit, _ENTITY_ADAPTER)
                 if include_entity_breakdown
                 else None
             )
             if not include_guardrails or scope.model:
                 return DailyReportSnapshot(groups, entities, None)
-            async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SAVEPOINT optional_guardrails")
             try:
-                guardrails: Final = await _pack_rollups(
-                    transaction, build_guardrail_spend_sql(scope), _GUARDRAIL_SPEND_ADAPTER
+                guardrails: Final = await _read_rollup_pages(
+                    transaction, scope, "guardrails", api_key_limit, _GUARDRAIL_SPEND_ADAPTER
                 )
                 return DailyReportSnapshot(groups, entities, guardrails)
             except Exception as exc:
                 if not isinstance(
-                    exc, PrismaError
+                    exc, database_transactions.QueryFailure
                 ) and not PrismaDBExceptionHandler.is_database_service_unavailable_error(exc):
                     raise
-                async with db_span("daily_activity_transaction", None):
-                    await transaction.execute_raw("ROLLBACK TO SAVEPOINT optional_guardrails")
                 verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
                 return DailyReportSnapshot(groups, entities, None)
 
@@ -451,15 +315,14 @@ class DailyActivityRepository:
         api_key_limit: int,
         page_dates: tuple[str, str] | None = None,
     ) -> AggregatedRows:
-        grouping_query: Final = build_aggregated_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
-        entity_query: Final = (
-            build_entity_rollup_sql(scope, api_key_limit=api_key_limit, page_dates=page_dates)
-            if include_entity_breakdown
-            else None
-        )
+        _validate_report_limit(api_key_limit)
+        repository: Final = database_rows.DailyActivityRowsRepository(self._prisma_client)
+        filters: Final = ActivityFilters(scope)
         grouping_result, entity_result = await asyncio.gather(
-            self._query(grouping_query),
-            self._query(entity_query) if entity_query is not None else asyncio.sleep(0, result=None),
+            repository.report_rows(filters, "grouped", api_key_limit, page_dates),
+            repository.report_rows(filters, "entities", api_key_limit, page_dates)
+            if include_entity_breakdown
+            else asyncio.sleep(0, result=None),
         )
         grouping_rows: Final = _GROUPING_ADAPTER.validate_python(grouping_result)
         entity_rows: Final = None if entity_result is None else _ENTITY_ADAPTER.validate_python(entity_result)
@@ -473,18 +336,28 @@ class DailyActivityRepository:
         )
 
     async def guardrail_spend(self, scope: DailyActivityScope) -> tuple[GuardrailSpendRow, ...]:
-        return _GUARDRAIL_SPEND_ADAPTER.validate_python(await self._query(build_guardrail_spend_sql(scope)))
+        return _GUARDRAIL_SPEND_ADAPTER.validate_python(
+            await database_rows.DailyActivityRowsRepository(self._prisma_client).report_rows(
+                ActivityFilters(scope), "guardrails", 0, None
+            )
+        )
 
     async def search_keys(self, scope: DailyActivityScope, *, search: str, limit: int) -> tuple[str, ...]:
         if not 1 <= limit <= constants.USAGE_KEY_SEARCH_MAX:
             raise ValueError(f"limit must be between 1 and {constants.USAGE_KEY_SEARCH_MAX}")
-        query: Final = build_key_search_sql(scope, search=search, limit=limit)
-        rows: Final = _KEY_SPEND_ADAPTER.validate_python(await self._query(query))
+        escaped: Final = search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        rows: Final = _KEY_SPEND_ADAPTER.validate_python(
+            await database_rows.DailyActivityRowsRepository(self._prisma_client).search_keys(
+                ActivityFilters(scope), f"%{escaped}%", limit
+            )
+        )
         return tuple(row.api_key for row in rows)
 
     async def key_page(self, scope: DailyActivityScope, *, offset: int, limit: int) -> KeyPage:
-        query: Final = build_key_page_sql(scope, offset=offset, limit=limit)
-        result: Final = await self._query(query)
+        _validate_page(offset, limit, constants.USAGE_KEY_PAGE_MAX)
+        result: Final = await database_rows.DailyActivityRowsRepository(self._prisma_client).key_page(
+            ActivityFilters(scope), limit, offset
+        )
         total_api_keys_value: Final = result[0].get("total_api_keys") if result else 0
         total_api_keys: Final = (
             _KEY_PAGE_TOTAL_ADAPTER.validate_python(total_api_keys_value) if total_api_keys_value is not None else 0
@@ -493,8 +366,10 @@ class DailyActivityRepository:
         return KeyPage(rows=rows, total_api_keys=total_api_keys)
 
     async def user_page(self, scope: DailyActivityScope, *, offset: int, limit: int) -> UserPage:
-        query: Final = build_user_page_sql(scope, offset=offset, limit=limit)
-        result: Final = await self._query(query)
+        _validate_page(offset, limit, constants.USAGE_USER_PAGE_MAX)
+        result: Final = await database_rows.DailyActivityRowsRepository(self._prisma_client).user_page(
+            ActivityFilters(scope), limit, offset
+        )
         total_users_value: Final = result[0].get("total_users") if result else 0
         total_users: Final = (
             _KEY_PAGE_TOTAL_ADAPTER.validate_python(total_users_value) if total_users_value is not None else 0
@@ -524,37 +399,33 @@ class DailyActivityRepository:
     ) -> tuple[KeySpendRow, ...]:
         if not 1 <= limit <= constants.USAGE_MODEL_TOP_KEYS_MAX:
             raise ValueError(f"limit must be between 1 and {constants.USAGE_MODEL_TOP_KEYS_MAX}")
-        query: Final = build_model_top_keys_sql(
-            scope,
-            model_group=model_group,
-            by_model_group=by_model_group,
-            limit=limit,
+        return _KEY_SPEND_ADAPTER.validate_python(
+            await database_rows.DailyActivityRowsRepository(self._prisma_client).top_keys_for_model(
+                ActivityFilters(scope), by_model_group, model_group, limit
+            )
         )
-        return _KEY_SPEND_ADAPTER.validate_python(await self._query(query))
 
     async def cache_leakage_keys(self, scope: DailyActivityScope, *, limit: int) -> tuple[KeySpendRow, ...]:
         if not 1 <= limit <= constants.USAGE_CACHE_LEAKAGE_KEYS_MAX:
             raise ValueError(f"limit must be between 1 and {constants.USAGE_CACHE_LEAKAGE_KEYS_MAX}")
-        query: Final = build_cache_leakage_keys_sql(scope, limit=limit)
-        return _KEY_SPEND_ADAPTER.validate_python(await self._query(query))
+        return _KEY_SPEND_ADAPTER.validate_python(
+            await database_rows.DailyActivityRowsRepository(self._prisma_client).cache_leakage(
+                ActivityFilters(scope), limit
+            )
+        )
 
     async def export_rows(
         self, scope: DailyActivityScope, *, export_type: ExportType, include_metadata: bool = False
     ) -> AsyncIterator[ExportRow]:
         batch_size: Final = constants.USAGE_EXPORT_BATCH_SIZE
+        if batch_size < 1:
+            raise ValueError("limit must be positive")
+        repository: Final = database_rows.DailyActivityRowsRepository(self._prisma_client)
+        filters: Final = ActivityFilters(scope)
         cursor: ExportCursor | None = None  # rebind-ok: each page advances the export keyset cursor
-        while True:
-            batch: tuple[ExportRow, ...] = _EXPORT_ADAPTER.validate_python(
-                await self._query(
-                    build_export_sql(
-                        scope,
-                        export_type=export_type,
-                        after=cursor,
-                        batch_size=batch_size,
-                        include_metadata=include_metadata,
-                    )
-                )
-            )
+        while batch := _EXPORT_ADAPTER.validate_python(
+            await repository.export_daily(filters, export_type, cursor, batch_size, include_metadata)
+        ):
             for row in batch:
                 yield _with_redacted_metadata(row)
             if len(batch) < batch_size:
@@ -626,57 +497,25 @@ class DailyActivityRepository:
         )
 
     async def daily_rows(self, scope: DailyActivityScope, *, page: int, page_size: int) -> DailyRowsPage:
+        offset: Final = (page - 1) * page_size
+        repository: Final = database_rows.DailyActivityRowsRepository(self._prisma_client)
+        filters: Final = ActivityFilters(scope)
         if scope.table is DailyActivityTable.CUSTOMER and scope.team_ids is not None:
             result: Final = _CUSTOMER_DAILY_ROWS_ADAPTER.validate_python(
-                await self._query(build_customer_daily_rows_sql(scope, page=page, page_size=page_size))
+                await repository.customer_rows(filters, offset, page_size)
             )[0]
             return DailyRowsPage(total_count=result.total_count, rows=result.rows)
-        table: Final = _daily_rows_table(self._prisma_client, scope.table)
-        adjusted_start, adjusted_end = adjust_dates_for_timezone(
-            scope.start_date,
-            scope.end_date,
-            scope.timezone_offset_minutes,
-            include_current_utc_day=scope.include_current_utc_day,
-        )
-        exclusion_filter: Final = (
-            {
-                "OR": [
-                    {scope.entity_id_field: None},
-                    {scope.entity_id_field: {"not": {"in": list(scope.exclude_entity_ids)}}},
-                ]
-            }
-            if scope.exclude_entity_ids
-            else {}
-        )
-        conditions: Final = {
-            "date": {"gte": adjusted_start, "lte": adjusted_end},
-            **({"app_id": scope.app_id} if scope.app_id is not None else {}),
-            **({"app_group_id": scope.app_group_id} if scope.app_group_id is not None else {}),
-            **({scope.entity_id_field: {"in": list(scope.entity_ids)}} if scope.entity_ids is not None else {}),
-            **exclusion_filter,
-            **(
-                {"AND": [{"OR": [{"model": None}, {"model": ""}, {"model": scope.model}]}]}
-                if scope.model == UNKNOWN_MODEL_SPEND_LOG_MODEL
-                else {"model": scope.model}
-                if scope.model
-                else {}
-            ),
-            **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
-        }
         count, rows = await asyncio.gather(
-            table.count(where=conditions),
-            table.find_many(
-                where=conditions,
-                skip=(page - 1) * page_size,
-                take=page_size,
-                order=({"date": "desc"}, {"id": "asc"}),
-            ),
+            repository.daily_count(filters),
+            repository.daily_page(filters, page_size, offset),
         )
-        return DailyRowsPage(total_count=count, rows=tuple(rows))
+        return DailyRowsPage(total_count=count, rows=rows)
 
     async def customer_team_spend(
         self, scope: DailyActivityScope, *, row_ids: tuple[str, ...] | None = None
     ) -> tuple[CustomerTeamRollupRow, ...]:
         return _CUSTOMER_TEAM_ADAPTER.validate_python(
-            await self._query(build_customer_team_rollup_sql(scope, row_ids=row_ids))
+            await database_rows.DailyActivityRowsRepository(self._prisma_client).customer_teams(
+                ActivityFilters(scope), row_ids
+            )
         )

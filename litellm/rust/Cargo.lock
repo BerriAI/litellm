@@ -5212,6 +5212,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "cuid1",
+ "flate2",
+ "futures-util",
  "jiff",
  "litellm-call-scope",
  "litellm-core-utils",

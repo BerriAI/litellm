@@ -1,0 +1,10 @@
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT api_key, @key_metrics@
+    FROM activity
+    WHERE api_key <> ($6 ->> 'sentinel')
+      AND CASE WHEN $7::boolean THEN COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), $6 ->> 'unknown_group')
+               ELSE COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model') END = $8::text
+    GROUP BY api_key ORDER BY SUM(spend::numeric) DESC, @key@
+    LIMIT $9
+) result

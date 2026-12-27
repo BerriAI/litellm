@@ -1,0 +1,59 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, agent_id AS scope_entity\n    FROM \"LiteLLM_DailyAgentSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR agent_id = ANY($3))\n      AND (agent_id IS NULL OR agent_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\n, rollups AS (\n    SELECT g.date, g.guardrail_id, COALESCE(t.guardrail_name, g.guardrail_id) AS guardrail_name, g.api_key,\n           COALESCE(SUM(g.cost), 0)::float AS spend,\n           COALESCE(SUM(CASE WHEN g.cost IS NULL THEN g.units ELSE g.untracked_units END), 0)::bigint AS untracked_units\n    FROM \"LiteLLM_DailyGuardrailUsageUnits\" g\n    LEFT JOIN \"LiteLLM_GuardrailsTable\" t ON t.guardrail_id = g.guardrail_id\n    WHERE g.date >= $1 AND g.date <= $2\n      AND EXISTS (SELECT 1 FROM activity a WHERE a.date = g.date AND a.api_key = g.api_key)\n    GROUP BY g.date, g.guardrail_id, t.guardrail_name, g.api_key\n)\nSELECT date AS \"day?\", api_key AS \"api_key?\", NULL::text AS \"entity_id?\",\n       row_to_json(r) AS \"payload!: crate::RawJson\"\nFROM rollups r ORDER BY date DESC NULLS FIRST\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_DailyGuardrailUsageUnits\"",
+            "name": "date"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "api_key?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_DailyGuardrailUsageUnits\"",
+            "name": "api_key"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "entity_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "payload!: crate::RawJson",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null,
+      null
+    ]
+  },
+  "hash": "96e99042289f4e27759241f1c19e675578922cd28fea0a8a2d596e4da266faf1"
+}

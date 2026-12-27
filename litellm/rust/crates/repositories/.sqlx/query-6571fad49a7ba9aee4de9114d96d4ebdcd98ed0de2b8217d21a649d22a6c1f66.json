@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, end_user_id AS scope_entity\n    FROM \"LiteLLM_DailyEndUserSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR end_user_id = ANY($3))\n      AND (end_user_id IS NULL OR end_user_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, scoped_keys AS MATERIALIZED (\n    SELECT DISTINCT api_key FROM scoped\n), direct AS MATERIALIZED (\n    SELECT s.api_key, k.token, k.team_id\n    FROM scoped_keys s\n    LEFT JOIN LATERAL (\n        SELECT v.token, v.team_id FROM (\n            SELECT token, team_id, 0 AS priority, NULL::timestamp AS deleted_at\n            FROM \"LiteLLM_VerificationToken\"\n            UNION ALL\n            SELECT token, team_id, 1 AS priority, deleted_at\n            FROM \"LiteLLM_DeletedVerificationToken\"\n        ) v\n        WHERE v.token = s.api_key ORDER BY priority, deleted_at DESC LIMIT 1\n    ) k ON TRUE\n), missing AS MATERIALIZED (\n    SELECT api_key FROM direct WHERE token IS NULL AND api_key ~ '^[0-9a-f]{64}$'\n), active_recovered AS MATERIALIZED (\n    SELECT encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM missing))\n), still_missing AS MATERIALIZED (\n    SELECT api_key FROM missing WHERE NOT EXISTS (\n        SELECT 1 FROM active_recovered WHERE digest = missing.api_key\n    )\n), deleted_recovered AS MATERIALIZED (\n    SELECT DISTINCT ON (token) encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_DeletedVerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM still_missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM still_missing))\n    ORDER BY token, deleted_at DESC\n), customer_keys AS MATERIALIZED (\n    SELECT d.api_key, COALESCE(NULLIF(\n        CASE WHEN d.token IS NOT NULL THEN d.team_id ELSE COALESCE(a.team_id, h.team_id) END,\n        ''), 'Unassigned') AS team_id\n    FROM direct d LEFT JOIN active_recovered a ON d.api_key = a.digest\n    LEFT JOIN deleted_recovered h ON d.api_key = h.digest\n), activity AS NOT MATERIALIZED (\n    SELECT scoped.* FROM scoped\n    WHERE ($6 -> 'team_ids') IS NULL OR api_key IN (\n        SELECT api_key FROM customer_keys\n        WHERE team_id IN (SELECT jsonb_array_elements_text($6 -> 'team_ids'))\n    )\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT date, NULL::text AS api_key, k.team_id,\n           (SELECT team_alias FROM \"LiteLLM_TeamTable\" t WHERE t.team_id = k.team_id) AS team_alias,\n           SUM(spend)::float AS spend,\n           0::float AS ptu_flat_cost,\n           SUM(prompt_tokens)::bigint AS prompt_tokens,\n           SUM(completion_tokens)::bigint AS completion_tokens,\n           SUM(cache_read_input_tokens)::bigint AS cache_read_input_tokens,\n           SUM(cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,\n           0::float AS cache_cost,\n           0::bigint AS priced_cache_tokens,\n           SUM(compression_saved_tokens)::bigint AS compression_saved_tokens,\n           SUM(compression_savings_spend)::float AS compression_savings_spend,\n           SUM(prompt_caching_savings_spend)::float AS prompt_caching_savings_spend,\n           SUM(gateway_injected_caching_savings_spend)::float AS gateway_injected_caching_savings_spend,\n           SUM(autorouter_savings_spend)::float AS autorouter_savings_spend,\n           SUM(guardrail_spend)::float AS guardrail_spend,\n           SUM(customer_margin_spend)::float AS customer_margin_spend,\n           SUM(api_requests)::bigint AS api_requests,\n           SUM(successful_requests)::bigint AS successful_requests,\n           SUM(failed_requests)::bigint AS failed_requests,\n           SUM(total_response_time_ms)::bigint AS total_response_time_ms,\n           SUM(timed_requests)::bigint AS timed_requests\n    FROM activity JOIN customer_keys k USING (api_key)\n    WHERE $7::text[] IS NULL OR id = ANY($7)\n    GROUP BY date, k.team_id\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6571fad49a7ba9aee4de9114d96d4ebdcd98ed0de2b8217d21a649d22a6c1f66"
+}

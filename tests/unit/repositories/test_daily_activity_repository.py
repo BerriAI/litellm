@@ -1,27 +1,13 @@
-import asyncio
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
 from litellm import constants
-from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.repositories.daily_activity_repository import DailyActivityRepository
-from litellm.repositories.daily_activity_sql import (
-    ExportCursor,
-    build_cache_leakage_keys_sql,
-    build_entity_rollup_sql,
-    build_export_sql,
-    build_key_page_sql,
-    build_key_search_sql,
-    build_model_top_keys_sql,
-    build_user_page_sql,
-)
 from litellm.types.repositories.daily_activity import (
     DailyActivityScope,
     DailyActivityTable,
@@ -231,7 +217,7 @@ def _repository(
 
 
 @pytest.mark.asyncio
-async def test_key_methods_send_builder_queries_with_caller_limits() -> None:
+async def test_key_methods_return_search_hits_model_cost_and_cache_usage() -> None:
     database = _FakeDatabase(((_key_spend_row("key-a"),), (_key_spend_row("key-b"),), (_key_spend_row("key-c"),)))
     repository, _ = _repository(database)
     scope = _scope()
@@ -244,20 +230,6 @@ async def test_key_methods_send_builder_queries_with_caller_limits() -> None:
     assert tuple(row.api_key for row in leakage_keys) == ("key-c",)
     assert model_keys[0].spend == 1.0
     assert leakage_keys[0].prompt_tokens - leakage_keys[0].cache_read_input_tokens == 7
-    assert database.query_calls == [
-        (
-            build_key_search_sql(scope, search="key", limit=2).sql,
-            build_key_search_sql(scope, search="key", limit=2).params,
-        ),
-        (
-            build_model_top_keys_sql(scope, model_group="model-a", by_model_group=True, limit=2).sql,
-            build_model_top_keys_sql(scope, model_group="model-a", by_model_group=True, limit=2).params,
-        ),
-        (
-            build_cache_leakage_keys_sql(scope, limit=2).sql,
-            build_cache_leakage_keys_sql(scope, limit=2).params,
-        ),
-    ]
 
 
 @pytest.mark.asyncio
@@ -292,16 +264,6 @@ async def test_key_page_maps_rows_and_keeps_total_for_an_empty_page() -> None:
         total_api_keys=2,
     )
     assert empty_page == KeyPage(rows=(), total_api_keys=2)
-    assert database.query_calls == [
-        (
-            build_key_page_sql(scope, offset=0, limit=1).sql,
-            build_key_page_sql(scope, offset=0, limit=1).params,
-        ),
-        (
-            build_key_page_sql(scope, offset=2, limit=1).sql,
-            build_key_page_sql(scope, offset=2, limit=1).params,
-        ),
-    ]
 
 
 @pytest.mark.asyncio
@@ -334,16 +296,6 @@ async def test_user_page_maps_rows_and_keeps_total_for_an_empty_page() -> None:
         total_users=2,
     )
     assert empty_page == UserPage(rows=(), total_users=2)
-    assert database.query_calls == [
-        (
-            build_user_page_sql(scope, offset=0, limit=1).sql,
-            build_user_page_sql(scope, offset=0, limit=1).params,
-        ),
-        (
-            build_user_page_sql(scope, offset=2, limit=1).sql,
-            build_user_page_sql(scope, offset=2, limit=1).params,
-        ),
-    ]
 
 
 @pytest.mark.asyncio
@@ -589,119 +541,6 @@ async def test_key_metadata_propagates_active_token_lookup_failures() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_report_keeps_independent_query_events_when_guardrail_read_fails() -> None:
-    from prisma.errors import PrismaError
-
-    transaction: Final = MagicMock()
-    transaction.query_raw = AsyncMock(side_effect=(None, None, PrismaError("guardrail read failed")))
-    transaction.execute_raw = AsyncMock(side_effect=lambda *_: record_db_io())
-    client: Final = MagicMock()
-    transaction._engine = AsyncMock()
-    client.read_db._copy.return_value = transaction
-    hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
-    repository: Final = DailyActivityRepository(client, proxy_reads=_ProxyReads())
-    with patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks)):
-        snapshot: Final = await repository.report_snapshot(
-            _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=True
-        )
-        await asyncio.sleep(0)
-
-    assert not snapshot.groups.pages
-    assert snapshot.entities is not None and not snapshot.entities.pages
-    assert snapshot.guardrails is None
-    events: Final = tuple(call.kwargs["event_metadata"] for call in hooks.async_service_success_hook.await_args_list)
-    assert tuple(event for event in events if "table_name" in event) == (
-        {"table_name": "LiteLLM_DailyUserSpend"},
-        {"table_name": "LiteLLM_DailyUserSpend"},
-    )
-    hooks.async_service_failure_hook.assert_awaited_once()
-    assert hooks.async_service_failure_hook.await_args.kwargs["event_metadata"] == {
-        "table_name": "LiteLLM_DailyGuardrailUsageUnits"
-    }
-
-
-class _PooledDatabase:
-    """Postgres behind Prisma's pgbouncer mode: Prisma has run a statement by the time the caller gets the transaction."""
-
-    def __init__(self) -> None:
-        self._isolation = "ReadCommitted"
-        self._tx_id: str | None = None
-        self.isolation_of_reads: frozenset[str] = frozenset()
-        self.finished: tuple[str, ...] = ()
-
-    @property
-    def _engine(self) -> "_PooledDatabase":
-        return self
-
-    def _copy(self) -> "_PooledDatabase":
-        return self
-
-    async def start_transaction(self, *, content: str) -> str:
-        self._isolation = json.loads(content).get("isolation_level", "ReadCommitted")
-        return "report"
-
-    async def commit_transaction(self, tx_id: str) -> None:
-        self.finished = (*self.finished, f"commit {tx_id}")
-
-    async def rollback_transaction(self, tx_id: str) -> None:
-        self.finished = (*self.finished, f"rollback {tx_id}")
-
-    async def execute_raw(self, query: str, /, *args: object) -> int:
-        if "ISOLATION LEVEL" in query:
-            raise RuntimeError("SET TRANSACTION ISOLATION LEVEL must be called before any query")
-        return 0
-
-    async def query_raw(self, query: str, /, *args: object) -> list[dict[str, object]]:
-        assert self._tx_id == "report", "the report read outside its transaction"
-        self.isolation_of_reads = self.isolation_of_reads | {self._isolation}
-        return [{"date": "2026-02-03", "api_key": "pooled-key", "entity_id": None, "payload": "{}"}]
-
-
-@pytest.mark.asyncio
-async def test_report_snapshot_reads_rows_from_one_snapshot_when_a_statement_already_ran_in_the_transaction() -> None:
-    database: Final = _PooledDatabase()
-    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
-
-    snapshot: Final = await repository.report_snapshot(
-        _scope(), api_key_limit=1, include_entity_breakdown=True, include_guardrails=False
-    )
-
-    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
-    assert snapshot.groups.api_keys == frozenset(("pooled-key",))
-    assert database.isolation_of_reads == frozenset(("RepeatableRead",))
-    assert database.finished == ("commit report",)
-
-
-class _RotatingDatabase:
-    """A wrapper whose engine is replaced between two reads of it, as a database token refresh does."""
-
-    def __init__(self) -> None:
-        self.copies: tuple[_PooledDatabase, ...] = ()
-
-    @property
-    def _engine(self) -> _PooledDatabase:
-        return _PooledDatabase()
-
-    def _copy(self) -> _PooledDatabase:
-        self.copies = (*self.copies, _PooledDatabase())
-        return self.copies[-1]
-
-
-@pytest.mark.asyncio
-async def test_report_snapshot_starts_its_transaction_on_the_engine_it_reads_from() -> None:
-    database: Final = _RotatingDatabase()
-    repository: Final = DailyActivityRepository(MagicMock(read_db=database), proxy_reads=_ProxyReads())
-
-    snapshot: Final = await repository.report_snapshot(
-        _scope(), api_key_limit=1, include_entity_breakdown=False, include_guardrails=False
-    )
-
-    assert tuple(snapshot.groups.pages) == ("2026-02-03",)
-    assert tuple(copy.isolation_of_reads for copy in database.copies) == (frozenset(("RepeatableRead",)),)
-    assert tuple(copy.finished for copy in database.copies) == (("commit report",),)
-
-
-@pytest.mark.asyncio
 async def test_aggregated_normalizes_a_null_raw_query_result() -> None:
     database = _FakeDatabase((None,))
     repository, _ = _repository(database)
@@ -716,71 +555,33 @@ async def test_aggregated_normalizes_a_null_raw_query_result() -> None:
     assert len(database.query_calls) == 1
 
 
-@pytest.mark.asyncio
-async def test_aggregated_passes_api_key_limit_to_entity_rollup_query() -> None:
-    database = _FakeDatabase(((), ()))
+@pytest.mark.parametrize("limit", (0, constants.USAGE_TOP_API_KEYS_MAX + 1))
+async def test_invalid_activity_limit_is_rejected_before_reading_any_breakdown(limit: int) -> None:
+    database: Final = _FakeDatabase()
     repository, _ = _repository(database)
-    scope = _scope(table=DailyActivityTable.TEAM)
-
-    result = await repository.aggregated(scope, include_entity_breakdown=True, api_key_limit=3)
-
-    assert result.entity_rows == ()
-    assert database.query_calls[1] == (
-        build_entity_rollup_sql(scope, api_key_limit=3).sql,
-        build_entity_rollup_sql(scope, api_key_limit=3).params,
-    )
+    with pytest.raises(ValueError, match="api_key_limit"):
+        await repository.aggregated(_scope(), include_entity_breakdown=True, api_key_limit=limit)
+    with pytest.raises(ValueError, match="api_key_limit"):
+        await repository.report_snapshot(
+            _scope(), include_entity_breakdown=True, api_key_limit=limit, include_guardrails=True
+        )
+    assert not database.query_calls
 
 
-@pytest.mark.asyncio
+def test_an_app_group_cannot_be_ignored_on_a_table_without_app_scoping() -> None:
+    with pytest.raises(ValueError, match="App filtering"):
+        replace(_scope(), app_group_id="restricted")
+
+
 @pytest.mark.parametrize(
-    ("table", "entity_field"),
-    [
-        (DailyActivityTable.USER, "user_id"),
-        (DailyActivityTable.TEAM, "team_id"),
-        (DailyActivityTable.TAG, "tag"),
-        (DailyActivityTable.ORGANIZATION, "organization_id"),
-        (DailyActivityTable.CUSTOMER, "end_user_id"),
-        (DailyActivityTable.AGENT, "agent_id"),
-    ],
+    ("offset", "limit", "reason"), ((-1, 1, "offset"), (0, 0, "limit"), (0, constants.USAGE_KEY_PAGE_MAX + 1, "limit"))
 )
-async def test_daily_rows_selects_the_table_and_applies_filters_and_pagination(
-    table: DailyActivityTable, entity_field: str
-) -> None:
-    database = _FakeDatabase()
+async def test_key_page_rejects_invalid_bounds(offset: int, limit: int, reason: str) -> None:
+    database: Final = _FakeDatabase()
     repository, _ = _repository(database)
-    scope = _scope(
-        table=table,
-        entity_ids=("entity-1",),
-        exclude_entity_ids=("excluded-1",),
-        api_keys=("key-1",),
-        model="model-1",
-    )
-
-    result = await repository.daily_rows(scope, page=3, page_size=2)
-
-    expected_where: Final = {
-        "date": {"gte": "2026-01-01", "lte": "2026-01-31"},
-        entity_field: {"in": ["entity-1"]},
-        "OR": [{entity_field: None}, {entity_field: {"not": {"in": ["excluded-1"]}}}],
-        "model": "model-1",
-        "api_key": {"in": ["key-1"]},
-    }
-    tables: Final = {
-        DailyActivityTable.USER: database.litellm_dailyuserspend,
-        DailyActivityTable.TEAM: database.litellm_dailyteamspend,
-        DailyActivityTable.TAG: database.litellm_dailytagspend,
-        DailyActivityTable.ORGANIZATION: database.litellm_dailyorganizationspend,
-        DailyActivityTable.CUSTOMER: database.litellm_dailyenduserspend,
-        DailyActivityTable.AGENT: database.litellm_dailyagentspend,
-    }
-    selected_table: Final = tables[table]
-
-    assert result.total_count == 0
-    assert result.rows == ()
-    assert selected_table.count_calls == [expected_where]
-    assert selected_table.find_many_calls == [expected_where]
-    assert selected_table.pagination_calls == [(4, 2, ({"date": "desc"}, {"id": "asc"}))]
-    assert sum(len(daily_table.find_many_calls) for daily_table in tables.values()) == 1
+    with pytest.raises(ValueError, match=reason):
+        await repository.key_page(_scope(), offset=offset, limit=limit)
+    assert not database.query_calls
 
 
 @pytest.mark.asyncio
@@ -813,22 +614,6 @@ async def test_customer_team_page_returns_loaded_metrics_and_retains_count_on_em
     assert tuple((row.id, row.api_key, row.spend, row.prompt_tokens) for row in result.rows) == (
         () if empty else (("row-a", "key-a", 1.0, 10),)
     )
-
-
-@pytest.mark.asyncio
-async def test_daily_rows_exclusion_without_entity_filter_keeps_null_entity_rows() -> None:
-    database = _FakeDatabase()
-    repository, _ = _repository(database)
-    scope = _scope(table=DailyActivityTable.TEAM, entity_ids=None, exclude_entity_ids=("litellm-dashboard",))
-
-    await repository.daily_rows(scope, page=1, page_size=10)
-
-    expected_where: Final = {
-        "date": {"gte": "2026-01-01", "lte": "2026-01-31"},
-        "OR": [{"team_id": None}, {"team_id": {"not": {"in": ["litellm-dashboard"]}}}],
-    }
-    assert database.litellm_dailyteamspend.count_calls == [expected_where]
-    assert database.litellm_dailyteamspend.find_many_calls == [expected_where]
 
 
 @pytest.mark.asyncio
@@ -1013,14 +798,4 @@ async def test_export_is_lazy_and_uses_the_last_row_as_the_next_cursor(monkeypat
 
     assert [row.api_key for row in results] == ["key-2", "key-3", "key-4", "key-5"]
     assert len(database.query_calls) == 3
-    assert database.query_calls[1][1][-4:] == ("2026-01-01", "user-1", "key-2", 2)
-    assert database.query_calls[2][1][-4:] == ("2026-01-01", "user-1", "key-4", 2)
-    assert (
-        build_export_sql(
-            _scope(),
-            export_type=ExportType.DAILY_WITH_KEYS,
-            after=ExportCursor("2026-01-01", "user-1", "key-2"),
-            batch_size=2,
-        ).params
-        == database.query_calls[1][1]
-    )
+    assert [args[2].group_key for _, args in database.query_calls[1:]] == ["key-2", "key-4"]

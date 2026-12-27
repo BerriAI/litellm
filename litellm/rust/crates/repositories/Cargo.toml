@@ -11,6 +11,8 @@ include = ["Cargo.toml", "README.md", "src/**", ".sqlx/**"]
 litellm-call-scope.workspace = true
 chrono = { workspace = true, features = ["serde"] }
 cuid1.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
 jiff.workspace = true
 litellm-core-utils.workspace = true
 litellm-db.workspace = true

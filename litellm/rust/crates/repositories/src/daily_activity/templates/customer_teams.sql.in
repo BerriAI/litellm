@@ -1,0 +1,9 @@
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT date, NULL::text AS api_key, k.team_id,
+           (SELECT team_alias FROM "LiteLLM_TeamTable" t WHERE t.team_id = k.team_id) AS team_alias,
+           @metrics@
+    FROM activity JOIN customer_keys k USING (api_key)
+    WHERE $7::text[] IS NULL OR id = ANY($7)
+    GROUP BY date, k.team_id
+) result

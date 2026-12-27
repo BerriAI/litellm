@@ -1,0 +1,11 @@
+, top_keys AS (
+    SELECT api_key, COUNT(*) OVER () AS distinct_api_keys
+    FROM activity WHERE api_key <> ($6 ->> 'sentinel')
+    GROUP BY api_key ORDER BY SUM(spend::numeric) DESC, @key@
+    LIMIT $7
+), page AS NOT MATERIALIZED (
+    SELECT *, COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model') AS normalized_model,
+           COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), $6 ->> 'unknown_group') AS normalized_group
+    FROM activity
+    WHERE ($8::text IS NULL OR date >= $8) AND ($9::text IS NULL OR date <= $9)
+)

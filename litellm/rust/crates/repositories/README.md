@@ -57,6 +57,8 @@ crates/repositories/
 - A helper used by more than one repository lives at the crate root as `pub(crate)`. Anything used by one repository stays in its folder
 - When two repositories need the same row, prefer each owning the query it needs. Raise a row type to `pub(crate)` only when both really run the same query
 
+Snapshot transactions are read-only and use repeatable read. A required statement failure ends the scope. For an optional report query that may fail without invalidating earlier reads, use `Database::recoverable_query`. It rolls the statement back to a savepoint inside the scope before returning the error for logging. Catch only at the caller that owns the fallback. Exercise the failure with a concurrent commit and show that a later read still sees the original snapshot.
+
 ## Tests
 
 - Database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back
@@ -68,6 +70,8 @@ DATABASE_URL=postgresql://... cargo test -p litellm-repositories --locked -- --i
 ```
 
 ## Query metadata
+
+For daily activity, edit `src/daily_activity/templates/*.sql.in` and the source list in `crates/db-testing/src/bin/sqlx-prepare/activity.rs`. Each output names just the tables that report needs. From `litellm/rust`, run `cargo run -p litellm-db-testing --locked --bin sqlx-prepare -- --queries-only` to expand the templates without PostgreSQL. Add `--check` to verify the files without writing. The full prepare and check below also handle the generated statements.
 
 `.sqlx/` at the crate root holds the checked metadata for every query in every folder. The macros read it offline, so a build needs no database. After adding or changing a query, refresh it against a migrated Postgres container from the repository root:
 

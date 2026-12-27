@@ -1,0 +1,28 @@
+WITH scoped AS NOT MATERIALIZED (
+    SELECT r.*, team_id AS scope_entity
+    FROM "LiteLLM_DailyTeamSpend" r
+    WHERE date >= $1::text AND date <= $2::text
+      AND ($3::text[] IS NULL OR team_id = ANY($3))
+      AND (team_id IS NULL OR team_id <> ALL($4::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')
+           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))
+)
+, activity AS NOT MATERIALIZED (SELECT * FROM scoped)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT api_key, COALESCE(SUM(spend), 0)::float AS spend,
+                    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
+                    COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
+                    (COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0))::bigint AS total_tokens,
+                    COALESCE(SUM(api_requests), 0)::bigint AS api_requests,
+                    COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,
+                    COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,
+                    COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,
+                    COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens
+    FROM activity WHERE api_key <> ($6 ->> 'sentinel')
+    GROUP BY api_key HAVING SUM(prompt_tokens) - SUM(cache_read_input_tokens) > 0
+    ORDER BY SUM(prompt_tokens) - SUM(cache_read_input_tokens) DESC, CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')
+                                                                     WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END
+    LIMIT $7
+) result

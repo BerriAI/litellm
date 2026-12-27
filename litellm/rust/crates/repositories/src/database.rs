@@ -92,6 +92,29 @@ impl Database {
         self.open_session(side).await?.query(default, step).await
     }
 
+    pub(crate) async fn recoverable_query<T>(
+        &self,
+        side: Side,
+        default: DefaultSchema,
+        step: impl for<'e> AsyncFnOnce(Statements<&'e mut PgConnection>) -> Result<T, litellm_db::Error>,
+    ) -> Result<T, litellm_db::Error> {
+        let Some(scope) = &self.scope else {
+            return self.query(side, default, step).await;
+        };
+        scope
+            .with(default, async |tx| {
+                let mut savepoint = sqlx::Connection::begin(&mut *tx.inner).await?;
+                let result = step(Statements::new(&mut *savepoint, tx.named)).await;
+                if result.is_err() {
+                    savepoint.rollback().await?;
+                } else {
+                    savepoint.commit().await?;
+                }
+                Ok(result)
+            })
+            .await?
+    }
+
     /// Runs `steps` in one transaction on the writer. It commits when they return `Ok` and rolls back when they
     /// fail or the operation is dropped, so the second attempt `run` makes on a stale plan starts from nothing.
     pub(crate) async fn transaction<T>(

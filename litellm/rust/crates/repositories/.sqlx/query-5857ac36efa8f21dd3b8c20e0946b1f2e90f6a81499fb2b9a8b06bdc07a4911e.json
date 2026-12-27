@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, organization_id AS scope_entity\n    FROM \"LiteLLM_DailyOrganizationSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR organization_id = ANY($3))\n      AND (organization_id IS NULL OR organization_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\n, expanded AS NOT MATERIALIZED (\n    SELECT a.*, t.organization_alias AS activity_alias,\n           CASE WHEN a.api_key = '' THEN 'Unattributed' ELSE COALESCE(vt.key_alias, dvt.key_alias) END AS recorded_alias,\n           COALESCE(vt.user_id, dvt.user_id) AS recorded_user, u.user_email AS recorded_email,\n           NULL::text AS key_info, NULL::text AS user_info\n    FROM activity a\n    LEFT JOIN \"LiteLLM_OrganizationTable\" t ON t.organization_id = a.organization_id\n    LEFT JOIN \"LiteLLM_VerificationToken\" vt ON vt.token = a.api_key AND ($7 = 'daily_with_users' OR a.api_key <> '')\n    LEFT JOIN LATERAL (\n        SELECT key_alias, user_id\n        FROM \"LiteLLM_DeletedVerificationToken\" WHERE token = a.api_key\n        ORDER BY deleted_at DESC LIMIT 1\n    ) dvt ON vt.token IS NULL AND ($7 = 'daily_with_users' OR a.api_key <> '')\n    LEFT JOIN \"LiteLLM_UserTable\" u ON u.user_id = COALESCE(vt.user_id, dvt.user_id)\n    WHERE $7::text = 'daily' OR a.api_key <> ($6 ->> 'sentinel')\n), grouped AS NOT MATERIALIZED (\n    SELECT *, COALESCE(scope_entity, '') AS export_entity,\n           CASE $7\n               WHEN 'daily_with_keys' THEN CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                           WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n               WHEN 'daily_with_users' THEN COALESCE(recorded_user, '')\n               WHEN 'daily_with_models' THEN COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model')\n               ELSE ''\n           END AS export_key\n    FROM expanded\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT date, export_entity AS entity_id, MAX(activity_alias) AS entity_alias,\n           CASE WHEN $7 = 'daily_with_keys' THEN export_key END AS api_key,\n           CASE WHEN $7 = 'daily_with_keys' THEN MAX(recorded_alias) END AS key_alias,\n           MAX(recorded_user) AS user_id, MAX(recorded_email) AS user_email,\n           COALESCE(MIN(key_info), '{}')::jsonb AS key_metadata,\n           COALESCE(MIN(user_info), '{}')::jsonb AS user_metadata,\n           CASE WHEN $7 = 'daily_with_models' THEN export_key END AS model,\n           COALESCE(SUM(spend), 0)::float AS spend,\n           0::float AS flat_cost,\n           COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,\n           COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,\n           COALESCE(SUM(api_requests), 0)::bigint AS api_requests,\n           COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,\n           COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,\n           COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,\n           COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens\n    FROM grouped\n    WHERE $8::text IS NULL OR (date, export_entity, export_key) > ($8, $9::text, $10::text)\n    GROUP BY date, export_entity, export_key\n    ORDER BY date, export_entity, export_key\n    LIMIT $11\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5857ac36efa8f21dd3b8c20e0946b1f2e90f6a81499fb2b9a8b06bdc07a4911e"
+}

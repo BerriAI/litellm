@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, tag AS scope_entity\n    FROM \"LiteLLM_DailyTagSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR tag = ANY($3))\n      AND (tag IS NULL OR tag <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\nSELECT COUNT(*) AS \"count!\" FROM activity\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e4f448df0027ce2d35b3abac2aebaf5d90bbdab483a29ee1edfe13b6e5230279"
+}

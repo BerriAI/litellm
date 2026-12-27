@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, agent_id AS scope_entity\n    FROM \"LiteLLM_DailyAgentSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR agent_id = ANY($3))\n      AND (agent_id IS NULL OR agent_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT api_key, COALESCE(SUM(spend), 0)::float AS spend,\n                    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,\n                    COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,\n                    (COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0))::bigint AS total_tokens,\n                    COALESCE(SUM(api_requests), 0)::bigint AS api_requests,\n                    COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,\n                    COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,\n                    COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,\n                    COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens\n    FROM activity\n    WHERE api_key <> ($6 ->> 'sentinel')\n      AND CASE WHEN $7::boolean THEN COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), $6 ->> 'unknown_group')\n               ELSE COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model') END = $8::text\n    GROUP BY api_key ORDER BY SUM(spend::numeric) DESC, CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                                        WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n    LIMIT $9\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Bool",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d51084433809e59ffbe8e2d366929dddebe4e99f39c62648a3a0923355c41590"
+}

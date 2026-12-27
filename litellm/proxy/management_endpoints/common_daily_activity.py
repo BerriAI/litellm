@@ -1160,9 +1160,11 @@ async def _guardrail_spend_or_empty(
 ) -> tuple[GuardrailSpendRow, ...]:
     from prisma.errors import PrismaError
 
+    from litellm.repositories.transactions import QueryFailure
+
     try:
         return await unless_database_fails(repository.guardrail_spend(scope), (), "its guardrail breakdown")
-    except PrismaError as exc:
+    except (PrismaError, QueryFailure) as exc:
         verbose_proxy_logger.warning("Returning daily activity without its guardrail breakdown: %s", exc)
         return ()
 

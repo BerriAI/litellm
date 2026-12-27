@@ -406,7 +406,6 @@ async def test_team_activity_member_without_matching_keys_queries_nothing(
     a key they do not own, must reach the repository with an empty key filter,
     never with no filter at all."""
     from litellm.proxy.management_endpoints import common_daily_activity, team_endpoints
-    from litellm.repositories.daily_activity_sql import build_where_clause
     from litellm.types.repositories.daily_activity import DailyRowsPage
 
     user = UserAPIKeyAuth(user_id="alice", user_role=LitellmUserRoles.INTERNAL_USER.value)
@@ -441,7 +440,5 @@ async def test_team_activity_member_without_matching_keys_queries_nothing(
 
     scope = repository.daily_rows.await_args.args[0]
     assert scope.api_keys == ()
-    sql, _params = build_where_clause(scope)
-    assert sql.endswith(" AND FALSE")
     assert response.results == []
     assert response.metadata.total_spend == 0

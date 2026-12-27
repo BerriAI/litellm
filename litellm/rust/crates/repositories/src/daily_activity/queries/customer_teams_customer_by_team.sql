@@ -1,0 +1,83 @@
+WITH scoped AS NOT MATERIALIZED (
+    SELECT r.*, end_user_id AS scope_entity
+    FROM "LiteLLM_DailyEndUserSpend" r
+    WHERE date >= $1::text AND date <= $2::text
+      AND ($3::text[] IS NULL OR end_user_id = ANY($3))
+      AND (end_user_id IS NULL OR end_user_id <> ALL($4::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')
+           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))
+)
+, scoped_keys AS MATERIALIZED (
+    SELECT DISTINCT api_key FROM scoped
+), direct AS MATERIALIZED (
+    SELECT s.api_key, k.token, k.team_id
+    FROM scoped_keys s
+    LEFT JOIN LATERAL (
+        SELECT v.token, v.team_id FROM (
+            SELECT token, team_id, 0 AS priority, NULL::timestamp AS deleted_at
+            FROM "LiteLLM_VerificationToken"
+            UNION ALL
+            SELECT token, team_id, 1 AS priority, deleted_at
+            FROM "LiteLLM_DeletedVerificationToken"
+        ) v
+        WHERE v.token = s.api_key ORDER BY priority, deleted_at DESC LIMIT 1
+    ) k ON TRUE
+), missing AS MATERIALIZED (
+    SELECT api_key FROM direct WHERE token IS NULL AND api_key ~ '^[0-9a-f]{64}$'
+), active_recovered AS MATERIALIZED (
+    SELECT encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id
+    FROM "LiteLLM_VerificationToken"
+    WHERE EXISTS (SELECT 1 FROM missing)
+      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM missing))
+), still_missing AS MATERIALIZED (
+    SELECT api_key FROM missing WHERE NOT EXISTS (
+        SELECT 1 FROM active_recovered WHERE digest = missing.api_key
+    )
+), deleted_recovered AS MATERIALIZED (
+    SELECT DISTINCT ON (token) encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id
+    FROM "LiteLLM_DeletedVerificationToken"
+    WHERE EXISTS (SELECT 1 FROM still_missing)
+      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM still_missing))
+    ORDER BY token, deleted_at DESC
+), customer_keys AS MATERIALIZED (
+    SELECT d.api_key, COALESCE(NULLIF(
+        CASE WHEN d.token IS NOT NULL THEN d.team_id ELSE COALESCE(a.team_id, h.team_id) END,
+        ''), 'Unassigned') AS team_id
+    FROM direct d LEFT JOIN active_recovered a ON d.api_key = a.digest
+    LEFT JOIN deleted_recovered h ON d.api_key = h.digest
+), activity AS NOT MATERIALIZED (
+    SELECT scoped.* FROM scoped
+    WHERE ($6 -> 'team_ids') IS NULL OR api_key IN (
+        SELECT api_key FROM customer_keys
+        WHERE team_id IN (SELECT jsonb_array_elements_text($6 -> 'team_ids'))
+    )
+)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT date, NULL::text AS api_key, k.team_id,
+           (SELECT team_alias FROM "LiteLLM_TeamTable" t WHERE t.team_id = k.team_id) AS team_alias,
+           SUM(spend)::float AS spend,
+           0::float AS ptu_flat_cost,
+           SUM(prompt_tokens)::bigint AS prompt_tokens,
+           SUM(completion_tokens)::bigint AS completion_tokens,
+           SUM(cache_read_input_tokens)::bigint AS cache_read_input_tokens,
+           SUM(cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,
+           0::float AS cache_cost,
+           0::bigint AS priced_cache_tokens,
+           SUM(compression_saved_tokens)::bigint AS compression_saved_tokens,
+           SUM(compression_savings_spend)::float AS compression_savings_spend,
+           SUM(prompt_caching_savings_spend)::float AS prompt_caching_savings_spend,
+           SUM(gateway_injected_caching_savings_spend)::float AS gateway_injected_caching_savings_spend,
+           SUM(autorouter_savings_spend)::float AS autorouter_savings_spend,
+           SUM(guardrail_spend)::float AS guardrail_spend,
+           SUM(customer_margin_spend)::float AS customer_margin_spend,
+           SUM(api_requests)::bigint AS api_requests,
+           SUM(successful_requests)::bigint AS successful_requests,
+           SUM(failed_requests)::bigint AS failed_requests,
+           SUM(total_response_time_ms)::bigint AS total_response_time_ms,
+           SUM(timed_requests)::bigint AS timed_requests
+    FROM activity JOIN customer_keys k USING (api_key)
+    WHERE $7::text[] IS NULL OR id = ANY($7)
+    GROUP BY date, k.team_id
+) result

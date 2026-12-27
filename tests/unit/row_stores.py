@@ -111,6 +111,7 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "DailyActivityRowsRepository": ("daily_activity", MappingProxyType({})),
         "StoredSecretRowsRepository": ("litellm_storedsecret", MappingProxyType({})),
         "DailyToolSpendRowsRepository": ("litellm_dailytoolspend", MappingProxyType({})),
         "ShadowEvalFunnelRowsRepository": ("litellm_shadowevalfunnel", MappingProxyType({})),

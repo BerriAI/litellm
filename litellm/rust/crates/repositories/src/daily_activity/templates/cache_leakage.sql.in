@@ -1,0 +1,8 @@
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT api_key, @key_metrics@
+    FROM activity WHERE api_key <> ($6 ->> 'sentinel')
+    GROUP BY api_key HAVING SUM(prompt_tokens) - SUM(cache_read_input_tokens) > 0
+    ORDER BY SUM(prompt_tokens) - SUM(cache_read_input_tokens) DESC, @key@
+    LIMIT $7
+) result

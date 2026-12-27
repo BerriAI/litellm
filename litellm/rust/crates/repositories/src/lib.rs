@@ -51,6 +51,7 @@ mod customer_hierarchy;
 mod customer_member;
 mod customer_organization;
 mod customer_team;
+mod daily_activity;
 mod daily_agent_spend;
 mod daily_customer_member_spend;
 mod daily_end_user_spend;
@@ -195,6 +196,10 @@ pub use customer_hierarchy::{
 pub use customer_member::CustomerMemberRepository;
 pub use customer_organization::CustomerOrganizationRepository;
 pub use customer_team::CustomerTeamRepository;
+pub use daily_activity::{
+    ActivityExport, ActivityExportPage, ActivityPages, ActivityRollup, ActivityScope,
+    ActivitySource, DailyActivityRepository,
+};
 pub use daily_agent_spend::DailyAgentSpendRepository;
 pub use daily_customer_member_spend::DailyCustomerMemberSpendRepository;
 pub use daily_end_user_spend::DailyEndUserSpendRepository;

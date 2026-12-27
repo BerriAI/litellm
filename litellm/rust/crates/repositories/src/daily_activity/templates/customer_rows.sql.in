@@ -1,0 +1,8 @@
+, matches AS MATERIALIZED (SELECT * FROM activity)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT (SELECT COUNT(*) FROM matches)::bigint AS total_count,
+           COALESCE((SELECT jsonb_agg(to_jsonb(page) - 'scope_entity') FROM (
+               SELECT * FROM matches ORDER BY date DESC, id ASC OFFSET $7 LIMIT $8
+           ) page), '[]'::jsonb) AS rows
+) result

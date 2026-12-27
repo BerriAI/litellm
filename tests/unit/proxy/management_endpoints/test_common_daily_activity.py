@@ -2548,14 +2548,6 @@ async def test_get_daily_activity_aggregated_with_entity_breakdown():
         include_entity_breakdown=True,
     )
 
-    assert mock_prisma.db.query_raw.call_count == 2
-    main_sql = mock_prisma.db.query_raw.call_args_list[0][0][0]
-    entity_sql = mock_prisma.db.query_raw.call_args_list[1][0][0]
-    assert "entity_id" not in main_sql
-    assert "COALESCE(\"team_id\", '') AS entity_id" in entity_sql
-    assert "GROUP BY date, COALESCE(\"team_id\", '')" in entity_sql
-    assert '"team_id" AS entity_id' not in entity_sql
-
     assert result.metadata.total_spend == 18.0
     assert result.metadata.entity_total_api_keys == {"team-a": 3, "team-b": 2, "Unassigned": 1}
     assert len(result.results) == 1

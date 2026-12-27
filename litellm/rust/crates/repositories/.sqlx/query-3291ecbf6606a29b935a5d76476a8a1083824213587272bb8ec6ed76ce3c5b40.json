@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, user_id AS scope_entity\n    FROM \"LiteLLM_DailyUserSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR user_id = ANY($3))\n      AND (user_id IS NULL OR user_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\n, ranked AS (\n    SELECT api_key, COALESCE(SUM(spend), 0)::float AS spend,\n                    COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,\n                    COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,\n                    (COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0))::bigint AS total_tokens,\n                    COALESCE(SUM(api_requests), 0)::bigint AS api_requests,\n                    COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,\n                    COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,\n                    COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,\n                    COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens, SUM(spend::numeric) AS rank_spend\n    FROM activity WHERE api_key <> ($6 ->> 'sentinel') GROUP BY api_key\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT (SELECT COUNT(*) FROM ranked)::bigint AS total_api_keys, page.*\n    FROM (SELECT 1) AS one\n    LEFT JOIN LATERAL (\n        SELECT * FROM ranked ORDER BY rank_spend DESC, CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                                       WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n        LIMIT $7 OFFSET $8\n    ) AS page ON TRUE\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3291ecbf6606a29b935a5d76476a8a1083824213587272bb8ec6ed76ce3c5b40"
+}

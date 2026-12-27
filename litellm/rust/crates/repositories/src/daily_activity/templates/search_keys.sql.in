@@ -1,0 +1,20 @@
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT api_key, @key_metrics@
+    FROM activity
+    WHERE api_key <> ($6 ->> 'sentinel')
+      AND (
+          @key@ ILIKE $7::text ESCAPE '\'
+          OR api_key IN (
+              SELECT v.token FROM "LiteLLM_VerificationToken" v
+              LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = v.user_id
+              WHERE v.key_alias ILIKE $7 ESCAPE '\' OR v.user_id ILIKE $7 ESCAPE '\' OR u.user_email ILIKE $7 ESCAPE '\'
+              UNION
+              SELECT d.token FROM "LiteLLM_DeletedVerificationToken" d
+              LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = d.user_id
+              WHERE d.key_alias ILIKE $7 ESCAPE '\' OR d.user_id ILIKE $7 ESCAPE '\' OR u.user_email ILIKE $7 ESCAPE '\'
+          )
+      )
+    GROUP BY api_key ORDER BY SUM(spend::numeric) DESC, @key@
+    LIMIT $8
+) result

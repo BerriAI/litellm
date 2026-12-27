@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, agent_id AS scope_entity\n    FROM \"LiteLLM_DailyAgentSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR agent_id = ANY($3))\n      AND (agent_id IS NULL OR agent_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\n, top_keys AS (\n    SELECT api_key, COUNT(*) OVER () AS distinct_api_keys\n    FROM activity WHERE api_key <> ($6 ->> 'sentinel')\n    GROUP BY api_key ORDER BY SUM(spend::numeric) DESC, CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                                        WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n    LIMIT $7\n), page AS NOT MATERIALIZED (\n    SELECT *, COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model') AS normalized_model,\n           COALESCE(NULLIF(model_group, ''), NULLIF(model, ''), $6 ->> 'unknown_group') AS normalized_group\n    FROM activity\n    WHERE ($8::text IS NULL OR date >= $8) AND ($9::text IS NULL OR date <= $9)\n)\n, rollups AS (\n    SELECT date, NULL::text AS api_key, normalized_model AS model, normalized_group AS model_group,\n           custom_llm_provider, mcp_namespaced_tool_name, endpoint,\n           (GROUPING(date) << 6) | 32 | GROUPING(normalized_model, normalized_group, custom_llm_provider,\n                                                  mcp_namespaced_tool_name, endpoint) AS group_level,\n           NULL::bigint AS distinct_api_keys,\n           SUM(spend)::float AS spend,\n           0::float AS ptu_flat_cost,\n           SUM(prompt_tokens)::bigint AS prompt_tokens,\n           SUM(completion_tokens)::bigint AS completion_tokens,\n           SUM(cache_read_input_tokens)::bigint AS cache_read_input_tokens,\n           SUM(cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,\n           0::float AS cache_cost,\n           0::bigint AS priced_cache_tokens,\n           SUM(compression_saved_tokens)::bigint AS compression_saved_tokens,\n           SUM(compression_savings_spend)::float AS compression_savings_spend,\n           SUM(prompt_caching_savings_spend)::float AS prompt_caching_savings_spend,\n           SUM(gateway_injected_caching_savings_spend)::float AS gateway_injected_caching_savings_spend,\n           SUM(autorouter_savings_spend)::float AS autorouter_savings_spend,\n           SUM(guardrail_spend)::float AS guardrail_spend,\n           SUM(customer_margin_spend)::float AS customer_margin_spend,\n           SUM(api_requests)::bigint AS api_requests,\n           SUM(successful_requests)::bigint AS successful_requests,\n           SUM(failed_requests)::bigint AS failed_requests,\n           SUM(total_response_time_ms)::bigint AS total_response_time_ms,\n           SUM(timed_requests)::bigint AS timed_requests,\n           NULL::text AS first_date, NULL::text AS last_date\n    FROM page\n    GROUP BY GROUPING SETS ((date), (date, normalized_model), (date, normalized_group),\n                            (date, custom_llm_provider), (date, mcp_namespaced_tool_name), (date, endpoint), ())\n    HAVING $8 IS NULL OR GROUPING(date) = 0\n    UNION ALL\n    SELECT date, api_key, normalized_model, normalized_group, custom_llm_provider, mcp_namespaced_tool_name, endpoint,\n           GROUPING(date, api_key, normalized_model, normalized_group, custom_llm_provider,\n                    mcp_namespaced_tool_name, endpoint) AS group_level,\n           MAX(top_keys.distinct_api_keys) AS distinct_api_keys,\n           SUM(spend)::float AS spend,\n           0::float AS ptu_flat_cost,\n           SUM(prompt_tokens)::bigint AS prompt_tokens,\n           SUM(completion_tokens)::bigint AS completion_tokens,\n           SUM(cache_read_input_tokens)::bigint AS cache_read_input_tokens,\n           SUM(cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,\n           0::float AS cache_cost,\n           0::bigint AS priced_cache_tokens,\n           SUM(compression_saved_tokens)::bigint AS compression_saved_tokens,\n           SUM(compression_savings_spend)::float AS compression_savings_spend,\n           SUM(prompt_caching_savings_spend)::float AS prompt_caching_savings_spend,\n           SUM(gateway_injected_caching_savings_spend)::float AS gateway_injected_caching_savings_spend,\n           SUM(autorouter_savings_spend)::float AS autorouter_savings_spend,\n           SUM(guardrail_spend)::float AS guardrail_spend,\n           SUM(customer_margin_spend)::float AS customer_margin_spend,\n           SUM(api_requests)::bigint AS api_requests,\n           SUM(successful_requests)::bigint AS successful_requests,\n           SUM(failed_requests)::bigint AS failed_requests,\n           SUM(total_response_time_ms)::bigint AS total_response_time_ms,\n           SUM(timed_requests)::bigint AS timed_requests,\n           NULL::text AS first_date, NULL::text AS last_date\n    FROM page JOIN top_keys USING (api_key)\n    GROUP BY GROUPING SETS ((date, api_key), (date, normalized_model, api_key), (date, normalized_group, api_key),\n                            (date, custom_llm_provider, api_key), (date, mcp_namespaced_tool_name, api_key),\n                            (date, endpoint, api_key))\n    UNION ALL\n    SELECT NULL, NULL, NULL, NULL, NULL, NULL, NULL, 127,\n           (SELECT MAX(distinct_api_keys) FROM top_keys),\n           SUM(spend)::float AS spend,\n           0::float AS ptu_flat_cost,\n           SUM(prompt_tokens)::bigint AS prompt_tokens,\n           SUM(completion_tokens)::bigint AS completion_tokens,\n           SUM(cache_read_input_tokens)::bigint AS cache_read_input_tokens,\n           SUM(cache_creation_input_tokens)::bigint AS cache_creation_input_tokens,\n           0::float AS cache_cost,\n           0::bigint AS priced_cache_tokens,\n           SUM(compression_saved_tokens)::bigint AS compression_saved_tokens,\n           SUM(compression_savings_spend)::float AS compression_savings_spend,\n           SUM(prompt_caching_savings_spend)::float AS prompt_caching_savings_spend,\n           SUM(gateway_injected_caching_savings_spend)::float AS gateway_injected_caching_savings_spend,\n           SUM(autorouter_savings_spend)::float AS autorouter_savings_spend,\n           SUM(guardrail_spend)::float AS guardrail_spend,\n           SUM(customer_margin_spend)::float AS customer_margin_spend,\n           SUM(api_requests)::bigint AS api_requests,\n           SUM(successful_requests)::bigint AS successful_requests,\n           SUM(failed_requests)::bigint AS failed_requests,\n           SUM(total_response_time_ms)::bigint AS total_response_time_ms,\n           SUM(timed_requests)::bigint AS timed_requests,\n           MIN(date), MAX(date)\n    FROM activity HAVING $8 IS NOT NULL\n)\nSELECT date AS \"day?\", api_key AS \"api_key?\", NULL::text AS \"entity_id?\",\n       row_to_json(r) AS \"payload!: crate::RawJson\"\nFROM rollups r ORDER BY date DESC NULLS FIRST\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "day?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "api_key?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "entity_id?",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "payload!: crate::RawJson",
+        "type_info": "Json",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "8a003b11299d8a0f8cf0f5ea0d5bc5b697b13f2f08583b34296ea1a942c09f85"
+}

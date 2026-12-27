@@ -1,0 +1,22 @@
+@top_keys@
+, entity_keys AS (
+    SELECT COALESCE(scope_entity, '') AS entity_id, COUNT(DISTINCT api_key)::bigint AS distinct_api_keys
+    FROM activity WHERE api_key <> ($6 ->> 'sentinel')
+    GROUP BY COALESCE(scope_entity, '')
+), rollups AS (
+    SELECT e.*, COALESCE(k.distinct_api_keys, 0)::bigint AS distinct_api_keys
+    FROM (
+        SELECT COALESCE(scope_entity, '') AS entity_id, date, NULL::text AS api_key, 1 AS api_key_rolled,
+               @metrics@
+        FROM page GROUP BY date, COALESCE(scope_entity, '')
+    ) e LEFT JOIN entity_keys k ON k.entity_id = e.entity_id
+    UNION ALL
+    SELECT COALESCE(scope_entity, '') AS entity_id, date, api_key, 0 AS api_key_rolled,
+           @metrics@,
+           NULL::bigint AS distinct_api_keys
+    FROM page JOIN top_keys USING (api_key)
+    GROUP BY date, COALESCE(scope_entity, ''), api_key
+)
+SELECT date AS "day?", api_key AS "api_key?", entity_id AS "entity_id?",
+       row_to_json(r) AS "payload!: crate::RawJson"
+FROM rollups r ORDER BY date DESC NULLS FIRST

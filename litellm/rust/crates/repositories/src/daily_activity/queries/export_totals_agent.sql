@@ -1,0 +1,52 @@
+WITH scoped AS NOT MATERIALIZED (
+    SELECT r.*, agent_id AS scope_entity
+    FROM "LiteLLM_DailyAgentSpend" r
+    WHERE date >= $1::text AND date <= $2::text
+      AND ($3::text[] IS NULL OR agent_id = ANY($3))
+      AND (agent_id IS NULL OR agent_id <> ALL($4::text[]))
+      AND ($5::text[] IS NULL OR api_key = ANY($5))
+      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')
+           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))
+)
+, activity AS NOT MATERIALIZED (SELECT * FROM scoped)
+, expanded AS NOT MATERIALIZED (
+    SELECT a.*, NULL::text AS activity_alias,
+           NULL::text AS recorded_alias, NULL::text AS recorded_user, NULL::text AS recorded_email,
+           NULL::text AS key_info, NULL::text AS user_info
+    FROM activity a
+    WHERE $7::text = 'daily' OR a.api_key <> ($6 ->> 'sentinel')
+), grouped AS NOT MATERIALIZED (
+    SELECT *, COALESCE(scope_entity, '') AS export_entity,
+           CASE $7
+               WHEN 'daily_with_keys' THEN CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')
+                                           WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END
+               WHEN 'daily_with_users' THEN COALESCE(recorded_user, '')
+               WHEN 'daily_with_models' THEN COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model')
+               ELSE ''
+           END AS export_key
+    FROM expanded
+)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT date, export_entity AS entity_id, MAX(activity_alias) AS entity_alias,
+           CASE WHEN $7 = 'daily_with_keys' THEN export_key END AS api_key,
+           CASE WHEN $7 = 'daily_with_keys' THEN MAX(recorded_alias) END AS key_alias,
+           MAX(recorded_user) AS user_id, MAX(recorded_email) AS user_email,
+           COALESCE(MIN(key_info), '{}')::jsonb AS key_metadata,
+           COALESCE(MIN(user_info), '{}')::jsonb AS user_metadata,
+           CASE WHEN $7 = 'daily_with_models' THEN export_key END AS model,
+           COALESCE(SUM(spend), 0)::float AS spend,
+           0::float AS flat_cost,
+           COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
+           COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
+           COALESCE(SUM(api_requests), 0)::bigint AS api_requests,
+           COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,
+           COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,
+           COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,
+           COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens
+    FROM grouped
+    WHERE $8::text IS NULL OR (date, export_entity, export_key) > ($8, $9::text, $10::text)
+    GROUP BY date, export_entity, export_key
+    ORDER BY date, export_entity, export_key
+    LIMIT $11
+) result

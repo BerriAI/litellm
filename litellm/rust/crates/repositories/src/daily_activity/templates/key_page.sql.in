@@ -1,0 +1,13 @@
+, ranked AS (
+    SELECT api_key, @key_metrics@, SUM(spend::numeric) AS rank_spend
+    FROM activity WHERE api_key <> ($6 ->> 'sentinel') GROUP BY api_key
+)
+SELECT to_jsonb(result) AS "row!: crate::RawJson"
+FROM (
+    SELECT (SELECT COUNT(*) FROM ranked)::bigint AS total_api_keys, page.*
+    FROM (SELECT 1) AS one
+    LEFT JOIN LATERAL (
+        SELECT * FROM ranked ORDER BY rank_spend DESC, @key@
+        LIMIT $7 OFFSET $8
+    ) AS page ON TRUE
+) result

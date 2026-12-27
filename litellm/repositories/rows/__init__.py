@@ -46,6 +46,7 @@ from .customer_budget_increase_request import (
 from .customer_member import CustomerMemberRowsRepository as CustomerMemberRowsRepository
 from .customer_organization import CustomerOrganizationRowsRepository as CustomerOrganizationRowsRepository
 from .customer_team import CustomerTeamRowsRepository as CustomerTeamRowsRepository
+from .daily_activity import DailyActivityRowsRepository as DailyActivityRowsRepository
 from .daily_agent_spend import DailyAgentSpendRowsRepository as DailyAgentSpendRowsRepository
 from .daily_customer_member_spend import (
     DailyCustomerMemberSpendRowsRepository as DailyCustomerMemberSpendRowsRepository,

@@ -1,0 +1,3 @@
+SELECT (to_jsonb(activity) - 'scope_entity') AS "row!: crate::RawJson"
+FROM activity ORDER BY date DESC, id ASC
+LIMIT $7 OFFSET $8

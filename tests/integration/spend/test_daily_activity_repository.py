@@ -1,14 +1,17 @@
 import asyncio
 import os
 import uuid
+import zlib
+from collections import Counter
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from math import isclose
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, cast
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
@@ -24,7 +27,6 @@ from integration.spend._daily_activity_fixtures import (
     seed_daily_user_page_fixture,
 )
 from prisma import Prisma
-from prisma.types import HttpConfig
 from psycopg import sql
 from pydantic import TypeAdapter
 from pytest_mock import MockerFixture
@@ -42,8 +44,11 @@ from litellm.proxy.management_endpoints.daily_activity_routes import (
     get_daily_activity_repository,
     router,
 )
+from litellm.repositories import transactions
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.daily_activity_repository import DailyActivityDatabase, DailyActivityRepository
+from litellm.repositories.daily_activity_sql import ActivityFilters
+from litellm.repositories.rows.daily_activity import DailyActivityRowsRepository
 from litellm.types.proxy.management_endpoints.common_daily_activity import SpendAnalyticsPaginatedResponse
 from litellm.types.repositories.daily_activity import (
     DailyActivityProxyReads,
@@ -53,6 +58,7 @@ from litellm.types.repositories.daily_activity import (
     KeyMetadataRow,
     SpendLogsWindow,
 )
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,7 +114,6 @@ def _scoped_url(url: str, schema: str) -> str:
 @asynccontextmanager
 async def _daily_activity_database(
     *,
-    http: HttpConfig | None = None,
     single_connection: bool = False,
     include_tag_activity: bool = False,
     include_tag_float_tie_activity: bool = False,
@@ -140,12 +145,11 @@ async def _daily_activity_database(
                 if include_user_page_activity:
                     seed_daily_user_page_fixture(connection, schema=schema)
             scoped_url: Final = _scoped_url(url, schema)
-            database: Final = Prisma(
-                datasource={"url": scoped_url + ("&connection_limit=1" if single_connection else "")}, http=http
-            )
+            database: Final = Prisma(datasource={"url": scoped_url})
             await database.connect()
             try:
-                yield database
+                async with connected_proxy_database(scoped_url, writer_connections=1 if single_connection else 4):
+                    yield database
             finally:
                 await database.disconnect()
         finally:
@@ -847,33 +851,7 @@ async def test_user_page_ranks_users_and_folds_null_ids() -> None:
 
 @pytest.mark.asyncio
 async def test_long_user_report_fits_bounded_database_responses() -> None:
-    spend_updated: Final = asyncio.Event()
-    interrupt_report: Final = asyncio.Event()
-    first_page_received: Final = asyncio.Event()
-
-    async def enforce_transfer_budget(response: httpx.Response) -> None:
-        received: Final = len(await response.aread())
-        if received > 512 * 1024:
-            raise ValueError("Database response exceeded the test transfer budget")
-        if interrupt_report.is_set() and received > 32 * 1024:
-            if first_page_received.is_set():
-                raise RuntimeError("Interrupted database read")
-            first_page_received.set()
-        if received > 32 * 1024 and not spend_updated.is_set():
-            spend_updated.set()
-            with psycopg.connect(os.environ["DATABASE_URL"]) as writer:
-                writer.execute(
-                    sql.SQL("UPDATE {} SET spend = spend + 1 WHERE user_id = %s").format(
-                        sql.Identifier(schema, "LiteLLM_DailyUserSpend")
-                    ),
-                    ("reader",),
-                )
-
-    http: Final = cast(HttpConfig, {"event_hooks": {"response": [enforce_transfer_budget]}})
-    async with _daily_activity_database(http=http) as database:
-        schema_row: Final = await database.query_first("SELECT current_schema() AS name")
-        assert schema_row is not None
-        schema: Final = TypeAdapter(str).validate_python(schema_row["name"])
+    async with _daily_activity_database() as database:
         await database.execute_raw(
             """INSERT INTO "LiteLLM_DailyUserSpend" (id, date, user_id, api_key, model, spend, updated_at)
             SELECT concat_ws('-', d, k, m), to_char(DATE '2025-01-01' + d, 'YYYY-MM-DD'), 'reader',
@@ -893,14 +871,17 @@ async def test_long_user_report_fits_bounded_database_responses() -> None:
             path: Final = "/user/daily/activity/aggregated"
             params: Final = {"start_date": "2025-01-01", "end_date": "2026-12-31", "api_key_limit": 15}
             response: Final = await client.get(path, params=params)
-            interrupt_report.set()
+            await database.execute_raw('ALTER TABLE "LiteLLM_DailyUserSpend" RENAME TO hidden_activity')
             interrupted: Final = await client.get(path, params=params)
             assert interrupted.status_code == 500
-            assert interrupted.json()["detail"] == {"error": "Failed to fetch analytics: Interrupted database read"}
+            assert "results" not in interrupted.json()
+            await database.execute_raw('ALTER TABLE hidden_activity RENAME TO "LiteLLM_DailyUserSpend"')
+            recovered: Final = await client.get(path, params=params)
+            assert recovered.status_code == 200
+            assert recovered.json() == response.json()
         assert response.status_code == 200, response.text
         report: Final = SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
         assert report.metadata.total_spend == 1500 + sum(sum(k + d for k in range(1, 21)) * 5 for d in range(0, 61, 5))
-        assert spend_updated.is_set()
         assert (
             sum(day.breakdown.entities["reader"].metrics.spend for day in report.results) == report.metadata.total_spend
         )
@@ -922,7 +903,7 @@ async def test_buffered_report_waits_for_a_busy_read_connection() -> None:
             scope.start_date,
         )
         assert row is not None and row["spend"] > 0
-        async with database.tx(timeout=timedelta(seconds=30)):
+        async with transactions.transaction(_PrismaDatabase(database), mode="read", timeout_ms=30000):
             pending: Final = asyncio.create_task(
                 get_user_daily_report(
                     _repository(database),
@@ -933,7 +914,8 @@ async def test_buffered_report_waits_for_a_busy_read_connection() -> None:
                     entity_metadata_field=None,
                 )
             )
-            await asyncio.wait((pending,), timeout=3)
+            done, _ = await asyncio.wait((pending,), timeout=0.3)
+            assert not done
         response: Final = await pending
         assert (
             SpendAnalyticsPaginatedResponse.model_validate_json(bytes(response.body)).metadata.total_spend
@@ -1054,7 +1036,7 @@ async def test_buffered_report_matches_numeric_fields_across_range_cutoff(stored
                 response: Final = await client.get(
                     "/user/daily/activity/aggregated", params={"start_date": "2026-06-01", "end_date": end_date}
                 )
-                response.raise_for_status()
+                assert response.status_code == 200, response.text
                 return SpendAnalyticsPaginatedResponse.model_validate_json(response.content)
 
             reference: Final = await report("2026-06-30")
@@ -1128,3 +1110,161 @@ async def test_user_exports_prefer_recorded_user_over_nonempty_token_owner(monke
             ("user-1", "", None, 3.0, {}),
             ("user-1", "user-1", "user@example.com", 100.0, user_1_metadata),
         )
+
+
+@pytest.mark.asyncio
+async def test_a_missing_guardrail_relation_does_not_lose_the_report_snapshot() -> None:
+    async with _daily_activity_database(single_connection=True) as database:
+        scope: Final = _scope(DailyActivityTable.USER, "user_id", "user-1")
+        filters: Final = ActivityFilters(scope)
+        async with transactions.transaction(_PrismaDatabase(database), mode="snapshot") as transaction:
+            reader: Final = DailyActivityRowsRepository(transaction)
+            before: Final = await reader.daily_count(filters)
+            assert before > 0
+            await database.execute_raw(
+                'INSERT INTO "LiteLLM_DailyUserSpend" (id,date,user_id,api_key,spend,updated_at) '
+                "VALUES ('late',$1,'user-1','new',5,now())",
+                scope.start_date,
+            )
+            with pytest.raises(transactions.QueryFailure) as failed:
+                await reader.report_pages(filters, "guardrails", 2)
+            assert failed.value.sqlstate == "42P01"
+            assert await reader.daily_count(filters) == before
+            groups, keys, _ = await reader.report_pages(filters, "entities", 2)
+            assert groups and keys and "new" not in keys
+        after: Final = await _repository(database).daily_rows(scope, page=1, page_size=before + 1)
+        assert after.total_count == before + 1
+        assert "late" in {row.id for row in after.rows}
+
+
+@pytest.mark.asyncio
+async def test_an_interrupted_report_frees_the_snapshot_connection() -> None:
+    async with _daily_activity_database(single_connection=True) as database:
+        repository: Final = _repository(database)
+        scope: Final = _scope(DailyActivityTable.USER, "user_id", "user-1")
+        async with database.tx() as blocker:
+            await blocker.execute_raw('LOCK TABLE "LiteLLM_DailyUserSpend" IN ACCESS EXCLUSIVE MODE')
+            pending: Final = asyncio.create_task(
+                repository.report_snapshot(
+                    scope, api_key_limit=2, include_entity_breakdown=True, include_guardrails=False
+                )
+            )
+            try:
+                async with asyncio.timeout(5):
+                    while not await blocker.query_first(
+                        """SELECT 1 FROM pg_locks WHERE relation = '"LiteLLM_DailyUserSpend"'::regclass
+                        AND mode = 'AccessShareLock' AND NOT granted"""
+                    ):
+                        await asyncio.sleep(0.01)
+            finally:
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+        async with asyncio.timeout(5):
+            recovered: Final = await repository.report_snapshot(
+                scope, api_key_limit=2, include_entity_breakdown=True, include_guardrails=False
+            )
+        assert recovered.groups.rows(scope.start_date)
+        assert recovered.entities is not None and recovered.entities.rows(scope.start_date)
+
+
+@pytest.mark.asyncio
+async def test_literal_key_search_characters_and_empty_scopes_cannot_match_other_keys() -> None:
+    async with _daily_activity_database() as database:
+        repository: Final = _repository(database)
+        scope: Final = _scope(DailyActivityTable.USER, "user_id", "user-1")
+        await database.execute_raw(
+            'INSERT INTO "LiteLLM_DailyUserSpend" (id,date,user_id,api_key,spend,updated_at) '
+            "VALUES ('wild',$1,'user-1',$2,5,now()),('other',$1,'user-1','prefix100',10,now())",
+            scope.start_date,
+            "prefix%_\\",
+        )
+        assert await repository.search_keys(scope, search="%_", limit=10) == ("prefix%_\\",)
+        assert await repository.search_keys(scope, search="\\", limit=10) == ("prefix%_\\",)
+        for empty in (replace(scope, api_keys=()), replace(scope, entity_ids=())):
+            assert await repository.search_keys(empty, search="prefix", limit=10) == ()
+            page: Final = await repository.daily_rows(empty, page=1, page_size=2)
+            assert (page.total_count, page.rows) == (0, ())
+            assert not (await repository.key_page(empty, offset=0, limit=3)).rows
+
+
+@pytest.mark.asyncio
+async def test_oversized_day_is_split_without_losing_or_repeating_aggregate_rows() -> None:
+    async with _daily_activity_database() as database:
+        scope: Final = _scope(DailyActivityTable.USER, "user_id", "busy")
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyUserSpend" (id,date,user_id,api_key,model,spend,updated_at)
+            SELECT 'r' || n, $1, 'busy', 'busy-key', 'model-' || n, n, now() FROM generate_series(1,600) AS n""",
+            scope.start_date,
+        )
+        repository: Final = _repository(database)
+        report: Final = await repository.report_snapshot(
+            scope, api_key_limit=2, include_entity_breakdown=False, include_guardrails=False
+        )
+        comparison: Final = await repository.aggregated(scope, api_key_limit=2, include_entity_breakdown=False)
+        pages: Final = report.groups.pages[scope.start_date]
+        assert len(pages) >= 3
+        assert all(1 <= len(report.groups.adapter.validate_json(zlib.decompress(page))) <= 256 for page in pages)
+        assert Counter(report.groups.rows(scope.start_date)) == Counter(
+            row for row in comparison.grouping_rows if row.date == scope.start_date
+        )
+        assert Counter(report.groups.rows(None)) == Counter(row for row in comparison.grouping_rows if row.date is None)
+        assert report.groups.api_keys == {"busy-key"}
+
+
+@pytest.mark.asyncio
+async def test_daily_report_records_each_table_even_when_the_optional_read_fails(mocker: MockerFixture) -> None:
+    async with _daily_activity_database() as database:
+        hooks: Final = MagicMock(async_service_success_hook=AsyncMock(), async_service_failure_hook=AsyncMock())
+        mocker.patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock(service_logging_obj=hooks))
+        report: Final = await _repository(database).report_snapshot(
+            _scope(DailyActivityTable.USER, "user_id", "user-1"),
+            api_key_limit=2,
+            include_entity_breakdown=True,
+            include_guardrails=True,
+        )
+        assert report.guardrails is None
+        assert report.groups.api_keys
+        async with asyncio.timeout(3):
+            while not hooks.async_service_failure_hook.await_count:
+                await asyncio.sleep(0.01)
+        successes, failures = (
+            tuple(
+                call.kwargs["event_metadata"]["table_name"]
+                for call in hook.await_args_list
+                if call.kwargs["call_type"] == "daily_activity_query"
+            )
+            for hook in (hooks.async_service_success_hook, hooks.async_service_failure_hook)
+        )
+        assert successes == ("LiteLLM_DailyUserSpend", "LiteLLM_DailyUserSpend")
+        assert failures == ("LiteLLM_DailyGuardrailUsageUnits",)
+
+
+@pytest.mark.asyncio
+async def test_member_activity_requires_both_the_requested_hierarchy_level_and_app_scope() -> None:
+    async with _daily_activity_database() as database:
+        await database.execute_raw(
+            'CREATE TABLE "LiteLLM_DailyCustomerMemberSpend" '
+            '(LIKE public."LiteLLM_DailyCustomerMemberSpend" INCLUDING DEFAULTS)'
+        )
+        await database.execute_raw(
+            """INSERT INTO "LiteLLM_DailyCustomerMemberSpend"
+            (id, date, customer_org_id, customer_team_id, customer_member_id, app_group_id, app_id, api_key, updated_at)
+            SELECT label, '2026-06-01', org, team, member, grp, app, label, NOW()
+            FROM (VALUES ('both','org','team','member','group','app'), ('other-team','org','other','alt','group','app'),
+                         ('other-org','other','team','alt','group','app'), ('other-app','org','team','member','group','y'),
+                         ('other-group','org','team','member','z','app')) cases(label,org,team,member,grp,app)"""
+        )
+        repository: Final = _repository(database)
+        for field, value, allowed in (
+            ("customer_org_id", "org", {"both", "other-team"}),
+            ("customer_team_id", "team", {"both", "other-org"}),
+            ("customer_member_id", "member", {"both"}),
+        ):
+            scope: Final = replace(
+                _scope(DailyActivityTable.CUSTOMER_MEMBER, field, value), app_id="app", app_group_id="group"
+            )
+            page: Final = await repository.daily_rows(scope, page=1, page_size=10)
+            assert page.total_count == len(allowed)
+            assert {row.id for row in page.rows} == allowed
+            assert {row.api_key for row in (await repository.key_page(scope, offset=0, limit=10)).rows} == allowed

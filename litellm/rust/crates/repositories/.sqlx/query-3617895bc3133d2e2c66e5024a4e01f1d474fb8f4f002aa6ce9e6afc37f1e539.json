@@ -1,0 +1,33 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, CASE $6::jsonb ->> 'field' WHEN 'customer_member_id' THEN customer_member_id WHEN 'customer_team_id' THEN customer_team_id WHEN 'customer_org_id' THEN customer_org_id END AS scope_entity\n    FROM \"LiteLLM_DailyCustomerMemberSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR CASE $6::jsonb ->> 'field' WHEN 'customer_member_id' THEN customer_member_id WHEN 'customer_team_id' THEN customer_team_id WHEN 'customer_org_id' THEN customer_org_id END = ANY($3))\n      AND (CASE $6::jsonb ->> 'field' WHEN 'customer_member_id' THEN customer_member_id WHEN 'customer_team_id' THEN customer_team_id WHEN 'customer_org_id' THEN customer_org_id END IS NULL OR CASE $6::jsonb ->> 'field' WHEN 'customer_member_id' THEN customer_member_id WHEN 'customer_team_id' THEN customer_team_id WHEN 'customer_org_id' THEN customer_org_id END <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n      AND (($6 ->> 'app') IS NULL OR app_id = ($6 ->> 'app'))\n      AND (($6 ->> 'app_group') IS NULL OR app_group_id = ($6 ->> 'app_group'))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\n, expanded AS NOT MATERIALIZED (\n    SELECT a.*, NULL::text AS activity_alias,\n           NULL::text AS recorded_alias, NULL::text AS recorded_user, NULL::text AS recorded_email,\n           NULL::text AS key_info, NULL::text AS user_info\n    FROM activity a\n    WHERE $7::text = 'daily' OR a.api_key <> ($6 ->> 'sentinel')\n), grouped AS NOT MATERIALIZED (\n    SELECT *, COALESCE(scope_entity, '') AS export_entity,\n           CASE $7\n               WHEN 'daily_with_keys' THEN CASE WHEN api_key = '' THEN ($6 ->> 'unattributed')\n                                           WHEN api_key = ($6 ->> 'unattributed') OR api_key LIKE 'raw:%' THEN 'raw:' || api_key ELSE api_key END\n               WHEN 'daily_with_users' THEN COALESCE(recorded_user, '')\n               WHEN 'daily_with_models' THEN COALESCE(NULLIF(model, ''), $6 ->> 'unknown_model')\n               ELSE ''\n           END AS export_key\n    FROM expanded\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT date, export_entity AS entity_id, MAX(activity_alias) AS entity_alias,\n           CASE WHEN $7 = 'daily_with_keys' THEN export_key END AS api_key,\n           CASE WHEN $7 = 'daily_with_keys' THEN MAX(recorded_alias) END AS key_alias,\n           MAX(recorded_user) AS user_id, MAX(recorded_email) AS user_email,\n           COALESCE(MIN(key_info), '{}')::jsonb AS key_metadata,\n           COALESCE(MIN(user_info), '{}')::jsonb AS user_metadata,\n           CASE WHEN $7 = 'daily_with_models' THEN export_key END AS model,\n           COALESCE(SUM(spend), 0)::float AS spend,\n           0::float AS flat_cost,\n           COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,\n           COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,\n           COALESCE(SUM(api_requests), 0)::bigint AS api_requests,\n           COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,\n           COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests,\n           COALESCE(SUM(cache_read_input_tokens), 0)::bigint AS cache_read_input_tokens,\n           COALESCE(SUM(cache_creation_input_tokens), 0)::bigint AS cache_creation_input_tokens\n    FROM grouped\n    WHERE $8::text IS NULL OR (date, export_entity, export_key) > ($8, $9::text, $10::text)\n    GROUP BY date, export_entity, export_key\n    ORDER BY date, export_entity, export_key\n    LIMIT $11\n) result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3617895bc3133d2e2c66e5024a4e01f1d474fb8f4f002aa6ce9e6afc37f1e539"
+}

@@ -61,16 +61,8 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
     if isinstance(client, DirectClient):
         yield client
         return
-    if (
-        options.get("mode") == "snapshot"
-        and getattr_static(getattr(client, "writer_db", None), "_copy", None) is not None
-    ):
-        from litellm.repositories.repeatable_read_transaction import repeatable_read_transaction
-
-        async with repeatable_read_transaction(
-            client.writer_db, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)
-        ) as snapshot:
-            yield DirectClient(snapshot)
+    if options.get("mode") == "snapshot" and getattr_static(getattr(client, "writer_db", None), "snapshot", None):
+        yield DirectClient(client.writer_db.snapshot())
         return
     if options.get("mode") == "read" and "statement_timeout_ms" in options:
         with _translate_failure():
@@ -763,9 +755,44 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
             raise AssertionError(name)
 
 
+async def _daily_activity(client: object, name: str, *args: object) -> object:
+    from litellm.repositories.daily_activity_sql import ActivityFilters
+
+    filters, *criteria = args
+    assert isinstance(filters, ActivityFilters)
+    source: Final = client.db
+    if name in ("daily_page", "daily_count"):
+        actions: Final = getattr(source, filters.table.value)
+        scope: Final = filters.scope
+        where: Final = {
+            "date": {"gte": scope.start_date, "lte": scope.end_date},
+            **({scope.entity_id_field: {"in": list(scope.entity_ids)}} if scope.entity_ids is not None else {}),
+            **({"api_key": {"in": list(scope.api_keys)}} if scope.api_keys is not None else {}),
+            **({"model": scope.model} if scope.model else {}),
+            **(
+                {
+                    "OR": [
+                        {scope.entity_id_field: None},
+                        {scope.entity_id_field: {"not": {"in": list(scope.exclude_entity_ids)}}},
+                    ]
+                }
+                if scope.exclude_entity_ids
+                else {}
+            ),
+        }
+        if name == "daily_count":
+            return await actions.count(where=where)
+        return await actions.find_many(
+            where=where, take=criteria[0], skip=criteria[1], order=({"date": "desc"}, {"id": "asc"})
+        )
+    return await source.query_raw(name, filters, *criteria) or ()
+
+
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if table == "daily_activity":
+        return await _daily_activity(client, name, *args)
     if name in {
         "values_for_rotation",
         "replace_unchanged",

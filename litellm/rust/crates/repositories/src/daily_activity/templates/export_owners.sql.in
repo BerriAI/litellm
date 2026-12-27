@@ -1,0 +1,7 @@
+LEFT JOIN "LiteLLM_VerificationToken" vt ON vt.token = a.api_key AND ($7 = 'daily_with_users' OR a.api_key <> '')
+LEFT JOIN LATERAL (
+    SELECT key_alias, user_id@deleted_metadata@
+    FROM "LiteLLM_DeletedVerificationToken" WHERE token = a.api_key
+    ORDER BY deleted_at DESC LIMIT 1
+) dvt ON vt.token IS NULL AND ($7 = 'daily_with_users' OR a.api_key <> '')
+LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = @user@

@@ -1,0 +1,7 @@
+COALESCE(SUM(spend), 0)::float AS spend,
+COALESCE(SUM(prompt_tokens), 0)::bigint AS prompt_tokens,
+COALESCE(SUM(completion_tokens), 0)::bigint AS completion_tokens,
+(COALESCE(SUM(prompt_tokens), 0) + COALESCE(SUM(completion_tokens), 0))::bigint AS total_tokens,
+COALESCE(SUM(api_requests), 0)::bigint AS api_requests,
+COALESCE(SUM(successful_requests), 0)::bigint AS successful_requests,
+COALESCE(SUM(failed_requests), 0)::bigint AS failed_requests

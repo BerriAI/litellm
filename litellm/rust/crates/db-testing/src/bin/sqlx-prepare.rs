@@ -6,8 +6,17 @@ use std::{
 use litellm_db_testing::{Error, MigratedPostgres};
 use sqlx::Executor;
 
+#[path = "sqlx-prepare/activity.rs"]
+mod activity;
+
 #[tokio::main]
 async fn main() -> Result<ExitCode, Error> {
+    if !activity::prepare(env::args().any(|arg| arg == "--check")).map_err(Error::Prepare)? {
+        return Ok(ExitCode::FAILURE);
+    }
+    if env::args().any(|arg| arg == "--queries-only") {
+        return Ok(ExitCode::SUCCESS);
+    }
     let postgres = MigratedPostgres::start().await?;
     add_legacy_team_spend_key(&postgres).await?;
     add_spend_views(&postgres).await?;
