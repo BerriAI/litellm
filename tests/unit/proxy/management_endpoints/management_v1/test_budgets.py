@@ -1,5 +1,4 @@
 from dataclasses import replace
-from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -27,6 +26,8 @@ from litellm.proxy.management_endpoints.management_v1.budgets import (
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.types.proxy.management_endpoints.management_v1 import ProblemDetail
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 app = FastAPI()
 
@@ -146,18 +147,6 @@ def test_serves_the_columns_the_budgets_page_renders(query_raw, as_proxy_admin):
     assert row["budget_reset_at"].startswith("2026-08-01T00:00:00")
 
 
-def test_selects_only_the_columns_it_serves(query_raw, as_proxy_admin):
-    """A `SELECT *` would ship created_by/updated_by and model_max_budget to the browser."""
-    _serve(query_raw, [])
-
-    _get()
-
-    sql = _select_call(query_raw)[0]
-    assert "SELECT *" not in sql
-    assert '"budget_id"' in sql and '"max_budget"' in sql
-    assert "created_by" not in sql and "model_max_budget" not in sql
-
-
 def test_defaults_to_newest_first_with_budget_id_breaking_ties(query_raw, as_proxy_admin):
     """Two budgets created in the same transaction share a created_at; without the
     tiebreaker their relative order is undefined and pages can repeat or drop rows."""
@@ -165,7 +154,7 @@ def test_defaults_to_newest_first_with_budget_id_breaking_ties(query_raw, as_pro
 
     _get()
 
-    assert 'ORDER BY "created_at" DESC NULLS LAST, "budget_id" ASC NULLS LAST' in _select_call(query_raw)[0]
+    assert _select_call(query_raw)[2] == ("-created_at", "budget_id")
 
 
 def test_appends_the_tiebreaker_to_an_explicit_sort(query_raw, as_proxy_admin):
@@ -173,7 +162,7 @@ def test_appends_the_tiebreaker_to_an_explicit_sort(query_raw, as_proxy_admin):
 
     _get("sort=-max_budget")
 
-    assert 'ORDER BY "max_budget" DESC NULLS FIRST, "budget_id" ASC NULLS LAST' in _select_call(query_raw)[0]
+    assert _select_call(query_raw)[2] == ("-max_budget", "budget_id")
 
 
 def test_accepts_duration_sorting(query_raw, as_proxy_admin):
@@ -217,7 +206,7 @@ def test_omitted_page_size_serves_fifty(query_raw, as_proxy_admin):
     body = _get().json()
 
     assert body["meta"]["page_size"] == 50
-    assert _select_call(query_raw)[-2] == 50
+    assert _select_call(query_raw)[3] == 50
 
 
 def test_clamps_an_oversized_page_size_to_a_hundred(query_raw, as_proxy_admin):
@@ -227,7 +216,7 @@ def test_clamps_an_oversized_page_size_to_a_hundred(query_raw, as_proxy_admin):
     body = _get("page_size=500").json()
 
     assert body["meta"]["page_size"] == 100
-    assert _select_call(query_raw)[-2] == 100
+    assert _select_call(query_raw)[3] == 100
 
 
 def test_offsets_by_page(query_raw, as_proxy_admin):
@@ -235,7 +224,7 @@ def test_offsets_by_page(query_raw, as_proxy_admin):
 
     _get("page=3&page_size=25")
 
-    assert _select_call(query_raw)[-2:] == (25, 50)
+    assert _select_call(query_raw)[3:5] == (25, 50)
 
 
 @pytest.mark.parametrize(
@@ -273,7 +262,7 @@ def test_admins_and_admin_viewers_may_read_every_budget(query_raw, role):
 
     assert response.status_code == 200
     assert [row["budget_id"] for row in response.json()["data"]] == ["b-1"]
-    assert "WHERE" not in _select_call(query_raw)[0]
+    assert _select_call(query_raw)[1] == ()
 
 
 def test_a_denied_caller_stays_denied_whatever_they_filter_on(query_raw):
@@ -306,111 +295,27 @@ def test_a_filter_sits_behind_the_scope_predicate_instead_of_replacing_it():
     assert Compare(field="max_budget", op="gte", value=5.0) in plan.where
 
 
-def test_q_matches_budget_id_case_insensitively(query_raw, as_proxy_admin):
-    """budget_id is the only text identity on the row; matching anything else would
-    return budgets whose ids do not contain what the user typed."""
-    _serve(query_raw, [])
-
-    _get("q=Prod")
-
-    sql, *params = _select_call(query_raw)
-    assert '"budget_id" ILIKE $1' in sql
-    assert params[0] == "%Prod%"
-
-
-def test_q_escapes_like_metacharacters(query_raw, as_proxy_admin):
-    """Budget ids routinely contain '_'; unescaped it is a single-character wildcard."""
-    _serve(query_raw, [])
-
-    _get("q=team_a%25")
-
-    assert _select_call(query_raw)[1] == r"%team\_a\%%"
-
-
-def test_q_does_not_search_any_other_column(query_raw, as_proxy_admin):
-    _serve(query_raw, [])
-
-    _get("q=30d")
-
-    assert "budget_duration" not in _select_call(query_raw)[0].split("WHERE")[1]
-    assert BUDGETS_LIST_SPEC.searchable == frozenset({"budget_id"})
-
-
-def test_is_null_selects_the_unlimited_budgets(query_raw, as_proxy_admin):
-    """ "Unlimited" is max_budget IS NULL; `max_budget = 0` would be a hard zero cap."""
-    _serve(query_raw, [_row("b-unlimited", max_budget=None)])
-
-    body = _get("filter[max_budget][is_null]=true").json()
-
-    assert '"max_budget" IS NULL' in _select_call(query_raw)[0]
-    assert body["data"][0]["max_budget"] is None
-
-
-def test_is_null_false_selects_the_capped_budgets(query_raw, as_proxy_admin):
-    _serve(query_raw, [])
-
-    _get("filter[max_budget][is_null]=false")
-
-    assert '"max_budget" IS NOT NULL' in _select_call(query_raw)[0]
-
-
-def test_in_filter_binds_each_requested_duration(query_raw, as_proxy_admin):
-    _serve(query_raw, [])
-
-    _get("filter[budget_duration][in]=7d,30d")
-
-    sql, *params = _select_call(query_raw)
-    assert '"budget_duration" IN ($1, $2)' in sql
-    assert params[:2] == ["7d", "30d"]
-
-
-def test_created_at_range_is_bound_as_a_timestamp(query_raw, as_proxy_admin):
-    """The bind crosses into the query engine as JSON, so an uncast placeholder reaches
-    Postgres as text and `timestamp >= text` is a hard error, not a wrong answer."""
-    _serve(query_raw, [])
-
-    _get("filter[created_at][gte]=2026-07-01T00:00:00Z")
-
-    sql, *params = _select_call(query_raw)
-    assert "\"created_at\" >= $1::timestamptz AT TIME ZONE 'UTC'" in sql
-    assert params[0] == datetime(2026, 7, 1, tzinfo=timezone.utc)
-
-
-def test_numbers_placeholders_continuously_across_predicates(query_raw, as_proxy_admin):
-    """Each predicate is numbered after the binds the ones before it consumed. Restart
-    the count and `$1` gets read as the duration while the search string goes unbound."""
-    _serve(query_raw, [])
-
-    _get("filter[budget_duration][in]=7d,30d&filter[max_budget][gte]=5&q=prod")
-
-    sql, *params = _select_call(query_raw)
-    assert '"budget_duration" IN ($1, $2)' in sql
-    assert '"max_budget" >= $3' in sql
-    assert '"budget_id" ILIKE $4' in sql
-    assert params[:4] == ["7d", "30d", 5.0, "%prod%"]
-
-
-def test_a_non_datetime_bind_is_not_cast(query_raw, as_proxy_admin):
-    """Guards the cast above from being applied to every placeholder."""
-    _serve(query_raw, [])
-
-    _get("filter[max_budget][gte]=5")
-
-    sql = _select_call(query_raw)[0]
-    assert '"max_budget" >= $1' in sql
-    assert "timestamptz" not in sql
-
-
-def test_an_offsetless_created_at_bound_is_read_as_utc(query_raw, as_proxy_admin):
-    """The dashboard sends 'YYYY-MM-DDTHH:MM:SS' with no offset. Left naive, Postgres
-    would compare it in the session timezone and shift the window off the rows shown."""
-    _serve(query_raw, [])
-
-    _get("filter[created_at][gte]=2026-07-01T00:00:00")
-
-    bound = _select_call(query_raw)[1]
-    assert bound == datetime(2026, 7, 1, tzinfo=timezone.utc)
-    assert bound.tzinfo is not None
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    (
+        ("q=Prod", {"key": "search", "value": (("budget_id", "%Prod%"),)}),
+        ("q=team_a%25", {"key": "search", "value": (("budget_id", r"%team\_a\%%"),)}),
+        ("filter[max_budget][is_null]=true", {"key": "max_budget.is_null", "value": True}),
+        ("filter[max_budget][is_null]=false", {"key": "max_budget.is_null", "value": False}),
+        ("filter[budget_duration][in]=7d,30d", {"key": "budget_duration.in", "value": ("7d", "30d")}),
+        (
+            "filter[created_at][gte]=2026-07-01T00:00:00",
+            {"key": "created_at.gte", "value": "2026-07-01T00:00:00+00:00"},
+        ),
+        (
+            "filter[created_at][gte]=2026-07-01T00:00:00Z",
+            {"key": "created_at.gte", "value": "2026-07-01T00:00:00+00:00"},
+        ),
+    ),
+)
+def test_each_filter_preserves_its_type_and_scope(query_raw, as_proxy_admin, query, expected):
+    assert _get(query).status_code == 200
+    assert _select_call(query_raw)[1] == (expected,)
 
 
 def test_rejects_a_filter_value_that_is_not_of_the_declared_type(query_raw, as_proxy_admin):
@@ -468,12 +373,16 @@ def test_counts_over_the_same_predicate_it_pages(query_raw, as_proxy_admin):
     filter excluded."""
     _serve(query_raw, [], total=0)
 
-    _get("filter[budget_duration][in]=30d")
-
-    count_sql, *count_params = query_raw.call_args_list[0].args
-    assert '"budget_duration" IN ($1)' in count_sql
-    assert count_params == ["30d"]
-    assert "COUNT(*)" in count_sql
+    assert _get("filter[budget_duration][in]=7d,30d&filter[max_budget][gte]=5&q=prod").status_code == 200
+    assert (
+        query_raw.call_args_list[0].args[1]
+        == _select_call(query_raw)[1]
+        == (
+            {"key": "budget_duration.in", "value": ("7d", "30d")},
+            {"key": "max_budget.gte", "value": 5.0},
+            {"key": "search", "value": (("budget_id", "%prod%"),)},
+        )
+    )
 
 
 def test_bigint_limits_serialize_as_json_numbers(query_raw, as_proxy_admin):
@@ -500,11 +409,6 @@ def test_reports_a_missing_database_as_a_problem_document(monkeypatch, as_proxy_
 
 
 def test_the_spec_serves_what_the_row_model_declares():
-    """SELECTED_COLUMNS is built off the model, so a field added to one cannot go
-    missing from the other and produce a row the validator rejects."""
-    from litellm.proxy.management_endpoints.management_v1.budgets import SELECTED_COLUMNS
-
-    assert SELECTED_COLUMNS == ", ".join(f'"{name}"' for name in BudgetListItem.model_fields)
     assert BUDGETS_LIST_SPEC.tiebreaker in BudgetListItem.model_fields
     assert BUDGETS_LIST_SPEC.sortable <= frozenset(BudgetListItem.model_fields)
     assert frozenset(BUDGETS_LIST_SPEC.filters) <= frozenset(BudgetListItem.model_fields)

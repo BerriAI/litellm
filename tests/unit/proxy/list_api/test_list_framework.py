@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from typing import Final
 
 import pytest
 from fastapi import Request
@@ -27,8 +28,8 @@ from litellm.proxy.list_api.list_framework import (
     build_query_plan,
     handle_facet,
     handle_list,
-    order_by_sql,
-    where_sql,
+    list_filters,
+    list_order,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.types.proxy.management_endpoints.management_v1 import (
@@ -140,7 +141,10 @@ def _conjuncts(plan: QueryPlan) -> tuple[object, ...]:
 def test_appends_the_tiebreaker_to_the_default_sort():
     """Without a unique final key, ordering by an all-null column lets Postgres hand the
     same row back on two different pages."""
-    assert _plan({}).order == (SortKey(field="created_at", descending=True), SortKey(field="budget_id", descending=False))
+    assert _plan({}).order == (
+        SortKey(field="created_at", descending=True),
+        SortKey(field="budget_id", descending=False),
+    )
 
 
 def test_appends_the_tiebreaker_to_an_explicit_multi_key_sort():
@@ -159,128 +163,31 @@ def test_appends_the_tiebreaker_even_when_the_caller_already_sorts_by_it():
     )
 
 
-# ---------------------------------------------------------------- invariant 2
+def test_order_preserves_sort_priority_direction_and_the_final_tiebreaker():
+    assert list_order(_plan({"sort": "-max_budget,created_at"}).order) == ("-max_budget", "created_at", "budget_id")
 
 
-def test_orders_nulls_last_in_both_directions():
-    """Postgres sorts nulls last ascending but first descending, so flipping the sort
-    direction on max_budget would otherwise float every "Unlimited" row to the top."""
-    sql = order_by_sql((SortKey(field="max_budget", descending=True), SortKey(field="budget_id", descending=False)))
-
-    assert sql == '"max_budget" DESC NULLS LAST, "budget_id" ASC NULLS LAST'
-
-
-def test_order_sql_covers_every_key_in_the_plan():
-    sql = order_by_sql(_plan({"sort": "-max_budget,created_at"}).order)
-
-    assert sql.count("NULLS LAST") == 3
-    assert sql == '"max_budget" DESC NULLS LAST, "created_at" ASC NULLS LAST, "budget_id" ASC NULLS LAST'
-
-
-# ------------------------------------------------------------ where rendering
-
-
-def test_every_caller_value_is_bound_not_interpolated():
-    """The one property that keeps a filter value from reaching the SQL text. A value that
-    looks like SQL has to come back as a parameter, never as part of the statement."""
-    sql, params = where_sql((Compare(field="budget_id", op="eq", value="'; DROP TABLE x --"),))
-
-    assert sql == '"budget_id" = $1'
-    assert params == ("'; DROP TABLE x --",)
-    assert "DROP" not in sql
-
-
-def test_placeholders_are_numbered_across_the_whole_plan():
-    """A predicate that binds several values has to advance the counter by that many, or
-    every later predicate reads the wrong parameter."""
-    sql, params = where_sql(
-        (
-            Compare(field="created_by", op="eq", value="alice"),
-            Within(field="budget_id", values=("a", "b", "c")),
-            Compare(field="max_budget", op="gte", value=5.0),
-        )
+def test_search_keeps_each_target_and_escapes_literal_wildcards():
+    where: Final = _plan({"filter[max_budget][is_null]": "true", "q": "team_50%"}).where
+    assert list_filters(where) == (
+        {"key": "max_budget.is_null", "value": True},
+        {"key": "search", "value": (("budget_id", r"%team\_50\%%"), ("created_by", r"%team\_50\%%"))},
     )
 
-    assert sql == '"created_by" = $1 AND "budget_id" IN ($2, $3, $4) AND "max_budget" >= $5'
-    assert params == ("alice", "a", "b", "c", 5.0)
 
-
-def test_placeholder_numbering_can_start_past_earlier_parameters():
-    sql, params = where_sql((Compare(field="created_by", op="eq", value="alice"),), first_index=4)
-
-    assert sql == '"created_by" = $4'
-    assert params == ("alice",)
-
-
-def test_is_null_binds_no_parameter_and_does_not_consume_a_placeholder():
-    sql, params = where_sql(
-        (IsNull(field="max_budget", negated=False), Compare(field="created_by", op="eq", value="alice"))
+def test_multiple_bounds_on_the_same_field_stay_separate():
+    where: Final = (
+        Compare(field="created_by", op="eq", value="alice"),
+        Within(field="budget_id", values=("a", "b", "c")),
+        Compare(field="created_by", op="eq", value="bob"),
+        IsNull(field="max_budget", negated=True),
     )
-
-    assert sql == '"max_budget" IS NULL AND "created_by" = $1'
-    assert params == ("alice",)
-
-
-def test_is_null_negated_renders_is_not_null():
-    assert where_sql((IsNull(field="max_budget", negated=True),))[0] == '"max_budget" IS NOT NULL'
-
-
-def test_a_search_renders_as_a_parenthesised_or():
-    """Without the parentheses the OR would bind looser than the surrounding ANDs and the
-    scope predicate would stop constraining the search branch."""
-    sql, params = where_sql(
-        (
-            Compare(field="created_by", op="eq", value="alice"),
-            AnyOf(
-                clauses=(
-                    Compare(field="budget_id", op="contains", value="prod"),
-                    Compare(field="created_by", op="contains", value="prod"),
-                )
-            ),
-        )
+    assert list_filters(where) == (
+        {"key": "created_by.eq", "value": "alice"},
+        {"key": "budget_id.in", "value": ("a", "b", "c")},
+        {"key": "created_by.eq", "value": "bob"},
+        {"key": "max_budget.is_null", "value": False},
     )
-
-    assert sql == (
-        '"created_by" = $1 AND ('
-        "\"budget_id\" ILIKE $2 ESCAPE '\\'"
-        " OR "
-        "\"created_by\" ILIKE $3 ESCAPE '\\'"
-        ")"
-    )
-    assert params == ("alice", "%prod%", "%prod%")
-
-
-def test_contains_escapes_like_metacharacters():
-    """Budget ids routinely contain '_', which is a single-character wildcard unescaped."""
-    _, params = where_sql((Compare(field="budget_id", op="contains", value="device_id%"),))
-
-    assert params == (r"%device\_id\%%",)
-
-
-@pytest.mark.parametrize(
-    ("op", "operator"),
-    [("eq", "="), ("not", "<>"), ("gte", ">="), ("lte", "<="), ("gt", ">"), ("lt", "<")],
-)
-def test_each_comparison_operator_renders_its_sql_spelling(op, operator):
-    assert where_sql((Compare(field="max_budget", op=op, value=1),))[0] == f'"max_budget" {operator} $1'
-
-
-def test_an_empty_plan_renders_no_where_body():
-    assert where_sql(()) == ("", ())
-
-
-def test_a_planned_filter_renders_end_to_end():
-    """Ties the parser to the renderer: what build_query_plan produces is what executes."""
-    sql, params = where_sql(_plan({"filter[max_budget][is_null]": "true", "q": "prod"}).where)
-
-    assert sql == (
-        '"max_budget" IS NULL AND ('
-        "\"budget_id\" ILIKE $1 ESCAPE '\\'"
-        " OR "
-        "\"created_by\" ILIKE $2 ESCAPE '\\'"
-        ")"
-    )
-    assert params == ("%prod%", "%prod%")
 
 
 # ---------------------------------------------------------------- invariant 3
@@ -627,15 +534,11 @@ def test_in_splits_on_commas_and_coerces_every_member():
 def test_is_null_true_matches_rows_with_no_budget():
     """Budgets renders a null max_budget as "Unlimited"; without is_null there is no way
     to ask for those rows."""
-    assert _conjuncts(_plan({"filter[max_budget][is_null]": "true"})) == (
-        IsNull(field="max_budget", negated=False),
-    )
+    assert _conjuncts(_plan({"filter[max_budget][is_null]": "true"})) == (IsNull(field="max_budget", negated=False),)
 
 
 def test_is_null_false_matches_rows_that_have_one():
-    assert _conjuncts(_plan({"filter[max_budget][is_null]": "false"})) == (
-        IsNull(field="max_budget", negated=True),
-    )
+    assert _conjuncts(_plan({"filter[max_budget][is_null]": "false"})) == (IsNull(field="max_budget", negated=True),)
 
 
 def test_is_null_rejects_a_non_boolean():
@@ -688,9 +591,7 @@ async def test_returns_the_page_mode_envelope():
         total_count=42,
     )
 
-    response = await handle_list(
-        spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER
-    )
+    response = await handle_list(spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER)
     body = response.model_dump(by_alias=True)
 
     assert body["meta"] == {"total_count": 42, "page": 2, "page_size": 5, "total_pages": 9}
@@ -714,9 +615,7 @@ async def test_serializes_rows_flat_without_a_json_api_resource_wrapper():
 async def test_links_let_a_client_page_without_building_urls():
     executor = RecordingExecutor(rows=(), total_count=42)
 
-    response = await handle_list(
-        spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER
-    )
+    response = await handle_list(spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER)
     links = response.model_dump(by_alias=True)["links"]
 
     assert links["self"] == f"{BUDGETS_PATH}?page_size=5&page=2"
@@ -730,9 +629,7 @@ async def test_links_let_a_client_page_without_building_urls():
 async def test_the_last_page_has_no_next_link():
     executor = RecordingExecutor(rows=(), total_count=10)
 
-    response = await handle_list(
-        spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER
-    )
+    response = await handle_list(spec=_spec(), executor=executor, request=_request("page=2&page_size=5"), caller=CALLER)
     links = response.model_dump(by_alias=True)["links"]
 
     assert links["next"] is None
@@ -801,7 +698,7 @@ def test_a_non_positive_page_size_is_rejected_at_construction(overrides):
 
 def test_a_default_sort_on_a_non_sortable_field_is_rejected_at_construction():
     """Caller-supplied sort is validated against `sortable`; default_sort is not read from
-    the request, so without this it reaches order_by_sql and yields invalid SQL."""
+    the request, so without this the executor receives an unknown sort field."""
     with pytest.raises(ValueError, match="default_sort"):
         _spec_with(default_sort=(SortKey(field="not_a_column", descending=True),))
 

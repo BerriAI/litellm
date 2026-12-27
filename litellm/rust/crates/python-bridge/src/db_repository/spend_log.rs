@@ -2028,4 +2028,45 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (window, facet, ownership, page, *, use_writer=false))]
+    fn recent_identities<'py>(
+        &self,
+        py: Python<'py>,
+        window: (chrono::DateTime<chrono::Utc>, chrono::DateTime<chrono::Utc>),
+        facet: (bool, Option<String>),
+        ownership: (bool, Option<String>, Vec<String>),
+        page: (i64, i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (end_user, search) = facet;
+        let (all_rows, owner, teams) = ownership;
+        let (scan_limit, take, skip) = page;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .recent_identities(
+                        litellm_repositories::RecentIdentitiesParams {
+                            start,
+                            end,
+                            end_user,
+                            search: search.as_deref(),
+                            all_rows,
+                            owner: owner.as_deref(),
+                            teams: &teams,
+                            scan_limit,
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

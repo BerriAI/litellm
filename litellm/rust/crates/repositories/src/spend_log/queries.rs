@@ -1285,6 +1285,39 @@ pub(super) async fn insert_request_if_new(
     .await?)
 }
 
+pub(super) async fn recent_identities(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::RecentIdentitiesParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::RecentIdentitiesParams {
+        start,
+        end,
+        end_user,
+        search,
+        all_rows,
+        owner,
+        teams,
+        scan_limit,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/recent_identities.sql",
+        start,
+        end,
+        end_user,
+        search,
+        all_rows,
+        owner,
+        teams,
+        scan_limit,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

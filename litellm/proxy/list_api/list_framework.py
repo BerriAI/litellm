@@ -8,14 +8,13 @@ client, and it keeps this module free of any database dependency.
 
 A plan's `where` is a tuple of frozen `Predicate`s rather than a backend-shaped
 mapping, so the framework never has to know which query builder executes it and a
-planned predicate cannot be rewritten afterwards. `where_sql` renders one for a
-raw-SQL executor with every caller-supplied value bound to a placeholder.
+planned predicate cannot be rewritten afterwards. The database binds filters and
+sort keys as data in the resource's checked statements.
 """
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from functools import partial, reduce
 from math import ceil
 from typing import Final, Generic, Literal, Protocol, TypeVar
 
@@ -91,7 +90,7 @@ class AnyOf:
     """Disjunction of its clauses. `?q=` is the only producer.
 
     Holding leaves rather than predicates keeps the disjunction one level deep by type, so
-    neither the SQL renderer nor an in-memory executor has to walk a tree to evaluate it.
+    neither the database nor the in-memory executor has to walk a tree to evaluate it.
     """
 
     clauses: tuple[Compare, ...]
@@ -196,98 +195,29 @@ class FacetExecutor(Protocol):
     async def distinct(self, field: str, where: tuple[Predicate, ...]) -> Sequence[str]: ...
 
 
-def order_by_sql(order: tuple[SortKey, ...]) -> str:
-    """`ORDER BY` body for a plan, NULLS LAST in both directions.
-
-    Postgres sorts nulls last ascending but first descending, so an unqualified flip of
-    the sort direction drags every "Unlimited" row to the top of the table. Every field
-    reaching here is either a member of `ListSpec.sortable` (caller-supplied sort is
-    checked against it, `default_sort` at construction) or the spec's `tiebreaker`, so
-    these are developer-declared column names, never caller-controlled text.
-    """
-    return ", ".join(f'"{key.field}" {"DESC" if key.descending else "ASC"} NULLS LAST' for key in order)
-
-
-def _sql_operator(op: ComparisonOp) -> str:
-    match op:
-        case "eq":
-            return "="
-        case "not":
-            return "<>"
-        case "gte":
-            return ">="
-        case "lte":
-            return "<="
-        case "gt":
-            return ">"
-        case "lt":
-            return "<"
-        case "contains":
-            return "ILIKE"
-        case _:
-            assert_never(op)
-
-
-def _placeholder(index: int, value: FilterValue) -> str:
-    """`$n`, cast when the bind is a datetime.
-
-    Binds cross into the query engine as JSON, so a datetime arrives as text and
-    Postgres refuses `timestamp >= text` outright. Prisma stores DateTime as a naive
-    `TIMESTAMP(3)` holding UTC, so the bind is read as an instant and then dropped to
-    naive UTC to match the column, the same cast `/spend/logs/ui` applies.
-    """
-    return f"${index}::timestamptz AT TIME ZONE 'UTC'" if isinstance(value, datetime) else f"${index}"
-
-
-def _render(predicate: Predicate, index: int) -> tuple[str, tuple[object, ...]]:
+def _list_filter(predicate: Predicate) -> Mapping[str, object]:
     match predicate:
         case IsNull(field=field, negated=negated):
-            return f'"{field}" IS {"NOT NULL" if negated else "NULL"}', ()
+            return {"key": f"{field}.is_null", "value": not negated}
         case Within(field=field, values=values):
-            placeholders: Final = ", ".join(_placeholder(index + offset, value) for offset, value in enumerate(values))
-            return f'"{field}" IN ({placeholders})', values
+            return {"key": f"{field}.in", "value": values}
         case AnyOf(clauses=clauses):
-            rendered, params = _render_all(clauses, index)
-            return f"({' OR '.join(rendered)})", params
-        case Compare(field=field, op="contains", value=value):
-            return f"\"{field}\" ILIKE ${index} ESCAPE '\\'", (f"%{escape_like(str(value))}%",)
+            return {
+                "key": "search",
+                "value": tuple((clause.field, f"%{escape_like(str(clause.value))}%") for clause in clauses),
+            }
         case Compare(field=field, op=op, value=value):
-            return f'"{field}" {_sql_operator(op)} {_placeholder(index, value)}', (value,)
+            return {"key": f"{field}.{op}", "value": value.isoformat() if isinstance(value, datetime) else value}
         case _:
             assert_never(predicate)
 
 
-def _render_one(
-    rendered: tuple[tuple[str, ...], tuple[object, ...]],
-    predicate: Predicate,
-    first_index: int,
-) -> tuple[tuple[str, ...], tuple[object, ...]]:
-    """Append one predicate, numbering it after the binds already consumed."""
-    clauses, params = rendered
-    clause, clause_params = _render(predicate, first_index + len(params))
-    return (*clauses, clause), (*params, *clause_params)
+def list_filters(where: tuple[Predicate, ...]) -> tuple[Mapping[str, object], ...]:
+    return tuple(_list_filter(predicate) for predicate in where)
 
 
-def _render_all(predicates: tuple[Predicate, ...], index: int) -> tuple[tuple[str, ...], tuple[object, ...]]:
-    """Render every predicate, numbering placeholders continuously across them.
-
-    Folded rather than self-recursive: walking a predicate list is a running index, and
-    recursing per predicate grew the stack with the filter count for nothing. `_render`
-    still re-enters here for `AnyOf`, whose clauses are plain `Compare`s from `?q=`, so
-    that nesting is one level deep and cannot be driven deeper by a caller.
-    """
-    return reduce(partial(_render_one, first_index=index), predicates, ((), ()))
-
-
-def where_sql(where: tuple[Predicate, ...], first_index: int = 1) -> tuple[str, tuple[object, ...]]:
-    """`WHERE` body and its bind parameters, numbered from `first_index`.
-
-    Returns `("", ())` when there is nothing to filter on. Every caller-supplied value
-    becomes a `$n` placeholder rather than being written into the SQL text; only column
-    names reach the text, and those come from the spec's own declarations.
-    """
-    clauses, params = _render_all(where, first_index)
-    return " AND ".join(clauses), params
+def list_order(order: tuple[SortKey, ...]) -> tuple[str, ...]:
+    return tuple(f"-{key.field}" if key.descending else key.field for key in order)
 
 
 def _problem(slug: str, title: str, status: int, detail: str, allowed: tuple[str, ...] | None = None) -> ProblemDetail:

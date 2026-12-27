@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
-from litellm.repositories.row_values import encode_fields
+from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
@@ -511,4 +511,30 @@ class TeamRowsRepository:
 
     async def callback_metadata(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.callback_metadata(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored)
+
+    async def count_roster(
+        self, team_id: str, filters: Sequence[Mapping[str, object]], *, use_writer: bool = False
+    ) -> int:
+        return await self._repository.count_roster(
+            team_id, encode_records(filters, ("key", "value")), use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def roster_page(
+        self,
+        team_id: str,
+        filters: Sequence[Mapping[str, object]],
+        ordering: Sequence[str],
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.roster_page(
+            team_id,
+            encode_records(filters, ("key", "value")),
+            list(ordering),
+            (take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
         return rust_database.raw_rows(stored)

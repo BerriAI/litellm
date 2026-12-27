@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT DISTINCT value\n    FROM (\n        SELECT facet.value\n        FROM \"LiteLLM_SpendLogs\"\n        CROSS JOIN LATERAL (VALUES (CASE WHEN $3::bool THEN end_user ELSE \"user\" END)) AS facet(value)\n        WHERE \"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')\n          AND \"startTime\" <= ($2::timestamptz AT TIME ZONE 'UTC')\n          AND facet.value <> ''\n          AND ($4::text IS NULL OR facet.value ILIKE $4 ESCAPE '\\')\n          AND ($5::bool OR \"user\" = $6::text OR team_id = ANY($7::text[]))\n        ORDER BY \"startTime\" DESC, request_id DESC\n        LIMIT $8\n    ) recent\n    ORDER BY value\n    LIMIT $9 OFFSET $10\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Bool",
+        "Text",
+        "Bool",
+        "Text",
+        "TextArray",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "22b514acc9358869c93495a1bbefcc5ca0440219bd2a29233294d39cd461c788"
+}

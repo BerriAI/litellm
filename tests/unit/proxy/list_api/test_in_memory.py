@@ -57,7 +57,6 @@ async def test_count_ignores_the_page_and_counts_the_match_set():
 
 @pytest.mark.asyncio
 async def test_nulls_sort_last_in_both_directions():
-    """`order_by_sql` renders NULLS LAST both ways; an in-memory plan has to agree."""
     executor = _executor(Row("small", size=1.0), Row("unsized"), Row("big", size=9.0))
 
     ascending = SortKey(field="size", descending=False)

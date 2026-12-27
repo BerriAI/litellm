@@ -887,7 +887,7 @@ class _RecordingPrisma:
 @pytest.mark.asyncio
 async def test_the_members_list_binds_the_team_and_every_caller_value_and_pages_in_sql():
     from litellm.proxy.list_api.list_framework import AnyOf, Compare, QueryPlan, SortKey, Within
-    from litellm.proxy.management_endpoints.management_v1.teams import PrismaTeamMemberListExecutor
+    from litellm.proxy.management_endpoints.management_v1.teams import TeamMemberListExecutor
 
     hostile: Final = "x' OR team_id <> '"
     where: Final = (
@@ -897,8 +897,8 @@ async def test_the_members_list_binds_the_team_and_every_caller_value_and_pages_
     prisma: Final = _RecordingPrisma(
         ([{"count": 7}], [{"user_id": None, "user_email": "only@email.example", "user_alias": None, "role": "user"}])
     )
-    executor: Final = PrismaTeamMemberListExecutor(
-        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # only .db.query_raw is reached
+    executor: Final = TeamMemberListExecutor(
+        prisma_client=prisma,  # pyright: ignore[reportArgumentType]  # the fixture provides the database client
         team_id=TEAM_ID,
         active_default_budget_id="default-budget",
     )
@@ -908,13 +908,16 @@ async def test_the_members_list_binds_the_team_and_every_caller_value_and_pages_
         QueryPlan(where=where, order=(SortKey(field="spend", descending=True),), skip=40, take=20)
     )
 
-    count_sql, *count_params = prisma.db.calls[0]
-    page_sql, *page_params = prisma.db.calls[1]
-    assert count_params == [TEAM_ID, hostile, "user-2", "%50\\%\\_off%"]
-    assert page_params == [*count_params, 20, 40]
-    for sql in (count_sql, page_sql):
-        assert isinstance(sql, str)
-        assert hostile not in sql and TEAM_ID not in sql and "50%" not in sql
+    _, *count_params = prisma.db.calls[0]
+    _, *page_params = prisma.db.calls[1]
+    assert count_params == [
+        TEAM_ID,
+        (
+            {"key": "user_id.in", "value": (hostile, "user-2")},
+            {"key": "search", "value": (("user_email", r"%50\%\_off%"),)},
+        ),
+    ]
+    assert page_params == [*count_params, ("-spend",), 20, 40]
     assert [row.model_dump() for row in rows] == [
         {
             "user_id": None,
@@ -1069,4 +1072,3 @@ def test_a_database_outage_while_listing_members_is_a_503_problem_document_so_ca
     assert response.headers["content-type"] == "application/problem+json"
     assert response.json()["type"] == "urn:litellm:error:database-unavailable"
     assert "connection refused" not in response.text
-

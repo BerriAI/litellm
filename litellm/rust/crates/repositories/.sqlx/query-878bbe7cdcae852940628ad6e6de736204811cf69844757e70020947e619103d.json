@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM (\n    SELECT roster.position AS \"position\",\n        roster.member->>'user_id' AS \"user_id\",\n        COALESCE(NULLIF(roster.member->>'user_email', ''), u.user_email) AS \"user_email\",\n        u.user_alias AS \"user_alias\",\n        roster.member->>'role' AS \"role\",\n        COALESCE(tm.spend, 0) AS \"spend\",\n        GREATEST(COALESCE(tm.total_spend, 0), COALESCE(tm.spend, 0)) AS \"total_spend\",\n        COALESCE(member_budget.max_budget, default_budget.max_budget) AS \"max_budget\",\n        member_budget.budget_reset_at AS \"budget_reset_at\"\n    FROM \"LiteLLM_TeamTable\" t\n    CROSS JOIN LATERAL jsonb_array_elements(\n        CASE WHEN jsonb_typeof(t.members_with_roles) = 'array' THEN t.members_with_roles ELSE '[]'::jsonb END\n    ) WITH ORDINALITY AS roster(member, position)\n    LEFT JOIN \"LiteLLM_UserTable\" u ON u.user_id = roster.member->>'user_id'\n    LEFT JOIN \"LiteLLM_TeamMembership\" tm ON tm.team_id = t.team_id AND tm.user_id = roster.member->>'user_id'\n    LEFT JOIN \"LiteLLM_BudgetTable\" member_budget ON member_budget.budget_id = tm.budget_id\n    LEFT JOIN \"LiteLLM_BudgetTable\" default_budget ON default_budget.budget_id = t.metadata->>'team_member_budget_id'\n    WHERE t.team_id = $1\n) AS members\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_array_elements($2::jsonb) AS terms(item)\n    WHERE (CASE item ->> 'key'\n        WHEN 'role.eq' THEN role = item->>'value'\n        WHEN 'role.in' THEN role IN (SELECT jsonb_array_elements_text(item->'value'))\n        WHEN 'user_id.eq' THEN user_id = item->>'value'\n        WHEN 'user_id.in' THEN user_id IN (SELECT jsonb_array_elements_text(item->'value'))\n        WHEN 'search' THEN EXISTS (\n            SELECT 1 FROM jsonb_array_elements(item -> 'value') AS targets(entry)\n            WHERE CASE entry->>0\n                WHEN 'user_id' THEN user_id\n                WHEN 'user_email' THEN user_email\n                WHEN 'user_alias' THEN user_alias\n            END ILIKE (entry->>1) ESCAPE '\\'\n        )\n    END) IS NOT TRUE\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "878bbe7cdcae852940628ad6e6de736204811cf69844757e70020947e619103d"
+}

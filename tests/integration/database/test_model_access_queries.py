@@ -278,3 +278,126 @@ async def test_two_writers_competing_for_the_last_router_slot_commit_once(monkey
             statuses: Final = await asyncio.gather(claim(uuid.uuid4().hex), claim(uuid.uuid4().hex))
             assert sorted(statuses) == [200, 403]
             assert len(await rows.ProxyModelRowsRepository(client).records()) == 1
+
+
+@pytest.mark.asyncio
+async def test_budget_pages_match_the_count_sort_durations_numerically_and_keep_unlimited_first(writer: str) -> None:
+    from datetime import datetime, timezone
+
+    from litellm.proxy.list_api.list_framework import AnyOf, Compare, IsNull, QueryPlan, SortKey, Within
+    from litellm.proxy.management_endpoints.management_v1.budgets import BudgetListExecutor, BudgetListItem
+
+    write_rows(
+        """INSERT INTO "LiteLLM_BudgetTable" (budget_id,max_budget,budget_duration,created_at,created_by,updated_by,tpm_limit)
+           SELECT id,cap,duration,ts,'owner','owner',9007199254740993 FROM (VALUES
+              ('a_50%%',10,'10d',TIMESTAMP '2026-05-01'),
+              ('b_50%%',10,'２d',TIMESTAMP '2026-05-01'),
+              ('c_50%%',NULL,'daily',TIMESTAMP '2026-05-01'),
+              ('d_50%%',20,'daily',TIMESTAMP '2026-04-30 23:59:59.999'),
+              ('xx50x',50,'daily',TIMESTAMP '2026-05-01')
+           ) AS budgets(id,cap,duration,ts)""",
+        (),
+        database_url=writer,
+    )
+    where: Final = (
+        AnyOf(clauses=(Compare(field="budget_id", op="contains", value="_50%"),)),
+        Compare(field="created_at", op="gte", value=datetime.fromisoformat("2026-05-01T09:00:00+09:00")),
+    )
+    order: Final = (
+        SortKey(field="max_budget", descending=True),
+        SortKey(field="budget_duration", descending=False),
+        SortKey(field="budget_id", descending=False),
+    )
+    async with connected_proxy_database(writer) as client:
+        listing: Final = BudgetListExecutor(client)
+        assert await listing.count(where) == 3
+        assert await listing.count((*where, IsNull(field="max_budget", negated=False))) == 1
+        assert await listing.count((*where, Within(field="budget_duration", values=("daily", "10d")))) == 2
+        front: Final = await listing.find_many(QueryPlan(where=where, order=order, take=2, skip=0))
+        back: Final = await listing.find_many(QueryPlan(where=where, order=order, take=2, skip=2))
+        assert [item.budget_id for item in (*front, *back)] == ["c_50%", "b_50%", "a_50%"]
+        assert front[0].created_at == datetime(2026, 5, 1, tzinfo=timezone.utc)
+        assert front[0].tpm_limit == 9007199254740993
+        page: Final = await rows.BudgetRowsRepository(client).listed_budgets((), ("budget_id",), 1, 0, "", "")
+        assert page[0].keys() == BudgetListItem.model_fields.keys()
+
+
+@pytest.mark.asyncio
+async def test_roster_pages_keep_literal_search_targets_and_apply_both_role_filters(writer: str) -> None:
+    from litellm.proxy.list_api.list_framework import AnyOf, Compare, list_filters
+
+    write_rows(
+        """INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles)
+           VALUES ('page-team',%s::jsonb), ('outside-team',%s::jsonb)""",
+        (
+            json.dumps(
+                (
+                    {"user_id": "z", "role": "user", "user_email": "One_50%"},
+                    {"user_id": "a", "role": "user", "user_email": "Two_50%"},
+                    {"user_id": "id_50%", "role": "user", "user_email": "ThreeX50Y"},
+                    {"user_id": "b", "role": "admin", "user_email": "Four_50%"},
+                )
+            ),
+            json.dumps(({"user_id": "outside", "role": "user", "user_email": "Five_50%"},)),
+        ),
+        database_url=writer,
+    )
+    where: Final = (
+        Compare(field="role", op="eq", value="user"),
+        AnyOf(clauses=(Compare(field="user_email", op="contains", value="_50%"),)),
+    )
+    async with connected_proxy_database(writer) as client:
+        teams: Final = rows.TeamRowsRepository(client)
+        assert await teams.count_roster("page-team", list_filters(where)) == 2
+        page: Final = await teams.roster_page("page-team", list_filters(where), ("-spend", "position"), 1, 1)
+        assert [item["user_id"] for item in page] == ["a"]
+        conflicting: Final = list_filters((*where, Compare(field="role", op="eq", value="admin")))
+        assert await teams.count_roster("page-team", conflicting) == 0
+        assert not await teams.roster_page("page-team", conflicting, ("position",), 2, 0)
+
+
+@pytest.mark.asyncio
+async def test_identity_pages_limit_recent_visible_matching_events_before_deduplication(writer: str) -> None:
+    from datetime import datetime, timezone
+
+    write_rows(
+        """INSERT INTO "LiteLLM_SpendLogs" (request_id,call_type,api_key,team_id,"user",end_user,"startTime","endTime")
+           SELECT id,'chat','key',team,owner,identity,ts,ts FROM (VALUES
+              ('a','own','me','old',TIMESTAMP '2026-05-02'),
+              ('b','own','me','alpha',TIMESTAMP '2026-05-02'),
+              ('c','shared','peer','z_50%%',TIMESTAMP '2026-05-02'),
+              ('d','shared','peer','z_50%%',TIMESTAMP '2026-05-02'),
+              ('e','private','other','hidden',TIMESTAMP '2026-05-02'),
+              ('f','shared','peer','',TIMESTAMP '2026-05-02'),
+              ('g','shared','peer','later',TIMESTAMP '2026-05-02 00:00:00.001')
+           ) AS logs(id,team,owner,identity,ts)""",
+        (),
+        database_url=writer,
+    )
+    moment: Final = datetime(2026, 5, 2, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        logs: Final = rows.SpendLogRowsRepository(client)
+
+        async def values(
+            *,
+            owner: str | None = "me",
+            teams: tuple[str, ...] = ("shared",),
+            all_rows: bool = False,
+            scan: int = 3,
+            end_user: bool = True,
+            search: str | None = None,
+            skip: int = 0,
+        ) -> list[object]:
+            page: Final = await logs.recent_identities(
+                moment, moment, end_user, search, all_rows, owner, teams, scan, 5, skip
+            )
+            return [item["value"] for item in page]
+
+        assert await values() == ["alpha", "z_50%"]
+        assert await values(scan=2) == ["z_50%"]
+        assert await values(skip=1) == ["z_50%"]
+        assert await values(teams=()) == ["alpha", "old"]
+        assert await values(owner=None, teams=()) == []
+        assert await values(end_user=False, scan=10) == ["me", "peer"]
+        assert await values(all_rows=True, scan=10) == ["alpha", "hidden", "old", "z_50%"]
+        assert await values(search=r"%Z\_50\%%", scan=1) == ["z_50%"]

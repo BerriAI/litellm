@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
-from litellm.repositories.row_values import encode_fields
+from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustBudgetRepository
 
 if TYPE_CHECKING:
@@ -309,3 +309,28 @@ class BudgetRowsRepository:
             ),
         )
         return LiteLLM_BudgetTable.model_validate_json(stored)
+
+    async def count_listed_budgets(self, filters: Sequence[Mapping[str, object]], *, use_writer: bool = False) -> int:
+        return await self._repository.count_listed_budgets(
+            encode_records(filters, ("key", "value")), use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def listed_budgets(
+        self,
+        filters: Sequence[Mapping[str, object]],
+        ordering: Sequence[str],
+        take: int,
+        skip: int,
+        decimal_digits: str,
+        ascii_digits: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.listed_budgets(
+            encode_records(filters, ("key", "value")),
+            list(ordering),
+            (take, skip),
+            (decimal_digits, ascii_digits),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)

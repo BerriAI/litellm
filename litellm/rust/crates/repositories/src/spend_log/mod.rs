@@ -38,3 +38,5 @@ pub use repository::LegacyLogsParams;
 pub use repository::CountSessionLogsParams;
 
 pub use repository::ToolCallPageParams;
+
+pub use repository::RecentIdentitiesParams;

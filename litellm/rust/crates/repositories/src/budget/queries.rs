@@ -392,6 +392,43 @@ pub(super) async fn upsert_budget(
     .await?)
 }
 
+pub(super) async fn count_listed_budgets(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/count_listed_budgets.sql",
+        sqlx::types::Json(filters) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn listed_budgets(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::ListedBudgetsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::ListedBudgetsParams {
+        filters,
+        ordering,
+        take,
+        skip,
+        decimal_digits,
+        ascii_digits,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/listed_budgets.sql",
+        sqlx::types::Json(filters) as _,
+        ordering,
+        take,
+        skip,
+        decimal_digits,
+        ascii_digits
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

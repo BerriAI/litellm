@@ -896,6 +896,43 @@ pub(super) async fn callback_metadata(
     )
 }
 
+pub(super) async fn count_roster(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    filters: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/count_roster.sql",
+        team_id,
+        sqlx::types::Json(filters) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn roster_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::RosterPageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::RosterPageParams {
+        team_id,
+        filters,
+        ordering,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/roster_page.sql",
+        team_id,
+        sqlx::types::Json(filters) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

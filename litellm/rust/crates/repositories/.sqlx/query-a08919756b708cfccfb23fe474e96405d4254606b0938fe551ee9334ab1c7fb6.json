@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_BudgetTable\"\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_array_elements($1::jsonb) AS terms(item)\n    WHERE (CASE item ->> 'key'\n        WHEN 'budget_duration.in' THEN budget_duration IN (SELECT jsonb_array_elements_text(item->'value'))\n        WHEN 'budget_duration.is_null' THEN (budget_duration IS NULL) = (item->>'value')::boolean\n        WHEN 'max_budget.gte' THEN max_budget >= (item->>'value')::double precision\n        WHEN 'max_budget.lte' THEN max_budget <= (item->>'value')::double precision\n        WHEN 'max_budget.is_null' THEN (max_budget IS NULL) = (item->>'value')::boolean\n        WHEN 'created_at.gte' THEN created_at >= ((item->>'value')::timestamptz AT TIME ZONE 'UTC')\n        WHEN 'created_at.lte' THEN created_at <= ((item->>'value')::timestamptz AT TIME ZONE 'UTC')\n        WHEN 'search' THEN EXISTS (\n            SELECT 1 FROM jsonb_array_elements(item -> 'value') AS targets(entry)\n            WHERE entry->>0 = 'budget_id' AND budget_id ILIKE (entry->>1) ESCAPE '\\'\n        )\n    END) IS NOT TRUE\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a08919756b708cfccfb23fe474e96405d4254606b0938fe551ee9334ab1c7fb6"
+}

@@ -787,6 +787,14 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             "search_tools_values": "litellm_searchtoolstable",
         }
         return [vars(item) for item in await getattr(client.db, delegates[name]).find_many()]
+    if name in ("count_listed_budgets", "listed_budgets", "count_roster", "roster_page", "recent_identities"):
+        domain_name: Final = (
+            "budget" if name.endswith("budgets") else "spend_log" if name == "recent_identities" else "team"
+        )
+        listed: Final = await _statement(client.db, domain_name, name, args, False)
+        if name.startswith("count_"):
+            return int(listed[0]["count"]) if listed else 0
+        return listed
     if name == "team_deployments":
         return await client.db.litellm_proxymodeltable.find_many(where={"model_name": {"startswith": args[0]}})
     if name == "delete_team_deployments":

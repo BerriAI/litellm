@@ -1,6 +1,6 @@
 """An in-memory `ListExecutor`, for list resources whose rows are computed rather than queried.
 
-Answers the same `QueryPlan` a SQL executor would render through `where_sql` / `order_by_sql`,
+Answers the same `QueryPlan` as the database executors,
 so a filter or a sort means the same thing on either. `enrich_page` runs on the page slice and
 never on the whole match set.
 """
@@ -94,7 +94,7 @@ def _holds(predicate: Predicate, cells: Cells) -> bool:
 
 
 def _sort_key(cells: Cells, key: SortKey) -> tuple[bool, Cell | tuple[Cell, ...]]:
-    """NULLS LAST in both directions, matching `order_by_sql`.
+    """NULLS LAST in both directions, matching the default database order.
 
     The placeholder standing in for a null is only ever compared against another null's,
     because the rank ahead of it already separates nulls from the rest.

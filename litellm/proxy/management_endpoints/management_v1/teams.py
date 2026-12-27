@@ -24,8 +24,8 @@ from litellm.proxy.list_api.list_framework import (
     ScopeAll,
     SortKey,
     handle_list,
-    order_by_sql,
-    where_sql,
+    list_filters,
+    list_order,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from litellm.proxy.management_helpers.bulk_team_member_budgets import bulk_update_team_member_budgets
@@ -37,7 +37,8 @@ from litellm.proxy.management_helpers.bulk_user_deletion import (
 from litellm.proxy.management_helpers.utils import (
     management_endpoint_wrapper,  # pyright: ignore[reportUnknownVariableType]  # legacy decorator is untyped
 )
-from litellm.proxy.utils import PrismaClient, query_raw_rows
+from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.management_v1 import ListResponse, ProblemDetail
@@ -77,63 +78,27 @@ class TeamMemberListItem(_RosterEntry):
     budget_source: TeamMemberBudgetSource
 
 
-class _RowCount(LiteLLMBaseModel):
-    model_config = ConfigDict(frozen=True)
-
-    count: int
-
-
 _ROSTER_ENTRIES: Final = TypeAdapter(tuple[_RosterEntry, ...])
-_ROW_COUNTS: Final = TypeAdapter(tuple[_RowCount, ...])
-
-_TEAM_ROSTER: Final = """(
-    SELECT roster.position AS "position",
-        roster.member->>'user_id' AS "user_id",
-        COALESCE(NULLIF(roster.member->>'user_email', ''), u.user_email) AS "user_email",
-        u.user_alias AS "user_alias",
-        roster.member->>'role' AS "role",
-        COALESCE(tm.spend, 0) AS "spend",
-        GREATEST(COALESCE(tm.total_spend, 0), COALESCE(tm.spend, 0)) AS "total_spend",
-        COALESCE(member_budget.max_budget, default_budget.max_budget) AS "max_budget",
-        member_budget.budget_reset_at AS "budget_reset_at"
-    FROM "LiteLLM_TeamTable" t
-    CROSS JOIN LATERAL jsonb_array_elements(
-        CASE WHEN jsonb_typeof(t.members_with_roles) = 'array' THEN t.members_with_roles ELSE '[]'::jsonb END
-    ) WITH ORDINALITY AS roster(member, position)
-    LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = roster.member->>'user_id'
-    LEFT JOIN "LiteLLM_TeamMembership" tm ON tm.team_id = t.team_id AND tm.user_id = roster.member->>'user_id'
-    LEFT JOIN "LiteLLM_BudgetTable" member_budget ON member_budget.budget_id = tm.budget_id
-    LEFT JOIN "LiteLLM_BudgetTable" default_budget ON default_budget.budget_id = t.metadata->>'team_member_budget_id'
-    WHERE t.team_id = $1
-) AS members"""
 
 
 @dataclass(frozen=True, slots=True)
-class PrismaTeamMemberListExecutor:
+class TeamMemberListExecutor:
     prisma_client: PrismaClient
     team_id: str
     active_default_budget_id: str | None
 
     async def count(self, where: tuple[Predicate, ...]) -> int:
-        clauses, params = where_sql(where, first_index=2)
-        sql: Final = f"SELECT COUNT(*) AS count FROM {_TEAM_ROSTER}" + (f" WHERE {clauses}" if clauses else "")
-        counted: Final = _ROW_COUNTS.validate_python(
-            await query_raw_rows(self.prisma_client.db, sql, self.team_id, *params)
+        return await database_rows.TeamRowsRepository(self.prisma_client).count_roster(
+            self.team_id, list_filters(where)
         )
-        return counted[0].count if counted else 0
 
     async def find_many(self, plan: QueryPlan) -> Sequence[TeamMemberListItem]:
         from litellm.proxy.management_endpoints.team_endpoints import get_all_team_memberships
 
-        clauses, params = where_sql(plan.where, first_index=2)
-        sql: Final = (
-            f'SELECT "user_id", "user_email", "user_alias", "role" FROM {_TEAM_ROSTER}'
-            + (f" WHERE {clauses}" if clauses else "")
-            + f" ORDER BY {order_by_sql(plan.order)}"
-            + f" LIMIT ${len(params) + 2} OFFSET ${len(params) + 3}"
-        )
         page: Final = _ROSTER_ENTRIES.validate_python(
-            await query_raw_rows(self.prisma_client.db, sql, self.team_id, *params, plan.take, plan.skip)
+            await database_rows.TeamRowsRepository(self.prisma_client).roster_page(
+                self.team_id, list_filters(plan.where), list_order(plan.order), plan.take, plan.skip
+            )
         )
         user_ids: Final = tuple(entry.user_id for entry in page if entry.user_id is not None)
         memberships: Final = (
@@ -265,7 +230,7 @@ async def list_team_members(
 
         return await handle_list(
             spec=TEAM_MEMBERS_LIST_SPEC,
-            executor=PrismaTeamMemberListExecutor(
+            executor=TeamMemberListExecutor(
                 prisma_client=prisma_client,
                 team_id=team_id,
                 active_default_budget_id=await existing_team_default_budget_id(team, prisma_client),

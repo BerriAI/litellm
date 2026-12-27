@@ -1297,6 +1297,48 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn count_roster(
+        &self,
+        team_id: &str,
+        filters: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::count_roster(db, team_id, filters).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn roster_page(
+        &self,
+        input: RosterPageParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::roster_page(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.
@@ -1391,4 +1433,13 @@ async fn reconcile_access_groups(
         .into_iter()
         .map(|group| group.access_group_id)
         .collect())
+}
+
+#[derive(Clone, Copy)]
+pub struct RosterPageParams<'a> {
+    pub team_id: &'a str,
+    pub filters: &'a serde_json::value::RawValue,
+    pub ordering: &'a [String],
+    pub take: i64,
+    pub skip: i64,
 }

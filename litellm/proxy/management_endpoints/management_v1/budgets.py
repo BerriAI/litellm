@@ -32,11 +32,12 @@ from litellm.proxy.list_api.list_framework import (
     ScopeDenied,
     SortKey,
     handle_list,
-    order_by_sql,
-    where_sql,
+    list_filters,
+    list_order,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
-from litellm.proxy.utils import PrismaClient, query_raw_rows
+from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.management_endpoints.management_v1 import (
     ListResponse,
@@ -44,8 +45,6 @@ from litellm.types.proxy.management_endpoints.management_v1 import (
 )
 
 router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX)
-
-BUDGET_TABLE: Final = '"LiteLLM_BudgetTable"'
 
 
 class BudgetListItem(LiteLLMBaseModel):
@@ -69,14 +68,7 @@ class BudgetListItem(LiteLLMBaseModel):
     updated_at: datetime
 
 
-class _RowCount(LiteLLMBaseModel):
-    count: int
-
-
 _BUDGET_ROWS: Final = TypeAdapter(tuple[BudgetListItem, ...])
-_ROW_COUNTS: Final = TypeAdapter(tuple[_RowCount, ...])
-
-SELECTED_COLUMNS: Final = ", ".join(f'"{name}"' for name in BudgetListItem.model_fields)
 
 
 # Unicode 17.0 Nd zeroes, each followed by its other nine digits in UnicodeData.txt.
@@ -87,53 +79,18 @@ _DECIMAL_DIGITS: Final = "".join(
 _ASCII_DIGITS: Final = "0123456789" * len(_DECIMAL_ZEROES)
 
 
-_BUDGET_DURATION_SECONDS: Final = f"""(
-    SELECT EXTRACT(EPOCH FROM (
-        (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') +
-        (parts[1] || ' ' || CASE parts[2]
-            WHEN 's' THEN 'seconds' WHEN 'm' THEN 'minutes' WHEN 'h' THEN 'hours'
-            WHEN 'd' THEN 'days' WHEN 'w' THEN 'weeks' WHEN 'mo' THEN 'months' END)::interval
-        - (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
-    )) FROM regexp_match(
-        CASE lower(trim(budget_duration))
-            WHEN 'hourly' THEN '1h' WHEN 'daily' THEN '24h'
-            WHEN 'weekly' THEN '7d' WHEN 'monthly' THEN '30d'
-            ELSE CASE WHEN octet_length(budget_duration) = length(budget_duration) THEN budget_duration
-                ELSE translate(budget_duration, '{_DECIMAL_DIGITS}', '{_ASCII_DIGITS}') END END,
-        '^([0-9]+)(mo|[smhdw])'
-    ) AS duration(parts)
-)"""
-
-
 @dataclass(frozen=True, slots=True)
-class PrismaBudgetListExecutor:
-    """The database half of the budgets list. Every caller-supplied value is bound to a
-    placeholder by `where_sql`; only the spec's own column names reach the SQL text."""
-
+class BudgetListExecutor:
     prisma_client: PrismaClient
 
     async def count(self, where: tuple[Predicate, ...]) -> int:
-        clauses, params = where_sql(where)
-        sql: Final = f"SELECT COUNT(*) AS count FROM {BUDGET_TABLE}" + (f" WHERE {clauses}" if clauses else "")
-        counted: Final = _ROW_COUNTS.validate_python(await query_raw_rows(self.prisma_client.db, sql, *params))
-        return counted[0].count if counted else 0
+        return await database_rows.BudgetRowsRepository(self.prisma_client).count_listed_budgets(list_filters(where))
 
     async def find_many(self, plan: QueryPlan) -> Sequence[BudgetListItem]:
-        clauses, params = where_sql(plan.where)
-        ordering: Final = ", ".join(
-            order_by_sql((key,)).replace("NULLS LAST", "NULLS FIRST")
-            if key.descending and key.field in ("max_budget", "tpm_limit", "rpm_limit", "tpd_limit")
-            else order_by_sql((key,))
-            for key in plan.order
-        ).replace('"budget_duration"', _BUDGET_DURATION_SECONDS)
-        sql: Final = (
-            f"SELECT {SELECTED_COLUMNS} FROM {BUDGET_TABLE}"
-            + (f" WHERE {clauses}" if clauses else "")
-            + f" ORDER BY {ordering}"
-            + f" LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
-        )
         return _BUDGET_ROWS.validate_python(
-            await query_raw_rows(self.prisma_client.db, sql, *params, plan.take, plan.skip)
+            await database_rows.BudgetRowsRepository(self.prisma_client).listed_budgets(
+                list_filters(plan.where), list_order(plan.order), plan.take, plan.skip, _DECIMAL_DIGITS, _ASCII_DIGITS
+            )
         )
 
 
@@ -220,7 +177,7 @@ async def list_budgets(
 
         return await handle_list(
             spec=BUDGETS_LIST_SPEC,
-            executor=PrismaBudgetListExecutor(prisma_client=prisma_client),
+            executor=BudgetListExecutor(prisma_client=prisma_client),
             request=request,
             caller=user_api_key_dict,
         )

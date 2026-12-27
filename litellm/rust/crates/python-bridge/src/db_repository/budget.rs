@@ -591,4 +591,60 @@ impl RustBudgetRepository {
             })?,
         )
     }
+    #[pyo3(signature = (filters, *, use_writer=false))]
+    fn count_listed_budgets<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_listed_budgets(&filters, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, ordering, page, digits, *, use_writer=false))]
+    fn listed_budgets<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        ordering: Vec<String>,
+        page: (i64, i64),
+        digits: (String, String),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (take, skip) = page;
+        let (decimal_digits, ascii_digits) = digits;
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .listed_budgets(
+                        litellm_repositories::ListedBudgetsParams {
+                            filters: &filters,
+                            ordering: &ordering,
+                            take,
+                            skip,
+                            decimal_digits: &decimal_digits,
+                            ascii_digits: &ascii_digits,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

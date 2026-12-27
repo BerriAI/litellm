@@ -171,6 +171,7 @@ pub use auto_router_session::RecordUserTurnParams;
 pub use background_interaction_settlement::BackgroundInteractionSettlementRepository;
 pub use background_response_creator::BackgroundResponseCreatorRepository;
 pub use background_response_settlement::BackgroundResponseSettlementRepository;
+pub use budget::ListedBudgetsParams;
 pub use budget::{Budget, BudgetRepository};
 pub use budget_window_spend::WriteAndReturnWindowParams;
 pub use budget_window_spend::WriteWindowParams;
@@ -295,6 +296,7 @@ pub use spend_log::LegacyLogsParams;
 pub use spend_log::PayloadByCallParams;
 pub use spend_log::PayloadByRequestParams;
 pub use spend_log::PromptCachingRequestsParams;
+pub use spend_log::RecentIdentitiesParams;
 pub use spend_log::ReportForKeyParams;
 pub use spend_log::ReportForUserParams;
 pub use spend_log::SessionLogsParams;
@@ -314,6 +316,7 @@ pub use stored_objects::{StoredObjects, StoredObjectsRepository};
 pub use stored_secret::StoredSecretRepository;
 pub use subscription_account::SubscriptionAccountRepository;
 pub use tag::{Tag, TagRepository};
+pub use team::RosterPageParams;
 pub use team::{InsertedTeam, NewTeam, Team, TeamRepository, TeamRoster};
 pub use team_membership::{
     AddedMember, JoinBudget, MemberAdd, MemberBudget, MemberRemove, NewCappedMemberBudget,

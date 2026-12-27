@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
-from litellm.proxy.auth.authorization import resolve_owned_read_scope
+from litellm.proxy.auth.authorization import AllRows, OwnedRows, ReadScope, resolve_owned_read_scope
 from litellm.proxy.auth.authorization_dependencies import LogTeamLookup, LogTeamLookupDependency
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.list_api.common import (
@@ -20,7 +20,7 @@ from litellm.proxy.list_api.common import (
     reject_unknown_query_params,
 )
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
-from litellm.proxy.utils import query_raw_rows
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.management_endpoints.management_v1 import (
     FacetListResponse,
     PageMeta,
@@ -41,25 +41,12 @@ def _as_utc(value: datetime) -> datetime:
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
 
 
-async def _spend_log_scope_clause(
-    user_api_key_dict: UserAPIKeyAuth,
-    log_team_lookup: LogTeamLookup,
-    next_param_index: int,
-) -> tuple[str | None, tuple[object, ...]]:
-    """SQL predicate restricting the facet to spend logs this caller may read.
-
-    Returns ``(None, ())`` for a proxy admin. Mirrors the scoping ``/spend/logs/ui``
-    applies, so a dropdown can never offer a value from a row the caller could
-    not open.
-    """
-    from litellm.proxy.spend_tracking.spend_management_endpoints import is_admin_view_safe, read_scope_sql
+async def _spend_log_scope(user_api_key_dict: UserAPIKeyAuth, log_team_lookup: LogTeamLookup) -> ReadScope:
+    from litellm.proxy.spend_tracking.spend_management_endpoints import is_admin_view_safe
 
     if is_admin_view_safe(user_api_key_dict=user_api_key_dict):
-        return None, ()
-    scope: Final = await resolve_owned_read_scope(
-        user_api_key_dict.user_id, partial(log_team_lookup, user_api_key_dict)
-    )
-    return read_scope_sql(scope, next_param_index)
+        return AllRows()
+    return await resolve_owned_read_scope(user_api_key_dict.user_id, partial(log_team_lookup, user_api_key_dict))
 
 
 async def _list_spend_log_facet(
@@ -86,51 +73,20 @@ async def _list_spend_log_facet(
                 )
             )
 
-        column_sql: Final = "end_user" if column == "end_user" else '"user"'
-        window_params: Final[tuple[datetime, datetime]] = (_as_utc(start_time), _as_utc(end_time))
-        search_params: Final[tuple[str, ...]] = (f"%{escape_like(q)}%",) if q else ()
-        search_clause: Final = (f"{column_sql} ILIKE ${len(window_params) + 1} ESCAPE '\\'",) if q else ()
-
-        scope_clause, scope_params = await _spend_log_scope_clause(
-            user_api_key_dict=user_api_key_dict,
-            log_team_lookup=log_team_lookup,
-            next_param_index=len(window_params) + len(search_params) + 1,
+        scope: Final = await _spend_log_scope(user_api_key_dict, log_team_lookup)
+        rows: Final = await database_rows.SpendLogRowsRepository(prisma_client).recent_identities(
+            _as_utc(start_time),
+            _as_utc(end_time),
+            column == "end_user",
+            f"%{escape_like(q)}%" if q else None,
+            isinstance(scope, AllRows),
+            scope.user_id if isinstance(scope, OwnedRows) else None,
+            scope.team_ids if isinstance(scope, OwnedRows) else (),
+            SPEND_LOGS_FACET_SCAN_CAP,
+            page_size + 1,
+            (page - 1) * page_size,
         )
-
-        where_parts: Final = (
-            (
-                "\"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')",
-                "\"startTime\" <= ($2::timestamptz AT TIME ZONE 'UTC')",
-                f"{column_sql} IS NOT NULL",
-                f"{column_sql} != ''",
-            )
-            + search_clause
-            + ((scope_clause,) if scope_clause is not None else ())
-        )
-
-        # The inner LIMIT walks the startTime index newest first and bounds the
-        # rows DISTINCT can inspect. request_id makes the cut-off deterministic,
-        # and page_size + 1 reveals has_more without a COUNT(*).
-        params: Final = (
-            window_params
-            + search_params
-            + scope_params
-            + (SPEND_LOGS_FACET_SCAN_CAP, page_size + 1, (page - 1) * page_size)
-        )
-        scan_idx: Final = len(params) - 2
-        facet_sql: Final = (
-            f"SELECT DISTINCT {column_sql} FROM ("
-            f" SELECT {column_sql}"
-            f' FROM "LiteLLM_SpendLogs"'
-            f" WHERE {' AND '.join(where_parts)}"
-            f' ORDER BY "startTime" DESC, request_id DESC'
-            f" LIMIT ${scan_idx}"
-            f") recent"
-            f" ORDER BY {column_sql} ASC"
-            f" LIMIT ${scan_idx + 1} OFFSET ${scan_idx + 2}"
-        )
-        rows: Final = await query_raw_rows(prisma_client.db, facet_sql, *params)
-        values: Final = _FACET_VALUES.validate_python([value for row in rows if (value := row.get(column))])
+        values: Final = _FACET_VALUES.validate_python([value for row in rows if (value := row.get("value"))])
         has_more: Final = len(values) > page_size
 
         return FacetListResponse(

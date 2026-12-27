@@ -1804,6 +1804,26 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn recent_identities(
+        &self,
+        input: RecentIdentitiesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::recent_identities(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -2467,4 +2487,18 @@ pub struct ToolCallPageParams<'a> {
     pub server_id: Option<&'a str>,
     pub name: Option<&'a str>,
     pub server_name: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct RecentIdentitiesParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub end_user: bool,
+    pub search: Option<&'a str>,
+    pub all_rows: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a [String],
+    pub scan_limit: i64,
+    pub take: i64,
+    pub skip: i64,
 }

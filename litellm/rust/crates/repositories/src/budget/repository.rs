@@ -618,4 +618,55 @@ impl BudgetRepository {
             })
             .await
     }
+    pub async fn count_listed_budgets(
+        &self,
+        filters: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::count_listed_budgets(db, filters).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn listed_budgets(
+        &self,
+        input: ListedBudgetsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::listed_budgets(db, input).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct ListedBudgetsParams<'a> {
+    pub filters: &'a serde_json::value::RawValue,
+    pub ordering: &'a [String],
+    pub take: i64,
+    pub skip: i64,
+    pub decimal_digits: &'a str,
+    pub ascii_digits: &'a str,
 }

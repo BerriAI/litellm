@@ -901,3 +901,27 @@ class SpendLogRowsRepository:
             )
         )
         return rust_database.decode(LiteLLM_SpendLogs, stored)
+
+    async def recent_identities(
+        self,
+        start: datetime,
+        end: datetime,
+        end_user: bool,
+        search: str | None,
+        all_rows: bool,
+        owner: str | None,
+        teams: Sequence[str],
+        scan_limit: int,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.recent_identities(
+            (rust_database.utc(start), rust_database.utc(end)),
+            (end_user, search),
+            (all_rows, owner, list(teams)),
+            (scan_limit, take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)

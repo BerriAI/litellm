@@ -16,6 +16,8 @@ from litellm.proxy.management_endpoints.management_v1 import router
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
 from tests.unit.proxy.management_helpers.test_bulk_user_creation import _FakePrisma, _License, _team
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 app = FastAPI()
 
 
