@@ -2071,6 +2071,52 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
     assert await cache.async_get_cache(key="emp-idp-1") is None, "auth must not keep serving the role from before"
 
 
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_saves_the_provider_role_for_a_handler_id_account_matched_by_email() -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, get_user_info_from_db
+
+    stored: Final = LiteLLM_UserTable(user_id="emp-idp-1", user_email="p@example.com", user_role="proxy_admin")
+
+    async def lookup(user_id: str, user_email: str | None = None, **_: object) -> LiteLLM_UserTable | None:
+        return stored if user_id == "emp-idp-1" or user_email == "p@example.com" else None
+
+    saved: Final[list[dict[str, object]]] = []
+
+    class _Users:
+        async def update_many(self, where: dict[str, object], data: dict[str, object]) -> None:
+            saved.append({**where, **data})
+
+    with (
+        patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
+        patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
+        patch("litellm.proxy.management_endpoints.ui_sso._user_meta_db", return_value=_Users()),
+        patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
+    ):
+        await get_user_info_from_db(
+            result=CustomOpenID(
+                id="idp-1", email="p@example.com", provider="generic", team_ids=[], user_role="internal_user"
+            ),
+            prisma_client=MagicMock(),
+            user_api_key_cache=DualCache(),
+            proxy_logging_obj=MagicMock(),
+            user_email="p@example.com",
+            user_defined_values={
+                "models": [],
+                "user_id": "emp-idp-1",
+                "user_email": "p@example.com",
+                "max_budget": None,
+                "user_role": None,
+                "budget_duration": None,
+            },
+            alternate_user_id="idp-1",
+        )
+
+    assert [(update["user_id"], update.get("user_role")) for update in saved] == [("emp-idp-1", "internal_user")], (
+        "the provider's ids matched this account by its email, so the provider's demotion is the role to save"
+    )
+
+
 @pytest.mark.parametrize(
     ("handler_role", "expected"),
     [
