@@ -5,11 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import uuid
-from collections.abc import Coroutine, Mapping
+from collections.abc import Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from datetime import timedelta, timezone
 from functools import partial
-from itertools import accumulate, chain
 from typing import TYPE_CHECKING, Annotated, Final, Literal, TypeAlias, TypeVar, get_args
 
 from pydantic import (
@@ -70,11 +69,12 @@ from litellm.proxy.agent_endpoints.team_grant import (
     editable,
     grant,
 )
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.integrations.slack_alerting import AgentChangeAlertType, AgentChangeEvent
 
 if TYPE_CHECKING:
     from litellm.proxy._types import UserAPIKeyAuth
-    from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient
     from litellm.types.agents import AgentResponse
 
@@ -85,34 +85,8 @@ _READ_ONLY: Final = Refused("read_only_agent", "Edit this agent in the proxy con
 _WRONG_ACTOR: Final = Refused("wrong_actor", "Only the author can withdraw. A different full proxy admin must review.")
 _INVALID_SOURCE: Final = Refused("invalid_source", "Select an earlier deployed configuration.", "version")
 _PROPOSALS: Final = ("proposal_create", "proposal_edit")
-_COLUMNS: Final = (
-    "id, resource_type, resource_id, team_id, team_created_at, kind, made_from, version, restored_from, status, "
-    "created_by, created_at, decided_by, decided_at, note, config"
-)
-_INSERT: Final = (
-    'INSERT INTO "LiteLLM_AgentRevision" (id, resource_id, kind, made_from, team_id, team_created_at, status, '
-    "created_by, config) VALUES ($1, $2, $3, $4, $5, $6::text::timestamptz, 'proposed', $7, $8) "
-    f"RETURNING {_COLUMNS}"
-)
-_FIND: Final = f'SELECT {_COLUMNS} FROM "LiteLLM_AgentRevision" WHERE id = $1'
-# A user ID can be given out again after a deletion, and the new holder must not see the old one's proposals.
-_OWN: Final = (
-    " AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2 AND created_at >= COALESCE("
-    "(SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u WHERE u.user_id = $2), "
-    "'-infinity'::timestamptz)"
-)
-_CLOSE: Final = (
-    'UPDATE "LiteLLM_AgentRevision" SET status = $3, decided_by = $2, note = $4, '
-    "decided_at = GREATEST(clock_timestamp(), created_at) WHERE id = $1 AND status = 'proposed' "
-    f"RETURNING {_COLUMNS}"
-)
-_AT_VERSION: Final = (
-    f'SELECT {_COLUMNS} FROM "LiteLLM_AgentRevision" '
-    "WHERE resource_type = 'agent' AND resource_id = $1 AND version = $2"
-)
-# A save goes on when its caller stops waiting, so something has to keep it alive until it is done.
+
 _SAVING: Final[set[asyncio.Task[object]]] = set()  # mutable-ok: each task removes itself
-_VERSION_OF: Final = 'SELECT version FROM "LiteLLM_AgentsTable" WHERE agent_id = $1'
 
 
 def _explained(message: str) -> PydanticCustomError:
@@ -273,7 +247,7 @@ async def _base_of(client: PrismaClient, agent_id: str, made_from: int | None) -
 
 
 async def _store(
-    tx: PrismaTransaction,
+    tx: transactions.QueryTransaction,
     agent_id: str,
     base: LiveAgent | None,
     team: TeamIdentity,
@@ -286,8 +260,7 @@ async def _store(
             return _stale(None if live is None else live.version)
     # A save writes an empty object for no settings, so the proposal holds what will be read back.
     stored: Final = replace(candidate, litellm_params=candidate.litellm_params or {})
-    rows: Final = await tx.query_raw(
-        _INSERT,
+    rows: Final = await database_rows.AgentRevisionRowsRepository(tx).propose_change(
         str(uuid.uuid4()),
         agent_id,
         "proposal_create" if base is None else "proposal_edit",
@@ -355,11 +328,19 @@ async def propose(
 
 
 async def _find(
-    tx: PrismaTransaction, change_id: str, actor: Actor, lock: Literal["", " FOR UPDATE"] = ""
+    tx: transactions.QueryTransaction, change_id: str, actor: Actor, lock: Literal["", " FOR UPDATE"] = ""
 ) -> _Change | None:
-    scope: Final = () if actor.admin else (actor.user_id,)
-    query: Final = _FIND + ("" if actor.admin else _OWN) + lock
-    row: Final = next(iter(await tx.query_raw(query, change_id, *scope)), None)
+    changes: Final = database_rows.AgentRevisionRowsRepository(tx)
+    visible: Final = (
+        await changes.lock_admin_change(change_id)
+        if actor.admin and lock
+        else await changes.get_admin_change(change_id)
+        if actor.admin
+        else await changes.lock_own_change(change_id, actor.user_id)
+        if lock
+        else await changes.get_own_change(change_id, actor.user_id)
+    )
+    row: Final = next(iter(visible), None)
     return None if row is None else _CHANGE.validate_python(row)
 
 
@@ -376,7 +357,9 @@ class _Comparison:
     proposed: AgentSnapshot
 
 
-async def _comparison(tx: PrismaTransaction, change: _Change, proposal: AgentSnapshot | None) -> _Comparison | None:
+async def _comparison(
+    tx: transactions.QueryTransaction, change: _Change, proposal: AgentSnapshot | None
+) -> _Comparison | None:
     """What a proposal changes. None once either side cannot be read, so that it can still be closed."""
     if change.kind not in _PROPOSALS or proposal is None:
         return None
@@ -407,9 +390,13 @@ def _actions(change: _Change, actor: Actor, *, deployable: bool) -> tuple[Litera
     return ("deploy", "reject") if deployable else ("reject",)
 
 
-async def _detail(tx: PrismaTransaction, actor: Actor, change: _Change) -> AgentChangeDetail:
+async def _detail(tx: transactions.QueryTransaction, actor: Actor, change: _Change) -> AgentChangeDetail:
     proposal: Final = change.kind in _PROPOSALS
-    live: Final = next(iter(await tx.query_raw(_VERSION_OF, change.resource_id)), None) if proposal else None
+    live: Final = (
+        next(iter(await database_rows.AgentRowsRepository(tx).current_version(change.resource_id)), None)
+        if proposal
+        else None
+    )
     current_version: Final = None if live is None else live["version"]
     outdated: Final = change.status == "proposed" and current_version != change.made_from
     revisable: Final = change.created_by == actor.user_id and (change.status == "rejected" or outdated)
@@ -433,7 +420,7 @@ async def _detail(tx: PrismaTransaction, actor: Actor, change: _Change) -> Agent
 async def read(client: PrismaClient, actor: Actor, change_id: str) -> AgentChangeDetail | Refused:
     """The change ``change_id`` as ``actor`` may see it. One they may not see is not found."""
 
-    async def work(tx: PrismaTransaction) -> AgentChangeDetail | Refused:
+    async def work(tx: transactions.QueryTransaction) -> AgentChangeDetail | Refused:
         change: Final = await _find(tx, change_id, actor)
         return NOT_FOUND if change is None else await _detail(tx, actor, change)
 
@@ -486,8 +473,6 @@ _Position = TypeVar("_Position", _Older, _Earlier)
 _BAD_CURSOR: Final = Refused("invalid_field", "Use a cursor from an earlier page.", "cursor")
 _PAGE_SIZE: Final = 50
 _LISTED: Final = TypeAdapter(ListedAgentChange)
-_SUMMARY: Final = ", ".join(column.name for column in fields(AgentChangeSummary))
-_NAMED: Final = 'LEFT JOIN "LiteLLM_AgentsTable" a ON a.agent_id = c.resource_id'
 
 
 def _position(cursor: str, shape: type[_Position]) -> _Position | Refused:
@@ -506,81 +491,35 @@ def _cursor_after(last: ListedAgentChange, *, by_version: bool) -> str:
     return base64.urlsafe_b64encode(position.model_dump_json().encode()).decode()
 
 
-def _conditions(fixed: tuple[object, ...], *optional: tuple[str, tuple[object, ...]]) -> tuple[str, tuple[object, ...]]:
-    """The conditions that have values, their parameters numbered after the ``fixed`` ones."""
-    kept: Final = tuple((condition, values) for condition, values in optional if values)
-    firsts: Final = accumulate((len(values) for _, values in kept), initial=len(fixed) + 1)
-    numbered: Final = (
-        condition.format(*(f"${first + offset}" for offset in range(len(values))))
-        for (condition, values), first in zip(kept, firsts)
-    )
-    bound: Final = tuple(chain.from_iterable(values for _, values in kept))
-    return "".join(f" AND {condition}" for condition in numbered), (*fixed, *bound)
-
-
-def _versions(actor: Actor, agent_id: str, after: _Earlier | None) -> tuple[str, tuple[object, ...]]:
-    """The conditions and parameters for one agent's saved versions."""
-    scope: Final = () if actor.admin else (actor.user_id,)
-    return _conditions((agent_id, *scope), ("version < {}", () if after is None else (after.version,)))
-
-
-def _versions_sql(actor: Actor, conditions: str) -> str:
-    """Newest version first: an old proposal can be the latest one approved."""
-    return (
-        f'SELECT c.*, a.agent_name FROM (SELECT {_SUMMARY} FROM "LiteLLM_AgentRevision" '
-        f"WHERE resource_type = 'agent' AND resource_id = $1 AND status = 'deployed'"
-        f"{'' if actor.admin else _OWN}{conditions} "
-        f"ORDER BY version DESC LIMIT {_PAGE_SIZE + 1}) c {_NAMED} ORDER BY c.version DESC"
-    )
-
-
-def _newest(actor: Actor, query: ListQuery, after: _Older | None) -> tuple[str, tuple[object, ...]]:
-    """The conditions and parameters for changes by when they were made."""
-    kinds: Final = get_args(_Kind) if actor.admin else _PROPOSALS
-    scope: Final = () if actor.admin else (actor.user_id,)
-    return _conditions(
-        (list(kinds), *scope),
-        ("status = {}", () if query.status is None else (query.status,)),
-        ("resource_id = {}", () if query.resource_id is None else (query.resource_id,)),
-        (
-            "(created_at, id) < ({}::text::timestamptz, {})",
-            () if after is None else (after.created_at.isoformat(), after.id),
-        ),
-    )
-
-
-def _newest_sql(actor: Actor, conditions: str) -> str:
-    """Each kind is read through its own index, then the pages are merged."""
-    newest: Final = f"ORDER BY created_at DESC, id DESC LIMIT {_PAGE_SIZE + 1}"
-    return (
-        "SELECT c.*, a.agent_name FROM (SELECT page.* FROM unnest($1::text[]) AS wanted(of_kind) "
-        f'CROSS JOIN LATERAL (SELECT {_SUMMARY} FROM "LiteLLM_AgentRevision" '
-        f"WHERE kind = wanted.of_kind{'' if actor.admin else _OWN}{conditions} {newest}) page {newest}) c "
-        f"{_NAMED} ORDER BY c.created_at DESC, c.id DESC"
-    )
-
-
-def _selected(actor: Actor, query: ListQuery) -> tuple[str, tuple[object, ...], bool] | Refused:
-    """The conditions and parameters for one page, and whether it walks the versions of one agent."""
-    if query.status == "deployed" and query.resource_id is not None:
-        earlier: Final = None if query.cursor is None else _position(query.cursor, _Earlier)
-        if isinstance(earlier, Refused):
-            return earlier
-        return (*_versions(actor, query.resource_id, earlier), True)
-    older: Final = None if query.cursor is None else _position(query.cursor, _Older)
-    if isinstance(older, Refused):
-        return older
-    return (*_newest(actor, query, older), False)
-
-
 async def page(client: PrismaClient, actor: Actor, query: ListQuery) -> AgentChangePage | Refused:
     """The changes ``read`` would show ``actor``, a page at a time and without their configurations."""
-    selected: Final = _selected(actor, query)
-    if isinstance(selected, Refused):
-        return selected
-    conditions, values, by_version = selected
-    listing_sql: Final = _versions_sql(actor, conditions) if by_version else _newest_sql(actor, conditions)
-    rows: Final = await transaction(client, lambda tx: tx.query_raw(listing_sql, *values))
+    by_version: Final = query.status == "deployed" and query.resource_id is not None
+    cursor: Final = (
+        None
+        if query.cursor is None
+        else _position(query.cursor, _Earlier)
+        if by_version
+        else _position(query.cursor, _Older)
+    )
+    if isinstance(cursor, Refused):
+        return cursor
+
+    async def fetch(tx: transactions.QueryTransaction) -> Sequence[Mapping[str, object]]:
+        changes: Final = database_rows.AgentRevisionRowsRepository(tx)
+        if by_version and query.resource_id is not None:
+            earlier: Final = cursor.version if isinstance(cursor, _Earlier) else None
+            if actor.admin:
+                return await changes.change_versions(query.resource_id, earlier)
+            return await changes.own_change_versions(query.resource_id, actor.user_id, earlier)
+        before: Final = cursor.created_at if isinstance(cursor, _Older) else None
+        change_id: Final = cursor.id if isinstance(cursor, _Older) else None
+        if actor.admin:
+            return await changes.recent_changes(get_args(_Kind), query.status, query.resource_id, before, change_id)
+        return await changes.own_recent_changes(
+            _PROPOSALS, actor.user_id, query.status, query.resource_id, before, change_id
+        )
+
+    rows: Final = await transaction(client, fetch)
     if isinstance(rows, Refused):
         return rows
     items: Final = tuple(_LISTED.validate_python(row) for row in rows[:_PAGE_SIZE])
@@ -603,12 +542,19 @@ def _decidable(change: _Change | None, actor: Actor, *, withdrawing: bool) -> _C
 async def _close(
     client: PrismaClient, actor: Actor, proposal_id: str, status: Literal["withdrawn", "rejected"], note: str | None
 ) -> AgentChangeDetail | Refused:
-    async def work(tx: PrismaTransaction) -> tuple[AgentChangeDetail, AgentSnapshot | None] | Refused:
+    async def work(tx: transactions.QueryTransaction) -> tuple[AgentChangeDetail, AgentSnapshot | None] | Refused:
         held: Final = await _find(tx, proposal_id, actor, " FOR UPDATE")
         pending: Final = _decidable(held, actor, withdrawing=status == "withdrawn")
         if isinstance(pending, Refused):
             return pending
-        row: Final = next(iter(await tx.query_raw(_CLOSE, proposal_id, actor.user_id, status, note)), None)
+        row: Final = next(
+            iter(
+                await database_rows.AgentRevisionRowsRepository(tx).close_proposal(
+                    proposal_id, actor.user_id, status, note
+                )
+            ),
+            None,
+        )
         if row is None:
             return ALREADY_DECIDED
         return await _detail(tx, actor, _CHANGE.validate_python(row)), _readable(pending)
@@ -632,7 +578,7 @@ class _Proposal:
     candidate: AgentSnapshot = field(repr=False)
 
 
-async def _proposal_of(tx: PrismaTransaction, actor: Actor, proposal_id: str) -> _Proposal | Refused:
+async def _proposal_of(tx: transactions.QueryTransaction, actor: Actor, proposal_id: str) -> _Proposal | Refused:
     pending: Final = _decidable(await _find(tx, proposal_id, actor), actor, withdrawing=False)
     if isinstance(pending, Refused):
         return pending
@@ -650,7 +596,7 @@ def _moved_on(live: LiveAgent | None, made_from: int | None) -> Refused | None:
 
 
 async def _save_approved(
-    tx: PrismaTransaction, actor: Actor, proposal: _Proposal, note: str | None
+    tx: transactions.QueryTransaction, actor: Actor, proposal: _Proposal, note: str | None
 ) -> tuple[AgentChangeDetail, AgentResponse] | Refused:
     change: Final = proposal.change
     held: Final = _decidable(await _find(tx, change.id, actor, " FOR UPDATE"), actor, withdrawing=False)
@@ -764,7 +710,7 @@ async def editable_agents(
     )
 
 
-async def _expected(tx: PrismaTransaction, agent_id: str, version: int) -> LiveAgent | Refused:
+async def _expected(tx: transactions.QueryTransaction, agent_id: str, version: int) -> LiveAgent | Refused:
     """The agent, as long as it is still at the version the caller was looking at."""
     live: Final = await hold_live(tx, agent_id)
     if live is None:
@@ -773,7 +719,7 @@ async def _expected(tx: PrismaTransaction, agent_id: str, version: int) -> LiveA
 
 
 async def _source_of(
-    tx: PrismaTransaction, agent_id: str, request: Restore
+    tx: transactions.QueryTransaction, agent_id: str, request: Restore
 ) -> tuple[AgentSnapshot, AgentSnapshot] | Refused:
     """The agent as it is and as it was at the version to bring back."""
     live: Final = await _expected(tx, agent_id, request.expected_version)
@@ -785,7 +731,7 @@ async def _source_of(
 
 
 async def _save_restored(
-    tx: PrismaTransaction, actor: Actor, agent_id: str, request: Restore, candidate: AgentSnapshot
+    tx: transactions.QueryTransaction, actor: Actor, agent_id: str, request: Restore, candidate: AgentSnapshot
 ) -> tuple[AgentChangeDetail, AgentResponse] | Refused:
     live: Final = await _expected(tx, agent_id, request.expected_version)
     if isinstance(live, Refused):
@@ -795,7 +741,9 @@ async def _save_restored(
     if isinstance(saved, Refused):
         return saved
     await forget_when_committed(saved)
-    row: Final = next(iter(await tx.query_raw(_AT_VERSION, agent_id, live.version + 1)))
+    row: Final = next(
+        iter(await database_rows.AgentRevisionRowsRepository(tx).change_at_version(agent_id, live.version + 1))
+    )
     return await _detail(tx, actor, _CHANGE.validate_python(row)), saved
 
 

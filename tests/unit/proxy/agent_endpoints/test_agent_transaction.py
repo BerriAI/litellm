@@ -14,6 +14,8 @@ from litellm.proxy.agent_endpoints import agent_transaction
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.change_refusal import Refused
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 if TYPE_CHECKING:
     from litellm.proxy.db.prisma_client import PrismaTransaction
     from litellm.proxy.utils import PrismaClient

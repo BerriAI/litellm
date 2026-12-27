@@ -2,72 +2,37 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import uuid
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
-from dataclasses import dataclass, field, fields
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar, cast  # noqa: TID251  # _InTransaction
+from typing import Final, Literal, TypeAlias, TypeVar
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.agent_endpoints.agent_registry import agents_table, announced_when_committed, global_agent_registry
+from litellm.proxy.agent_endpoints.agent_registry import (
+    announced_when_committed,
+    global_agent_registry,
+    save_agent_record,
+)
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, canonical_json_bytes, seal, unseal
 from litellm.proxy.agent_endpoints.agent_transaction import transaction
 from litellm.proxy.agent_endpoints.change_refusal import ALREADY_DECIDED, Refused, UnreadableRevision
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.agents import AgentResponse
-
-if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 T = TypeVar("T", bound="AgentResponse | Mapping[str, object]")
 _Kind: TypeAlias = Literal["baseline", "admin_create", "admin_edit", "delete", "rollback"]
 
 _BASELINE_ACTOR: Final = "system:legacy-capture"
-# One save of an agent at a time. A statement of its own, so the next read sees what the last holder committed.
-_TAKE_TURN: Final = "SELECT pg_advisory_xact_lock(hashtext('litellm_agent'), hashtext($1)) IS NULL AS locked"
-_SELECT_AGENTS: Final = (
-    f"SELECT {', '.join(column.name for column in fields(AgentSnapshot))}, agent_id, version, created_by, updated_by, "
-    "identity_managed, (updated_at AT TIME ZONE 'UTC')::text AS updated_at "
-    'FROM "LiteLLM_AgentsTable"'
-)
-_READ: Final = f"{_SELECT_AGENTS} WHERE agent_id = $1"
-_READ_ALL: Final = f"{_SELECT_AGENTS} ORDER BY agent_name"
-_CONFIG_AT: Final = (
-    "SELECT config FROM \"LiteLLM_AgentRevision\" WHERE resource_type = 'agent' AND resource_id = $1 AND version = $2"
-)
-_APPEND: Final = (
-    'INSERT INTO "LiteLLM_AgentRevision" (id, resource_id, kind, made_from, version, status, created_by, created_at, '
-    "decided_by, decided_at, config, restored_from) VALUES ($1, $2, $3, $4, $5, 'deployed', $6, "
-    "COALESCE($7::text::timestamptz, NOW()), $8, GREATEST(clock_timestamp(), $7::text::timestamptz), $9, $10)"
-)
-_SET_VERSION: Final = 'UPDATE "LiteLLM_AgentsTable" SET version = $2 WHERE agent_id = $1'
-_DEPLOY: Final = (
-    "UPDATE \"LiteLLM_AgentRevision\" SET status = 'deployed', version = $2, decided_by = $3, "
-    "decided_at = GREATEST(clock_timestamp(), created_at), note = $4 WHERE id = $1 AND status = 'proposed'"
-)
+
 _PLAIN: Final = TypeAdapter(dict[str, object])
-
-
-@dataclass(frozen=True, slots=True)
-class _InTransaction:
-    """Stands in for the client in the registry's saves, so that every query they make joins one transaction."""
-
-    db: PrismaTransaction
-
-    @property
-    def writer_db(self) -> PrismaTransaction:
-        return self.db
-
-    @contextlib.asynccontextmanager
-    async def tx(self) -> AsyncGenerator[PrismaTransaction]:
-        """The transaction already open: leaving this neither commits nor rolls back."""
-        yield self.db
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,20 +71,24 @@ class Approval:
     note: str | None = field(repr=False)
 
 
-async def _read(tx: PrismaTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = "") -> _Row | None:
-    raw: Final = next(iter(await tx.query_raw(_READ + lock, agent_id)), None)
+async def _read(
+    tx: transactions.QueryTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = ""
+) -> _Row | None:
+    agents: Final = database_rows.AgentRowsRepository(tx)
+    records: Final = await agents.lock_agent_version(agent_id) if lock else await agents.read_agent_version(agent_id)
+    raw: Final = next(iter(records), None)
     return None if raw is None else _ROW.validate_python({**raw, "columns": raw})
 
 
 async def _read_in_turn(
-    tx: PrismaTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = ""
+    tx: transactions.QueryTransaction, agent_id: str, lock: Literal["", " FOR NO KEY UPDATE"] = ""
 ) -> _Row | None:
-    await tx.query_raw(_TAKE_TURN, agent_id)
+    await database_rows.AgentRowsRepository(tx).lock_agent_id(agent_id)
     return await _read(tx, agent_id, lock)
 
 
 async def _append(
-    tx: PrismaTransaction,
+    tx: transactions.QueryTransaction,
     agent_id: str,
     version: int,
     kind: _Kind,
@@ -129,8 +98,7 @@ async def _append(
     saved_at: str | None = None,
     restored_from: int | None = None,
 ) -> None:
-    await tx.execute_raw(
-        _APPEND,
+    await database_rows.AgentRevisionRowsRepository(tx).append_agent_version(
         str(uuid.uuid4()),
         agent_id,
         kind,
@@ -154,7 +122,7 @@ def _holds(config: object, live: AgentSnapshot, agent_id: str) -> bool:
         return False
 
 
-async def _recorded_version(tx: PrismaTransaction, row: _Row) -> int:
+async def _recorded_version(tx: transactions.QueryTransaction, row: _Row) -> int:
     """The version under which history holds the agent's live configuration, adding it first when it does not.
 
     A save made with change requests off, or by an older server, leaves one behind. Only inserts, so that a save
@@ -165,7 +133,9 @@ async def _recorded_version(tx: PrismaTransaction, row: _Row) -> int:
     except UnreadableRevision:  # an admin still has to be able to repair the agent
         verbose_proxy_logger.warning("History omits what agent %s was, because it cannot be read", row.agent_id)
         return row.version
-    stored: Final = next(iter(await tx.query_raw(_CONFIG_AT, row.agent_id, row.version)), None)
+    stored: Final = next(
+        iter(await database_rows.AgentRevisionRowsRepository(tx).version_config(row.agent_id, row.version)), None
+    )
     if stored is not None and _holds(stored["config"], live, row.agent_id):
         return row.version
     baseline: Final = stored is None and row.version <= 1
@@ -176,7 +146,7 @@ async def _recorded_version(tx: PrismaTransaction, row: _Row) -> int:
     return version
 
 
-async def hold_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
+async def hold_live(tx: transactions.QueryTransaction, agent_id: str) -> LiveAgent | None:
     """The agent as it is now, with no save able to move it until the transaction ends. None when there is none.
 
     Records what history is missing and moves the version there, so commit even when the answer is used to refuse.
@@ -188,7 +158,7 @@ async def hold_live(tx: PrismaTransaction, agent_id: str) -> LiveAgent | None:
     snapshot: Final = row.snapshot()
     version: Final = await _recorded_version(tx, row)
     if version != row.version:
-        await tx.execute_raw(_SET_VERSION, agent_id, version)
+        await database_rows.AgentRowsRepository(tx).set_agent_version(agent_id, version)
     return LiveAgent(version, snapshot)
 
 
@@ -213,21 +183,22 @@ def _stored(raw: Mapping[str, object]) -> StoredAgent | None:
 
 async def stored_agents(client: PrismaClient) -> tuple[StoredAgent, ...] | Refused:
     """Every agent the primary holds, by name. One that cannot be read is left out, as no change to it can be made."""
-    rows: Final = await transaction(client, lambda tx: tx.query_raw(_READ_ALL))
+    rows: Final = await transaction(client, lambda tx: database_rows.AgentRowsRepository(tx).stored_agent_versions())
     return rows if isinstance(rows, Refused) else tuple(agent for row in rows if (agent := _stored(row)) is not None)
 
 
-async def config_at(tx: PrismaTransaction, agent_id: str, version: int) -> AgentSnapshot | None:
+async def config_at(tx: transactions.QueryTransaction, agent_id: str, version: int) -> AgentSnapshot | None:
     """The configuration history holds under ``version``. None for one it never held, or for a deletion."""
-    stored: Final = next(iter(await tx.query_raw(_CONFIG_AT, agent_id, version)), None)
+    stored: Final = next(
+        iter(await database_rows.AgentRevisionRowsRepository(tx).version_config(agent_id, version)), None
+    )
     return None if stored is None or stored["config"] is None else unseal(str(stored["config"]))
 
 
 async def _write(
-    tx: PrismaTransaction, agent_id: str, live: LiveAgent | None, reviewed: AgentSnapshot, actor: str
+    tx: transactions.QueryTransaction, agent_id: str, live: LiveAgent | None, reviewed: AgentSnapshot, actor: str
 ) -> AgentResponse:
     """Store what a member can propose, so that every other column keeps what it holds."""
-    bound: Final = cast("PrismaClient", _InTransaction(tx))  # cast-ok: the table is read from db alone
     values: Final = _PLAIN.validate_json(canonical_json_bytes(reviewed))
     columns: Final = {
         "agent_card_params": json.dumps(values["agent_card_params"] or {}),
@@ -237,18 +208,19 @@ async def _write(
         "updated_by": actor,
         "updated_at": datetime.now(timezone.utc),
     }
-    include: Final = {"object_permission": True, "identity": True}
-    row: Final = (
-        await agents_table(bound).create(
-            data={**columns, "agent_id": agent_id, "agent_name": reviewed.agent_name, "created_by": actor},
-            include=include,
-        )
-        if live is None
-        else await agents_table(bound).update(where={"agent_id": agent_id}, data=columns, include=include)
+    return AgentResponse.model_validate(
+        (
+            await save_agent_record(
+                tx,
+                None if live is None else agent_id,
+                {**columns, "agent_id": agent_id, "agent_name": reviewed.agent_name, "created_by": actor}
+                if live is None
+                else columns,
+                None,
+                {},
+            )
+        ).model_dump()
     )
-    if row is None:
-        raise UnreadableRevision("The agent disappeared while it was locked.")
-    return AgentResponse.model_validate(row.model_dump())
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,7 +231,7 @@ class Rollback:
 
 
 async def save_reviewed(
-    tx: PrismaTransaction,
+    tx: transactions.QueryTransaction,
     agent_id: str,
     live: LiveAgent | None,
     reviewed: AgentSnapshot,
@@ -277,14 +249,16 @@ async def save_reviewed(
         return Refused("name_conflict", "An agent with this name or ID already exists.")
     saved: Final = await _write(tx, agent_id, live, reviewed, actor)
     version: Final = 1 if live is None else live.version + 1
-    await tx.execute_raw(_SET_VERSION, agent_id, version)
+    await database_rows.AgentRowsRepository(tx).set_agent_version(agent_id, version)
     stored: Final = await _read(tx, agent_id)
     if stored is None or stored.snapshot() != reviewed:
         return Refused("review_required", "The saved configuration would differ. Submit it for review again.")
     if isinstance(reason, Rollback):
         await _append(tx, agent_id, version, "rollback", actor, reviewed, restored_from=reason.version)
         return saved
-    deployed: Final = await tx.execute_raw(_DEPLOY, reason.proposal_id, version, actor, reason.note)
+    deployed: Final = await database_rows.AgentRevisionRowsRepository(tx).deploy_proposal(
+        reason.proposal_id, version, actor, reason.note
+    )
     return saved if deployed else ALREADY_DECIDED
 
 
@@ -301,7 +275,7 @@ async def save_version(
     client: PrismaClient,
     agent_id: str | None,
     actor: str,
-    write: Callable[[PrismaClient], Awaitable[T]],
+    write: Callable[[PrismaClient | transactions.QueryTransaction], Awaitable[T]],
 ) -> T:
     """Run one of the registry's saves, and keep what it leaves live as the agent's next version.
 
@@ -313,13 +287,13 @@ async def save_version(
     if not change_requests_enabled():
         return await write(client)
 
-    async def save(tx: PrismaTransaction) -> T:
-        bound: Final = cast("PrismaClient", _InTransaction(tx))  # cast-ok: the saves use only db, writer_db and tx
+    async def save(tx: transactions.QueryTransaction) -> T:
+
         before: Final = None if agent_id is None else await _read_in_turn(tx, agent_id)
         version: Final = 0 if before is None else await _recorded_version(tx, before)
-        result: Final = await write(bound)
+        result: Final = await write(tx)
         saved_id: Final = result.agent_id if isinstance(result, AgentResponse) else str(result["agent_id"])
-        await tx.execute_raw(_SET_VERSION, saved_id, version + 1)
+        await database_rows.AgentRowsRepository(tx).set_agent_version(saved_id, version + 1)
         after: Final = await _read(tx, saved_id)
         kind: Final[_Kind] = "delete" if after is None else "admin_create" if before is None else "admin_edit"
         await _append(tx, saved_id, version + 1, kind, actor, None if after is None else after.snapshot())

@@ -158,7 +158,7 @@ def _agent(url: str, *, version: int = 0, params: Mapping[str, object] | None = 
     _sql(
         url,
         'INSERT INTO "LiteLLM_AgentsTable" (agent_id, agent_name, agent_card_params, litellm_params, created_by, '
-        "updated_by, version) VALUES (%s, %s, %s, %s, 'maker', 'maker', %s)",
+        "updated_by, version, updated_at) VALUES (%s, %s, %s, %s, 'maker', 'maker', %s, NOW() AT TIME ZONE 'UTC')",
         agent_id,
         f"agent-{agent_id}",
         Jsonb({"description": "old"}),
@@ -227,7 +227,8 @@ async def test_an_edit_is_stored_encrypted_and_leaves_the_agent_alone(proxy: Pro
     assert "hidden-key" not in sealed
     team_created: Final = _sql(
         url,
-        'SELECT r.team_created_at = t.created_at FROM "LiteLLM_AgentRevision" r JOIN "LiteLLM_TeamTable" t '
+        "SELECT r.team_created_at = (t.created_at AT TIME ZONE 'UTC') "
+        'FROM "LiteLLM_AgentRevision" r JOIN "LiteLLM_TeamTable" t '
         "USING (team_id) WHERE r.id = %s",
         body["id"],
     )

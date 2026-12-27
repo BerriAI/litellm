@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_VerificationToken\" WHERE \"agent_id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "92a006783ce6a16b764e921c8519a6a1b8bb962b495f72bd4ec80b6a785638e2"
+}

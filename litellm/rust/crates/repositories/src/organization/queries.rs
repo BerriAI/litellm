@@ -185,6 +185,18 @@ pub(super) async fn organizations_with_members_and_teams(
     .await?)
 }
 
+pub(super) async fn lock_org_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/lock_org_allowlists.sql",
+        model_name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

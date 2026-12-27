@@ -544,6 +544,65 @@ pub(super) async fn count_scim_teams(
     )
 }
 
+pub(super) async fn teams_listing_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/teams_listing_model.sql", model_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_team_allowlist(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_team_allowlist.sql", team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_team_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_team_allowlists.sql", model_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_for_agent_grant(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/lock_for_agent_grant.sql", team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn link_agent_grant(
+    executor: impl sqlx::PgExecutor<'_>,
+    permission_id: &str,
+    team_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team/queries/link_agent_grant.sql",
+        permission_id,
+        team_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

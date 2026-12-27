@@ -9,8 +9,8 @@ import pytest_asyncio
 from litellm.chat.models import ChatDraft, ChatPatch, ChatSummary, Message, StoredTurn, TextPart
 from litellm.chat.stores import _Mutation, _State
 from litellm.proxy.chat_store import PrismaChatStore
-from litellm.proxy.proxy_server import proxy_logging_obj
 from litellm.proxy.utils import PrismaClient
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.unit.chat.test_stores import ChatStoreConformance
 
 
@@ -51,12 +51,8 @@ class TestPrismaChatStore(ChatStoreConformance):
 
     @pytest_asyncio.fixture(loop_scope="function")
     async def client(self) -> AsyncIterator[PrismaClient]:
-        client: Final = PrismaClient(os.environ["DATABASE_URL"], proxy_logging_obj)
-        await client.connect()
-        try:
+        async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
             yield client
-        finally:
-            await client.disconnect()
 
     async def test_deleting_a_user_deletes_their_chats_so_a_recreated_user_starts_empty(
         self, client: PrismaClient

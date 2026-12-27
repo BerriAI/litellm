@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AgentsTable\" SET version = $2 WHERE agent_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cbbfd351edddf6a5d7f823e59d6a1f3dda293fbef347ad7b3be58f8992ddb204"
+}

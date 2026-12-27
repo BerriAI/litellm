@@ -163,3 +163,7 @@ class UserRowsRepository:
 
         stored: Final = await self._repository.insert_inviter(encode_fields(values, ("user_id",)))
         return LiteLLM_UserTable.model_validate_json(stored)
+
+    async def lock_user_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_user_allowlists(model_name)
+        return rust_database.raw_rows(stored)

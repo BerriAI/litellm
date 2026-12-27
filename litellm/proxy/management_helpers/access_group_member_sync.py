@@ -13,6 +13,7 @@ from pydantic import ConfigDict
 
 from litellm.proxy._types import SpecialMCPServerNames
 from litellm.proxy.management_helpers.access_group_model_sync import RawExecutor
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 
@@ -21,15 +22,6 @@ class _TouchedGroupRow(LiteLLMBaseModel):
 
     access_group_id: str
 
-
-# Same group lock order as access_group_team_sync.
-_REMOVE_AGENT_ID_SQL: Final = (
-    'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY("access_agent_ids") '
-    'ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
-    'UPDATE "LiteLLM_AccessGroupTable" SET "access_agent_ids" = array_remove("access_agent_ids", $1) '
-    'WHERE $1 = ANY("access_agent_ids") AND "access_group_id" IN (SELECT "access_group_id" FROM locked) '
-    'RETURNING "access_group_id"'
-)
 
 _GONE_MCP_IDENTIFIERS: Final = "ARRAY(SELECT jsonb_array_elements_text($1::jsonb))"
 
@@ -70,9 +62,9 @@ async def _touched_group_ids(executor: RawExecutor, sql: str, member_id: str) ->
     return tuple(_TouchedGroupRow.model_validate(row).access_group_id for row in touched_rows)
 
 
-async def drop_agent_from_access_groups(executor: RawExecutor, agent_id: str) -> tuple[str, ...]:
-    """Runs on the caller's transaction and returns the groups whose caches the caller evicts after commit."""
-    return await _touched_group_ids(executor, _REMOVE_AGENT_ID_SQL, agent_id)
+async def drop_agent_from_access_groups(executor: object, agent_id: str) -> tuple[str, ...]:
+    touched: Final = await database_rows.AccessGroupRowsRepository(executor).drop_agent(agent_id)
+    return tuple(_TouchedGroupRow.model_validate(row).access_group_id for row in touched)
 
 
 async def drop_mcp_server_from_access_groups(executor: RawExecutor, identifiers: Sequence[str]) -> tuple[str, ...]:

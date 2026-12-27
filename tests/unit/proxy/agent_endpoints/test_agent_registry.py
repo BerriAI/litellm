@@ -20,7 +20,7 @@ from litellm.proxy.agent_endpoints.agent_registry import (
 )
 from litellm.types.agents import AgentCard, AgentConfig, PatchAgentRequest
 
-pytestmark = pytest.mark.usefixtures("row_stores")
+pytestmark = pytest.mark.usefixtures("row_stores", "registry_writes")
 
 # Obviously-fake stand-ins for a real AWS credential pair (LIT-6736 regression
 # fixtures) -- never a real key shape, and must never appear in any response.
@@ -572,7 +572,7 @@ async def test_patch_agent_in_db_raises_when_row_deleted_mid_update():
 async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
     registry: Final = AgentRegistry()
     database: Final = MagicMock()
-    tx: Final = database.tx.return_value.__aenter__.return_value
+    tx: Final = database.writer_db.tx.return_value.__aenter__.return_value
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=None)
     with pytest.raises(ValueError, match="Agent not found, passed agent_id=agent-123"):
         await registry.delete_agent_from_db(agent_id="agent-123", prisma_client=database)
@@ -584,7 +584,7 @@ async def test_delete_agent_from_db_raises_when_row_already_gone() -> None:
 async def test_agent_deletion_revokes_managed_keys_and_keeps_identity_history(managed: bool) -> None:
     registry: Final = AgentRegistry()
     database: Final = MagicMock()
-    tx: Final = database.tx.return_value.__aenter__.return_value
+    tx: Final = database.writer_db.tx.return_value.__aenter__.return_value
     row: Final = _stored_agent_row({"agent_id": "agent-123", "identity_managed": managed})
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
@@ -1696,7 +1696,7 @@ async def test_application_registration_preserves_its_existing_owner(operation: 
     )
     data: Final = write.call_args.kwargs["data"]
     if prior_owner and operation != "create":
-        assert "retired_identities" not in data
+        assert not data["retired_identities"]["create"]
     else:
         assert data["retired_identities"] == {
             "create": (
@@ -1759,7 +1759,7 @@ async def test_every_binding_write_forgets_the_cached_old_and_new_bindings_on_ea
     client.db.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client", provider))
     client.db.litellm_agentstable.create = AsyncMock(return_value=_bound_row("new-client", provider))
     client.db.litellm_agentstable.update = AsyncMock(return_value=_bound_row("new-client", provider))
-    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx: Final = client.writer_db.tx.return_value.__aenter__.return_value
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=_bound_row("old-client", provider))
     tx.litellm_agentstable.delete = AsyncMock(return_value=_bound_row("old-client", provider))
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
@@ -1810,7 +1810,7 @@ async def test_deleting_an_agent_bound_by_a_newer_release_returns_the_row_and_fo
     await cache.async_set_cache(key=key, value="agent-123")
     row: Final = _bound_row("newer-client", provider="identity_provider_from_a_newer_release")
     client: Final = MagicMock()
-    tx: Final = client.tx.return_value.__aenter__.return_value
+    tx: Final = client.writer_db.tx.return_value.__aenter__.return_value
     tx.litellm_agentstable.find_unique = AsyncMock(return_value=row)
     tx.litellm_agentstable.delete = AsyncMock(return_value=row)
     tx.litellm_verificationtoken.delete_many = AsyncMock(return_value=0)
@@ -1898,7 +1898,7 @@ async def test_rebinding_records_a_new_workload_alias_when_the_application_is_al
     await AgentRegistry().patch_agent_in_db("agent-123", incoming, client, updated_by="admin")
 
     expected: Final = (
-        None
+        {"create": ()}
         if alias_exists
         else {
             "create": (

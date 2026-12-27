@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AgentRevision\" SET status = 'deployed', version = $2, decided_by = $3, decided_at = GREATEST(clock_timestamp(), created_at), note = $4 WHERE id = $1 AND status = 'proposed'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int4",
+        "Text",
+        "Varchar"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f9546ca18c95b0c34a4aaa9bf518ccb860bab59f527965abf3740b1cbf7db511"
+}

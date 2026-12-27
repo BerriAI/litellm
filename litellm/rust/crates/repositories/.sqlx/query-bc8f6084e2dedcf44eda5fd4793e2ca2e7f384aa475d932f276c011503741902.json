@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT jsonb_build_object(\n    'chat', to_jsonb(c) - ARRAY['owner', 'active', 'created_at', 'updated_at'],\n    'active', active\n)::text AS state FROM \"LiteLLM_ChatUIConversation\" c WHERE owner = $1 AND id = $2 FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bc8f6084e2dedcf44eda5fd4793e2ca2e7f384aa475d932f276c011503741902"
+}

@@ -132,6 +132,76 @@ pub(super) async fn records_by_object_permission_id_in(
     .await?)
 }
 
+pub(super) async fn lock_permission_for_agent_grant(
+    executor: impl sqlx::PgExecutor<'_>,
+    permission_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/lock_permission_for_agent_grant.sql",
+        permission_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn create_agent_grant(
+    executor: impl sqlx::PgExecutor<'_>,
+    permission_id: &str,
+    agent_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/create_agent_grant.sql",
+        permission_id,
+        agent_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn append_agent_grant(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    permission_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/append_agent_grant.sql",
+        agent_id,
+        permission_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn create_permissions(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/create_permissions.sql",
+        sqlx::types::Json(values) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn edit_permissions(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/object_permission/queries/edit_permissions.sql",
+        object_permission_id,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

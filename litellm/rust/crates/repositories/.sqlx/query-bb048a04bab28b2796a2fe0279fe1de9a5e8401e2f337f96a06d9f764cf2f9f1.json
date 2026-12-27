@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_AgentsTable\" AS r WHERE r.\"agent_id\" = $1\nRETURNING (to_jsonb(r) - 'version') || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'agent_card_params', r.\"agent_card_params\"::text,\n    'static_headers', r.\"static_headers\"::text,\n    'extra_headers', COALESCE(to_jsonb(r.\"extra_headers\"), '[]'::jsonb),\n    'kill_switch', r.\"kill_switch\"::text,\n    'agent_access_groups', COALESCE(to_jsonb(r.\"agent_access_groups\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bb048a04bab28b2796a2fe0279fe1de9a5e8401e2f337f96a06d9f764cf2f9f1"
+}

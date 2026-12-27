@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT agents, agent_access_groups FROM \"LiteLLM_ObjectPermissionTable\" WHERE object_permission_id = $1 FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c220fe8aa284e94cd3c2340a123bb6e6affd7c1ef987f90a2f62ddc3043c1afe"
+}

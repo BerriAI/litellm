@@ -137,4 +137,85 @@ impl AccessGroupRepository {
             })
             .await
     }
+    pub async fn drop_model_name(
+        &self,
+        model_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::drop_model_name(db, model_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn replace_model_name(
+        &self,
+        previous: &str,
+        replacement: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::replace_model_name(db, previous, replacement).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn add_model_name(
+        &self,
+        previous: &str,
+        replacement: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::add_model_name(db, previous, replacement).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn drop_agent(
+        &self,
+        agent_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::drop_agent(db, agent_id).await,
+                )
+            })
+            .await
+    }
 }

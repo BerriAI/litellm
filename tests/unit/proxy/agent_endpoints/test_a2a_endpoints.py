@@ -31,6 +31,8 @@ from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequest
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, ProxyException, UserAPIKeyAuth
 from litellm.types.agents import AgentCaller, AgentResponse
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 AddLiteLLMData = Callable[..., Awaitable[dict[str, object]]]
 
 

@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -98,3 +98,7 @@ class OrganizationRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_OrganizationTable.model_validate_json(row) for row in stored]
+
+    async def lock_org_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_org_allowlists(model_name)
+        return rust_database.raw_rows(stored)

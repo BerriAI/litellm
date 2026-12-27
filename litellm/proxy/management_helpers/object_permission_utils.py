@@ -27,9 +27,9 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import DatabaseClient
-from litellm.repositories.table_repositories import MCPServerRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -90,7 +90,7 @@ class ObjectPermissionUpsert:
 async def prepare_object_permission_upsert(
     new_object_permission: Mapping[str, object],
     existing_object_permission_id: str | None,
-    prisma_client: PrismaClient,
+    prisma_client: PrismaClient | transactions.QueryTransaction,
     can_grant_apps: bool = False,
 ) -> ObjectPermissionUpsert:
     """
@@ -295,26 +295,18 @@ def _mcp_server_identifier_matches(server: object, identifier: str) -> bool:
 
 async def _get_db_mcp_servers_by_identifiers(
     identifiers: AbstractSet[str],
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
 ) -> "Sequence[prisma_models.LiteLLM_MCPServerTable]":
     if prisma_client is None or not identifiers:
         return []
 
     identifier_list: Final = list(identifiers)
-    return await MCPServerRepository(prisma_client).table.find_many(
-        where={
-            "OR": [
-                {"server_id": {"in": identifier_list}},
-                {"alias": {"in": identifier_list}},
-                {"server_name": {"in": identifier_list}},
-            ]
-        }
-    )
+    return await database_rows.McpServerRowsRepository(prisma_client).matching_identifiers(identifier_list)
 
 
 async def _resolve_mcp_server_identifiers_to_ids(
     identifiers: AbstractSet[str],
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
 ) -> dict[str, set[str]]:
     """
     Resolve MCP permission entries written as server_id, alias, or server_name
@@ -371,7 +363,7 @@ def _mcp_tool_permission_entries(raw: object) -> Mapping[str, frozenset[str]]:
 async def reject_ambiguous_mcp_tool_permission_keys(
     new_mcp_tool_permissions: object,
     existing_mcp_tool_permissions: object,
-    prisma_client: DatabaseClient | None,
+    prisma_client: DatabaseClient | transactions.QueryTransaction | None,
 ) -> None:
     """
     A name or alias shared by several MCP servers cannot key ``mcp_tool_permissions``:

@@ -9513,6 +9513,7 @@ class TestAccessGroupModelSync:
         mock_prisma.db = MagicMock()
         mock_prisma.db.query_raw = AsyncMock(side_effect=query_raw)
         mock_prisma.db.tx = MagicMock(side_effect=transaction)
+        mock_prisma.writer_db = mock_prisma.db
         mock_prisma.db.litellm_proxymodeltable = AsyncMock()
         mock_prisma.db.litellm_proxymodeltable.find_unique = AsyncMock(return_value=row)
         mock_prisma.db.litellm_proxymodeltable.update = AsyncMock(return_value=row)

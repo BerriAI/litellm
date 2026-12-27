@@ -16,6 +16,7 @@ from .budget import BudgetRowsRepository as BudgetRowsRepository
 from .budget_window_spend import BudgetWindowSpendRowsRepository as BudgetWindowSpendRowsRepository
 from .cache_config import CacheConfigRowsRepository as CacheConfigRowsRepository
 from .chat_ui_conversation import ChatUiConversationRowsRepository as ChatUiConversationRowsRepository
+from .chat_ui_message import ChatUiMessageRowsRepository as ChatUiMessageRowsRepository
 from .claude_code_plugin import ClaudeCodePluginRowsRepository as ClaudeCodePluginRowsRepository
 from .claude_code_plugin_download import (
     ClaudeCodePluginDownloadRowsRepository as ClaudeCodePluginDownloadRowsRepository,

@@ -16,7 +16,8 @@ from litellm.proxy.agent_endpoints.auth.agent_permission_handler import (
 )
 from litellm.types.agents import AgentResponse
 from tests.integration._support.agent_database import migrated_database
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.database_relay import dropped_connection_relay, plaintext_database_url
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _BORN: Final = datetime(2026, 1, 2, 3, 4, 5, 678000, tzinfo=UTC)
@@ -101,7 +102,7 @@ async def _listed(
     async def teams(auth: UserAPIKeyAuth) -> list[UserAPIKeyAuth]:
         return [auth.model_copy(update={"team_id": team_id}) for team_id in team_ids]
 
-    async with connected_proxy_prisma(database_url) as client:
+    async with connected_proxy_database(database_url) as client:
         listed: Final = await accessible_agents(caller, _agents(*names), effective_contexts=teams, database=client)
     return [agent.agent_name for agent in listed]
 
@@ -153,7 +154,7 @@ async def test_a_caller_with_agent_rules_gets_nothing_extra(database: str) -> No
     async def nothing_granted(_: UserAPIKeyAuth) -> AgentAccess:
         return RestrictedAgentAccess(frozenset())
 
-    async with connected_proxy_prisma(database) as client:
+    async with connected_proxy_database(database) as client:
         listed: Final = await accessible_agents(caller, _agents("by-mine"), nothing_granted, database=client)
     assert listed == ()
 
@@ -185,7 +186,9 @@ async def test_only_the_grants_are_listed_while_the_database_is_away(database: s
             return UnrestrictedAgentAccess()
         return RestrictedAgentAccess(frozenset({"granted"}))
 
-    async with connected_proxy_prisma(database) as client:
-        await client.disconnect()
-        listed: Final = await accessible_agents(caller, _agents("granted", "by-mine"), access, teams, client)
+    with dropped_connection_relay(plaintext_database_url(database), b"LiteLLM_AgentRevision") as (relay, url):
+        async with connected_proxy_database(url) as client:
+            relay.arm_once()
+            listed: Final = await accessible_agents(caller, _agents("granted", "by-mine"), access, teams, client)
+            assert relay.dropped.is_set()
     assert [agent.agent_name for agent in listed] == ["granted"]

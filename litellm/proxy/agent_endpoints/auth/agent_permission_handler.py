@@ -32,7 +32,6 @@ from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_age
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
 from litellm.repositories import rows as database_rows
-from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 
 if TYPE_CHECKING:
@@ -676,8 +675,8 @@ class AgentRequestHandler:
         if not access_groups or prisma_client is None:
             return set()
 
-        agents: Final = await AgentsRepository(prisma_client, use_writer=check_db_only).table.find_many(
-            where={"agent_access_groups": {"hasSome": access_groups}}
+        agents: Final = await database_rows.AgentRowsRepository(prisma_client).agents_for_access_groups(
+            access_groups, use_writer=check_db_only
         )
         return {agent.agent_id for agent in agents}
 

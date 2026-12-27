@@ -15,6 +15,8 @@ from litellm.proxy.agent_endpoints.identity_store import AgentIdentityStore
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import AgentIdentityBinding, AgentIdentityFailure, ManagedAgentContext
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 BINDING: Final = AgentIdentityBinding(
     agent_id="agent",
     provider="microsoft_entra",

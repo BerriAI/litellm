@@ -58,4 +58,105 @@ impl RustChatUiConversationRepository {
             })?,
         )
     }
+
+    fn chat_for_update<'py>(
+        &self,
+        py: Python<'py>,
+        owner: String,
+        chat_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .chat_for_update(&owner, &chat_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn chat_for_share<'py>(
+        &self,
+        py: Python<'py>,
+        owner: String,
+        chat_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .chat_for_share(&owner, &chat_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn delete_owned_chat<'py>(
+        &self,
+        py: Python<'py>,
+        owner: String,
+        chat_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .delete_owned_chat(&owner, &chat_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (identity, metadata, state, activity))]
+    fn save_chat<'py>(
+        &self,
+        py: Python<'py>,
+        identity: (String, String),
+        metadata: (String, Option<String>, Option<String>),
+        state: (bool, bool, i32),
+        activity: (Option<String>, Option<String>, Option<String>),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (owner, chat_id) = identity;
+        let (title, default_model, agent_id) = metadata;
+        let (pinned, archived, revision) = state;
+        let (context_id, task_id, active) = activity;
+        let active = active
+            .map(|s| super::json_document("active", s))
+            .transpose()?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .save_chat(litellm_repositories::SaveChatParams {
+                        owner: &owner,
+                        chat_id: &chat_id,
+                        title: &title,
+                        default_model: default_model.as_deref(),
+                        agent_id: agent_id.as_deref(),
+                        pinned,
+                        archived,
+                        revision,
+                        context_id: context_id.as_deref(),
+                        task_id: task_id.as_deref(),
+                        active: active.as_deref(),
+                    })
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

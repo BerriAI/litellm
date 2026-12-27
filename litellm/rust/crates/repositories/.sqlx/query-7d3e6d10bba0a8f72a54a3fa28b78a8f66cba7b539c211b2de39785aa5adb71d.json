@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ChatUIConversation\" (\n    owner, id, title, default_model, a2a_agent_id, pinned, archived, revision,\n    a2a_context_id, a2a_task_id, active\n) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)\nON CONFLICT (id) DO UPDATE SET\n    title = EXCLUDED.title, default_model = EXCLUDED.default_model,\n    pinned = EXCLUDED.pinned, archived = EXCLUDED.archived, revision = EXCLUDED.revision,\n    a2a_context_id = EXCLUDED.a2a_context_id, a2a_task_id = EXCLUDED.a2a_task_id,\n    active = EXCLUDED.active, updated_at = CURRENT_TIMESTAMP\nWHERE \"LiteLLM_ChatUIConversation\".owner = EXCLUDED.owner\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Bool",
+        "Bool",
+        "Int4",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7d3e6d10bba0a8f72a54a3fa28b78a8f66cba7b539c211b2de39785aa5adb71d"
+}

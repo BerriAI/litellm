@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT id, resource_type, resource_id, team_id, team_created_at, kind, made_from, version, restored_from, status, created_by, created_at, decided_by, decided_at, note, config FROM \"LiteLLM_AgentRevision\" WHERE id = $1 AND kind IN ('proposal_create', 'proposal_edit') AND created_by = $2 AND created_at >= COALESCE((SELECT u.created_at AT TIME ZONE 'UTC' FROM \"LiteLLM_UserTable\" u WHERE u.user_id = $2), '-infinity'::timestamptz) FOR UPDATE\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ac35c6678a78e9cf05d522ec9a5beb603e1f3d7d14d21213b7668c58bcca07a1"
+}

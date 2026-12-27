@@ -287,4 +287,23 @@ impl McpServerRepository {
             })
             .await
     }
+    pub async fn matching_identifiers(
+        &self,
+        identifiers: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::matching_identifiers(db, identifiers).await
+                    })
+            })
+            .await
+    }
 }

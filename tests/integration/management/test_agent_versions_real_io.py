@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import Final
@@ -21,11 +22,12 @@ from litellm.proxy.agent_endpoints.agent_registry import AgentRegistry
 from litellm.proxy.agent_endpoints.agent_snapshot import AgentSnapshot, unseal
 from litellm.proxy.agent_endpoints.agent_versions import save_version
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.transactions import QueryFailure
 from litellm.types.agents import AgentConfig, AgentResponse, PatchAgentRequest
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.database_relay import NthStatementDropRelay, plaintext_database_url
 from tests.integration._support.ports import allocate_port
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 _ISSUER: Final = "https://acme.okta.com/oauth2/default"
@@ -56,7 +58,7 @@ def agent_database(_migrated_database: str, monkeypatch: pytest.MonkeyPatch) -> 
 
 @pytest_asyncio.fixture(loop_scope="function")
 async def client(agent_database: str) -> AsyncIterator[PrismaClient]:
-    async with connected_proxy_prisma(agent_database) as connected:
+    async with connected_proxy_database(agent_database) as connected:
         yield connected
 
 
@@ -321,6 +323,29 @@ async def test_a_managed_agent_is_created_rebound_and_deleted(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("versioned", [True, False])
+async def test_a_conflicting_active_identity_rolls_back_agent_and_permission(
+    client: PrismaClient, agent_database: str, monkeypatch: pytest.MonkeyPatch, versioned: bool
+) -> None:
+    switch_change_requests(monkeypatch, versioned)
+    identity: Final = {"provider": "okta", "issuer": _ISSUER, "client_id": uuid4().hex}
+    existing: Final = await _create(client, AgentConfig(agent_name=_name(), agent_card_params={}, identity=identity))
+    _sql(agent_database, 'DELETE FROM "LiteLLM_RetiredAgentIdentity" WHERE agent_id = %s', existing.agent_id)
+    before: Final = _state(agent_database)
+    duplicate: Final = AgentConfig(
+        agent_name=_name(), agent_card_params={}, identity=identity, object_permission={"mcp_servers": ["a"]}
+    )
+    with pytest.raises(HTTPException) as conflict:
+        await _create(client, duplicate)
+    assert conflict.value.status_code == 409
+    assert "Okta" in conflict.value.detail
+    cause: Final = conflict.value.__cause__
+    assert isinstance(cause, QueryFailure)
+    assert cause.sqlstate == "23505"
+    assert _state(agent_database) == before
+
+
+@pytest.mark.asyncio
 async def test_a_deleted_agents_groups_leave_the_cache_after_the_commit(
     client: PrismaClient, agent_database: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -379,7 +404,7 @@ async def _cuttable(
     relayed: Final = parts._replace(netloc=f"{parts.username}:{parts.password}@127.0.0.1:{relay.port}").geturl()
     monkeypatch.setenv("DATABASE_URL", relayed)
     try:
-        async with connected_proxy_prisma(relayed) as connected:
+        async with connected_proxy_database(relayed) as connected:
             yield relay, connected
     finally:
         relay.stop()
@@ -484,7 +509,9 @@ async def test_a_save_that_would_leave_an_unreadable_configuration_is_refused(
     before: Final = _state(agent_database)
 
     async def break_the_row(bound: PrismaClient) -> AgentResponse:
-        await bound.db.execute_raw(_BREAK.replace("%s", "$1"), saved.agent_id)
+        from litellm.repositories.rows import AgentRowsRepository
+
+        await AgentRowsRepository(bound).edit_agent(saved.agent_id, {"kill_switch": json.dumps("not an object")})
         return saved
 
     with pytest.raises(HTTPException) as refused:

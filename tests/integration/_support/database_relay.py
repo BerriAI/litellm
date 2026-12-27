@@ -319,10 +319,10 @@ GSSENC_REQUEST_CODE: Final = 80877104
 
 
 class FrontendStatementScanner:
-    """Counts the statements one Postgres client sends: a Sync closes every extended-protocol statement and a
-    Query is a simple-protocol statement, so the count moves with the number of statements, never their size."""
+    """Count simple queries and either executions or synchronization boundaries on one connection."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, executions: bool = False) -> None:
+        self._extended: Final = b"E" if executions else b"S"
         self._buffer = b""
         self._started = False
 
@@ -350,7 +350,7 @@ class FrontendStatementScanner:
         frame_length: Final = 1 + int.from_bytes(self._buffer[1:5], "big")
         if len(self._buffer) < frame_length:
             return None
-        return frame_length, self._buffer[:1] in (b"S", b"Q")
+        return frame_length, self._buffer[:1] in (self._extended, b"Q")
 
 
 class StatementCountingRelay:
@@ -617,7 +617,7 @@ class NthStatementDropRelay(DroppedConnectionRelay):
 class _Countdown:
     def __init__(self, relay: NthStatementDropRelay) -> None:
         self._relay: Final = relay
-        self._statements: Final = FrontendStatementScanner()
+        self._statements: Final = FrontendStatementScanner(executions=True)
 
     def feed(self, chunk: bytes) -> bool:
         return self._relay.count(self._statements.feed(chunk))

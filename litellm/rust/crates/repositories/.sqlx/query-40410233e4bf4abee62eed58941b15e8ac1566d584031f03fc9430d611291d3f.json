@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ObjectPermissionTable\" (object_permission_id, agents) VALUES ($1, ARRAY[$2]::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "40410233e4bf4abee62eed58941b15e8ac1566d584031f03fc9430d611291d3f"
+}

@@ -44,6 +44,7 @@ from litellm._logging import turn_on_json
 from litellm.constants import DEFAULT_SSL_CIPHERS
 from litellm.integrations.custom_secret_manager import CustomSecretManager
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.models.model import StoredProxyModel
 from litellm.proxy._types import CommonProxyErrors, ConfigGeneralSettings
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.proxy.common_utils.load_config_utils import get_config_from_bucket
@@ -74,10 +75,11 @@ from litellm.types.utils import CredentialItem
 from litellm.utils import get_model_cost_key
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.conftest import start_as_fips_build
-from litellm.models.model import StoredProxyModel
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
 from .conftest import normalize
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _deployment(model_id: str, model_name: str = "gpt-3.5-turbo") -> Deployment:
@@ -1664,25 +1666,15 @@ async def test_ProxyConfig_save_config_persists_unchanged_environment_variables_
     assert table.upserted_param_names == ["environment_variables"]
 
 
-def _install_fake_config_repo(monkeypatch, existing_row):
-    """Route ProxyConfig's ConfigRepository through an in-memory fake that
-    records the value written to the environment_variables row."""
-    captured: dict = {}
-
-    class _FakeTable:
-        async def find_first(self, where):
-            return SimpleNamespace(param_value=existing_row) if existing_row is not None else None
-
-        async def upsert(self, where, data):
-            captured["value"] = json.loads(data["update"]["param_value"])
-
-    class _FakeRepo:
-        def __init__(self, client, *, use_writer=False):
-            self.table = _FakeTable()
-
-    monkeypatch.setattr("litellm.proxy.proxy_server.ConfigRepository", _FakeRepo)
+def _install_fake_config_repo(monkeypatch: pytest.MonkeyPatch, existing_row: Mapping[str, str]) -> AsyncMock:
+    writes: Final = AsyncMock()
+    table: Final = SimpleNamespace(
+        find_first=AsyncMock(return_value=SimpleNamespace(param_value=existing_row)), upsert=writes
+    )
+    db: Final = SimpleNamespace(litellm_config=table)
+    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", SimpleNamespace(db=db, writer_db=db))
     monkeypatch.setattr("litellm.proxy.proxy_server.invalidate_config_param", AsyncMock())
-    return captured
+    return writes
 
 
 @pytest.mark.asyncio
@@ -1694,7 +1686,6 @@ async def test_ProxyConfig_save_environment_variables_merges_sets_and_deletes(mo
         monkeypatch,
         existing_row={"EXISTING_KEY": "ciphertext-existing", "UI_LOGO_PATH": "old-logo", "LITELLM_FAVICON_URL": "old"},
     )
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", MagicMock())
     monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
     monkeypatch.setattr("litellm.proxy.proxy_server.general_settings", {})
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-test-salt-key")
@@ -1702,7 +1693,7 @@ async def test_ProxyConfig_save_environment_variables_merges_sets_and_deletes(mo
     pc = ProxyConfig()
     await pc.save_environment_variables({"UI_LOGO_PATH": "new-logo", "LITELLM_FAVICON_URL": None})
 
-    written = captured["value"]
+    written = json.loads(captured.call_args.kwargs["data"]["update"]["param_value"])
     # unrelated key preserved byte-for-byte
     assert written["EXISTING_KEY"] == "ciphertext-existing"
     # set key updated and encrypted (not the plaintext)
@@ -1744,7 +1735,7 @@ async def test_ProxyConfig_save_environment_variables_noop_without_db(monkeypatc
     pc = ProxyConfig()
     await pc.save_environment_variables({"UI_LOGO_PATH": "x"})
 
-    assert "value" not in captured
+    captured.assert_not_awaited()
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_RetiredAgentIdentity\" AS r (\"agent_id\", \"provider\", \"issuer\", \"client_id\", \"tenant_id\", \"binding_id\")\nSELECT v.\"agent_id\",\n        v.\"provider\",\n        v.\"issuer\",\n        v.\"client_id\",\n        v.\"tenant_id\",\n        gen_random_uuid()::text\nFROM jsonb_populate_record(NULL::\"LiteLLM_RetiredAgentIdentity\", $1::jsonb) AS v\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fa59c7f041d886e4ae863738023346e4092499aefb1da8f87f8b5a5647be60bf"
+}

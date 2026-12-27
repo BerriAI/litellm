@@ -111,6 +111,7 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "ChatUiMessageRowsRepository": ("litellm_chatuimessage", MappingProxyType({})),
         "SpendLogGuardrailIndexRowsRepository": ("litellm_spendlogguardrailindex", MappingProxyType({})),
         "DailyGuardrailUsageUnitsRowsRepository": ("litellm_dailyguardrailusageunits", MappingProxyType({})),
         "DailyPolicyMetricsRowsRepository": ("litellm_dailypolicymetrics", MappingProxyType({})),
@@ -340,6 +341,7 @@ _STORES: Final = MappingProxyType(
             "litellm_agentstable",
             MappingProxyType(
                 {
+                    "agents_for_access_groups": _Read("find_many", ("agent_access_groups.hasSome",)),
                     "record_by_agent_name_with_object_permission_and_identity": _Read(
                         "find_unique", ("agent_name",), include=("object_permission", "identity")
                     ),

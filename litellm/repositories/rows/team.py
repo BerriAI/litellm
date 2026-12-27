@@ -228,3 +228,22 @@ class TeamRowsRepository:
         return await self._repository.count_scim_teams(
             team_alias, use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def teams_listing_model(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.teams_listing_model(model_name)
+        return rust_database.raw_rows(stored)
+
+    async def lock_team_allowlist(self, team_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_team_allowlist(team_id)
+        return rust_database.raw_rows(stored)
+
+    async def lock_team_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_team_allowlists(model_name)
+        return rust_database.raw_rows(stored)
+
+    async def lock_for_agent_grant(self, team_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_for_agent_grant(team_id)
+        return rust_database.raw_rows(stored)
+
+    async def link_agent_grant(self, permission_id: str, team_id: str) -> int:
+        return await self._repository.link_agent_grant(permission_id, team_id)

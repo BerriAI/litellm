@@ -33,3 +33,12 @@ async def transaction(
         raise
     else:
         await native.finish_transaction(True)
+
+
+@asynccontextmanager
+async def write_scope(client: object) -> AsyncGenerator[QueryTransaction, None]:
+    if isinstance(client, QueryTransaction):
+        yield client
+        return
+    async with transaction(client) as created:
+        yield created

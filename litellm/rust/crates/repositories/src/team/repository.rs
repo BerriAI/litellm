@@ -704,6 +704,106 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn teams_listing_model(
+        &self,
+        model_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::teams_listing_model(db, model_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_team_allowlist(
+        &self,
+        team_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_team_allowlist(db, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_team_allowlists(
+        &self,
+        model_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_team_allowlists(db, model_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn lock_for_agent_grant(
+        &self,
+        team_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_for_agent_grant(db, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn link_agent_grant(
+        &self,
+        permission_id: &str,
+        team_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::link_agent_grant(db, permission_id, team_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

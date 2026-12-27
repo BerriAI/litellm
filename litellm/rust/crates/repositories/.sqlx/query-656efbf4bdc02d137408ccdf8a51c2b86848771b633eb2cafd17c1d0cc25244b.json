@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH team_rows AS (UPDATE \"LiteLLM_TeamTable\" SET \"models\" = array_replace(array_remove(\"models\", $2), $1, $2) WHERE $1 = ANY(\"models\") RETURNING 'team' AS kind, \"team_id\" AS object_id, \"team_alias\" AS team_alias), key_rows AS (UPDATE \"LiteLLM_VerificationToken\" SET \"models\" = array_replace(array_remove(\"models\", $2), $1, $2) WHERE $1 = ANY(\"models\") RETURNING 'key' AS kind, \"token\" AS object_id, NULL::text AS team_alias), org_rows AS (UPDATE \"LiteLLM_OrganizationTable\" SET \"models\" = array_replace(array_remove(\"models\", $2), $1, $2) WHERE $1 = ANY(\"models\") RETURNING 'org' AS kind, \"organization_id\" AS object_id, NULL::text AS team_alias), project_rows AS (UPDATE \"LiteLLM_ProjectTable\" SET \"models\" = array_replace(array_remove(\"models\", $2), $1, $2) WHERE $1 = ANY(\"models\") RETURNING 'project' AS kind, \"project_id\" AS object_id, NULL::text AS team_alias), user_rows AS (UPDATE \"LiteLLM_UserTable\" SET \"models\" = array_replace(array_remove(\"models\", $2), $1, $2) WHERE $1 = ANY(\"models\") RETURNING 'user' AS kind, \"user_id\" AS object_id, NULL::text AS team_alias), touched AS (SELECT kind, object_id, team_alias FROM team_rows UNION ALL SELECT kind, object_id, team_alias FROM key_rows UNION ALL SELECT kind, object_id, team_alias FROM org_rows UNION ALL SELECT kind, object_id, team_alias FROM project_rows UNION ALL SELECT kind, object_id, team_alias FROM user_rows)\nSELECT to_jsonb(touched) AS \"row!: crate::RawJson\" FROM touched\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "656efbf4bdc02d137408ccdf8a51c2b86848771b633eb2cafd17c1d0cc25244b"
+}

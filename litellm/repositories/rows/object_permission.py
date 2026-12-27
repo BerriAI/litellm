@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustObjectPermissionRepository
 
 if TYPE_CHECKING:
@@ -63,3 +64,63 @@ class ObjectPermissionRowsRepository:
             list(object_permission_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ObjectPermissionTable.model_validate_json(row) for row in stored]
+
+    async def lock_permission_for_agent_grant(self, permission_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_permission_for_agent_grant(permission_id)
+        return rust_database.raw_rows(stored)
+
+    async def create_agent_grant(self, permission_id: str, agent_id: str) -> int:
+        return await self._repository.create_agent_grant(permission_id, agent_id)
+
+    async def append_agent_grant(self, agent_id: str, permission_id: str) -> int:
+        return await self._repository.append_agent_grant(agent_id, permission_id)
+
+    async def create_permissions(self, values: Mapping[str, object]) -> int:
+        return await self._repository.create_permissions(
+            encode_fields(
+                values,
+                (
+                    "object_permission_id",
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                ),
+                ("mcp_tool_permissions",),
+            )
+        )
+
+    async def edit_permissions(self, object_permission_id: str, changes: Mapping[str, object]) -> int:
+        return await self._repository.edit_permissions(
+            object_permission_id,
+            encode_fields(
+                changes,
+                (
+                    "mcp_servers",
+                    "mcp_access_groups",
+                    "mcp_tool_permissions",
+                    "vector_stores",
+                    "agents",
+                    "agent_access_groups",
+                    "models",
+                    "blocked_tools",
+                    "mcp_toolsets",
+                    "search_tools",
+                    "mcp_tool_search_enabled",
+                    "mcp_tool_search_ranking",
+                    "mcp_tool_search_embedding_model",
+                    "skills",
+                ),
+                ("mcp_tool_permissions",),
+            ),
+        )

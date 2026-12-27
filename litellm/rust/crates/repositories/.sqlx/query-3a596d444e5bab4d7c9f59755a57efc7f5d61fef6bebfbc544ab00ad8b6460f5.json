@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_RetiredAgent\" (\"original_agent_id\") VALUES ($1) ON CONFLICT (\"original_agent_id\") DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3a596d444e5bab4d7c9f59755a57efc7f5d61fef6bebfbc544ab00ad8b6460f5"
+}

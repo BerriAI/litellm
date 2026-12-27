@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -82,3 +82,15 @@ class ProxyModelRowsRepository:
             "litellm_proxymodeltable", written_model_ids("litellm_proxymodeltable", "delete", result)
         )
         return result
+
+    async def backing_deployments(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.backing_deployments(model_name)
+        return rust_database.raw_rows(stored)
+
+    async def extend_model_allowlists(self, previous: str, replacement: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.extend_model_allowlists(previous, replacement)
+        return rust_database.raw_rows(stored)
+
+    async def replace_model_allowlists(self, previous: str, replacement: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.replace_model_allowlists(previous, replacement)
+        return rust_database.raw_rows(stored)

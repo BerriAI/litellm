@@ -53,6 +53,36 @@ pub(super) async fn record_by_provider_and_tenant_id_and_workload_principal_id(
     .await?)
 }
 
+pub(super) async fn bind_agent_identity(
+    executor: impl sqlx::PgExecutor<'_>,
+    insert_values: &serde_json::value::RawValue,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/agent_identity/queries/bind_agent_identity.sql",
+        sqlx::types::Json(insert_values) as _,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn deactivate_binding(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/agent_identity/queries/deactivate_binding.sql",
+        agent_id,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

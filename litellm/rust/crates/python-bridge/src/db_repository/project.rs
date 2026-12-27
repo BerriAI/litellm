@@ -181,4 +181,23 @@ impl RustProjectRepository {
             })?,
         )
     }
+
+    fn lock_project_allowlists<'py>(
+        &self,
+        py: Python<'py>,
+        model_name: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .lock_project_allowlists(&model_name)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

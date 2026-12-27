@@ -1,9 +1,8 @@
 import json
 from collections.abc import Mapping, Sequence
-from typing import Final, Protocol
+from typing import Final
 
 from pydantic import TypeAdapter
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.chat.models import ChatSummary, Message
@@ -15,41 +14,22 @@ from litellm.chat.stores import (
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
-
-class _Queries(Protocol):
-    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
 _MESSAGES: Final = TypeAdapter(tuple[Message, ...])
-_SELECT_STATE: Final = """SELECT jsonb_build_object(
-        'chat', to_jsonb(c) - ARRAY['owner', 'active', 'created_at', 'updated_at'],
-        'active', active
-    )::text AS state FROM "LiteLLM_ChatUIConversation" c WHERE owner = $1 AND id = $2"""
-_SELECT_MESSAGES: Final = """SELECT (to_jsonb(m) - ARRAY['conversation_id', 'seq', 'created_at'])::text AS message
-    FROM "LiteLLM_ChatUIMessage" m WHERE conversation_id = $1 ORDER BY seq"""
-_INSERT_MESSAGES: Final = """INSERT INTO "LiteLLM_ChatUIMessage" (conversation_id, seq, id, role, parts, model, a2a_agent_id, status)
-    SELECT $1, ($2::integer + n)::integer, value->>'id', value->>'role', value->'parts',
-           NULLIF(value->'model', 'null'::jsonb), value->>'a2a_agent_id', value->>'status'
-    FROM jsonb_array_elements($3::jsonb) WITH ORDINALITY AS items(value, n)"""
-_SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatUIConversation" (
-        owner, id, title, default_model, a2a_agent_id, pinned, archived, revision,
-        a2a_context_id, a2a_task_id, active
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-    ON CONFLICT (id) DO UPDATE SET
-        title = EXCLUDED.title, default_model = EXCLUDED.default_model,
-        pinned = EXCLUDED.pinned, archived = EXCLUDED.archived, revision = EXCLUDED.revision,
-        a2a_context_id = EXCLUDED.a2a_context_id, a2a_task_id = EXCLUDED.a2a_task_id,
-        active = EXCLUDED.active, updated_at = CURRENT_TIMESTAMP
-    WHERE "LiteLLM_ChatUIConversation".owner = EXCLUDED.owner"""
 
 
 async def _load(
-    db: _Queries, query: LiteralString, owner: str, chat_id: str, *, include_messages: bool = True
+    db: transactions.QueryTransaction, owner: str, chat_id: str, *, for_update: bool, include_messages: bool = True
 ) -> _State | None:
     async with db_span("load_chat", "LiteLLM_ChatUIConversation"):
-        rows: Final = await db.query_raw(query, owner, chat_id)
+        conversations: Final = database_rows.ChatUiConversationRowsRepository(db)
+        rows: Final = (
+            await conversations.chat_for_update(owner, chat_id)
+            if for_update
+            else await conversations.chat_for_share(owner, chat_id)
+        )
     if not rows:
         return None
     payload: Final = rows[0]["state"]
@@ -59,7 +39,7 @@ async def _load(
     if not include_messages:
         return state
     async with db_span("load_chat_messages", "LiteLLM_ChatUIMessage"):
-        messages: Final = await db.query_raw(_SELECT_MESSAGES, chat_id)
+        messages: Final = await database_rows.ChatUiMessageRowsRepository(db).load_messages(chat_id)
     return _State(
         chat=state.chat.model_copy(update={"messages": tuple(_message(row) for row in messages)}),
         active=state.active,
@@ -103,21 +83,16 @@ class PrismaChatStore(_Store):
     async def _mutate_state(
         self, owner: str, chat_id: str, mutate: _Mutation, *, include_messages: bool
     ) -> _State | None:
-        async with self._client.tx() as tx:
-            previous: Final = await _load(
-                tx, _SELECT_STATE + " FOR UPDATE", owner, chat_id, include_messages=include_messages
-            )
+        async with transactions.transaction(self._client) as tx:
+            previous: Final = await _load(tx, owner, chat_id, for_update=True, include_messages=include_messages)
             state: Final = mutate(previous)
             if state is None:
                 async with db_span("delete_chat", "LiteLLM_ChatUIConversation"):
-                    await tx.execute_raw(
-                        'DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = $1 AND id = $2', owner, chat_id
-                    )
+                    await database_rows.ChatUiConversationRowsRepository(tx).delete_owned_chat(owner, chat_id)
             else:
                 chat: Final = state.chat
                 async with db_span("save_chat", "LiteLLM_ChatUIConversation"):
-                    await tx.execute_raw(
-                        _SAVE_STATE,
+                    await database_rows.ChatUiConversationRowsRepository(tx).save_chat(
                         owner,
                         chat_id,
                         chat.title,
@@ -133,17 +108,14 @@ class PrismaChatStore(_Store):
                 offset: Final = len(previous.chat.messages) if previous else 0
                 if new_messages := chat.messages[offset:]:
                     async with db_span("append_chat_messages", "LiteLLM_ChatUIMessage"):
-                        await tx.execute_raw(
-                            _INSERT_MESSAGES,
-                            chat_id,
-                            offset,
-                            _MESSAGES.dump_json(new_messages).decode(),
+                        await database_rows.ChatUiMessageRowsRepository(tx).append_messages(
+                            chat_id, offset, _MESSAGES.dump_json(new_messages).decode()
                         )
             return state
 
     async def _read(self, owner: str, chat_id: str) -> _State | None:
-        async with self._client.tx() as tx:
-            return await _load(tx, _SELECT_STATE + " FOR SHARE", owner, chat_id)
+        async with transactions.transaction(self._client) as tx:
+            return await _load(tx, owner, chat_id, for_update=False)
 
     async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
         async with db_span("list_chats", "LiteLLM_ChatUIConversation"):

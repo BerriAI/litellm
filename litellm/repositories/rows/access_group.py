@@ -53,3 +53,19 @@ class AccessGroupRowsRepository:
     async def existing_groups(self, group_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.existing_groups(list(group_ids))
         return rust_database.raw_rows(stored)
+
+    async def drop_model_name(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.drop_model_name(model_name)
+        return rust_database.raw_rows(stored)
+
+    async def replace_model_name(self, previous: str, replacement: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.replace_model_name(previous, replacement)
+        return rust_database.raw_rows(stored)
+
+    async def add_model_name(self, previous: str, replacement: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.add_model_name(previous, replacement)
+        return rust_database.raw_rows(stored)
+
+    async def drop_agent(self, agent_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.drop_agent(agent_id)
+        return rust_database.raw_rows(stored)

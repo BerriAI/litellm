@@ -43,6 +43,7 @@ def _translate_failure() -> Iterator[None]:
         failure: Final = transactions.QueryFailure(str(error))
         failure.transaction_expired = expired
         failure.sqlstate = state
+        failure.unavailable = expired
         from litellm.proxy.management_helpers.user_invitation import _INVITER_FOREIGN_KEYS
 
         failure.constraint = next((key for key in _INVITER_FOREIGN_KEYS if key in str(error)), None)
@@ -51,6 +52,9 @@ def _translate_failure() -> Iterator[None]:
 
 @asynccontextmanager
 async def transaction(client: object, **options: object) -> AsyncGenerator[DirectClient, None]:
+    if isinstance(client, DirectClient):
+        yield client
+        return
     candidate: Final = getattr(client, "writer_db", None)
     owner: Final = (
         client
@@ -141,6 +145,51 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "chat_for_update": ("chat_ui_conversation", "writer", False),
+        "chat_for_share": ("chat_ui_conversation", "writer", False),
+        "delete_owned_chat": ("chat_ui_conversation", "writer", True),
+        "save_chat": ("chat_ui_conversation", "writer", True),
+        "append_messages": ("chat_ui_message", "writer", True),
+        "load_messages": ("chat_ui_message", "writer", False),
+        "backing_deployments": ("proxy_model", "primary", False),
+        "drop_model_name": ("access_group", "primary", False),
+        "replace_model_name": ("access_group", "primary", False),
+        "add_model_name": ("access_group", "primary", False),
+        "teams_listing_model": ("team", "writer", False),
+        "lock_team_allowlist": ("team", "writer", False),
+        "lock_org_allowlists": ("organization", "writer", False),
+        "lock_team_allowlists": ("team", "writer", False),
+        "lock_user_allowlists": ("user", "writer", False),
+        "lock_key_allowlists": ("key_lookup", "writer", False),
+        "lock_project_allowlists": ("project", "writer", False),
+        "extend_model_allowlists": ("proxy_model", "writer", False),
+        "replace_model_allowlists": ("proxy_model", "writer", False),
+        "drop_agent": ("access_group", "client", False),
+        "append_agent_version": ("agent_revision", "writer", True),
+        "read_agent_version": ("agent", "writer", False),
+        "lock_agent_version": ("agent", "writer", False),
+        "lock_agent_id": ("agent", "writer", False),
+        "version_config": ("agent_revision", "writer", False),
+        "set_agent_version": ("agent", "writer", True),
+        "deploy_proposal": ("agent_revision", "writer", True),
+        "stored_agent_versions": ("agent", "writer", False),
+        "close_proposal": ("agent_revision", "writer", False),
+        "current_version": ("agent", "writer", False),
+        "get_own_change": ("agent_revision", "writer", False),
+        "get_admin_change": ("agent_revision", "writer", False),
+        "lock_own_change": ("agent_revision", "writer", False),
+        "lock_admin_change": ("agent_revision", "writer", False),
+        "change_at_version": ("agent_revision", "writer", False),
+        "propose_change": ("agent_revision", "writer", False),
+        "change_versions": ("agent_revision", "writer", False),
+        "recent_changes": ("agent_revision", "writer", False),
+        "own_change_versions": ("agent_revision", "writer", False),
+        "own_recent_changes": ("agent_revision", "writer", False),
+        "lock_for_agent_grant": ("team", "writer", False),
+        "lock_permission_for_agent_grant": ("object_permission", "writer", False),
+        "create_agent_grant": ("object_permission", "writer", True),
+        "link_agent_grant": ("team", "writer", True),
+        "append_agent_grant": ("object_permission", "writer", True),
         "finish_run": ("scheduled_job_run", "writer", True),
         "prune_run_history": ("scheduled_job_run", "writer", True),
         "acquire_job_group": ("scheduled_job_run", "writer", False),
@@ -345,6 +394,17 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
                 return await rows.create(data=data)
             return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data)
     match name:
+        case "matching_identifiers":
+            return await rows.find_many(
+                where={"OR": [{key: {"in": args[0]}} for key in ("server_id", "alias", "server_name")]}
+            )
+        case "retire_agent":
+            history: Final = {"original_agent_id": args[0]}
+            return await rows.upsert(where=history, data={"create": history, "update": {}})
+        case "revoke_agent_keys":
+            return await rows.delete_many(where={"agent_id": args[0]})
+        case "delete_agent":
+            return await rows.delete(where={"agent_id": args[0]})
         case "upload_archive" | "replace_archive":
             from prisma import Base64
 

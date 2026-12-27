@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT agent_name, agent_card_params, litellm_params, static_headers, extra_headers, kill_switch, enabled, execution_mode, tpm_limit, rpm_limit, session_tpm_limit, session_rpm_limit, agent_id, version, created_by, updated_by, identity_managed, (updated_at AT TIME ZONE 'UTC')::text AS updated_at FROM \"LiteLLM_AgentsTable\" WHERE agent_id = $1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b6b3594e034dd0c2f9a51b808b0f4c771c145e95728d3109e061e90a5a033a25"
+}

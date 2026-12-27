@@ -9,6 +9,8 @@ from litellm.proxy.management_helpers.access_group_member_sync import (
     drop_mcp_server_from_access_groups,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _executor_touching(groups_by_member: dict[str, tuple[str, ...]]) -> MagicMock:
     async def query_raw(_sql: str, member_id: str) -> list[dict[str, str]]:

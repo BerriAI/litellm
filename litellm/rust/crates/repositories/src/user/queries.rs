@@ -593,6 +593,17 @@ pub(super) async fn insert_inviter(
     .await?)
 }
 
+pub(super) async fn lock_user_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_user_allowlists.sql", model_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

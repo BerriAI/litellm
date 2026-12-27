@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ObjectPermissionTable\" SET agents = array_append(agents, $1) WHERE object_permission_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4fd4f8e05368c924a26002e04dd72dae70e4b8eac061b9998c2529e597696318"
+}

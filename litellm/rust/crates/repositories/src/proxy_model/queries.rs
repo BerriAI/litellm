@@ -172,6 +172,46 @@ pub(super) async fn delete_by_model_id(
     )
 }
 
+pub(super) async fn backing_deployments(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/backing_deployments.sql",
+        model_name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn extend_model_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous: &str,
+    replacement: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/extend_model_allowlists.sql",
+        previous,
+        replacement
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn replace_model_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous: &str,
+    replacement: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/replace_model_allowlists.sql",
+        previous,
+        replacement
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

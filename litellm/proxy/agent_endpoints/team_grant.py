@@ -5,7 +5,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Annotated, Final, TypeAlias
+from typing import Annotated, Final, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import AwareDatetime, BeforeValidator, StrictBool, StrictStr, TypeAdapter
@@ -27,11 +27,10 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError, get_team_object
 from litellm.proxy.mcp_server.ui_session_utils import clone_user_api_key_auth_with_team
 from litellm.proxy.utils import PrismaClient
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.agents import AgentResponse
 from litellm.types.proxy.agent_identity import AgentIdentityFailure
-
-if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 MEMBERSHIP_REQUIRED: Final = Refused("membership_required", "Select an active team you belong to.", "team_id")
 TEAM_CHANGED: Final = Refused("team_changed", "Team access changed. Check the team and review again.")
@@ -41,21 +40,6 @@ _MEMBERSHIP_UNAVAILABLE: Final = Refused("membership_unavailable", "Could not ve
 _ACCESS_UNAVAILABLE: Final = Refused("access_unavailable", "Could not verify access to this agent. Try again.")
 CallGuard: TypeAlias = Callable[[str, UserAPIKeyAuth], Awaitable[bool]]
 VIEWERS: Final = (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, LitellmUserRoles.INTERNAL_USER_VIEW_ONLY)
-
-
-_PERMISSION_TABLE: Final = '"LiteLLM_ObjectPermissionTable"'
-_LOCKED_TEAM: Final = (
-    "SELECT created_at, blocked, members_with_roles, access_group_ids, object_permission_id "
-    'FROM "LiteLLM_TeamTable" WHERE team_id = $1 FOR UPDATE'
-)
-_LOCKED_PERMISSION: Final = (
-    f"SELECT agents, agent_access_groups FROM {_PERMISSION_TABLE} WHERE object_permission_id = $1 FOR UPDATE"
-)
-_APPEND: Final = f"UPDATE {_PERMISSION_TABLE} SET agents = array_append(agents, $1) WHERE object_permission_id = $2"
-_INSERT: Final = f"INSERT INTO {_PERMISSION_TABLE} (object_permission_id, agents) VALUES ($1, ARRAY[$2]::text[])"
-_LINK: Final = (
-    'UPDATE "LiteLLM_TeamTable" SET object_permission_id = $1, updated_at = clock_timestamp() WHERE team_id = $2'
-)
 
 
 def _listed(value: object) -> object:
@@ -334,12 +318,14 @@ async def access_at_review(
     return None if _reaches(team_access, target, agent_id) else TEAM_CHANGED
 
 
-async def grant(tx: PrismaTransaction, team: TeamIdentity, author: str, agent_id: str) -> tuple[str, ...] | Refused:
+async def grant(
+    tx: transactions.QueryTransaction, team: TeamIdentity, author: str, agent_id: str
+) -> tuple[str, ...] | Refused:
     """Let ``team`` use the agent it has just created, and name the cache entries that no longer hold.
 
     It decides from rows it locks. A team that restricts no agents already reaches this one and is left as it is.
     """
-    row: Final = next(iter(await tx.query_raw(_LOCKED_TEAM, team.team_id)), None)
+    row: Final = next(iter(await database_rows.TeamRowsRepository(tx).lock_for_agent_grant(team.team_id)), None)
     if row is None:
         return TEAM_CHANGED
     locked: Final = _TEAM_ROW.validate_python(row)
@@ -347,7 +333,11 @@ async def grant(tx: PrismaTransaction, team: TeamIdentity, author: str, agent_id
     if locked.created_at != team.created_at or locked.blocked or author not in members:
         return TEAM_CHANGED
     linked: Final = locked.object_permission_id
-    found: Final = () if linked is None else await tx.query_raw(_LOCKED_PERMISSION, linked)
+    found: Final = (
+        ()
+        if linked is None
+        else await database_rows.ObjectPermissionRowsRepository(tx).lock_permission_for_agent_grant(linked)
+    )
     permission: Final = _PERMISSION_ROW.validate_python(found[0]) if found else _Permission()
     ruled: Final = permission.agents or permission.agent_access_groups or locked.access_group_ids
     if agent_id in permission.agents or not (ruled or agent_access_default_deny()):
@@ -355,8 +345,8 @@ async def grant(tx: PrismaTransaction, team: TeamIdentity, author: str, agent_id
     team_key: Final = f"team_id:{team.team_id}"
     if linked is None:
         created: Final = str(uuid.uuid4())
-        await tx.execute_raw(_INSERT, created, agent_id)
-        await tx.execute_raw(_LINK, created, team.team_id)
+        await database_rows.ObjectPermissionRowsRepository(tx).create_agent_grant(created, agent_id)
+        await database_rows.TeamRowsRepository(tx).link_agent_grant(created, team.team_id)
         return (team_key,)
-    await tx.execute_raw(_APPEND, agent_id, linked)
+    await database_rows.ObjectPermissionRowsRepository(tx).append_agent_grant(agent_id, linked)
     return (team_key, AuthObject.object_permission(linked).key)

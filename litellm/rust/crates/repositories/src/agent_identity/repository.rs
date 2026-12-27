@@ -90,4 +90,45 @@ impl AgentIdentityRepository {
             })
             .await
     }
+    pub async fn bind_agent_identity(
+        &self,
+        insert_values: &serde_json::value::RawValue,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_AgentIdentity"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::bind_agent_identity(db, insert_values, changes).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn deactivate_binding(
+        &self,
+        agent_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_AgentIdentity"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::deactivate_binding(db, agent_id, changes).await,
+                )
+            })
+            .await
+    }
 }

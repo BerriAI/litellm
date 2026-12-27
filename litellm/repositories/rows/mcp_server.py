@@ -98,3 +98,13 @@ class McpServerRowsRepository:
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.policy_fingerprint(key_hash, user_id, pinned_team_id, pinned_org_id)
         return rust_database.raw_rows(stored)
+
+    async def matching_identifiers(
+        self, identifiers: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_MCPServerTable]":
+        from prisma.models import LiteLLM_MCPServerTable
+
+        stored: Final = await self._repository.matching_identifiers(
+            list(identifiers), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_MCPServerTable.model_validate_json(row) for row in stored]

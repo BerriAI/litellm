@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamTable\" SET object_permission_id = $1, updated_at = clock_timestamp() WHERE team_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b04088821553970586778a1d1aec22f50a0ddef5ee60b42bbb05cfcce177129e"
+}

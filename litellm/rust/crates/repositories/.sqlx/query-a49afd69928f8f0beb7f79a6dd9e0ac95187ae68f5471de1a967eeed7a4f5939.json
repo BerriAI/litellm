@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH locked AS (SELECT \"access_group_id\" FROM \"LiteLLM_AccessGroupTable\" WHERE $1 = ANY(\"access_model_names\") ORDER BY \"access_group_id\" COLLATE \"C\" FOR UPDATE) UPDATE \"LiteLLM_AccessGroupTable\" SET \"access_model_names\" = array_remove(\"access_model_names\", $1) WHERE $1 = ANY(\"access_model_names\") AND \"access_group_id\" IN (SELECT \"access_group_id\" FROM locked) RETURNING jsonb_build_object('access_group_id', \"access_group_id\") AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a49afd69928f8f0beb7f79a6dd9e0ac95187ae68f5471de1a967eeed7a4f5939"
+}

@@ -3,24 +3,21 @@ from __future__ import annotations
 import asyncio
 import re
 from collections.abc import Awaitable, Callable
-from datetime import timedelta
-from typing import TYPE_CHECKING, Final, TypeVar
+from typing import Final, TypeVar
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.agent_endpoints.change_refusal import HistoryKeyUnavailable, Refused, UnreadableRevision
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import transactions
 from litellm.repositories.base_repository import is_unique_violation
-
-if TYPE_CHECKING:
-    from litellm.proxy.db.prisma_client import PrismaTransaction
 
 T = TypeVar("T")
 
 _LOCK_TIMEOUT_MS: Final = 3_000
 _STATEMENT_TIMEOUT_MS: Final = 10_000
-_MAX_WAIT: Final = timedelta(seconds=10)
-_TRANSACTION_TIMEOUT: Final = timedelta(seconds=15)
+_MAX_WAIT_MS: Final = 10_000
+_TRANSACTION_TIMEOUT_MS: Final = 15_000
 _DEADLINE_SECONDS: Final = 20
 # A waiting save holds a connection, and chat needs the rest of the pool.
 _SLOTS: Final = asyncio.Semaphore(4)
@@ -68,6 +65,8 @@ def _is_contention(error: Exception) -> bool:
 
 def _is_agent_key(error: Exception) -> bool:
     """Whether a duplicate key is an agent's name or ID. Prisma reports the columns and never the table."""
+    if isinstance(error, transactions.QueryFailure):
+        return error.constraint in {"LiteLLM_AgentsTable_pkey", "LiteLLM_AgentsTable_agent_name_key"}
     match getattr(error, "meta", None):
         case {"target": ["agent_id" | "agent_name"]}:
             return True
@@ -82,6 +81,8 @@ def is_outage(error: Exception) -> bool:
     state: Final = PrismaDBExceptionHandler.postgres_sqlstate(error)
     if state is not None:
         return state.startswith(_OUTAGE_STATES)
+    if isinstance(error, transactions.QueryFailure):
+        return error.unavailable or error.transaction_expired
     return (
         isinstance(error, asyncio.TimeoutError)
         or PrismaDBExceptionHandler.is_database_infrastructure_error(error)
@@ -90,14 +91,23 @@ def is_outage(error: Exception) -> bool:
     )
 
 
-async def transaction(client: PrismaClient, work: Callable[[PrismaTransaction], Awaitable[T | Refused]]) -> T | Refused:
+async def transaction(
+    client: PrismaClient, work: Callable[[transactions.QueryTransaction], Awaitable[T | Refused]]
+) -> T | Refused:
     """Run ``work`` on the primary. Nothing it wrote is kept when it returns a refusal or fails."""
     work_done: Final = asyncio.Event()
 
     async def run() -> T:
-        async with _SLOTS, client.writer_db.tx(max_wait=_MAX_WAIT, timeout=_TRANSACTION_TIMEOUT) as tx:
-            await tx.execute_raw(f"SET LOCAL lock_timeout = '{_LOCK_TIMEOUT_MS}ms'")
-            await tx.execute_raw(f"SET LOCAL statement_timeout = '{_STATEMENT_TIMEOUT_MS}ms'")
+        async with (
+            _SLOTS,
+            transactions.transaction(
+                client,
+                max_wait_ms=_MAX_WAIT_MS,
+                timeout_ms=_TRANSACTION_TIMEOUT_MS,
+                lock_timeout_ms=_LOCK_TIMEOUT_MS,
+                statement_timeout_ms=_STATEMENT_TIMEOUT_MS,
+            ) as tx,
+        ):
             result: Final = await work(tx)
             if isinstance(result, Refused):
                 raise _RollBack(result)

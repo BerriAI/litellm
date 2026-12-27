@@ -28,4 +28,20 @@ impl RetiredAgentRepository {
             })
             .await
     }
+    pub async fn retire_agent(&self, agent_id: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_RetiredAgent"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::retire_agent(db, agent_id).await,
+                )
+            })
+            .await
+    }
 }

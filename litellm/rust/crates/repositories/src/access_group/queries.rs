@@ -101,6 +101,56 @@ pub(super) async fn existing_groups(
     )
 }
 
+pub(super) async fn drop_model_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/access_group/queries/drop_model_name.sql", model_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn replace_model_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous: &str,
+    replacement: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/replace_model_name.sql",
+        previous,
+        replacement
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn add_model_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    previous: &str,
+    replacement: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/add_model_name.sql",
+        previous,
+        replacement
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn drop_agent(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/access_group/queries/drop_agent.sql", agent_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

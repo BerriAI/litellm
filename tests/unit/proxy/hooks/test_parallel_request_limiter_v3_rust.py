@@ -112,6 +112,8 @@ from tests._support.rust_parallel_request_limiter import (
     PROXY_MaxParallelRequestsHandler_v3 as _PROXY_MaxParallelRequestsHandler,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class TimeController:
     def __init__(self):

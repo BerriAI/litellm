@@ -129,6 +129,18 @@ pub(super) async fn project_model_spend(
     )
 }
 
+pub(super) async fn lock_project_allowlists(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/lock_project_allowlists.sql",
+        model_name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

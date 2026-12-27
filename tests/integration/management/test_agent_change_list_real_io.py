@@ -17,7 +17,7 @@ from litellm.proxy.agent_endpoints.change_refusal import Refused
 from litellm.proxy.agent_endpoints.change_requests import Actor, ListedAgentChange, ListQuery, page, read
 from litellm.proxy.utils import PrismaClient
 from tests.integration._support.agent_database import migrated_database
-from tests.integration._support.prisma_clients import connected_proxy_prisma
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _LATER: Final = itertools.count(1000)
 _EPOCH: Final = datetime(2026, 1, 2, 3, 4, 5, 678000, tzinfo=UTC)
@@ -180,7 +180,7 @@ async def test_the_pages_hold_every_change_the_caller_can_read_once_and_newest_f
         rows: Final = tuple(
             db.execute('SELECT id, resource_id, status, version, created_at FROM "LiteLLM_AgentRevision"').fetchall()
         )
-        async with connected_proxy_prisma(database) as client:
+        async with connected_proxy_database(database) as client:
             for actor in _ACTORS:
                 await _assert_actor(client, db, actor, rows)
 
@@ -193,7 +193,7 @@ async def test_a_row_names_its_agent_and_holds_no_configuration(database: str) -
         )
         _insert(db, "agent-a", "alice", _EPOCH)
         _insert(db, "gone", "alice", _EPOCH - timedelta(seconds=1), kind="proposal_create")
-    async with connected_proxy_prisma(database) as client:
+    async with connected_proxy_database(database) as client:
         found: Final = await page(client, _ADMIN, ListQuery())
     assert not isinstance(found, Refused)
     assert [(item.agent_name, item.created_at) for item in found.items] == [
@@ -224,7 +224,7 @@ def _encoded(value: object) -> str:
     ],
 )
 async def test_a_cursor_that_no_page_gave_is_refused(database: str, cursor: str) -> None:
-    async with connected_proxy_prisma(database) as client:
+    async with connected_proxy_database(database) as client:
         found: Final = await page(client, Actor("alice", admin=False), ListQuery(cursor=cursor))
     assert isinstance(found, Refused)
     assert (found.status, found.code, found.field) == (400, "invalid_field", "cursor")
@@ -233,7 +233,7 @@ async def test_a_cursor_that_no_page_gave_is_refused(database: str, cursor: str)
 @pytest.mark.parametrize("version", [-1, 2**31, "2", 1.5])
 async def test_a_version_cursor_outside_the_column_is_refused(database: str, version: object) -> None:
     query: Final = ListQuery(status="deployed", resource_id="agent-a", cursor=_encoded({"version": version}))
-    async with connected_proxy_prisma(database) as client:
+    async with connected_proxy_database(database) as client:
         found: Final = await page(client, _ADMIN, query)
     assert isinstance(found, Refused)
     assert (found.status, found.field) == (400, "cursor")
@@ -243,7 +243,7 @@ async def test_a_cursor_taken_from_an_admin_shows_a_member_nothing_more(database
     with psycopg.connect(database, autocommit=True) as db:
         for second in range(60):
             _insert(db, "agent-a", "bob", _EPOCH + timedelta(seconds=second))
-    async with connected_proxy_prisma(database) as client:
+    async with connected_proxy_database(database) as client:
         first: Final = await page(client, _ADMIN, ListQuery())
         assert not isinstance(first, Refused)
         again: Final = await page(client, Actor("alice", admin=False), ListQuery(cursor=first.next_cursor))

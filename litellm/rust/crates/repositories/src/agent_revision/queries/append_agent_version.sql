@@ -1,0 +1,1 @@
+INSERT INTO "LiteLLM_AgentRevision" (id, resource_id, kind, made_from, version, status, created_by, created_at, decided_by, decided_at, config, restored_from) VALUES ($1, $2, $3, $4, $5, 'deployed', $6, COALESCE($7::text::timestamptz, NOW()), $8, GREATEST(clock_timestamp(), $7::text::timestamptz), $9, $10)

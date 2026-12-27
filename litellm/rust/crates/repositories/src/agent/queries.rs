@@ -85,6 +85,121 @@ pub(super) async fn record_by_agent_name_with_object_permission_and_identity(
     .await?)
 }
 
+pub(super) async fn read_agent_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/read_agent_version.sql", agent_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_agent_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/lock_agent_version.sql", agent_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_agent_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/lock_agent_id.sql", agent_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn set_agent_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    version: i32,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/agent/queries/set_agent_version.sql", agent_id, version)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn stored_agent_versions(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/stored_agent_versions.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn agents_for_access_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    groups: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/agents_for_access_groups.sql", groups)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn current_version(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/current_version.sql", agent_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn create_agent(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent/queries/create_agent.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn edit_agent(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/agent/queries/edit_agent.sql",
+        agent_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_agent(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/agent/queries/delete_agent.sql", agent_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

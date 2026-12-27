@@ -179,4 +179,23 @@ impl ProjectRepository {
             })
             .await
     }
+    pub async fn lock_project_allowlists(
+        &self,
+        model_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_project_allowlists(db, model_name).await,
+                )
+            })
+            .await
+    }
 }

@@ -33,4 +33,23 @@ impl RetiredAgentIdentityRepository {
             })
             .await
     }
+    pub async fn remember_agent_identity(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_RetiredAgentIdentity"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remember_agent_identity(db, values).await,
+                )
+            })
+            .await
+    }
 }

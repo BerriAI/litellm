@@ -10,6 +10,8 @@ from litellm.proxy.management_helpers.access_group_model_sync import (
     sync_access_groups_for_renamed_model,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _INVALIDATE = "litellm.proxy.management_helpers.access_group_model_sync.invalidate_access_group_caches"
 
 

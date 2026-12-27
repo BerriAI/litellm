@@ -159,6 +159,18 @@ pub(super) async fn policy_fingerprint(
     .await?)
 }
 
+pub(super) async fn matching_identifiers(
+    executor: impl sqlx::PgExecutor<'_>,
+    identifiers: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/matching_identifiers.sql",
+        identifiers
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

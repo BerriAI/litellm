@@ -27,6 +27,8 @@ from litellm.types.router import AllowedModelRegion
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.parametrize("region", ("eu", "us", None))
 @pytest.mark.asyncio

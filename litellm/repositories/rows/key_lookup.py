@@ -312,3 +312,10 @@ class KeyLookupRowsRepository:
             user_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def lock_key_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_key_allowlists(model_name)
+        return rust_database.raw_rows(stored)
+
+    async def revoke_agent_keys(self, agent_id: str) -> int:
+        return await self._repository.revoke_agent_keys(agent_id)

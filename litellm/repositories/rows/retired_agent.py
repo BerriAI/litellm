@@ -20,3 +20,6 @@ class RetiredAgentRowsRepository:
             original_agent_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_RetiredAgent, stored)
+
+    async def retire_agent(self, agent_id: str) -> int:
+        return await self._repository.retire_agent(agent_id)

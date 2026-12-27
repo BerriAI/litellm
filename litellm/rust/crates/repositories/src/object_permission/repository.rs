@@ -186,4 +186,106 @@ impl ObjectPermissionRepository {
             })
             .await
     }
+    pub async fn lock_permission_for_agent_grant(
+        &self,
+        permission_id: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::lock_permission_for_agent_grant(db, permission_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn create_agent_grant(
+        &self,
+        permission_id: &str,
+        agent_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::create_agent_grant(db, permission_id, agent_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn append_agent_grant(
+        &self,
+        agent_id: &str,
+        permission_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::append_agent_grant(db, agent_id, permission_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn create_permissions(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_permissions(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn edit_permissions(
+        &self,
+        object_permission_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_ObjectPermissionTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::edit_permissions(db, object_permission_id, changes).await,
+                )
+            })
+            .await
+    }
 }
