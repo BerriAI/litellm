@@ -1,4 +1,10 @@
 {
+  "editForm": {
+    "changedElsewhere": "您编辑期间，其他人修改了此项。请检查后再次保存。",
+    "notStored": "服务器未保存此更改。",
+    "failed": "无法保存更改。",
+    "invalidJson": "请输入有效的 JSON 对象，或留空"
+  },
   "controlPlane": {
     "dashboardMode": "仪表板模式",
     "fleetMode": "集群",

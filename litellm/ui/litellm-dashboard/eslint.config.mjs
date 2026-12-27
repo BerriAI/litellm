@@ -258,6 +258,9 @@ const eslintConfig = [
     plugins: { i18next },
     rules: {
       "i18next/no-literal-string": ["error", noLiteralStringOptions],
+      "local/require-should-dirty": "error",
+      "local/no-form-write-in-effect": "error",
+      "local/no-form-value-mutation": "error",
       "no-restricted-syntax": ["error", rawFetchRestriction, toastLiteralRestriction],
     },
   },

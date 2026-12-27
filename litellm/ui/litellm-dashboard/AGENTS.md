@@ -41,3 +41,5 @@ This version has breaking changes — APIs, conventions, and file structure may 
 This block is written and re-added by `next dev` — verify at `node_modules/next/dist/server/lib/generate-agent-files.js`. Removing it from a diff only re-creates the uncommitted change; committing it with your work keeps the tree clean.
 
 <!-- END:nextjs-agent-rules -->
+
+A form that edits a stored record uses `useEditForm` from `src/lib/forms/useEditForm.ts`. Declare each field once with `kindsFor<UpdateRequest>()` in `src/lib/forms/editForm.ts`, and the form opens, validates, and saves from that list, sending only the fields the person changed. Pass `save` a function that returns the record as the server now has it. Cover the field list with `checkEditForm` from `tests/forms/checkEditForm.ts`. When no field kind fits, pass a two-way Zod codec to `using`

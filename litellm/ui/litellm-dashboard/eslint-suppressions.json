@@ -13,6 +13,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/require-should-dirty": {
+      "count": 2
+    },
     "max-lines": {
       "count": 1
     },
@@ -51,6 +54,12 @@
     "local/no-complex-jsx-arrow": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 2
+    },
     "react-hooks/immutability": {
       "count": 1
     }
@@ -70,6 +79,36 @@
   },
   "src/app/(dashboard)/agents/_components/dynamic_agent_form_fields.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    }
+  },
+  "src/app/(dashboard)/apps/_components/AppDefinitionSetting.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/apps/_components/AppOrganizationBudgetDialog.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/apps/_components/AppSettingsForm.tsx": {
+    "local/require-should-dirty": {
+      "count": 3
+    }
+  },
+  "src/app/(dashboard)/apps/_components/CustomerMemberApps.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/apps/_components/InternalAccess.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/budgets/_components/EditBudgetModal.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -93,6 +132,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
@@ -100,11 +142,19 @@
   "src/app/(dashboard)/caching/_components/coordination_redis_settings/index.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 1
     }
   },
   "src/app/(dashboard)/caching/_components/response_time_indicator.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    }
+  },
+  "src/app/(dashboard)/cost-optimization/_components/ShadowEvalStartForm.tsx": {
+    "local/require-should-dirty": {
+      "count": 11
     }
   },
   "src/app/(dashboard)/cost-tracking/_components/add_margin_form.tsx": {
@@ -170,6 +220,11 @@
       "count": 2
     }
   },
+  "src/app/(dashboard)/customers/_components/customer-hierarchy-edit/useHierarchySettingsForm.ts": {
+    "local/require-should-dirty": {
+      "count": 1
+    }
+  },
   "src/app/(dashboard)/guardrails-monitor/_components/EvaluationSettingsModal.tsx": {
     "react-hooks/set-state-in-effect": {
       "count": 1
@@ -183,6 +238,11 @@
   "src/app/(dashboard)/guardrails-monitor/_components/GuardrailsOverview.tsx": {
     "no-nested-ternary": {
       "count": 5
+    }
+  },
+  "src/app/(dashboard)/guardrails/_components/GuardrailFormField.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
     }
   },
   "src/app/(dashboard)/guardrails/_components/GuardrailTestPlayground.tsx": {
@@ -212,6 +272,12 @@
   "src/app/(dashboard)/guardrails/_components/add_guardrail_form.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 2
     },
     "max-lines": {
       "count": 1
@@ -244,6 +310,12 @@
     }
   },
   "src/app/(dashboard)/guardrails/_components/custom_code/CustomCodeModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
+    },
     "no-nested-ternary": {
       "count": 5
     },
@@ -276,6 +348,9 @@
       "count": 1
     },
     "local/no-complex-jsx-arrow": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
       "count": 1
     },
     "max-params": {
@@ -477,6 +552,12 @@
     }
   },
   "src/app/(dashboard)/mcp-servers/_components/CreateMCPServer.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 5
+    },
+    "local/require-should-dirty": {
+      "count": 1
+    },
     "max-lines": {
       "count": 1
     },
@@ -489,12 +570,23 @@
       "count": 2
     }
   },
+  "src/app/(dashboard)/mcp-servers/_components/MCPPermissionManagement.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 12
+    }
+  },
   "src/app/(dashboard)/mcp-servers/_components/MCPSubmissionsTab.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
   },
   "src/app/(dashboard)/mcp-servers/_components/MCPToolsetsTab.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
@@ -527,6 +619,11 @@
   "src/app/(dashboard)/mcp-servers/_components/index.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    }
+  },
+  "src/app/(dashboard)/mcp-servers/_components/mcpFormStore.ts": {
+    "local/require-should-dirty": {
+      "count": 2
     }
   },
   "src/app/(dashboard)/mcp-servers/_components/mcp_connect.tsx": {
@@ -565,6 +662,12 @@
   },
   "src/app/(dashboard)/mcp-servers/_components/mcp_server_edit.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 4
+    },
+    "local/require-should-dirty": {
       "count": 1
     },
     "max-lines": {
@@ -608,9 +711,32 @@
       "count": 1
     }
   },
+  "src/app/(dashboard)/memory/_components/MemoryEditModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/models-and-endpoints/components/AccessGroupBudgetModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
   "src/app/(dashboard)/models-and-endpoints/components/ModelRetrySettingsTab.tsx": {
     "no-nested-ternary": {
       "count": 1
+    }
+  },
+  "src/app/(dashboard)/models-and-endpoints/panels/AddModelPanel.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 2
+    }
+  },
+  "src/app/(dashboard)/models-and-endpoints/panels/ModelRetrySettingsPanel.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
     }
   },
   "src/app/(dashboard)/playground/components/chat_ui/AdditionalModelSettings.tsx": {
@@ -797,6 +923,12 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 1
+    },
     "react-hooks/immutability": {
       "count": 2
     },
@@ -860,6 +992,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "max-lines": {
       "count": 1
     },
@@ -908,12 +1043,18 @@
     }
   },
   "src/app/(dashboard)/projects/_components/ProjectModals/ProjectBaseForm.tsx": {
+    "local/require-should-dirty": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 2
     }
   },
   "src/app/(dashboard)/prompts/_components/add_prompt_form.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
       "count": 1
     }
   },
@@ -997,6 +1138,12 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 3
+    },
     "no-nested-ternary": {
       "count": 1
     }
@@ -1022,6 +1169,9 @@
   "src/app/(dashboard)/skills/_components/add_plugin_form.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
     }
   },
   "src/app/(dashboard)/tag-management/_components/index.tsx": {
@@ -1046,6 +1196,9 @@
     }
   },
   "src/app/(dashboard)/ui-theme/UIThemeSettings.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "no-restricted-syntax": {
       "count": 3
     },
@@ -1055,6 +1208,11 @@
   },
   "src/app/(dashboard)/usage/_components/components/EndpointUsage/components/EndpointUsageTable.tsx": {
     "no-nested-ternary": {
+      "count": 1
+    }
+  },
+  "src/app/(dashboard)/usage/_components/components/SubscriptionCost/SubscriptionFeeModal.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1076,6 +1234,12 @@
   "src/app/(dashboard)/users/_components/user_edit_view.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
     },
     "react-hooks/set-state-in-effect": {
       "count": 1
@@ -1110,6 +1274,9 @@
   },
   "src/app/(dashboard)/vector-stores/_components/vector_store_info.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
       "count": 1
     },
     "react-hooks/set-state-in-effect": {
@@ -1152,18 +1319,51 @@
     }
   },
   "src/components/AIHub/UsefulLinksManagement.tsx": {
+    "local/require-should-dirty": {
+      "count": 6
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
   },
+  "src/components/AIHub/forms/MakeAgentPublicForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 4
+    }
+  },
   "src/components/AIHub/forms/MakeMCPPublicForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 4
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
   },
   "src/components/AIHub/forms/MakeModelPublicForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 4
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
+    }
+  },
+  "src/components/CloudZeroCostTracking/CloudZeroCreateModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/CloudZeroCostTracking/CloudZeroUpdateModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 2
     }
   },
   "src/components/CreateUserButton.tsx": {
@@ -1178,6 +1378,11 @@
   },
   "src/components/GuardrailsMonitor/LogViewer.tsx": {
     "no-nested-ternary": {
+      "count": 1
+    }
+  },
+  "src/components/ModelInfoEditForm.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1196,16 +1401,39 @@
       "count": 1
     }
   },
+  "src/components/SSOModals.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/Settings/AdminSettings/CyberArk/EditCyberArkModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/Settings/AdminSettings/HashicorpVault/EditHashicorpVaultModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
   "src/components/Settings/AdminSettings/HashicorpVault/HashicorpVault.tsx": {
     "no-nested-ternary": {
       "count": 1
     }
   },
   "src/components/Settings/AdminSettings/MCPSemanticFilterSettings/MCPSemanticFilterSettings.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "no-nested-ternary": {
       "count": 1
     },
     "react-hooks/set-state-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/Settings/AdminSettings/MCPToolSearchSettings/MCPToolSearchSettings.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1219,12 +1447,20 @@
       "count": 1
     }
   },
+  "src/components/Settings/AdminSettings/UISettings/PageVisibilitySettings.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
   "src/components/Settings/AdminSettings/UISettings/UISettings.tsx": {
     "no-nested-ternary": {
       "count": 1
     }
   },
   "src/components/Settings/RouterSettings/Fallbacks/AddFallbacks.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
@@ -1239,6 +1475,11 @@
       "count": 2
     }
   },
+  "src/components/TeamSSOSettings.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
   "src/components/Teams.test.tsx": {
     "max-nested-callbacks": {
       "count": 4
@@ -1246,6 +1487,9 @@
   },
   "src/components/Teams.tsx": {
     "local/no-complex-jsx-arrow": {
+      "count": 3
+    },
+    "local/require-should-dirty": {
       "count": 3
     },
     "max-lines": {
@@ -1261,6 +1505,11 @@
   "src/components/TeamsPage/teamTableColumns.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    }
+  },
+  "src/components/UIAccessControlForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 3
     }
   },
   "src/components/UsagePage/utils/value_formatters.tsx": {
@@ -1282,6 +1531,9 @@
     }
   },
   "src/components/add_model/AddModelForm.tsx": {
+    "local/require-should-dirty": {
+      "count": 3
+    },
     "no-nested-ternary": {
       "count": 1
     }
@@ -1296,8 +1548,16 @@
       "count": 1
     }
   },
+  "src/components/add_model/SwitchyardRouterForm.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
   "src/components/add_model/add_auto_router_tab.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1329,6 +1589,12 @@
   "src/components/add_model/conditional_public_model_name.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 2
     }
   },
   "src/components/add_model/handle_add_auto_router_submit.tsx": {
@@ -1345,6 +1611,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/require-should-dirty": {
+      "count": 7
+    },
     "no-nested-ternary": {
       "count": 1
     }
@@ -1360,6 +1629,12 @@
   "src/components/add_model/provider_specific_fields.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
     },
     "no-nested-ternary": {
       "count": 3
@@ -1389,6 +1664,9 @@
   "src/components/alerting/dynamic_form.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 3
     }
   },
   "src/components/bulk_create_users_button.tsx": {
@@ -1432,6 +1710,14 @@
       "count": 1
     }
   },
+  "src/components/claude_code_plugins/MakeSkillPublicForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 4
+    }
+  },
   "src/components/claude_code_plugins/skill_detail.tsx": {
     "local/filename-pascal-case": {
       "count": 1
@@ -1439,6 +1725,12 @@
   },
   "src/components/cloudzero_export_modal.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
       "count": 1
     },
     "no-restricted-syntax": {
@@ -1455,6 +1747,11 @@
   },
   "src/components/common_components/Filters/FilterInput.tsx": {
     "react-hooks/set-state-in-effect": {
+      "count": 1
+    }
+  },
+  "src/components/common_components/MetadataKeyValueFields.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1475,6 +1772,9 @@
   },
   "src/components/common_components/check_openapi_schema.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1499,6 +1799,9 @@
   "src/components/common_components/user_search_modal.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 4
     }
   },
   "src/components/constants.tsx": {
@@ -1513,12 +1816,18 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/immutability": {
       "count": 1
     }
   },
   "src/components/email_events/email_event_settings.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    },
+    "local/no-form-write-in-effect": {
       "count": 1
     },
     "react-hooks/immutability": {
@@ -1624,9 +1933,15 @@
   "src/components/mcp_server_management/MCPToolPermissions.tsx": {
     "local/no-complex-jsx-arrow": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 1
     }
   },
   "src/components/mcp_tools/MCPToolArgumentsForm.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "no-nested-ternary": {
       "count": 1
     }
@@ -1641,8 +1956,18 @@
       "count": 1
     }
   },
+  "src/components/model_add/CredentialModal.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    }
+  },
   "src/components/model_add/reuse_credentials.tsx": {
     "local/filename-pascal-case": {
+      "count": 1
+    }
+  },
+  "src/components/model_dashboard/ModelSettingsModal/ModelSettingsModal.tsx": {
+    "local/no-form-write-in-effect": {
       "count": 1
     }
   },
@@ -1702,9 +2027,20 @@
       "count": 1
     }
   },
+  "src/components/organisms/RegenerateKeyModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    }
+  },
   "src/components/organisms/create_key_button.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 13
+    },
+    "local/require-should-dirty": {
+      "count": 12
     },
     "max-lines": {
       "count": 1
@@ -1783,8 +2119,22 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 2
+    },
     "prefer-const": {
       "count": 1
+    }
+  },
+  "src/components/routing_groups/RoutingGroupModal.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
+    "local/require-should-dirty": {
+      "count": 2
     }
   },
   "src/components/routing_groups/index.tsx": {
@@ -1803,6 +2153,12 @@
   "src/components/settings.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 2
+    },
+    "local/require-should-dirty": {
+      "count": 2
     },
     "no-nested-ternary": {
       "count": 1
@@ -1912,11 +2268,17 @@
     }
   },
   "src/components/team/EditMembership.tsx": {
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "no-nested-ternary": {
       "count": 1
     }
   },
   "src/components/team/TeamInfo.tsx": {
+    "local/require-should-dirty": {
+      "count": 2
+    },
     "max-lines": {
       "count": 1
     },
@@ -1941,6 +2303,9 @@
     "local/filename-pascal-case": {
       "count": 1
     },
+    "local/no-form-write-in-effect": {
+      "count": 1
+    },
     "react-hooks/set-state-in-effect": {
       "count": 1
     }
@@ -1955,9 +2320,17 @@
       "count": 1
     }
   },
+  "src/components/templates/keyEditFormValues.ts": {
+    "local/require-should-dirty": {
+      "count": 1
+    }
+  },
   "src/components/templates/key_edit_view.tsx": {
     "local/filename-pascal-case": {
       "count": 1
+    },
+    "local/no-form-write-in-effect": {
+      "count": 3
     },
     "max-lines": {
       "count": 1
