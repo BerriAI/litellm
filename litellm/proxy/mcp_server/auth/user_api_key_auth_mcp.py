@@ -2849,8 +2849,9 @@ class MCPRequestHandler:
                     "team_metadata": source.team_metadata,
                 }
             )
+            member: Final = mcp_grant_view(auth)
             try:
-                team_auth_context: Final = await MCPRequestHandler._personal_key_team_auth_context(auth, source)
+                team_auth_context: Final = await MCPRequestHandler._personal_key_team_auth_context(member, source)
             except Exception as e:  # noqa: BLE001  # keep the selected team's attribution on follow-up read failures
                 verbose_logger.warning("MCP billing context lookup failed for team %r: %s", source.team_id, e)
                 return auth.model_copy(update=source_auth_update)
@@ -2860,14 +2861,14 @@ class MCPRequestHandler:
             from litellm.proxy.auth.team_grants import team_grant_auth_update, team_grant_billing_auth_update
 
             try:
-                billed_update: Final = await team_grant_billing_auth_update(auth, team_object, team_membership)
+                billed_update: Final = await team_grant_billing_auth_update(member, team_object, team_membership)
             except Exception as e:  # noqa: BLE001  # retain team controls when organization attribution fails
                 verbose_logger.warning("MCP billing controls lookup failed for team %r: %s", team_object.team_id, e)
                 return auth.model_copy(
                     update=team_grant_auth_update(
                         team_object,
                         team_membership,
-                        auth.user_id,
+                        member.user_id,
                         key_org_id=auth.org_id,
                     )
                 )
@@ -4977,7 +4978,7 @@ class MCPRequestHandler:
             reached_without_the_grant: Final = (
                 not team_servers
                 or server_id in team_servers
-                or await MCPRequestHandler._reachable_without_a_grant(server_id, user_api_key_auth)
+                or server_id in await global_mcp_server_manager.operator_open_server_ids(caller_auth)
             )
             return _intersect_tool_ceiling(allowed_tools, None if reached_without_the_grant else user_tools)
         cap: Final = None if user_tools is None else tuple(frozenset(team_tools) | frozenset(user_tools))

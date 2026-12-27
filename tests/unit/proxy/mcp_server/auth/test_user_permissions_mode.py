@@ -9,6 +9,7 @@ from types import MappingProxyType, SimpleNamespace
 from typing import Final, TypeAlias
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
 from starlette.requests import Request
 
@@ -648,6 +649,23 @@ async def test_an_agent_caller_grant_does_not_narrow_an_open_server(world: World
 
 
 @pytest.mark.parametrize(
+    ("submitter", "expected"),
+    [pytest.param("owner", {"t1"}, id="agent-owners"), pytest.param("alice", ALL, id="callers-own")],
+)
+async def test_whose_submission_lifts_the_agent_callers_tool_list(
+    world: World, submitter: str, expected: frozenset[str]
+) -> None:
+    _agent_allows(world, SERVERS)
+    world.team_row(mcp_servers=["b"])
+    world.user("alice", "servers")
+    world.permission("perm-alice", mcp_tool_permissions={"a": ["t1"]})
+    _submitted({submitter: "a"})
+    auth: Final = _agent_key("team", user_id="owner", object_permission=None, object_permission_id=None)
+
+    assert await _tools("a", auth) == expected
+
+
+@pytest.mark.parametrize(
     ("team", "tools"),
     [
         pytest.param("blocked", True, id="blocked-team"),
@@ -976,6 +994,60 @@ async def test_personal_key_bills_the_first_team_that_allows_the_call(
 
     assert charged.team_id == billed
     assert await MCPRequestHandler.personal_key_attributing_source(_key(), "c", "t1") is None
+
+
+def _owner_as_team_member(world: World, *, spend: float, organization_id: str | None = None) -> None:
+    world.monkeypatch.setattr(litellm, "personal_key_model_access_from_teams", True)
+    world.permission("perm-team", mcp_servers=["a"])
+    world.raw_team(
+        "team",
+        object_permission_id="perm-team",
+        organization_id=organization_id,
+        members_with_roles=[{"user_id": "alice", "role": "user"}],
+    )
+    world.user("alice", "nogrant", teams=["team"])
+    world.user("bob", "nogrant")
+    world.stores.team_membership.rows[("alice", "team")] = {
+        "user_id": "alice",
+        "team_id": "team",
+        "spend": spend,
+        "litellm_budget_table": {"max_budget": 5.0, "rpm_limit": 7, "tpm_limit": 700},
+    }
+    world.fresh()
+
+
+@pytest.mark.parametrize("organization_id", [None, "unreadable-org"], ids=["no-org", "unreadable-org"])
+@pytest.mark.parametrize("named", [None, "bob"], ids=["no-header", "names-a-non-member"])
+async def test_the_call_carries_the_owners_team_membership(
+    world: World, named: str | None, organization_id: str | None
+) -> None:
+    _owner_as_team_member(world, spend=3.0, organization_id=organization_id)
+    world.stores.organization.rows["unreadable-org"] = httpx.ConnectError("down")
+    auth: Final = _key() if named is None else _named(_key(), named)
+
+    charged: Final = await MCPRequestHandler.billing_auth_for_tool_call(
+        auth,
+        "t1",
+        scoped_server=global_mcp_server_manager.registry["a"],
+        native_tool_name="t1",
+        allowed_mcp_servers=[],
+    )
+
+    assert charged.team_id == "team"
+    assert charged.user_id == (named or "alice")
+    assert charged.team_member is not None
+    assert charged.team_member.user_id == "alice"
+    assert (charged.team_member_spend, charged.team_member_rpm_limit, charged.team_member_tpm_limit) == (3.0, 7, 700)
+
+
+@pytest.mark.parametrize("named", [None, "bob"], ids=["no-header", "names-a-non-member"])
+@pytest.mark.parametrize(("spend", "expected"), [(3.0, {"a"}), (6.0, set())], ids=["within", "over"])
+async def test_the_owners_team_member_budget_holds(
+    world: World, named: str | None, spend: float, expected: set[str]
+) -> None:
+    _owner_as_team_member(world, spend=spend)
+
+    assert await _servers(_key() if named is None else _named(_key(), named)) == expected
 
 
 @pytest.mark.parametrize(
@@ -1483,16 +1555,18 @@ async def test_whose_teams_a_personal_key_inherits_when_a_header_names_a_user(wo
     assert await _servers(auth) == ({"a", "x"} if mode in _OWN else {"b"})
 
 
-@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
-async def test_whose_submissions_a_header_named_caller_reaches(world: World, mode: str | None) -> None:
-    submissions: Final = {"alice": "b", "bob": "c"}
-
+def _submitted(servers_by_user: Mapping[str, str]) -> None:
     async def find_servers(*, where: Mapping[str, object], **_: object) -> list[SimpleNamespace]:
-        server_id: Final = submissions.get(str(where.get("submitted_by")))
+        server_id: Final = servers_by_user.get(str(where.get("submitted_by")))
         return [] if server_id is None else [SimpleNamespace(server_id=server_id)]
 
     for client in (proxy_server.prisma_client.db, proxy_server.prisma_client.writer_db):
         client.litellm_mcpservertable.find_many = AsyncMock(side_effect=find_servers)
+
+
+@pytest.mark.parametrize("mode", _HEADER_MODES, ids=["additive", "unset", "restrictive"])
+async def test_whose_submissions_a_header_named_caller_reaches(world: World, mode: str | None) -> None:
+    _submitted({"alice": "b", "bob": "c"})
     world.user("alice", "nogrant")
     world.user("bob", "nogrant")
     world.mode(mode)

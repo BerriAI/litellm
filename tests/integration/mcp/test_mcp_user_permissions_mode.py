@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 import pytest
 import yaml
@@ -275,7 +275,7 @@ def _called(world: _Headered, key: str, named: str, entry: str) -> frozenset[str
     return frozenset(reached)
 
 
-Table = Mapping[str, tuple[frozenset[str], frozenset[str]]]
+Table: TypeAlias = Mapping[str, tuple[frozenset[str], frozenset[str]]]
 _OWNERS: Final = frozenset({"team_owner", "team_other", "owner_only"})
 
 
