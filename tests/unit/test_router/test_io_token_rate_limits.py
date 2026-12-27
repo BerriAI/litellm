@@ -3254,7 +3254,7 @@ def _pair_too_tight_for_the_image(routing: Mapping[str, object]) -> Router:
 
 
 async def _answer_and_image_fetches(
-    router: Router, first_answer: httpx.Response | Exception
+    router: Router, first_answer: httpx.Response | Exception, request_settings: Mapping[str, object]
 ) -> tuple[object, int]:
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
     image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
@@ -3263,7 +3263,7 @@ async def _answer_and_image_fetches(
         image: Final = mock.get(url).mock(
             side_effect=[first_answer, httpx.Response(200, content=image_bytes), httpx.Response(200, content=image_bytes)]
         )
-        answer: Final = await router.acompletion(model="pair", messages=messages)
+        answer: Final = await router.acompletion(model="pair", messages=messages, **request_settings)
     return answer.choices[0].message.content, image.call_count
 
 
@@ -3278,29 +3278,52 @@ async def _answer_and_image_fetches(
     ],
     ids=["503", "page-that-is-not-an-image", "dropped", "timed-out"],
 )
-async def test_a_request_too_big_for_its_picked_deployment_goes_to_one_in_its_group_it_fits(
+async def test_the_itpm_check_counts_an_image_from_the_download_its_pick_made(
     first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
 
-    served: Final = await _answer_and_image_fetches(_pair_too_tight_for_the_image({}), first_answer)
+    served: Final = await _answer_and_image_fetches(_pair_too_tight_for_the_image({}), first_answer, {})
 
-    assert served == ("roomy", 2)
+    assert served == ("tight", 1)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "routing_strategy",
-    ["cost-based-routing", "usage-based-routing-v2", "latency-based-routing"],
+    "routing",
+    [
+        {"routing_strategy": "cost-based-routing"},
+        {"routing_strategy": "usage-based-routing-v2"},
+        {"routing_strategy": "latency-based-routing"},
+        {"enable_pre_call_checks": True},
+    ],
+    ids=["cost-based", "usage-based-v2", "latency-based", "pre-call-checks"],
 )
-async def test_a_token_counting_routing_strategy_sends_an_image_too_big_for_one_deployment_to_another(
-    routing_strategy: str, monkeypatch: pytest.MonkeyPatch
+async def test_a_pick_that_sizes_an_image_again_sends_one_too_big_for_its_deployment_to_another(
+    routing: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
 
     content, _fetches = await _answer_and_image_fetches(
-        _pair_too_tight_for_the_image({"routing_strategy": routing_strategy}), httpx.Response(503, text="busy")
+        _pair_too_tight_for_the_image(routing), httpx.Response(503, text="busy"), {}
     )
+
+    assert content == "roomy"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("router_settings", "request_settings"),
+    [({"max_fallbacks": 0}, {}), ({}, {"disable_fallbacks": True}), ({}, {"max_fallbacks": 0})],
+    ids=["router-allows-no-fallback", "request-disables-fallbacks", "request-allows-no-fallback"],
+)
+async def test_a_request_too_big_for_its_deployment_goes_to_another_of_its_group_with_fallbacks_off(
+    router_settings: Mapping[str, object], request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    router: Final = _pair_too_tight_for_the_image({"routing_strategy": "cost-based-routing", **router_settings})
+
+    content, _fetches = await _answer_and_image_fetches(router, httpx.Response(503, text="busy"), request_settings)
 
     assert content == "roomy"
 

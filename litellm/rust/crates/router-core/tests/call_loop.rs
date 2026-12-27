@@ -2402,6 +2402,71 @@ async fn a_request_over_one_deployments_itpm_goes_to_another_deployment_of_its_g
     assert_ne!(selected[0], selected[1]);
 }
 
+fn primary_pair_and_backup() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "a2"}},
+            {"model_name": "backup", "litellm_params": {"model": "anthropic/c"}, "model_info": {"id": "b1"}},
+        ],
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::fallbacks_disabled(
+    RouterRequest { disable_fallbacks: true, ..request() },
+    json!({"fallbacks": [{"primary": ["backup"]}]})
+)]
+#[case::no_fallback_allowed(request(), json!({"max_fallbacks": 0, "fallbacks": [{"primary": ["backup"]}]}))]
+#[case::no_fallback_allowed_for_the_request(
+    RouterRequest { max_fallbacks: Some(0), ..request() },
+    json!({"fallbacks": [{"primary": ["backup"]}]})
+)]
+#[tokio::test]
+async fn a_request_over_one_deployments_itpm_re_picks_its_group_with_fallbacks_off(
+    #[case] call: RouterRequest,
+    #[case] dynamic: serde_json::Value,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm()],
+    ));
+    let router = router(primary_pair_and_backup(), dynamic, host.clone());
+    let response = router.call(Op::from("acompletion"), call).await.unwrap();
+    let selected = host.selected();
+    assert_eq!(response.model_group, "primary");
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0], selected[1]);
+}
+
+#[rstest]
+#[case::over_itpm(over_the_picked_deployments_itpm())]
+#[case::plain_rate_limit(plain_rate_limit())]
+#[tokio::test]
+async fn a_refusal_with_fallbacks_disabled_never_reaches_a_fallback(#[case] first: AttemptError) {
+    let host = Arc::new(ScriptedHost::failing("primary", vec![first.clone(), first]));
+    let router = router(
+        primary_pair_and_backup(),
+        json!({"fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                disable_fallbacks: true,
+                ..request()
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.status == Some(429)),
+        "{refused:?}"
+    );
+    assert!(!host.selected().iter().any(|id| id == "b1"));
+}
+
 #[tokio::test]
 async fn a_request_over_every_deployments_itpm_raises_the_refusal() {
     let host = Arc::new(ScriptedHost::failing(

@@ -59,6 +59,8 @@ from litellm.litellm_core_utils.token_counter import (
     get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
+    begin_image_pick,
+    end_image_pick,
     image_download_failures_shared,
     image_urls_sized_once_per_call,
     inline_pdf_token_delta,
@@ -4654,6 +4656,28 @@ def test_a_failed_image_download_is_not_shared_with_a_later_batch_of_the_same_ca
             later_batch: Final = (get_image_dimensions(url), get_image_dimensions(url))
 
     assert later_batch == ((512, 384), (512, 384))
+    assert downloads.urls == [url, url]
+
+
+def test_a_pick_and_its_attempt_share_a_failed_image_download_and_the_next_pick_downloads_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    downloads: Final = _ImageDownloads(httpx.ReadTimeout("too slow"), _png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        begin_image_pick()
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        with image_download_failures_shared(), pytest.raises(ValueError, match="Could not fetch the image URL"):
+            get_image_dimensions(url)
+        end_image_pick()
+        begin_image_pick()
+        with image_download_failures_shared():
+            next_pick: Final = get_image_dimensions(url)
+
+    assert next_pick == (512, 384)
     assert downloads.urls == [url, url]
 
 

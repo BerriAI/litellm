@@ -850,6 +850,13 @@ def _reserves_output_tokens(request: _IoTokenRateLimitRequest | None) -> bool:
     return request is None or request.produces_output_tokens
 
 
+def _attempt_input_tokens(
+    request_kwargs: Mapping[str, object] | None, deployment: Mapping[str, object], model: str
+) -> int:
+    with image_download_failures_shared():
+        return _estimate_input_tokens(request_kwargs, deployment, model=model)
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 def io_token_pre_call_check(
     usage: RouterUsage,
@@ -863,7 +870,7 @@ def io_token_pre_call_check(
 
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _estimate_input_tokens(request_kwargs, deployment, model=_model)
+    estimated_input: Final = _attempt_input_tokens(request_kwargs, deployment, _model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -934,7 +941,7 @@ async def async_io_token_pre_call_check(
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_estimate_input_tokens)(request_kwargs, deployment, model=_model)
+    estimated_input: Final = await offload_token_count(_attempt_input_tokens)(request_kwargs, deployment, _model)
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )

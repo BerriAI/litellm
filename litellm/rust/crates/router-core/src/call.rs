@@ -642,7 +642,13 @@ impl<H: RouterHost> Call<'_, H> {
         });
         let (snapshot, request, at) = (level.snapshot, level.request, level.at);
         self.level_failed(&level, &error, false);
+        let over_this_deployment = error
+            .attempt()
+            .is_some_and(|failure| failure.is_a("RequestOverDeploymentItpmError"));
         if self.raises_without_fallback(snapshot, request, &error) {
+            if over_this_deployment {
+                return self.same_group_hop(level, error, routed, failed_id).await;
+            }
             return Err(error);
         }
         // `async_function_with_fallbacks_common_utils` lists the group's deployments
@@ -696,7 +702,10 @@ impl<H: RouterHost> Call<'_, H> {
                 _ => Arc::from([]),
             };
             level.target.failover_excluded = excluded;
-            match self.run_fallbacks(&mut level, vec![failover]).await {
+            match self
+                .run_fallbacks(&mut level, vec![failover], over_this_deployment)
+                .await
+            {
                 Ok(response) => return Ok(response),
                 Err(Some(raised))
                     if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
@@ -724,7 +733,7 @@ impl<H: RouterHost> Call<'_, H> {
             });
             return Err(error);
         };
-        let last_hop_error = match self.run_fallbacks(&mut level, targets).await {
+        let last_hop_error = match self.run_fallbacks(&mut level, targets, false).await {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
                 return Err(raised);
@@ -833,13 +842,15 @@ impl<H: RouterHost> Call<'_, H> {
         checked.iter().filter(|d| ids.contains(&d.id)).count() < ids.len()
     }
 
-    /// `run_async_fallback` over one chain: the depth is checked once on entry, then every
+    /// `run_async_fallback` over one chain: the depth is checked once on entry, unless the chain
+    /// is a request over one deployment's itpm re-picking its own group (`uncounted`), then every
     /// target tried counts one more. When the chain served nothing, the error its last hop
     /// raised (`error_from_fallbacks`), or `None` when no hop ran.
     fn run_fallbacks<'a>(
         &'a self,
         level: &'a mut Level<'_>,
         targets: Vec<Next>,
+        uncounted: bool,
     ) -> BoxFuture<'a, Result<RouterResponse<H::Response>, Option<Error>>> {
         Box::pin(async move {
             let (snapshot, op, request, at) = (level.snapshot, level.op, level.request, level.at);
@@ -847,7 +858,7 @@ impl<H: RouterHost> Call<'_, H> {
             let max_fallbacks = request
                 .max_fallbacks
                 .unwrap_or(snapshot.settings.max_fallbacks);
-            if at.depth >= max_fallbacks {
+            if at.depth >= max_fallbacks && !uncounted {
                 return Err(None);
             }
             let failed = Tried::Target(FallbackTarget::Name(
@@ -1045,6 +1056,38 @@ impl<H: RouterHost> Call<'_, H> {
             }
             Err(last_hop_error)
         })
+    }
+
+    /// The hop a request alone over the picked deployment's itpm takes when its fallbacks are
+    /// off: its own group re-picked without the deployments that refused it, and the refusal
+    /// raised once none is left, since that hop sends it to no other model.
+    async fn same_group_hop(
+        &self,
+        mut level: Level<'_>,
+        error: Error,
+        routed: Option<String>,
+        failed_id: Option<String>,
+    ) -> Result<RouterResponse<H::Response>, Error> {
+        level.target.routed = routed;
+        level.target.failover_excluded =
+            failed_in_order_levels(&level, level.target.routed.as_deref());
+        let failover = match self
+            .weighted_failover(&level, &error, failed_id.as_deref())
+            .await
+        {
+            Ok(Some(failover)) => failover,
+            Ok(None) => return Err(error),
+            Err(raised) => {
+                self.level_failed(&level, &raised, true);
+                return Err(raised);
+            }
+        };
+        if let Next::Failover(_, excluded) = &failover {
+            level.target.failover_excluded = excluded.clone();
+        }
+        self.run_fallbacks(&mut level, vec![failover], true)
+            .await
+            .map_err(|raised| raised.unwrap_or(error))
     }
 
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the
