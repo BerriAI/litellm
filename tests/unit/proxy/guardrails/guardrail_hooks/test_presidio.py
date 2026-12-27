@@ -5,7 +5,6 @@ Tests PII detection and masking for different message formats
 
 import asyncio
 import copy
-import datetime
 import json
 import os
 import re
@@ -13,6 +12,7 @@ import tracemalloc
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime
 from itertools import chain
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
@@ -78,6 +78,8 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     StreamingChoices,
+    TextChoices,
+    TextCompletionResponse,
 )
 
 
@@ -2509,6 +2511,60 @@ async def test_apply_to_output_streaming_chat_chunks_are_masked_as_one_response(
     assert collected[-1].choices[0].finish_reason == "stop"
 
 
+def _text_completion_chunk(text: str, finish_reason: str | None = None) -> TextCompletionResponse:
+    return TextCompletionResponse(
+        id="cmpl-out-mask",
+        choices=[TextChoices(index=0, text=text, finish_reason=finish_reason)],
+        created=1,
+        model="gpt-4",
+        object="text_completion",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cache_hit", "delivered"),
+    [(True, "my card is <CREDIT_CARD>"), (False, "my card is 4111 1111 1111 1111")],
+    ids=["cached_reply_is_masked", "live_reply_stays_as_it_always_was"],
+)
+async def test_apply_to_output_streaming_cached_text_completion_chunks_are_masked_as_one_response(
+    cache_hit: bool, delivered: str
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4",
+        messages=[{"role": "user", "content": "what is my card"}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="text-completion-output-mask",
+        function_id="text-completion-output-mask",
+    )
+    logging_obj.caching_details = {"cache_hit": cache_hit}
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "my card is <CREDIT_CARD>"},
+    )
+
+    async def cached_completions_stream() -> AsyncIterator[TextCompletionResponse]:
+        yield _text_completion_chunk("my card is 4111")
+        yield _text_completion_chunk(" 1111 1111 1111")
+        yield _text_completion_chunk("", finish_reason="stop")
+
+    collected: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=cached_completions_stream(),
+            request_data={"prompt": "what is my card", "litellm_logging_obj": logging_obj},
+        )
+    ]
+
+    assert all(isinstance(chunk, TextCompletionResponse) for chunk in collected)
+    assert "".join(chunk.choices[0].text or "" for chunk in collected) == delivered
+    assert collected[-1].choices[0].finish_reason == "stop"
+
+
 @pytest.mark.asyncio
 async def test_apply_to_output_streaming_bytes_after_chat_chunks_are_passed_through_in_order():
     """
@@ -3187,6 +3243,49 @@ async def test_apply_to_output_streaming_anthropic_sse_tool_input_without_pii_is
         collected: Final = [chunk async for chunk in _post_call_stream(guardrail, upstream)]
 
     assert collected == list(upstream)
+
+
+def _responses_completed_event_with_phone() -> ResponseCompletedEvent:
+    return ResponseCompletedEvent(
+        type="response.completed",
+        response=ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": f"Call {_PHONE}.", "annotations": []}],
+                    }
+                ],
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "kwargs"),
+    [
+        ("aresponses", {"input": "hi"}),
+        ("acompletion", {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+    ids=["responses_stream", "chat_stream_served_by_the_responses_api"],
+)
+async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal_event_and_hands_back_the_event(
+    call_type: str, kwargs: dict[str, object]
+):
+    event: Final = _responses_completed_event_with_phone()
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        _, logged = await guardrail.async_logging_hook(kwargs=kwargs, result=event, call_type=call_type)
+
+    assert isinstance(logged, ResponseCompletedEvent)
+    assert logged.response.output_text == "Call <PHONE_NUMBER>."
+    assert event.response.output_text == f"Call {_PHONE}."
 
 
 def _masked_phone(chunks: Iterable[bytes]) -> list[bytes]:
@@ -8956,7 +9055,7 @@ async def test_reversible_presidio_restores_anthropic_streaming_tool_use_via_pro
                 messages=[{"role": "user", "content": f"Email {_REVERSIBLE_EMAIL}"}],
                 stream=True,
                 call_type="anthropic_messages",
-                start_time=datetime.datetime(2026, 1, 1),
+                start_time=datetime(2026, 1, 1),
                 litellm_call_id="call-presidio-stream-1",
                 function_id="test",
             )
@@ -9196,7 +9295,7 @@ async def test_reversible_presidio_chat_tool_arguments_follow_the_configured_sco
                 messages=data["messages"],
                 stream=True,
                 call_type="acompletion",
-                start_time=datetime.datetime(2026, 1, 1),
+                start_time=datetime(2026, 1, 1),
                 litellm_call_id="call-presidio-round-trip",
                 function_id="test",
             )

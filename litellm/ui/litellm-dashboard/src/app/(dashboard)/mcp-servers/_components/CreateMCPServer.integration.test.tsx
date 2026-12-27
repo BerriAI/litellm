@@ -2028,6 +2028,7 @@ describe("CreateMCPServer", () => {
         upstream_resource: "auto",
         oauth_client: {
           vendor: "zoom",
+          vendor_name: "Zoom",
           setup_url: "https://vendor.example.com",
           scopes: ["read"],
           token_endpoint_auth_method: "client_secret_basic",

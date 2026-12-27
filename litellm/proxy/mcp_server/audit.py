@@ -15,8 +15,9 @@ from litellm.proxy.management_helpers.audit_logs import (
     is_audit_logging_enabled,
     track_audit_task,
 )
+from litellm.proxy.mcp_server.auth_profile_store import AccountsWrite
 from litellm.proxy.mcp_server.db import ServerChange, decrypt_credentials
-from litellm.proxy.mcp_server.role_view import NEVER, server_for_role
+from litellm.proxy.mcp_server.role_view import NEVER, server_shown
 from litellm.types.mcp_server.mcp_toolset import MCPToolset
 
 _STAMPED: Final = frozenset({"updated_at", "updated_by"})
@@ -106,7 +107,8 @@ def audit_mcp_toolset_change(
 
 
 def _server_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:
-    shown: Final = server_for_role(server, frozenset({Permission.MCP_SERVER_CONFIG_READ}))
+    # Read as a role reads it, so that an address saved as a name is left out of the entry too.
+    shown: Final = server_shown(server, frozenset({Permission.MCP_SERVER_READ, Permission.MCP_SERVER_CONFIG_READ}))
     values: Final = shown.model_dump(mode="json", exclude=_UNRECORDED, exclude_none=True)
     return {name: value for name, value in values.items() if name != "mcp_info" or value}
 
@@ -118,16 +120,22 @@ def _compared_values(server: LiteLLM_MCPServerTable) -> Mapping[str, object]:
 
 
 def audit_mcp_server(
-    action: AUDIT_ACTIONS, caller: UserAPIKeyAuth, changed_by: str | None = None
+    action: AUDIT_ACTIONS,
+    caller: UserAPIKeyAuth,
+    changed_by: str | None = None,
+    accounts: AccountsWrite | None = None,
 ) -> ServerChange | None:
     """Hand this to the database write. None while nothing is recorded, so the write reads nothing extra."""
     if not (roles_enabled() and is_audit_logging_enabled()):
         return None
 
     def record(server_id: str, before: LiteLLM_MCPServerTable | None, after: LiteLLM_MCPServerTable | None) -> None:
-        changed: Final = (
+        compared: Final = (
             _changed_fields(_compared_values(before), _compared_values(after)) if before and after else None
         )
+        # The rows never carry the accounts column, so the write says whether it changed.
+        named: Final = ("additional_auth",) if accounts is not None and accounts.changed else ()
+        changed: Final = tuple(sorted((*compared, *named))) if compared is not None else named or None
         _write(
             LitellmTableNames.MCP_SERVER_TABLE_NAME,
             server_id,

@@ -54,6 +54,8 @@ from litellm.proxy.common_utils.openai_error_payload import with_notice_when_the
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     BATCH_CREATE_HIDDEN_PARAM,
+    BATCH_CREATE_MODEL_HIDDEN_PARAM,
+    BATCH_CREATE_PROVIDER_HIDDEN_PARAM,
     _is_base64_encoded_unified_file_id,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     add_deployment_model_info,
     apply_team_provider_credentials,
@@ -193,6 +195,12 @@ def _litellm_metadata_of(data: MutableMapping[str, object]) -> MutableMapping[st
     created: Final[dict[str, object]] = {}  # mutable-ok: the logging layer copies and extends this mapping
     data["litellm_metadata"] = created  # rebind-ok: the success handler reads the request's own mapping
     return created
+
+
+def _requested_provider(value: object) -> str | None:
+    if value is None or isinstance(value, str):
+        return value
+    raise batch_error(400, f"custom_llm_provider must be a string, got {type(value).__name__}")
 
 
 async def _batch_accounting_metadata(
@@ -360,12 +368,11 @@ async def create_batch(
             router_model = data.get("model", None)
             is_router_model = is_known_model(model=router_model, llm_router=llm_router)
 
-        requested_provider: Final = (
+        requested_provider_value: Final[object] = (
             provider
             or data.pop("custom_llm_provider", None)
             or get_custom_llm_provider_from_request_headers(request=request)
         )
-        custom_llm_provider: Final = requested_provider or "openai"
         _create_batch_data: Final = LiteLLMBatchCreateRequest(**data)
 
         # Apply team-level batch output expiry enforcement
@@ -429,6 +436,7 @@ async def create_batch(
                 custom_llm_provider=credentials["custom_llm_provider"],
                 **_create_batch_data,
             )
+            set_hidden_param(response, BATCH_CREATE_MODEL_HIDDEN_PARAM, model_from_file_id)
 
             # Encode the batch ID and related file IDs with model information
             if response and hasattr(response, "id") and response.id:
@@ -537,10 +545,13 @@ async def create_batch(
                 )
 
                 encode_batch_response_ids(response, model=model_param)
+                set_hidden_param(response, BATCH_CREATE_MODEL_HIDDEN_PARAM, model_param)
 
                 verbose_proxy_logger.debug("Created batch using model: %s", model_param)
             else:
                 # SCENARIO 3: Fallback to custom_llm_provider (uses env variables)
+                requested_provider: Final = _requested_provider(requested_provider_value)
+                custom_llm_provider: Final = requested_provider or "openai"
                 await apply_team_provider_credentials(
                     data=cast(dict, _create_batch_data),  # cast-ok: TypedDict is a dict at runtime
                     llm_router=llm_router,
@@ -550,13 +561,14 @@ async def create_batch(
                 )
                 _raise_not_found_when_openai_fallback_unservable(
                     requested_provider=requested_provider,
-                    data=cast(dict, _create_batch_data),  # cast-ok: TypedDict is a dict at runtime
+                    data=_create_batch_data,
                     not_found_message=f"No such File object: {input_file_id}",
                 )
                 response = await litellm.acreate_batch(
                     custom_llm_provider=custom_llm_provider,
                     **_create_batch_data,
                 )
+                set_hidden_param(response, BATCH_CREATE_PROVIDER_HIDDEN_PARAM, custom_llm_provider)
 
         set_hidden_param(response, BATCH_CREATE_HIDDEN_PARAM, True)
 

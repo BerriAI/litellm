@@ -227,7 +227,15 @@ class TestMCPCustomFields:
 
     @pytest.mark.parametrize(
         ("raw_description", "listed_description"),
-        [(2024, "2024"), (True, "True"), (1.5, "1.5"), (datetime.date(2024, 1, 2), "2024-01-02"), (["a"], "['a']")],
+        [
+            (2024, "2024"),
+            (True, "True"),
+            (1.5, "1.5"),
+            (datetime.date(2024, 1, 2), "2024-01-02"),
+            (["a"], "['a']"),
+            (b"hello", "hello"),
+            (b"caf\xff", "caf\ufffd"),
+        ],
     )
     @pytest.mark.parametrize("mcp_info", [None, {"description": "Nested description"}])
     async def test_non_text_config_description_loads_and_lists_as_text(

@@ -44,6 +44,7 @@ _NOT_ACCEPTING_CONNECTIONS_PHRASES: Final = (
     "the database system is not yet accepting connections",
     "the database system is not accepting connections",
     "the database system is in recovery mode",
+    "is not currently accepting connections",
 )
 _SERVER_TERMINATED_SQLSTATES: Final = frozenset({"57P01", "57P02", "57P05"})
 _SERVER_TERMINATED_PHRASES: Final = (

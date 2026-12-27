@@ -13,7 +13,7 @@ import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 import pytest
 from fastapi import HTTPException
@@ -1961,3 +1961,69 @@ async def test_sql_categories_still_block_whole_keyword_matches(
         )
 
     assert exc_info.value.detail["matched_phrase"] == matched_phrase
+
+
+def _pii_masking_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-pii-mask",
+        patterns=[
+            ContentFilterPattern(pattern_type="prebuilt", pattern_name=name, action=ContentFilterAction.MASK)
+            for name in ("us_ssn", "us_phone", "visa", "ipv4")
+        ],
+    )
+
+
+@pytest.mark.parametrize("escape", ["\\n", "\\r", "\\r\\n"])
+@pytest.mark.parametrize(
+    ("value", "tag"),
+    [
+        ("123-45-6789", "[US_SSN_REDACTED]"),
+        ("202-555-0123", "[US_PHONE_REDACTED]"),
+        ("4111 1111 1111 1111", "[VISA_REDACTED]"),
+        ("192.168.10.25", "[IPV4_REDACTED]"),
+    ],
+)
+@pytest.mark.parametrize("input_type", ["request", "response"])
+@pytest.mark.asyncio
+async def test_value_right_after_an_escaped_line_break_is_masked(
+    escape: str, value: str, tag: str, input_type: Literal["request", "response"]
+) -> None:
+    result: Final = await _pii_masking_filter().apply_guardrail(
+        inputs={"texts": [f"Records:{escape}{value}{escape}end"]},
+        request_data={"metadata": {}},
+        input_type=input_type,
+    )
+
+    assert result["texts"] == [f"Records:{escape}{tag}{escape}end"]
+
+
+@pytest.mark.asyncio
+async def test_blocked_category_keyword_right_after_an_escaped_line_break_is_blocked() -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _sql_category_filter().apply_guardrail(
+            inputs={"texts": ["Query:\\nselect name from users where id=5 or 1"]},
+            request_data={"metadata": {}},
+            input_type="request",
+        )
+
+    assert exc_info.value.detail["matched_phrase"] == "select + or 1"
+
+
+@pytest.mark.asyncio
+async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_matched_as_written() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-windows-path",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=r"C:\\new\\reports", name="share_path", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["open C:\\new\\reports today"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]

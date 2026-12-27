@@ -483,27 +483,6 @@ def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> 
     return env_flag(environ, name, logger)
 
 
-def safe_divide(
-    numerator: float,
-    denominator: float,
-    default: float = 0,
-) -> int | float:
-    """
-    Safely divide two numbers, returning a default value if denominator is zero.
-
-    Args:
-        numerator: The number to divide
-        denominator: The number to divide by
-        default: Value to return if denominator is zero (defaults to 0)
-
-    Returns:
-        The result of numerator/denominator, or default if denominator is zero
-    """
-    if denominator == 0:
-        return default
-    return numerator / denominator
-
-
 def _is_litellm_limit_rejection(exception: BaseException) -> bool:
     from litellm.exceptions import RateLimitErrorCategory
 
@@ -658,8 +637,23 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
 }
 
 
-def map_finish_reason(finish_reason: str) -> OpenAIChatCompletionFinishReason:
-    mapped: Final = _FINISH_REASON_MAP.get(finish_reason)
+_GEMINI_PROMPT_ONLY_BLOCK_REASONS: Final = frozenset({"JAILBREAK", "MODEL_ARMOR"})
+
+CONTENT_FILTER_REASONS: Final = _GEMINI_PROMPT_ONLY_BLOCK_REASONS | frozenset(
+    native for native, mapped in _FINISH_REASON_MAP.items() if mapped == "content_filter"
+)
+
+
+def finish_reason_cuts_generation_short(finish_reason: object) -> bool:
+    return (
+        not isinstance(finish_reason, str)
+        or finish_reason not in _FINISH_REASON_MAP
+        or finish_reason == "network_error"
+    )
+
+
+def map_finish_reason(finish_reason: object) -> OpenAIChatCompletionFinishReason:
+    mapped: Final = _FINISH_REASON_MAP.get(finish_reason) if isinstance(finish_reason, str) else None
     if mapped is None:
         verbose_logger.warning("Unmapped finish_reason '%s', defaulting to 'stop'", finish_reason)
         return "stop"
