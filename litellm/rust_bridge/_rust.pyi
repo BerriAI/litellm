@@ -4354,9 +4354,9 @@ class RustAdaptiveRouterSessionRepository:
     def record_session_counters(self, insert_values: str, changes: str) -> Future[str]: ...
 
 @final
-class RustDailyGatewayRequestsRepository:
-    def __new__(cls, database: RustDatabase) -> RustDailyGatewayRequestsRepository: ...
-    def add_route_counts(self, rows: str) -> Future[int]: ...
+class RustGatewayRequestRepository:
+    def __new__(cls, database: RustDatabase) -> RustGatewayRequestRepository: ...
+    def increment(self, rows: str) -> Future[None]: ...
 
 @final
 class RustShadowEvalFunnelRepository:
@@ -4997,15 +4997,6 @@ class RustSpendLogRepository:
     def estimated_rows(self, *, use_writer: bool = False) -> Future[list[str]]: ...
     def matching_spend_logs(self, criteria: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def insert_request_if_new(self, values: str) -> Future[str | None]: ...
-    def window_for_key(
-        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
-    ) -> Future[list[str]]: ...
-    def window_for_team(
-        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
-    ) -> Future[list[str]]: ...
-    def window_for_user(
-        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
-    ) -> Future[list[str]]: ...
 
 @final
 class RustTagRepository:
@@ -5506,7 +5497,7 @@ __all__ = [
     "RustDailyCustomerMemberSpendRepository",
     "RustDailyEndUserSpendRepository",
     "RustDailyGatewayFailedRequestsRepository",
-    "RustDailyGatewayRequestsRepository",
+    "RustGatewayRequestRepository",
     "RustDailyGuardrailMetricsRepository",
     "RustDailyGuardrailUsageUnitsRepository",
     "RustDailyModelUsageRepository",

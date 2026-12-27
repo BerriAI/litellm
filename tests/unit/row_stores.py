@@ -113,7 +113,7 @@ _STORES: Final = MappingProxyType(
     {
         "DailyToolSpendRowsRepository": ("litellm_dailytoolspend", MappingProxyType({})),
         "ShadowEvalFunnelRowsRepository": ("litellm_shadowevalfunnel", MappingProxyType({})),
-        "DailyGatewayRequestsRowsRepository": ("litellm_dailygatewayrequests", MappingProxyType({})),
+        "GatewayRequestRowsRepository": ("litellm_dailygatewayrequests", MappingProxyType({})),
         "AdaptiveRouterSessionRowsRepository": ("litellm_adaptiveroutersession", MappingProxyType({})),
         "ManagedVectorStoreRowsRepository": (
             "litellm_managedvectorstoretable",
@@ -1215,6 +1215,13 @@ def _table(client: object, table: str, methods: Mapping[str, _Read]) -> _Table:
 
 
 def install_row_stores(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.db import spend_counter_reseed
+
+    monkeypatch.setattr(
+        spend_counter_reseed,
+        "SpendLogsRepository",
+        partial(_table, table="litellm_spendlogs", methods=MappingProxyType({})),
+    )
     monkeypatch.setattr(transactions, "transaction", row_transactions.transaction)
     for name, (table, methods) in _STORES.items():
         monkeypatch.setattr(rows, name, partial(_table, table=table, methods=methods))

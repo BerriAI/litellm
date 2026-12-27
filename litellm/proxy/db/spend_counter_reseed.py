@@ -35,6 +35,7 @@ from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_C
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
+from litellm.repositories.spend_logs_repository import SpendLogOwner, SpendLogsRepository
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetWindowSpend
@@ -59,13 +60,7 @@ _WINDOW_SPEND_ENTITY_TYPES: Final[Mapping[str, str]] = MappingProxyType(
     }
 )
 
-_WINDOW_SPEND_LOG_FIELDS: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "Key": "api_key",
-        "Team": "team_id",
-        "User": "user",
-    }
-)
+_WINDOW_SPEND_LOG_OWNERS: Final = MappingProxyType({owner.value: owner for owner in SpendLogOwner})
 
 
 def _as_utc(value: datetime) -> datetime:
@@ -444,17 +439,11 @@ class SpendCounterReseed:
         if prisma_client is None:
             return None
 
-        group_field: Final = _WINDOW_SPEND_LOG_FIELDS.get(entity_type)
-        if group_field is None:
+        owner: Final = _WINDOW_SPEND_LOG_OWNERS.get(entity_type)
+        if owner is None:
             return None
         try:
-            repository: Final = database_rows.SpendLogRowsRepository(prisma_client)
-            fetch: Final = {
-                "api_key": repository.window_for_key,
-                "team_id": repository.window_for_team,
-                "user": repository.window_for_user,
-            }[group_field]
-            response: Final = await fetch(entity_id, window_start)
+            return await SpendLogsRepository(prisma_client).window_spend(owner, entity_id, window_start)
         except Exception:
             verbose_proxy_logger.exception(
                 "SpendCounterReseed.window_from_spend_logs: failed for %s=%s",
@@ -462,13 +451,6 @@ class SpendCounterReseed:
                 entity_id,
             )
             return None
-
-        if not response:
-            return 0.0
-        first_row: Final = response[0]
-        sum_row: Final = first_row.get("_sum") if isinstance(first_row, dict) else getattr(first_row, "_sum", None)
-        spend: Final = sum_row.get("spend") if isinstance(sum_row, dict) else getattr(sum_row, "spend", None)
-        return float(spend or 0.0)
 
     @staticmethod
     @with_service_target(SPEND_COUNTERS_TARGET)

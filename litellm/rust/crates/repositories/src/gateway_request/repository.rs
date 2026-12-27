@@ -2,15 +2,9 @@
 //! `LiteLLM_DailyGatewayRequests`, and the failed ones by status code onto
 //! `LiteLLM_DailyGatewayFailedRequests`, the tables the admin UI reads successful gateway
 //! requests from.
-//!
-//! The policy mirrors `build_gateway_requests_upsert`: a flush is one statement, the totals sum
-//! every status code of a route, only a status code with failures gets a failure row, and
-//! both sets of rows are written in the order of their conflict keys, the order Python sorts
-//! them in, so a Rust and a Python writer lock shared rows in the same order and cannot deadlock.
 
 use std::collections::BTreeMap;
 
-use litellm_core_utils::billable_route::Category;
 use litellm_db::Call;
 
 use super::queries::{self, FailedColumns, TotalColumns};
@@ -24,12 +18,12 @@ const COMMIT_GATEWAY_REQUESTS: Call = Call {
 };
 
 /// The requests to one route of one category on one UTC date that answered `status_code`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct GatewayRequestCount {
     pub date: String,
-    pub category: Category,
+    pub category: String,
     pub route: String,
-    pub status_code: i32,
+    pub status_code: Option<i32>,
     pub successful_requests: i64,
     pub failed_requests: i64,
 }
@@ -50,7 +44,7 @@ impl GatewayRequestRepository {
         if counts.is_empty() {
             return Ok(());
         }
-        let (failed, totals) = (failed_columns(counts), total_columns(counts));
+        let (failed, totals) = (failed_columns(counts), total_columns(counts)?);
         self.database
             .run(COMMIT_GATEWAY_REQUESTS, || {
                 self.database
@@ -62,56 +56,55 @@ impl GatewayRequestRepository {
     }
 }
 
-fn total_columns(counts: &[GatewayRequestCount]) -> TotalColumns {
-    let totals = counts.iter().fold(BTreeMap::new(), |mut totals, count| {
-        let (successful, failed) = totals
-            .entry((&count.date, count.category, &count.route))
-            .or_insert((0_i64, 0_i64));
-        *successful += count.successful_requests;
-        *failed += count.failed_requests;
-        totals
-    });
-    totals.into_iter().fold(
-        TotalColumns::default(),
-        |mut columns, ((date, category, route), (successful, failed))| {
-            columns.dates.push(date.clone());
-            columns.categories.push(<&str>::from(category).to_owned());
-            columns.routes.push(route.clone());
-            columns.successful_requests.push(successful);
-            columns.failed_requests.push(failed);
-            columns
-        },
-    )
+fn total_columns(counts: &[GatewayRequestCount]) -> Result<TotalColumns, sqlx::Error> {
+    fn add(left: i64, right: i64) -> Result<i64, sqlx::Error> {
+        left.checked_add(right)
+            .ok_or_else(|| sqlx::Error::InvalidArgument("gateway request count overflow".into()))
+    }
+
+    let mut totals = BTreeMap::new();
+    for count in counts {
+        let entry = totals
+            .entry((&count.date, &count.category, &count.route))
+            .or_insert((0, 0));
+        entry.0 = add(entry.0, count.successful_requests)?;
+        entry.1 = add(entry.1, count.failed_requests)?;
+    }
+    let mut columns = TotalColumns::default();
+    for ((date, category, route), (successful, failed)) in totals {
+        columns.dates.push(date.clone());
+        columns.categories.push(category.clone());
+        columns.routes.push(route.clone());
+        columns.successful_requests.push(successful);
+        columns.failed_requests.push(failed);
+    }
+    Ok(columns)
 }
 
 fn failed_columns(counts: &[GatewayRequestCount]) -> FailedColumns {
-    let mut failed: Vec<(&String, Category, &String, i32, i64)> = counts
+    let mut failed = counts
         .iter()
-        .filter(|count| count.failed_requests > 0)
-        .map(|count| {
-            (
-                &count.date,
-                count.category,
-                &count.route,
-                count.status_code,
-                count.failed_requests,
-            )
+        .filter(|row| row.failed_requests > 0)
+        .filter_map(|row| {
+            Some((
+                &row.date,
+                &row.category,
+                &row.route,
+                row.status_code?,
+                row.failed_requests,
+            ))
         })
-        .collect();
-    failed.sort_by(|left, right| {
-        (left.0, left.1, left.2, left.3).cmp(&(right.0, right.1, right.2, right.3))
-    });
-    failed.into_iter().fold(
-        FailedColumns::default(),
-        |mut columns, (date, category, route, status_code, count)| {
-            columns.dates.push(date.clone());
-            columns.categories.push(<&str>::from(category).to_owned());
-            columns.routes.push(route.clone());
-            columns.status_codes.push(status_code);
-            columns.failed_requests.push(count);
-            columns
-        },
-    )
+        .collect::<Vec<_>>();
+    failed.sort_unstable();
+    let mut columns = FailedColumns::default();
+    for (date, category, route, code, count) in failed {
+        columns.dates.push(date.clone());
+        columns.categories.push(category.clone());
+        columns.routes.push(route.clone());
+        columns.status_codes.push(code);
+        columns.failed_requests.push(count);
+    }
+    columns
 }
 
 #[cfg(test)]
@@ -123,16 +116,16 @@ mod tests {
     fn count(route: &str, status_code: i32, successful: i64, failed: i64) -> GatewayRequestCount {
         GatewayRequestCount {
             date: "2026-11-23".to_owned(),
-            category: Category::Llm,
+            category: "llm".into(),
             route: route.to_owned(),
-            status_code,
+            status_code: Some(status_code),
             successful_requests: successful,
             failed_requests: failed,
         }
     }
 
     #[rstest]
-    fn totals_sum_every_status_code_of_a_route_in_key_order() {
+    fn totals_sum_every_status_code_of_a_route_in_key_order() -> Result<(), sqlx::Error> {
         let counts = [
             count("/v1/messages", 200, 3, 0),
             count("/ocr", 200, 1, 0),
@@ -141,7 +134,7 @@ mod tests {
         ];
 
         assert_eq!(
-            total_columns(&counts),
+            total_columns(&counts)?,
             TotalColumns {
                 dates: vec!["2026-11-23".to_owned(); 2],
                 categories: vec!["llm".to_owned(); 2],
@@ -150,6 +143,26 @@ mod tests {
                 failed_requests: vec![0, 3],
             }
         );
+        Ok(())
+    }
+
+    #[rstest]
+    fn legacy_totals_do_not_create_an_unknown_status_or_overflow() -> Result<(), sqlx::Error> {
+        let legacy = GatewayRequestCount {
+            status_code: None,
+            ..count("/chat", 200, 2, 3)
+        };
+        assert!(
+            failed_columns(std::slice::from_ref(&legacy))
+                .status_codes
+                .is_empty()
+        );
+        assert_eq!(
+            total_columns(std::slice::from_ref(&legacy))?.failed_requests,
+            vec![3]
+        );
+        assert!(total_columns(&[legacy, count("/chat", 200, i64::MAX, 0)]).is_err());
+        Ok(())
     }
 
     #[rstest]

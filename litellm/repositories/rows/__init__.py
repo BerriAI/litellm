@@ -54,7 +54,6 @@ from .daily_end_user_spend import DailyEndUserSpendRowsRepository as DailyEndUse
 from .daily_gateway_failed_requests import (
     DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
 )
-from .daily_gateway_requests import DailyGatewayRequestsRowsRepository as DailyGatewayRequestsRowsRepository
 from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as DailyGuardrailMetricsRowsRepository
 from .daily_guardrail_usage_units import (
     DailyGuardrailUsageUnitsRowsRepository as DailyGuardrailUsageUnitsRowsRepository,
@@ -74,6 +73,7 @@ from .deprecated_verification_token import (
 )
 from .end_user import EndUserRowsRepository as EndUserRowsRepository
 from .error_logs import ErrorLogsRowsRepository as ErrorLogsRowsRepository
+from .gateway_request import GatewayRequestRowsRepository as GatewayRequestRowsRepository
 from .guardrail import GuardrailRowsRepository as GuardrailRowsRepository
 from .health_check import HealthCheckRowsRepository as HealthCheckRowsRepository
 from .invitation_link import InvitationLinkRowsRepository as InvitationLinkRowsRepository

@@ -1804,68 +1804,6 @@ impl SpendLogRepository {
             })
             .await
     }
-    pub async fn window_for_key(
-        &self,
-        entity_id: &str,
-        window_start: chrono::DateTime<chrono::Utc>,
-        side: crate::Side,
-    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-        const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "group_by",
-            table: Some("LiteLLM_SpendLogs"),
-            operation: Some("group_by"),
-        };
-        self.database
-            .run(CALL, || {
-                self.database
-                    .query(side, crate::database::DefaultSchema::Public, async |db| {
-                        queries::window_for_key(db, entity_id, window_start).await
-                    })
-            })
-            .await
-    }
-
-    pub async fn window_for_team(
-        &self,
-        entity_id: &str,
-        window_start: chrono::DateTime<chrono::Utc>,
-        side: crate::Side,
-    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-        const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "group_by",
-            table: Some("LiteLLM_SpendLogs"),
-            operation: Some("group_by"),
-        };
-        self.database
-            .run(CALL, || {
-                self.database
-                    .query(side, crate::database::DefaultSchema::Public, async |db| {
-                        queries::window_for_team(db, entity_id, window_start).await
-                    })
-            })
-            .await
-    }
-
-    pub async fn window_for_user(
-        &self,
-        entity_id: &str,
-        window_start: chrono::DateTime<chrono::Utc>,
-        side: crate::Side,
-    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-        const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "group_by",
-            table: Some("LiteLLM_SpendLogs"),
-            operation: Some("group_by"),
-        };
-        self.database
-            .run(CALL, || {
-                self.database
-                    .query(side, crate::database::DefaultSchema::Public, async |db| {
-                        queries::window_for_user(db, entity_id, window_start).await
-                    })
-            })
-            .await
-    }
 }
 
 async fn commit_ledger(

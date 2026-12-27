@@ -5,13 +5,12 @@ from typing import Final
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.roi_calculator.sample import sample_report
 from litellm.proxy.roi_calculator.sync_store import SyncStore
-from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.roi_calculator import ROIPullRecord, ROIReport, ROISyncStatus
 from tests.integration._support.database import read_rows, scratch_database, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 
 @pytest.mark.asyncio
@@ -26,9 +25,7 @@ async def test_roi_cache_survives_scope_changes_and_uses_writer(monkeypatch: pyt
         monkeypatch.setenv("DATABASE_URL", writer_url)
         # The reader deliberately has no table: any accidental replica read fails
         monkeypatch.setenv("DATABASE_URL_READ_REPLICA", reader_url)
-        client: Final = PrismaClient(writer_url, ProxyLogging(UserApiKeyCache()))
-        await client.connect()
-        try:
+        async with connected_proxy_database(writer_url, reader_url) as client:
             store: Final = SyncStore(client)
             repository: Final = ConfigRepository(client, use_writer=True)
             await repository.set_param("roi_calculator_settings", '{"repos":["example/repo"]}')
@@ -115,5 +112,3 @@ async def test_roi_cache_survives_scope_changes_and_uses_writer(monkeypatch: pyt
             assert not await store.heartbeat("remote", running)
             assert not await store.finish("remote", complete, narrowed)
             assert await store.acquire("after-cancel", running)
-        finally:
-            await client.disconnect()

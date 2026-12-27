@@ -11,9 +11,9 @@ from pydantic import TypeAdapter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.database import DatabaseDep
-from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.daily_activity_buckets import api_key_bucket, api_key_from_bucket
+from litellm.repositories.rows.daily_tag_spend import DailyTagSpendRowsRepository
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.model_deprecation import DeprecationAlertState, DeprecationAlertUpdate, DeprecationTagUsage
 
@@ -26,10 +26,10 @@ def alert_state_repository(database: DatabaseDep) -> ConfigRepository:
     return ConfigRepository(database.prisma, use_writer=True)
 
 
-def alert_tag_repository(database: DatabaseDep) -> database_rows.DailyTagSpendRowsRepository:
+def alert_tag_repository(database: DatabaseDep) -> DailyTagSpendRowsRepository:
     if database is None:
         raise HTTPException(status_code=503, detail="Model usage tags require a database connection")
-    return database_rows.DailyTagSpendRowsRepository(database.prisma)
+    return DailyTagSpendRowsRepository(database.prisma)
 
 
 def _state_key(model: str, deprecation_date: date) -> str:
@@ -87,7 +87,7 @@ async def get_deprecation_usage_tags(
     start_date: date,
     end_date: date,
     user: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    repository: Annotated[database_rows.DailyTagSpendRowsRepository, Depends(alert_tag_repository)],
+    repository: Annotated[DailyTagSpendRowsRepository, Depends(alert_tag_repository)],
 ) -> tuple[DeprecationTagUsage, ...]:
     """Distinct tags observed with this model for a page of affected reporting key IDs."""
     _require_admin(user, write=False)

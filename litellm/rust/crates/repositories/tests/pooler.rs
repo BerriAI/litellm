@@ -4,7 +4,6 @@
 
 use std::{sync::Arc, time::Duration};
 
-use litellm_core_utils::billable_route::Category;
 use litellm_db::{Observer, Pools, QueryEvent};
 use litellm_db_resolve::{
     Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule, WRITER_URL, interpret,
@@ -305,9 +304,9 @@ async fn config_reads_and_request_counts_follow_their_schema(#[case] server_conn
         let counts = GatewayRequestRepository::new(db);
         let count = |successful_requests| GatewayRequestCount {
             date: "2026-01-01".into(),
-            category: Category::Llm,
+            category: "llm".into(),
             route: "/scope".into(),
-            status_code: 200,
+            status_code: Some(200),
             successful_requests,
             failed_requests: 0,
         };

@@ -188,9 +188,7 @@ async def commit_gateway_requests_to_db(
     for index, chunk in enumerate(chunks):
         try:
             async with db_span("commit_gateway_requests", "LiteLLM_DailyGatewayRequests"):
-                await database_rows.DailyGatewayRequestsRowsRepository(prisma_client).add_route_counts(
-                    _gateway_request_rows(chunk)
-                )
+                await database_rows.GatewayRequestRowsRepository(prisma_client).increment(_gateway_request_rows(chunk))
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry
             verbose_proxy_logger.warning(
                 "Gateway request tracking - statement %d of %d failed, %d rows go back for retry",

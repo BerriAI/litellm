@@ -205,9 +205,9 @@ fn statement_chunks(snapshot: Snapshot) -> Vec<Vec<(Key, Counts)>> {
 fn to_count_row((key, counts): &(Key, Counts)) -> GatewayRequestCount {
     GatewayRequestCount {
         date: key.date.clone(),
-        category: key.category,
+        category: <&str>::from(key.category).to_owned(),
         route: key.route.to_owned(),
-        status_code: i32::from(key.status_code),
+        status_code: Some(i32::from(key.status_code)),
         successful_requests: counts.successful,
         failed_requests: counts.failed,
     }

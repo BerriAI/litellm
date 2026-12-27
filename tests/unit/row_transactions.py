@@ -725,10 +725,9 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
-    if name in {"add_request_errors", "add_route_counts", "record_discoveries"}:
+    if name in {"add_request_errors", "record_discoveries"}:
         domain: Final = {
             "add_request_errors": "daily_request_errors",
-            "add_route_counts": "daily_gateway_requests",
             "record_discoveries": "tool",
         }[name]
         return await _statement(client.db, domain, name, (json.dumps(args[0]),), True)
@@ -759,11 +758,20 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             where={"guardrail_id_date": keys},
             data={"create": {**keys, **increments}, "update": {k: {"increment": v} for k, v in increments.items()}},
         )
-    if name in {"window_for_user", "window_for_team", "window_for_key"}:
-        column: Final = {"window_for_key": "api_key", "window_for_team": "team_id", "window_for_user": "user"}[name]
-        return await getattr(client.db, table).group_by(
-            by=[column], where={column: args[0], "startTime": {"gte": args[1]}}, sum={"spend": True}
+    if name == "increment" and table == "litellm_dailygatewayrequests":
+        return await _statement(
+            client.db, "gateway_request", "increment_gateway_requests", (json.dumps(args[0]),), True
         )
+    if name == "window_spend" and table == "litellm_spendlogs":
+        owner, owner_id, since = args
+        column: Final = {"Key": "api_key", "Team": "team_id", "User": "user"}[owner.value]
+        groups: Final = await client.db.litellm_spendlogs.group_by(
+            by=[column], where={column: owner_id, "startTime": {"gte": since}}, sum={"spend": True}
+        )
+        if not groups:
+            return 0.0
+        sums: Final = groups[0]["_sum"] if isinstance(groups[0], dict) else groups[0]._sum
+        return float((sums["spend"] if isinstance(sums, dict) else sums.spend) or 0.0)
     if name == "tools_by_input_policy":
         return await client.db.litellm_tooltable.find_many(
             where={"input_policy": args[0]} if args[0] else {}, order={"created_at": "desc"}

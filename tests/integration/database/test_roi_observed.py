@@ -10,7 +10,6 @@ import pytest_asyncio
 from fastapi import FastAPI, HTTPException
 from pydantic import SecretStr
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.roi_calculator.github import SourceError
 from litellm.proxy.roi_calculator.oauth import (
     OAuthConfig,
@@ -24,10 +23,10 @@ from litellm.proxy.roi_calculator.oauth import (
 from litellm.proxy.roi_calculator.observed_sync import ObservedSyncManager, Progress
 from litellm.proxy.roi_calculator.settings import load_settings, load_stored_settings, save_settings
 from litellm.proxy.roi_calculator.sync_store import SyncStore
-from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.roi_observed import ObservedData, ObservedPeriodData, ObservedWindow
 from tests.integration._support.database import scratch_database, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 
 @pytest_asyncio.fixture(loop_scope="function")
@@ -42,12 +41,8 @@ async def repository(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[ConfigRep
         monkeypatch.setenv("DATABASE_URL", url)
         monkeypatch.delenv("DATABASE_URL_READ_REPLICA", raising=False)
         monkeypatch.setenv("LITELLM_SALT_KEY", "test-only-observed-roi-salt-0123456789")
-        client: Final = PrismaClient(url, ProxyLogging(UserApiKeyCache()))
-        await client.connect()
-        try:
+        async with connected_proxy_database(url) as client:
             yield ConfigRepository(client, use_writer=True)
-        finally:
-            await client.disconnect()
 
 
 def _config(provider: str = "github") -> OAuthConfig:
