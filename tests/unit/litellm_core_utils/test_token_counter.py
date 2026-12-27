@@ -62,6 +62,7 @@ from litellm.litellm_core_utils.token_counter import (
     begin_image_pick,
     end_image_pick,
     image_download_failures_shared,
+    image_urls_left_for_the_attempt,
     image_urls_sized_once_per_call,
     inline_pdf_token_delta,
     inline_pdf_token_deltas,
@@ -4712,6 +4713,20 @@ def test_a_check_outside_the_pick_that_fails_again_leaves_the_picks_failure_for_
 
     assert (picked, attempted) == (None, attempt_sees)
     assert downloads.urls == [url, url]
+
+
+def test_the_fit_check_leaves_an_image_url_for_the_attempt_to_download(monkeypatch: pytest.MonkeyPatch) -> None:
+    downloads: Final = _ImageDownloads(_png_bytes(512, 384))
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", downloads.safe_get)
+    url: Final = f"https://example.com/{uuid4().hex}.png"
+
+    with image_urls_sized_once_per_call():
+        with image_urls_left_for_the_attempt(), pytest.raises(ValueError, match="sized by the attempt"):
+            get_image_dimensions(url)
+        attempted: Final = get_image_dimensions(url)
+
+    assert attempted == (512, 384)
+    assert downloads.urls == [url]
 
 
 def _size_in_thread(url: str) -> Future[tuple[int, int]]:

@@ -10,7 +10,7 @@ import struct
 import threading
 from bisect import bisect_right
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Generator, Hashable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from dataclasses import dataclass
 from fractions import Fraction
@@ -304,7 +304,15 @@ _SIZED_IMAGE_TYPES: Final = frozenset({"png", "gif", "jpeg", "webp"})
 _image_sizes_this_call: Final[  # mutable-ok: call-scoped
     contextvars.ContextVar[dict[str, _Sizing] | None]
 ] = contextvars.ContextVar("image_sizes_this_call", default=None)
-_image_pick: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar("image_pick", default=None)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class ImagePick:
+    estimates: dict[Hashable, tuple[object, int]]  # mutable-ok: the counts the pick's checks share
+    unread_urls: set[str]  # mutable-ok: image URLs the pick's checks could not size
+
+
+_image_pick: Final[contextvars.ContextVar[ImagePick | None]] = contextvars.ContextVar("image_pick", default=None)
 
 
 @contextlib.contextmanager
@@ -321,11 +329,29 @@ def image_urls_sized_once_per_call() -> Generator[None]:
 
 def begin_image_pick() -> None:
     if _image_pick.get() is None:
-        _ = _image_pick.set(object())
+        _ = _image_pick.set(ImagePick({}, set()))
+
+
+def current_image_pick() -> ImagePick | None:
+    return _image_pick.get()
 
 
 def end_image_pick() -> None:
     _ = _image_pick.set(None)
+
+
+_image_urls_sized_by_the_attempt: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "image_urls_sized_by_the_attempt", default=False
+)
+
+
+@contextlib.contextmanager
+def image_urls_left_for_the_attempt() -> Generator[None]:
+    token: Final = _image_urls_sized_by_the_attempt.set(True)
+    try:
+        yield
+    finally:
+        _image_urls_sized_by_the_attempt.reset(token)
 
 
 _image_failure_sharing_batch: Final[contextvars.ContextVar[object | None]] = contextvars.ContextVar(
@@ -353,6 +379,11 @@ def _reusable(sizing: _Sizing) -> bool:
 
 
 def _url_image_dimensions(url: str) -> tuple[int, int]:
+    if _image_urls_sized_by_the_attempt.get():
+        pick: Final = _image_pick.get()
+        if pick is not None:
+            pick.unread_urls.add(url)
+        raise ValueError("An image URL is sized by the attempt's itpm check, not before the pick")
     sizes: Final = _image_sizes_this_call.get()
     if sizes is None:
         return _downloaded_image_size(url).dimensions
@@ -371,13 +402,21 @@ def _url_image_dimensions(url: str) -> tuple[int, int]:
         size: Final = _downloaded_image_size(url)
     except BaseException as error:
         claim.size.set_exception(error)
+        _note_unread(claim, url)
         if earlier_failure is not None and sizes.get(url) is claim:
             sizes[url] = earlier_failure
         raise
     claim.size.set_result(size)
+    if not size.read_from_image:
+        _note_unread(claim, url)
     if earlier_failure is not None and not size.read_from_image and sizes.get(url) is claim:
         sizes[url] = earlier_failure
     return size.dimensions
+
+
+def _note_unread(claim: _Sizing, url: str) -> None:
+    if isinstance(claim.batch, ImagePick):
+        claim.batch.unread_urls.add(url)
 
 
 def _downloaded_image_size(url: str) -> _ImageSize:

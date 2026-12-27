@@ -3208,12 +3208,11 @@ def _weighted_deployment(
 
 
 @pytest.mark.asyncio
-async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primary_pick_could_not_download_it(
+async def test_a_fallback_downloads_an_image_that_always_fails_once_as_main_does(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
-    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
     router: Final = Router(
         model_list=[
             _weighted_deployment("primary", "litellm.InternalServerError", weight=1_000_000),
@@ -3228,17 +3227,10 @@ async def test_a_fallback_picks_by_the_image_it_downloads_again_after_the_primar
     messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
 
     with respx.mock(assert_all_called=True) as mock:
-        image: Final = mock.get(url).mock(
-            side_effect=[
-                httpx.Response(503, text="busy"),
-                httpx.Response(200, content=image_bytes),
-                httpx.Response(200, content=image_bytes),
-            ]
-        )
-        answer: Final = await router.acompletion(model="primary", messages=messages)
+        image: Final = mock.get(url).mock(return_value=httpx.Response(503, text="busy"))
+        await router.acompletion(model="primary", messages=messages)
 
-    assert answer.choices[0].message.content == "roomy"
-    assert image.call_count == 2
+    assert image.call_count == 1
 
 
 def _pair_too_tight_for_the_image(routing: Mapping[str, object]) -> Router:
@@ -3278,7 +3270,7 @@ async def _answer_and_image_fetches(
     ],
     ids=["503", "page-that-is-not-an-image", "dropped", "timed-out"],
 )
-async def test_the_itpm_check_counts_an_image_from_the_download_its_pick_made(
+async def test_the_itpm_check_counts_an_image_whose_first_download_fails_as_main_does(
     first_answer: httpx.Response | Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
@@ -3342,6 +3334,40 @@ async def test_a_strategy_that_sizes_an_image_again_leaves_no_failing_download_f
         await router.acompletion(model="pair", messages=messages)
 
     assert image.call_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["whole", "streamed"])
+async def test_a_request_to_a_group_of_itpm_deployments_is_counted_once_for_its_pick_and_its_itpm_check(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    counted_models: Final[list[object]] = []
+    real_token_counter: Final = litellm.router_utils.pre_call_checks.io_token_rate_limit_check.token_counter
+
+    def _counting_token_counter(*args: object, **kwargs: object) -> int:
+        counted_models.append(kwargs.get("model"))
+        return real_token_counter(*args, **kwargs)  # pyright: ignore[reportArgumentType]  # forwards the caller's arguments
+
+    monkeypatch.setattr(
+        "litellm.router_utils.pre_call_checks.io_token_rate_limit_check.token_counter", _counting_token_counter
+    )
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("pair", "tight", weight=1, itpm=1_000),
+            _weighted_deployment("pair", "roomy", weight=1, itpm=1_000_000),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+    answer: Final = await router.acompletion(
+        model="pair", messages=[{"role": "user", "content": "hello there"}], stream=stream
+    )
+    if stream:
+        async for _chunk in answer:  # pyright: ignore[reportGeneralTypeIssues]  # a streamed answer
+            pass
+
+    assert len(counted_models) == 1
 
 
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:

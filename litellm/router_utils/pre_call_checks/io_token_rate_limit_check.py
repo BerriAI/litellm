@@ -55,9 +55,11 @@ from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import (
 from litellm.litellm_core_utils.token_counter import (
     EmbeddingInputType,
     count_pretokenized_input,
+    current_image_pick,
     deployment_openai_model,
     embedding_input_type,
     image_download_failures_shared,
+    image_urls_left_for_the_attempt,
     offload_token_count,
     split_embedding_input_tokens,
 )
@@ -857,6 +859,21 @@ def _attempt_input_tokens(
         return _estimate_input_tokens(request_kwargs, deployment, model=model)
 
 
+def _counted_input(request_kwargs: Mapping[str, object]) -> object:
+    return next((request_kwargs.get(field) for field in _itpm_input_fields.get() if request_kwargs.get(field)), None)
+
+
+def _picked_estimate(request_kwargs: Mapping[str, object] | None, deployment: Mapping[str, object]) -> int | None:
+    pick: Final = current_image_pick()
+    if pick is None or pick.unread_urls or not request_kwargs:
+        return None
+    remembered: Final = pick.estimates.get(_estimate_key(deployment, request_kwargs))
+    if remembered is None:
+        return None
+    counted, estimate = remembered
+    return estimate if counted is _counted_input(request_kwargs) else None
+
+
 @with_service_target(ROUTER_USAGE_TARGET)
 def io_token_pre_call_check(
     usage: RouterUsage,
@@ -870,7 +887,10 @@ def io_token_pre_call_check(
 
     request_kwargs: Final = None if request is None else request.kwargs
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = _attempt_input_tokens(request_kwargs, deployment, _model)
+    remembered: Final = _picked_estimate(request_kwargs, deployment)
+    estimated_input: Final = (
+        remembered if remembered is not None else _attempt_input_tokens(request_kwargs, deployment, _model)
+    )
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -941,7 +961,12 @@ async def async_io_token_pre_call_check(
         )
         return deployment
     _model, served_model = _tokenizer_and_served_models(deployment)
-    estimated_input: Final = await offload_token_count(_attempt_input_tokens)(request_kwargs, deployment, _model)
+    remembered: Final = _picked_estimate(request_kwargs, deployment)
+    estimated_input: Final = (
+        remembered
+        if remembered is not None
+        else await offload_token_count(_attempt_input_tokens)(request_kwargs, deployment, _model)
+    )
     otpm_to_reserve: Final = (
         _otpm_reservation(request_kwargs, deployment, served_model, otpm_limit) if otpm_limit is not None else 0
     )
@@ -1093,7 +1118,7 @@ _DeploymentT = TypeVar("_DeploymentT", bound=Mapping[str, object])
 def _estimates_by_key(
     request_kwargs: Mapping[str, object], limited: Mapping[_EstimateKey, _DeploymentT]
 ) -> Mapping[_EstimateKey, int]:
-    with image_download_failures_shared():
+    with image_urls_left_for_the_attempt():
         return MappingProxyType(
             {
                 key: _estimate_input_tokens(request_kwargs, deployment, model=key[0])
@@ -1115,6 +1140,10 @@ async def async_deployments_the_request_fits(
     if not limited:
         return tuple(deployments)
     estimated_input: Final = await offload_token_count(_estimates_by_key)(request_kwargs, limited)
+    pick: Final = current_image_pick()
+    if pick is not None:
+        counted: Final = _counted_input(request_kwargs)
+        pick.estimates.update((key, (counted, estimate)) for key, estimate in estimated_input.items())
     return tuple(
         deployment
         for deployment in deployments
