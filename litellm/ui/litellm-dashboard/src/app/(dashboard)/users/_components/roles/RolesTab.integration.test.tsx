@@ -21,13 +21,12 @@ const PERMISSIONS = [
 ];
 
 const VIEWER = {
-  role_id: "mcp-viewer",
+  role_id: "r0",
   name: "MCP Viewer",
   description: "Sees servers",
   permissions: ["mcp.server.read"],
   unknown_permissions: [],
-  built_in: true,
-  version: null,
+  version: 1,
 };
 
 const CUSTOM = {
@@ -36,9 +35,13 @@ const CUSTOM = {
   name: "Night shift",
   permissions: ["mcp.server.connection.update"],
   unknown_permissions: ["mcp.from.a.newer.release"],
-  built_in: false,
   version: 3,
 };
+
+const TEMPLATES = [
+  { name: "MCP Viewer", description: "Sees every server", permissions: ["mcp.server.read"] },
+  { name: "MCP Admin", description: "Changes servers", permissions: ["mcp.server.connection.update"] },
+];
 
 const problem = (status: number, detail: string, slug = "other") => {
   const body = { type: `urn:litellm:error:${slug}`, title: "x", status, detail };
@@ -77,7 +80,9 @@ describe("RolesTab", () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (request: Request) =>
-        request.method === "GET" ? Response.json({ roles: stored(), permissions: PERMISSIONS }) : answerWrite(request),
+        request.method === "GET"
+          ? Response.json({ roles: stored(), templates: TEMPLATES, permissions: PERMISSIONS })
+          : answerWrite(request),
       ),
     );
     license.premiumUser = true;
@@ -87,18 +92,73 @@ describe("RolesTab", () => {
     vi.unstubAllGlobals();
   });
 
-  it("lists every role with its type and a count of permissions by area", async () => {
+  it("lists every role with a count of permissions by area", async () => {
     renderWithProviders(<RolesTab />);
 
-    expect(await screen.findByRole("row", { name: /MCP Viewer.*Built in MCP servers \(1\)/ })).toBeInTheDocument();
-    expect(screen.getByRole("row", { name: /Night shift.*Custom MCP servers \(1\), Other \(1\)/ })).toBeInTheDocument();
+    expect(await screen.findByRole("row", { name: /MCP Viewer.*MCP servers \(1\)/ })).toBeInTheDocument();
+    expect(screen.getByRole("row", { name: /Night shift.*MCP servers \(1\), Other \(1\)/ })).toBeInTheDocument();
   });
 
-  it("offers only View on a built-in role", async () => {
+  it("says what a role is on an empty list, with the one Create Role button", async () => {
+    stored.mockReturnValue([]);
     renderWithProviders(<RolesTab />);
-    await openMenu("MCP Viewer");
 
-    expect((await screen.findAllByRole("menuitem")).map((item) => item.textContent)).toEqual(["View"]);
+    expect(await screen.findByText(/^A role is a set of permissions/)).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Create Role" }));
+    expect(await screen.findByRole("dialog", { name: "Create Role" })).toBeInTheDocument();
+  });
+
+  it("fills a new role from the chosen template, refills it on another choice and saves what is shown", async () => {
+    stored.mockReturnValue([]);
+    renderWithProviders(<RolesTab />);
+    await screen.findByText("No roles yet");
+    await userEvent.click(screen.getByRole("button", { name: "Create Role" }));
+    const startFrom = await screen.findByRole("combobox", { name: "Start from" });
+    expect(startFrom).toHaveTextContent("Blank");
+    const pick = async (option: string) => {
+      await userEvent.click(startFrom);
+      await userEvent.click(await screen.findByRole("option", { name: option }));
+    };
+    const name = screen.getByRole("textbox", { name: "Name" });
+    const description = screen.getByRole("textbox", { name: "Description" });
+    const read = () => screen.getByRole("checkbox", { name: "See every MCP server" });
+    const change = () => screen.getByRole("checkbox", { name: "Change where a server connects" });
+
+    await pick("MCP Viewer");
+    expect([name, description].map((field) => (field as HTMLInputElement).value)).toEqual([
+      "MCP Viewer",
+      "Sees every server",
+    ]);
+    expect(read()).toBeChecked();
+    fireEvent.change(name, { target: { value: "Typed over" } });
+    await userEvent.click(read());
+    await pick("MCP Viewer");
+    expect(name).toHaveValue("Typed over");
+    expect(read()).not.toBeChecked();
+    await pick("MCP Admin");
+    expect(name).toHaveValue("MCP Admin");
+    expect(read()).not.toBeChecked();
+    expect(change()).toBeChecked();
+    await pick("Blank");
+    expect(name).toHaveValue("");
+    expect(change()).not.toBeChecked();
+
+    await pick("MCP Viewer");
+    fireEvent.change(name, { target: { value: "My viewers" } });
+    await save();
+    await waitFor(() => expect(answerWrite).toHaveBeenCalledOnce());
+    expect(await answerWrite.mock.calls[0][0].json()).toEqual({
+      name: "My viewers",
+      description: "Sees every server",
+      permissions: ["mcp.server.read"],
+    });
+  });
+
+  it("offers no template when editing a saved role", async () => {
+    renderWithProviders(<RolesTab />);
+    await openEditor();
+
+    expect(screen.queryByRole("combobox", { name: "Start from" })).not.toBeInTheDocument();
   });
 
   it("keeps an open role in step with the list, and closes it once the role is gone", async () => {
@@ -161,6 +221,23 @@ describe("RolesTab", () => {
         "This role changed while you were editing it. Reloading replaces what you typed with the saved version.",
       ),
     ).toBeInTheDocument();
+  });
+
+  it("locks Start from while a new role is being saved", async () => {
+    const pending = Promise.withResolvers<Response>();
+    answerWrite.mockReturnValueOnce(pending.promise);
+    stored.mockReturnValue([]);
+    renderWithProviders(<RolesTab />);
+    await screen.findByText("No roles yet");
+    await userEvent.click(screen.getByRole("button", { name: "Create Role" }));
+    const startFrom = await screen.findByRole("combobox", { name: "Start from" });
+    await userEvent.click(startFrom);
+    await userEvent.click(await screen.findByRole("option", { name: "MCP Viewer" }));
+    await save();
+
+    await waitFor(() => expect(startFrom).toBeDisabled());
+    pending.resolve(new Response(null, { status: 204 }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
   });
 
   it("sends one write for two clicks that land before the button is disabled", async () => {
