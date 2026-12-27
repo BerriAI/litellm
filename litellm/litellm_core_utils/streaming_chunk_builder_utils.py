@@ -53,6 +53,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -667,6 +668,7 @@ class ChunkProcessor:
                 chunks, unreported="tool_calls" if _carries_tool_calls(chunks) else "stop"
             ),
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
+            logprobs=_merged_chat_logprobs(choices),
             provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
             **_streamed_vllm_choice_fields(choices),
         )
@@ -1606,6 +1608,29 @@ def _merged_logprobs(choices: Sequence[TextChoices]) -> object:
         token_logprobs=_joined_or_none(part.token_logprobs for part in parts),
         tokens=_joined_or_none(part.tokens for part in parts),
         top_logprobs=_joined_or_none(part.top_logprobs for part in parts),
+    )
+
+
+def _merged_chat_logprobs(choices: Sequence[object]) -> object:
+    sent: Final = tuple(value for choice in choices if (value := _field_of(choice, "logprobs")) is not None)
+    if not sent:
+        return None
+
+    parts: Final[list[ChoiceLogprobs]] = []
+    for value in sent:
+        if isinstance(value, ChoiceLogprobs):
+            parts.append(value)
+        elif isinstance(value, Mapping):
+            try:
+                parts.append(ChoiceLogprobs.model_validate(value))
+            except ValidationError:
+                return sent[-1]
+        else:
+            return sent[-1]
+
+    return ChoiceLogprobs(
+        content=_joined_or_none(part.content for part in parts),
+        refusal=_joined_or_none(part.refusal for part in parts),
     )
 
 

@@ -2957,6 +2957,46 @@ def test_stream_chunk_builder_keeps_dumped_chat_chunks_with_a_choice_text_on_the
     assert response.choices[0].finish_reason == "stop"
 
 
+@pytest.mark.parametrize("include_logprobs", [True, False])
+def test_cached_chat_stream_replay_keeps_logprobs(include_logprobs: bool) -> None:
+    from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import convert_to_streaming_response
+
+    def chunk(token: str | None, logprob: float | None, finish_reason: str | None) -> ModelResponseStream:
+        logprobs = (
+            {"content": [{"token": token, "logprob": logprob, "bytes": None, "top_logprobs": []}]}
+            if include_logprobs and token is not None and logprob is not None
+            else None
+        )
+        return ModelResponseStream(
+            id="chatcmpl-logprobs-cache",
+            object="chat.completion.chunk",
+            created=1,
+            model="my-model",
+            choices=[
+                StreamingChoices(
+                    index=0,
+                    delta=Delta(role="assistant", content=token),
+                    logprobs=logprobs,
+                    finish_reason=finish_reason,
+                )
+            ],
+        )
+
+    rebuilt = stream_chunk_builder(
+        chunks=[chunk("Yes", -0.1, None), chunk(" sure", -0.7, None), chunk(None, None, "stop")]
+    )
+    assert isinstance(rebuilt, litellm.ModelResponse)
+    cached_response = rebuilt.model_dump(exclude_none=True)
+    replayed_chunks = list(convert_to_streaming_response(response_object=cached_response))
+
+    if include_logprobs:
+        assert [token.token for token in rebuilt.choices[0].logprobs.content] == ["Yes", " sure"]
+        assert [token.token for token in replayed_chunks[0].choices[0].logprobs.content] == ["Yes", " sure"]
+    else:
+        assert rebuilt.choices[0].logprobs is None
+        assert replayed_chunks[0].choices[0].logprobs is None
+
+
 def test_stream_chunk_builder_keeps_logprobs_from_every_text_completion_chunk() -> None:
     def chunk(text: str, offset: int, logprob: float, finish_reason: str | None) -> dict[str, object]:
         return {
