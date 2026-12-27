@@ -238,6 +238,15 @@ def _text_length_through(written: int, block: Mapping[str, object]) -> int:
     return written + len(text) if block.get("type") == "text" and isinstance(text, str) else written
 
 
+def _incomplete_text(completion_response: Mapping[str, object]) -> str:
+    """A resumable response moves the text block it stopped inside out of ``content`` into ``incomplete_content``."""
+    blocks: Final = filter(
+        None, map(as_str_mapping, as_object_list(completion_response.get("incomplete_content")) or ())
+    )
+    texts: Final = (block.get("text") for block in blocks if block.get("type") == "incomplete_text")
+    return "".join(text for text in texts if isinstance(text, str))
+
+
 def _written_after_text(
     thinking_blocks: Sequence[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock],
     completion_response: Mapping[str, object],
@@ -3821,6 +3830,10 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if input_transformations is not None:
             provider_specific_fields["input_transformations"] = input_transformations
 
+        incomplete_content: Final = completion_response.get("incomplete_content")
+        if incomplete_content:
+            provider_specific_fields["incomplete_content"] = incomplete_content
+
         if web_search_results is not None:
             provider_specific_fields["web_search_results"] = web_search_results
 
@@ -3928,7 +3941,7 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
             tool_calls=client_tool_calls,
             response_format_schema=response_format_schema,
         )
-        merged_text = text_content or ""
+        merged_text = text_content + _incomplete_text(_RESPONSE_BODY_ADAPTER.validate_python(completion_response))
         if json_extra_content:
             merged_text = merged_text + json_extra_content if merged_text else json_extra_content
 

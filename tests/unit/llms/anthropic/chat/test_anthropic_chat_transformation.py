@@ -1770,8 +1770,6 @@ def test_tool_search_usage_tracking():
     assert usage.server_tool_use.tool_search_requests == 2
 
 
-
-
 def test_defer_loading_preserved_in_transformation():
     """Test that defer_loading parameter is preserved when transforming tools"""
     config = AnthropicConfig()
@@ -11440,6 +11438,51 @@ def _transform_message_body(body: dict) -> litellm.ModelResponse:
         json_mode=False,
         prefix_prompt=None,
     )
+
+
+def _resumable_message_body(stop_reason: str, content: list[dict], incomplete_content: list[dict]) -> dict:
+    return {
+        **ANTHROPIC_DOCS_REFUSAL_MESSAGE,
+        "stop_reason": stop_reason,
+        "stop_details": {"type": stop_reason, "resumption": {"type": "unavailable"}},
+        "content": content,
+        "incomplete_content": incomplete_content,
+    }
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "server_timeout"])
+def test_resumable_response_keeps_the_text_it_stopped_inside(stop_reason: str):
+    incomplete: Final = [{"type": "incomplete_text", "text": " the cut off part", "citations": None}]
+    result: Final = _transform_message_body(
+        _resumable_message_body(stop_reason, [{"type": "text", "text": "A finished block and"}], incomplete)
+    )
+
+    message: Final = result.choices[0].message
+    assert result.choices[0].finish_reason == "length"
+    assert message.content == "A finished block and the cut off part"
+    assert message.provider_specific_fields["incomplete_content"] == incomplete
+
+
+def test_resumable_response_that_stopped_between_blocks_adds_nothing():
+    result: Final = _transform_message_body(
+        _resumable_message_body("max_tokens", [{"type": "text", "text": "A finished block"}], [])
+    )
+
+    message: Final = result.choices[0].message
+    assert message.content == "A finished block"
+    assert "incomplete_content" not in message.provider_specific_fields
+
+
+def test_resumable_response_does_not_turn_a_cut_off_tool_call_into_a_tool_call():
+    incomplete: Final = [
+        {"type": "incomplete_tool_use", "tool_use_id": "toolu_1", "name": "get_weather", "partial_json": '{"ci'}
+    ]
+    result: Final = _transform_message_body(_resumable_message_body("max_tokens", [], incomplete))
+
+    message: Final = result.choices[0].message
+    assert message.content is None
+    assert not message.tool_calls
+    assert message.provider_specific_fields["incomplete_content"] == incomplete
 
 
 def test_refusal_stop_details_kept_in_provider_specific_fields():
