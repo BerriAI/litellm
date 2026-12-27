@@ -159,14 +159,15 @@ class DualCache(BaseCache):
             return {**redis_kwargs, "ttl": self.in_memory_cache.default_ttl}
         return redis_kwargs
 
-    def set_cache(self, key: str, value: object, local_only: bool = False, **kwargs: object):
+    def set_cache(self, key, value: object, local_only: bool = False, **kwargs: object):
         # Update both Redis and in-memory cache
         try:
             if self.in_memory_cache is not None:
                 self.in_memory_cache.set_cache(key, value, **self._backfill_kwargs(kwargs))
 
             if self.redis_cache is not None and local_only is False:
-                self.redis_cache.set_cache(key, value, **self._redis_reply_write_kwargs(key, kwargs))
+                redis_kwargs: Final = self._redis_reply_write_kwargs(key, kwargs)  # pyright: ignore[reportUnknownArgumentType]  # key is untyped legacy state
+                self.redis_cache.set_cache(key, value, **redis_kwargs)
         except Exception as e:
             print_verbose(e)
 
