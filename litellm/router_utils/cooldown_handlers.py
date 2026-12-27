@@ -1086,7 +1086,7 @@ def is_caller_credential_failure(
                 call_params,
                 provider or "",
                 call_type,
-                _sends_its_own_credential(deployment, provider or "", call_type),
+                _sends_its_own_credential(deployment, router_defaults, provider or "", call_type),
                 _call_extra_header_names(call_params, deployment),
             )
             if _blamed(_AUTH_REJECTED, status)
@@ -1214,21 +1214,23 @@ def _rejected_account_headers(exception: object) -> frozenset[str]:
     )
 
 
-def _sends_its_own_credential(deployment: Deployment, provider: str, call_type: object) -> bool:
+def _sends_its_own_credential(
+    deployment: Deployment, router_defaults: Mapping[str, object], provider: str, call_type: object
+) -> bool:
     """The deployment's handler drops or overwrites a caller's key header with a credential of its own: an OAuth
     client-credentials or workload identity deployment, an Anthropic deployment on a Claude OAuth token or
     subscription, OpenAI's experimental HTTP handler, or the SDK's ``litellm.proxy_auth`` token. Those two replace
     the caller's header on chat completions, and text completions, Responses, and Messages can be bridged to chat
-    completions depending on the model and request, so a caller's key header is not counted on any of them."""
+    completions depending on the model and request, so a caller's key header is not counted on any of them. The
+    deployment's settings come from its own params, the router defaults, or its named credential."""
     from litellm.secret_managers.main import get_secret_bool
 
-    params: Final = deployment.litellm_params
-    configured: Final = params.model_dump(exclude_none=True)
+    sources: Final = _configured_by_precedence(deployment, router_defaults)
     return (
-        params.oauth_client_credentials is True
-        or not WIF_SECRET_BEARING_KEYS.isdisjoint(configured)
-        or configured.get("anthropic_auth_type") == "claude_subscription"
-        or (provider == "anthropic" and _is_claude_oauth_token(configured.get("api_key")))
+        any(source.get("oauth_client_credentials") is True for source in sources)
+        or any(not WIF_SECRET_BEARING_KEYS.isdisjoint(source) for source in sources)
+        or any(source.get("anthropic_auth_type") == "claude_subscription" for source in sources)
+        or (provider == "anthropic" and any(_is_claude_oauth_token(source.get("api_key")) for source in sources))
         or (litellm.proxy_auth is not None and call_type in _PROXY_AUTH_CALL_TYPES)
         or (
             provider in _OPENAI_PROVIDERS

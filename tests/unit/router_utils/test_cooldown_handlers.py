@@ -3739,6 +3739,52 @@ def test_a_caller_authorization_on_native_messages_replaces_the_deployment_key(b
     assert is_caller_credential_failure(deployment, {}, details, 401, _KEY_REJECTED) is True
 
 
+@pytest.mark.parametrize(
+    ("model", "own_credential", "header", "call_type"),
+    [
+        pytest.param(
+            "openai/gpt-6.2-sol",
+            {"oauth_client_credentials": True},
+            "Authorization",
+            "acompletion",
+            id="openai_oauth_client_credentials",
+        ),
+        pytest.param(
+            "anthropic/claude-opus-5-5",
+            {"api_key": "-".join(("sk", "ant", "oat01", "configured"))},
+            "x-api-key",
+            "aanthropic_messages",
+            id="anthropic_claude_oauth_token",
+        ),
+    ],
+)
+@pytest.mark.parametrize("source", ["router_defaults", "named_credential"])
+def test_a_deployment_own_credential_set_outside_its_params_still_drops_the_caller_key_header(
+    model: str,
+    own_credential: Mapping[str, object],
+    header: str,
+    call_type: str,
+    source: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        litellm,
+        "credential_list",
+        [CredentialItem(credential_name="shared-credential", credential_info={}, credential_values={**own_credential})],
+    )
+    deployment: Final = Deployment(
+        model_name="shared-model",
+        litellm_params={
+            "model": model,
+            **({"litellm_credential_name": "shared-credential"} if source == "named_credential" else {}),
+        },
+    )
+    router_defaults: Final = {**own_credential} if source == "router_defaults" else {}
+    details: Final = {"litellm_params": {"extra_headers": {header: "caller-key"}}, "call_type": call_type}
+
+    assert is_caller_credential_failure(deployment, router_defaults, details, 401, _KEY_REJECTED) is False
+
+
 _PROJECT_REJECTED_IN_MESSAGE: Final = litellm.AuthenticationError(
     message="Error code: 401 - {'error': {'code': 'invalid_project'}}", llm_provider="openai", model="m"
 )
