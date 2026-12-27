@@ -3768,7 +3768,7 @@ class RustCore(
         return selector if selector is not None and self._selectors.is_override(strategy, selector) else None
 
     def _embedding_batch(
-        self, step: Mapping[str, object], request: Mapping[str, object], input: object, *, tags: bool
+        self, step: Mapping[str, object], request: Mapping[str, object], input: object
     ) -> list[str]:  # mutable-ok: the step's answer
         """``deployments_admitting_embedding_batch`` over the candidates; when none admits the input,
         nothing while a routable, unpaused cooling deployment does (the pick waits out its cooldown),
@@ -3789,10 +3789,8 @@ class RustCore(
         pool_ids: Final = [found for record in pool if (found := picked_id(record)) is not None]
         cooling: Final = [id for id, _ in self._cooldowns.get_active_cooldowns(pool_ids, None)]  # pyright: ignore[reportArgumentType]  # a list of ids
         routable: Final = _region_routable(pool, request, True, self._resolved.enable_pre_call_checks)
-        routable_cooling: Final = (
-            self._tag_routable_ids(str(step.get("model")), pool, routable, frozenset(cooling), request)
-            if tags
-            else frozenset(id for record in routable if (id := picked_id(record)) in cooling)
+        routable_cooling: Final = self._tag_routable_ids(
+            str(step.get("model")), pool, routable, frozenset(cooling), request
         )
         kept: Final = deployments_when_none_admits_embedding_batch(
             candidates, pool, routable_cooling, sent, dict(request)
@@ -3800,15 +3798,13 @@ class RustCore(
         return [found for record in kept if (found := picked_id(record)) is not None]
 
     def _routable_group(
-        self, step: Mapping[str, object], request: Mapping[str, object], *, has_input: bool, tags: bool
+        self, step: Mapping[str, object], request: Mapping[str, object], *, has_input: bool
     ) -> Sequence[Mapping[str, object]]:
-        """The step's caller pool, as the strategy stage lists it, cut to what region and, when ``tags``,
-        tag routing would send the request to, including deployments that cooldowns, budgets, health
-        checks, ``order``, or pins leave out of this pick."""
+        """The step's caller pool, as the strategy stage lists it, cut to what region and tag routing
+        would send the request to, including deployments that cooldowns, budgets, health checks,
+        ``order``, or pins leave out of this pick."""
         pool: Final = self._records_of(step.get("pool"))
         routable: Final = _region_routable(pool, request, has_input, self._resolved.enable_pre_call_checks)
-        if not tags:
-            return routable
         pool_ids: Final = frozenset(found for record in pool if (found := picked_id(record)) is not None)
         tag_routable: Final = self._tag_routable_ids(str(step.get("model")), pool, routable, pool_ids, request)
         return tuple(record for record in routable if picked_id(record) in tag_routable)
@@ -3838,7 +3834,7 @@ class RustCore(
         if step.get("stage") == "media_refusing":
             return self._media_refusing(step, request)
         if step.get("stage") == "embedding_batch":
-            return self._embedding_batch(step, request, input, tags=True)
+            return self._embedding_batch(step, request, input)
         if step.get("stage") == "override_check":
             selector = self._override_selector(step, request) if override_pre_call_check else None
             if selector is not None:
@@ -3879,7 +3875,6 @@ class RustCore(
                     step,
                     request,
                     has_input=messages is not None or input is not None,
-                    tags=True,
                 ),
             )
         )
@@ -3910,7 +3905,7 @@ class RustCore(
         if step.get("stage") == "media_refusing":
             return self._media_refusing(step, request)
         if step.get("stage") == "embedding_batch":
-            return self._embedding_batch(step, request, input, tags=False)
+            return self._embedding_batch(step, request, input)
         if step.get("stage") == "override_check":
             selector = self._override_selector(step, request)
             if selector is not None:
@@ -3940,7 +3935,6 @@ class RustCore(
                 step,
                 request,
                 has_input=messages is not None or input is not None,
-                tags=False,
             ),
         )
         if picked is not None and self._selectors.is_override(strategy, selector):
@@ -4032,21 +4026,16 @@ class RustCore(
         request: Mapping[str, object],
         *,
         has_input: bool,
-        tags: bool,
     ) -> tuple[CooldownDeploymentInfo, ...] | None:
         """``RouterRateLimitError.cooldown_deployments``: the cooling deployments the request could
-        route to (region and, on an async pick, tag routing over the deployments the core listed
-        before its cooldown filter); ``None`` when the strategy refused every candidate."""
+        route to (region and tag routing over the deployments the core listed before its cooldown
+        filter); ``None`` when the strategy refused every candidate."""
         request_ids: Final = step.get("error_request_ids")
         if request_ids is None:
             return None
         records: Final = self._records_of(request_ids)
         routable: Final = _region_routable(records, request, has_input, self._resolved.enable_pre_call_checks)
-        route: Final = (
-            self._tag_routable_ids(group, records, routable, frozenset(cooling), request)
-            if tags
-            else frozenset(id for record in routable if (id := picked_id(record)) is not None)
-        )
+        route: Final = self._tag_routable_ids(group, records, routable, frozenset(cooling), request)
         return get_cooldown_deployment_info(RoutingContext(self), route, cooling)  # pyright: ignore[reportArgumentType]  # reads registry()
 
     def _tag_routable_ids(
@@ -4110,7 +4099,6 @@ class RustCore(
         pass_through: str = "",
         request: Mapping[str, object] | None = None,
         has_input: bool = True,
-        tags: bool = True,
     ) -> BaseException:
         """The error a call or pick that failed before any attempt raises; ``pass_through`` names
         the selection kind (``pass_through``/``async_pass_through``) whose errors it words."""
@@ -4241,7 +4229,7 @@ class RustCore(
                 cooldown_list=cooling,
                 model_ids=list(ids),  # pyright: ignore[reportArgumentType]  # a list of ids
                 cooldown_deployments=self._routable_cooled_info(
-                    step, str(group), cooling, request or {}, has_input=has_input, tags=tags
+                    step, str(group), cooling, request or {}, has_input=has_input
                 ),
             )
         if last is not None:
@@ -4609,7 +4597,7 @@ class _Selection:
         """A deployment as served: its record, with the litellm_params values JSON carries as text."""
         return _with_live_params(self._core, typed_deployment(as_str_mapping(record) or {}))
 
-    def _failed(self, step: Mapping[str, object], *, sync: bool) -> BaseException:
+    def _failed(self, step: Mapping[str, object]) -> BaseException:
         core: Final = self._core
         error: Final = core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
             step,
@@ -4618,7 +4606,6 @@ class _Selection:
             pass_through=self._kind,
             request=self._request,
             has_input=self._messages is not None or self._input is not None,
-            tags=not sync,
         )
         if self._kind not in ("pass_through", "sync_pick"):
             _log_refused_pick(self._request, error)
@@ -4670,7 +4657,7 @@ class _Selection:
                     # `_core_async_get_available_deployment` resolves its pick to a pod.
                     return await self._resolved_pod(core, done)
                 case "failed":
-                    raise self._failed(step, sync=False)
+                    raise self._failed(step)
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
 
@@ -4706,7 +4693,7 @@ class _Selection:
                     # `get_available_deployment` resolves its pick to a pod.
                     return self._resolved_pod_sync(core, done)
                 case "failed":
-                    raise self._failed(step, sync=True)
+                    raise self._failed(step)
                 case other:  # pyright: ignore[reportUnnecessaryComparison]  # a kind the bridge returns but the stub does not list
                     raise RuntimeError(f"router-core returned an unknown step {other!r}")
 
@@ -5144,7 +5131,7 @@ class _Driver:
         """The error a pick an event names raised, as a failed step with that error raises it."""
         model: Final = str(event.get("failed_model") or event.get("model"))
         refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
-            event, model, None, request=self._request, has_input=self._has_input(), tags=not self._sync
+            event, model, None, request=self._request, has_input=self._has_input()
         )
         return response_not_found(self._plan, self._request, refusal)
 
@@ -6556,7 +6543,7 @@ class _Driver:
         primary: Final = self._error_the_client_gets()
         if primary is None:
             refusal: Final = self._core._failure_error(  # pyright: ignore[reportPrivateUsage]  # see above
-                step, model, self._last_error, request=self._request, has_input=self._has_input(), tags=not self._sync
+                step, model, self._last_error, request=self._request, has_input=self._has_input()
             )
             return response_not_found(self._plan, self._request, refusal)
         if self._order_failure is not None:

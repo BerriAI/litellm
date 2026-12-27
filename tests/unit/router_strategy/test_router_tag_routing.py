@@ -3,6 +3,8 @@
 
 
 import logging
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final, Literal
 
 import pytest
@@ -346,6 +348,55 @@ async def test_sync_completion_routes_by_tag_inside_a_running_event_loop() -> No
     routed: Final = frozenset(_sync_routed_id(router, "completion", {"tags": ["paid"]}) for _ in range(20))
 
     assert routed == {"chat-paid"}
+
+
+def _tagged_deployment(
+    model_name: str,
+    model: str,
+    tag: str,
+    *,
+    model_info: Mapping[str, object] = MappingProxyType({}),
+    **litellm_params: object,
+) -> dict[str, object]:
+    return {
+        "model_name": model_name,
+        "litellm_params": {"model": model, "tags": [tag], **litellm_params},
+        "model_info": {"id": f"{model_name}-{tag}", **model_info},
+    }
+
+
+def test_sync_embedding_refuses_a_batch_only_out_of_tag_cooled_deployments_could_take() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _tagged_deployment(
+                "embed",
+                "text-embedding-3-small",
+                "paid",
+                mock_response=[0.1],
+                model_info={"max_embedding_batch_size": 1},
+            ),
+            _tagged_deployment("embed", "text-embedding-3-small", "free", mock_response=[0.1]),
+        ],
+        enable_tag_filtering=True,
+    )
+    _cool_down(router, "embed-free")
+
+    with pytest.raises(litellm.BadRequestError, match="max_embedding_batch_size=1"):
+        router.embedding("embed", ["a", "b"], metadata={"tags": ["paid"]})
+
+
+def test_sync_completion_over_every_tag_deployment_tpm_refuses_though_an_out_of_tag_one_fits() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            _tagged_deployment("chat", "gpt-4o", "paid", mock_response="hi", tpm=5),
+            _tagged_deployment("chat", "gpt-4o", "free", mock_response="hi", tpm=1_000_000),
+        ],
+        enable_tag_filtering=True,
+        routing_strategy="usage-based-routing-v2",
+    )
+
+    with pytest.raises(litellm.RequestOverDeploymentTpmError, match="over the largest tpm limit of 5"):
+        router.completion("chat", [{"role": "user", "content": "hello there " * 50}], metadata={"tags": ["paid"]})
 
 
 def test_tag_routing_with_list_of_tags():
@@ -2854,6 +2905,36 @@ async def test_cooled_tag_probe_does_not_mutate_the_policy_bucket():
         )
 
     assert metadata == {"tags": ["quality:high"], "inherited_tags": []}
+    assert exc_info.value.cooldown_deployments is not None
+    assert {deployment["model_id"] for deployment in exc_info.value.cooldown_deployments} == {
+        "quality-high-1",
+        "quality-high-2",
+    }
+
+
+def _sync_call_on_cooled_group(router: litellm.Router, call: str, metadata: dict[str, list[str]]) -> object:
+    messages: Final = [{"role": "user", "content": "hello"}]
+    match call:
+        case "completion":
+            return router.completion("gpt-4", messages, metadata=metadata, mock_response="hi")
+        case "completion_with_retries":
+            return router.completion("gpt-4", messages, metadata=metadata, mock_response="hi", num_retries=1)
+        case "embedding":
+            return router.embedding("gpt-4", ["hello"], metadata=metadata, mock_response=[0.1])
+        case _:
+            return router.get_available_deployment(
+                model="gpt-4", request_kwargs={"metadata": metadata}, messages=messages
+            )
+
+
+@pytest.mark.parametrize("call", ("completion", "completion_with_retries", "embedding", "get_available_deployment"))
+def test_sync_rate_limit_error_names_only_the_cooled_deployments_the_tags_route_to(call: str) -> None:
+    router: Final = _quality_high_cost_low_router()
+    _cool_down(router, "quality-high-1", "quality-high-2", "cost-low-1", "cost-low-2")
+
+    with pytest.raises(RouterRateLimitError) as exc_info:
+        _sync_call_on_cooled_group(router, call, {"tags": ["quality:high"]})
+
     assert exc_info.value.cooldown_deployments is not None
     assert {deployment["model_id"] for deployment in exc_info.value.cooldown_deployments} == {
         "quality-high-1",
