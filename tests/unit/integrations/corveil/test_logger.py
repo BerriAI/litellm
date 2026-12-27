@@ -81,17 +81,17 @@ class Clock:
 
 
 class Corveil:
-    """A stand-in for Corveil that answers every upload, or every whoami, with one status. Nothing leaves the test."""
+    """A stand-in for Corveil that answers every upload, or every health check, with one status. Nothing leaves the test."""
 
-    def __init__(self, status: int = 201, whoami_status: int = 200) -> None:
+    def __init__(self, status: int = 201, check_status: int = 200) -> None:
         self.status = status
-        self.whoami_status = whoami_status
+        self.check_status = check_status
         self.requests: list[httpx.Request] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
-        if request.url.path == "/api/auth/whoami":
-            return httpx.Response(self.whoami_status, json={"org_name": "Example"})
+        if request.method == "GET":
+            return httpx.Response(self.check_status, json={"object": "list", "data": []})
         return httpx.Response(self.status, json={"id": "artifact"})
 
     def async_client(self) -> AsyncHTTPHandler:
@@ -957,25 +957,73 @@ def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypa
 
 
 @pytest.mark.parametrize(
-    ("whoami_status", "status", "message"),
+    ("check_status", "status", "message"),
     [
         (200, "healthy", None),
         (401, "unhealthy", "Corveil at https://corveil.test rejected CORVEIL_API_KEY (401)"),
+        (403, "unhealthy", "Corveil at https://corveil.test rejected CORVEIL_API_KEY (403)"),
         (503, "unhealthy", "Corveil at https://corveil.test answered 503"),
     ],
 )
 def test_the_health_check_asks_corveil_whether_it_accepts_the_key(
-    whoami_status: int, status: str, message: str | None
+    check_status: int, status: str, message: str | None
 ) -> None:
-    corveil: Final = Corveil(whoami_status=whoami_status)
+    corveil: Final = Corveil(check_status=check_status)
     logger: Final = _logger(corveil, Clock(SECOND_ANSWERED))
 
     result: Final = asyncio.run(logger.async_health_check())
 
     assert result == {"status": status, "error_message": message}
-    request: Final = corveil.requests[0]
-    assert (request.method, str(request.url)) == ("GET", "https://corveil.test/api/auth/whoami")
+    (request,) = corveil.requests
+    assert (request.method, str(request.url)) == ("GET", "https://corveil.test/v1/models")
     assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
+
+
+@pytest.mark.parametrize("key_works", [True, False])
+def test_the_health_check_is_right_for_a_gateway_only_key(key_works: bool) -> None:
+    """
+    Corveil's default kind of key may upload conversations and use /v1, but the rest of its API answers it 401.
+
+    A revoked, expired or wrong key gets a 401 everywhere.
+    """
+
+    def corveil(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200 if key_works and request.url.path.startswith("/v1/") else 401)
+
+    logger: Final = CorveilLogger(
+        settings=_settings(),
+        http_client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(corveil))),
+    )
+
+    result: Final = asyncio.run(logger.async_health_check())
+
+    assert result["status"] == ("healthy" if key_works else "unhealthy")
+
+
+@pytest.mark.parametrize(
+    ("check_status", "status", "message"),
+    [
+        (
+            200,
+            "healthy",
+            "Corveil at https://corveil.test is reachable. Only per-email keys are configured "
+            "(CORVEIL_KEYS_BY_EMAIL), and they are not checked",
+        ),
+        (503, "unhealthy", "Corveil at https://corveil.test answered 503"),
+    ],
+)
+def test_the_health_check_with_only_per_email_keys_says_they_are_not_checked(
+    check_status: int, status: str, message: str
+) -> None:
+    corveil: Final = Corveil(check_status=check_status)
+    settings: Final = _settings(api_key="", keys_by_email=MappingProxyType({"dana@example.com": FAKE_KEY}))
+
+    result: Final = asyncio.run(_logger(corveil, Clock(SECOND_ANSWERED), settings).async_health_check())
+
+    assert result == {"status": status, "error_message": message}
+    (request,) = corveil.requests
+    assert str(request.url) == "https://corveil.test/health"
+    assert "Authorization" not in request.headers
 
 
 def test_the_health_check_without_a_key_does_not_call_corveil() -> None:

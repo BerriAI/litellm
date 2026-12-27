@@ -81,6 +81,12 @@ def _unhealthy(message: str) -> IntegrationHealthCheckStatus:
     return IntegrationHealthCheckStatus(status="unhealthy", error_message=message)
 
 
+def _unexpected_answer(settings: CorveilSettings, status: int | str) -> str:
+    if isinstance(status, str):
+        return f"could not reach Corveil at {settings.url}, {status}"
+    return f"Corveil at {settings.url} answered {status}"
+
+
 class CorveilLogger(CustomLogger):
     """Sends each conversation the proxy handles to Corveil, once it has gone quiet."""
 
@@ -303,23 +309,53 @@ class CorveilLogger(CustomLogger):
         return upload_finished(upload_id, response.status_code, response.text, upload.turns)
 
     async def async_health_check(self) -> IntegrationHealthCheckStatus:
-        """Answer the admin ui's test button by asking Corveil whether it accepts the configured key."""
+        """
+        Answer the admin ui's test button by asking Corveil whether it accepts the configured key.
+
+        It lists models, because that is a read both kinds of Corveil key may do. A gateway-only key can upload
+        conversations, but Corveil's own API answers it 401.
+        """
         settings: Final = self.refreshed_settings()
         if not settings.api_key:
+            return await self._health_without_a_shared_key(settings)
+        status: Final = await self._status_of(
+            f"{settings.url}/v1/models", {"Authorization": f"Bearer {settings.api_key}"}
+        )
+        if status == 200:
+            return IntegrationHealthCheckStatus(status="healthy", error_message=None)
+        if status in _REJECTED_KEY_STATUSES:
+            return _unhealthy(f"Corveil at {settings.url} rejected CORVEIL_API_KEY ({status})")
+        return _unhealthy(_unexpected_answer(settings, status))
+
+    async def _health_without_a_shared_key(self, settings: CorveilSettings) -> IntegrationHealthCheckStatus:
+        """
+        Per-email keys alone are a setup that works, so it is healthy when Corveil can be reached.
+
+        The keys themselves are not tried, since one person's key says nothing about the others, and the message
+        says so.
+        """
+        if not settings.keys_by_email:
             return _unhealthy("CORVEIL_API_KEY is not set")
+        status: Final = await self._status_of(f"{settings.url}/health", {})
+        if status != 200:
+            return _unhealthy(_unexpected_answer(settings, status))
+        return IntegrationHealthCheckStatus(
+            status="healthy",
+            error_message=(
+                f"Corveil at {settings.url} is reachable. Only per-email keys are configured "
+                "(CORVEIL_KEYS_BY_EMAIL), and they are not checked"
+            ),
+        )
+
+    async def _status_of(self, url: str, headers: Mapping[str, str]) -> int | str:
+        """The status Corveil answers a GET with, or the name of the error when it cannot be reached."""
         try:
             response: Final = await self.http_client.get(
-                f"{settings.url}/api/auth/whoami",
-                headers={"Authorization": f"Bearer {settings.api_key}", "User-Agent": user_agent()},
-                timeout=_HEALTH_CHECK_TIMEOUT_SECONDS,
+                url, headers={**headers, "User-Agent": user_agent()}, timeout=_HEALTH_CHECK_TIMEOUT_SECONDS
             )
         except Exception as error:  # noqa: BLE001  # an unreachable Corveil is the answer, not a server error
-            return _unhealthy(f"could not reach Corveil at {settings.url}, {type(error).__name__}")
-        if response.status_code == 200:
-            return IntegrationHealthCheckStatus(status="healthy", error_message=None)
-        if response.status_code in _REJECTED_KEY_STATUSES:
-            return _unhealthy(f"Corveil at {settings.url} rejected CORVEIL_API_KEY ({response.status_code})")
-        return _unhealthy(f"Corveil at {settings.url} answered {response.status_code}")
+            return type(error).__name__
+        return response.status_code
 
     def flush_all_sync(self) -> None:
         """On shutdown, send what is still buffered instead of dropping it, retries under the id they already have."""

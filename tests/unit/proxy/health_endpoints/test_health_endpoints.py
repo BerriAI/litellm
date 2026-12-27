@@ -6181,6 +6181,7 @@ async def test_health_services_endpoint_pointfive_blocks_non_admin(monkeypatch, 
     "status,error_message,message",
     [
         ("healthy", None, "Corveil is healthy"),
+        ("healthy", "per-email keys are not checked", "per-email keys are not checked"),
         ("unhealthy", "CORVEIL_API_KEY is not set", "CORVEIL_API_KEY is not set"),
         (
             "unhealthy",
