@@ -3900,7 +3900,7 @@ async def customer_accounting_counters(
             admitted_scopes
             if admitted_scopes is not None
             else (
-                await get_customer_scopes_for_accounting(ids, prisma_client, user_api_key_cache)
+                await get_customer_scopes_for_accounting(ids, user_api_key_cache)
                 if prisma_client is not None
                 else ()
             )

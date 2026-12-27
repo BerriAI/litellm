@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS (\n    SELECT 1\n    FROM \"LiteLLM_ObjectPermissionTable\"\n    WHERE object_permission_id = $1 AND cardinality(apps) > 0\n) AS \"has_app_grants!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "has_app_grants!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fb8ff919138ce2275983ec40a4df46798d93c14a9a86107b8360f90bd6d2995e"
+}

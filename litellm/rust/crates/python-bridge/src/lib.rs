@@ -86,10 +86,10 @@ mod _rust {
     use crate::db_repository::{
         RustAccessGroupRepository, RustAgentIdentityRepository, RustAuditLogRepository,
         RustBudgetRepository, RustBudgetWindowSpendRepository, RustCredentialRepository,
-        RustEndUserRepository, RustJwtKeyMappingRepository, RustKeyLookupRepository,
-        RustKeyOwnersRepository, RustKeyRepository, RustModelAccessGroupRepository,
-        RustObjectPermissionRepository, RustOrganizationRepository, RustProjectRepository,
-        RustProxyModelRepository, RustSpendLogRepository, RustTagRepository,
+        RustCustomerHierarchyRepository, RustEndUserRepository, RustJwtKeyMappingRepository,
+        RustKeyLookupRepository, RustKeyOwnersRepository, RustKeyRepository,
+        RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
+        RustProjectRepository, RustProxyModelRepository, RustSpendLogRepository, RustTagRepository,
         RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
     };
     #[cfg(feature = "panic-test")]
@@ -300,6 +300,7 @@ mod tests {
                 "RustBudgetRepository",
                 "RustBudgetWindowSpendRepository",
                 "RustCredentialRepository",
+                "RustCustomerHierarchyRepository",
                 "RustEndUserRepository",
                 "RustUserRepository",
                 "RustOrganizationRepository",

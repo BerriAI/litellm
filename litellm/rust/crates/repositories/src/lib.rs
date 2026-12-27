@@ -20,6 +20,7 @@ mod budget;
 mod budget_window_spend;
 mod config;
 mod credential;
+mod customer_hierarchy;
 mod database;
 mod end_user;
 mod gateway_request;
@@ -53,6 +54,9 @@ pub use budget::{Budget, BudgetRepository};
 pub use budget_window_spend::{BudgetWindowSpend, BudgetWindowSpendRepository};
 pub use config::{ConfigParam, ConfigRepository};
 pub use credential::{Credential, CredentialRepository, StoredCredential};
+pub use customer_hierarchy::{
+    CustomerHierarchyRepository, CustomerMemberRow, CustomerOrgRow, CustomerPolicy, CustomerTeamRow,
+};
 pub use database::{Database, Side};
 pub use end_user::{EndUserRecord, EndUserRepository};
 pub use gateway_request::{GatewayRequestCount, GatewayRequestRepository};

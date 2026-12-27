@@ -3,7 +3,7 @@ from collections.abc import Mapping
 from datetime import datetime, time, timezone
 from types import SimpleNamespace
 from typing import Final
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import Request
@@ -12,6 +12,7 @@ import litellm
 import litellm.proxy.proxy_server as ps
 from litellm.accounting.projection import project
 from litellm.models.budget import BudgetLimit
+from litellm.repositories.customer_hierarchy_repository import CustomerPolicy
 from litellm.models.budget_window_spend import BudgetWindowSpend
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
@@ -316,8 +317,9 @@ async def test_outer_callback_resolves_cached_hierarchy_into_accounting(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("moved_member", (False, True))
-async def test_accounting_retains_stamped_parent_ids(accounting_state, moved_member):
-    _, _, prisma = accounting_state
+async def test_accounting_retains_stamped_parent_ids(
+    accounting_state, moved_member, rust_auth_stores: RustAuthStores
+):
     cache: Final = UserApiKeyCache()
     if moved_member:
         await cache.async_set_cache(
@@ -333,26 +335,17 @@ async def test_accounting_retains_stamped_parent_ids(accounting_state, moved_mem
                 ),
             ),
         )
-    record: Final = SimpleNamespace(
-        model_dump=lambda: {
-            "spend": 1.0,
-            "budget": {"budget_limits": [limit.model_dump() for limit in LIMITS]},
-        }
-    )
-    prisma.db.litellm_customerorganizationtable.find_unique = AsyncMock(return_value=record)
-    prisma.db.litellm_customerteamtable.find_unique = AsyncMock(return_value=record)
+    budget: Final = {"budget_limits": [limit.model_dump() for limit in LIMITS]}
+    rust_auth_stores.customer_hierarchy.organization_policies["org"] = CustomerPolicy(spend=1.0, budget=budget)
+    rust_auth_stores.customer_hierarchy.team_policies["team"] = CustomerPolicy(spend=2.0, budget=budget)
     scopes: Final = await get_customer_scopes_for_accounting(
         CustomerHierarchyIds("org", "team" if moved_member else None, "member" if moved_member else None),
-        prisma,
         cache,
     )
     assert {scope.entity_id for scope in scopes} == ({"org", "team", "member"} if moved_member else {"org"})
     expected: Final = tuple(limit.model_dump() for limit in LIMITS)
     assert all(tuple(limit.model_dump() for limit in scope.budget_limits) == expected for scope in scopes)
-    prisma.db.litellm_customerorganizationtable.find_unique.assert_awaited_once_with(
-        where={"customer_org_id": "org"},
-        include={"budget": True},
-    )
+    assert tuple(scope.spend for scope in scopes) == ((1.0, 2.0, 0.0) if moved_member else (1.0,))
 
 
 @pytest.mark.asyncio
@@ -376,7 +369,7 @@ async def test_auth_rejects_redis_outage_with_503(accounting_state):
 @pytest.mark.parametrize("ledger", (False, True))
 @pytest.mark.parametrize("failure", (False, True))
 async def test_admitted_windows_are_charged_during_policy_outage(
-    accounting_state, monkeypatch: pytest.MonkeyPatch, member, ledger: bool, failure
+    accounting_state, monkeypatch: pytest.MonkeyPatch, member, ledger: bool, failure, rust_auth_stores: RustAuthStores
 ):
     writer, prisma = accounting_state[1:]
     backend: Final = _RustBackend(monkeypatch)  # a customer request stores a delivery whatever the setting says
@@ -401,13 +394,7 @@ async def test_admitted_windows_are_charged_during_policy_outage(
             scopes=scopes,
         ),
     )
-    for table in (
-        prisma.db.litellm_customerorganizationtable,
-        prisma.db.litellm_customerteamtable,
-        prisma.db.litellm_customermembertable,
-    ):
-        table.find_unique = AsyncMock(side_effect=ConnectionError("policy database unavailable"))
-        table.find_many = AsyncMock(side_effect=ConnectionError("policy database unavailable"))
+    rust_auth_stores.customer_hierarchy.failure = ConnectionError("policy database unavailable")
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": ledger})
     monkeypatch.setattr(ps, "disable_spend_logs", True)
     admitted: Final = await resolve_customer_hierarchy(

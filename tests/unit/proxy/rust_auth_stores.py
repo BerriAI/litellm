@@ -27,6 +27,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.repositories import rust_database
+from litellm.repositories.customer_hierarchy_repository import CustomerMemberRow, CustomerOrgRow, CustomerPolicy
 from litellm.rust_bridge._rust import (
     RustAccessGroupRepository,
     RustAgentIdentityRepository,
@@ -34,6 +35,7 @@ from litellm.rust_bridge._rust import (
     RustBudgetRepository,
     RustBudgetWindowSpendRepository,
     RustCredentialRepository,
+    RustCustomerHierarchyRepository,
     RustDatabaseFailure,
     RustEndUserRepository,
     RustJwtKeyMappingRepository,
@@ -443,6 +445,35 @@ class FakeProxyModelStore:
 
     async def set_model_info(self, model_id: str, model_info: str) -> bool:
         return await self._update(model_id, {"model_info": json.loads(model_info)}) is not None
+
+
+@dataclass
+class FakeCustomerHierarchyStore:
+    """Customer member rows by ``customer_member_id`` and the organization rows aliases are looked up in."""
+
+    members: dict[str, CustomerMemberRow] = field(default_factory=dict)
+    organization_rows: tuple[CustomerOrgRow, ...] = ()
+
+    organization_policies: dict[str, CustomerPolicy] = field(default_factory=dict)
+    team_policies: dict[str, CustomerPolicy] = field(default_factory=dict)
+    failure: Exception | None = None
+
+    async def organization_policy(self, entity_id: str) -> str | None:
+        return _encoded(self.failure or self.organization_policies.get(entity_id))
+
+    async def team_policy(self, entity_id: str) -> str | None:
+        return _encoded(self.failure or self.team_policies.get(entity_id))
+
+    async def member(self, customer_member_id: str) -> str | None:
+        if self.failure is not None:
+            raise self.failure
+        found: Final = self.members.get(customer_member_id)
+        return None if found is None else found.model_dump_json()
+
+    async def organizations(self, alias: str) -> list[str]:
+        if self.failure is not None:
+            raise self.failure
+        return [row.model_dump_json() for row in self.organization_rows if row.alias == alias][:2]
 
 
 @dataclass
@@ -869,6 +900,10 @@ class FakeAccessGroupStore(FakeFindStore):
 
 
 class FakeObjectPermissionStore(FakeFindStore):
+    async def has_app_grants(self, object_permission_id: str) -> bool:
+        found: Final = await self._find(object_permission_id, use_writer=False)
+        return found is not None and bool(json.loads(found).get("apps"))
+
     async def find_by_object_permission_id(self, object_permission_id: str, *, use_writer: bool = False) -> str | None:
         found: Final = await self._find(object_permission_id, use_writer=use_writer)
         return None if found is None else json.dumps({"mcp_auth_profiles": None, **json.loads(found)})
@@ -1075,6 +1110,7 @@ class RustAuthStores:
     budget: FakeBudgetStore = field(default_factory=FakeBudgetStore)
     credential: FakeCredentialStore = field(default_factory=FakeCredentialStore)
     end_user: FakeEndUserStore = field(default_factory=FakeEndUserStore)
+    customer_hierarchy: FakeCustomerHierarchyStore = field(default_factory=FakeCustomerHierarchyStore)
     user: FakeUserStore = field(default_factory=FakeUserStore)
     team: FakeTeamStore = field(default_factory=FakeTeamStore)
     team_membership: FakeTeamMembershipStore = field(default_factory=FakeTeamMembershipStore)
@@ -1099,6 +1135,7 @@ class RustAuthStores:
             RustBudgetRepository: self.budget,
             RustCredentialRepository: self.credential,
             RustEndUserRepository: self.end_user,
+            RustCustomerHierarchyRepository: self.customer_hierarchy,
             RustUserRepository: self.user,
             RustTeamRepository: self.team,
             RustTeamMembershipRepository: self.team_membership,

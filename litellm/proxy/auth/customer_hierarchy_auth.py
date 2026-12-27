@@ -14,7 +14,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypeAlias
 
 from fastapi import HTTPException, status
-from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm._internal_context import with_service_target
@@ -38,15 +38,21 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache, get_m
 from litellm.proxy.management_helpers.customer_hierarchy import (
     ErrorCode,
     Failure,
-    PrismaRecord,
     customer_row_reset_at,
     effective_member_budget,
     related_budget,
     utc_now,
 )
 from litellm.redis.stores.auth_cache import AuthObject
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import CustomerTeamRepository
+from litellm.repositories.customer_hierarchy_repository import (
+    CustomerMemberRow,
+    CustomerOrgRow,
+    CustomerTeamRow,
+    find_customer_member,
+    find_customer_organizations_by_alias,
+    find_organization_policy,
+    find_team_policy,
+)
 from litellm.rust_bridge._rust import jwt_claims
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerBudgetWindowUsage,
@@ -70,46 +76,7 @@ if TYPE_CHECKING:
 CUSTOMER_MEMBER_ID_HEADER: Final = "x-litellm-customer-member-id"
 CUSTOMER_ORG_ALIAS_HEADER: Final = "x-litellm-customer-org-alias"
 CUSTOMER_TEAM_ID_HEADER: Final = "x-litellm-customer-team-id"
-_ORGANIZATION_INCLUDE: Final = {"budget": True}
-_TEAM_INCLUDE: Final = {"budget": True, "budget_override": True}
-_MEMBER_INCLUDE: Final = {"budget": True, "budget_override": True, "parent_org": {"include": {"budget": True}}}
 _EXPIRY: Final[TypeAdapter[datetime | None]] = TypeAdapter(datetime | None)
-_TEAM_IDS: Final = TypeAdapter(tuple[str, ...])
-_SPEND: Final = TypeAdapter(float)
-
-
-class _OrganizationRow(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    customer_org_id: str
-    alias: str | None = None
-    spend: float = 0.0
-    budget: Mapping[str, object] | None = None
-
-
-class _TeamRow(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    customer_team_id: str
-    alias: str | None = None
-    spend: float = 0.0
-    budget: Mapping[str, object] | None = None
-    budget_override: Mapping[str, object] | None = None
-    budget_override_expires_at: datetime | None = None
-
-
-class _MemberRow(BaseModel):
-    model_config = ConfigDict(frozen=True, extra="ignore")
-
-    customer_member_id: str
-    alias: str | None = None
-    spend: float = 0.0
-    budget: Mapping[str, object] | None = None
-    budget_override: Mapping[str, object] | None = None
-    budget_override_expires_at: datetime | None = None
-    parent_org: _OrganizationRow
-    parent_team_ids: tuple[str, ...] = ()
-    teams: tuple[_TeamRow, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,7 +210,7 @@ def customer_scope(
     )
 
 
-def _team_scope(team: _TeamRow, now: datetime) -> CustomerScopeAuth:
+def _team_scope(team: CustomerTeamRow, now: datetime) -> CustomerScopeAuth:
     budget: Final = related_budget(team.budget, now)
     override: Final = related_budget(team.budget_override, now, budget.max_budget if budget is not None else None)
     return customer_scope(
@@ -255,19 +222,15 @@ def _team_scope(team: _TeamRow, now: datetime) -> CustomerScopeAuth:
     ).model_copy(update={"alias": team.alias})
 
 
-def customer_hierarchy_from_member_row(row: Mapping[str, object], now: datetime) -> CustomerHierarchyAuth:
-    """The org, team and member scopes of one member row loaded with ``_MEMBER_INCLUDE`` plus its ``teams`` rows.
+def customer_hierarchy_from_member_row(member: CustomerMemberRow, now: datetime) -> CustomerHierarchyAuth:
+    """The org, team and member scopes of one member row.
     The member's limits are its effective budget: the selected organization template under any unexpired override.
-    ``scopes`` charges the first team in ``parent_team_ids``; ``select_customer_team`` swaps in another.
+    ``scopes`` charges the member's first team; ``select_customer_team`` swaps in another.
     """
-    member: Final = _MemberRow.model_validate(row)
     organization: Final = member.parent_org
     template: Final = related_budget(member.budget, now)
     override: Final = related_budget(member.budget_override, now, template.max_budget if template is not None else None)
-    teams_by_id: Final = {team.customer_team_id: team for team in member.teams}
-    team_scopes: Final = tuple(
-        _team_scope(teams_by_id[team_id], now) for team_id in member.parent_team_ids if team_id in teams_by_id
-    )
+    team_scopes: Final = tuple(_team_scope(team, now) for team in member.teams)
     return CustomerHierarchyAuth(
         customer_member_id=member.customer_member_id,
         customer_member_alias=member.alias,
@@ -310,9 +273,8 @@ def select_customer_team(hierarchy: CustomerHierarchyAuth, customer_team_id: str
     )
 
 
-def customer_hierarchy_from_organization_row(row: Mapping[str, object], now: datetime) -> CustomerHierarchyAuth:
+def customer_hierarchy_from_organization_row(organization: CustomerOrgRow, now: datetime) -> CustomerHierarchyAuth:
     """The organization scope alone, for a request that named an organization alias and no member."""
-    organization: Final = _OrganizationRow.model_validate(row)
     return CustomerHierarchyAuth(
         customer_org_id=organization.customer_org_id,
         customer_org_alias=organization.alias,
@@ -328,22 +290,9 @@ def customer_hierarchy_from_organization_row(row: Mapping[str, object], now: dat
     )
 
 
-def _member_table(prisma_client: "PrismaClient") -> TableActions[PrismaRecord]:
-    return prisma_client.db.litellm_customermembertable  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportAny]  # prisma tables are generated at build time
-
-
-def _team_table(prisma_client: "PrismaClient") -> TableActions[PrismaRecord]:
-    return prisma_client.db.litellm_customerteamtable  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportAny]  # generated client
-
-
-def _organization_table(prisma_client: "PrismaClient") -> TableActions[PrismaRecord]:
-    return prisma_client.db.litellm_customerorganizationtable  # pyright: ignore[reportAttributeAccessIssue, reportUnknownMemberType, reportAny]  # prisma tables are generated at build time
-
-
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_customer_hierarchy(
     customer_member_id: str,
-    prisma_client: "PrismaClient",
     user_api_key_cache: UserApiKeyCache,
     now: datetime | None = None,
 ) -> CustomerHierarchyAuth | None:
@@ -352,39 +301,25 @@ async def get_customer_hierarchy(
     if cached is not None:
         return cached
     lease: Final = await user_api_key_cache.lease(cache_key)
-    row: Final = await _member_table(prisma_client).find_unique(
-        where={"customer_member_id": customer_member_id}, include=_MEMBER_INCLUDE
-    )
-    if row is None:
+    member: Final = await find_customer_member(customer_member_id)
+    if member is None:
         return None
     loaded_at: Final = now if now is not None else utc_now()
-    team_ids: Final = _TEAM_IDS.validate_python(row.model_dump().get("parent_team_ids") or ())
-    teams: Final = (
-        await _team_table(prisma_client).find_many(
-            # bounded-ok: team_ids is one member's parent_team_ids, a handful of teams written by the management API
-            where={"customer_team_id": {"in": list(team_ids)}},
-            include=_TEAM_INCLUDE,
-        )
-        if team_ids
-        else ()
-    )
-    row_values: Final = {**row.model_dump(), "teams": tuple(team.model_dump() for team in teams)}
-    hierarchy: Final = customer_hierarchy_from_member_row(row_values, loaded_at)
+    hierarchy: Final = customer_hierarchy_from_member_row(member, loaded_at)
     _ = await user_api_key_cache.async_set_leased(
-        lease, hierarchy, _cache_ttl(row_values, loaded_at, get_management_object_ttl(user_api_key_cache))
+        lease, hierarchy, _cache_ttl(member, loaded_at, get_management_object_ttl(user_api_key_cache))
     )
     return hierarchy
 
 
 async def get_customer_scopes_for_accounting(
     ids: CustomerHierarchyIds,
-    prisma_client: "PrismaClient",
     user_api_key_cache: UserApiKeyCache,
 ) -> tuple[CustomerScopeAuth, ...]:
     """Resolve policies for the stamped charge identities without running admission checks."""
     now: Final = utc_now()
     hierarchy: Final = (
-        await get_customer_hierarchy(ids.customer_member_id, prisma_client, user_api_key_cache, now)
+        await get_customer_hierarchy(ids.customer_member_id, user_api_key_cache, now)
         if ids.customer_member_id is not None
         else None
     )
@@ -396,7 +331,7 @@ async def get_customer_scopes_for_accounting(
     )
     scopes: Final = tuple(
         [
-            await _accounting_scope(key, entity_id, known, prisma_client, now)
+            await _accounting_scope(key, entity_id, known, now)
             for key, entity_id in identities
             if entity_id is not None
         ]
@@ -408,7 +343,6 @@ async def _accounting_scope(
     key: CustomerScopeKey,
     entity_id: str,
     known: tuple[CustomerScopeAuth, ...],
-    prisma_client: "PrismaClient",
     now: datetime,
 ) -> CustomerScopeAuth | None:
     cached: Final = next((scope for scope in known if scope.key == key and scope.entity_id == entity_id), None)
@@ -416,22 +350,17 @@ async def _accounting_scope(
         return cached
     # Organization-only requests and a member moved since admission still charge
     # the original team/organization, never the member's new parents.
-    table: Final[TableActions[PrismaRecord]] = (
-        _organization_table(prisma_client) if key == "customer_org" else CustomerTeamRepository(prisma_client).table
+    row: Final = (
+        await find_organization_policy(entity_id) if key == "customer_org" else await find_team_policy(entity_id)
     )
-    row: Final = await table.find_unique(where={f"{key}_id": entity_id}, include=_ORGANIZATION_INCLUDE)
     if row is None:
         return None
-    values: Final = row.model_dump()
-    return customer_scope(
-        key, entity_id, _SPEND.validate_python(values.get("spend", 0)), related_budget(values.get("budget"), now)
-    )
+    return customer_scope(key, entity_id, row.spend, related_budget(row.budget, now))
 
 
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_customer_organization_hierarchy(
     customer_org_alias: str,
-    prisma_client: "PrismaClient",
     user_api_key_cache: UserApiKeyCache,
     now: datetime | None = None,
 ) -> CustomerHierarchyAuth | AmbiguousOrganizationAlias | None:
@@ -441,24 +370,24 @@ async def get_customer_organization_hierarchy(
     if cached is not None:
         return cached
     lease: Final = await user_api_key_cache.lease(cache_key)
-    rows: Final = await _organization_table(prisma_client).find_many(
-        where={"alias": customer_org_alias}, include=_ORGANIZATION_INCLUDE, take=2
-    )
-    if not rows:
-        return None
-    if len(rows) > 1:
-        return AmbiguousOrganizationAlias(customer_org_alias)
-    hierarchy: Final = customer_hierarchy_from_organization_row(
-        rows[0].model_dump(), now if now is not None else utc_now()
-    )
-    _ = await user_api_key_cache.async_set_leased(lease, hierarchy, get_management_object_ttl(user_api_key_cache))
-    return hierarchy
+    match await find_customer_organizations_by_alias(customer_org_alias):
+        case ():
+            return None
+        case (organization,):
+            hierarchy: Final = customer_hierarchy_from_organization_row(
+                organization, now if now is not None else utc_now()
+            )
+            _ = await user_api_key_cache.async_set_leased(
+                lease, hierarchy, get_management_object_ttl(user_api_key_cache)
+            )
+            return hierarchy
+        case _:
+            return AmbiguousOrganizationAlias(customer_org_alias)
 
 
-def _cache_ttl(row: Mapping[str, object], now: datetime, default_ttl: float) -> float:
+def _cache_ttl(member: CustomerMemberRow, now: datetime, default_ttl: float) -> float:
     """A cached hierarchy may not outlive the member's or any of its teams' budget override, or an expired
     override would keep granting its limits until the management-object TTL ran out."""
-    member: Final = _MemberRow.model_validate(row)
     expiries: Final = tuple(
         expires_at
         for expires_at in (
@@ -675,7 +604,7 @@ async def _register_organization(
         return _untracked(f"organization alias not found: {customer_org_alias}", CUSTOMER_ORG_ALIAS_HEADER)
     return _organization_from_lookup(
         customer_org_alias,
-        await get_customer_organization_hierarchy(customer_org_alias, prisma_client, user_api_key_cache),
+        await get_customer_organization_hierarchy(customer_org_alias, user_api_key_cache),
         header_names.org_alias,
     )
 
@@ -690,7 +619,7 @@ async def _organization_named_by_alias(
 ) -> CustomerHierarchyAuth | None:
     if prisma_client is None:
         return _untracked(f"organization alias not found: {customer_org_alias}", CUSTOMER_ORG_ALIAS_HEADER)
-    found: Final = await get_customer_organization_hierarchy(customer_org_alias, prisma_client, user_api_key_cache)
+    found: Final = await get_customer_organization_hierarchy(customer_org_alias, user_api_key_cache)
     if found is None:
         return await _register_organization(
             customer_org_alias, prisma_client, user_api_key_cache, register, key_metadata, header_names
@@ -745,7 +674,7 @@ async def _register_member(
             registered.code.value,
         )
         return None
-    return await get_customer_hierarchy(customer_member_id, prisma_client, user_api_key_cache)
+    return await get_customer_hierarchy(customer_member_id, user_api_key_cache)
 
 
 async def _hierarchy_named_by_member(
@@ -759,7 +688,7 @@ async def _hierarchy_named_by_member(
     registered, or None when neither is known."""
     if prisma_client is None:
         return _untracked(f"member not found: {customer_member_id}", CUSTOMER_MEMBER_ID_HEADER)
-    known: Final = await get_customer_hierarchy(customer_member_id, prisma_client, user_api_key_cache)
+    known: Final = await get_customer_hierarchy(customer_member_id, user_api_key_cache)
     hierarchy: Final = (
         known
         if known is not None

@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT r.spend, to_jsonb(b) AS \"budget?: Json<Budget>\"\nFROM \"LiteLLM_CustomerTeamTable\" AS r\nLEFT JOIN \"LiteLLM_BudgetTable\" AS b USING (budget_id)\nWHERE r.customer_team_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "spend",
+        "type_info": "Float8",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CustomerTeamTable\"",
+            "name": "spend"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "budget?: Json<Budget>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "1b97bb296d4b008871afee2e39767400519025ccd95a34ed63eb0a3c7042e303"
+}

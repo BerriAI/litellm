@@ -53,6 +53,18 @@ pub(super) async fn find_object_permission(
     .await?)
 }
 
+pub(super) async fn has_app_grants(
+    executor: impl PgExecutor<'_>,
+    object_permission_id: &str,
+) -> Result<bool, Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/has_app_grants.sql",
+        object_permission_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
@@ -60,7 +72,7 @@ mod tests {
     use rstest::rstest;
     use sqlx::PgPool;
 
-    use super::{ObjectPermission, find_object_permission};
+    use super::{ObjectPermission, find_object_permission, has_app_grants};
     use crate::test_support::database_pool;
 
     #[rstest]
@@ -102,14 +114,16 @@ mod tests {
                 (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores,
                  agents, agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools,
                  mcp_tool_search_enabled, mcp_tool_search_ranking, mcp_tool_search_embedding_model, skills,
-                 mcp_auth_profiles)
+                 mcp_auth_profiles, apps)
             VALUES ('perm-full', '{s1,s2}', '{g1}', '{"s1": ["t1"]}', '{v1}', '{a1}', '{ag1}', '{m1}', '{bt}',
-                    '{ts}', '{st}', true, 'embedding', 'emb', '{sk}', '{"s1":"Build"}')
+                    '{ts}', '{st}', true, 'embedding', 'emb', '{sk}', '{"s1":"Build"}', '{chat}')
             "#,
         )
         .execute(&mut *tx)
         .await?;
 
+        assert!(has_app_grants(&mut *tx, "perm-full").await?);
+        assert!(!has_app_grants(&mut *tx, "perm-missing").await?);
         let found = find_object_permission(&mut *tx, "perm-full")
             .await?
             .ok_or("row missing")?;
@@ -163,6 +177,7 @@ mod tests {
         .execute(&mut *tx)
         .await?;
 
+        assert!(!has_app_grants(&mut *tx, "perm-null").await?);
         let found = find_object_permission(&mut *tx, "perm-null")
             .await?
             .ok_or("row missing")?;
