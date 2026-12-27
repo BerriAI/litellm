@@ -8887,6 +8887,39 @@ def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_
     ]
 
 
+def test_sdk_message_objects_are_still_recorded_once_strip_base64_files_from_logs_converts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    assistant_turn: Final = ResponseOutputMessage(
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        type="message",
+        content=[ResponseOutputText(type="output_text", text="blue", annotations=[])],
+    )
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "a color"}, assistant_turn, {"role": "user", "content": "why"}],
+                "standard_logging_object": {"id": "multi-turn", "call_type": "aresponses", "metadata": {}},
+            },
+            {"model": "gpt-4o-mini", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    recorded: Final = json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value])
+    assert [message["role"] for message in recorded] == ["user", "assistant", "user"], recorded
+
+
 @pytest.mark.parametrize(("strip", "exported_parts"), [(True, [_CHART_QUESTION_PART]), (False, [_CHART_QUESTION_PART, _CHART_IMAGE])])
 def test_system_instructions_drop_attachments_only_when_strip_base64_files_from_logs_is_on(
     monkeypatch: pytest.MonkeyPatch, strip: bool, exported_parts: list[dict[str, object]]

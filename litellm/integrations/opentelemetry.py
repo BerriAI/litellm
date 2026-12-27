@@ -179,13 +179,14 @@ class _SupportsGetWithDefault(Protocol):
     def get(self, key: str, default: object = None, /) -> object: ...
 
 
-def _entries_are_messages(messages: object) -> bool:
-    if isinstance(messages, str):
-        return True
-    if not isinstance(messages, Iterable):
-        return False
-    entries: Final = cast(Iterable[object], messages)  # cast-ok: isinstance leaves the element type unknown
-    return all(has_attributes(entry, _SupportsGetWithDefault, "get") for entry in entries)
+def _recordable_request_messages(messages: object) -> Iterable[object] | str | None:
+    logged: Final[object] = logged_request_messages(messages)
+    if isinstance(logged, str):
+        return logged
+    if not isinstance(logged, Iterable):
+        return None
+    entries: Final = cast(Iterable[object], logged)  # cast-ok: isinstance leaves the element type unknown
+    return entries if all(has_attributes(entry, _SupportsGetWithDefault, "get") for entry in entries) else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2984,14 +2985,13 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 tools: Final = optional_params["tools"]
                 self.set_tools_attributes(span, tools)
 
-            if (
-                kwargs.get("messages")
-                and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES
-                and _entries_are_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
-            ):
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
-                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
-                )
+            request_messages: Final = (
+                _recordable_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
+                if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES
+                else None
+            )
+            if request_messages is not None:
+                transformed_messages = self._transform_messages_to_otel_semantic_conventions(request_messages)
                 self.safe_set_attribute(
                     span=span,
                     key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
