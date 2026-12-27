@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'latency_count', r.latency_count, 'total_latency_ms', r.total_latency_ms,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_DailyGuardrailMetrics\" AS r\nWHERE r.\"date\" >= $1 AND (r.\"date\" < $2 OR ($3 AND r.\"date\" = $2))\n  AND ($4::text[] IS NULL OR r.\"guardrail_id\" = ANY($4))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6a83a45ea00b320a5413534b0cb6440def202a96f474520b816ea7aafcbcd679"
+}

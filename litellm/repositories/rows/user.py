@@ -196,8 +196,8 @@ class UserRowsRepository:
     async def compare_window_limits(self, row_id: str, expected_json: str, updated_json: str) -> int:
         return await self._repository.compare_window_limits(row_id, expected_json, updated_json)
 
-    async def reset_spend_page(self, rows: str) -> int:
-        return await self._repository.reset_spend_page(rows)
+    async def reset_spend_page(self, rows: str, guarded: bool) -> int:
+        return await self._repository.reset_spend_page(rows, guarded)
 
     async def lock_artifact_owner(self, user_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_artifact_owner(user_id)

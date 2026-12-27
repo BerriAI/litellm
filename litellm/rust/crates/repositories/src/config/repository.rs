@@ -743,15 +743,15 @@ impl ConfigRepository {
         revision: i32,
     ) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "update_many",
-            table: Some("LiteLLM_Config"),
-            operation: Some("update_many"),
+            call_type: "query_raw",
+            table: None,
+            operation: None,
         };
         self.database
             .run(CALL, || {
                 self.database.query(
                     crate::Side::Writer,
-                    crate::database::DefaultSchema::Public,
+                    crate::database::DefaultSchema::SearchPath,
                     async |db| queries::initialize_revision(db, param_name, value, revision).await,
                 )
             })
@@ -765,15 +765,15 @@ impl ConfigRepository {
         revision: i32,
     ) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "update_many",
-            table: Some("LiteLLM_Config"),
-            operation: Some("update_many"),
+            call_type: "query_raw",
+            table: None,
+            operation: None,
         };
         self.database
             .run(CALL, || {
                 self.database.query(
                     crate::Side::Writer,
-                    crate::database::DefaultSchema::Public,
+                    crate::database::DefaultSchema::SearchPath,
                     async |db| queries::change_revision(db, param_name, value, revision).await,
                 )
             })

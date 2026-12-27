@@ -508,3 +508,128 @@ async def test_audit_filters_apply_to_both_json_images_and_hide_an_author_that_i
             assert await audit.count_search(query, None) == 1
             assert await audit.count_search(query, visible) == 0
             assert not await audit.search_page(query, visible, "updated_at", False, 5, 0)
+
+
+@pytest.fixture(scope="module")
+def shadowed_database() -> Iterator[str]:
+    with migrated_database() as url:
+        write_rows(
+            """DO $$
+               DECLARE relation text;
+               BEGIN
+                 EXECUTE 'CREATE SCHEMA ' || quote_ident(current_user);
+                 FOREACH relation IN ARRAY ARRAY['LiteLLM_Config','LiteLLM_ManagedFileTable','LiteLLM_DailyGuardrailMetrics',
+                     'LiteLLM_UserTable','LiteLLM_TeamTable','LiteLLM_VerificationToken']
+                 LOOP
+                   EXECUTE 'CREATE TABLE ' || quote_ident(current_user) || '.' || quote_ident(relation)
+                        || ' (LIKE public.' || quote_ident(relation) || ' INCLUDING ALL)';
+                 END LOOP;
+               END $$""",
+            (),
+            database_url=url,
+        )
+        yield url
+
+
+@pytest.mark.asyncio
+async def test_revision_claims_follow_the_unqualified_writer(shadowed_database: str) -> None:
+    async with connected_proxy_database(shadowed_database) as client:
+        config: Final = rows.ConfigRowsRepository(client)
+        assert await config.initialize_revision("notice", '{"revision":1}', 0) == 1
+        assert await config.change_revision("notice", '{"revision":2}', 1) == 1
+        assert await config.change_revision("notice", '{"revision":3}', 1) == 0
+    assert read_rows(
+        """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = 'notice'""",
+        (),
+        database_url=shadowed_database,
+    ) == [{"param_value": {"revision": 2}}]
+
+
+@pytest.mark.asyncio
+async def test_only_model_scoped_file_pages_read_the_unqualified_table(shadowed_database: str) -> None:
+    write_rows(
+        """INSERT INTO "LiteLLM_ManagedFileTable" (id,unified_file_id,model_mappings,updated_at)
+                VALUES ('a','visible','{"model":"first"}',NOW());
+           INSERT INTO public."LiteLLM_ManagedFileTable" (id,unified_file_id,model_mappings,updated_at)
+                VALUES ('b','ordinary','{"model":"second"}',NOW())""",
+        (),
+        database_url=shadowed_database,
+    )
+    async with connected_proxy_database(shadowed_database) as client:
+        files: Final = rows.ManagedFileRowsRepository(client)
+        (ordinary,) = await files.visible_file_page(True, None, None, None, None, True, 10)
+        (scoped,) = await files.visible_file_page(True, None, None, ["model"], None, True, 10)
+        assert (ordinary.unified_file_id, scoped.unified_file_id) == ("ordinary", "visible")
+
+
+@pytest.mark.asyncio
+async def test_counts_only_guardrail_reads_switch_schema_only_when_public_lacks_latency(shadowed_database: str) -> None:
+    day: Final = "2026-06-04"
+    async with connected_proxy_database(shadowed_database) as client:
+        metrics: Final = rows.DailyGuardrailMetricsRowsRepository(client)
+        await metrics.add_counts("legacy", day, 3, 3, 0, 0)
+        await metrics.add_timed_counts("timed", day, 5, 5, 0, 0, 8.0, 5)
+        (timed,) = await metrics.daily_metrics(day, day, True, None)
+        assert (timed.guardrail_id, timed.latency_count) == ("timed", 5)
+        assert await metrics.first_record_by_guardrail_id("legacy") is None
+        write_rows(
+            """ALTER TABLE public."LiteLLM_DailyGuardrailMetrics" DROP COLUMN latency_count, DROP COLUMN total_latency_ms""",
+            (),
+            database_url=shadowed_database,
+        )
+        (old,) = await metrics.daily_metrics(day, day, True, None)
+        assert (old.guardrail_id, old.requests_evaluated, old.latency_count) == ("legacy", 3, 0)
+        assert await metrics.first_record_by_guardrail_id("legacy") == old
+        assert await metrics.first_record_by_guardrail_id("timed") is None
+
+
+@pytest.mark.asyncio
+async def test_mixed_reset_pages_route_credit_and_guarded_spend_separately_from_model_updates(
+    shadowed_database: str,
+) -> None:
+    from litellm.repositories.unit_of_work import spend_reset_unit_of_work
+
+    write_rows(
+        """INSERT INTO "LiteLLM_UserTable" (user_id,spend) VALUES ('charged',5),('plain',7),('credit',9);
+           INSERT INTO public."LiteLLM_UserTable" (user_id,spend) VALUES ('charged',5),('plain',7),('credit',9);
+           INSERT INTO "LiteLLM_TeamTable" (team_id,spend) VALUES ('charged',5),('plain',7);
+           INSERT INTO public."LiteLLM_TeamTable" (team_id,spend) VALUES ('charged',5),('plain',7);
+           INSERT INTO "LiteLLM_VerificationToken" (token,spend) VALUES ('charged',5),('plain',7);
+           INSERT INTO public."LiteLLM_VerificationToken" (token,spend) VALUES ('charged',5),('plain',7)""",
+        (),
+        database_url=shadowed_database,
+    )
+    async with connected_proxy_database(shadowed_database) as client:
+        async with spend_reset_unit_of_work(client) as page:
+            page.users.queue_credit_reset(
+                "credit", datetime(2026, 6, 4, tzinfo=timezone.utc), None, 1, 1, 8, None, None
+            )
+            for group in (page.keys, page.users, page.teams):
+                group.queue_spend_reset(
+                    "charged",
+                    datetime(2026, 6, 4, tzinfo=timezone.utc),
+                    3,
+                    None,
+                    expected_max_budget=None,
+                    expected_budget_duration=None,
+                )
+                group.queue_spend_reset("plain", None, 2, None, expected_max_budget=None, expected_budget_duration=None)
+    assert read_rows(
+        """SELECT 'key' AS kind, l.spend AS raw, p.spend AS model FROM "LiteLLM_VerificationToken" l
+             JOIN public."LiteLLM_VerificationToken" p USING(token)
+           UNION ALL SELECT 'user', l.spend, p.spend FROM "LiteLLM_UserTable" l
+             JOIN public."LiteLLM_UserTable" p USING(user_id)
+           UNION ALL SELECT 'team', l.spend, p.spend FROM "LiteLLM_TeamTable" l
+             JOIN public."LiteLLM_TeamTable" p USING(team_id)
+           ORDER BY kind,raw""",
+        (),
+        database_url=shadowed_database,
+    ) == [
+        {"kind": "key", "raw": 2, "model": 5},
+        {"kind": "key", "raw": 7, "model": 5},
+        {"kind": "team", "raw": 2, "model": 5},
+        {"kind": "team", "raw": 7, "model": 5},
+        {"kind": "user", "raw": 2, "model": 5},
+        {"kind": "user", "raw": 7, "model": 5},
+        {"kind": "user", "raw": 8, "model": 9},
+    ]

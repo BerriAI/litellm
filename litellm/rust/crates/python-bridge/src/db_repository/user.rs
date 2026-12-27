@@ -844,14 +844,19 @@ impl RustUserRepository {
         )
     }
 
-    fn reset_spend_page<'py>(&self, py: Python<'py>, rows: String) -> PyResult<Bound<'py, PyAny>> {
+    fn reset_spend_page<'py>(
+        &self,
+        py: Python<'py>,
+        rows: String,
+        guarded: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         let rows = super::json_document("rows", rows)?;
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .reset_spend_page(&rows)
+                    .reset_spend_page(&rows, guarded)
                     .await
                     .map_err(map_error)?;
                 Ok(row)

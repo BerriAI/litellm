@@ -274,8 +274,8 @@ class TeamRowsRepository:
     async def compare_window_limits(self, row_id: str, expected_json: str, updated_json: str) -> int:
         return await self._repository.compare_window_limits(row_id, expected_json, updated_json)
 
-    async def reset_spend_page(self, rows: str) -> int:
-        return await self._repository.reset_spend_page(rows)
+    async def reset_spend_page(self, rows: str, guarded: bool) -> int:
+        return await self._repository.reset_spend_page(rows, guarded)
 
     async def global_reset_teams(
         self, after: str, take: int, *, use_writer: bool = False

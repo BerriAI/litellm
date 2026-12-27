@@ -933,19 +933,31 @@ impl TeamRepository {
     pub async fn reset_spend_page(
         &self,
         rows: &serde_json::value::RawValue,
+        guarded: bool,
     ) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
             call_type: "update_many",
             table: Some("LiteLLM_TeamTable"),
             operation: Some("update_many"),
         };
+        let (call, schema) = if guarded {
+            (
+                litellm_db::Call {
+                    call_type: "execute_raw",
+                    table: None,
+                    operation: None,
+                },
+                crate::database::DefaultSchema::SearchPath,
+            )
+        } else {
+            (CALL, crate::database::DefaultSchema::Public)
+        };
         self.database
-            .run(CALL, || {
-                self.database.query(
-                    crate::Side::Writer,
-                    crate::database::DefaultSchema::Public,
-                    async |db| queries::reset_spend_page(db, rows).await,
-                )
+            .run(call, || {
+                self.database
+                    .query(crate::Side::Writer, schema, async |db| {
+                        queries::reset_spend_page(db, rows).await
+                    })
             })
             .await
     }

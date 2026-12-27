@@ -2,7 +2,7 @@
 
 import json
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -53,7 +53,13 @@ def _reset(
     }
 
 
-def _encode(rows: deque[Mapping[str, object]]) -> str:
+def _reset_pages(rows: deque[Mapping[str, object]]) -> Iterator[tuple[str, bool]]:
+    for guarded in (True, False):
+        if page := tuple(row for row in rows if row["guarded"] is guarded):
+            yield _encode(page), guarded
+
+
+def _encode(rows: Sequence[Mapping[str, object]]) -> str:
     return json.dumps(tuple(rows), allow_nan=False, separators=(",", ":"))
 
 
@@ -230,12 +236,12 @@ async def spend_reset_unit_of_work(client: object) -> AsyncGenerator[SpendResetU
     batch: Final = SpendResetUnitOfWork()
     yield batch
     async with transactions.transaction(client, timeout_ms=30000) as tx:
-        if batch.keys.rows:
-            await database_rows.KeyLookupRowsRepository(tx).reset_spend_page(_encode(batch.keys.rows))
-        if batch.users.rows:
-            await database_rows.UserRowsRepository(tx).reset_spend_page(_encode(batch.users.rows))
-        if batch.teams.rows:
-            await database_rows.TeamRowsRepository(tx).reset_spend_page(_encode(batch.teams.rows))
+        for keys, guarded_keys in _reset_pages(batch.keys.rows):
+            await database_rows.KeyLookupRowsRepository(tx).reset_spend_page(keys, guarded_keys)
+        for users, guarded_users in _reset_pages(batch.users.rows):
+            await database_rows.UserRowsRepository(tx).reset_spend_page(users, guarded_users)
+        for teams, guarded_teams in _reset_pages(batch.teams.rows):
+            await database_rows.TeamRowsRepository(tx).reset_spend_page(teams, guarded_teams)
 
 
 @asynccontextmanager

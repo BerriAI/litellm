@@ -367,8 +367,8 @@ class KeyLookupRowsRepository:
     async def lock_reset_rows(self, budget_ids: Sequence[str]) -> None:
         await self._repository.lock_reset_rows(list(budget_ids))
 
-    async def reset_spend_page(self, rows: str) -> int:
-        return await self._repository.reset_spend_page(rows)
+    async def reset_spend_page(self, rows: str, guarded: bool) -> int:
+        return await self._repository.reset_spend_page(rows, guarded)
 
     async def creator_billing_details(
         self, token: str, *, use_writer: bool = False

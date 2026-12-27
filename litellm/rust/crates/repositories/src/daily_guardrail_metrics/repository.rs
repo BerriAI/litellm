@@ -19,7 +19,8 @@ impl DailyGuardrailMetricsRepository {
             table: Some("LiteLLM_DailyGuardrailMetrics"),
             operation: Some("find_first"),
         };
-        self.database
+        match self
+            .database
             .run(CALL, || {
                 self.database
                     .query(side, crate::database::DefaultSchema::Public, async |db| {
@@ -27,6 +28,25 @@ impl DailyGuardrailMetricsRepository {
                     })
             })
             .await
+        {
+            Err(error) if error.sqlstate().as_deref() == Some("42703") => {
+                const CALL: litellm_db::Call = litellm_db::Call {
+                    call_type: "query_raw",
+                    table: None,
+                    operation: None,
+                };
+                self.database
+                    .run(CALL, || {
+                        self.database.query(
+                            side,
+                            crate::database::DefaultSchema::SearchPath,
+                            async |db| queries::first_counts(db, guardrail_id).await,
+                        )
+                    })
+                    .await
+            }
+            result => result,
+        }
     }
     pub async fn daily_metrics(
         &self,
@@ -41,7 +61,8 @@ impl DailyGuardrailMetricsRepository {
             table: Some("LiteLLM_DailyGuardrailMetrics"),
             operation: Some("find_many"),
         };
-        self.database
+        match self
+            .database
             .run(CALL, || {
                 self.database
                     .query(side, crate::database::DefaultSchema::Public, async |db| {
@@ -49,6 +70,28 @@ impl DailyGuardrailMetricsRepository {
                     })
             })
             .await
+        {
+            Err(error) if error.sqlstate().as_deref() == Some("42703") => {
+                const CALL: litellm_db::Call = litellm_db::Call {
+                    call_type: "query_raw",
+                    table: None,
+                    operation: None,
+                };
+                self.database
+                    .run(CALL, || {
+                        self.database.query(
+                            side,
+                            crate::database::DefaultSchema::SearchPath,
+                            async |db| {
+                                queries::daily_counts(db, start, end, include_end, guardrail_ids)
+                                    .await
+                            },
+                        )
+                    })
+                    .await
+            }
+            result => result,
+        }
     }
     pub async fn add_counts(&self, input: AddCountsParams<'_>) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {

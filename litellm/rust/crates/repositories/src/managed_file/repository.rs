@@ -193,12 +193,23 @@ impl ManagedFileRepository {
             table: Some("LiteLLM_ManagedFileTable"),
             operation: Some("find_many"),
         };
+        let (call, schema) = if input.model_keys.is_some() {
+            (
+                litellm_db::Call {
+                    call_type: "query_raw",
+                    table: None,
+                    operation: None,
+                },
+                crate::database::DefaultSchema::SearchPath,
+            )
+        } else {
+            (CALL, crate::database::DefaultSchema::Public)
+        };
         self.database
-            .run(CALL, || {
-                self.database
-                    .query(side, crate::database::DefaultSchema::Public, async |db| {
-                        queries::visible_file_page(db, input).await
-                    })
+            .run(call, || {
+                self.database.query(side, schema, async |db| {
+                    queries::visible_file_page(db, input).await
+                })
             })
             .await
     }
