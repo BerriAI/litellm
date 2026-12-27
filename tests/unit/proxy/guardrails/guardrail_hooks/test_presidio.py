@@ -27,8 +27,9 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
 from litellm import mock_completion
+from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
-from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+from litellm.exceptions import APIConnectionError, BlockedPiiEntityError, GuardrailRaisedException
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_started_blocks
@@ -5470,7 +5471,14 @@ async def test_output_parse_pii_streaming_restores_a_cut_off_placeholder_before_
 
 
 @pytest.mark.asyncio
-async def test_output_parse_pii_streaming_hands_over_what_it_held_before_it_reports_a_disconnect() -> None:
+@pytest.mark.parametrize(
+    "disconnect",
+    [ConnectionError("upstream disconnected"), APIConnectionError("upstream disconnected", None, None)],
+    ids=["connection", "provider"],
+)
+async def test_output_parse_pii_streaming_hands_over_what_it_held_before_it_reports_a_disconnect(
+    disconnect: ConnectionError | APIConnectionError,
+) -> None:
     guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
     unfinished_arguments: Final = '{"name": "<PER'
     tool_call: Final = ChatCompletionDeltaToolCall(
@@ -5480,7 +5488,7 @@ async def test_output_parse_pii_streaming_hands_over_what_it_held_before_it_repo
     async def upstream() -> AsyncIterator[ModelResponseStream]:
         yield _chat_text_chunk("<PERSON_1> met <PER")
         yield _chat_text_chunk(None, tool_calls=[tool_call])
-        raise ConnectionError("upstream disconnected")
+        raise disconnect
 
     delivered: Final[list[ModelResponseStream]] = []
 
@@ -5492,11 +5500,51 @@ async def test_output_parse_pii_streaming_hands_over_what_it_held_before_it_repo
         ):
             delivered.append(chunk)
 
-    with pytest.raises(ConnectionError, match="upstream disconnected"):
+    with pytest.raises(type(disconnect)) as raised:
         await read_stream()
 
+    assert raised.value is disconnect
     assert "".join(chunk.choices[0].delta.content or "" for chunk in delivered) == "Alice Brenner met <PER"
     assert delivered[-1].choices[0].delta.tool_calls[0].function.arguments == unfinished_arguments
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mask_output", [False, True], ids=["restore", "mask"])
+async def test_presidio_stream_refusal_withholds_buffered_tool_arguments_and_keeps_details_out_of_logs(
+    mask_output: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True, output_parse_pii=not mask_output, apply_to_output=mask_output
+    )
+    refusal: Final = GuardrailRaisedException(
+        guardrail_name="policy", message=f"Blocked {_EMAIL}", blocked_content=True
+    )
+    tool_call: Final = ChatCompletionDeltaToolCall(
+        id="call_1",
+        type="function",
+        index=0,
+        function=Function(name="save_contact", arguments=json.dumps({"email": _EMAIL})),
+    )
+
+    async def upstream() -> AsyncIterator[ModelResponseStream]:
+        yield _chat_text_chunk(None, tool_calls=[tool_call])
+        raise refusal
+
+    stream: Final = guardrail.async_post_call_streaming_iterator_hook(
+        user_api_key_dict=UserAPIKeyAuth(),
+        response=upstream(),
+        request_data={"metadata": {"pii_tokens": {"<PERSON_1>": "Alice Brenner"}}},
+    )
+    verbose_proxy_logger.addHandler(caplog.handler)
+    try:
+        with pytest.raises(GuardrailRaisedException) as raised:
+            await anext(stream)
+    finally:
+        verbose_proxy_logger.removeHandler(caplog.handler)
+
+    assert raised.value is refusal
+    assert any(type(refusal).__name__ in message for message in caplog.messages)
+    assert _EMAIL not in caplog.text
 
 
 async def _unmasked_stream_text(upstream_chunks: Sequence[ModelResponseStream]) -> list[str | None]:
@@ -7900,8 +7948,6 @@ async def test_apply_to_output_ends_a_responses_stream_cut_short_mid_tool_call_b
 
     with pytest.raises(UndeliverableStreamRewrite):
         await anext(released)
-
-
 
 
 @pytest.mark.asyncio

@@ -59,7 +59,7 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 
 from litellm.caching.caching import DualCache
-from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+from litellm.exceptions import APIConnectionError, BlockedPiiEntityError, GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
@@ -2168,7 +2168,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         except Exception as e:
             if all_chunks and not isinstance(e, BlockedPiiEntityError):
-                verbose_proxy_logger.error("Error masking streaming PII output: %s", e)
+                verbose_proxy_logger.error("Error masking streaming PII output: %s", type(e).__name__)
             raise
 
     def _whole_stream_masking(
@@ -2574,9 +2574,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 yield event
 
         except Exception as e:
-            verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
-            for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
-                yield chunk
+            verbose_proxy_logger.error("Error in PII streaming processing: %s", type(e).__name__)
+            if isinstance(e, (ConnectionError, APIConnectionError)):
+                for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
+                    yield chunk
             raise
 
     async def async_post_call_streaming_iterator_hook(
