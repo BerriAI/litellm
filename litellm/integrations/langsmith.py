@@ -171,6 +171,8 @@ class LangsmithLogger(CustomBatchLogger):
         self._exiting = threading.Event()
         self._exit_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
+        self._follow_up_flush: asyncio.Task[None] | None = None
+        self._runs_in_upload = 0
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
         """Start the periodic flush task only when an event loop is already running."""
@@ -422,8 +424,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async success event.")
 
@@ -459,8 +460,7 @@ class LangsmithLogger(CustomBatchLogger):
                 len(self.log_queue),
                 self.batch_size,
             )
-            if len(self.log_queue) >= self.batch_size:
-                await self.flush_queue()
+            await self._flush_when_due()
         except Exception:
             verbose_logger.exception("Langsmith Layer Error - error logging async failure event.")
 
@@ -741,10 +741,23 @@ class LangsmithLogger(CustomBatchLogger):
             self.log_queue[:0] = queue_objects
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
 
+    async def _flush_when_due(self) -> None:
+        if len(self.log_queue) >= self.batch_size:
+            await self.flush_queue()
+        elif (self._follow_up_flush is None or self._follow_up_flush.done()) and len(
+            self.log_queue
+        ) + self._runs_in_upload >= self.batch_size:
+            # An upload takes its runs out of the queue first, so the runs logged during a full one are sent right after it
+            self._follow_up_flush = asyncio.create_task(self.flush_queue())
+
     async def flush_queue(self) -> None:
         async with self.flush_lock:
             if self.log_queue:
-                await self.async_send_batch()
+                self._runs_in_upload = len(self.log_queue)
+                try:
+                    await self.async_send_batch()
+                finally:
+                    self._runs_in_upload = 0
             self.last_flush_time = time.time()
 
     def _take_queue_objects(self) -> tuple[LangsmithQueueObject, ...]:

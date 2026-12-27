@@ -1480,6 +1480,22 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
     return GuardedTranscriptionReplay(result)
 
 
+def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    if call_type != CallTypes.atext_completion.value or not isinstance(result, CustomStreamWrapper):
+        return result
+    return TextCompletionStreamWrapper(
+        completion_stream=result,
+        cached_stream=result,
+        custom_llm_provider=result.custom_llm_provider,
+        model=kwargs.get("model"),
+        stream_options=as_str_mapping(kwargs.get("stream_options")),
+        usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+    )
+
+
 def _is_converted_stream_result(result: object) -> bool:
     from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
     from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
@@ -3036,8 +3052,12 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
-                    return _replayed_when_run_unstreamed(
-                        _caching_handler_response.cached_result, transcription_runs_unstreamed
+                    return _cached_text_completion_stream(
+                        _replayed_when_run_unstreamed(
+                            _caching_handler_response.cached_result, transcription_runs_unstreamed
+                        ),
+                        call_type,
+                        modified_kwargs,
                     )
 
                 elif _caching_handler_response.embedding_all_elements_cache_hit is True:
@@ -7217,6 +7237,8 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
