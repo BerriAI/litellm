@@ -237,3 +237,72 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn object_permission_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(&mut tx, r#"
+                WITH object_permission_row AS (
+                    INSERT INTO "LiteLLM_ObjectPermissionTable" ("object_permission_id", "mcp_tool_permissions", "blocked_tools")
+                    VALUES ($1::text, '{"text":"A, 한","values":[null,2]}'::jsonb, ARRAY[$1::text])
+                    RETURNING "object_permission_id"
+                ),
+                key_lookup_row AS (
+                    INSERT INTO "LiteLLM_VerificationToken" ("key_id", "token", "object_permission_id")
+                    VALUES ($1::text, $1::text, $1::text)
+                    RETURNING "key_id"
+                ),
+                team_row AS (
+                    INSERT INTO "LiteLLM_TeamTable" ("team_id", "object_permission_id")
+                    VALUES ($1::text, $1::text)
+                    RETURNING "team_id"
+                )
+                SELECT "object_permission_id"::text FROM object_permission_row
+            "#, &key).await?;
+        let row = projected_record(
+            super::record_by_object_permission_id(&mut *tx, &key).await?,
+            "object_permission_id",
+            &id,
+        )?;
+        let data: serde_json::Value = serde_json::from_str(
+            row["mcp_tool_permissions"]
+                .as_str()
+                .ok_or("expected a JSON string")?,
+        )?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        assert!(
+            super::record_by_object_permission_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(super::records(&mut *tx).await?, "object_permission_id", &id)?;
+        let row = projected_record(
+            super::records_by_blocked_tools_has_with_verification_tokens_and_teams(&mut *tx, &key)
+                .await?,
+            "object_permission_id",
+            &id,
+        )?;
+        assert_eq!(row["verification_tokens"][0]["key_id"], key);
+        assert_eq!(row["teams"][0]["team_id"], key);
+        assert!(
+            super::records_by_blocked_tools_has_with_verification_tokens_and_teams(
+                &mut *tx, "missing"
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+}

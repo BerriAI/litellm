@@ -9,3 +9,40 @@ pub(super) async fn count_records_by_plugin_id(
     .fetch_one(executor)
     .await?)
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn claude_code_plugin_download_reads_return_the_seeded_record(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let before = super::count_records_by_plugin_id(&mut *tx, &key).await?;
+        seed_record(&mut tx, r#"
+                WITH claude_code_plugin_row AS (
+                    INSERT INTO "LiteLLM_ClaudeCodePluginTable" ("id", "name")
+                    VALUES ($1::text, $1::text)
+                    RETURNING "id"
+                ),
+                claude_code_plugin_download_row AS (
+                    INSERT INTO "LiteLLM_ClaudeCodePluginDownload" ("plugin_id", "digest", "authenticated")
+                    VALUES ($1::text, $1::text, true)
+                    RETURNING "id"
+                )
+                SELECT "id"::text FROM claude_code_plugin_download_row
+            "#, &key).await?;
+        assert_eq!(
+            super::count_records_by_plugin_id(&mut *tx, &key).await?,
+            before + 1
+        );
+        Ok(())
+    }
+}

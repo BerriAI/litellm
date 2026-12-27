@@ -367,3 +367,44 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn jwt_key_mapping_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let before = super::count_records(&mut *tx).await?;
+        let id = seed_record(&mut tx, r#"
+                WITH key_lookup_row AS (
+                    INSERT INTO "LiteLLM_VerificationToken" ("key_id", "token")
+                    VALUES ($1::text, $1::text)
+                    RETURNING "key_id"
+                ),
+                jwt_key_mapping_row AS (
+                    INSERT INTO "LiteLLM_JWTKeyMapping" ("id", "jwt_claim_name", "jwt_claim_value", "token")
+                    VALUES ($1::text, $1::text, $1::text, $1::text)
+                    RETURNING "id"
+                )
+                SELECT "id"::text FROM jwt_key_mapping_row
+            "#, &key).await?;
+        projected_record(super::record_by_id(&mut *tx, &key).await?, "id", &id)?;
+        assert!(super::record_by_id(&mut *tx, "missing").await?.is_none());
+        projected_record(
+            super::records_by_created_at_desc_take_skip(&mut *tx, 100000, 0).await?,
+            "id",
+            &id,
+        )?;
+        assert_eq!(super::count_records(&mut *tx).await?, before + 1);
+        Ok(())
+    }
+}

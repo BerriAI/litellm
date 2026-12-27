@@ -7,3 +7,48 @@ pub(super) async fn records_with_team(
             .await?,
     )
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn model_reads_return_the_seeded_record(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(
+            &mut tx,
+            r#"
+                WITH model_row AS (
+                    INSERT INTO "LiteLLM_ModelTable" ("aliases", "created_by", "updated_by")
+                    VALUES ('{"text":"A, 한","values":[null,2]}'::jsonb, $1::text, $1::text)
+                    RETURNING "id"
+                ),
+                team_row AS (
+                    INSERT INTO "LiteLLM_TeamTable" ("team_id", "model_id")
+                    VALUES ($1::text, (SELECT id FROM model_row))
+                    RETURNING "team_id"
+                )
+                SELECT "id"::text FROM model_row
+            "#,
+            &key,
+        )
+        .await?;
+        let row = projected_record(super::records_with_team(&mut *tx).await?, "id", &id)?;
+        let data: serde_json::Value = serde_json::from_str(
+            row["model_aliases"]
+                .as_str()
+                .ok_or("expected a JSON string")?,
+        )?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        assert_eq!(row["team"]["team_id"], key);
+        Ok(())
+    }
+}

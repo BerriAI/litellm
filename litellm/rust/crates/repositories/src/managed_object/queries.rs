@@ -108,3 +108,135 @@ pub(super) async fn first_record_by_model_object_id(
     .fetch_optional(executor)
     .await?)
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn managed_object_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(
+            &mut tx,
+            r#"
+                INSERT INTO "LiteLLM_ManagedObjectTable" (
+                        "id", "unified_object_id", "model_object_id", "file_object",
+                        "file_purpose", "status", "batch_processed", "created_by",
+                        "updated_at"
+                    )
+                VALUES (
+                        $1::text, $1::text, $1::text, '{"text":"A, 한","values":[null,2]}'::jsonb,
+                        $1::text, $1::text, true, $1::text,
+                        TIMESTAMP '2026-01-02 10:11:12.345'
+                    )
+                RETURNING "id"::text
+            "#,
+            &key,
+        )
+        .await?;
+        let row = projected_record(
+            super::first_record_by_file_purpose_and_batch_processed(&mut *tx, &key, true).await?,
+            "id",
+            &id,
+        )?;
+        let data: serde_json::Value = serde_json::from_str(
+            row["file_object"]
+                .as_str()
+                .ok_or("expected a JSON string")?,
+        )?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        assert!(
+            super::first_record_by_file_purpose_and_batch_processed(&mut *tx, "missing", true)
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::first_record_by_model_object_id_and_file_purpose(&mut *tx, &key, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::first_record_by_model_object_id_and_file_purpose(&mut *tx, "missing", &key)
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::first_record_by_unified_object_id_and_file_purpose(&mut *tx, &key, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::first_record_by_unified_object_id_and_file_purpose(&mut *tx, "missing", &key)
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::records_by_status_in_and_file_purpose_by_created_at_asc_take(
+                &mut *tx,
+                &[key.clone()],
+                &key,
+                100000,
+            )
+            .await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_status_in_and_file_purpose_by_created_at_asc_take(
+                &mut *tx,
+                &[],
+                &key,
+                100000
+            )
+            .await?
+            .is_empty()
+        );
+        projected_record(super::records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take(&mut *tx, &key, true, &[], 100000).await?, "id", &id)?;
+        assert!(super::records_by_file_purpose_and_batch_processed_and_status_not_in_by_created_at_desc_take(&mut *tx, "missing", true, &[], 100000).await?.is_empty());
+        projected_record(
+            super::first_record_by_unified_object_id(&mut *tx, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::first_record_by_unified_object_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::records_by_file_purpose_and_created_by_in(&mut *tx, &key, &[key.clone()])
+                .await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_file_purpose_and_created_by_in(&mut *tx, "missing", &[key.clone()])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::record_by_model_object_id(&mut *tx, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::record_by_model_object_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::first_record_by_model_object_id(&mut *tx, &key).await?,
+            "id",
+            &id,
+        )?;
+        Ok(())
+    }
+}

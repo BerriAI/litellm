@@ -44,3 +44,94 @@ pub(super) async fn records_by_user_id_and_organization_id_and_user_role(
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!("src/organization_membership/queries/records_by_user_id_and_organization_id_and_user_role.sql", user_id, organization_id, user_role).fetch_all(executor).await?)
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn organization_membership_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(&mut tx, r#"
+                WITH user_row AS (
+                    INSERT INTO "LiteLLM_UserTable" ("user_id")
+                    VALUES ($1::text)
+                    RETURNING "user_id"
+                ),
+                budget_row AS (
+                    INSERT INTO "LiteLLM_BudgetTable" ("budget_id", "created_by", "updated_by")
+                    VALUES ($1::text, $1::text, $1::text)
+                    RETURNING "budget_id"
+                ),
+                organization_row AS (
+                    INSERT INTO "LiteLLM_OrganizationTable" (
+                            "organization_id", "organization_alias", "budget_id", "created_by",
+                            "updated_by"
+                        )
+                    VALUES (
+                            $1::text, $1::text, $1::text, $1::text,
+                            $1::text
+                        )
+                    RETURNING "organization_id"
+                ),
+                organization_membership_row AS (
+                    INSERT INTO "LiteLLM_OrganizationMembership" ("user_id", "organization_id", "user_role")
+                    VALUES ($1::text, $1::text, $1::text)
+                    RETURNING "user_id"
+                )
+                SELECT "user_id"::text FROM organization_membership_row
+            "#, &key).await?;
+        projected_record(
+            super::records_by_user_id(&mut *tx, &key).await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_user_id_in(&mut *tx, &[key.clone()]).await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_user_id_and_user_role(&mut *tx, &key, &key).await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_and_user_role(&mut *tx, "missing", &key)
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_user_id_and_organization_id_and_user_role(&mut *tx, &key, &key, &key)
+                .await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_and_organization_id_and_user_role(
+                &mut *tx, "missing", &key, &key
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+}

@@ -20,3 +20,53 @@ pub(super) async fn record_by_id(
             .await?,
     )
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn invitation_link_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(&mut tx, r#"
+                WITH user_row AS (
+                    INSERT INTO "LiteLLM_UserTable" ("user_id")
+                    VALUES ($1::text)
+                    RETURNING "user_id"
+                ),
+                invitation_link_row AS (
+                    INSERT INTO "LiteLLM_InvitationLink" (
+                            "id", "user_id", "expires_at", "created_at",
+                            "created_by", "updated_at", "updated_by"
+                        )
+                    VALUES (
+                            $1::text, $1::text, TIMESTAMP '2026-01-02 10:11:12.345', TIMESTAMP '2026-01-02 10:11:12.345',
+                            $1::text, TIMESTAMP '2026-01-02 10:11:12.345', $1::text
+                        )
+                    RETURNING "id"
+                )
+                SELECT "id"::text FROM invitation_link_row
+            "#, &key).await?;
+        projected_record(
+            super::records_by_user_id_by_created_at_desc(&mut *tx, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_by_created_at_desc(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(super::record_by_id(&mut *tx, &key).await?, "id", &id)?;
+        assert!(super::record_by_id(&mut *tx, "missing").await?.is_none());
+        Ok(())
+    }
+}

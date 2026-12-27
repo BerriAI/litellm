@@ -19,3 +19,43 @@ pub(super) async fn records(
             .await?,
     )
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn sso_identity_assertion_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(
+            &mut tx,
+            r#"
+                INSERT INTO "LiteLLM_SSOIdentityAssertion" ("user_id", "assertion_b64")
+                VALUES ($1::text, $1::text)
+                RETURNING "user_id"::text
+            "#,
+            &key,
+        )
+        .await?;
+        projected_record(
+            super::record_by_user_id(&mut *tx, &key).await?,
+            "user_id",
+            &id,
+        )?;
+        assert!(
+            super::record_by_user_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(super::records(&mut *tx).await?, "user_id", &id)?;
+        Ok(())
+    }
+}

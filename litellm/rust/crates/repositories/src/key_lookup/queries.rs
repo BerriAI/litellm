@@ -522,3 +522,248 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn key_lookup_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(&mut tx, r#"
+                WITH budget_row AS (
+                    INSERT INTO "LiteLLM_BudgetTable" ("budget_id", "created_by", "updated_by")
+                    VALUES ($1::text, $1::text, $1::text)
+                    RETURNING "budget_id"
+                ),
+                organization_row AS (
+                    INSERT INTO "LiteLLM_OrganizationTable" (
+                            "organization_id", "organization_alias", "budget_id", "created_by",
+                            "updated_by"
+                        )
+                    VALUES (
+                            $1::text, $1::text, $1::text, $1::text,
+                            $1::text
+                        )
+                    RETURNING "organization_id"
+                ),
+                object_permission_row AS (
+                    INSERT INTO "LiteLLM_ObjectPermissionTable" ("object_permission_id")
+                    VALUES ($1::text)
+                    RETURNING "object_permission_id"
+                ),
+                key_lookup_row AS (
+                    INSERT INTO "LiteLLM_VerificationToken" (
+                            "key_id", "token", "key_alias", "expires",
+                            "aliases", "user_id", "team_id", "agent_id",
+                            "budget_id", "organization_id", "object_permission_id"
+                        )
+                    VALUES (
+                            $1::text, $1::text, $1::text, TIMESTAMP '2026-01-02 10:11:12.345',
+                            '{"text":"A, 한","values":[null,2]}'::jsonb, $1::text, $1::text, $1::text,
+                            $1::text, $1::text, $1::text
+                        )
+                    RETURNING "key_id"
+                )
+                SELECT "key_id"::text FROM key_lookup_row
+            "#, &key).await?;
+        let row = projected_record(super::record_by_token(&mut *tx, &key).await?, "key_id", &id)?;
+        let data: serde_json::Value =
+            serde_json::from_str(row["aliases"].as_str().ok_or("expected a JSON string")?)?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        assert!(super::record_by_token(&mut *tx, "missing").await?.is_none());
+        projected_record(
+            super::records_by_agent_id_in(&mut *tx, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_agent_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_team_id_and_expires_lt_take(
+                &mut *tx,
+                &key,
+                "2026-01-04T00:00:00Z".parse()?,
+                100000,
+            )
+            .await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_team_id_and_expires_lt_take(
+                &mut *tx,
+                "missing",
+                "2026-01-04T00:00:00Z".parse()?,
+                100000
+            )
+            .await?
+            .is_empty()
+        );
+        projected_record(
+            super::records_by_token_in(&mut *tx, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(super::records_by_token_in(&mut *tx, &[]).await?.is_empty());
+        projected_record(
+            super::records_by_organization_id(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_organization_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        let row = projected_record(
+            super::record_by_token_with_object_permission(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["object_permission"]["object_permission_id"], key);
+        assert!(
+            super::record_by_token_with_object_permission(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::records_by_key_alias_take(&mut *tx, &key, 100000).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_key_alias_take(&mut *tx, "missing", 100000)
+                .await?
+                .is_empty()
+        );
+        let row = projected_record(
+            super::record_by_key_id_with_object_permission(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["object_permission"]["object_permission_id"], key);
+        assert!(
+            super::record_by_key_id_with_object_permission(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::records_by_team_id_and_token_in(&mut *tx, &key, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_team_id_and_token_in(&mut *tx, "missing", &[key.clone()])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_key_alias_in(&mut *tx, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_key_alias_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::record_by_key_id(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::record_by_key_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        let row = projected_record(
+            super::record_by_token_with_budget(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        assert!(
+            super::record_by_token_with_budget(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        let row = projected_record(
+            super::records_by_key_alias_in_with_budget(&mut *tx, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        projected_record(
+            super::records_by_team_id_in(&mut *tx, &[key.clone()]).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_team_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_team_id(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_team_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_user_id(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_team_id_in_by_created_at_desc_take(&mut *tx, &[key.clone()], 100000)
+                .await?,
+            "key_id",
+            &id,
+        )?;
+        projected_record(
+            super::records_by_created_at_desc_take(&mut *tx, 100000).await?,
+            "key_id",
+            &id,
+        )?;
+        let row = projected_record(
+            super::records_by_user_id_with_budget(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        let row = projected_record(
+            super::records_by_team_id_with_budget_take(&mut *tx, &key, 100000).await?,
+            "key_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        projected_record(
+            super::records_by_key_alias(&mut *tx, &key).await?,
+            "key_id",
+            &id,
+        )?;
+        Ok(())
+    }
+}

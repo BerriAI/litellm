@@ -237,3 +237,102 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn organization_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let before = super::count_records(&mut *tx).await?;
+        let id = seed_record(&mut tx, r#"
+                WITH budget_row AS (
+                    INSERT INTO "LiteLLM_BudgetTable" ("budget_id", "created_by", "updated_by")
+                    VALUES ($1::text, $1::text, $1::text)
+                    RETURNING "budget_id"
+                ),
+                organization_row AS (
+                    INSERT INTO "LiteLLM_OrganizationTable" (
+                            "organization_id", "organization_alias", "budget_id", "metadata",
+                            "created_by", "updated_by"
+                        )
+                    VALUES (
+                            $1::text, $1::text, $1::text, '{"text":"A, 한","values":[null,2]}'::jsonb,
+                            $1::text, $1::text
+                        )
+                    RETURNING "organization_id"
+                ),
+                user_row AS (
+                    INSERT INTO "LiteLLM_UserTable" ("user_id")
+                    VALUES ($1::text)
+                    RETURNING "user_id"
+                ),
+                organization_membership_row AS (
+                    INSERT INTO "LiteLLM_OrganizationMembership" ("user_id", "organization_id")
+                    VALUES ($1::text, $1::text)
+                    RETURNING "user_id"
+                ),
+                team_row AS (
+                    INSERT INTO "LiteLLM_TeamTable" ("team_id", "organization_id")
+                    VALUES ($1::text, $1::text)
+                    RETURNING "team_id"
+                )
+                SELECT "organization_id"::text FROM organization_row
+            "#, &key).await?;
+        let row = projected_record(
+            super::record_by_organization_id_with_budget(&mut *tx, &key).await?,
+            "organization_id",
+            &id,
+        )?;
+        let data: serde_json::Value =
+            serde_json::from_str(row["metadata"].as_str().ok_or("expected a JSON string")?)?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        assert!(
+            super::record_by_organization_id_with_budget(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        let row = projected_record(
+            super::records_with_budget_by_created_at_desc_take_skip(&mut *tx, 100000, 0).await?,
+            "organization_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        assert_eq!(super::count_records(&mut *tx).await?, before + 1);
+        projected_record(
+            super::record_by_organization_id(&mut *tx, &key).await?,
+            "organization_id",
+            &id,
+        )?;
+        assert!(
+            super::record_by_organization_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        let row = projected_record(
+            super::record_by_organization_id_with_budget_and_members_and_teams(&mut *tx, &key)
+                .await?,
+            "organization_id",
+            &id,
+        )?;
+        assert_eq!(row["litellm_budget_table"]["budget_id"], key);
+        assert_eq!(row["members"][0]["user_id"], key);
+        assert_eq!(row["teams"][0]["team_id"], key);
+        assert!(
+            super::record_by_organization_id_with_budget_and_members_and_teams(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}

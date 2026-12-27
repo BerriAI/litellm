@@ -35,3 +35,57 @@ pub(super) async fn records_by_server_id_in(
     .fetch_all(executor)
     .await?)
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn mcp_user_credentials_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(&mut tx, r#"
+                INSERT INTO "LiteLLM_MCPUserCredentials" ("id", "user_id", "server_id", "credential_b64")
+                VALUES ($1::text, $1::text, $1::text, $1::text)
+                RETURNING "id"::text
+            "#, &key).await?;
+        projected_record(
+            super::records_by_user_id_and_server_id_in(&mut *tx, &key, &[key.clone()]).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_user_id_and_server_id_in(&mut *tx, "missing", &[key.clone()])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_server_id(&mut *tx, &key).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_server_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_server_id_in(&mut *tx, &[key.clone()]).await?,
+            "id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_server_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+}

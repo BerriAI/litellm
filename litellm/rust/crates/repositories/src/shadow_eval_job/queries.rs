@@ -21,3 +21,53 @@ pub(super) async fn records_by_group_id(
     .fetch_all(executor)
     .await?)
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn shadow_eval_job_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(
+            &mut tx,
+            r#"
+                INSERT INTO "LiteLLM_ShadowEvalJob" (
+                        "id", "group_id", "target_id", "router_name",
+                        "judge_model", "shadow_percentage", "max_turns", "ends_at"
+                    )
+                VALUES (
+                        $1::text, $1::text, $1::text, $1::text,
+                        $1::text, 2.75, 7, TIMESTAMP '2026-01-02 10:11:12.345'
+                    )
+                RETURNING "id"::text
+            "#,
+            &key,
+        )
+        .await?;
+        projected_record(
+            super::records_by_stopped_at_null_and_ends_at_gt(
+                &mut *tx,
+                "2026-01-01T00:00:00Z".parse()?,
+            )
+            .await?,
+            "id",
+            &id,
+        )?;
+        projected_record(super::records_by_group_id(&mut *tx, &key).await?, "id", &id)?;
+        assert!(
+            super::records_by_group_id(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    }
+}

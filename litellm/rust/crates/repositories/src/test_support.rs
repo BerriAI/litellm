@@ -66,3 +66,37 @@ pub(crate) async fn insert_budget(
     .await;
     result.map(|_| ())
 }
+
+pub(crate) async fn seed_record(
+    tx: &mut Transaction<'_, Postgres>,
+    fixture: &'static str,
+    key: &str,
+) -> Result<String, sqlx::Error> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Fixture inserts are outside the compile-checked query set"
+    )]
+    let returned = sqlx::query_scalar(fixture)
+        .bind(key)
+        .fetch_one(&mut **tx)
+        .await;
+    returned
+}
+
+pub(crate) fn projected_record(
+    rows: impl IntoIterator<Item = crate::RawJson>,
+    field: &str,
+    value: &str,
+) -> Result<serde_json::Value, Box<dyn StdError>> {
+    for row in rows {
+        let record: serde_json::Value = serde_json::from_str(row.0.get())?;
+        if record[field].as_str() == Some(value)
+            || record[field]
+                .as_i64()
+                .is_some_and(|i| i.to_string() == value)
+        {
+            return Ok(record);
+        }
+    }
+    Err(format!("missing seeded {field} in selected rows").into())
+}

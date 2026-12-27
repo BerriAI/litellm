@@ -145,3 +145,100 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod record_reads {
+    use crate::test_support::{database_pool, projected_record, seed_record};
+    use rstest::rstest;
+    use sqlx::PgPool;
+    use std::error::Error;
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn mcp_server_reads_return_the_seeded_record_and_exclude_other_keys(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut tx = database_pool?.begin().await?;
+        let key = uuid::Uuid::new_v4().to_string();
+        let id = seed_record(
+            &mut tx,
+            r#"
+                INSERT INTO "LiteLLM_MCPServerTable" (
+                        "server_id", "auth_type", "credentials", "updated_by",
+                        "submitted_at"
+                    )
+                VALUES (
+                        $1::text, $1::text, '{"text":"A, 한","values":[null,2]}'::jsonb, $1::text,
+                        TIMESTAMP '2026-01-02 10:11:12.345'
+                    )
+                RETURNING "server_id"::text
+            "#,
+            &key,
+        )
+        .await?;
+        let row = projected_record(super::records(&mut *tx).await?, "server_id", &id)?;
+        let data: serde_json::Value = serde_json::from_str(
+            row["credentials"]
+                .as_str()
+                .ok_or("expected a JSON string")?,
+        )?;
+        assert_eq!(data, serde_json::json!({"text":"A, 한","values":[null,2]}));
+        projected_record(
+            super::record_by_server_id(&mut *tx, &key).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::record_by_server_id(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        projected_record(
+            super::records_by_server_id_in(&mut *tx, &[key.clone()]).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_server_id_in(&mut *tx, &[])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_submitted_at_set_by_submitted_at_desc_take(&mut *tx, 100000).await?,
+            "server_id",
+            &id,
+        )?;
+        projected_record(
+            super::records_by_auth_type_and_oauth2_flow_null(&mut *tx, &key).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_auth_type_and_oauth2_flow_null(&mut *tx, "missing")
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::records_by_updated_by_and_auth_type_in(&mut *tx, &key, &[key.clone()]).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::records_by_updated_by_and_auth_type_in(&mut *tx, "missing", &[key.clone()])
+                .await?
+                .is_empty()
+        );
+        projected_record(
+            super::first_record_by_auth_type(&mut *tx, &key).await?,
+            "server_id",
+            &id,
+        )?;
+        assert!(
+            super::first_record_by_auth_type(&mut *tx, "missing")
+                .await?
+                .is_none()
+        );
+        Ok(())
+    }
+}
