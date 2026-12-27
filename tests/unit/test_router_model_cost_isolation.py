@@ -4774,6 +4774,50 @@ def test_modify_params_leaves_max_tokens_alone_where_main_found_no_catalog_limit
     )
 
 
+@pytest.mark.parametrize("own_limit", [0, -5], ids=["zero", "negative"])
+def test_drop_params_ignores_a_zai_deployments_own_limit_of_zero_or_below(
+    respx_mock: respx.MockRouter, own_limit: int
+) -> None:
+    api_base: Final = "http://localhost:12369/api/paas/v4"
+    backend_model: Final = "zai/glm-nonpositive-routing-test-model"
+    route: Final = respx_mock.post(url__regex=rf"{api_base}/chat/completions.*").mock(
+        return_value=httpx.Response(
+            status_code=200,
+            json={
+                "id": "chatcmpl-zai-nonpositive",
+                "object": "chat.completion",
+                "created": 1712697600,
+                "model": "glm-nonpositive-routing-test-model",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+            },
+        )
+    )
+    model_keys: Final = {key: copy.deepcopy(litellm.model_cost.get(key)) for key in (backend_model, "zai-nonpositive")}
+    try:
+        router: Final = Router(
+            model_list=[
+                {
+                    "model_name": "zai-nonpositive",
+                    "litellm_params": {"model": backend_model, "api_base": api_base, "api_key": "fake-key"},
+                    "model_info": {"id": "zai-nonpositive", "max_output_tokens": own_limit},
+                }
+            ]
+        )
+
+        router.completion(
+            model="zai-nonpositive",
+            messages=[{"role": "user", "content": "hi"}],
+            max_completion_tokens=500,
+            drop_params=True,
+        )
+
+        assert json.loads(route.calls[0].request.content)["max_tokens"] == 500
+    finally:
+        _restore_model_cost_entries(model_keys)
+        litellm.get_model_info.cache_clear()
+
+
 def test_drop_params_drops_an_oversized_max_completion_tokens_on_a_zai_wildcard_with_its_own_limit(
     respx_mock: respx.MockRouter,
 ) -> None:

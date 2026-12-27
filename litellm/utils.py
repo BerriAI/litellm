@@ -4565,6 +4565,12 @@ def numeric_limits(model_info: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
+def own_token_limit(model_info: Mapping[str, object] | None, field: str) -> int | None:
+    """A deployment's own ``field`` read as a positive whole number of tokens, else ``None``."""
+    limit: Final = None if model_info is None else coerce_token_limit(numeric_limits(model_info).get(field))
+    return limit if limit is not None and limit > 0 else None
+
+
 def derived_max_tokens(model_info: Mapping[str, object]) -> object:
     """``max_tokens`` as ``get_model_info`` derives it: the output limit, else the input limit."""
     limits: Final = numeric_limits(model_info)
@@ -6589,9 +6595,7 @@ def _map_params_with_provider_config(
             drop_params=drop_params,
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
             declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
-            own_max_output_tokens=None
-            if model_info is None
-            else coerce_token_limit(numeric_limits(model_info).get("max_output_tokens")),
+            own_max_output_tokens=own_token_limit(model_info, "max_output_tokens"),
         )
     if isinstance(provider_config, litellm.OpenAIConfig):
         return provider_config.map_openai_params(

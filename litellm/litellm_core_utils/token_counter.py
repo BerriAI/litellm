@@ -54,7 +54,7 @@ from litellm.constants import (
     TRUNCATED_BASE64_MARKER,
 )
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, coerce_token_limit, has_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes
 from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     OPENAI_TOOL_CHOICE_TOKENS,
     ChatTemplateToolSection,
@@ -104,14 +104,10 @@ class UnsupportedContentTypeError(ValueError):
 def _deployment_token_limit(
     model: str, custom_llm_provider: str | None, deployment_model_info: Mapping[str, object] | None, field: str
 ) -> int | None:
-    if deployment_model_info is None:
-        return None
-    from litellm.utils import numeric_limits, own_token_limit_applies
+    from litellm.utils import own_token_limit, own_token_limit_applies
 
-    own: Final = coerce_token_limit(numeric_limits(deployment_model_info).get(field))
-    if own is None or own <= 0:
-        return None
-    return own if own_token_limit_applies(model, custom_llm_provider, field) else None
+    own: Final = own_token_limit(deployment_model_info, field)
+    return own if own is not None and own_token_limit_applies(model, custom_llm_provider, field) else None
 
 
 def _looked_up_max_input_tokens(
