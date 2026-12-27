@@ -166,12 +166,25 @@ def _without_tool_results(content: object) -> object:
     return [part for part in parts if (as_str_mapping(part) or {}).get("type") != "tool_result"]
 
 
-def _holds_user_request(content: object) -> bool:
-    rest: Final = _without_tool_results(content)
-    parts: Final = as_object_list(rest)
+def _has_request_content(content: object) -> bool:
+    parts: Final = as_object_list(content)
     if parts is None:
-        return bool(_content_to_text(rest).strip())
+        return bool(_content_to_text(content).strip())
     return any((as_str_mapping(part) or {}).get("type") != "text" or _content_to_text([part]).strip() for part in parts)
+
+
+def _last_request_index(messages: Sequence[Mapping[str, object]]) -> int | None:
+    """The last user message that is the user's own, not one carrying tool results back to the model."""
+    return next(
+        (
+            index
+            for index in reversed(range(len(messages)))
+            if messages[index].get("role") == "user"
+            and not _extract_tool_result_ids(messages[index].get("content"))
+            and _has_request_content(messages[index].get("content"))
+        ),
+        None,
+    )
 
 
 def _last_user_text(messages: Sequence[Mapping[str, object]]) -> str:
@@ -315,16 +328,14 @@ def get_protected_indices(messages: Sequence[Mapping[str, object]]) -> tuple[int
     cache read into a cache write.
     """
     system_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "system")
-    user_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")
-    request_indices: Final = tuple(
-        index for index in user_indices if _holds_user_request(messages[index].get("content"))
-    )
+    last_user: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "user")[-1:]
+    last_request: Final = _last_request_index(messages)
     assistant_indices: Final = tuple(index for index, msg in enumerate(messages) if msg.get("role", "") == "assistant")
     return tuple(
         dict.fromkeys(
             system_indices
-            + user_indices[-1:]
-            + request_indices[-1:]
+            + last_user
+            + (() if last_request is None else (last_request,))
             + assistant_indices[-1:]
             + _cached_prefix_indices(messages)
         )
@@ -755,6 +766,23 @@ def _opening_request_crowded_out(
     return frozenset({opening}) if crowded_out else frozenset()
 
 
+def _protected_within_trigger(
+    messages: Sequence[Mapping[str, object]], model: str, compression_trigger: int
+) -> tuple[int, ...]:
+    """A request kept whole beside the tool results after it can leave the prompt too long for the model, so when
+    the protected messages alone pass the trigger the request is ranked and shortened like the rest of the history."""
+    protected: Final = get_protected_indices(messages)
+    request: Final = _last_request_index(messages)
+    last_user: Final = next(
+        (index for index in reversed(range(len(messages))) if messages[index].get("role") == "user"), None
+    )
+    if request is None or request == last_user or request in _cached_prefix_indices(messages):
+        return protected
+    if token_counter(model=model, messages=[messages[index] for index in protected]) <= compression_trigger:
+        return protected
+    return tuple(index for index in protected if index != request)
+
+
 def _left_out_tool_results(
     messages: Sequence[Mapping[str, object]],
     tool_exchange_spans: Sequence[AbstractSet[int]],
@@ -989,7 +1017,7 @@ def compress(
         combined_scores = bm25_scores
 
     # Protected messages are never compressed
-    protected_indices: Final = get_protected_indices(original_messages)
+    protected_indices: Final = _protected_within_trigger(original_messages, model, compression_trigger)
     kept_indices: set[int] = set(protected_indices)
     attachments_kept_whole: Final = (
         frozenset()

@@ -220,9 +220,8 @@ _SEARCH_RESULT: Final[Mapping[str, object]] = {
         "live instruction",
         [{"type": "text", "text": "live instruction"}],
         [{"type": "image", "source": {"type": "url", "url": "https://example.com/screenshot.png"}}],
-        [_SEARCH_RESULT, {"type": "text", "text": "live instruction"}],
     ],
-    ids=["string", "text block", "image only", "text beside a tool result"],
+    ids=["string", "text block", "image only"],
 )
 def test_the_users_request_stays_protected_while_the_agent_calls_tools(request_content: object) -> None:
     messages: Final = (
@@ -238,12 +237,12 @@ def test_the_users_request_stays_protected_while_the_agent_calls_tools(request_c
     assert sorted(get_protected_indices(messages)) == [2, 5, 6]
 
 
-@pytest.mark.parametrize("blank", ["", " \n"], ids=["empty", "whitespace"])
-def test_blank_text_beside_a_tool_result_is_not_the_users_request(blank: str) -> None:
+@pytest.mark.parametrize("beside", ["", "a reminder from the client"], ids=["blank text", "text"])
+def test_a_message_carrying_an_earlier_tool_result_is_not_kept_whole_as_the_request(beside: str) -> None:
     messages: Final = (
         {"role": "user", "content": "live instruction"},
         _SEARCH_CALL,
-        {"role": "user", "content": [_SEARCH_RESULT, {"type": "text", "text": blank}]},
+        {"role": "user", "content": [_SEARCH_RESULT, {"type": "text", "text": beside}]},
         _SEARCH_CALL,
         {"role": "user", "content": [_SEARCH_RESULT]},
     )
@@ -321,12 +320,33 @@ def test_a_request_is_sent_whole_when_a_large_tool_result_fills_the_target() -> 
         messages,
         model="gpt-4o",
         call_type=CallTypes.anthropic_messages,
-        compression_trigger=tool_result_tokens,
+        compression_trigger=tool_result_tokens * 3 // 2,
         compression_target=tool_result_tokens // 2,
     )
 
     assert result["compressed_tokens"] < result["original_tokens"]
     assert result["messages"][0]["content"] == request
+
+
+def test_a_request_too_large_to_send_beside_the_latest_tool_result_is_shortened() -> None:
+    request: Final = _document("billing invoice ledger")
+    messages: Final = (
+        {"role": "user", "content": request},
+        _SEARCH_CALL,
+        {"role": "user", "content": [{**_SEARCH_RESULT, "content": _document("new listing")}]},
+    )
+    tool_result_tokens: Final = token_counter(model="gpt-4o", text=_document("new listing"))
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=tool_result_tokens * 3 // 2,
+    )
+
+    assert result["messages"][0]["content"] != request
+    assert result["messages"][2] == messages[2]
+    assert result["compressed_tokens"] < tool_result_tokens * 3 // 2
 
 
 def test_content_that_is_not_a_list_of_mappings_is_not_treated_as_cache_control():
