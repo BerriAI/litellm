@@ -21,6 +21,7 @@ from litellm.proxy.mcp_server.auth_profiles import (
     profile_credentials_error,
     profile_secrets,
 )
+from litellm.repositories import rows as database_rows
 from litellm.types.mcp_server.auth_profile import ClientCredentialsAuthProfile, MCPAuthProfile, profile_id_key
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
@@ -28,12 +29,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, JsonValue])
-# to_jsonb, so a database without the column reads as holding no accounts instead of failing
-_SELECT_STORED: Final = (
-    "SELECT server_id, to_jsonb(s) -> 'additional_auth' AS additional_auth, updated_at "
-    'FROM "LiteLLM_MCPServerTable" s '
-    "WHERE server_id = ANY($1::text[]) AND to_jsonb(s) ->> 'additional_auth' IS NOT NULL"
-)
 
 
 class _StoredColumn(TypedDict):
@@ -223,7 +218,9 @@ async def read_stored_auth_profiles(
     client: "PrismaClient", seen: Mapping[str, datetime | None]
 ) -> Mapping[str, JsonValue]:
     """Each server's raw account column, from the writer. Fails on a row saved since ``seen``, its updated_at."""
-    rows: Final = _STORED_COLUMNS.validate_python(await client.writer_db.query_raw(_SELECT_STORED, list(seen)))
+    rows: Final = _STORED_COLUMNS.validate_python(
+        await database_rows.McpServerRowsRepository(client).stored_profiles(seen)
+    )
     if any(_moved(seen[row["server_id"]], row["updated_at"]) for row in rows):
         raise _RowMoved
     return MappingProxyType({row["server_id"]: row["additional_auth"] for row in rows})

@@ -30,6 +30,7 @@ from litellm.models.skill_submission import (
     SubmissionReviewResult,
     SubmissionStatus,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.plugin_publication import PluginPublicationTransaction, publish_plugin, verified_archive
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.types.proxy.skill_scanning import SkillScan
@@ -135,9 +136,7 @@ class SkillSubmissionRepository:
 
     async def get_scan(self, submission_id: str) -> SkillScan | SubmissionMissing | None:
         rows: Final = _SCAN_ROWS.validate_python(
-            await self._database.query_raw(
-                'SELECT scan_json FROM "LiteLLM_SkillSubmission" WHERE id = $1', submission_id
-            )
+            await database_rows.SkillSubmissionRowsRepository(self._database).scan_result(submission_id)
         )
         if not rows:
             return SubmissionMissing()

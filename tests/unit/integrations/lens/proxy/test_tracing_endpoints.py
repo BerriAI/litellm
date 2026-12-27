@@ -5,11 +5,11 @@ Tests for the agent tracing endpoints (litellm/integrations/lens/proxy/tracing_e
 import asyncio
 import gzip
 import json
-from queue import Queue
 from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from itertools import chain
+from queue import Queue
 from types import SimpleNamespace
 from typing import Final, Literal, NamedTuple
 from unittest.mock import AsyncMock, MagicMock, call
@@ -21,7 +21,6 @@ import requests
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from httpx import Response
-from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, Span
 from pydantic import JsonValue, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
@@ -50,6 +49,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.redis.stores.auth_cache import AuthObject
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.redis.stores.auth_cache_double import DeclaredOp, FakeAuthCache, shared_cache
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 SQL_ROWS: Final[tuple[Mapping[str, JsonValue], ...]] = (
     {

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT team_id FROM \"LiteLLM_TeamTable\"\n    WHERE members_with_roles @> $1::text::jsonb\n    ORDER BY ctid\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "be2efdfc0343e25feebaa5d450ecf6c32d3149e3bebcff7794b7712ea0286360"
+}

@@ -81,6 +81,7 @@ from litellm.redis.stores.spend_counters import (
     user_counter,
     user_window_counter,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_limits_repository import (
     BudgetLimitsTransaction,
     compare_and_swap_budget_limits,
@@ -454,30 +455,6 @@ def _template_governed_where(now: datetime) -> Mapping[str, object]:
             {"budget_override": {"is": {"budget_duration": None}}},
         ],
     }
-
-
-_KEY_DEFAULT_TIERS_QUERY: Final = (
-    """SELECT DISTINCT metadata->>'end_user_budget_id' AS budget_id FROM "LiteLLM_VerificationToken" """
-    """WHERE metadata->>'end_user_budget_id' = ANY($1::text[])"""
-)
-
-
-_KEY_DEFAULT_CUSTOMERS_QUERY: Final = (
-    """SELECT spent.user_id, MIN(spent.budget_id) AS budget_id FROM ("""
-    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
-    """FROM "LiteLLM_DailyEndUserSpend" daily JOIN "LiteLLM_VerificationToken" token ON token.token = daily.api_key """
-    """WHERE daily.end_user_id = ANY($1::text[]) """
-    """UNION ALL """
-    """SELECT daily.end_user_id AS user_id, token.metadata->>'end_user_budget_id' AS budget_id """
-    """FROM "LiteLLM_DailyEndUserSpend" daily """
-    """JOIN "LiteLLM_DeletedVerificationToken" former ON former.token = daily.api_key """
-    """JOIN "LiteLLM_VerificationToken" token ON token.key_id = former.key_id """
-    """WHERE daily.end_user_id = ANY($1::text[]) """
-    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" holder WHERE holder.token = daily.api_key) """
-    """AND NOT EXISTS (SELECT 1 FROM "LiteLLM_DeletedVerificationToken" later """
-    """WHERE later.token = former.token AND later.deleted_at > former.deleted_at)"""
-    """) spent WHERE spent.budget_id = ANY($2::text[]) GROUP BY spent.user_id"""
-)
 
 
 def _unlinked_enduser_tier(budget_ids: Sequence[str]) -> str | None:
@@ -1057,13 +1034,12 @@ class ResetBudgetJob:
         """
         if litellm.max_end_user_budget_id is not None:
             return frozenset()
-        writer: Final = self.prisma_client.writer_db
-        database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
+
         rows: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_key_default_tiers",
                 "LiteLLM_VerificationToken",
-                lambda: database.query_raw(_KEY_DEFAULT_TIERS_QUERY, list(budget_ids)),
+                lambda: database_rows.KeyLookupRowsRepository(self.prisma_client).key_default_tiers(budget_ids),
             ),
             reason="reset_budget_read_key_default_tiers_failure",
         )
@@ -1083,14 +1059,13 @@ class ResetBudgetJob:
             return MappingProxyType({**linked, **dict.fromkeys(unlinked, cascade.unlinked_enduser_tier)})
         if not unlinked or not cascade.key_default_tiers:
             return MappingProxyType(linked)
-        writer: Final = self.prisma_client.writer_db
-        database: Final = cast("BudgetLimitsTransaction", writer)  # cast-ok: typed raw query boundary
+
         key_customers: Final = await self._with_db_retry(
             lambda: db_spanned(
                 "reset_budget_key_default_customers",
                 "LiteLLM_DailyEndUserSpend",
-                lambda: database.query_raw(
-                    _KEY_DEFAULT_CUSTOMERS_QUERY, list(unlinked), sorted(cascade.key_default_tiers)
+                lambda: database_rows.DailyEndUserSpendRowsRepository(self.prisma_client).customers_for_key_defaults(
+                    unlinked, sorted(cascade.key_default_tiers)
                 ),
             ),
             reason="reset_budget_read_key_default_customers_failure",

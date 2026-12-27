@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -21,3 +22,10 @@ class BudgetWindowSpendRowsRepository:
             list(entity_id_in), entity_type, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_BudgetWindowSpend.model_validate_json(row) for row in stored]
+
+    async def roll_window(
+        self, entity_type: str, entity_id: str, duration: str, window_start: datetime, now: datetime
+    ) -> int:
+        return await self._repository.roll_window(
+            entity_type, entity_id, duration, rust_database.utc(window_start), rust_database.utc(now)
+        )

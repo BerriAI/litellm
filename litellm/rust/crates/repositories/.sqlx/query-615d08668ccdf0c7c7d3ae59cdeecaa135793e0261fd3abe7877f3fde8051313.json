@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamMembership\"\nSET total_spend = GREATEST(total_spend, spend), spend = $3::float8\nWHERE user_id = $1 AND team_id = $2 AND spend >= $3::float8\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "615d08668ccdf0c7c7d3ae59cdeecaa135793e0261fd3abe7877f3fde8051313"
+}

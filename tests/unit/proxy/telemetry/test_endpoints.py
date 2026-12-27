@@ -26,6 +26,8 @@ from litellm.telemetry.records import AttemptRecord, InstanceInfo, RequestRecord
 from litellm.telemetry.sink import TelemetrySink
 from tests.unit.proxy.telemetry.fake_database import SettingsDatabase
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @dataclass
 class _ReportTable:

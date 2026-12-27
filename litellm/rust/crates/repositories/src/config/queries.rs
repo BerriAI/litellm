@@ -210,6 +210,225 @@ pub(super) async fn lock_app_definition(
     .await?)
 }
 
+pub(super) async fn collection_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/collection_settings.sql", param_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn clear_collection_rule(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    rule: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/clear_collection_rule.sql",
+        param_name,
+        rule
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn save_collection_rule(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    rule: &str,
+    enabled: bool,
+    capacity: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/save_collection_rule.sql",
+        param_name,
+        rule,
+        enabled,
+        capacity
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn merge_collection_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    change: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/merge_collection_settings.sql",
+        param_name,
+        sqlx::types::Json(change) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn remove_expired_roi_states(
+    executor: impl sqlx::PgExecutor<'_>,
+    prefix: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/config/queries/remove_expired_roi_states.sql", prefix)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn consume_roi_state(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/consume_roi_state.sql", param_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn acquire_roi_sync(
+    executor: impl sqlx::PgExecutor<'_>,
+    sync_key: &str,
+    initial: &serde_json::value::RawValue,
+    interval: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/acquire_roi_sync.sql",
+        sync_key,
+        sqlx::types::Json(initial) as _,
+        interval
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn cancel_roi_sync(
+    executor: impl sqlx::PgExecutor<'_>,
+    sync_key: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/config/queries/cancel_roi_sync.sql", sync_key)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn remove_roi_report(
+    executor: impl sqlx::PgExecutor<'_>,
+    report_key: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/config/queries/remove_roi_report.sql", report_key)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn finish_roi_sync(
+    executor: impl sqlx::PgExecutor<'_>,
+    sync_key: &str,
+    owner: &str,
+    status: &serde_json::value::RawValue,
+    report: Option<&str>,
+    report_key: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/finish_roi_sync.sql",
+        sync_key,
+        owner,
+        sqlx::types::Json(status) as _,
+        report,
+        report_key
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn heartbeat_roi_sync(
+    executor: impl sqlx::PgExecutor<'_>,
+    sync_key: &str,
+    owner: &str,
+    status: &serde_json::value::RawValue,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/heartbeat_roi_sync.sql",
+        sync_key,
+        owner,
+        sqlx::types::Json(status) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn roi_sync_status(
+    executor: impl sqlx::PgExecutor<'_>,
+    sync_key: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/roi_sync_status.sql", sync_key)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn insert_instance_setting(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    candidate: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/insert_instance_setting.sql",
+        param_name,
+        candidate
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn instance_setting(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/instance_setting.sql", param_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn save_telemetry_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+    payload: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/config/queries/save_telemetry_settings.sql",
+        param_name,
+        sqlx::types::Json(payload) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn telemetry_settings(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/telemetry_settings.sql", param_name)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

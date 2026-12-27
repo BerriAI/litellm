@@ -23,6 +23,8 @@ from litellm.proxy.management_endpoints.request_error_endpoints import (
     get_request_error_activity,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 for _key, _previous in _PRE_EXISTING_ENV.items():
     if _previous is None:
         os.environ.pop(_key, None)
@@ -144,4 +146,4 @@ async def test_admin_gets_totals_series_and_caller_breakdown() -> None:
     assert response.by_team[0].top_status_code == 429
     assert response.by_key == ()
     for awaited in prisma_client.db.query_raw.await_args_list:
-        assert awaited.args[1:] == ("2026-10-01", "2026-10-08")
+        assert awaited.args[1:3] == ("2026-10-01", "2026-10-08")

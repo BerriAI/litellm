@@ -574,4 +574,44 @@ impl RustTeamRepository {
             })?,
         )
     }
+    #[pyo3(signature = (member_filter, *, use_writer=false))]
+    fn teams_with_member<'py>(
+        &self,
+        py: Python<'py>,
+        member_filter: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .teams_with_member(&member_filter, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn append_models<'py>(
+        &self,
+        py: Python<'py>,
+        models: Vec<String>,
+        team_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .append_models(&models, &team_id)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

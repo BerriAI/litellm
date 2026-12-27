@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT \"user_id\", \"user_email\" FROM \"LiteLLM_UserTable\" WHERE \"user_email\" IS NOT NULL AND ($1::text IS NULL OR \"user_id\" > $1) ORDER BY \"user_id\" LIMIT $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9f18ff7b7fd96502f5f9d988aa3276d6a9949e4dae8075492fd5998922e1b7b3"
+}

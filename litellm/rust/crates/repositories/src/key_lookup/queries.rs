@@ -447,6 +447,17 @@ pub(super) async fn assign_missing_key_id(
     .rows_affected())
 }
 
+pub(super) async fn key_default_tiers(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/key_default_tiers.sql", budget_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

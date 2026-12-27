@@ -128,4 +128,33 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (start_date, end_date, repositories, casefold_repo, *, use_writer=false))]
+    fn branch_spend<'py>(
+        &self,
+        py: Python<'py>,
+        start_date: String,
+        end_date: String,
+        repositories: String,
+        casefold_repo: bool,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let repositories = super::json_document("repositories", repositories)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .branch_spend(
+                        &start_date,
+                        &end_date,
+                        &repositories,
+                        casefold_repo,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

@@ -36,25 +36,12 @@ from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 if TYPE_CHECKING:
     from prisma import models as prisma_models
 
-    from litellm.proxy.db.create_views import SupportsExecuteRaw
     from litellm.proxy.utils import PrismaClient
 
 _MANIFEST: Final = TypeAdapter(dict[str, object])
 _SOURCE: Final = TypeAdapter(dict[str, str])
 PAGE_SIZE: Final = 100
 DOWNLOAD_EXPORT_BATCH_SIZE: Final = 1000
-_INCREMENT_ANONYMOUS_DOWNLOADS: Final = """
-UPDATE "LiteLLM_ClaudeCodePluginTable"
-SET "anonymous_download_count" = "anonymous_download_count" + 1
-WHERE "id" = $1
-"""
-_DOWNLOAD_COUNTS_QUERY: Final = """
-SELECT p.id, p.anonymous_download_count + COUNT(d.id) AS download_count
-FROM "LiteLLM_ClaudeCodePluginTable" p
-LEFT JOIN "LiteLLM_ClaudeCodePluginDownload" d ON d.plugin_id = p.id
-WHERE p.id = ANY($1::text[])
-GROUP BY p.id
-"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,9 +70,7 @@ class PluginUploadRepository:
         self._db = cast(  # cast-ok: the generated Prisma transaction delegate is untyped at this boundary
             _PublicationDatabase, prisma_client.writer_db
         )
-        self._writer = cast(  # cast-ok: PrismaWrapper dynamically delegates raw statements to its generated client
-            "SupportsExecuteRaw", prisma_client.writer_db
-        )
+
         self._plugins = ClaudeCodePluginRepository(prisma_client, use_writer=True).table
         self._archives = cast(  # cast-ok: Prisma exposes generated table actions through an untyped delegate
             TableActions["prisma_models.LiteLLM_ClaudeCodePluginUpload"],
@@ -244,7 +229,9 @@ class PluginUploadRepository:
             return PluginDownloadResult.SKILL_NOT_FOUND
         if not downloader.authenticated:
             # A counter bounds anonymous storage; raw SQL preserves Prisma's @updatedAt metadata.
-            affected: Final = await self._writer.execute_raw(_INCREMENT_ANONYMOUS_DOWNLOADS, metadata.id)
+            affected: Final = await database_rows.ClaudeCodePluginRowsRepository(
+                self._prisma_client
+            ).increment_anonymous_downloads(metadata.id)
             return PluginDownloadResult.RECORDED if affected == 1 else PluginDownloadResult.SKILL_NOT_FOUND
         try:
             await self._downloads.create(
@@ -302,7 +289,11 @@ class PluginUploadRepository:
     async def download_counts(self, plugin_ids: tuple[str, ...]) -> Mapping[str, int]:
         if not plugin_ids:
             return MappingProxyType({})
-        rows: Final = _DOWNLOAD_COUNTS.validate_python(await self._db.query_raw(_DOWNLOAD_COUNTS_QUERY, plugin_ids))
+        rows: Final = _DOWNLOAD_COUNTS.validate_python(
+            await database_rows.ClaudeCodePluginRowsRepository(self._prisma_client).plugin_download_counts(
+                plugin_ids, use_writer=True
+            )
+        )
         return MappingProxyType({row.id: row.download_count for row in rows})
 
 

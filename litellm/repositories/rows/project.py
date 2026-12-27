@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -63,3 +63,9 @@ class ProjectRowsRepository:
             skip, take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ProjectTable.model_validate_json(row) for row in stored]
+
+    async def project_model_spend(self, project_id: str, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.project_model_spend(
+            project_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

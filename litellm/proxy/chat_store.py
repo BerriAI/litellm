@@ -14,6 +14,7 @@ from litellm.chat.stores import (
 )
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.auth.user_api_key_auth import hash_token
 
 
@@ -42,12 +43,6 @@ _SAVE_STATE: Final = """INSERT INTO "LiteLLM_ChatUIConversation" (
         a2a_context_id = EXCLUDED.a2a_context_id, a2a_task_id = EXCLUDED.a2a_task_id,
         active = EXCLUDED.active, updated_at = CURRENT_TIMESTAMP
     WHERE "LiteLLM_ChatUIConversation".owner = EXCLUDED.owner"""
-_DELETE_OWNERS: Final = (
-    'DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = ANY($1::text[]) OR CASE '
-    """WHEN owner LIKE '["key",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) """
-    """WHEN owner LIKE '["user",%' THEN owner::jsonb->>1 = ANY($3::text[]) """
-    "ELSE FALSE END"
-)
 
 
 async def _load(
@@ -84,17 +79,14 @@ class PrismaChatStore(_Store):
 
     async def user_owner(self, user_id: str) -> str | None:
         async with db_span("chat_user_identity", "LiteLLM_UserTable"):
-            users: Final = await self._client.writer_db.query_raw(
-                'SELECT 1 FROM "LiteLLM_UserTable" WHERE user_id = $1', user_id
-            )
+            users: Final = await database_rows.UserRowsRepository(self._client).chat_user(user_id)
         return json.dumps(("user", user_id)) if users else None
 
     async def delete_for_principals(self, *, user_ids: Sequence[str] = (), key_hashes: Sequence[str] = ()) -> None:
         if user_ids or key_hashes:
             try:
                 async with db_span("delete_chats", "LiteLLM_ChatUIConversation"):
-                    await self._client.writer_db.execute_raw(
-                        _DELETE_OWNERS,
+                    await database_rows.ChatUiConversationRowsRepository(self._client).delete_chats_for_principals(
                         [f"user:{user_id}" for user_id in user_ids],
                         [*key_hashes, *(hash_token(key_hash) for key_hash in key_hashes)],
                         list(user_ids),
@@ -155,11 +147,7 @@ class PrismaChatStore(_Store):
 
     async def _list(self, owner: str, cursor: str, limit: int) -> tuple[ChatSummary, ...]:
         async with db_span("list_chats", "LiteLLM_ChatUIConversation"):
-            rows: Final = await self._client.writer_db.query_raw(
-                "SELECT id, title, default_model, a2a_agent_id, pinned, archived "
-                'FROM "LiteLLM_ChatUIConversation" WHERE owner = $1 AND id > $2 ORDER BY id LIMIT $3',
-                owner,
-                cursor,
-                limit,
+            rows: Final = await database_rows.ChatUiConversationRowsRepository(self._client).chat_page(
+                owner, cursor, limit
             )
         return tuple(ChatSummary.model_validate(row) for row in rows)

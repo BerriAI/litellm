@@ -34,6 +34,7 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     to_naive_utc,
     window_spend_group_key,
 )
+from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 
 if TYPE_CHECKING:
@@ -61,14 +62,6 @@ _UPSERT_WINDOW_SPEND_SQL: Final = (
     "updated_at = ($7::timestamptz AT TIME ZONE 'UTC')"
 )
 
-_ROLL_WINDOW_SPEND_SQL: Final = (
-    'UPDATE "LiteLLM_BudgetWindowSpend" SET '
-    "window_start = ($4::timestamptz AT TIME ZONE 'UTC'), "
-    "spend = 0, "
-    "updated_at = ($5::timestamptz AT TIME ZONE 'UTC') "
-    "WHERE entity_type = $1 AND entity_id = $2 AND window_duration = $3 "
-    "AND window_start < ($4::timestamptz AT TIME ZONE 'UTC')"
-)
 
 _ROLL_WINDOW_SPEND_ROWS_SQL: Final = (
     'UPDATE "LiteLLM_BudgetWindowSpend" AS stored SET '
@@ -569,8 +562,7 @@ async def roll_window_spend_row(
     window) are not clobbered.
     """
     async with db_span("roll_window_spend_row", "LiteLLM_BudgetWindowSpend"):
-        await prisma_client.db.execute_raw(
-            _ROLL_WINDOW_SPEND_SQL,
+        await database_rows.BudgetWindowSpendRowsRepository(prisma_client).roll_window(
             entity_type,
             entity_id,
             window_duration,

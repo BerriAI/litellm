@@ -11,6 +11,7 @@ from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.telemetry.settings import TelemetryDestination
+from litellm.repositories import rows as database_rows
 from litellm.telemetry.consent import ConsentError, TelemetryConsent, parse_consent
 from litellm.telemetry.report import Report, report_to_json
 from litellm.telemetry.sink import ExportOutcome
@@ -78,25 +79,15 @@ class TelemetryStore:
         return (await self._persisted(HASH_SECRET_PARAM, secrets.token_hex(32))).encode()
 
     async def _persisted(self, param: str, candidate: str) -> str:
-        await self._db.execute_raw(
-            """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, to_jsonb($2::text))
-            ON CONFLICT (param_name) DO NOTHING""",
-            param,
-            candidate,
-        )
+        await database_rows.ConfigRowsRepository(self._db).insert_instance_setting(param, candidate)
         rows: Final = _VALUE_ROWS.validate_python(
-            await self._db.query_raw(
-                """SELECT param_value #>> '{}' AS value FROM "LiteLLM_Config" WHERE param_name = $1""",
-                param,
-            )
+            await database_rows.ConfigRowsRepository(self._db).instance_setting(param)
         )
         return rows[0].value
 
     async def settings(self) -> StoredSettings | None:
         rows: Final = _SETTINGS_ROWS.validate_python(
-            await self._db.query_raw(
-                """SELECT param_value FROM "LiteLLM_Config" WHERE param_name = $1""", SETTINGS_PARAM
-            )
+            await database_rows.ConfigRowsRepository(self._db).telemetry_settings(SETTINGS_PARAM)
         )
         if not rows:
             return None
@@ -104,9 +95,7 @@ class TelemetryStore:
         return StoredSettings(consent=parse_consent(stored.groups), destination=stored.destination)
 
     async def save_settings(self, consent: TelemetryConsent, destination: TelemetryDestination | None) -> None:
-        await self._db.execute_raw(
-            """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, $2::jsonb)
-            ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value""",
+        await database_rows.ConfigRowsRepository(self._db).save_telemetry_settings(
             SETTINGS_PARAM,
             json.dumps(
                 {
@@ -117,31 +106,16 @@ class TelemetryStore:
         )
 
     async def save(self, report_id: str, report: Report) -> None:
-        await self._db.execute_raw(
-            """INSERT INTO "LiteLLM_TelemetryReport" (id, window_start, window_end, report)
-            VALUES ($1, $2, $3, $4::jsonb)
-            ON CONFLICT (id) DO UPDATE SET window_end = EXCLUDED.window_end, report = EXCLUDED.report""",
-            report_id,
-            report.window_start,
-            report.window_end,
-            json.dumps(report_to_json(report)),
+        await database_rows.TelemetryReportRowsRepository(self._db).save_report(
+            report_id, report.window_start, report.window_end, json.dumps(report_to_json(report))
         )
 
     async def prune(self) -> None:
-        await self._db.execute_raw(
-            """DELETE FROM "LiteLLM_TelemetryReport" WHERE created_at < now() - make_interval(days => $1::int)""",
-            self._retention_days,
-        )
+        await database_rows.TelemetryReportRowsRepository(self._db).prune_reports(self._retention_days)
 
     async def reports_after(self, window_end: float, report_id: str, limit: int) -> tuple[StoredReport, ...]:
         return _REPORT_ROWS.validate_python(
-            await self._db.query_raw(
-                """SELECT id, window_start, window_end, report FROM "LiteLLM_TelemetryReport"
-                WHERE (window_end, id) > ($1, $2) ORDER BY window_end, id LIMIT $3""",
-                window_end,
-                report_id,
-                limit,
-            )
+            await database_rows.TelemetryReportRowsRepository(self._db).reports_after(window_end, report_id, limit)
         )
 
 

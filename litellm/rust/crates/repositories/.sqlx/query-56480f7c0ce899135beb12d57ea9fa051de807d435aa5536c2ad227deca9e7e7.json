@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ProxyWorkerHeartbeat\" WHERE worker_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "56480f7c0ce899135beb12d57ea9fa051de807d435aa5536c2ad227deca9e7e7"
+}

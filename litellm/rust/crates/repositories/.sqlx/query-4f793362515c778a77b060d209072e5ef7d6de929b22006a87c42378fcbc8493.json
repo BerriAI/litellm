@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamTable\" SET models = (  SELECT ARRAY(SELECT DISTINCT unnest(    CASE WHEN cardinality(COALESCE(models, ARRAY[]::text[])) = 0          THEN ARRAY['all-proxy-models']::text[]          ELSE models     END || $1::text[]  ))) WHERE team_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4f793362515c778a77b060d209072e5ef7d6de929b22006a87c42378fcbc8493"
+}

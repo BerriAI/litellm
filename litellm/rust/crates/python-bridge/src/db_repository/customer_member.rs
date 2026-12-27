@@ -370,17 +370,17 @@ impl RustCustomerMemberRepository {
         )
     }
 
-    #[pyo3(signature = (parent_org_id, parent_team_id, pattern, skip, take, *, use_writer=false))]
+    #[pyo3(signature = (parent_org_id, parent_team_id, pattern, page, *, use_writer=false))]
     fn matching_page<'py>(
         &self,
         py: Python<'py>,
         parent_org_id: Option<String>,
         parent_team_id: Option<String>,
         pattern: String,
-        skip: i64,
-        take: i64,
+        page: (i64, i64),
         use_writer: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let (skip, take) = page;
         let repository = Arc::clone(&self.0);
 
         crate::execution::run_async_value(

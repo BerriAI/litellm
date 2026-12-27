@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -88,3 +88,13 @@ class McpServerRowsRepository:
 
         stored: Final = await self._repository.set_issuer(server_id, issuer, updated_by)
         return rust_database.decode(LiteLLM_MCPServerTable, stored)
+
+    async def stored_profiles(self, server_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.stored_profiles(list(server_ids))
+        return rust_database.raw_rows(stored)
+
+    async def policy_fingerprint(
+        self, key_hash: str | None, user_id: str | None, pinned_team_id: str | None, pinned_org_id: str | None
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.policy_fingerprint(key_hash, user_id, pinned_team_id, pinned_org_id)
+        return rust_database.raw_rows(stored)

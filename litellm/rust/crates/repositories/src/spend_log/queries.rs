@@ -128,6 +128,24 @@ pub(super) async fn records_by_start_time_desc(
     )
 }
 
+pub(super) async fn branch_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    start_date: &str,
+    end_date: &str,
+    repositories: &serde_json::value::RawValue,
+    casefold_repo: bool,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/branch_spend.sql",
+        start_date,
+        end_date,
+        sqlx::types::Json(repositories) as _,
+        casefold_repo
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

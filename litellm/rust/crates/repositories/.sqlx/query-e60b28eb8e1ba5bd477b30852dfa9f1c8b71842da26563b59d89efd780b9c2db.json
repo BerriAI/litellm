@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT server_id, to_jsonb(s) -> 'additional_auth' AS additional_auth,\n        to_char(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"') AS updated_at FROM \"LiteLLM_MCPServerTable\" s WHERE server_id = ANY($1::text[]) AND to_jsonb(s) ->> 'additional_auth' IS NOT NULL\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e60b28eb8e1ba5bd477b30852dfa9f1c8b71842da26563b59d89efd780b9c2db"
+}

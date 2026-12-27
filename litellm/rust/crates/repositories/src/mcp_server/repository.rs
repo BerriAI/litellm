@@ -236,4 +236,55 @@ impl McpServerRepository {
             })
             .await
     }
+    pub async fn stored_profiles(
+        &self,
+        server_ids: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::stored_profiles(db, server_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn policy_fingerprint(
+        &self,
+        key_hash: Option<&str>,
+        user_id: Option<&str>,
+        pinned_team_id: Option<&str>,
+        pinned_org_id: Option<&str>,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::policy_fingerprint(
+                            db,
+                            key_hash,
+                            user_id,
+                            pinned_team_id,
+                            pinned_org_id,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
 }

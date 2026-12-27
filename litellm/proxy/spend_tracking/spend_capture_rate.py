@@ -50,6 +50,7 @@ from litellm.cost.billing.openai import (
     provider_billing_get,
 )
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import POD_LOCK_TARGET
+from litellm.repositories import rows as database_rows
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.spend_capture_rate import (
@@ -81,14 +82,6 @@ _STORED_BILL_BY_DAY_SQL: Final = """
     SELECT date, billed_spend AS spend
     FROM "LiteLLM_ProviderDailyBilledSpend"
     WHERE provider = $1 AND date >= $2 AND date <= $3 AND scope = $4
-"""
-
-_STORE_BILL_SQL: Final = """
-    INSERT INTO "LiteLLM_ProviderDailyBilledSpend" (provider, date, billed_spend, scope, fetched_at)
-    SELECT $1, bill.day, bill.spend, $4, CURRENT_TIMESTAMP
-    FROM UNNEST($2::text[], $3::float8[]) AS bill(day, spend)
-    ON CONFLICT (provider, date)
-    DO UPDATE SET billed_spend = EXCLUDED.billed_spend, scope = EXCLUDED.scope, fetched_at = EXCLUDED.fetched_at
 """
 
 
@@ -153,12 +146,8 @@ async def stored_bill_by_day(
 async def store_bill(prisma_client: "PrismaClient", report: CaptureRateReport, scope: str) -> None:
     """Keep every day of a bill the scheduled check read; a day read again takes the provider's latest figure."""
     try:
-        await prisma_client.db.execute_raw(
-            _STORE_BILL_SQL,
-            report.provider,
-            [day.date for day in report.days],
-            [day.provider_spend for day in report.days],
-            scope,
+        await database_rows.ProviderDailyBilledSpendRowsRepository(prisma_client).store_provider_bill(
+            report.provider, [day.date for day in report.days], [day.provider_spend for day in report.days], scope
         )
     except Exception as exc:  # noqa: BLE001  # a bill that cannot be stored must not stop the check or its alert
         verbose_proxy_logger.warning("Spend capture-rate check: could not store the %s bill: %s", report.provider, exc)

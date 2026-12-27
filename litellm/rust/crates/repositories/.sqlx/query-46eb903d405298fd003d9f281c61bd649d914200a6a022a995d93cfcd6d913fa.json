@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ProxyWorkerHeartbeat\"\nWHERE last_heartbeat_at < (NOW() AT TIME ZONE 'UTC') - make_interval(secs => $1)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "46eb903d405298fd003d9f281c61bd649d914200a6a022a995d93cfcd6d913fa"
+}

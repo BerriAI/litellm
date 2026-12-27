@@ -118,6 +118,17 @@ pub(super) async fn app_resource_page(
     )
 }
 
+pub(super) async fn project_model_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/project_model_spend.sql", project_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

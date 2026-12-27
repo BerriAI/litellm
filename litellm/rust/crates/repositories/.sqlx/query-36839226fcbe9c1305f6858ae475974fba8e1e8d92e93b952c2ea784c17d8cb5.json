@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_Config\"\nSET param_value = param_value || jsonb_build_object(\n    'cancel', true, 'owner', '',\n    'status', (param_value->'status') || jsonb_build_object(\n        'running', false, 'phase', 'cancelled', 'stage', 'Sync cancelled',\n        'finished_at', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')\n    )\n), last_run_at = (NOW() AT TIME ZONE 'UTC')\nWHERE param_name = $1 AND param_value->'status'->>'running' = 'true'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "36839226fcbe9c1305f6858ae475974fba8e1e8d92e93b952c2ea784c17d8cb5"
+}

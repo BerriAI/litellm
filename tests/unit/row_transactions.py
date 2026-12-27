@@ -94,6 +94,59 @@ _DOMAINS: Final = MappingProxyType(
         "litellm_appcustomermembertable": "app_customer_member",
     }
 )
+_STATEMENTS: Final = MappingProxyType(
+    {
+        "acquire_roi_sync": ("config", "writer", False),
+        "append_models": ("team", "primary", True),
+        "beat": ("proxy_worker_heartbeat", "primary", True),
+        "branch_spend": ("spend_log", "client", False),
+        "cancel_roi_sync": ("config", "writer", True),
+        "chat_page": ("chat_ui_conversation", "writer", False),
+        "chat_user": ("user", "writer", False),
+        "clear_collection_rule": ("config", "client", False),
+        "collection_settings": ("config", "client", False),
+        "consume_roi_state": ("config", "writer", False),
+        "customers_for_key_defaults": ("daily_end_user_spend", "writer", False),
+        "delete_chats_for_principals": ("chat_ui_conversation", "writer", True),
+        "deregister_worker": ("proxy_worker_heartbeat", "primary", True),
+        "existing_groups": ("access_group", "primary", False),
+        "expire_stale_responses": ("managed_object", "primary", True),
+        "finish_roi_sync": ("config", "writer", False),
+        "gateway_activity": ("daily_gateway_failed_requests", "routed", False),
+        "gateway_user_page": ("user", "client", False),
+        "has_delivery": ("spend_log_delivery", "writer", False),
+        "heartbeat_roi_sync": ("config", "writer", False),
+        "increment_anonymous_downloads": ("claude_code_plugin", "writer", True),
+        "insert_instance_setting": ("config", "client", True),
+        "instance_setting": ("config", "client", False),
+        "key_default_tiers": ("key_lookup", "writer", False),
+        "live_worker_count": ("proxy_worker_heartbeat", "primary", False),
+        "merge_collection_settings": ("config", "client", False),
+        "open_team_agent_ids": ("agent_revision", "writer", False),
+        "plugin_download_counts": ("claude_code_plugin", "routed", False),
+        "policy_fingerprint": ("mcp_server", "writer", False),
+        "project_model_spend": ("project", "client", False),
+        "prune_heartbeats": ("proxy_worker_heartbeat", "primary", True),
+        "prune_reports": ("telemetry_report", "client", True),
+        "remove_expired_roi_states": ("config", "writer", True),
+        "remove_roi_report": ("config", "writer", True),
+        "reports_after": ("telemetry_report", "client", False),
+        "request_errors_by_date": ("daily_request_errors", "routed", False),
+        "request_errors_by_entity": ("daily_request_errors", "routed", False),
+        "request_errors_by_status": ("daily_request_errors", "routed", False),
+        "reset_member_spend": ("team_membership", "primary", True),
+        "roi_sync_status": ("config", "writer", False),
+        "roll_window": ("budget_window_spend", "primary", True),
+        "save_collection_rule": ("config", "client", False),
+        "save_report": ("telemetry_report", "client", True),
+        "save_telemetry_settings": ("config", "client", True),
+        "scan_result": ("skill_submission", "client", False),
+        "store_provider_bill": ("provider_daily_billed_spend", "primary", True),
+        "stored_profiles": ("mcp_server", "writer", False),
+        "teams_with_member": ("team", "routed", False),
+        "telemetry_settings": ("config", "client", False),
+    }
+)
 _PAIRS: Final = MappingProxyType(
     {
         "litellm_appcustomerorgtable": ("app_id", "customer_org_id"),
@@ -147,22 +200,38 @@ async def _page(rows: object, table: str, args: Sequence[object]) -> object:
     return await rows.find_many(**page, order=[{"created_at": "asc"}, {_IDS[table]: "asc"}], include=joins)
 
 
-async def _raw(db: object, table: str, name: str, args: Sequence[object]) -> object:
-    statement: Final = (_SOURCE / _DOMAINS[table] / "queries" / f"{name}.sql").read_text().strip()
-    if name in {"limit_capacity_lock_wait", "clear_membership_rollover"}:
+async def _statement(db: object, domain: str, name: str, args: Sequence[object], execute: bool) -> object:
+    statement: Final = (_SOURCE / domain / "queries" / f"{name}.sql").read_text().strip()
+    if execute:
         return await db.execute_raw(statement, *args)
     sql: Final = (
         statement.split("FROM (\n", 1)[1].rsplit("\n) AS result", 1)[0].strip()
         if statement.startswith("SELECT to_jsonb(result)")
+        else statement.split("WITH result AS (\n", 1)[1].rsplit("\n)\nSELECT to_jsonb(result)", 1)[0].strip()
+        if statement.startswith("WITH result AS (\n")
         else statement
     )
     return await db.query_raw(sql, *args)
 
 
-async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+def _target(client: object, route: str, use_writer: bool) -> object:
+    from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
     from litellm.repositories.rust_database import read_from_writer
 
-    db: Final = getattr(client, "writer_db", client.db) if read_from_writer(use_writer) else client.db
+    if route == "client":
+        return client.db if isinstance(client, DirectClient) else client
+    if route == "primary":
+        return writer_wrapper(client.db)
+    if route == "writer" or read_from_writer(use_writer):
+        return getattr(client, "writer_db", client.db)
+    return client.db
+
+
+async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+    if raw := _STATEMENTS.get(name):
+        domain, route, execute = raw
+        return await _statement(_target(client, route, use_writer), domain, name, args, execute)
+    db: Final = _target(client, "routed", use_writer)
     if (
         name.startswith("lock_")
         and name != "lock_app_definition"
@@ -177,7 +246,9 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             "unlink_team_default",
         }
     ):
-        return await _raw(db, table, name, args)
+        return await _statement(
+            db, _DOMAINS[table], name, args, name in {"limit_capacity_lock_wait", "clear_membership_rollover"}
+        )
     rows: Final = getattr(db, table)
     match name:
         case "insert_values" | "submit":

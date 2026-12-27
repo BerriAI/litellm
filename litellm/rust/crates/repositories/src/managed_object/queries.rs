@@ -259,6 +259,21 @@ pub(super) async fn touch_object(
     .rows_affected())
 }
 
+pub(super) async fn expire_stale_responses(
+    executor: impl sqlx::PgExecutor<'_>,
+    cutoff: chrono::DateTime<chrono::Utc>,
+    batch_size: i64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/managed_object/queries/expire_stale_responses.sql",
+        cutoff,
+        batch_size
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

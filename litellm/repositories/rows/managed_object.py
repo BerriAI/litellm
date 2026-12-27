@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -163,3 +164,6 @@ class ManagedObjectRowsRepository:
 
     async def touch_object(self, unified_object_id: str, updated_by: str | None) -> int:
         return await self._repository.touch_object(unified_object_id, updated_by)
+
+    async def expire_stale_responses(self, cutoff: datetime, batch_size: int) -> int:
+        return await self._repository.expire_stale_responses(rust_database.utc(cutoff), batch_size)

@@ -1,6 +1,7 @@
 from .access_group import AccessGroupRowsRepository as AccessGroupRowsRepository
 from .adaptive_router_state import AdaptiveRouterStateRowsRepository as AdaptiveRouterStateRowsRepository
 from .agent import AgentRowsRepository as AgentRowsRepository
+from .agent_revision import AgentRevisionRowsRepository as AgentRevisionRowsRepository
 from .alert import AlertRowsRepository as AlertRowsRepository
 from .app import AppRowsRepository as AppRowsRepository
 from .app_customer_member import AppCustomerMemberRowsRepository as AppCustomerMemberRowsRepository
@@ -13,6 +14,7 @@ from .auto_router_session import AutoRouterSessionRowsRepository as AutoRouterSe
 from .budget import BudgetRowsRepository as BudgetRowsRepository
 from .budget_window_spend import BudgetWindowSpendRowsRepository as BudgetWindowSpendRowsRepository
 from .cache_config import CacheConfigRowsRepository as CacheConfigRowsRepository
+from .chat_ui_conversation import ChatUiConversationRowsRepository as ChatUiConversationRowsRepository
 from .claude_code_plugin import ClaudeCodePluginRowsRepository as ClaudeCodePluginRowsRepository
 from .claude_code_plugin_download import (
     ClaudeCodePluginDownloadRowsRepository as ClaudeCodePluginDownloadRowsRepository,
@@ -25,6 +27,11 @@ from .customer_budget_increase_request import (
 from .customer_member import CustomerMemberRowsRepository as CustomerMemberRowsRepository
 from .customer_organization import CustomerOrganizationRowsRepository as CustomerOrganizationRowsRepository
 from .customer_team import CustomerTeamRowsRepository as CustomerTeamRowsRepository
+from .daily_end_user_spend import DailyEndUserSpendRowsRepository as DailyEndUserSpendRowsRepository
+from .daily_gateway_failed_requests import (
+    DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
+)
+from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
 from .deleted_verification_token import DeletedVerificationTokenRowsRepository as DeletedVerificationTokenRowsRepository
@@ -53,17 +60,24 @@ from .policy import PolicyRowsRepository as PolicyRowsRepository
 from .policy_attachment import PolicyAttachmentRowsRepository as PolicyAttachmentRowsRepository
 from .project import ProjectRowsRepository as ProjectRowsRepository
 from .prompt import PromptRowsRepository as PromptRowsRepository
+from .provider_daily_billed_spend import (
+    ProviderDailyBilledSpendRowsRepository as ProviderDailyBilledSpendRowsRepository,
+)
 from .proxy_model import ProxyModelRowsRepository as ProxyModelRowsRepository
+from .proxy_worker_heartbeat import ProxyWorkerHeartbeatRowsRepository as ProxyWorkerHeartbeatRowsRepository
 from .search_tools import SearchToolsRowsRepository as SearchToolsRowsRepository
 from .shadow_eval_attempt import ShadowEvalAttemptRowsRepository as ShadowEvalAttemptRowsRepository
 from .shadow_eval_job import ShadowEvalJobRowsRepository as ShadowEvalJobRowsRepository
+from .skill_submission import SkillSubmissionRowsRepository as SkillSubmissionRowsRepository
 from .skills import SkillsRowsRepository as SkillsRowsRepository
 from .spend_log import SpendLogRowsRepository as SpendLogRowsRepository
+from .spend_log_delivery import SpendLogDeliveryRowsRepository as SpendLogDeliveryRowsRepository
 from .sso_config import SsoConfigRowsRepository as SsoConfigRowsRepository
 from .sso_identity_assertion import SsoIdentityAssertionRowsRepository as SsoIdentityAssertionRowsRepository
 from .tag import TagRowsRepository as TagRowsRepository
 from .team import TeamRowsRepository as TeamRowsRepository
 from .team_membership import TeamMembershipRowsRepository as TeamMembershipRowsRepository
+from .telemetry_report import TelemetryReportRowsRepository as TelemetryReportRowsRepository
 from .tool import ToolRowsRepository as ToolRowsRepository
 from .ui_settings import UiSettingsRowsRepository as UiSettingsRowsRepository
 from .user import UserRowsRepository as UserRowsRepository

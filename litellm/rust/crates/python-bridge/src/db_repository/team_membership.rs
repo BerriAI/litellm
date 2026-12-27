@@ -197,4 +197,25 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    fn reset_member_spend<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        team_id: String,
+        reset_to: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .reset_member_spend(&user_id, &team_id, reset_to)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

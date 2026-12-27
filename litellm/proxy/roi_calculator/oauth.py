@@ -7,7 +7,7 @@ import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Final, Literal, Protocol, TypeAlias, cast
+from typing import Final, Literal, TypeAlias
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import httpx
@@ -29,6 +29,7 @@ from litellm.proxy.roi_calculator.settings import (
     stored_connections,
 )
 from litellm.proxy.roi_calculator.sync_store import SyncStore
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.custom_http import httpxSpecialProvider
@@ -133,11 +134,6 @@ class _StateRow(LiteLLMBaseModel):
     param_value: _Envelope
 
 
-class _Database(Protocol):
-    async def query_raw(self, query: str, *args: object) -> object: ...
-    async def execute_raw(self, query: str, *args: object) -> int: ...
-
-
 def _state_key(state: str) -> str:
     return _STATE_PREFIX + hashlib.sha256(state.encode()).hexdigest()
 
@@ -164,12 +160,8 @@ async def begin_authorization(
     encoded: Final = json.dumps({**value.model_dump(mode="json"), "browser_nonce": nonce, "verifier": verifier})
     payload: Final = TypeAdapter(str).validate_python(encrypt_value_helper(encoded))
     await repository.set_param(_state_key(state), _Envelope(payload=payload).model_dump(mode="json"))
-    delegate: Final = repository.prisma_client.writer_db
-    database: Final = cast(_Database, delegate)  # cast-ok: Prisma delegates database methods dynamically
-    await database.execute_raw(
-        "DELETE FROM \"LiteLLM_Config\" WHERE starts_with(param_name, $1) AND last_run_at < NOW() - INTERVAL '20 minutes'",
-        _STATE_PREFIX,
-    )
+
+    await database_rows.ConfigRowsRepository(repository.prisma_client).remove_expired_roi_states(_STATE_PREFIX)
     url: Final = TypeAdapter(str).validate_python(
         client.prepare_request_uri(  # pyright: ignore[reportUnknownMemberType]  # oauthlib leaves extension kwargs untyped
             config.authorize_url,
@@ -195,13 +187,9 @@ async def consume_state(
 ) -> OAuthState:
     if not state or not nonce or len(state) > 200:
         raise HTTPException(400, "The connection expired. Start again from the ROI Calculator.")
-    delegate: Final = repository.prisma_client.writer_db
-    database: Final = cast(_Database, delegate)  # cast-ok: Prisma delegates database methods dynamically
+
     rows: Final = TypeAdapter(tuple[_StateRow, ...]).validate_python(
-        await database.query_raw(
-            'DELETE FROM "LiteLLM_Config" WHERE param_name = $1 RETURNING param_value',
-            _state_key(state),
-        )
+        await database_rows.ConfigRowsRepository(repository.prisma_client).consume_roi_state(_state_key(state))
     )
     if not rows:
         raise HTTPException(400, "This connection was already used or expired. Start again.")

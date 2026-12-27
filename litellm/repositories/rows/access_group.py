@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -49,3 +49,7 @@ class AccessGroupRowsRepository:
             access_group_name, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_AccessGroupTable, row)
+
+    async def existing_groups(self, group_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.existing_groups(list(group_ids))
+        return rust_database.raw_rows(stored)

@@ -130,6 +130,35 @@ pub(super) async fn set_issuer(
     .await?)
 }
 
+pub(super) async fn stored_profiles(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/stored_profiles.sql", server_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn policy_fingerprint(
+    executor: impl sqlx::PgExecutor<'_>,
+    key_hash: Option<&str>,
+    user_id: Option<&str>,
+    pinned_team_id: Option<&str>,
+    pinned_org_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/policy_fingerprint.sql",
+        key_hash,
+        user_id,
+        pinned_team_id,
+        pinned_org_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

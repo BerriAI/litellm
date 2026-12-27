@@ -48,6 +48,8 @@ from tests.unit.proxy.rust_auth_stores import (
     install_rust_auth_stores,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 KEY: Final = PolicySubject(key_hash="key-hash")
 CACHE_TTL: Final = 600
 CACHED: Final = {"cached": True}

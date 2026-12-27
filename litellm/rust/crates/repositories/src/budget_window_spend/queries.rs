@@ -68,6 +68,27 @@ pub(super) async fn records_by_entity_id_in_and_entity_type(
     .await?)
 }
 
+pub(super) async fn roll_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_type: &str,
+    entity_id: &str,
+    duration: &str,
+    window_start: chrono::DateTime<chrono::Utc>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/budget_window_spend/queries/roll_window.sql",
+        entity_type,
+        entity_id,
+        duration,
+        window_start,
+        now
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

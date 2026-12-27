@@ -90,6 +90,17 @@ pub(super) async fn record_by_access_group_name(
     .await?)
 }
 
+pub(super) async fn existing_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    group_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/access_group/queries/existing_groups.sql", group_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

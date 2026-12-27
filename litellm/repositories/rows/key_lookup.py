@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -272,3 +272,7 @@ class KeyLookupRowsRepository:
 
     async def assign_missing_key_id(self, token: str, key_id: str) -> int:
         return await self._repository.assign_missing_key_id(token, key_id)
+
+    async def key_default_tiers(self, budget_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_default_tiers(list(budget_ids))
+        return rust_database.raw_rows(stored)

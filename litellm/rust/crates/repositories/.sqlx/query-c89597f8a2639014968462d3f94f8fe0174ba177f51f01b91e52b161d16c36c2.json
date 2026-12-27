@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_TelemetryReport\" WHERE created_at < now() - make_interval(days => $1::int)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c89597f8a2639014968462d3f94f8fe0174ba177f51f01b91e52b161d16c36c2"
+}

@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_Config\" (param_name, param_value) VALUES ($1, to_jsonb($2::text))\nON CONFLICT (param_name) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9d040a399a6e9e206a91640986f71e6b92853dbb31b7f11c0f449bdd905289e2"
+}

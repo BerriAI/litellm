@@ -128,4 +128,44 @@ impl ClaudeCodePluginRepository {
             })
             .await
     }
+    pub async fn plugin_download_counts(
+        &self,
+        plugin_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::plugin_download_counts(db, plugin_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn increment_anonymous_downloads(
+        &self,
+        plugin_id: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::increment_anonymous_downloads(db, plugin_id).await,
+                )
+            })
+            .await
+    }
 }

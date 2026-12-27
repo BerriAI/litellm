@@ -159,4 +159,24 @@ impl ProjectRepository {
             })
             .await
     }
+    pub async fn project_model_spend(
+        &self,
+        project_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::project_model_spend(db, project_id).await,
+                )
+            })
+            .await
+    }
 }

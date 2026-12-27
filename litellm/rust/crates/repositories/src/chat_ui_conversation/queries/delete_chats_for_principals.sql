@@ -1,0 +1,1 @@
+DELETE FROM "LiteLLM_ChatUIConversation" WHERE owner = ANY($1::text[]) OR CASE WHEN owner LIKE '["key",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) WHEN owner LIKE '["user",%' THEN owner::jsonb->>1 = ANY($3::text[]) ELSE FALSE END

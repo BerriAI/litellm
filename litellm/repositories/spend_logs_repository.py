@@ -14,6 +14,7 @@ from typing_extensions import assert_never
 
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.accounting_delivery_repository import LedgerDatabase, LedgerTransaction
 from litellm.repositories.table_repositories import PrismaTableRepository
@@ -26,11 +27,6 @@ if TYPE_CHECKING:
 class _LedgerWriterClientView(Protocol):
     @property
     def writer_db(self) -> LedgerDatabase: ...
-
-
-class _RawQueryWriterClientView(Protocol):
-    @property
-    def writer_db(self) -> LedgerTransaction: ...
 
 
 _SPEND_LOG_FIELDS: Final = TypeAdapter(dict[str, object])
@@ -163,8 +159,8 @@ class SpendLogsRepository(PrismaTableRepository["prisma_models.LiteLLM_SpendLogs
         return frozenset(str(row["request_id"]) for row in rows)
 
     async def has_delivery(self, delivery_id: str) -> bool:
-        database: Final = require_attributes(self._connected_client(), _RawQueryWriterClientView, "writer_db").writer_db
-        rows: Final = await database.query_raw(
-            'SELECT 1 FROM "LiteLLM_SpendLogDelivery" WHERE delivery_id = $1', delivery_id
+
+        rows: Final = await database_rows.SpendLogDeliveryRowsRepository(self._connected_client()).has_delivery(
+            delivery_id
         )
         return bool(rows)

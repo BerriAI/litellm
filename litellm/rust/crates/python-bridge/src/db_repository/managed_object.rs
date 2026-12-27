@@ -450,4 +450,24 @@ impl RustManagedObjectRepository {
             })?,
         )
     }
+
+    fn expire_stale_responses<'py>(
+        &self,
+        py: Python<'py>,
+        cutoff: chrono::DateTime<chrono::Utc>,
+        batch_size: i64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .expire_stale_responses(cutoff, batch_size)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

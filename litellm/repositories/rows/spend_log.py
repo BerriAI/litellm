@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -37,3 +37,11 @@ class SpendLogRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_SpendLogs.model_validate_json(row) for row in rows]
+
+    async def branch_spend(
+        self, start_date: str, end_date: str, repositories: str, casefold_repo: bool, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.branch_spend(
+            start_date, end_date, repositories, casefold_repo, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

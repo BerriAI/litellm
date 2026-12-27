@@ -346,4 +346,334 @@ impl ConfigRepository {
             })
             .await
     }
+    pub async fn collection_settings(
+        &self,
+        param_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::collection_settings(db, param_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn clear_collection_rule(
+        &self,
+        param_name: &str,
+        rule: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::clear_collection_rule(db, param_name, rule).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn save_collection_rule(
+        &self,
+        param_name: &str,
+        rule: &str,
+        enabled: bool,
+        capacity: i64,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::save_collection_rule(db, param_name, rule, enabled, capacity).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn merge_collection_settings(
+        &self,
+        param_name: &str,
+        change: &serde_json::value::RawValue,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::merge_collection_settings(db, param_name, change).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_expired_roi_states(&self, prefix: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::remove_expired_roi_states(db, prefix).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn consume_roi_state(
+        &self,
+        param_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::consume_roi_state(db, param_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn acquire_roi_sync(
+        &self,
+        sync_key: &str,
+        initial: &serde_json::value::RawValue,
+        interval: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::acquire_roi_sync(db, sync_key, initial, interval).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn cancel_roi_sync(&self, sync_key: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cancel_roi_sync(db, sync_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_roi_report(&self, report_key: &str) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::remove_roi_report(db, report_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn finish_roi_sync(
+        &self,
+        sync_key: &str,
+        owner: &str,
+        status: &serde_json::value::RawValue,
+        report: Option<&str>,
+        report_key: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::finish_roi_sync(db, sync_key, owner, status, report, report_key)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn heartbeat_roi_sync(
+        &self,
+        sync_key: &str,
+        owner: &str,
+        status: &serde_json::value::RawValue,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::heartbeat_roi_sync(db, sync_key, owner, status).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn roi_sync_status(
+        &self,
+        sync_key: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::roi_sync_status(db, sync_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn insert_instance_setting(
+        &self,
+        param_name: &str,
+        candidate: &str,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::insert_instance_setting(db, param_name, candidate).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn instance_setting(
+        &self,
+        param_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::instance_setting(db, param_name).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn save_telemetry_settings(
+        &self,
+        param_name: &str,
+        payload: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::save_telemetry_settings(db, param_name, payload).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn telemetry_settings(
+        &self,
+        param_name: &str,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::telemetry_settings(db, param_name).await,
+                )
+            })
+            .await
+    }
 }

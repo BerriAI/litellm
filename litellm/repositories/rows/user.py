@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -129,3 +129,15 @@ class UserRowsRepository:
         return await self._repository.update_rows_budget_reset_at_and_spend_by_user_id(
             user_id, rust_database.utc(budget_reset_at) if budget_reset_at is not None else None, spend
         )
+
+    async def chat_user(self, user_id: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.chat_user(user_id)
+        return rust_database.raw_rows(stored)
+
+    async def gateway_user_page(
+        self, cursor: str | None, page_size: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.gateway_user_page(
+            cursor, page_size, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

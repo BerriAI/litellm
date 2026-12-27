@@ -21,6 +21,8 @@ from litellm.proxy.management_endpoints.gateway_request_endpoints import (
 )
 from litellm.repositories.gateway_activity_repository import GatewayActivityRepository
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 # The handler stamps "today" from the wall clock, so any assertion that names a
 # date has to pin it. Recomputing the expected range in the assertion instead
 # would disagree with the request's own range whenever a run crosses UTC

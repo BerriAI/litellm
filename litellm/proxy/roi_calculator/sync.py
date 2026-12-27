@@ -177,13 +177,7 @@ async def _gateway_users(database: _PrismaDatabase) -> AsyncIterator[_UserEmail]
     cursor: str | None = None  # rebind-ok: keyset pagination advances after each bounded page
     while True:
         users: tuple[_UserEmail, ...] = _USER_EMAILS.validate_python(
-            await database.query_raw(
-                'SELECT "user_id", "user_email" FROM "LiteLLM_UserTable" '
-                'WHERE "user_email" IS NOT NULL AND ($1::text IS NULL OR "user_id" > $1) '
-                'ORDER BY "user_id" LIMIT $2',
-                cursor,
-                _GATEWAY_USER_PAGE_SIZE,
-            )
+            await database_rows.UserRowsRepository(database).gateway_user_page(cursor, _GATEWAY_USER_PAGE_SIZE)
         )
         for user in users:
             yield user

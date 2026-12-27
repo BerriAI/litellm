@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        'route' AS kind, date, category, route,\n        SUM(successful_requests)::bigint AS successful_requests,\n        SUM(failed_requests)::bigint AS failed_requests,\n        NULL::integer AS status_code\n    FROM \"LiteLLM_DailyGatewayRequests\"\n    WHERE date >= $1 AND date <= $2\n    GROUP BY date, category, route\n    UNION ALL\n    SELECT\n        'status' AS kind, NULL, NULL, NULL,\n        0::bigint,\n        SUM(failed_requests)::bigint,\n        status_code\n    FROM \"LiteLLM_DailyGatewayFailedRequests\"\n    WHERE date >= $1 AND date <= $2\n    GROUP BY status_code\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8bf3d8f66ea49c712503c98e4c72649ad7943923dc7afa63f98a433db30d586e"
+}

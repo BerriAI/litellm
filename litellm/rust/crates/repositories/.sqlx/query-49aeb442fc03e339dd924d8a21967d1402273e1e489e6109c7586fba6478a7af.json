@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ClaudeCodePluginTable\"\nSET \"anonymous_download_count\" = \"anonymous_download_count\" + 1\nWHERE \"id\" = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "49aeb442fc03e339dd924d8a21967d1402273e1e489e6109c7586fba6478a7af"
+}

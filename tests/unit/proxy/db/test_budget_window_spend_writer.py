@@ -1,6 +1,6 @@
 import math
-from contextlib import asynccontextmanager
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any, Final
 
@@ -21,6 +21,8 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
 )
 from litellm.proxy.db.log_db_metrics import record_db_io
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 WINDOW_A = datetime(2026, 8, 1, tzinfo=timezone.utc)
 WINDOW_B = datetime(2026, 8, 31, tzinfo=timezone.utc)
@@ -478,7 +480,9 @@ async def test_many_window_rolls_deduplicate_at_the_newest_start_in_one_guarded_
     shifted: Final = WINDOW_B.astimezone(timezone(timedelta(hours=-7)))
 
     await roll_window_spend_rows(
-        transaction, "team", "t1",
+        transaction,
+        "team",
+        "t1",
         (("30d", shifted), ("1d", WINDOW_A), ("30d", WINDOW_A), ("30d", WINDOW_B.replace(tzinfo=None))),
     )
 

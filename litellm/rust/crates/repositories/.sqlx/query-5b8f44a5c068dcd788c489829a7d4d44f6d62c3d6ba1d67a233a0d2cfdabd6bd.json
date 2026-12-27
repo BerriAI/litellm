@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ManagedObjectTable\"\nSET \"status\" = 'stale_expired'\nWHERE \"id\" IN (\n    SELECT \"id\" FROM \"LiteLLM_ManagedObjectTable\"\n    WHERE \"file_purpose\" = 'response'\n    AND \"status\" NOT IN ('completed', 'complete', 'failed', 'expired', 'cancelled', 'stale_expired')\n    AND \"created_at\" < ($1::timestamptz AT TIME ZONE 'UTC')\n    ORDER BY \"created_at\" ASC\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5b8f44a5c068dcd788c489829a7d4d44f6d62c3d6ba1d67a233a0d2cfdabd6bd"
+}

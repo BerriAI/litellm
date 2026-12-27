@@ -111,3 +111,66 @@ class ConfigRowsRepository:
             encode_fields(changes, ("last_run_at",)),
         )
         return ConfigRow.model_validate_json(stored)
+
+    async def collection_settings(self, param_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.collection_settings(param_name)
+        return rust_database.raw_rows(stored)
+
+    async def clear_collection_rule(self, param_name: str, rule: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.clear_collection_rule(param_name, rule)
+        return rust_database.raw_rows(stored)
+
+    async def save_collection_rule(
+        self, param_name: str, rule: str, enabled: bool, capacity: int
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.save_collection_rule(param_name, rule, enabled, capacity)
+        return rust_database.raw_rows(stored)
+
+    async def merge_collection_settings(self, param_name: str, change: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.merge_collection_settings(param_name, change)
+        return rust_database.raw_rows(stored)
+
+    async def remove_expired_roi_states(self, prefix: str) -> int:
+        return await self._repository.remove_expired_roi_states(prefix)
+
+    async def consume_roi_state(self, param_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.consume_roi_state(param_name)
+        return rust_database.raw_rows(stored)
+
+    async def acquire_roi_sync(self, sync_key: str, initial: str, interval: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.acquire_roi_sync(sync_key, initial, interval)
+        return rust_database.raw_rows(stored)
+
+    async def cancel_roi_sync(self, sync_key: str) -> int:
+        return await self._repository.cancel_roi_sync(sync_key)
+
+    async def remove_roi_report(self, report_key: str) -> int:
+        return await self._repository.remove_roi_report(report_key)
+
+    async def finish_roi_sync(
+        self, sync_key: str, owner: str, status: str, report: str | None, report_key: str
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.finish_roi_sync(sync_key, owner, status, report, report_key)
+        return rust_database.raw_rows(stored)
+
+    async def heartbeat_roi_sync(self, sync_key: str, owner: str, status: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.heartbeat_roi_sync(sync_key, owner, status)
+        return rust_database.raw_rows(stored)
+
+    async def roi_sync_status(self, sync_key: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.roi_sync_status(sync_key)
+        return rust_database.raw_rows(stored)
+
+    async def insert_instance_setting(self, param_name: str, candidate: str) -> int:
+        return await self._repository.insert_instance_setting(param_name, candidate)
+
+    async def instance_setting(self, param_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.instance_setting(param_name)
+        return rust_database.raw_rows(stored)
+
+    async def save_telemetry_settings(self, param_name: str, payload: str) -> int:
+        return await self._repository.save_telemetry_settings(param_name, payload)
+
+    async def telemetry_settings(self, param_name: str) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.telemetry_settings(param_name)
+        return rust_database.raw_rows(stored)

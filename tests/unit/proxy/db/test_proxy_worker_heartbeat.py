@@ -4,11 +4,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from litellm.proxy.db.proxy_worker_heartbeat import (
-    BEAT_SQL,
-    COUNT_SQL,
-    DEREGISTER_SQL,
     PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
-    PRUNE_SQL,
     SHIPPED_NEWEST_MIGRATION,
     STALE_ROW_RETENTION_SECONDS,
     ProxyWorkerHeartbeat,
@@ -16,6 +12,8 @@ from litellm.proxy.db.proxy_worker_heartbeat import (
 )
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _prisma():
@@ -31,14 +29,13 @@ async def test_beat_upserts_own_row_then_prunes_stale_rows():
     heartbeat = ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="worker-1")
     await heartbeat.beat()
     calls = prisma.db.execute_raw.call_args_list
-    assert calls[0].args == (
-        BEAT_SQL,
+    assert calls[0].args[1:] == (
         "worker-1",
         heartbeat.hostname,
         SHIPPED_NEWEST_MIGRATION,
         PROXY_WORKER_LIVENESS_WINDOW_SECONDS,
     )
-    assert calls[1].args == (PRUNE_SQL, STALE_ROW_RETENTION_SECONDS)
+    assert calls[1].args[1:] == (STALE_ROW_RETENTION_SECONDS,)
 
 
 @pytest.mark.asyncio
@@ -59,7 +56,7 @@ def test_each_worker_process_gets_its_own_id():
 async def test_deregister_deletes_only_its_own_row():
     prisma = _prisma()
     await ProxyWorkerHeartbeat(prisma_client=prisma, worker_id="worker-1").deregister()
-    assert prisma.db.execute_raw.call_args.args == (DEREGISTER_SQL, "worker-1")
+    assert prisma.db.execute_raw.call_args.args[1:] == ("worker-1",)
 
 
 @pytest.mark.asyncio
@@ -74,7 +71,7 @@ async def test_count_reads_workers_within_the_liveness_window():
     prisma = _prisma()
     prisma.db.query_raw.return_value = [{"live_workers": 3}]
     assert await count_live_proxy_workers(prisma) == 3
-    assert prisma.db.query_raw.call_args.args == (COUNT_SQL, PROXY_WORKER_LIVENESS_WINDOW_SECONDS)
+    assert prisma.db.query_raw.call_args.args[1:] == (PROXY_WORKER_LIVENESS_WINDOW_SECONDS,)
 
 
 @pytest.mark.asyncio

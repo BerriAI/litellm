@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -202,3 +202,14 @@ class TeamRowsRepository:
             skip, take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
+
+    async def teams_with_member(
+        self, member_filter: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.teams_with_member(
+            member_filter, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def append_models(self, models: Sequence[str], team_id: str) -> int:
+        return await self._repository.append_models(list(models), team_id)

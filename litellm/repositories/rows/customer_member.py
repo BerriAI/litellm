@@ -157,7 +157,7 @@ class CustomerMemberRowsRepository:
         from prisma.models import LiteLLM_CustomerMemberTable
 
         stored: Final = await self._repository.matching_page(
-            parent_org_id, parent_team_id, pattern, skip, take, use_writer=rust_database.read_from_writer(use_writer)
+            parent_org_id, parent_team_id, pattern, (skip, take), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_CustomerMemberTable.model_validate_json(row) for row in stored]
 

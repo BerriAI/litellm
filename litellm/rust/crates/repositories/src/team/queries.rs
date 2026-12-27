@@ -496,6 +496,30 @@ pub(super) async fn app_resource_page(
     )
 }
 
+pub(super) async fn teams_with_member(
+    executor: impl sqlx::PgExecutor<'_>,
+    member_filter: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/teams_with_member.sql", member_filter)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn append_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    models: &[String],
+    team_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/team/queries/append_models.sql", models, team_id)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

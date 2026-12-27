@@ -214,4 +214,51 @@ impl RustMcpServerRepository {
             })?,
         )
     }
+
+    fn stored_profiles<'py>(
+        &self,
+        py: Python<'py>,
+        server_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .stored_profiles(&server_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (key_hash, user_id, pinned_team_id, pinned_org_id))]
+    fn policy_fingerprint<'py>(
+        &self,
+        py: Python<'py>,
+        key_hash: Option<String>,
+        user_id: Option<String>,
+        pinned_team_id: Option<String>,
+        pinned_org_id: Option<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .policy_fingerprint(
+                        key_hash.as_deref(),
+                        user_id.as_deref(),
+                        pinned_team_id.as_deref(),
+                        pinned_org_id.as_deref(),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

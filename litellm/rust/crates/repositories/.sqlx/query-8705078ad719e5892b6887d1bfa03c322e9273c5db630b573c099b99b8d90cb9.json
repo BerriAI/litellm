@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT id, title, default_model, a2a_agent_id, pinned, archived FROM \"LiteLLM_ChatUIConversation\" WHERE owner = $1 AND id > $2 ORDER BY id LIMIT $3\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8705078ad719e5892b6887d1bfa03c322e9273c5db630b573c099b99b8d90cb9"
+}

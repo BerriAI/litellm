@@ -13,6 +13,7 @@ import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.repositories import rows as database_rows
 from litellm.types.utils import PROMPT_QUOTING_ROUTING_DECISION_FIELDS
 
 CONFIG_NAME: Final = "lens_gateway_collection"
@@ -81,18 +82,6 @@ def decide(settings: CollectionSettings, subject: Subject) -> CollectionDecision
 
 
 _ROWS: Final = TypeAdapter(tuple[dict[str, CollectionSettings], ...])
-_READ: Final = 'SELECT param_value FROM "LiteLLM_Config" WHERE param_name=$1'
-_MERGE: Final = """INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES ($1, $2::jsonb)
-ON CONFLICT (param_name) DO UPDATE SET param_value =
-COALESCE("LiteLLM_Config".param_value,'{}'::jsonb) || EXCLUDED.param_value
-RETURNING param_value"""
-_SET_RULE: Final = """UPDATE "LiteLLM_Config" SET param_value = jsonb_set(param_value, '{rules}',
-COALESCE(param_value->'rules','{}'::jsonb) || jsonb_build_object($2::text, $3::boolean))
-WHERE param_name=$1 AND (COALESCE(param_value->'rules','{}'::jsonb) ? $2
-OR (SELECT count(*) FROM jsonb_object_keys(COALESCE(param_value->'rules','{}'::jsonb))) < $4)
-RETURNING param_value"""
-_CLEAR_RULE: Final = """UPDATE "LiteLLM_Config" SET param_value = param_value #- ARRAY['rules', $2::text]
-WHERE param_name=$1 RETURNING param_value"""
 
 
 def _saved(rows: object) -> CollectionSettings | None:
@@ -101,12 +90,19 @@ def _saved(rows: object) -> CollectionSettings | None:
 
 
 async def read_settings(writer: Writer) -> CollectionSettings:
-    return _saved(await writer.query_raw(_READ, CONFIG_NAME)) or CollectionSettings()
+    return (
+        _saved(await database_rows.ConfigRowsRepository(writer).collection_settings(CONFIG_NAME))
+        or CollectionSettings()
+    )
 
 
 async def save_settings(writer: Writer, change: CollectionSettings) -> CollectionSettings:
     """Merge the fields set on change into the stored settings."""
-    saved: Final = _saved(await writer.query_raw(_MERGE, CONFIG_NAME, change.model_dump_json(exclude_unset=True)))
+    saved: Final = _saved(
+        await database_rows.ConfigRowsRepository(writer).merge_collection_settings(
+            CONFIG_NAME, change.model_dump_json(exclude_unset=True)
+        )
+    )
     return saved or CollectionSettings()
 
 
@@ -116,8 +112,13 @@ async def save_rule(
     """Set or clear one rule in a single statement. None means the settings already hold MAX_RULES other rules."""
     name: Final = f"{scope}:{entity_id}"
     if enabled is None:
-        return _saved(await writer.query_raw(_CLEAR_RULE, CONFIG_NAME, name)) or CollectionSettings()
-    return _saved(await writer.query_raw(_SET_RULE, CONFIG_NAME, name, enabled, MAX_RULES))
+        return (
+            _saved(await database_rows.ConfigRowsRepository(writer).clear_collection_rule(CONFIG_NAME, name))
+            or CollectionSettings()
+        )
+    return _saved(
+        await database_rows.ConfigRowsRepository(writer).save_collection_rule(CONFIG_NAME, name, enabled, MAX_RULES)
+    )
 
 
 class CollectionState:

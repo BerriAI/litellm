@@ -31,6 +31,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import agent_caller_auth
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
 from litellm.proxy.mcp_server.ui_session_utils import build_effective_auth_contexts
+from litellm.repositories import rows as database_rows
 from litellm.repositories.table_repositories import AgentsRepository
 from litellm.types.agents import AgentResponse
 
@@ -754,19 +755,6 @@ async def _granted_agent_ids(
     return frozenset[str]().union(*(_granted_ids(access) for access in accesses))
 
 
-# A team with no agent rules gets no grant for an agent approved for it, since a first grant would take away the
-# others. A team ID can be used again after a deletion, so the creation time has to match as well.
-_CREATED_BY_OPEN_TEAMS: Final = """SELECT r.resource_id
-  FROM "LiteLLM_AgentRevision" r
-  JOIN "LiteLLM_TeamTable" t ON t.team_id = r.team_id AND t.created_at AT TIME ZONE 'UTC' = r.team_created_at
-  LEFT JOIN "LiteLLM_ObjectPermissionTable" p ON p.object_permission_id = t.object_permission_id
- WHERE r.resource_type = 'agent' AND r.resource_id = ANY($1::text[]) AND r.version = 1
-   AND r.kind = 'proposal_create' AND r.team_id = ANY($2::text[]) AND NOT t.blocked
-   AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text))
-   AND COALESCE(cardinality(t.access_group_ids), 0) = 0
-   AND COALESCE(cardinality(p.agents), 0) = 0 AND COALESCE(cardinality(p.agent_access_groups), 0) = 0"""
-
-
 async def _created_by_teams(
     database: "PrismaClient | None",
     user_id: str | None,
@@ -782,7 +770,9 @@ async def _created_by_teams(
     if client is None or not (user_id and team_ids and agent_ids):
         return frozenset()
     try:
-        rows: Final = await client.writer_db.query_raw(_CREATED_BY_OPEN_TEAMS, list(agent_ids), list(team_ids), user_id)
+        rows: Final = await database_rows.AgentRevisionRowsRepository(client).open_team_agent_ids(
+            agent_ids, team_ids, user_id
+        )
     except Exception as error:  # noqa: BLE001  # re-raised below unless the database is unavailable
         if not is_outage(error):
             raise

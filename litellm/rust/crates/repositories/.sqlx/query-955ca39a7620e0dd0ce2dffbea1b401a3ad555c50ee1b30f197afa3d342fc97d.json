@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ProxyWorkerHeartbeat\" AS mine\n    (worker_id, hostname, started_at, last_heartbeat_at, newest_migration, newest_migration_stable_since)\nVALUES (\n    $1, $2, (NOW() AT TIME ZONE 'UTC'), (NOW() AT TIME ZONE 'UTC'), $3::text,\n    CASE WHEN EXISTS (\n        SELECT 1 FROM \"LiteLLM_ProxyWorkerHeartbeat\" AS other\n        WHERE other.last_heartbeat_at > (NOW() AT TIME ZONE 'UTC') - make_interval(secs => $4::int)\n            AND other.newest_migration IS DISTINCT FROM $3::text\n    ) THEN (NOW() AT TIME ZONE 'UTC') ELSE COALESCE((\n        SELECT MAX(peer.newest_migration_stable_since) FROM \"LiteLLM_ProxyWorkerHeartbeat\" AS peer\n        WHERE peer.last_heartbeat_at > (NOW() AT TIME ZONE 'UTC') - make_interval(secs => $4::int) AND peer.worker_id <> $1\n    ), (NOW() AT TIME ZONE 'UTC')) END\n)\nON CONFLICT (worker_id) DO UPDATE SET\n    last_heartbeat_at = (NOW() AT TIME ZONE 'UTC'),\n    newest_migration = EXCLUDED.newest_migration,\n    newest_migration_stable_since = CASE WHEN EXISTS (\n        SELECT 1 FROM \"LiteLLM_ProxyWorkerHeartbeat\" AS other\n        WHERE other.last_heartbeat_at > (NOW() AT TIME ZONE 'UTC') - make_interval(secs => $4::int)\n            AND other.newest_migration IS DISTINCT FROM $3::text\n    ) THEN (NOW() AT TIME ZONE 'UTC') ELSE COALESCE(mine.newest_migration_stable_since, (NOW() AT TIME ZONE 'UTC')) END\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "955ca39a7620e0dd0ce2dffbea1b401a3ad555c50ee1b30f197afa3d342fc97d"
+}

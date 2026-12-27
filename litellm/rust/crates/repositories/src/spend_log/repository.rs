@@ -179,6 +179,32 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn branch_spend(
+        &self,
+        start_date: &str,
+        end_date: &str,
+        repositories: &serde_json::value::RawValue,
+        casefold_repo: bool,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::branch_spend(db, start_date, end_date, repositories, casefold_repo)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

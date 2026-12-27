@@ -599,14 +599,6 @@ def _team_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.
     return TeamRepository(prisma_client).table
 
 
-class _ExecuteRaw(Protocol):
-    async def __call__(self, query: str, *args: object) -> int: ...
-
-
-def _execute_raw(prisma_client: PrismaClient) -> _ExecuteRaw:
-    return prisma_client.db.execute_raw
-
-
 def _team_tx_db(tx: "Prisma") -> "TableActions[prisma_models.LiteLLM_TeamTable]":
     return cast(  # cast-ok: generated actions type Json columns as str; TableActions widens inputs to Mapping
         "TableActions[prisma_models.LiteLLM_TeamTable]", tx.litellm_teamtable
@@ -4810,15 +4802,6 @@ def _check_not_resetting_own_spend(user_id: str, user_api_key_dict: UserAPIKeyAu
         _raise_reset_spend_error(status.HTTP_403_FORBIDDEN, "Cannot reset your own spend. Ask a proxy admin.")
 
 
-# One statement so the validated spend cannot go stale between the read and the write: the WHERE re-checks
-# reset_to <= spend, and total_spend is floored at spend before spend drops so the history survives the reset.
-_RESET_TEAM_MEMBER_SPEND_SQL: Final = """
-UPDATE "LiteLLM_TeamMembership"
-SET total_spend = GREATEST(total_spend, spend), spend = $3::float8
-WHERE user_id = $1 AND team_id = $2 AND spend >= $3::float8
-"""
-
-
 def with_total_spend_floor(membership: LiteLLM_TeamMembership) -> LiteLLM_TeamMembership:
     """Rows written before total_spend existed (migration 20260421135425) hold their history only in spend."""
     spend: Final = membership.spend or 0.0
@@ -4911,7 +4894,9 @@ async def reset_team_member_spend_fn(
     current_spend: Final = membership.spend or 0.0
     reset_to: Final = _validate_team_member_reset_spend_value(data.reset_to, membership)
 
-    reset_rows: Final = await _execute_raw(prisma_client)(_RESET_TEAM_MEMBER_SPEND_SQL, user_id, team_id, reset_to)
+    reset_rows: Final = await database_rows.TeamMembershipRowsRepository(prisma_client).reset_member_spend(
+        user_id, team_id, reset_to
+    )
     if reset_rows == 0:
         _raise_reset_spend_error(
             status.HTTP_409_CONFLICT,
@@ -7077,11 +7062,6 @@ async def list_team_v2(
     )
 
 
-_TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> $1::text::jsonb
- ORDER BY ctid"""
-
-
 async def _authorize_and_filter_teams(
     user_api_key_dict: UserAPIKeyAuth,
     user_id: str | None,
@@ -7149,7 +7129,8 @@ async def _authorize_and_filter_teams(
 
     member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
-        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
+        str(row["team_id"])
+        for row in await database_rows.TeamRowsRepository(prisma_client).teams_with_member(member_filter)
     ]
     teams_by_id: Final = {
         team.team_id: cast("_RawTeamRow", team)  # cast-ok: Prisma decodes Json members into dictionaries
@@ -7422,20 +7403,7 @@ async def append_team_models(
     # When the team currently has models=[] (unrestricted access), the
     # CASE expression inserts the 'all-proxy-models' sentinel first.
     models_to_add: Final = list(data.models)
-    await _execute_raw(prisma_client)(
-        'UPDATE "LiteLLM_TeamTable" '
-        "SET models = ("
-        "  SELECT ARRAY(SELECT DISTINCT unnest("
-        "    CASE WHEN cardinality(COALESCE(models, ARRAY[]::text[])) = 0 "
-        "         THEN ARRAY['all-proxy-models']::text[] "
-        "         ELSE models "
-        "    END || $1::text[]"
-        "  ))"
-        ") "
-        "WHERE team_id = $2",
-        models_to_add,
-        data.team_id,
-    )
+    await database_rows.TeamRowsRepository(prisma_client).append_models(models_to_add, data.team_id)
     # Re-fetch via update (write-routed) instead of find_unique (read-routed)
     # to avoid returning stale data from a read replica. The models column
     # was already set by execute_raw above; this just retrieves the row from

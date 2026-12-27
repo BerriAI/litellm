@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\n    WITH project_keys AS (\n        SELECT token FROM \"LiteLLM_VerificationToken\" WHERE project_id = $1\n        UNION\n        SELECT token FROM \"LiteLLM_DeletedVerificationToken\"\n        WHERE project_id = $1\n        AND team_id IS NOT DISTINCT FROM (SELECT team_id FROM \"LiteLLM_ProjectTable\" WHERE project_id = $1)\n    )\n    SELECT daily.model AS model, SUM(daily.spend) AS spend\n    FROM \"LiteLLM_DailyUserSpend\" AS daily\n    WHERE daily.api_key IN (\n        SELECT token FROM project_keys\n        UNION\n        SELECT token FROM \"LiteLLM_DeprecatedVerificationToken\"\n        WHERE active_token_id IN (SELECT token FROM project_keys)\n    )\n    AND daily.spend > 0\n    AND daily.model <> ''\n    GROUP BY daily.model\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a1c1fd7596917b7decdc26bffcb21ab7c6e387addb9e48151f29ba9b90b61d6"
+}

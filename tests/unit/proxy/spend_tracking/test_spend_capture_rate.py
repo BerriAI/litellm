@@ -31,6 +31,8 @@ from litellm.proxy.spend_tracking.spend_capture_rate import (
 )
 from litellm.types.proxy.spend_capture_rate import CaptureRateReport, SpendCaptureRateCheckSettings
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _ADMIN_KEY: Final = "sk-admin-test"
 
 

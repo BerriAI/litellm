@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT DISTINCT metadata->>'end_user_budget_id' AS budget_id FROM \"LiteLLM_VerificationToken\" WHERE metadata->>'end_user_budget_id' = ANY($1::text[])\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f865a3a0e00514436e0f6dab4b26823c8a22b60007842a7a3ece7eb50d662387"
+}

@@ -362,6 +362,23 @@ pub(super) async fn update_rows_budget_id_by_team_id(
     .rows_affected())
 }
 
+pub(super) async fn reset_member_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    team_id: &str,
+    reset_to: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/reset_member_spend.sql",
+        user_id,
+        team_id,
+        reset_to
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

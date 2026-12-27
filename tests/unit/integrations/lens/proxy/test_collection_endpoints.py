@@ -20,6 +20,8 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from tests.unit.integrations.lens.collection_store import CollectionStore, StoredKey, StoredTeam
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _ADMIN: Final = UserAPIKeyAuth(
     user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin", team_id=UI_SESSION_TOKEN_TEAM_ID
 )

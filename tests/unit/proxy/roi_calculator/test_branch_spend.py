@@ -7,6 +7,8 @@ import pytest
 from litellm.proxy.roi_calculator.branch_spend import read_branch_spend
 from litellm.types.roi_calculator import ROIBranchSpend
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _SpendDatabase:
     async def query_raw(self, query: str, *args: object) -> object:

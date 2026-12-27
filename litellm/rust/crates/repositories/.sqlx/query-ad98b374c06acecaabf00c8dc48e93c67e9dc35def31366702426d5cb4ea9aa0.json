@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BudgetWindowSpend\" SET window_start = ($4::timestamptz AT TIME ZONE 'UTC'), spend = 0, updated_at = ($5::timestamptz AT TIME ZONE 'UTC') WHERE entity_type = $1 AND entity_id = $2 AND window_duration = $3 AND window_start < ($4::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ad98b374c06acecaabf00c8dc48e93c67e9dc35def31366702426d5cb4ea9aa0"
+}

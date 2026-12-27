@@ -40,6 +40,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
 )
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
+from litellm.repositories import rows as database_rows
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -88,9 +89,6 @@ _LIST_NEW_KEY_SQL: Final = (
     'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) RETURNING "access_group_id"'
 )
 
-_EXISTING_GROUPS_SQL: Final = (
-    'SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE "access_group_id" = ANY($1::text[])'
-)
 
 _REPOINT_KEY_SQL: Final = (
     'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY("assigned_key_ids") '
@@ -124,7 +122,7 @@ async def _write_membership(prisma_client: object, sql: str, access_group_ids: f
 
 
 async def missing_access_groups(prisma_client: object, group_ids: Sequence[str]) -> Sequence[str]:
-    rows: Final = await _raw_executor(prisma_client).query_raw(_EXISTING_GROUPS_SQL, group_ids)
+    rows: Final = await database_rows.AccessGroupRowsRepository(prisma_client).existing_groups(group_ids)
     found: Final = frozenset(_MovedGroupRow.model_validate(row).access_group_id for row in rows)
     return sorted(frozenset(group_ids) - found)
 

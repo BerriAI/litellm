@@ -58,6 +58,31 @@ pub(super) async fn update_rows_manifest_json_and_updated_at_by_id_and_updated_a
     Ok(sqlx::query_file!("src/claude_code_plugin/queries/update_rows_manifest_json_and_updated_at_by_id_and_updated_at.sql", id_value, updated_at, manifest_json, new_updated_at).execute(executor).await?.rows_affected())
 }
 
+pub(super) async fn plugin_download_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    plugin_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/claude_code_plugin/queries/plugin_download_counts.sql",
+        plugin_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn increment_anonymous_downloads(
+    executor: impl sqlx::PgExecutor<'_>,
+    plugin_id: &str,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/claude_code_plugin/queries/increment_anonymous_downloads.sql",
+        plugin_id
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

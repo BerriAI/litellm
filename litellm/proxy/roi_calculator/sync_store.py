@@ -1,10 +1,11 @@
 from datetime import datetime, timezone
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, cast  # noqa: TID251 - PrismaWrapper dynamically delegates database methods
+from typing import Final, Literal
 
 from pydantic import ConfigDict, TypeAdapter
 
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.roi_calculator import ROIReport, ROISyncStatus
 from litellm.types.roi_observed import ObservedData
@@ -26,50 +27,24 @@ class _StateRow(LiteLLMBaseModel):
     last_run_at: datetime
 
 
-class _SyncDatabase(Protocol):
-    async def query_raw(self, query: str, *args: object) -> object: ...
-    async def execute_raw(self, query: str, *args: object) -> int: ...
-
-
 class SyncStore:
     def __init__(
         self,
         prisma: PrismaClient,
         namespace: Literal["roi_calculator", "roi_observed", "roi_oauth_refresh"] = "roi_calculator",
     ) -> None:
-        self._db: Final = cast(_SyncDatabase, prisma.writer_db)  # cast-ok: PrismaWrapper delegates methods dynamically
+        self._settings: Final = database_rows.ConfigRowsRepository(prisma)
         self._sync_key: Final = namespace + "_sync"
         self._report_key: Final = namespace + "_report"
 
     async def acquire(self, owner: str, status: ROISyncStatus, scheduled_interval: float = 0) -> bool:
-        rows: Final = await self._db.query_raw(
-            """INSERT INTO "LiteLLM_Config" (param_name, param_value, last_run_at)
-               VALUES ($1, $2::jsonb, NOW())
-               ON CONFLICT (param_name) DO UPDATE
-               SET param_value = EXCLUDED.param_value, last_run_at = NOW()
-               WHERE ("LiteLLM_Config".last_run_at < NOW() - INTERVAL '60 seconds'
-                  OR "LiteLLM_Config".param_value->'status'->>'running' = 'false')
-                 AND ($3::text::double precision = 0 OR "LiteLLM_Config".last_run_at <= NOW() - $3::text::double precision * INTERVAL '1 minute')
-               RETURNING param_name""",
-            self._sync_key,
-            _SyncState(owner=owner, status=status).model_dump_json(),
-            str(scheduled_interval),
+        rows: Final = await self._settings.acquire_roi_sync(
+            self._sync_key, _SyncState(owner=owner, status=status).model_dump_json(), str(scheduled_interval)
         )
         return bool(rows)
 
     async def heartbeat(self, owner: str, status: ROISyncStatus) -> bool:
-        rows: Final = await self._db.query_raw(
-            """UPDATE "LiteLLM_Config"
-               SET param_value = jsonb_set(param_value, '{status}', $3::jsonb), last_run_at = NOW()
-               WHERE param_name = $1 AND param_value->>'owner' = $2
-                 AND param_value->>'cancel' = 'false'
-                 AND param_value->'status'->>'running' = 'true'
-                 AND last_run_at >= NOW() - INTERVAL '60 seconds'
-               RETURNING param_name""",
-            self._sync_key,
-            owner,
-            status.model_dump_json(),
-        )
+        rows: Final = await self._settings.heartbeat_roi_sync(self._sync_key, owner, status.model_dump_json())
         return bool(rows)
 
     async def finish(self, owner: str, status: ROISyncStatus, report: ROIReport | ObservedData | None = None) -> bool:
@@ -80,47 +55,14 @@ class SyncStore:
             if report is not None
             else None
         )
-        rows: Final = await self._db.query_raw(
-            """WITH owned AS (
-                   SELECT param_name FROM "LiteLLM_Config"
-                   WHERE param_name = $1 AND param_value->>'owner' = $2
-                     AND last_run_at >= NOW() - INTERVAL '60 seconds'
-                     AND ($4::text IS NULL OR param_value->>'cancel' = 'false')
-                   FOR UPDATE
-               ), report_write AS (
-                   INSERT INTO "LiteLLM_Config" (param_name, param_value)
-                   SELECT $5, $4::jsonb FROM owned WHERE $4::text IS NOT NULL
-                   ON CONFLICT (param_name) DO UPDATE SET param_value = EXCLUDED.param_value
-               ), cache_cleanup AS (
-                   DELETE FROM "LiteLLM_Config" cached
-                   WHERE starts_with(cached.param_name, 'roi_calculator_pull_')
-                     AND EXISTS (SELECT 1 FROM owned) AND $4::text IS NOT NULL
-                     AND EXISTS (
-                         SELECT 1 FROM jsonb_array_elements($4::jsonb->'pulls') pull
-                         WHERE pull->>'url' = cached.param_value->>'url'
-                           AND pull->'estimate'->>'status' = 'estimated'
-                           AND pull->>'cache_key' IS NOT NULL
-                           AND cached.param_name <> 'roi_calculator_pull_' || (pull->>'cache_key')
-                     )
-               )
-               UPDATE "LiteLLM_Config" SET param_value = jsonb_set(param_value, '{status}', $3::jsonb),
-                   last_run_at = NOW()
-               WHERE param_name IN (SELECT param_name FROM owned) RETURNING param_name""",
-            self._sync_key,
-            owner,
-            status.model_dump_json(),
-            report_json,
-            self._report_key,
+        rows: Final = await self._settings.finish_roi_sync(
+            self._sync_key, owner, status.model_dump_json(), report_json, self._report_key
         )
         return bool(rows)
 
     async def status(self) -> ROISyncStatus | None:
         rows: Final = TypeAdapter(tuple[_StateRow, ...]).validate_python(
-            await self._db.query_raw(
-                """SELECT param_value, last_run_at, last_run_at < NOW() - INTERVAL '60 seconds' AS expired
-               FROM "LiteLLM_Config" WHERE param_name = $1""",
-                self._sync_key,
-            )
+            await self._settings.roi_sync_status(self._sync_key)
         )
         if not rows:
             return None
@@ -140,18 +82,7 @@ class SyncStore:
         return status
 
     async def cancel(self) -> None:
-        await self._db.execute_raw(
-            """UPDATE "LiteLLM_Config"
-               SET param_value = param_value || jsonb_build_object(
-                   'cancel', true, 'owner', '',
-                   'status', (param_value->'status') || jsonb_build_object(
-                       'running', false, 'phase', 'cancelled', 'stage', 'Sync cancelled',
-                       'finished_at', to_char(NOW() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
-                   )
-               ), last_run_at = NOW()
-               WHERE param_name = $1 AND param_value->'status'->>'running' = 'true' """,
-            self._sync_key,
-        )
+        await self._settings.cancel_roi_sync(self._sync_key)
 
     async def clear_report(self) -> None:
-        await self._db.execute_raw('DELETE FROM "LiteLLM_Config" WHERE param_name = $1', self._report_key)
+        await self._settings.remove_roi_report(self._report_key)

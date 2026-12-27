@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\n    UPDATE \"LiteLLM_Config\" SET param_value = jsonb_set(param_value, '{rules}',\n    COALESCE(param_value->'rules','{}'::jsonb) || jsonb_build_object($2::text, $3::boolean))\n    WHERE param_name=$1 AND (COALESCE(param_value->'rules','{}'::jsonb) ? $2\n    OR (SELECT count(*) FROM jsonb_object_keys(COALESCE(param_value->'rules','{}'::jsonb))) < $4)\n    RETURNING param_value\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "33216f547ad68e46fa6f1db208939853cb904b9ef3e8c7d867d1e288ac962f0e"
+}

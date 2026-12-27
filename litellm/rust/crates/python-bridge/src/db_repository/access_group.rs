@@ -121,4 +121,23 @@ impl RustAccessGroupRepository {
             })?,
         )
     }
+
+    fn existing_groups<'py>(
+        &self,
+        py: Python<'py>,
+        group_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .existing_groups(&group_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

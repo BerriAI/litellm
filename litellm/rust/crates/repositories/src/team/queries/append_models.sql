@@ -1,0 +1,1 @@
+UPDATE "LiteLLM_TeamTable" SET models = (  SELECT ARRAY(SELECT DISTINCT unnest(    CASE WHEN cardinality(COALESCE(models, ARRAY[]::text[])) = 0          THEN ARRAY['all-proxy-models']::text[]          ELSE models     END || $1::text[]  ))) WHERE team_id = $2

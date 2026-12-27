@@ -22,10 +22,8 @@ from prisma.errors import ForeignKeyViolationError, UniqueViolationError
 
 import litellm
 from litellm.caching.caching import DualCache
-from litellm.types.proxy.skill_hub import SkillHubRefreshResult, SkillHubRefreshSkip
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ObjectPermissionTable, UserAPIKeyAuth
-from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.deps.database import get_database
 from litellm.proxy.deps.repositories import get_plugin_upload_repository, get_skill_submission_repository
 from litellm.proxy.discovery_endpoints.agent_skills_archive import (
@@ -34,13 +32,17 @@ from litellm.proxy.discovery_endpoints.agent_skills_archive import (
 )
 from litellm.proxy.discovery_endpoints.skill_hub_endpoints import import_http_client
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
+from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.utils import InternalUsageCache
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.plugin_upload_repository import DOWNLOAD_EXPORT_BATCH_SIZE, PluginUploadRepository
 from litellm.repositories.skill_submission_repository import SkillSubmissionRepository
+from litellm.types.proxy.skill_hub import SkillHubRefreshResult, SkillHubRefreshSkip
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.skill_submission_rows import SubmissionRows
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 NAME: Final = "portable-notes"
 MANIFEST: Final = (

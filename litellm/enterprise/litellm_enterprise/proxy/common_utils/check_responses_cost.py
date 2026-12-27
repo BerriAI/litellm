@@ -336,21 +336,8 @@ class CheckResponsesCost:
         ``schema.prisma`` in the repo sets ``provider = "postgresql"``.
         Same pattern as ``spend_log_cleanup.py``.
         """
-        return await self.prisma_client.db.execute_raw(
-            """
-            UPDATE "LiteLLM_ManagedObjectTable"
-            SET "status" = 'stale_expired'
-            WHERE "id" IN (
-                SELECT "id" FROM "LiteLLM_ManagedObjectTable"
-                WHERE "file_purpose" = 'response'
-                AND "status" NOT IN ('completed', 'complete', 'failed', 'expired', 'cancelled', 'stale_expired')
-                AND "created_at" < $1::timestamptz
-                ORDER BY "created_at" ASC
-                LIMIT $2
-            )
-            """,
-            cutoff,
-            batch_size,
+        return await database_rows.ManagedObjectRowsRepository(self.prisma_client).expire_stale_responses(
+            cutoff, batch_size
         )
 
     async def _cleanup_stale_managed_objects(self) -> None:

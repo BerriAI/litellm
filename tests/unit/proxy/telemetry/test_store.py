@@ -13,6 +13,8 @@ from litellm.telemetry.records import AttemptRecord, InstanceInfo, StatusClass
 from litellm.telemetry.report import Report
 from litellm.telemetry.sink import ExportOutcome
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @dataclass
 class _FakeDatabase:

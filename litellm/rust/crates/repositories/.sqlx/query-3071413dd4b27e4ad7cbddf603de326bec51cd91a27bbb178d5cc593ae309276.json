@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\n    WITH tagged AS (\n        SELECT logs.spend, tags.repos[1] AS repo, tags.branches[1] AS branch\n        FROM \"LiteLLM_SpendLogs\" AS logs\n        CROSS JOIN LATERAL (\n            SELECT array_agg(DISTINCT substring(tag FROM 6))\n                       FILTER (WHERE starts_with(tag, 'repo:')) AS repos,\n                   array_agg(DISTINCT substring(tag FROM 8))\n                       FILTER (WHERE starts_with(tag, 'branch:')) AS branches\n            FROM jsonb_array_elements_text(\n                CASE WHEN jsonb_typeof(logs.request_tags) = 'array'\n                     THEN logs.request_tags ELSE '[]'::jsonb END\n            ) AS tag\n        ) AS tags\n        WHERE logs.\"startTime\" >= $1::text::timestamp AND logs.\"startTime\" < $2::text::timestamp\n          AND cardinality(tags.repos) = 1 AND cardinality(tags.branches) = 1\n          AND CASE logs.metadata -> 'litellm_roi_estimator'\n              WHEN 'true'::jsonb THEN false\n              WHEN 'false'::jsonb THEN true\n              ELSE NOT coalesce(logs.request_tags ? 'litellm-roi-estimator', false)\n          END\n    )\n    SELECT CASE WHEN $4 THEN lower(repo) ELSE repo END AS repo,\n           branch, sum(spend)::double precision AS spend, count(*)::integer AS requests\n    FROM tagged\n    WHERE branch <> '' AND (CASE WHEN $4 THEN lower(repo) ELSE repo END)\n          IN (SELECT jsonb_array_elements_text($3::jsonb))\n    GROUP BY 1, 2\n    ORDER BY 1, 2\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3071413dd4b27e4ad7cbddf603de326bec51cd91a27bbb178d5cc593ae309276"
+}

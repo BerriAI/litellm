@@ -80,6 +80,16 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "SpendLogDeliveryRowsRepository": ("litellm_spendlogdelivery", MappingProxyType({})),
+        "SkillSubmissionRowsRepository": ("litellm_skillsubmission", MappingProxyType({})),
+        "DailyGatewayFailedRequestsRowsRepository": ("litellm_dailygatewayfailedrequests", MappingProxyType({})),
+        "TelemetryReportRowsRepository": ("litellm_telemetryreport", MappingProxyType({})),
+        "ProviderDailyBilledSpendRowsRepository": ("litellm_providerdailybilledspend", MappingProxyType({})),
+        "DailyRequestErrorsRowsRepository": ("litellm_dailyrequesterrors", MappingProxyType({})),
+        "ProxyWorkerHeartbeatRowsRepository": ("litellm_proxyworkerheartbeat", MappingProxyType({})),
+        "DailyEndUserSpendRowsRepository": ("litellm_dailyenduserspend", MappingProxyType({})),
+        "ChatUiConversationRowsRepository": ("litellm_chatuiconversation", MappingProxyType({})),
+        "AgentRevisionRowsRepository": ("litellm_agentrevision", MappingProxyType({})),
         "CustomerBudgetIncreaseRequestRowsRepository": (
             "litellm_customerbudgetincreaserequest",
             MappingProxyType(

@@ -42,3 +42,6 @@ class TeamMembershipRowsRepository:
 
     async def update_rows_budget_id_by_team_id(self, team_id: str, budget_id: str | None) -> int:
         return await self._repository.update_rows_budget_id_by_team_id(team_id, budget_id)
+
+    async def reset_member_spend(self, user_id: str, team_id: str, reset_to: float) -> int:
+        return await self._repository.reset_member_spend(user_id, team_id, reset_to)

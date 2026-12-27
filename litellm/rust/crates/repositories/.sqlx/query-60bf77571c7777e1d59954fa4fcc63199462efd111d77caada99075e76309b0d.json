@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TelemetryReport\" (id, window_start, window_end, report, created_at)\nVALUES ($1, $2, $3, $4::jsonb, NOW() AT TIME ZONE 'UTC')\nON CONFLICT (id) DO UPDATE SET window_end = EXCLUDED.window_end, report = EXCLUDED.report\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8",
+        "Float8",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "60bf77571c7777e1d59954fa4fcc63199462efd111d77caada99075e76309b0d"
+}

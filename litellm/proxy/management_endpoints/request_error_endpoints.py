@@ -21,6 +21,7 @@ from pydantic import ConfigDict, TypeAdapter
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.request_errors import (
     RequestErrorActivityResponse,
@@ -35,91 +36,6 @@ _DEFAULT_LOOKBACK_DAYS: Final = 30
 _ENTITY_LIMIT: Final = 25
 
 EntityKind: TypeAlias = Literal["key", "team", "user", "model"]
-
-_DATE_SQL: Final = """
-    SELECT date, NULL::integer AS status_code,
-        SUM(successful_requests)::bigint AS successful_requests,
-        SUM(failed_requests)::bigint AS failed_requests
-    FROM "LiteLLM_DailyGatewayRequests"
-    WHERE date >= $1 AND date <= $2
-    GROUP BY date
-    UNION ALL
-    SELECT date, status_code, 0::bigint, SUM(failed_requests)::bigint
-    FROM "LiteLLM_DailyGatewayFailedRequests"
-    WHERE date >= $1 AND date <= $2
-    GROUP BY date, status_code
-"""
-
-_ENTITY_SQL: Final = f"""
-    SELECT * FROM (
-        SELECT 'key' AS kind, u.api_key AS id, MAX(v.key_alias) AS label,
-            SUM(u.api_requests)::bigint AS api_requests, SUM(u.failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyUserSpend" u
-        LEFT JOIN "LiteLLM_VerificationToken" v ON v.token = u.api_key
-        WHERE u.date >= $1 AND u.date <= $2
-        GROUP BY u.api_key HAVING SUM(u.failed_requests) > 0
-        ORDER BY failed_requests DESC, id LIMIT {_ENTITY_LIMIT}
-    ) keys
-    UNION ALL
-    SELECT * FROM (
-        SELECT 'team' AS kind, t.team_id AS id, MAX(tt.team_alias) AS label,
-            SUM(t.api_requests)::bigint, SUM(t.failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyTeamSpend" t
-        LEFT JOIN "LiteLLM_TeamTable" tt ON tt.team_id = t.team_id
-        WHERE t.date >= $1 AND t.date <= $2 AND t.team_id IS NOT NULL AND t.team_id <> ''
-        GROUP BY t.team_id HAVING SUM(t.failed_requests) > 0
-        ORDER BY failed_requests DESC, id LIMIT {_ENTITY_LIMIT}
-    ) teams
-    UNION ALL
-    SELECT * FROM (
-        SELECT 'user' AS kind, u.user_id AS id, MAX(ut.user_email) AS label,
-            SUM(u.api_requests)::bigint, SUM(u.failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyUserSpend" u
-        LEFT JOIN "LiteLLM_UserTable" ut ON ut.user_id = u.user_id
-        WHERE u.date >= $1 AND u.date <= $2 AND u.user_id IS NOT NULL AND u.user_id <> ''
-        GROUP BY u.user_id HAVING SUM(u.failed_requests) > 0
-        ORDER BY failed_requests DESC, id LIMIT {_ENTITY_LIMIT}
-    ) users
-    UNION ALL
-    SELECT * FROM (
-        SELECT 'model' AS kind, u.model_group AS id, NULL::text AS label,
-            SUM(u.api_requests)::bigint, SUM(u.failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyUserSpend" u
-        WHERE u.date >= $1 AND u.date <= $2 AND u.model_group IS NOT NULL AND u.model_group <> ''
-        GROUP BY u.model_group HAVING SUM(u.failed_requests) > 0
-        ORDER BY failed_requests DESC, id LIMIT {_ENTITY_LIMIT}
-    ) models
-"""
-
-_ENTITY_STATUS_SQL: Final = f"""
-    SELECT * FROM (
-        SELECT DISTINCT ON (api_key) 'key' AS kind, api_key AS id, status_code, SUM(failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyRequestErrors" WHERE date >= $1 AND date <= $2
-            AND api_key IN (SELECT u.api_key FROM "LiteLLM_DailyUserSpend" u WHERE u.date >= $1 AND u.date <= $2 GROUP BY u.api_key HAVING SUM(u.failed_requests) > 0 ORDER BY SUM(u.failed_requests) DESC, u.api_key LIMIT {_ENTITY_LIMIT})
-        GROUP BY api_key, status_code ORDER BY api_key, failed_requests DESC, status_code
-    ) key_status
-    UNION ALL
-    SELECT * FROM (
-        SELECT DISTINCT ON (team_id) 'team' AS kind, team_id AS id, status_code, SUM(failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyRequestErrors" WHERE date >= $1 AND date <= $2 AND team_id <> ''
-            AND team_id IN (SELECT t.team_id FROM "LiteLLM_DailyTeamSpend" t WHERE t.date >= $1 AND t.date <= $2 AND t.team_id IS NOT NULL AND t.team_id <> '' GROUP BY t.team_id HAVING SUM(t.failed_requests) > 0 ORDER BY SUM(t.failed_requests) DESC, t.team_id LIMIT {_ENTITY_LIMIT})
-        GROUP BY team_id, status_code ORDER BY team_id, failed_requests DESC, status_code
-    ) team_status
-    UNION ALL
-    SELECT * FROM (
-        SELECT DISTINCT ON (user_id) 'user' AS kind, user_id AS id, status_code, SUM(failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyRequestErrors" WHERE date >= $1 AND date <= $2 AND user_id <> ''
-            AND user_id IN (SELECT u.user_id FROM "LiteLLM_DailyUserSpend" u WHERE u.date >= $1 AND u.date <= $2 AND u.user_id IS NOT NULL AND u.user_id <> '' GROUP BY u.user_id HAVING SUM(u.failed_requests) > 0 ORDER BY SUM(u.failed_requests) DESC, u.user_id LIMIT {_ENTITY_LIMIT})
-        GROUP BY user_id, status_code ORDER BY user_id, failed_requests DESC, status_code
-    ) user_status
-    UNION ALL
-    SELECT * FROM (
-        SELECT DISTINCT ON (model_group) 'model' AS kind, model_group AS id, status_code, SUM(failed_requests)::bigint AS failed_requests
-        FROM "LiteLLM_DailyRequestErrors" WHERE date >= $1 AND date <= $2 AND model_group <> ''
-            AND model_group IN (SELECT u.model_group FROM "LiteLLM_DailyUserSpend" u WHERE u.date >= $1 AND u.date <= $2 AND u.model_group IS NOT NULL AND u.model_group <> '' GROUP BY u.model_group HAVING SUM(u.failed_requests) > 0 ORDER BY SUM(u.failed_requests) DESC, u.model_group LIMIT {_ENTITY_LIMIT})
-        GROUP BY model_group, status_code ORDER BY model_group, failed_requests DESC, status_code
-    ) model_status
-"""
 
 
 class _DateRow(LiteLLMBaseModel):
@@ -244,15 +160,13 @@ async def get_request_error_activity(
     default_start, default_end = _default_range()
     selected_start: Final = start_date or default_start
     selected_end: Final = end_date or default_end
-    db: Final = prisma_client.db
-    date_rows: Final = _DATE_ROWS.validate_python(
-        await db.query_raw(_DATE_SQL, selected_start, selected_end) or ()  # pyright: ignore[reportAny]  # untyped prisma client
-    )
+    errors: Final = database_rows.DailyRequestErrorsRowsRepository(prisma_client)
+    date_rows: Final = _DATE_ROWS.validate_python(await errors.request_errors_by_date(selected_start, selected_end))
     entity_rows: Final = _ENTITY_ROWS.validate_python(
-        await db.query_raw(_ENTITY_SQL, selected_start, selected_end) or ()  # pyright: ignore[reportAny]  # untyped prisma client
+        await errors.request_errors_by_entity(selected_start, selected_end, _ENTITY_LIMIT)
     )
     status_rows: Final = _ENTITY_STATUS_ROWS.validate_python(
-        await db.query_raw(_ENTITY_STATUS_SQL, selected_start, selected_end) or ()  # pyright: ignore[reportAny]  # untyped prisma client
+        await errors.request_errors_by_status(selected_start, selected_end, _ENTITY_LIMIT)
     )
     verbose_proxy_logger.debug(
         "/gateway/errors/activity - %d date rows, %d entity rows, %d status rows",

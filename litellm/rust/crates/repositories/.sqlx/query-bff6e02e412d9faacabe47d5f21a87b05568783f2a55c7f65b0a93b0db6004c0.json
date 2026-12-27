@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT r.resource_id\n     FROM \"LiteLLM_AgentRevision\" r\n     JOIN \"LiteLLM_TeamTable\" t ON t.team_id = r.team_id AND t.created_at AT TIME ZONE 'UTC' = r.team_created_at\n     LEFT JOIN \"LiteLLM_ObjectPermissionTable\" p ON p.object_permission_id = t.object_permission_id\n    WHERE r.resource_type = 'agent' AND r.resource_id = ANY($1::text[]) AND r.version = 1\n      AND r.kind = 'proposal_create' AND r.team_id = ANY($2::text[]) AND NOT t.blocked\n      AND t.members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $3::text))\n      AND COALESCE(cardinality(t.access_group_ids), 0) = 0\n      AND COALESCE(cardinality(p.agents), 0) = 0 AND COALESCE(cardinality(p.agent_access_groups), 0) = 0\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "bff6e02e412d9faacabe47d5f21a87b05568783f2a55c7f65b0a93b0db6004c0"
+}

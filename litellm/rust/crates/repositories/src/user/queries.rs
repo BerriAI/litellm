@@ -532,6 +532,29 @@ pub(super) async fn update_rows_budget_reset_at_and_spend_by_user_id(
     .rows_affected())
 }
 
+pub(super) async fn chat_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/chat_user.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn gateway_user_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    cursor: Option<&str>,
+    page_size: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/gateway_user_page.sql", cursor, page_size)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

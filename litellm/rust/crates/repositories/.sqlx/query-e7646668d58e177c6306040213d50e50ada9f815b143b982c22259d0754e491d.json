@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ChatUIConversation\" WHERE owner = ANY($1::text[]) OR CASE WHEN owner LIKE '[\"key\",%' THEN owner::jsonb->>1 = ANY($2::text[]) OR owner::jsonb->>2 = ANY($3::text[]) WHEN owner LIKE '[\"user\",%' THEN owner::jsonb->>1 = ANY($3::text[]) ELSE FALSE END\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7646668d58e177c6306040213d50e50ada9f815b143b982c22259d0754e491d"
+}

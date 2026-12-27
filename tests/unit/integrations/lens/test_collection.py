@@ -17,6 +17,8 @@ from litellm.integrations.lens.collection import (
 )
 from tests.unit.integrations.lens.collection_store import CollectionStore
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _CALLER: Final = Subject(user="user-1", organization="org-1")
 
 
