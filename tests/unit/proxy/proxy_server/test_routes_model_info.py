@@ -567,6 +567,24 @@ def test_model_info_never_shows_an_own_limit_as_max_tokens_where_the_catalog_set
     publish(litellm.model_cost)
 
 
+@pytest.mark.parametrize("own_output_limit", [0, -5], ids=["zero", "negative"])
+def test_model_info_never_derives_max_tokens_from_an_own_output_limit_the_clamp_ignores(
+    monkeypatch: pytest.MonkeyPatch, own_output_limit: int
+) -> None:
+    monkeypatch.setattr(litellm, "model_cost", copy.deepcopy(litellm.model_cost))
+    deployment: Final = {
+        "model_name": "ignored-own-limit",
+        "litellm_params": {"model": "hosted_vllm/ignored-own-limit-model", "api_base": "https://vllm.test/v1"},
+        "model_info": {"id": "ignored-own-limit-id", "max_output_tokens": own_output_limit, "max_input_tokens": 8192},
+    }
+    monkeypatch.setattr(proxy_server, "llm_router", litellm.Router(model_list=[deployment]))
+
+    enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
+
+    assert enriched.get("max_tokens") != 8192
+    publish(litellm.model_cost)
+
+
 def _enriched_model_info(monkeypatch, litellm_params: dict, model_info: dict) -> dict:
     monkeypatch.setattr(proxy_server, "llm_router", None)
     enriched: Final = proxy_server._get_proxy_model_info(

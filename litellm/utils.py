@@ -4630,8 +4630,11 @@ def shows_own_output_limit_as_max_tokens(
 ) -> bool:
     """Whether ``/model/info`` shows a deployment's own ``max_output_tokens`` as its ``max_tokens``: it sets no
     ``max_tokens`` of its own, and its own output limit is the one its calls are clamped to."""
-    limits: Final = numeric_limits(own_model_info)
-    if limits.get("max_tokens") is not None or limits.get("max_output_tokens") is None or not isinstance(model, str):
+    if (
+        numeric_limits(own_model_info).get("max_tokens") is not None
+        or own_token_limit(own_model_info, "max_output_tokens") is None
+        or not isinstance(model, str)
+    ):
         return False
     return own_token_limit_applies(
         model, custom_llm_provider if isinstance(custom_llm_provider, str) else None, "max_output_tokens"
