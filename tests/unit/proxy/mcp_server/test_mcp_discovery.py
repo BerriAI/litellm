@@ -118,7 +118,8 @@ class TestMCPRegistryFile:
             for server in data["servers"]
             if any(arg.startswith("@anthropic/mcp-server-") for arg in server.get("args", []))
         }
-        # The @anthropic/mcp-server-* names were never published to npm, checked 2026-12-27.
+        # The @anthropic/mcp-server-* names were never published to npm. Source, checked 2026-12-27:
+        # https://registry.npmjs.org/@anthropic%2fmcp-server-mongodb returns 404, as does every other name it replaced.
         assert not unpublished
 
     def test_hosted_servers_use_https(self, registry_path: str) -> None:
