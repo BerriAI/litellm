@@ -882,7 +882,7 @@ def test_a_guardrails_retry_after_reaches_the_caller_of_every_file_route(
 )
 def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentials(
     monkeypatch: pytest.MonkeyPatch, llm_router: Router, method: str, route: str
-):
+) -> None:
     import litellm.proxy.proxy_server as ps
 
     monkeypatch.setattr("litellm.proxy.proxy_server.master_key", None)

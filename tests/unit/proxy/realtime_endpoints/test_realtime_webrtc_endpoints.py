@@ -2764,8 +2764,8 @@ def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentia
     proxy_app: FastAPI,
     mock_add_litellm_data: AddLitellmDataToRequest,
     monkeypatch: pytest.MonkeyPatch,
-):
-    proxy_logging = MagicMock()
+) -> None:
+    proxy_logging: Final = MagicMock()
     proxy_logging.pre_call_hook = AsyncMock(
         side_effect=ProxyException(
             message="busy",
@@ -2780,7 +2780,7 @@ def test_a_callbacks_proxy_exception_keeps_its_retry_after_but_not_its_credentia
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", proxy_logging)
     proxy_app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(user_id="test-user")
     try:
-        response = TestClient(proxy_app, raise_server_exceptions=False).post(
+        response: Final = TestClient(proxy_app, raise_server_exceptions=False).post(
             "/v1/realtime/calls", **_realtime_calls_request()
         )
     finally:
