@@ -2,6 +2,7 @@ import base64
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass
 from itertools import chain
 from types import MappingProxyType, SimpleNamespace
@@ -1570,15 +1571,8 @@ class _SqliteBackedPrismaDB:
         rows: list[tuple[str, str, str, str, str | None, str | None]],
         metadata: Mapping[str, Mapping[str, object]] = MappingProxyType({}),
     ) -> None:
-        self._connection = sqlite3.connect(":memory:")
-        self._connection.row_factory = sqlite3.Row
-        self._connection.execute(
-            'CREATE TABLE "LiteLLM_SpendLogs" '
-            '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, metadata TEXT)'
-        )
-        self._connection.executemany(
-            'INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)',
-            [(*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows],
+        self._rows: Final = tuple(
+            (*row, json.dumps(metadata[row[0]]) if row[0] in metadata else None) for row in rows
         )
         self.reads: list[tuple[object, ...]] = []
 
@@ -1589,7 +1583,14 @@ class _SqliteBackedPrismaDB:
             .replace("IS NOT DISTINCT FROM", "IS")
         )
         sqlite_args: Final = tuple(json.dumps(arg) if isinstance(arg, list) else arg for arg in args)
-        rows: Final = [dict(row) for row in self._connection.execute(sqlite_query, sqlite_args)]
+        with closing(sqlite3.connect(":memory:")) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute(
+                'CREATE TABLE "LiteLLM_SpendLogs" '
+                '(request_id TEXT, api_key TEXT, session_id TEXT, "endTime" TEXT, "user" TEXT, team_id TEXT, metadata TEXT)'
+            )
+            connection.executemany('INSERT INTO "LiteLLM_SpendLogs" VALUES (?, ?, ?, ?, ?, ?, ?)', self._rows)
+            rows: Final = [dict(row) for row in connection.execute(sqlite_query, sqlite_args)]
         self.reads.append(tuple(row["request_id"] for row in rows))
         return rows
 
