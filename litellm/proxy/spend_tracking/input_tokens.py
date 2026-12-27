@@ -296,6 +296,12 @@ def _asks_high_media_resolution(request_body: Mapping[str, object]) -> bool:
     return any(isinstance(value, str) and value.lower() in _HIGH_MEDIA_RESOLUTIONS for value in asked)
 
 
+def _high_media_resolution_pdf_tokens(request_body: Mapping[str, object], model: str, messages: object) -> int:
+    if not _asks_high_media_resolution(request_body) or pdf_page_pricing(model) != "gemini":
+        return 0
+    return inline_pdf_token_delta(model, messages, "gemini_high")
+
+
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
         if "messages" in request_body:
@@ -306,11 +312,9 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     messages=request_body.get("messages") or (),
                     tools=request_body.get("tools"),
                     tool_choice=request_body.get("tool_choice"),
-                )
+                ) + _high_media_resolution_pdf_tokens(request_body, model, messages)
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)
-            if _asks_high_media_resolution(request_body) and pdf_page_pricing(model) == "gemini":
-                return counted + inline_pdf_token_delta(model, messages, "gemini_high")
             # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
             if messages_contain_input_audio_content_blocks(messages):
                 return max(counted, _count_text_tokens(model=model, text=messages))

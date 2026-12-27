@@ -753,3 +753,21 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+def test_a_request_wide_high_media_resolution_keeps_the_audio_reservation_floor() -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    audio_b64: Final = base64.b64encode(bytes(range(256)) * 400).decode()
+    audio_messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe this recording."},
+                {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
+            ],
+        }
+    ]
+
+    assert count_input_tokens_for_model(
+        request_body={"messages": audio_messages, "media_resolution": "MEDIA_RESOLUTION_HIGH"}, model=model
+    ) == count_input_tokens_for_model(request_body={"messages": audio_messages}, model=model)
