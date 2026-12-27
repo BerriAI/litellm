@@ -12869,6 +12869,9 @@
         "wingback": {
           "description": "Wingback runtime security for LiteLLM — PII detection, prompt injection, toxic content, and policy enforcement via the Wingback connectors service."
         },
+        "mint_security": {
+          "description": "Mint Security (mint.security) checks prompts, replies, and tool calls against the policies you set in Mint. It can record or block secrets and personal data. To check MCP tools too, add the pre_mcp_call and post_mcp_call modes."
+        },
         "airia": {
           "description": "Airia AI security and governance platform. Runtime guardrails for prompt injection, data leakage prevention, and responsible AI, enforced on every prompt and response."
         },

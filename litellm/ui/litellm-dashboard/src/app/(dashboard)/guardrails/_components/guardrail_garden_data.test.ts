@@ -47,6 +47,7 @@ const EXPECTED_PARTNER_LOGO_FILES: Record<string, string> = {
   conduct: "conduct.png",
   wingback: "wingback.png",
   airia: "airia.svg",
+  mint_security: "mint_security.svg",
   collieai: "collieai.svg",
   reco: "reco.png",
   crowdstrike_aidr: "crowdstrike.png",
@@ -69,6 +70,22 @@ describe("CrowdStrike AIDR preset", () => {
     expect(preset.mode).toEqual(["pre_call", "post_call"]);
     expect(preset.defaultOn).toBe(false);
     expect(getGuardrailLogoAndName(providerId)).toEqual({ displayName, logo: card?.logo });
+  });
+});
+
+describe("Mint Security preset", () => {
+  it("opens the partner card on the registered provider, with prompts and replies both checked", () => {
+    const providerParams = { "mint-security": { ui_friendly_name: "Mint Security" } };
+    populateGuardrailProviders(providerParams);
+    populateGuardrailProviderMap(providerParams);
+    const card = PARTNER_GUARDRAIL_CARDS.find(({ id }) => id === "mint_security");
+    const preset = GUARDRAIL_PRESETS["mint_security"];
+
+    expect(card?.providerKey).toBe(preset.provider);
+    expect(guardrail_provider_map[preset.provider]).toBe("mint-security");
+    expect(preset.mode).toEqual(["pre_call", "post_call"]);
+    expect(preset.defaultOn).toBe(false);
+    expect(getGuardrailLogoAndName("mint-security")).toEqual({ displayName: "Mint Security", logo: card?.logo });
   });
 });
 

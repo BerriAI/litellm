@@ -718,6 +718,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     providerKey: "Airia",
   },
   {
+    id: "mint_security",
+    name: "Mint Security",
+    description:
+      "Mint Security (mint.security) checks prompts, replies, and tool calls against the policies you set in Mint. It can record or block secrets and personal data. To check MCP tools too, add the pre_mcp_call and post_mcp_call modes.",
+    descriptionKey: "guardrails.gardenCatalog.partner.mint_security.description",
+    category: "partner",
+    logo: guardrailLogoMap["Mint Security"],
+    tags: ["Security", "Secrets", "PII", "Coding Agents"],
+    providerKey: "Mint-security",
+  },
+  {
     id: "collieai",
     name: "CollieAi",
     description:
