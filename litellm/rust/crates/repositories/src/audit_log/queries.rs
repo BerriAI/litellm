@@ -65,6 +65,45 @@ pub(super) async fn record_by_id(
     )
 }
 
+pub(super) async fn search_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SearchPageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SearchPageParams {
+        filters,
+        visible_tables,
+        sort_by,
+        descending,
+        take,
+        skip,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/audit_log/queries/search_page.sql",
+        sqlx::types::Json(filters) as _,
+        visible_tables,
+        sort_by,
+        descending,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_search(
+    executor: impl sqlx::PgExecutor<'_>,
+    filters: &serde_json::value::RawValue,
+    visible_tables: Option<&[String]>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/audit_log/queries/count_search.sql",
+        sqlx::types::Json(filters) as _,
+        visible_tables
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

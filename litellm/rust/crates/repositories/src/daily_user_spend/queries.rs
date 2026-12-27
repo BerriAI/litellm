@@ -158,3 +158,17 @@ pub(super) async fn roi_by_user_day(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn usage_with_top_agent(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: &str,
+    end: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/usage_with_top_agent.sql",
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}

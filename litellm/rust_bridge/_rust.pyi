@@ -4251,6 +4251,7 @@ class RustDailyUserSpendRepository:
         self, start: str, end_day: str, api_key: str | None, user_id: str | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def roi_by_user_day(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def usage_with_top_agent(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustDailyOrganizationSpendRepository:
@@ -4271,6 +4272,32 @@ class RustDailyTagSpendRepository:
     ) -> Future[list[str]]: ...
     def deprecation_tags(
         self, api_keys: list[str], model: str, start: str, end: str, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def daily_active_users(
+        self, start: str, end: str, tags: list[str], pattern: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def monthly_active_users(
+        self,
+        window: tuple[str, str],
+        selection: tuple[list[str], str | None],
+        periods: int,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def usage_by_tag(
+        self, start: str, end: str, tags: list[str], pattern: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def weekly_active_users(
+        self,
+        window: tuple[str, str],
+        selection: tuple[list[str], str | None],
+        periods: int,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def distinct_user_agent_tags(self, max_tags: int, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def usage_for_selected_tags(
+        self, start: str, end: str, tags: list[str], pattern: str | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
 
 @final
@@ -4303,6 +4330,12 @@ class RustDailyModelUsageRepository:
         requests: tuple[int, int, int],
         timings: tuple[int, int],
     ) -> Future[int]: ...
+    def task_usage(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def deployment_usage(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def selected_daily_usage(
+        self, start: str, end: str, selected: str, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def daily_totals(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustArtifactCommentRepository:
@@ -5028,6 +5061,18 @@ class RustAuditLogRepository:
         self, rows: Sequence[tuple[str, int, str | None, str | None, str, str, str, str | None, str | None]]
     ) -> Future[None]: ...
     def record_by_id(self, id_value: str, *, use_writer: bool = False) -> Future[str | None]: ...
+    def search_page(
+        self,
+        filters: str,
+        visible_tables: list[str] | None,
+        ordering: tuple[str, bool],
+        page: tuple[int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def count_search(
+        self, filters: str, visible_tables: list[str] | None, *, use_writer: bool = False
+    ) -> Future[int]: ...
 
 @final
 class RustAgentIdentityRepository:

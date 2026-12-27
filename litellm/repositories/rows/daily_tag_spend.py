@@ -30,3 +30,51 @@ class DailyTagSpendRowsRepository:
             list(api_keys), model, start, end, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def daily_active_users(
+        self, start: str, end: str, tags: Sequence[str], pattern: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.daily_active_users(
+            start, end, list(tags), pattern, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def monthly_active_users(
+        self, start: str, end: str, tags: Sequence[str], pattern: str | None, periods: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_active_users(
+            (start, end), (list(tags), pattern), periods, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def usage_by_tag(
+        self, start: str, end: str, tags: Sequence[str], pattern: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.usage_by_tag(
+            start, end, list(tags), pattern, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def weekly_active_users(
+        self, start: str, end: str, tags: Sequence[str], pattern: str | None, periods: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.weekly_active_users(
+            (start, end), (list(tags), pattern), periods, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def distinct_user_agent_tags(
+        self, max_tags: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.distinct_user_agent_tags(
+            max_tags, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def usage_for_selected_tags(
+        self, start: str, end: str, tags: Sequence[str], pattern: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.usage_for_selected_tags(
+            start, end, list(tags), pattern, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

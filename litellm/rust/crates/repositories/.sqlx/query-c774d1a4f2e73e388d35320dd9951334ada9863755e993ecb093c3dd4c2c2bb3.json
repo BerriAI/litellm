@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    WITH weekly_data AS (\n        SELECT\n            dts.tag,\n            dts.date,\n            vt.user_id,\n            FLOOR((($2::text)::date - dts.date::date) / 7) as week_offset\n        FROM \"LiteLLM_DailyTagSpend\" dts\n        INNER JOIN \"LiteLLM_VerificationToken\" vt ON dts.api_key = vt.token\n        WHERE dts.date BETWEEN $1 AND $2 AND vt.user_id IS NOT NULL\n        AND (\n        CASE WHEN cardinality($3::text[]) > 0 THEN dts.tag = ANY($3)\n             WHEN $4::text IS NOT NULL THEN dts.tag ILIKE '%' || $4 || '%'\n             ELSE TRUE END\n    )\n    )\n    SELECT\n        tag,\n        COUNT(DISTINCT user_id) as active_users,\n        'Week ' || ($5::int - week_offset)::text || ' (' ||\n        TO_CHAR(($2::text)::date - (week_offset * 7 || ' days')::interval - '6 days'::interval, 'Mon DD') || ')' as date,\n        (($2::text)::date - (week_offset * 7 || ' days')::interval - '6 days'::interval)::text as period_start,\n        (($2::text)::date - (week_offset * 7 || ' days')::interval)::text as period_end,\n        week_offset\n    FROM weekly_data\n    WHERE week_offset < $5::int\n    GROUP BY tag, week_offset\n    ORDER BY week_offset DESC, active_users DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c774d1a4f2e73e388d35320dd9951334ada9863755e993ecb093c3dd4c2c2bb3"
+}

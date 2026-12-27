@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        dts.tag,\n        dts.date,\n        COUNT(DISTINCT vt.user_id) as active_users\n    FROM \"LiteLLM_DailyTagSpend\" dts\n    INNER JOIN \"LiteLLM_VerificationToken\" vt ON dts.api_key = vt.token\n    WHERE dts.date BETWEEN $1 AND $2 AND vt.user_id IS NOT NULL\n        AND (\n        CASE WHEN cardinality($3::text[]) > 0 THEN dts.tag = ANY($3)\n             WHEN $4::text IS NOT NULL THEN dts.tag ILIKE '%' || $4 || '%'\n             ELSE TRUE END\n    )\n    GROUP BY dts.tag, dts.date\n    ORDER BY dts.date DESC, active_users DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "10c72c09b03cd6b62eafbe6e0b08e42166e7e52997438113fe777ff84d099026"
+}

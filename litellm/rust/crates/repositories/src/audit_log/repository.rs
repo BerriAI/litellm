@@ -88,4 +88,54 @@ impl AuditLogRepository {
             })
             .await
     }
+    pub async fn search_page(
+        &self,
+        input: SearchPageParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_AuditLog"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::search_page(db, input).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_search(
+        &self,
+        filters: &serde_json::value::RawValue,
+        visible_tables: Option<&[String]>,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_AuditLog"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_search(db, filters, visible_tables).await
+                    })
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchPageParams<'a> {
+    pub filters: &'a serde_json::value::RawValue,
+    pub visible_tables: Option<&'a [String]>,
+    pub sort_by: &'a str,
+    pub descending: bool,
+    pub take: i32,
+    pub skip: i64,
 }

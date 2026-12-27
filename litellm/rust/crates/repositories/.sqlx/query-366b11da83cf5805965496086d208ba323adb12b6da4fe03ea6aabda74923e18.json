@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    WITH user_totals AS (\n        SELECT\n            vt.user_id,\n            SUM(rollup.successful_requests) AS successful_requests,\n            SUM(rollup.failed_requests) AS failed_requests,\n            SUM(rollup.api_requests) AS total_requests,\n            SUM(rollup.prompt_tokens + rollup.completion_tokens) AS total_tokens,\n            SUM(rollup.spend) AS spend\n        FROM \"LiteLLM_DailyUserSpend\" rollup\n        JOIN \"LiteLLM_VerificationToken\" vt ON vt.token = rollup.api_key\n        WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''\n        GROUP BY vt.user_id\n    ),\n    top_tag AS (\n        SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag\n        FROM \"LiteLLM_DailyTagSpend\" rollup\n        JOIN \"LiteLLM_VerificationToken\" vt ON vt.token = rollup.api_key\n        WHERE rollup.date >= $1 AND rollup.date <= $2 AND TRUE\n        GROUP BY vt.user_id, rollup.tag\n        ORDER BY\n            vt.user_id,\n            (rollup.tag LIKE 'User-Agent:%') DESC,\n            SUM(rollup.api_requests) DESC,\n            rollup.tag\n    )\n    SELECT\n        ut.user_id,\n        u.user_email,\n        tt.tag AS user_agent,\n        ut.successful_requests,\n        ut.failed_requests,\n        ut.total_requests,\n        ut.total_tokens,\n        ut.spend\n    FROM user_totals ut\n    LEFT JOIN \"LiteLLM_UserTable\" u ON u.user_id = ut.user_id\n    JOIN top_tag tt ON tt.user_id = ut.user_id\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "366b11da83cf5805965496086d208ba323adb12b6da4fe03ea6aabda74923e18"
+}

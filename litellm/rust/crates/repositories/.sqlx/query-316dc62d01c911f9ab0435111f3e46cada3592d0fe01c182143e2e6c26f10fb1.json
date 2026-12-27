@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        dts.tag,\n        COUNT(DISTINCT vt.user_id) as unique_users,\n        SUM(dts.api_requests) as total_requests,\n        SUM(dts.successful_requests) as successful_requests,\n        SUM(dts.failed_requests) as failed_requests,\n        SUM(dts.prompt_tokens + dts.completion_tokens) as total_tokens,\n        SUM(dts.spend) as total_spend\n    FROM \"LiteLLM_DailyTagSpend\" dts\n    LEFT JOIN \"LiteLLM_VerificationToken\" vt ON dts.api_key = vt.token\n    WHERE dts.date BETWEEN $1 AND $2\n        AND (\n        CASE WHEN cardinality($3::text[]) > 0 THEN dts.tag = ANY($3)\n             WHEN $4::text IS NOT NULL THEN dts.tag ILIKE '%' || $4 || '%'\n             ELSE TRUE END\n    )\n    GROUP BY dts.tag\n    ORDER BY total_requests DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "316dc62d01c911f9ab0435111f3e46cada3592d0fe01c182143e2e6c26f10fb1"
+}

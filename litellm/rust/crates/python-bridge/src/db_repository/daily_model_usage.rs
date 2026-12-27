@@ -56,4 +56,92 @@ impl RustDailyModelUsageRepository {
             })?,
         )
     }
+    #[pyo3(signature = (start, end, *, use_writer=false))]
+    fn task_usage<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .task_usage(&start, &end, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (start, end, *, use_writer=false))]
+    fn deployment_usage<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .deployment_usage(&start, &end, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (start, end, selected, *, use_writer=false))]
+    fn selected_daily_usage<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        selected: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let selected = super::json_document("selected", selected)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .selected_daily_usage(&start, &end, &selected, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (start, end, *, use_writer=false))]
+    fn daily_totals<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .daily_totals(&start, &end, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

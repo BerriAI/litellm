@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        dts.tag,\n        COUNT(*) as usage_count\n    FROM \"LiteLLM_DailyTagSpend\" dts\n    WHERE dts.tag LIKE 'User-Agent:%' OR dts.tag NOT LIKE '%:%'\n    GROUP BY dts.tag\n    ORDER BY usage_count DESC\n    LIMIT $1::int\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d18c4b250b02678f0d244a4addab3a93c54221ba257ed78227bc363d5eb3f47e"
+}

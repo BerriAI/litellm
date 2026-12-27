@@ -223,6 +223,13 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "daily_active_users": ("daily_tag_spend", "routed", False),
+        "distinct_user_agent_tags": ("daily_tag_spend", "routed", False),
+        "monthly_active_users": ("daily_tag_spend", "routed", False),
+        "usage_for_selected_tags": ("daily_tag_spend", "routed", False),
+        "usage_with_top_agent": ("daily_user_spend", "routed", False),
+        "usage_by_tag": ("daily_tag_spend", "routed", False),
+        "weekly_active_users": ("daily_tag_spend", "routed", False),
         "add_counts": ("daily_guardrail_metrics", "routed", True),
         "add_funnel_events": ("shadow_eval_funnel", "routed", True),
         "latest_checks": ("health_check", "routed", False),
@@ -725,6 +732,35 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if table == "litellm_auditlog" and name in ("search_page", "count_search"):
+        audit: Final = _target(client, "routed", use_writer).litellm_auditlog
+        filters: Final = {k: v for k, v in args[0].items() if v is not None}
+        if name == "count_search":
+            return await audit.count(where=filters)
+        return await audit.find_many(
+            where=filters, order={args[2]: "desc" if args[3] else "asc"}, take=args[4], skip=args[5]
+        )
+    if table == "litellm_dailymodelusage" and name in (
+        "task_usage",
+        "deployment_usage",
+        "selected_daily_usage",
+        "daily_totals",
+    ):
+        dims: Final = ["model_group", "model", "custom_llm_provider"]
+        groups: Final = {
+            "task_usage": ["task_type", *dims],
+            "deployment_usage": dims,
+            "selected_daily_usage": ["date", *dims],
+            "daily_totals": ["date"],
+        }
+        window: Final = {"date": {"gte": args[0], "lte": args[1]}, **({"OR": args[2]} if len(args) > 2 else {})}
+        sums: Final = dict.fromkeys(
+            ("spend", "completion_tokens", "prompt_tokens", "request_count", "successful_requests", "failed_requests"),
+            True,
+        )
+        return await _target(client, "routed", use_writer).litellm_dailymodelusage.group_by(
+            by=groups[name], sum=sums, where=window, **({"order": {"date": "asc"}} if "date" in groups[name] else {})
+        )
     if name in {"add_request_errors", "record_discoveries"}:
         domain: Final = {
             "add_request_errors": "daily_request_errors",

@@ -84,7 +84,8 @@ async def test_roi_cache_survives_scope_changes_and_uses_writer(monkeypatch: pyt
             assert not await store.acquire("scheduled", running, 1440)
             assert await store.acquire("manual", running)
             write_rows(
-                "UPDATE \"LiteLLM_Config\" SET last_run_at = NOW() - INTERVAL '2 minutes' WHERE param_name = %s",
+                'UPDATE "LiteLLM_Config" SET last_run_at = '
+                "(NOW() AT TIME ZONE 'UTC') - INTERVAL '2 minutes' WHERE param_name = %s",
                 ("roi_calculator_sync",),
                 database_url=writer_url,
             )

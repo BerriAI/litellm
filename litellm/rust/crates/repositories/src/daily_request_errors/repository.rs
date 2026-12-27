@@ -88,14 +88,14 @@ impl DailyRequestErrorsRepository {
     ) -> Result<u64, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
             call_type: "execute_raw",
-            table: Some("LiteLLM_DailyRequestErrors"),
-            operation: Some("execute_raw"),
+            table: None,
+            operation: None,
         };
         self.database
             .run(CALL, || {
                 self.database.query(
                     crate::Side::Writer,
-                    crate::database::DefaultSchema::Public,
+                    crate::database::DefaultSchema::SearchPath,
                     async |db| queries::add_request_errors(db, rows).await,
                 )
             })

@@ -81,4 +81,182 @@ impl RustDailyTagSpendRepository {
             })?,
         )
     }
+    #[pyo3(signature = (start, end, tags, pattern, *, use_writer=false))]
+    fn daily_active_users<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        tags: Vec<String>,
+        pattern: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .daily_active_users(
+                        &start,
+                        &end,
+                        &tags,
+                        pattern.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (window, selection, periods, *, use_writer=false))]
+    fn monthly_active_users<'py>(
+        &self,
+        py: Python<'py>,
+        window: (String, String),
+        selection: (Vec<String>, Option<String>),
+        periods: i32,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (tags, pattern) = selection;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .monthly_active_users(
+                        litellm_repositories::MonthlyActiveUsersParams {
+                            start: &start,
+                            end: &end,
+                            tags: &tags,
+                            pattern: pattern.as_deref(),
+                            periods,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (start, end, tags, pattern, *, use_writer=false))]
+    fn usage_by_tag<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        tags: Vec<String>,
+        pattern: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .usage_by_tag(
+                        &start,
+                        &end,
+                        &tags,
+                        pattern.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (window, selection, periods, *, use_writer=false))]
+    fn weekly_active_users<'py>(
+        &self,
+        py: Python<'py>,
+        window: (String, String),
+        selection: (Vec<String>, Option<String>),
+        periods: i32,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (start, end) = window;
+        let (tags, pattern) = selection;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .weekly_active_users(
+                        litellm_repositories::WeeklyActiveUsersParams {
+                            start: &start,
+                            end: &end,
+                            tags: &tags,
+                            pattern: pattern.as_deref(),
+                            periods,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (max_tags, *, use_writer=false))]
+    fn distinct_user_agent_tags<'py>(
+        &self,
+        py: Python<'py>,
+        max_tags: i32,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .distinct_user_agent_tags(max_tags, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (start, end, tags, pattern, *, use_writer=false))]
+    fn usage_for_selected_tags<'py>(
+        &self,
+        py: Python<'py>,
+        start: String,
+        end: String,
+        tags: Vec<String>,
+        pattern: Option<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .usage_for_selected_tags(
+                        &start,
+                        &end,
+                        &tags,
+                        pattern.as_deref(),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

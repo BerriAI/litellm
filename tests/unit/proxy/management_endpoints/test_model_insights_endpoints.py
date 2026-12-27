@@ -10,6 +10,8 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.model_usage_rollup import build_model_usage_transaction, flush_model_usage_transactions
 from litellm.proxy.management_endpoints.model_insights_endpoints import router
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _override_auth() -> UserAPIKeyAuth:
     return UserAPIKeyAuth(api_key="sk-test", user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
@@ -240,7 +242,7 @@ async def test_model_insights_reads_back_what_the_rollup_wrote() -> None:
     table = _InMemoryUsageTable()
     prisma = MagicMock()
     prisma.db.litellm_dailymodelusage = table
-    prisma.db.batch_ = MagicMock(return_value=_InMemoryBatcher(table))
+    prisma.db.tx = MagicMock(return_value=_InMemoryBatcher(table))
     payload = {
         "call_type": "acompletion",
         "spend": 0.5,

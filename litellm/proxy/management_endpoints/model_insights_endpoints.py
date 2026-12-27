@@ -1,6 +1,5 @@
 import functools
 import itertools
-from collections.abc import Mapping
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Final
 
@@ -11,7 +10,7 @@ from litellm.constants import MODEL_INSIGHTS_DEFAULT_TASK, MODEL_INSIGHTS_MAX_RA
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
-from litellm.repositories.table_repositories import DailyModelUsageRepository
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.model_insights import (
     ModelInsightDailyMetric,
@@ -63,14 +62,6 @@ _TASK_ROWS: Final = TypeAdapter(list[_GroupedTask])
 _UNCATEGORIZED_TASK: Final = ModelInsightTask(
     task_type=MODEL_INSIGHTS_DEFAULT_TASK, label="Uncategorized", category="General"
 )
-_SUM_FIELDS: Final = {
-    "spend": True,
-    "prompt_tokens": True,
-    "completion_tokens": True,
-    "request_count": True,
-    "successful_requests": True,
-    "failed_requests": True,
-}
 
 
 def _parse_date(value: str | None, fallback: date) -> date:
@@ -162,7 +153,7 @@ def _summarize_tasks(rows: list[_GroupedTask], metric: ModelInsightsMetric) -> l
 
 def _resolve_window(
     user_api_key_dict: UserAPIKeyAuth, start_date: str | None, end_date: str | None
-) -> tuple[date, date, Mapping[str, object], DailyModelUsageRepository]:
+) -> tuple[date, date, database_rows.DailyModelUsageRowsRepository]:
     from litellm.proxy.proxy_server import prisma_client
 
     if user_api_key_dict.user_role not in (LitellmUserRoles.PROXY_ADMIN, LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY):
@@ -176,8 +167,7 @@ def _resolve_window(
         raise HTTPException(
             status_code=400, detail=f"Date range must be between 1 and {MODEL_INSIGHTS_MAX_RANGE_DAYS} days"
         )
-    date_window: Final[Mapping[str, object]] = {"date": {"gte": start_day.isoformat(), "lte": end_day.isoformat()}}
-    return start_day, end_day, date_window, DailyModelUsageRepository(prisma_client)
+    return start_day, end_day, database_rows.DailyModelUsageRowsRepository(prisma_client)
 
 
 @router.get(
@@ -192,34 +182,20 @@ async def get_model_insights(
     end_date: Annotated[str | None, Query(description="YYYY-MM-DD, defaults to today")] = None,
     metric: Annotated[ModelInsightsMetric, Query(description="Metric the top models are ranked by")] = "tokens",
 ) -> ModelInsightsResponse:
-    start_day, end_day, date_window, repository = _resolve_window(user_api_key_dict, start_date, end_date)
-    table: Final = repository.table
+    start_day, end_day, repository = _resolve_window(user_api_key_dict, start_date, end_date)
     grouped_model_rows: Final = _MODEL_ROWS.validate_python(
-        await table.group_by(
-            by=["model_group", "model", "custom_llm_provider"],
-            sum=_SUM_FIELDS,
-            where=date_window,
-        )
+        await repository.deployment_usage(start_day.isoformat(), end_day.isoformat())
     )
     model_rows: Final = _top_model_rows(grouped_model_rows, metric)
-    selected_window: Final = {**date_window, "OR": _deployment_filter(model_rows)}
     daily_rows: Final = _DAILY_ROWS.validate_python(
-        await table.group_by(
-            by=["date", "model_group", "model", "custom_llm_provider"],
-            sum=_SUM_FIELDS,
-            where=selected_window,
-            order={"date": "asc"},
+        await repository.selected_daily_usage(
+            start_day.isoformat(), end_day.isoformat(), _deployment_filter(model_rows)
         )
         if model_rows
         else []
     )
     date_rows: Final = _DATE_ROWS.validate_python(
-        await table.group_by(
-            by=["date"],  # mutable-ok: prisma group_by requires a list of fields
-            sum=_SUM_FIELDS,
-            where=date_window,
-            order={"date": "asc"},  # mutable-ok: prisma order clause must be a dict
-        )
+        await repository.daily_totals(start_day.isoformat(), end_day.isoformat())
     )
     return ModelInsightsResponse(
         start_date=start_day.isoformat(),
@@ -242,13 +218,9 @@ async def get_model_insight_tasks(
     end_date: Annotated[str | None, Query(description="YYYY-MM-DD, defaults to today")] = None,
     metric: Annotated[ModelInsightsMetric, Query(description="Metric task shares are computed from")] = "spend",
 ) -> ModelInsightTasksResponse:
-    start_day, end_day, date_window, repository = _resolve_window(user_api_key_dict, start_date, end_date)
+    start_day, end_day, repository = _resolve_window(user_api_key_dict, start_date, end_date)
     task_rows: Final = _TASK_ROWS.validate_python(
-        await repository.table.group_by(
-            by=["task_type", "model_group", "model", "custom_llm_provider"],
-            sum=_SUM_FIELDS,
-            where=date_window,
-        )
+        await repository.task_usage(start_day.isoformat(), end_day.isoformat())
     )
     return ModelInsightTasksResponse(
         start_date=start_day.isoformat(),

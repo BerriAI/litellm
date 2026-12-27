@@ -28,6 +28,90 @@ impl DailyModelUsageRepository {
             })
             .await
     }
+    pub async fn task_usage(
+        &self,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyModelUsage"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::task_usage(db, start, end).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn deployment_usage(
+        &self,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyModelUsage"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::deployment_usage(db, start, end).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn selected_daily_usage(
+        &self,
+        start: &str,
+        end: &str,
+        selected: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyModelUsage"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::selected_daily_usage(db, start, end, selected).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn daily_totals(
+        &self,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyModelUsage"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::daily_totals(db, start, end).await
+                    })
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

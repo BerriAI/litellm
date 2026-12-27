@@ -118,4 +118,61 @@ impl RustAuditLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (filters, visible_tables, ordering, page, *, use_writer=false))]
+    fn search_page<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        visible_tables: Option<Vec<String>>,
+        ordering: (String, bool),
+        page: (i32, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (sort_by, descending) = ordering;
+        let (take, skip) = page;
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .search_page(
+                        litellm_repositories::SearchPageParams {
+                            filters: &filters,
+                            visible_tables: visible_tables.as_deref(),
+                            sort_by: &sort_by,
+                            descending,
+                            take,
+                            skip,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, visible_tables, *, use_writer=false))]
+    fn count_search<'py>(
+        &self,
+        py: Python<'py>,
+        filters: String,
+        visible_tables: Option<Vec<String>>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let filters = super::json_document("filters", filters)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_search(&filters, visible_tables.as_deref(), super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

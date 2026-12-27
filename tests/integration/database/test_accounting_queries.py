@@ -313,3 +313,198 @@ async def test_reports_aggregate_users_across_keys_and_select_active_non_null_ta
             ("a",), "m", day.isoformat(), day.isoformat()
         )
         assert list(tags) == [{"api_key": "a", "tag": "x"}]
+
+
+@pytest.mark.asyncio
+async def test_unqualified_rollups_keep_the_search_path_but_model_increments_still_target_public() -> None:
+    from litellm.proxy.db.tool_table_bulk_upsert import tool_discovery_rows
+
+    with migrated_database() as url:
+        write_rows(
+            """DO $$
+               DECLARE relation text;
+               BEGIN
+                 EXECUTE 'CREATE SCHEMA ' || quote_ident(current_user);
+                 FOREACH relation IN ARRAY ARRAY['LiteLLM_DailyRequestErrors','LiteLLM_DailyGuardrailMetrics',
+                                                'LiteLLM_ToolTable','LiteLLM_ShadowEvalFunnel']
+                 LOOP
+                   EXECUTE 'CREATE TABLE ' || quote_ident(current_user) || '.' || quote_ident(relation)
+                        || ' (LIKE public.' || quote_ident(relation) || ' INCLUDING ALL)';
+                 END LOOP;
+               END $$""",
+            (),
+            database_url=url,
+        )
+        day: Final = "2026-06-03"
+        async with connected_proxy_database(url) as client:
+            await rows.DailyRequestErrorsRowsRepository(client).add_request_errors(
+                [
+                    {
+                        "date": day,
+                        "api_key": "a",
+                        "team_id": "",
+                        "user_id": "",
+                        "model_group": "",
+                        "status_code": 429,
+                        "failed_requests": 1,
+                    }
+                ]
+            )
+            await rows.ToolRowsRepository(client).record_discoveries(tool_discovery_rows([{"tool_name": "lookup"}]))
+            await rows.ShadowEvalFunnelRowsRepository(client).add_funnel_events("leg", 1, 0, 0, 0, 0)
+            metrics: Final = rows.DailyGuardrailMetricsRowsRepository(client)
+            await metrics.add_counts("old", day, 1, 1, 0, 0)
+            await metrics.add_timed_counts("new", day, 1, 1, 0, 0, 2.0, 1)
+        assert read_rows(
+            """SELECT (SELECT count(*) FROM "LiteLLM_DailyRequestErrors") AS errors,
+                      (SELECT count(*) FROM "LiteLLM_ToolTable") AS tools,
+                      (SELECT count(*) FROM "LiteLLM_ShadowEvalFunnel") AS legs,
+                      (SELECT array_agg(guardrail_id) FROM "LiteLLM_DailyGuardrailMetrics") AS unqualified,
+                      (SELECT array_agg(guardrail_id) FROM public."LiteLLM_DailyGuardrailMetrics") AS qualified""",
+            (),
+            database_url=url,
+        ) == [{"errors": 1, "tools": 1, "legs": 1, "unqualified": ["old"], "qualified": ["new"]}]
+
+
+@pytest.mark.asyncio
+async def test_selected_deployments_keep_their_exact_dimensions_and_daily_totals_include_the_whole_gateway(
+    writer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import model_insights_endpoints as insights
+
+    start: Final = "2026-05-05"
+    end: Final = "2026-05-06"
+    write_rows(
+        """INSERT INTO "LiteLLM_DailyModelUsage" (date,model_group,model,custom_llm_provider,task_type,spend,
+            prompt_tokens,completion_tokens,request_count,successful_requests,failed_requests,updated_at)
+           VALUES ('2026-05-05','g','one','host','chat',2,4,6,3,2,1,NOW()),
+                  ('2026-05-06','g','one','host','chat',4,2,7,2,2,0,NOW()),
+                  ('2026-05-05','g','one','other','chat',1,0,2,1,1,0,NOW()),
+                  ('2026-05-04','g','one','host','chat',12,4,8,4,4,0,NOW())""",
+        (),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        monkeypatch.setattr(insights, "MODEL_INSIGHTS_TOP_MODELS", 1)
+        admin: Final = UserAPIKeyAuth(user_role="proxy_admin")
+        overview: Final = await insights.get_model_insights(admin, start, end, "spend")
+        tasks: Final = await insights.get_model_insight_tasks(admin, start, end, "spend")
+    (top,) = overview.top_models
+    assert (top.provider, top.spend, top.requests, top.prompt_tokens, top.completion_tokens, top.failed_requests) == (
+        "host",
+        6,
+        5,
+        6,
+        13,
+        1,
+    )
+    assert [(r.date, r.provider, r.spend) for r in overview.daily] == [(start, "host", 2), (end, "host", 4)]
+    assert [(r.date, r.spend) for r in overview.daily_totals] == [(start, 3), (end, 4)]
+    (task,) = tasks.tasks
+    assert (task.task_type, task.value, task.provider, task.share) == ("chat", 7, "host", 100)
+
+
+@pytest.mark.asyncio
+async def test_agent_reports_preserve_exact_tag_precedence_wildcards_and_untagged_aggregation(
+    writer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import user_agent_analytics_endpoints as agents
+
+    day: Final = datetime.now(timezone.utc).date().isoformat()
+    token: Final = uuid.uuid4().hex
+    write_rows(
+        "INSERT INTO \"LiteLLM_VerificationToken\" (token,user_id,models) VALUES (%s,'reader','{}')",
+        (token,),
+        database_url=writer,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_DailyTagSpend" (id,api_key,date,tag,api_requests,successful_requests,
+                                              prompt_tokens,completion_tokens,spend,updated_at)
+           SELECT gen_random_uuid()::text,%s,%s,tag,n,n,n,2*n,n/2.0,NOW()
+             FROM (VALUES ('User-Agent:cli_1',2),('User-Agent:cliX1',3),('internal',9)) AS v(tag,n)""",
+        (token, day),
+        database_url=writer,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_DailyUserSpend" (id,api_key,user_id,date,api_requests,successful_requests,updated_at)
+           VALUES (gen_random_uuid()::text,%s,'reader',%s,10,8,NOW())""",
+        (token, day),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        admin: Final = UserAPIKeyAuth(user_role="proxy_admin")
+        tags: Final = ["User-Agent:cli_1"]
+        daily: Final = await agents.get_daily_active_users("CLI_1", None, admin)
+        assert {r.tag for r in daily.results} == {"User-Agent:cli_1", "User-Agent:cliX1"}
+        for read in (agents.get_weekly_active_users, agents.get_monthly_active_users):
+            (period,) = (await read("internal", tags, admin)).results
+            assert (period.tag, period.active_users) == ("User-Agent:cli_1", 1)
+            assert (
+                period.period_start and period.period_end and period.period_start[:10] <= day <= period.period_end[:10]
+            )
+        (summary,) = (await agents.get_tag_summary(day, day, "internal", tags, admin)).results
+        assert (summary.unique_users, summary.total_requests, summary.total_tokens, summary.total_spend) == (
+            1,
+            2,
+            6,
+            1.0,
+        )
+        distinct: Final = await agents.get_distinct_user_agent_tags(admin)
+        assert set(tags) <= {r.tag for r in distinct.results}
+        (plain,) = (await agents.get_per_user_analytics(None, None, 1, 20, admin)).results
+        (filtered,) = (await agents.get_per_user_analytics("cli_1", None, 1, 20, admin)).results
+        (chosen,) = (await agents.get_per_user_analytics("internal", tags, 1, 20, admin)).results
+        assert (plain.user_agent, plain.total_requests, plain.successful_requests) == ("User-Agent:cliX1", 10, 8)
+        assert (filtered.user_agent, filtered.total_requests, filtered.total_tokens) == ("User-Agent:cli_1", 2, 6)
+        assert filtered == chosen
+
+
+@pytest.mark.asyncio
+async def test_audit_filters_apply_to_both_json_images_and_hide_an_author_that_is_a_key(writer: str) -> None:
+    write_rows(
+        """INSERT INTO "LiteLLM_AuditLog"
+               (id, updated_at, changed_by, changed_by_api_key, action, table_name, object_id, before_value, updated_values)
+           SELECT id, stamp::timestamp, actor, key, 'update', kind, 'project', old::jsonb, new::jsonb
+           FROM (VALUES
+               ('a','2026-05-05 01:00','reader','first','mcp','{"team_id":"Abc42"}','{"token":"match"}'),
+               ('b','2026-05-05 01:01','reader','second','mcp','{"token":"match"}','{"team_id":"Ab_42"}'),
+               ('c','2026-05-05 01:01','reader','third','mcp','{"team_id":4242,"token":"match"}',NULL),
+               ('d','2026-05-05 01:00','reader','fourth','mcp',NULL,'{"team_id":"Abc42","token":"other"}'),
+               ('e','2026-05-05 01:02','reader','fifth','mcp','{"team_id":"Abc42","token":"match"}',NULL),
+               ('f','2026-05-05 01:00','reader','sixth','private','{"team_id":"Abc42","token":"match"}',NULL),
+               ('g','2026-05-05 01:01','author','author','mcp','{"team_id":"abc42","token":"match"}',NULL)
+           ) AS v(id,stamp,actor,key,kind,old,new)""",
+        (),
+        database_url=writer,
+    )
+    filters: Final = {
+        "object_team_id": "Ab_42",
+        "object_key_hash": "ma%h",
+        "start_date": "2026-05-05T10:00:00+09:00",
+        "end_date": "2026-05-05T10:01:00+09:00",
+    }
+    visible: Final = ("mcp",)
+    async with connected_proxy_database(writer) as client:
+        audit: Final = rows.AuditLogRowsRepository(client)
+        assert await audit.count_search(filters, None) == 3
+        assert await audit.count_search(filters, visible) == 2
+        (first,) = await audit.search_page(filters, visible, "id", True, 1, 0)
+        (second,) = await audit.search_page(filters, visible, "id", True, 1, 1)
+        assert (first.id, second.id) == ("b", "a")
+        assert not await audit.search_page(filters, visible, "id", True, 1, 2)
+        escaped: Final = {**filters, "object_team_id": r"Ab\_42"}
+        assert [row.id for row in await audit.search_page(escaped, visible, "id", False, 2, 0)] == ["b"]
+        strings: Final = {**filters, "object_team_id": "%"}
+        assert [row.id for row in await audit.search_page(strings, visible, "id", False, 5, 0)] == ["a", "b", "g"]
+        for query in ({"search": "author"}, {"changed_by": "author"}, {"search": "second"}):
+            assert await audit.count_search(query, None) == 1
+            assert await audit.count_search(query, visible) == 0
+            assert not await audit.search_page(query, visible, "updated_at", False, 5, 0)

@@ -1,48 +1,37 @@
+# this file is to test litellm/proxy
+import asyncio
+import contextlib
+import functools
+import logging
 import os
-import traceback
-from litellm._uuid import uuid
+from collections.abc import Callable, Coroutine, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from collections.abc import Callable, Coroutine, Iterator
 from typing import Any, Final
 
 from dotenv import load_dotenv
-from fastapi import Request
-from fastapi.routing import APIRoute
 
-
-import contextlib
-import io
-import logging
-
-# this file is to test litellm/proxy
-
-import asyncio
-import functools
+from litellm._uuid import uuid
 
 load_dotenv()
 
+from unittest.mock import AsyncMock, MagicMock, patch
+
 import pytest
-import litellm
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import Span, StatusCode
 
-from litellm.proxy.proxy_server import (
-    LitellmUserRoles,
-    audio_transcriptions,
-    chat_completion,
-    completion,
-    embeddings,
-    model_list,
-    moderations,
-    user_api_key_auth,
-)
-
-from litellm.proxy.utils import PrismaClient, ProxyLogging, hash_token, update_spend
-
-
-from starlette.datastructures import URL
-
+import litellm
+from litellm._internal_context import set_request_parent_otel_span
+from litellm._logging import verbose_proxy_logger
+from litellm._service_logger import ServiceLogging
+from litellm.caching.caching import DualCache
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel import OpenTelemetryV2Config
+from litellm.integrations.otel.logger import OpenTelemetryV2
+from litellm.integrations.otel.plumbing.providers import build_tracer_provider
+from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
+from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.proxy.management_helpers.audit_logs import (
     _AUDIT_WRITE_RETRY_BUDGET_SECONDS,
     _AUDIT_WRITE_RETRY_DELAYS_SECONDS,
@@ -53,24 +42,17 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     track_audit_task,
 )
-from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
-from litellm._internal_context import set_request_parent_otel_span
-from litellm._logging import verbose_proxy_logger
-from litellm._service_logger import ServiceLogging
-from litellm.caching.caching import DualCache
-from litellm.integrations.custom_logger import CustomLogger
-from litellm.integrations.otel import OpenTelemetryV2Config
-from litellm.integrations.otel.logger import OpenTelemetryV2
-from litellm.integrations.otel.plumbing.providers import build_tracer_provider
-from litellm.proxy.db.native_database import ServiceLoggingEvents
+from litellm.proxy.utils import PrismaClient, ProxyLogging, hash_token
 from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
-from unittest.mock import AsyncMock, MagicMock, patch
 
 proxy_logging_obj = ProxyLogging(user_api_key_cache=DualCache())
 import json
+
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.asyncio

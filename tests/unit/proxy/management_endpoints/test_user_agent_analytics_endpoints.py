@@ -18,6 +18,8 @@ from litellm.proxy.management_endpoints.user_agent_analytics_endpoints import (
     get_per_user_analytics,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _prisma_returning(rows: list[dict[str, object]]) -> SimpleNamespace:
     return SimpleNamespace(db=SimpleNamespace(query_raw=AsyncMock(return_value=rows)))
@@ -33,11 +35,11 @@ async def test_distinct_user_agent_tags_are_read_from_the_raw_query_rows(monkeyp
     assert response == DistinctTagsResponse(
         results=[DistinctTagResponse(tag="User-Agent:curl"), DistinctTagResponse(tag="prod")]
     )
-    assert len(prisma.db.query_raw.await_args.args) == 1
+    prisma.db.query_raw.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
+async def test_daily_active_users_passes_all_selected_tags_together(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prisma: Final = _prisma_returning([{"tag": "User-Agent:curl", "active_users": 3, "date": "2026-08-01"}])
@@ -52,9 +54,7 @@ async def test_daily_active_users_forwards_each_tag_filter_as_a_query_parameter(
     assert response == ActiveUsersAnalyticsResponse(
         results=[TagActiveUsersResponse(tag="User-Agent:curl", active_users=3, date="2026-08-01")]
     )
-    sql_query, *params = prisma.db.query_raw.await_args.args
-    assert params[2:] == ["User-Agent:curl", "prod"]
-    assert "dts.tag = $3 OR dts.tag = $4" in sql_query
+    assert prisma.db.query_raw.await_args.args[3:] == (["User-Agent:curl", "prod"], None)
 
 
 @pytest.mark.asyncio
@@ -113,7 +113,7 @@ async def test_per_user_analytics_pages_users_by_successful_requests_and_binds_t
         page_size=1,
         total_pages=2,
     )
-    assert prisma.db.query_raw.await_args.args[3:] == ("User-Agent: opencode", "User-Agent: curl")
+    assert prisma.db.query_raw.await_args.args[3:] == (["User-Agent: opencode", "User-Agent: curl"], None)
 
 
 @pytest.mark.asyncio

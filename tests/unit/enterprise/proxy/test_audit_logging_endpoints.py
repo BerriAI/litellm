@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from pydantic import BaseModel, ConfigDict
 from litellm_enterprise.proxy.audit_logging_endpoints import router as audit_router
 from litellm_enterprise.types.proxy.audit_logging_endpoints import AuditLogResponse
+from pydantic import BaseModel, ConfigDict
 
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -48,9 +48,7 @@ def mock_prisma_client():
 async def test_get_audit_logs(mock_prisma_client):
     """Test successful retrieval of audit logs with pagination"""
     # Mock the database responses
-    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [
-        AuditLogResponse(**MOCK_AUDIT_LOG)
-    ]
+    mock_prisma_client.db.litellm_auditlog.find_many.return_value = [AuditLogResponse(**MOCK_AUDIT_LOG)]
     mock_prisma_client.db.litellm_auditlog.count.return_value = 1
 
     # Mock the auth dependency
@@ -87,9 +85,7 @@ async def test_get_audit_logs(mock_prisma_client):
 async def test_get_audit_log_by_id(mock_prisma_client):
     """Test successful retrieval of a specific audit log by ID"""
     # Mock the database response
-    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = AuditLogResponse(
-        **MOCK_AUDIT_LOG
-    )
+    mock_prisma_client.db.litellm_auditlog.find_unique.return_value = AuditLogResponse(**MOCK_AUDIT_LOG)
 
     # Mock the auth dependency
     with patch("litellm.proxy.auth.user_api_key_auth.user_api_key_auth") as mock_auth:
@@ -151,28 +147,10 @@ def _list_audit_logs_where(mock_prisma_client: MagicMock, query: str) -> dict[st
     return find_many_where
 
 
-def test_search_matches_any_id_column_alongside_the_other_filters(mock_prisma_client):
+def test_search_and_page_count_use_the_same_combination_of_filters(mock_prisma_client):
     where: Final = _list_audit_logs_where(mock_prisma_client, "search=abc-123&action=create&object_team_id=team-1")
 
-    assert where == {
-        "action": "create",
-        "AND": (
-            {
-                "OR": [
-                    {"before_value": {"path": ["team_id"], "string_contains": "team-1"}},
-                    {"updated_values": {"path": ["team_id"], "string_contains": "team-1"}},
-                ]
-            },
-            {
-                "OR": (
-                    {"id": "abc-123"},
-                    {"changed_by": "abc-123"},
-                    {"object_id": "abc-123"},
-                    {"changed_by_api_key": "abc-123"},
-                )
-            },
-        ),
-    }
+    assert where == {"action": "create", "search": "abc-123", "object_team_id": "team-1"}
 
 
 def test_an_empty_search_leaves_the_where_clause_unchanged(mock_prisma_client):

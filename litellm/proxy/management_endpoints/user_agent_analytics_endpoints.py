@@ -12,18 +12,15 @@ user metrics from tag activity data and return time series for dashboard visuali
 """
 
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.types.llms.base import LiteLLMBaseModel
-
-if TYPE_CHECKING:
-    from litellm.proxy.utils import PrismaClient
-
 from litellm.proxy._types import CommonProxyErrors, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.repositories import rows as database_rows
+from litellm.types.llms.base import LiteLLMBaseModel
 
 # Constants for analytics periods
 MAX_DAYS: Final = 7  # Number of days to show in DAU analytics
@@ -143,36 +140,6 @@ _ACTIVE_USERS_ROWS: Final = TypeAdapter(list[_ActiveUsersRow])
 _TAG_SUMMARY_ROWS: Final = TypeAdapter(list[_TagSummaryRow])
 _PER_USER_ROWS: Final = TypeAdapter(list[_PerUserRow])
 
-_USER_TOTALS: Final = """
-    SELECT
-        vt.user_id,
-        SUM(rollup.successful_requests) AS successful_requests,
-        SUM(rollup.failed_requests) AS failed_requests,
-        SUM(rollup.api_requests) AS total_requests,
-        SUM(rollup.prompt_tokens + rollup.completion_tokens) AS total_tokens,
-        SUM(rollup.spend) AS spend
-    FROM {rollup}
-    JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-    WHERE rollup.date >= $1 AND rollup.date <= $2 AND vt.user_id IS NOT NULL AND vt.user_id <> ''{tag_condition}
-    GROUP BY vt.user_id
-"""
-
-
-def _per_user_tag_condition(tag_filter: str | None, tag_filters: list[str] | None) -> tuple[str | None, list[str]]:
-    if tag_filters:
-        return "(" + " OR ".join(
-            f"rollup.tag = ${index}" for index in range(3, 3 + len(tag_filters))
-        ) + ")", tag_filters
-    if tag_filter:
-        return "strpos(rollup.tag, $3) > 0", [tag_filter]
-    return None, []
-
-
-async def _query_raw(prisma_client: "PrismaClient", sql_query: str, *params: object) -> object:
-    from litellm.proxy.utils import query_raw_rows
-
-    return await query_raw_rows(prisma_client.db, sql_query, *params)
-
 
 @router.get(
     "/tag/distinct",
@@ -201,18 +168,9 @@ async def get_distinct_user_agent_tags(
         )
 
     try:
-        sql_query: Final = f"""
-        SELECT 
-            dts.tag,
-            COUNT(*) as usage_count
-        FROM "LiteLLM_DailyTagSpend" dts
-        WHERE dts.tag LIKE 'User-Agent:%' OR dts.tag NOT LIKE '%:%'
-        GROUP BY dts.tag
-        ORDER BY usage_count DESC
-        LIMIT {MAX_TAGS}
-        """
-
-        db_response: Final = _DISTINCT_TAG_ROWS.validate_python(await _query_raw(prisma_client, sql_query))
+        db_response: Final = _DISTINCT_TAG_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).distinct_user_agent_tags(MAX_TAGS)
+        )
 
         results: Final = [DistinctTagResponse(tag=row.tag) for row in db_response]
 
@@ -274,35 +232,11 @@ async def get_daily_active_users(
         start_dt: Final = end_dt - timedelta(days=MAX_DAYS)
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        # Build SQL query with optional tag filter(s)
-        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params: Final = [start_date, end_date]
-
-        # Handle multiple tag filters (takes precedence over single tag filter)
-        if tag_filters and len(tag_filters) > 0:
-            tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
-                param_index = len(params) + 1
-                tag_conditions.append(f"dts.tag = ${param_index}")
-                params.append(tag)
-            where_clause += f" AND ({' OR '.join(tag_conditions)})"
-        elif tag_filter:
-            where_clause += " AND dts.tag ILIKE $3"
-            params.append(f"%{tag_filter}%")
-
-        sql_query: Final = f"""
-        SELECT 
-            dts.tag,
-            dts.date,
-            COUNT(DISTINCT vt.user_id) as active_users
-        FROM "LiteLLM_DailyTagSpend" dts
-        INNER JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
-        {where_clause}
-        GROUP BY dts.tag, dts.date
-        ORDER BY dts.date DESC, active_users DESC
-        """
-
-        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).daily_active_users(
+                start_date, end_date, tag_filters or (), tag_filter or None
+            )
+        )
 
         results: Final = [
             TagActiveUsersResponse(tag=row.tag, active_users=row.active_users, date=row.date) for row in db_response
@@ -371,52 +305,11 @@ async def get_weekly_active_users(
         start_dt: Final = end_dt - timedelta(days=(MAX_WEEKS * 7 - 1))  # MAX_WEEKS weeks * 7 days - 1
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        # Build SQL query with optional tag filter(s)
-        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params: Final = [start_date, end_date]
-
-        # Handle multiple tag filters (takes precedence over single tag filter)
-        if tag_filters and len(tag_filters) > 0:
-            tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
-                param_index = len(params) + 1
-                tag_conditions.append(f"dts.tag = ${param_index}")
-                params.append(tag)
-            where_clause += f" AND ({' OR '.join(tag_conditions)})"
-        elif tag_filter:
-            where_clause += " AND dts.tag ILIKE $3"
-            params.append(f"%{tag_filter}%")
-
-        # Use window function to group by weeks with clear week numbering
-        sql_query: Final = f"""
-        WITH weekly_data AS (
-            SELECT 
-                dts.tag,
-                dts.date,
-                vt.user_id,
-                -- Calculate week number (0 = Week 1 most recent, 1 = Week 2, etc.)
-                FLOOR((DATE '{end_date}' - dts.date::date) / 7) as week_offset
-            FROM "LiteLLM_DailyTagSpend" dts
-            INNER JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
-            {where_clause}
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).weekly_active_users(
+                start_date, end_date, tag_filters or (), tag_filter or None, MAX_WEEKS
+            )
         )
-        SELECT 
-            tag,
-            COUNT(DISTINCT user_id) as active_users,
-            -- Week identifier with month and day (Week 1 (earliest), Week 2, etc.)
-            'Week ' || ({MAX_WEEKS} - week_offset)::text || ' (' || 
-            TO_CHAR(DATE '{end_date}' - (week_offset * 7 || ' days')::interval - '6 days'::interval, 'Mon DD') || ')' as date,
-            -- Calculate week start and end dates for each week
-            (DATE '{end_date}' - (week_offset * 7 || ' days')::interval - '6 days'::interval)::text as period_start,
-            (DATE '{end_date}' - (week_offset * 7 || ' days')::interval)::text as period_end,
-            week_offset
-        FROM weekly_data
-        WHERE week_offset < {MAX_WEEKS}
-        GROUP BY tag, week_offset
-        ORDER BY week_offset DESC, active_users DESC
-        """
-
-        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
         results: Final = [
             TagActiveUsersResponse(
@@ -492,52 +385,11 @@ async def get_monthly_active_users(
         start_dt: Final = end_dt - timedelta(days=(MAX_MONTHS * 30 - 1))  # MAX_MONTHS months * 30 days - 1
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        # Build SQL query with optional tag filter(s)
-        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2 AND vt.user_id IS NOT NULL"
-        params: Final = [start_date, end_date]
-
-        # Handle multiple tag filters (takes precedence over single tag filter)
-        if tag_filters and len(tag_filters) > 0:
-            tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
-                param_index = len(params) + 1
-                tag_conditions.append(f"dts.tag = ${param_index}")
-                params.append(tag)
-            where_clause += f" AND ({' OR '.join(tag_conditions)})"
-        elif tag_filter:
-            where_clause += " AND dts.tag ILIKE $3"
-            params.append(f"%{tag_filter}%")
-
-        # Use window function to group by months (30-day periods) with clear month numbering
-        sql_query: Final = f"""
-        WITH monthly_data AS (
-            SELECT 
-                dts.tag,
-                dts.date,
-                vt.user_id,
-                -- Calculate month number (0 = Month 1 most recent, 1 = Month 2, etc.)
-                FLOOR((DATE '{end_date}' - dts.date::date) / 30) as month_offset
-            FROM "LiteLLM_DailyTagSpend" dts
-            INNER JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
-            {where_clause}
+        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).monthly_active_users(
+                start_date, end_date, tag_filters or (), tag_filter or None, MAX_MONTHS
+            )
         )
-        SELECT 
-            tag,
-            COUNT(DISTINCT user_id) as active_users,
-            -- Month identifier with month name (Month 1 (earliest), Month 2, etc.)
-            'Month ' || ({MAX_MONTHS} - month_offset)::text || ' (' || 
-            TO_CHAR(DATE '{end_date}' - (month_offset * 30 || ' days')::interval - '29 days'::interval, 'Mon') || ')' as date,
-            -- Calculate month start and end dates for each month
-            (DATE '{end_date}' - (month_offset * 30 || ' days')::interval - '29 days'::interval)::text as period_start,
-            (DATE '{end_date}' - (month_offset * 30 || ' days')::interval)::text as period_end,
-            month_offset
-        FROM monthly_data
-        WHERE month_offset < {MAX_MONTHS}
-        GROUP BY tag, month_offset
-        ORDER BY month_offset DESC, active_users DESC
-        """
-
-        db_response: Final = _ACTIVE_USERS_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
         results: Final = [
             TagActiveUsersResponse(
@@ -603,39 +455,11 @@ async def get_tag_summary(
         datetime.strptime(start_date, "%Y-%m-%d")
         datetime.strptime(end_date, "%Y-%m-%d")
 
-        # Build SQL query with optional tag filter(s)
-        where_clause = "WHERE dts.date >= $1 AND dts.date <= $2"
-        params: Final = [start_date, end_date]
-
-        # Handle multiple tag filters (takes precedence over single tag filter)
-        if tag_filters and len(tag_filters) > 0:
-            tag_conditions: Final[list[str]] = []
-            for i, tag in enumerate(tag_filters):
-                param_index = len(params) + 1
-                tag_conditions.append(f"dts.tag = ${param_index}")
-                params.append(tag)
-            where_clause += f" AND ({' OR '.join(tag_conditions)})"
-        elif tag_filter:
-            where_clause += " AND dts.tag ILIKE $3"
-            params.append(f"%{tag_filter}%")
-
-        sql_query: Final = f"""
-        SELECT 
-            dts.tag,
-            COUNT(DISTINCT vt.user_id) as unique_users,
-            SUM(dts.api_requests) as total_requests,
-            SUM(dts.successful_requests) as successful_requests,
-            SUM(dts.failed_requests) as failed_requests,
-            SUM(dts.prompt_tokens + dts.completion_tokens) as total_tokens,
-            SUM(dts.spend) as total_spend
-        FROM "LiteLLM_DailyTagSpend" dts
-        LEFT JOIN "LiteLLM_VerificationToken" vt ON dts.api_key = vt.token
-        {where_clause}
-        GROUP BY dts.tag
-        ORDER BY total_requests DESC
-        """
-
-        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
+        db_response: Final = _TAG_SUMMARY_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).usage_by_tag(
+                start_date, end_date, tag_filters or (), tag_filter or None
+            )
+        )
 
         results: Final = [
             TagSummaryMetrics(
@@ -719,43 +543,15 @@ async def get_per_user_analytics(
         start_dt: Final = end_dt - timedelta(days=30)
         start_date: Final = start_dt.strftime("%Y-%m-%d")
 
-        tag_condition, tag_params = _per_user_tag_condition(tag_filter, tag_filters)
-        params: Final = [start_date, end_date, *tag_params]
-
-        user_totals: Final = (
-            _USER_TOTALS.format(rollup='"LiteLLM_DailyUserSpend" rollup', tag_condition="")
-            if tag_condition is None
-            else _USER_TOTALS.format(rollup='"LiteLLM_DailyTagSpend" rollup', tag_condition=f" AND {tag_condition}")
+        db_response: Final = _PER_USER_ROWS.validate_python(
+            await database_rows.DailyTagSpendRowsRepository(prisma_client).usage_for_selected_tags(
+                start_date, end_date, tag_filters or (), tag_filter or None
+            )
+            if tag_filters or tag_filter
+            else await database_rows.DailyUserSpendRowsRepository(prisma_client).usage_with_top_agent(
+                start_date, end_date
+            )
         )
-        sql_query: Final = f"""
-        WITH user_totals AS ({user_totals}),
-        top_tag AS (
-            SELECT DISTINCT ON (vt.user_id) vt.user_id, rollup.tag
-            FROM "LiteLLM_DailyTagSpend" rollup
-            JOIN "LiteLLM_VerificationToken" vt ON vt.token = rollup.api_key
-            WHERE rollup.date >= $1 AND rollup.date <= $2 AND {tag_condition or "TRUE"}
-            GROUP BY vt.user_id, rollup.tag
-            ORDER BY
-                vt.user_id,
-                {"" if tag_condition else "(rollup.tag LIKE 'User-Agent:%') DESC,"}
-                SUM(rollup.api_requests) DESC,
-                rollup.tag
-        )
-        SELECT
-            ut.user_id,
-            u.user_email,
-            tt.tag AS user_agent,
-            ut.successful_requests,
-            ut.failed_requests,
-            ut.total_requests,
-            ut.total_tokens,
-            ut.spend
-        FROM user_totals ut
-        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
-        JOIN top_tag tt ON tt.user_id = ut.user_id
-        """
-
-        db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))
 
         user_metrics: Final = [
             PerUserMetrics(

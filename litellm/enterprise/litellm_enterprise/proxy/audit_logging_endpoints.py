@@ -8,6 +8,7 @@ GET - /audit - Get all audit logs
 """
 
 from collections.abc import Mapping
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 from urllib.parse import urlsplit
 
@@ -32,8 +33,6 @@ from litellm.proxy.management.roles.authorize import may, role_route
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN, name_for_role
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import AuditLogRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -140,37 +139,28 @@ def _audit_log_response(audit_log: "prisma_models.LiteLLM_AuditLog") -> AuditLog
     )
 
 
-def _build_json_field_or_condition(json_key: str, value: str) -> dict[str, object]:
-    """
-    Build an OR condition that matches a value inside a JSON column at the
-    given key, checking both before_value and updated_values.
-
-    Uses Prisma's JSON path filtering (PostgreSQL only).
-
-    Example result (team_id="t1"):
-      {"OR": [
-          {"before_value":    {"path": ["team_id"], "string_contains": "t1"}},
-          {"updated_values":  {"path": ["team_id"], "string_contains": "t1"}},
-      ]}
-    """
-    return {
-        "OR": [
-            {"before_value": {"path": [json_key], "string_contains": value}},
-            {"updated_values": {"path": [json_key], "string_contains": value}},
-        ]
-    }
+_AUDIT_SORT_FIELDS: Final = frozenset(
+    (
+        "id",
+        "action",
+        "changed_by",
+        "changed_by_api_key",
+        "object_id",
+        "table_name",
+        "updated_at",
+        "before_value",
+        "updated_values",
+    )
+)
 
 
-def _build_search_condition(search: str, *, by_key: bool) -> dict[str, object]:
-    """Match a row whose id, changed_by, object_id, or changed_by_api_key equals the search value."""
-    return {
-        "OR": (
-            {"id": search},
-            {"changed_by": search},
-            {"object_id": search},
-            *(({"changed_by_api_key": search},) if by_key else ()),
-        )
-    }
+def _audit_time(value: str | None) -> str | None:
+    if not value:
+        return None
+    parsed: Final = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("Audit timestamps require a timezone")
+    return parsed.isoformat()
 
 
 @router.get(
@@ -216,7 +206,7 @@ async def get_audit_logs(
 
     Returns a paginated response of audit logs matching the specified filters.
 
-    Note: object_team_id and object_key_hash use Prisma JSON path filtering,
+    Note: object_team_id and object_key_hash match string values in JSON paths,
     which requires PostgreSQL.
     """
     hidden: Final = _hidden_from(user_api_key_dict)
@@ -233,54 +223,27 @@ async def get_audit_logs(
             detail={"message": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    date_filter: Final[dict[str, str]] = {
-        **({"gte": start_date} if start_date else {}),
-        **({"lte": end_date} if end_date else {}),
+    order: Final = sort_by or "updated_at"
+    if order not in _AUDIT_SORT_FIELDS or sort_order not in ("asc", "desc"):
+        raise ValueError("Invalid audit ordering")
+    filters: Final = {
+        "action": action or None,
+        "object_id": object_id or None,
+        "table_name": table_name or None,
+        "changed_by": changed_by or None,
+        "changed_by_api_key": changed_by_api_key or None,
+        "search": search or None,
+        "start_date": _audit_time(start_date),
+        "end_date": _audit_time(end_date),
+        "object_team_id": object_team_id or None,
+        "object_key_hash": object_key_hash or None,
     }
-
-    # JSON field filters (PostgreSQL only) — each filter is AND'd with the
-    # others, but checks both before_value and updated_values internally (OR).
-    json_field_conditions: Final[list[dict[str, object]]] = [
-        *([_build_json_field_or_condition("team_id", object_team_id)] if object_team_id else []),
-        *([_build_json_field_or_condition("token", object_key_hash)] if object_key_hash else []),
-    ]
-
-    and_conditions: Final[tuple[dict[str, object], ...]] = (
-        *json_field_conditions,
-        *((_build_search_condition(search, by_key=hidden is None),) if search else ()),
-        # bounded-ok: two table names
-        *(({"table_name": {"in": _MCP_TABLES}},) if hidden is not None else ()),
-        # bounded-ok: two values. A key without a user is also the author, so asking for it as an author finds nothing.
-        *({"NOT": {"changed_by_api_key": value}} for value in (search, changed_by) if value and hidden is not None),
+    visible_tables: Final = None if hidden is None else _MCP_TABLES
+    repository: Final = database_rows.AuditLogRowsRepository(prisma_client)
+    audit_logs: Final = await repository.search_page(
+        filters, visible_tables, order, sort_order == "desc", page_size, (page - 1) * page_size
     )
-
-    # Build filter conditions
-    where_conditions: Final[dict[str, object]] = {
-        **({"changed_by": changed_by} if changed_by else {}),
-        **({"changed_by_api_key": changed_by_api_key} if changed_by_api_key else {}),
-        **({"action": action} if action else {}),
-        **({"table_name": table_name} if table_name else {}),
-        **({"object_id": object_id} if object_id else {}),
-        **({"updated_at": date_filter} if start_date or end_date else {}),
-        **({"AND": and_conditions} if and_conditions else {}),
-    }
-
-    order_by: Final[dict[str, str]] = (
-        {sort_by: sort_order} if sort_by and isinstance(sort_by, str) else {"updated_at": sort_order}
-    )
-
-    audit_log_table: Final[TableActions[prisma_models.LiteLLM_AuditLog]] = AuditLogRepository(prisma_client).table
-
-    # Get paginated results
-    audit_logs: Final = await audit_log_table.find_many(
-        where=where_conditions,
-        order=order_by,
-        skip=(page - 1) * page_size,
-        take=page_size,
-    )
-
-    # Get total count for pagination
-    total_count: Final = await audit_log_table.count(where=where_conditions)
+    total_count: Final = await repository.count_search(filters, visible_tables)
     total_pages: Final = -(-total_count // page_size)  # Ceiling division
 
     # Return paginated response

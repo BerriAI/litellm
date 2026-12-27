@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'before_value', r.\"before_value\"::text,\n    'updated_values', r.\"updated_values\"::text\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AuditLog\" AS r\nWHERE (($1::jsonb ->> 'changed_by') IS NULL OR r.changed_by = ($1::jsonb ->> 'changed_by'))\n    AND (($1::jsonb ->> 'changed_by_api_key') IS NULL OR r.changed_by_api_key = ($1::jsonb ->> 'changed_by_api_key'))\n    AND (($1::jsonb ->> 'action') IS NULL OR r.action = ($1::jsonb ->> 'action'))\n    AND (($1::jsonb ->> 'table_name') IS NULL OR r.table_name = ($1::jsonb ->> 'table_name'))\n    AND (($1::jsonb ->> 'object_id') IS NULL OR r.object_id = ($1::jsonb ->> 'object_id'))\n    AND (($1::jsonb ->> 'start_date') IS NULL OR r.updated_at >= (($1::jsonb ->> 'start_date')::timestamptz AT TIME ZONE 'UTC'))\n    AND (($1::jsonb ->> 'end_date') IS NULL OR r.updated_at <= (($1::jsonb ->> 'end_date')::timestamptz AT TIME ZONE 'UTC'))\n    AND (($1::jsonb ->> 'object_team_id') IS NULL OR (jsonb_typeof(r.before_value -> 'team_id') = 'string' AND r.before_value ->> 'team_id' LIKE '%' || ($1::jsonb ->> 'object_team_id') || '%')\n        OR (jsonb_typeof(r.updated_values -> 'team_id') = 'string' AND r.updated_values ->> 'team_id' LIKE '%' || ($1::jsonb ->> 'object_team_id') || '%'))\n    AND (($1::jsonb ->> 'object_key_hash') IS NULL OR (jsonb_typeof(r.before_value -> 'token') = 'string' AND r.before_value ->> 'token' LIKE '%' || ($1::jsonb ->> 'object_key_hash') || '%')\n        OR (jsonb_typeof(r.updated_values -> 'token') = 'string' AND r.updated_values ->> 'token' LIKE '%' || ($1::jsonb ->> 'object_key_hash') || '%'))\n    AND (($1::jsonb ->> 'search') IS NULL\n        OR ($1::jsonb ->> 'search') IN (r.id, r.changed_by, r.object_id)\n        OR ($2::text[] IS NULL AND r.changed_by_api_key = ($1::jsonb ->> 'search')))\n    AND ($2::text[] IS NULL OR (\n        r.table_name = ANY($2)\n        AND r.changed_by_api_key IS DISTINCT FROM ($1::jsonb ->> 'search')\n        AND r.changed_by_api_key IS DISTINCT FROM ($1::jsonb ->> 'changed_by')\n    ))\nORDER BY\n    CASE WHEN $4::bool IS FALSE THEN CASE $3::text\n        WHEN 'id' THEN r.id\n        WHEN 'changed_by' THEN r.changed_by\n        WHEN 'changed_by_api_key' THEN r.changed_by_api_key\n        WHEN 'action' THEN r.action\n        WHEN 'table_name' THEN r.table_name\n        WHEN 'object_id' THEN r.object_id\n    END END ASC,\n    CASE WHEN $4::bool IS FALSE AND $3 = 'updated_at' THEN r.updated_at END ASC,\n    CASE WHEN $4::bool IS FALSE AND $3 = 'before_value' THEN r.before_value END ASC,\n    CASE WHEN $4::bool IS FALSE AND $3 = 'updated_values' THEN r.updated_values END ASC,\n    CASE WHEN $4::bool IS TRUE THEN CASE $3::text\n        WHEN 'id' THEN r.id\n        WHEN 'changed_by' THEN r.changed_by\n        WHEN 'changed_by_api_key' THEN r.changed_by_api_key\n        WHEN 'action' THEN r.action\n        WHEN 'table_name' THEN r.table_name\n        WHEN 'object_id' THEN r.object_id\n    END END DESC,\n    CASE WHEN $4::bool IS TRUE AND $3 = 'updated_at' THEN r.updated_at END DESC,\n    CASE WHEN $4::bool IS TRUE AND $3 = 'before_value' THEN r.before_value END DESC,\n    CASE WHEN $4::bool IS TRUE AND $3 = 'updated_values' THEN r.updated_values END DESC\nLIMIT $5::int OFFSET $6::bigint\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "TextArray",
+        "Text",
+        "Bool",
+        "Int4",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c882eb15b094cfbe51cd068be6d2922485a729606dd08dd33a627a9e4f76a1e6"
+}
