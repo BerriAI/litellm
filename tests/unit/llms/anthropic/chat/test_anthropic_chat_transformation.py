@@ -11440,7 +11440,11 @@ def _transform_message_body(body: dict) -> litellm.ModelResponse:
     )
 
 
-def _resumable_message_body(stop_reason: str, content: list[dict], incomplete_content: list[dict]) -> dict:
+def _resumable_message_body(
+    stop_reason: str,
+    content: Sequence[Mapping[str, object]],
+    incomplete_content: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
     return {
         **ANTHROPIC_DOCS_REFUSAL_MESSAGE,
         "stop_reason": stop_reason,
