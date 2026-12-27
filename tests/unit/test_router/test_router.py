@@ -17233,6 +17233,61 @@ async def test_router_rejected_api_key_is_blamed_on_whoever_sent_the_key_not_on_
     assert bool(await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)) is cooled
 
 
+_OPENAI_ORGANIZATION_REJECTION: Final = (
+    401,
+    {
+        "error": {
+            "message": "OpenAI-Organization header should match organization for API key",
+            "type": "invalid_request_error",
+            "code": "mismatched_organization",
+        }
+    },
+)
+_GEMINI_KEY_REJECTION: Final = (
+    400,
+    {
+        "error": {
+            "code": 400,
+            "message": "API key not valid. Please pass a valid API key.",
+            "status": "INVALID_ARGUMENT",
+            "details": [{"reason": "API_KEY_INVALID"}],
+        }
+    },
+)
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
+@pytest.mark.parametrize(
+    ("model", "host", "header", "rejection"),
+    [
+        pytest.param(
+            "openai/gpt-6.2-sol", "api.openai.com", "OpenAI-Organization", _OPENAI_ORGANIZATION_REJECTION, id="openai"
+        ),
+        pytest.param(
+            "gemini/gemini-4-neon", "generativelanguage.googleapis.com", "x-goog-api-key", _GEMINI_KEY_REJECTION, id="gemini"
+        ),
+    ],
+)
+async def test_router_counts_a_caller_header_the_provider_receives_and_rejects(
+    model: str, host: str, header: str, rejection: tuple[int, Mapping[str, object]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    router: Final = _shared_pair_router({"model": model, "api_key": "configured-key"})
+
+    with respx.mock(assert_all_mocked=True) as mocked:
+        upstream: Final = mocked.route(host=host).mock(
+            side_effect=lambda request: httpx.Response(rejection[0], json={**rejection[1]})
+        )
+        with pytest.raises(litellm.AuthenticationError):
+            await router.acompletion(
+                model="shared-model", messages=[{"role": "user", "content": "hi"}], extra_headers={header: "caller-value"}
+            )
+
+    assert upstream.called
+    assert all(call.request.headers.get(header) == "caller-value" for call in upstream.calls)
+    assert not await router.health().cooldowns.async_get_active_cooldowns(["shared-a", "shared-b"], None)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown")
 async def test_router_image_deployment_rejecting_its_own_key_cools_down_when_the_caller_sends_other_headers(
     monkeypatch: pytest.MonkeyPatch,
