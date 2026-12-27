@@ -1,11 +1,15 @@
 import json
 import uuid
+from pathlib import Path
 from typing import Final
 
-from integration._support.client import Gateway, Scenario
+import pytest
+from integration._support.client import Gateway, Scenario, eventually, string_value
+from integration._support.config_sync import config_sync_peers
 from integration._support.database import read_rows
+from integration._support.process import graceful_stop_seconds
 from integration._support.wire import Reply, Request, wire_server
-from pydantic import BaseModel, ConfigDict, JsonValue
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 _REDACTED: Final = "REDACTED_BY_LITELM"
 
@@ -145,3 +149,24 @@ def test_agent_reads_redact_credentials_filter_by_key_permission_and_keep_the_st
         assert invoked.json()["result"]["parts"] == [{"kind": "text", "text": "authorized"}], invoked.text
         posts: Final = tuple(item for item in wire.drain() if item.method == "POST")
         assert [post.headers["authorization"] for post in posts] == [f"Bearer {secret}"], posts
+
+
+@pytest.mark.timeout(int(4 * graceful_stop_seconds() + 150))
+def test_agent_saves_refresh_the_peer_listing_before_periodic_reload(gateway: Gateway, tmp_path: Path) -> None:
+    name: Final = "sync-" + uuid.uuid4().hex
+    renamed: Final = name + "-edited"
+    with config_sync_peers(gateway, tmp_path) as (writer, peer):
+        created: Final = writer.post("/v1/agents", {"agent_name": name})
+        agent_id: Final = string_value(created["agent_id"])
+
+        def peer_names() -> tuple[str, ...]:
+            response: Final = peer.request("GET", "/v1/agents")
+            response.raise_for_status()
+            agents: Final = TypeAdapter(tuple[_AgentRead, ...]).validate_json(response.content)
+            return tuple(agent.agent_name for agent in agents if agent.agent_id == agent_id)
+
+        eventually(peer_names, lambda names: names == (name,), seconds=20)
+        writer.request("PATCH", f"/v1/agents/{agent_id}", {"agent_name": renamed}).raise_for_status()
+        eventually(peer_names, lambda names: names == (renamed,), seconds=20)
+        writer.request("DELETE", f"/v1/agents/{agent_id}").raise_for_status()
+        eventually(peer_names, lambda names: not names, seconds=20)

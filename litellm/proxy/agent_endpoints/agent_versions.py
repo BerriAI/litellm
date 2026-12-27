@@ -285,7 +285,8 @@ async def save_version(
     Turn change requests on only after every server runs this release: an older one records nothing.
     """
     if not change_requests_enabled():
-        return await write(client)
+        async with announced_when_committed():
+            return await write(client)
 
     async def save(tx: transactions.QueryTransaction) -> T:
 
