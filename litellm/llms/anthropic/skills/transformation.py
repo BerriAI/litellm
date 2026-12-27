@@ -10,6 +10,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.exceptions import AuthenticationError
 from litellm.litellm_core_utils.url_utils import encode_url_path_segment, join_api_base
 from litellm.llms.base_llm.skills.transformation import (
     BaseSkillsAPIConfig,
@@ -51,7 +52,11 @@ class AnthropicSkillsConfig(BaseSkillsAPIConfig):
             allow_workload_identity=True,
         )
         if auth_header is None:
-            raise ValueError("ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is required for Skills API")
+            raise AuthenticationError(
+                message="ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is required for Skills API",
+                llm_provider=self.custom_llm_provider.value,
+                model="",
+            )
 
         merged_beta: Final = merge_anthropic_beta_headers(
             merge_anthropic_beta_headers(headers.get("anthropic-beta"), auth_header.get("anthropic-beta")),
