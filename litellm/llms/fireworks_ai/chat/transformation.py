@@ -72,14 +72,14 @@ _DECODED_JSON: Final = TypeAdapter(object)
 
 _THINK_OPEN: Final = "<think>"
 _THINK_CLOSE: Final = "</think>"
-_THINK_BLOCK: Final = re.compile(f"{_THINK_OPEN}(.*?){_THINK_CLOSE}", re.DOTALL)
-_THINK_BLOCK_OR_UNCLOSED: Final = re.compile(rf"{_THINK_OPEN}(.*?)({_THINK_CLOSE}|\Z)", re.DOTALL)
+_LEADING_THINK_BLOCK: Final = re.compile(rf"(\s*){_THINK_OPEN}(.*?)({_THINK_CLOSE}|\Z)", re.DOTALL)
 
 
 @dataclass(frozen=True, slots=True)
 class _ThinkStreamState:
     inside: bool = False
     held: str = ""
+    answer_started: bool = False
     provider_sends_reasoning: bool = False
 
 
@@ -94,28 +94,41 @@ def _partial_tag_suffix(text: str, tag: str) -> str:
     return next((tag[:size] for size in range(len(tag) - 1, 0, -1) if text.endswith(tag[:size])), "")
 
 
+def _split_leading_think_block(text: str) -> tuple[str, str]:
+    block: Final = _LEADING_THINK_BLOCK.match(text)
+    if block is None:
+        return text, ""
+    return block.group(1) + text[block.end() :], block.group(2)
+
+
+def _partial_leading_open_tag(text: str) -> str:
+    stripped: Final = text.lstrip()
+    return stripped if _THINK_OPEN.startswith(stripped) else ""
+
+
 def _split_think_delta(state: _ThinkStreamState, text: str, is_final: bool) -> _ThinkSplit:
+    if state.answer_started:
+        return _ThinkSplit(content=text, reasoning="", state=state)
     buffered: Final = (_THINK_OPEN if state.inside else "") + state.held + text
-    blocks: Final = tuple(_THINK_BLOCK_OR_UNCLOSED.finditer(buffered))
-    inside: Final = bool(blocks) and not blocks[-1].group(2)
-    held: Final = "" if is_final else _partial_tag_suffix(buffered, _THINK_CLOSE if inside else _THINK_OPEN)
-    ready: Final = buffered.removesuffix(held)
+    block: Final = _LEADING_THINK_BLOCK.match(buffered)
+    inside: Final = block is not None and not block.group(3)
+    partial_tag: Final = _partial_tag_suffix(buffered, _THINK_CLOSE) if inside else _partial_leading_open_tag(buffered)
+    held: Final = "" if is_final else partial_tag
+    content, reasoning = _split_leading_think_block(buffered.removesuffix(held))
+    answer_started: Final = not inside and not held and bool(buffered.strip())
     return _ThinkSplit(
-        content=_THINK_BLOCK_OR_UNCLOSED.sub("", ready),
-        reasoning="".join(block.group(1) for block in _THINK_BLOCK_OR_UNCLOSED.finditer(ready)),
-        state=_ThinkStreamState(inside=inside, held=held),
+        content=content,
+        reasoning=reasoning,
+        state=_ThinkStreamState(inside=inside, held=held, answer_started=answer_started),
     )
 
 
 def _move_think_blocks_to_reasoning(message: Message) -> None:
-    content: Final[object] = message.content
-    if not isinstance(content, str) or getattr(message, "reasoning_content", None):
+    original: Final[object] = message.content
+    if not isinstance(original, str) or getattr(message, "reasoning_content", None):
         return
-    blocks: Final = tuple(_THINK_BLOCK.finditer(content))
-    if not blocks:
-        return
-    message.content = _THINK_BLOCK.sub("", content)
-    reasoning: Final = "".join(block.group(1) for block in blocks)
+    content, reasoning = _split_leading_think_block(original)
+    message.content = content
     if reasoning:
         message.reasoning_content = reasoning
 
@@ -939,7 +952,7 @@ class FireworksAIChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHan
                 reasoning="",
                 state=_ThinkStreamState(provider_sends_reasoning=True),
             )
-            if state.provider_sends_reasoning or (provider_reasoning and not state.inside)
+            if state.provider_sends_reasoning or provider_reasoning
             else _split_think_delta(state, text, is_final=choice.finish_reason is not None)
         )
         self._think_states = MappingProxyType({**self._think_states, choice.index: split.state})

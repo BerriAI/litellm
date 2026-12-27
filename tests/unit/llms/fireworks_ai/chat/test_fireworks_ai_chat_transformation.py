@@ -2623,7 +2623,11 @@ def _message_from_provider(message: dict[str, object]) -> Message:
     [
         ("<think>The user is asking</think>**1,081**", "**1,081**", "The user is asking"),
         ("<think>line 1\nline 2</think>\n\nanswer", "\n\nanswer", "line 1\nline 2"),
-        ("before <think>a</think>middle<think>b</think> after", "before middle after", "ab"),
+        ("\n <think>a</think>b", "\n b", "a"),
+        ("<think>a</think>b<think>c</think>d", "b<think>c</think>d", "a"),
+        ("<think>a</think><think>b</think>c", "<think>b</think>c", "a"),
+        ("<think>a<think>b</think>c</think>d", "c</think>d", "a<think>b"),
+        ("<think>never closed", "", "never closed"),
         ("<think></think>answer", "answer", None),
     ],
 )
@@ -2642,7 +2646,8 @@ def test_transform_response_moves_think_blocks_to_reasoning_content(
         {"content": "  plain answer, 1 < 2\n"},
         {"content": "plain answer", "reasoning_content": "provider reasoning"},
         {"content": "<think>inline</think>answer", "reasoning_content": "provider reasoning"},
-        {"content": "<think>never closed"},
+        {"content": "answer <think>quoted</think> end"},
+        {"content": "answer <think>never closed"},
         {"content": None},
     ],
 )
@@ -2704,9 +2709,17 @@ def _stream_deltas(deltas: list[dict[str, object]], indexes: list[int] | None = 
     [
         (["<think>The user", " is asking", "</think>", "**1,081**"], "**1,081**", "The user is asking"),
         (["<thi", "nk>a", "</thi", "nk>b"], "b", "a"),
-        (list("x<think>a < b</b></think>y<z"), "xy<z", "a < b</b>"),
-        (["<think>a</think>b<think>c</think>d"], "bd", "ac"),
-        (["<<think>a<", "</think>b"], "<b", "a<"),
+        (list("\n <think>a < b</b></think>y<z"), "\n y<z", "a < b</b>"),
+        (["\n", " <think>a", "</think>b"], "\n b", "a"),
+        (["<think>a<", "</think>b"], "b", "a<"),
+        (["answer <think>quoted</think> end"], "answer <think>quoted</think> end", ""),
+        (["answer ", "<think>x</think>"], "answer <think>x</think>", ""),
+        (["<<think>a", "</think>b"], "<<think>a</think>b", ""),
+        (["<think>a</think>b<think>c</think>d"], "b<think>c</think>d", "a"),
+        (["<think>a</think>", "<think>b</think>c"], "<think>b</think>c", "a"),
+        (["<think>a<think>b</think>c</think>d"], "c</think>d", "a<think>b"),
+        (list("<think>a<think>b</think>c</think>d"), "c</think>d", "a<think>b"),
+        (["<think>never", " closed"], "", "never closed"),
         (["1 <", " 2 and <thi", "s>"], "1 < 2 and <this>", ""),
         (["ends with <thi"], "ends with <thi", ""),
         (["<think>cut off</thi"], "", "cut off</thi"),
@@ -2729,6 +2742,16 @@ def test_streaming_keeps_provider_reasoning_and_content_as_sent():
     deltas: Final = [{"reasoning_content": "provider"}, {"content": "<think>inline</think>"}, {"content": "answer"}]
 
     assert _stream_deltas(deltas) == {0: ("<think>inline</think>answer", "provider")}
+
+
+def test_streaming_stops_handling_tags_once_provider_reasoning_arrives_inside_a_think_block():
+    deltas: Final = [
+        {"content": "<think>a"},
+        {"reasoning_content": "p", "content": "b"},
+        {"content": "</think>x<think>y</think>"},
+    ]
+
+    assert _stream_deltas(deltas) == {0: ("b</think>x<think>y</think>", "ap")}
 
 
 def test_streaming_without_tags_leaves_each_delta_unchanged():
