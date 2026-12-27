@@ -4222,6 +4222,8 @@ class LiteLLMCompletionResponsesConfig:
         chat_completion_response: ModelResponse,
         responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
         request_input: str | ResponseInputParam | None = None,
+        *,
+        on_custom_choice: Callable[[Choices], None] | None = None,
     ) -> list[
         ResponseFunctionToolCall
         | ResponseFunctionWebSearch
@@ -4239,11 +4241,11 @@ class LiteLLMCompletionResponsesConfig:
         ``OutputToolSearchCall`` with ``type="tool_search_call"``, followed by
         an ``OutputToolSearchOutput`` listing the tools it loaded.
         """
-        all_chat_completion_tools: Final[list[ChatCompletionMessageToolCall]] = []
+        all_chat_completion_tools: Final[list[tuple[Choices, ChatCompletionMessageToolCall]]] = []
         for choice in chat_completion_response.choices:
             if isinstance(choice, Choices):
                 for tool_call in (*anthropic_server_tool_calls(choice.message), *(choice.message.tool_calls or ())):
-                    all_chat_completion_tools.append(tool_call)
+                    all_chat_completion_tools.append((choice, tool_call))
                     TOOL_CALLS_CACHE.set_cache(
                         key=tool_call.id,
                         value=tool_call,
@@ -4262,7 +4264,7 @@ class LiteLLMCompletionResponsesConfig:
         responses_tools: Final[
             list[ResponseFunctionToolCall | ResponseFunctionWebSearch | CustomToolCallOutputItem | OutputToolSearchCall]
         ] = []
-        for tool in all_chat_completion_tools:
+        for choice, tool in all_chat_completion_tools:
             if tool.type == "function":
                 function_definition = tool.function
                 tool_name = function_definition.name or ""
@@ -4287,6 +4289,8 @@ class LiteLLMCompletionResponsesConfig:
                         status=_tool_call_status(function_definition),
                     )
                     responses_tools.append(custom_item)
+                    if on_custom_choice is not None:
+                        on_custom_choice(choice)
                 else:
                     # Build regular function_call output item
                     restore_name = LiteLLMCompletionResponsesConfig._restore_namespace_tool_name
@@ -4649,7 +4653,7 @@ class LiteLLMCompletionResponsesConfig:
         ] = []
 
         responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
-        reasoning_items: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
+        reasoning_items, reasoning_choice = LiteLLMCompletionResponsesConfig._reasoning_with_source(
             chat_completion_response, choices
         )
         message_items: Final = LiteLLMCompletionResponsesConfig._extract_message_output_items(
@@ -4665,17 +4669,19 @@ class LiteLLMCompletionResponsesConfig:
             for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
         responses_output.extend(message_items if written_order is None else written_order[leading_reasoning:])
+        custom_choices: list[Choices] = []
         responses_output.extend(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
                 chat_completion_response=chat_completion_response,
                 responses_api_request=responses_api_request,
                 request_input=request_input,
+                on_custom_choice=custom_choices.append,
             )
         )
 
-        if any(isinstance(item, CustomToolCallOutputItem) for item in responses_output):
-            for item in responses_output:
-                if isinstance(item, GenericResponseOutputItem) and item.type == "reasoning":
+        if reasoning_choice is not None and any(choice is reasoning_choice for choice in custom_choices):
+            for item in reasoning_items if written_order is None else written_order:
+                if item.type == "reasoning" and item.content and not getattr(item, "summary", None):
                     item.summary = [
                         {"type": "summary_text", "text": part.text}
                         for part in item.content
@@ -4781,6 +4787,12 @@ class LiteLLMCompletionResponsesConfig:
         chat_completion_response: ModelResponse,
         choices: list[Choices],
     ) -> list[GenericResponseOutputItem]:
+        return LiteLLMCompletionResponsesConfig._reasoning_with_source(chat_completion_response, choices)[0]
+
+    @staticmethod
+    def _reasoning_with_source(
+        chat_completion_response: ModelResponse, choices: list[Choices]
+    ) -> tuple[list[GenericResponseOutputItem], Choices | None]:
         for choice in choices:
             if hasattr(choice, "message") and choice.message:
                 message = choice.message
@@ -4813,8 +4825,8 @@ class LiteLLMCompletionResponsesConfig:
                             ],
                             encrypted_content=encrypted_content,
                         )
-                    ]
-        return []
+                    ], choice
+        return [], None
 
     @staticmethod
     def _reasoning_and_text_in_written_order(
