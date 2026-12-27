@@ -11464,7 +11464,7 @@ def test_resumable_response_keeps_the_text_it_stopped_inside(stop_reason: str):
     message: Final = result.choices[0].message
     assert result.choices[0].finish_reason == "length"
     assert message.content == "A finished block and the cut off part"
-    assert message.provider_specific_fields["incomplete_content"] == incomplete
+    assert "the cut off part" not in json.dumps(message.provider_specific_fields)
 
 
 def test_resumable_response_that_stopped_between_blocks_adds_nothing():
@@ -11474,7 +11474,6 @@ def test_resumable_response_that_stopped_between_blocks_adds_nothing():
 
     message: Final = result.choices[0].message
     assert message.content == "A finished block"
-    assert "incomplete_content" not in message.provider_specific_fields
 
 
 def test_resumable_response_does_not_turn_a_cut_off_tool_call_into_a_tool_call():
@@ -11486,7 +11485,7 @@ def test_resumable_response_does_not_turn_a_cut_off_tool_call_into_a_tool_call()
     message: Final = result.choices[0].message
     assert message.content is None
     assert not message.tool_calls
-    assert message.provider_specific_fields["incomplete_content"] == incomplete
+    assert "get_weather" not in json.dumps(message.provider_specific_fields)
 
 
 def test_refusal_stop_details_kept_in_provider_specific_fields():

@@ -3830,10 +3830,6 @@ class AnthropicConfig(AnthropicModelInfo, BaseConfig):
         if input_transformations is not None:
             provider_specific_fields["input_transformations"] = input_transformations
 
-        incomplete_content: Final = completion_response.get("incomplete_content")
-        if incomplete_content:
-            provider_specific_fields["incomplete_content"] = incomplete_content
-
         if web_search_results is not None:
             provider_specific_fields["web_search_results"] = web_search_results
 
