@@ -490,6 +490,7 @@ class FakeUserStore:
     email_checks: list[tuple[str, str]] = field(default_factory=list)
     inserts: list[Mapping[str, object]] = field(default_factory=list)
     lens: dict[str, Mapping[str, bool]] = field(default_factory=dict)
+    deactivate_user: Callable[[str], Mapping[str, object] | None] | None = None
     blocked_lens_owners_answer: Callable[[frozenset[str]], Awaitable[Sequence[str]]] | None = None
 
     def _source(self, writer: bool) -> MutableMapping[str, Mapping[str, object] | Exception]:
@@ -525,6 +526,11 @@ class FakeUserStore:
         if isinstance(row, Exception):
             raise row
         return None if row is None else to_json({"organization_memberships": [], **row}).decode()
+
+    async def deactivate(self, user_id: str) -> str | None:
+        assert self.deactivate_user is not None
+        metadata: Final = self.deactivate_user(user_id)
+        return None if metadata is None else json.dumps(metadata)
 
     async def lens_privacy(self, user_id: str) -> str | None:
         return None if user_id not in self.lens else json.dumps(self.lens[user_id])

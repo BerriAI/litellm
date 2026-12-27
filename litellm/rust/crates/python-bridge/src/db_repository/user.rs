@@ -103,6 +103,17 @@ impl RustUserRepository {
         )
     }
 
+    fn deactivate<'py>(&self, py: Python<'py>, user_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let metadata = repository.deactivate(&user_id).await.map_err(map_error)?;
+                Ok(metadata.map(|value| Box::<str>::from(value.0).into_string()))
+            })?,
+        )
+    }
+
     /// The Lens privacy settings of the user as JSON text, or `None` when no row has that id.
     fn lens_privacy<'py>(&self, py: Python<'py>, user_id: String) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);

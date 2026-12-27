@@ -156,14 +156,14 @@ class _UserTable:
         self.ledger.statements.append("usertable.find_many")
         return [u for u in self.rows.values() if _matches(u.model_dump(), where)]
 
-    def deactivate(self, user_id: str) -> list[dict[str, object]]:
+    def deactivate(self, user_id: str) -> Mapping[str, object] | None:
         self.ledger.statements.append("usertable.deactivate")
         user: Final = self.rows.get(user_id)
         if user is None:
-            return []
+            return None
         metadata: Final = {**(user.model_dump().get("metadata") or {}), "scim_active": False}
         self.rows[user_id] = user.model_copy(update={"metadata": metadata})
-        return [{"metadata": metadata}]
+        return metadata
 
     async def update_many(self, where: Mapping[str, object], data: Mapping[str, Mapping[str, Sequence[str]]]) -> int:
         self.ledger.statements.append("usertable.update_many")
@@ -229,10 +229,6 @@ class _Db:
         self.litellm_deletedverificationtoken = _Rows("deletedverificationtoken", ledger)
         self.litellm_budgettable = _Rows("budgettable", ledger, budgets)
         self.litellm_auditlog = _Rows("auditlog", ledger)
-
-    async def query_raw(self, sql: str, *args: object) -> list[dict[str, object]]:
-        assert """|| '{"scim_active": false}'::jsonb""" in sql
-        return self.litellm_usertable.deactivate(str(args[0]))
 
     @asynccontextmanager
     async def tx(self):

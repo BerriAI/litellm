@@ -240,6 +240,17 @@ pub(super) async fn set_user_role(
     .await?)
 }
 
+pub(super) async fn deactivate(
+    executor: impl PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<RawJson>, Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/deactivate.sql", user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 /// The Lens privacy settings of `user_id`, or `None` when no row has that id.
 pub(super) async fn find_lens_privacy(
     executor: impl PgExecutor<'_>,
@@ -1407,6 +1418,45 @@ mod tests {
             (inserted, user_ids(before.clone()).as_deref(), users),
             (Inserted::Conflict(before), Some(winner), 1)
         );
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::object(serde_json::json!({"department": {"id": 1}, "scim_active": true}), serde_json::json!({"department": {"id": 1}, "scim_active": false}))]
+    #[case::scalar(serde_json::json!("legacy"), serde_json::json!({"scim_active": false}))]
+    #[case::array(serde_json::json!([true]), serde_json::json!({"scim_active": false}))]
+    #[case::null(serde_json::Value::Null, serde_json::json!({"scim_active": false}))]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn deactivation_preserves_the_stored_object_and_returns_the_updated_value(
+        #[case] metadata: serde_json::Value,
+        #[case] expected: serde_json::Value,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        let id = "ldap/ü";
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture inserts are outside the compile-checked query set"
+        )]
+        sqlx::query(r#"INSERT INTO "LiteLLM_UserTable" (user_id, metadata) VALUES ($1, $2)"#)
+            .bind(id)
+            .bind(metadata)
+            .execute(&mut *tx)
+            .await?;
+        let result = super::deactivate(&mut *tx, id)
+            .await?
+            .ok_or("missing user")?;
+        let stored = super::deactivate(&mut *tx, id)
+            .await?
+            .ok_or("missing user")?;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(result.get())?,
+            expected
+        );
+        assert_eq!(result, stored);
+        assert!(super::deactivate(&mut *tx, "missing").await?.is_none());
         Ok(())
     }
 

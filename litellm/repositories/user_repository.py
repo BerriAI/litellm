@@ -41,23 +41,7 @@ class LensUserPrivacy(BaseModel):
     excluded: bool
 
 
-class _PrivacyWriter(Protocol):
-    async def query_raw(self, query: str, *args: object) -> object: ...
-
-
-class _PrivacyClient(Protocol):
-    @property
-    def writer_db(self) -> _PrivacyWriter: ...
-
-
-_DEACTIVATE_SQL: Final = """
-UPDATE "LiteLLM_UserTable"
-SET metadata = CASE WHEN jsonb_typeof(metadata) = 'object' THEN metadata ELSE '{}'::jsonb END
-    || '{"scim_active": false}'::jsonb
-WHERE user_id = $1
-RETURNING metadata
-"""
-_METADATA_ROWS: Final = TypeAdapter(tuple[dict[str, dict[str, object]], ...])
+_USER_METADATA: Final = TypeAdapter(dict[str, JsonValue])
 _SHADOWING_PLACEHOLDERS_SQL: Final = """
 SELECT p.user_id AS placeholder_user_id,
        array_agg(r.user_id ORDER BY r.user_id) AS resolved_user_ids,
@@ -192,16 +176,12 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             await rust_database.required_repository(RustUserRepository).blocked_lens_owners(tuple(user_ids))
         )
 
-    @property
-    def _privacy_writer(self) -> _PrivacyWriter:
-        return require_attributes(self._connected_client(), _PrivacyClient, "writer_db").writer_db
-
     async def deactivate(self, user_id: str) -> Mapping[str, object] | None:
         """Mark the user deactivated in one statement, keeping metadata written since the row was read.
 
         Returns the stored metadata, or None when the user no longer exists."""
-        rows: Final = _METADATA_ROWS.validate_python(await self._privacy_writer.query_raw(_DEACTIVATE_SQL, user_id))
-        return rows[0]["metadata"] if rows else None
+        metadata: Final = await rust_database.required_repository(RustUserRepository).deactivate(user_id)
+        return None if metadata is None else _USER_METADATA.validate_json(metadata)
 
     async def lens_privacy(self, user_id: str) -> LensUserPrivacy | None:
         return rust_database.decode(

@@ -39,7 +39,7 @@ const CREATE_USER: Call = Call {
     operation: Some("insert"),
 };
 
-const LENS_PRIVACY: Call = Call {
+const USER_RAW: Call = Call {
     call_type: "query_raw",
     table: Some("LiteLLM_UserTable"),
     operation: Some("query_raw"),
@@ -242,13 +242,28 @@ impl UserRepository {
             .await
     }
 
+    /// Deactivates the user without overwriting concurrent metadata edits.
+    pub async fn deactivate(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        self.database
+            .run(USER_RAW, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
+                        queries::deactivate(db, user_id).await
+                    })
+            })
+            .await
+    }
+
     /// The Lens privacy settings of `user_id` from the writer, or `None` when no row has that id.
     pub async fn lens_privacy(
         &self,
         user_id: &str,
     ) -> Result<Option<LensPrivacy>, litellm_db::Error> {
         self.database
-            .run(LENS_PRIVACY, || {
+            .run(USER_RAW, || {
                 self.database
                     .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
                         queries::find_lens_privacy(db, user_id).await
@@ -266,7 +281,7 @@ impl UserRepository {
         excluded: Option<bool>,
     ) -> Result<Option<LensPrivacy>, litellm_db::Error> {
         self.database
-            .run(LENS_PRIVACY, || {
+            .run(USER_RAW, || {
                 self.database
                     .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
                         queries::set_lens_privacy(db, user_id, opted_out, excluded).await
@@ -283,7 +298,7 @@ impl UserRepository {
         limit: i64,
     ) -> Result<Vec<String>, litellm_db::Error> {
         self.database
-            .run(LENS_PRIVACY, || {
+            .run(USER_RAW, || {
                 self.database
                     .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
                         queries::find_lens_exclusions(db, cursor, limit).await
@@ -298,7 +313,7 @@ impl UserRepository {
         user_ids: &[String],
     ) -> Result<Vec<String>, litellm_db::Error> {
         self.database
-            .run(LENS_PRIVACY, || {
+            .run(USER_RAW, || {
                 self.database
                     .query(Side::Writer, DefaultSchema::SearchPath, async |db| {
                         queries::find_blocked_lens_owners(db, user_ids).await
