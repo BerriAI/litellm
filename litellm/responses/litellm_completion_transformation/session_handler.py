@@ -224,11 +224,11 @@ def _is_a_silent_model_copy(spend_log: Mapping[str, object]) -> bool:
             return False
 
 
-def _is_a_conversation_turn(spend_log: Mapping[str, object]) -> bool:
+def _is_a_conversation_turn(spend_log: Mapping[str, object], shown_to_the_caller: Container[object] = ()) -> bool:
     return (
         spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES
         and not _is_a_failed_turn(spend_log)
-        and not _is_a_silent_model_copy(spend_log)
+        and (not _is_a_silent_model_copy(spend_log) or spend_log.get("request_id") in shown_to_the_caller)
     )
 
 
@@ -327,8 +327,22 @@ def _with_only_new_output(
     return replayed_turn
 
 
-def _conversation_turns(spend_logs: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
-    turns: Final = tuple(filter(_is_a_conversation_turn, spend_logs))
+def _request_ids_shown_to_the_caller(
+    spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str]
+) -> frozenset[object]:
+    """A response cache hit serves a silent_model copy's answer under that copy's id, so a follow-up can name it."""
+    return frozenset(
+        chain(referenced_request_ids, *(path for path in map(_stored_previous_response_ids, spend_logs) if path))
+    )
+
+
+def _conversation_turns(
+    spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str] = ()
+) -> tuple[Mapping[str, object], ...]:
+    shown_to_the_caller: Final = _request_ids_shown_to_the_caller(spend_logs, referenced_request_ids)
+    turns: Final = tuple(
+        spend_log for spend_log in spend_logs if _is_a_conversation_turn(spend_log, shown_to_the_caller)
+    )
     turn_replaying: Final = _turn_replaying_each_item(turns)
     latest_copy: Final = _latest_read_copy_of_each_item(turns)
     replayed: Final = (
@@ -925,7 +939,8 @@ class ResponsesSessionHandler:
         spend_logs: Final = _conversation_turns(
             await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(
                 previous_response_id, client_response_ids
-            )
+            ),
+            _referenced_request_ids(previous_response_id, client_response_ids),
         )
         return StoredTurns(
             spend_logs=spend_logs,
