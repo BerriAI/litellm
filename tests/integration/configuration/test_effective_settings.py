@@ -1626,6 +1626,11 @@ def _database_owned_by_a_login_role() -> Iterator[tuple[str, str, str]]:
 def _set_connection_limit(admin_url: str, role: str, limit: int) -> None:
     with psycopg.connect(admin_url, autocommit=True) as admin:
         admin.execute(sql.SQL("ALTER ROLE {} CONNECTION LIMIT {}").format(sql.Identifier(role), sql.Literal(limit)))
+        if limit == 0:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND usename = %s",
+                (role,),
+            )
 
 
 def _open_connections(database_url: str, role: str) -> JsonValue:
@@ -1656,14 +1661,8 @@ def test_a_writer_database_out_of_connections_keeps_the_applied_db_environment_v
         monkeypatch.setenv("DATABASE_URL", writer_url)
         _push_schema_with_environment_variables_revision_trigger()
         config: Final = _environment_variables_proxy_config(tmp_path, gateway, alias, config_file_provider)
-        parsed_writer_url: Final = urlsplit(writer_url)
-        writer_url_dropping_idle_connections: Final = urlunsplit(
-            parsed_writer_url._replace(
-                query="&".join(part for part in (parsed_writer_url.query, "max_idle_connection_lifetime=1") if part)
-            )
-        )
         environment: Final = {
-            **_environment_variables_proxy_environment(writer_url_dropping_idle_connections, process_key),
+            **_environment_variables_proxy_environment(writer_url, process_key),
             "DATABASE_URL_READ_REPLICA": replica_url,
         }
         from_process_and_config_file: Final = f"config-file Bearer {process_key}"

@@ -210,6 +210,33 @@ async def test_bulk_key_archives_keep_each_identity_and_json_document(writer: st
 
 
 @pytest.mark.asyncio
+async def test_roster_removal_evicts_the_claim_visible_in_the_same_transaction(writer: str) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.management_helpers.team_roster_sync import _remove_members
+    from litellm.redis.stores.auth_cache import AuthObject
+
+    write_rows(
+        """WITH added AS (
+               INSERT INTO "LiteLLM_VerificationToken" (token,user_id,team_id)
+               VALUES ('roster-local','roster-owner','roster-team')
+               RETURNING token
+           )
+           INSERT INTO "LiteLLM_JWTKeyMapping" (id,token,jwt_claim_name,jwt_claim_value,jwt_issuer)
+           SELECT 'roster-mapping', token, 'sub', 'previous', 'issuer' FROM added""",
+        (),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        async with transactions.transaction(client) as tx:
+            await rows.JwtKeyMappingRowsRepository(tx).change_mapping("roster-mapping", {"jwt_claim_value": "current"})
+            result: Final = await _remove_members(tx, "roster-team", ["roster-owner"], UserAPIKeyAuth(user_id="actor"))
+            assert result.jwt_mapping_cache_keys == (AuthObject.jwt_key_mapping("sub", "current", "issuer").key,)
+    assert not read_rows(
+        """SELECT id FROM "LiteLLM_JWTKeyMapping" WHERE id='roster-mapping'""", (), database_url=writer
+    )
+
+
+@pytest.mark.asyncio
 async def test_deleting_keys_captures_active_and_inactive_claims_before_the_cascade(writer: str) -> None:
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.management_helpers.bulk_user_deletion import _delete_user_keys
