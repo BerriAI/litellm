@@ -18,7 +18,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, float_of, iter_items, require_get
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action
+from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action, latency_columns_are_missing
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.repositories.table_repositories import (
@@ -123,7 +123,64 @@ async def _find_daily_guardrail_metrics(
     prisma_client: "PrismaClient",
     where: "prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput",
 ) -> "Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]":
-    return await _daily_guardrail_metrics_table(prisma_client).find_many(where=where)
+    try:
+        return await _daily_guardrail_metrics_table(prisma_client).find_many(where=where)
+    except Exception as e:
+        if not latency_columns_are_missing(e):
+            raise
+    return await _find_daily_guardrail_counts(prisma_client, where)
+
+
+async def _has_daily_guardrail_metrics(prisma_client: "PrismaClient", guardrail_id: str) -> bool:
+    where: Final[prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput] = {"guardrail_id": guardrail_id}
+    try:
+        return await _daily_guardrail_metrics_table(prisma_client).find_first(where=where) is not None
+    except Exception as e:
+        if not latency_columns_are_missing(e):
+            raise
+    return bool(await _find_daily_guardrail_counts(prisma_client, where, take=1))
+
+
+_COUNTS_ONLY_COLUMNS: Final = (
+    '"guardrail_id", "date", "requests_evaluated", "passed_count", "blocked_count", "flagged_count", '
+    '"created_at", "updated_at"'
+)
+_SQL_COMPARISONS: Final[Mapping[str, str]] = MappingProxyType({"gte": ">=", "lte": "<=", "lt": "<"})
+
+
+def _counts_only_filters(where: Mapping[str, object]) -> tuple[tuple[str, object], ...]:
+    guardrail_id: Final = where.get("guardrail_id")
+    id_set: Final = as_str_mapping(guardrail_id)
+    ids: Final = guardrail_id if id_set is None else id_set.get("in")
+    id_filters: Final[tuple[tuple[str, object], ...]] = (
+        () if ids is None else (('"guardrail_id" = ANY', [ids] if isinstance(ids, str) else ids),)
+    )
+    date_filters: Final = tuple(
+        (f'"date" {_SQL_COMPARISONS[op]} ', bound) for op, bound in (as_str_mapping(where.get("date")) or {}).items()
+    )
+    return (*id_filters, *date_filters)
+
+
+async def _find_daily_guardrail_counts(
+    prisma_client: "PrismaClient",
+    where: "prisma_types.LiteLLM_DailyGuardrailMetricsWhereInput",
+    take: int | None = None,
+) -> "Sequence[prisma_models.LiteLLM_DailyGuardrailMetrics]":
+    """Reads run counts from a database that predates the latency columns, so the average stays empty."""
+    from prisma import models
+
+    filters: Final = _counts_only_filters(where)
+    clauses: Final = " AND ".join(f"{column}(${position})" for position, (column, _) in enumerate(filters, start=1))
+    query: Final = (
+        f'SELECT {_COUNTS_ONLY_COLUMNS} FROM "LiteLLM_DailyGuardrailMetrics"'
+        + (f" WHERE {clauses}" if clauses else "")
+        + (f" LIMIT {take}" if take is not None else "")
+    )
+    rows: Final = await prisma_client.db.query_raw(query, *(value for _, value in filters))
+    return tuple(
+        models.LiteLLM_DailyGuardrailMetrics.model_validate({**row, "total_latency_ms": 0.0, "latency_count": 0})
+        for row in rows
+    )
 
 
 async def _find_daily_policy_metrics(
@@ -671,10 +728,7 @@ async def guardrails_usage_detail(
     start, end = _resolve_usage_window(start_date, end_date)
 
     guardrail: Final = await _defined_guardrail(prisma_client, guardrail_id)
-    if (
-        guardrail is None
-        and await _daily_guardrail_metrics_table(prisma_client).find_first(where={"guardrail_id": guardrail_id}) is None
-    ):
+    if guardrail is None and not await _has_daily_guardrail_metrics(prisma_client, guardrail_id):
         from fastapi import HTTPException
 
         raise HTTPException(status_code=404, detail="Guardrail not found")

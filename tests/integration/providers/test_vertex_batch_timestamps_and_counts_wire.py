@@ -91,6 +91,12 @@ JOBS: Final[dict[str, dict[str, object]]] = {
         start_time="2026-12-09T15:18:23Z",
         completion_stats={"successfulCount": "1", "failedCount": "0", "incompleteCount": "4"},
     ),
+    "9999135957394980868": _vertex_job(
+        "9999135957394980868",
+        "JOB_STATE_RUNNING",
+        start_time="2026-12-09T15:18:23Z",
+        completion_stats={},
+    ),
 }
 
 
@@ -213,6 +219,16 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Rig]:
             None,
             None,
             {"completed": 1, "failed": 0, "total": 5},
+        ),
+        (
+            "9999135957394980868",
+            "in_progress",
+            1796829503,
+            None,
+            None,
+            None,
+            None,
+            None,
         ),
     ],
 )

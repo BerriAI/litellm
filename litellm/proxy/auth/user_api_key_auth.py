@@ -38,6 +38,7 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -1751,12 +1752,11 @@ def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, objec
 
 
 def _websocket_subprotocol_api_key(protocols: str) -> str | None:
-    prefix: Final = "openai-insecure-api-key."
     return next(
         (
-            protocol.removeprefix(prefix)
+            protocol.removeprefix(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
             for protocol in map(str.strip, protocols.split(","))
-            if protocol.startswith(prefix)
+            if protocol.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
         ),
         None,
     )
@@ -3867,6 +3867,7 @@ async def _authorize_authenticated_request_checks(
                 request=request,
                 llm_model_list=llm_model_list,
                 llm_router=llm_router,
+                team_aliases_grant_access=not key_check_required,
             )
 
         store: Final = AgentIdentityStore.from_client(prisma_client) if prisma_client is not None else None
@@ -4420,6 +4421,7 @@ async def enforce_key_and_fallback_model_access(
     request: Request | None,
     llm_model_list: Sequence[object] | None,
     llm_router: litellm.Router | None,
+    team_aliases_grant_access: bool = False,
 ) -> None:
     """
     Key-level model allowlist and client fallbacks (same as standard auth).
@@ -4444,6 +4446,7 @@ async def enforce_key_and_fallback_model_access(
                 llm_model_list=llm_model_list,
                 valid_token=valid_token,
                 llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
 
         fallback_names: Final = tuple(
@@ -4458,6 +4461,7 @@ async def enforce_key_and_fallback_model_access(
                 llm_model_list=llm_model_list,
                 valid_token=valid_token,
                 llm_router=llm_router,
+                team_aliases_grant_access=team_aliases_grant_access,
             )
             await is_valid_fallback_model(
                 model=_name,

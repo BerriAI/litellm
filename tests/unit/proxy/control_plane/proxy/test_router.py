@@ -92,6 +92,7 @@ def test_dashboard_management_reads_require_read_scope_and_forward(path: str) ->
         ("POST", "/v1/access_group"),
         ("PUT", "/v1/access_group/example"),
         ("DELETE", "/v1/access_group/example"),
+        ("POST", "/v1/mcp/server/install"),
     ),
 )
 def test_dashboard_management_writes_require_write_scope_and_forward(method: str, path: str) -> None:
@@ -229,6 +230,73 @@ def test_passthrough_write_accepts_a_200_kilobyte_body() -> None:
 
     assert (reply.status_code, reply.json()) == (200, {"accepted": True})
     assert transport.writes == [("POST", f"{EU}/key/generate", payload)]
+
+
+_SWITCHED_CALLS: Final = (
+    ("GET", "/v1/change_requests"),
+    ("POST", "/v1/change_requests"),
+    ("POST", "/v1/agents/agent-1/rollback"),
+)
+
+
+@pytest.mark.parametrize(("method", "path"), _SWITCHED_CALLS)
+@pytest.mark.parametrize(
+    "settings",
+    (
+        response(200, {"change_requests_own_route_only": False}),
+        # A dataplane from before the switch was reported leaves the field out.
+        response(200, {"values": {}}),
+        # One that has the feature on but would hand a call to a pass-through once it is off reports only this.
+        response(200, {"enable_change_requests": True}),
+        response(200, {"change_requests_own_route_only": "true"}),
+        response(200, ["change_requests_own_route_only"]),
+        response(404, {"change_requests_own_route_only": True}),
+        httpx.ConnectError("down"),
+    ),
+)
+def test_a_change_request_call_is_403_and_never_reaches_a_dataplane_that_does_not_report_the_switch_on(
+    method: str, path: str, settings: httpx.Response | Exception
+) -> None:
+    # While the switch is off the dataplane hands these paths to a customer's pass-through.
+    client, transport, minter = rig({f"{EU}/get/ui_settings": [settings] * 3, f"{EU}{path}": [response(200, {})]})
+
+    result: Final = client.request(
+        method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE)
+    )
+
+    assert result.status_code == 403 and "serves no route" in result.json()["detail"]
+    assert {call[0] for call in transport.calls} == {f"{EU}/get/ui_settings"}
+    assert transport.writes == []
+    trail: Final = client.get("/api/v1/audit?dataplane=eu", headers=minter.headers(role="admin")).json()["items"]
+    assert [(e["path"], e["decision"]) for e in trail] == [(path, "denied")]
+
+
+@pytest.mark.parametrize(("method", "path"), _SWITCHED_CALLS)
+def test_a_change_request_call_is_forwarded_to_a_dataplane_that_reports_the_switch_on(method: str, path: str) -> None:
+    client, transport, minter = rig(
+        {
+            f"{EU}/get/ui_settings": [response(200, {"change_requests_own_route_only": True})],
+            f"{EU}{path}": [response(200, {"items": []})],
+        }
+    )
+
+    result: Final = client.request(
+        method, f"/api/v1/dataplanes/eu/proxy{path}", headers=minter.headers("eu", role=EDITOR_ROLE)
+    )
+
+    assert (result.status_code, result.json()) == (200, {"items": []})
+    assert [call[0] for call in transport.calls] == [f"{EU}/get/ui_settings", f"{EU}{path}"]
+    # The switch can turn off after it was read, and then the dataplane must refuse rather than hand over the path.
+    forwarded_headers: Final = transport.calls[1][2]
+    assert forwarded_headers is not None and forwarded_headers["x-litellm-own-route-only"] == "true"
+
+
+def test_a_route_without_a_switch_is_forwarded_without_the_own_route_only_header() -> None:
+    client, transport, minter = rig({f"{EU}/key/list": [response(200, {"keys": []})]})
+
+    assert client.get("/api/v1/dataplanes/eu/proxy/key/list", headers=minter.headers("eu")).status_code == 200
+    forwarded_headers: Final = transport.calls[0][2]
+    assert forwarded_headers is not None and "x-litellm-own-route-only" not in forwarded_headers
 
 
 def test_denied_paths_are_403_audited_and_never_reach_the_dataplane() -> None:

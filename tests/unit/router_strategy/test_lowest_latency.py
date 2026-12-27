@@ -2092,3 +2092,33 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+@pytest.mark.parametrize("limit", ["rpm", "tpm"])
+@pytest.mark.parametrize("configured_on", ["deployment", "litellm_params", "model_info"])
+@pytest.mark.parametrize("messages", [[{"role": "user", "content": "hi"}], None], ids=["with-tokens", "tokenless"])
+async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_fastest(
+    limit: str, configured_on: str, messages: list[dict[str, str]] | None
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key="group_map",
+        value={"zero-limit": {"latency_normalized": [0.01]}, "no-limit": {"latency_normalized": [5.0]}},
+    )
+    zero_limit: Final[dict[str, dict[str, object]]] = {
+        "deployment": {},
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "zero-limit"},
+    }
+    zero_limit[configured_on][limit] = 0
+    selected: Final = await handler.async_get_available_deployments(
+        model_group="group",
+        healthy_deployments=[
+            {**zero_limit["deployment"], "litellm_params": zero_limit["litellm_params"], "model_info": zero_limit["model_info"]},
+            {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "no-limit"}},
+        ],
+        messages=messages,
+    )
+    assert selected is not None
+    assert selected["model_info"]["id"] == "no-limit"
