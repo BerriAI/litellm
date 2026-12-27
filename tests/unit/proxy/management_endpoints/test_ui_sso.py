@@ -2071,10 +2071,19 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
     assert await cache.async_get_cache(key="emp-idp-1") is None, "auth must not keep serving the role from before"
 
 
+@pytest.mark.parametrize(
+    ("handler_role", "provider_role", "saved_role"),
+    [
+        pytest.param(None, "internal_user", "internal_user", id="handler gives no role, provider demotes"),
+        pytest.param("internal_user", "proxy_admin", "internal_user", id="handler narrows the provider's admin"),
+    ],
+)
 @pytest.mark.asyncio
-async def test_get_user_info_from_db_saves_the_provider_role_for_a_handler_id_account_matched_by_email() -> None:
+async def test_get_user_info_from_db_saves_the_role_for_a_handler_id_account_matched_by_email(
+    handler_role: str | None, provider_role: str, saved_role: str
+) -> None:
     from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, get_user_info_from_db
+    from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
     stored: Final = LiteLLM_UserTable(user_id="emp-idp-1", user_email="p@example.com", user_role="proxy_admin")
 
@@ -2091,11 +2100,10 @@ async def test_get_user_info_from_db_saves_the_provider_role_for_a_handler_id_ac
         patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
         patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
         patch("litellm.proxy.management_endpoints.ui_sso._user_meta_db", return_value=_Users()),
-        patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
     ):
         await get_user_info_from_db(
             result=CustomOpenID(
-                id="idp-1", email="p@example.com", provider="generic", team_ids=[], user_role="internal_user"
+                id="idp-1", email="p@example.com", provider="generic", team_ids=[], user_role=provider_role
             ),
             prisma_client=MagicMock(),
             user_api_key_cache=DualCache(),
@@ -2106,14 +2114,15 @@ async def test_get_user_info_from_db_saves_the_provider_role_for_a_handler_id_ac
                 "user_id": "emp-idp-1",
                 "user_email": "p@example.com",
                 "max_budget": None,
-                "user_role": None,
+                "user_role": handler_role,
                 "budget_duration": None,
             },
             alternate_user_id="idp-1",
         )
 
-    assert [(update["user_id"], update.get("user_role")) for update in saved] == [("emp-idp-1", "internal_user")], (
-        "the provider's ids matched this account by its email, so the provider's demotion is the role to save"
+    assert [(update["user_id"], update.get("user_role")) for update in saved] == [("emp-idp-1", saved_role)], (
+        "the provider's ids matched this account by its email, so the handler's role is saved when it gives one "
+        "and the provider's role otherwise"
     )
 
 
