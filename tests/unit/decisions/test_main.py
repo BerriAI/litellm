@@ -912,6 +912,7 @@ async def test_a_query_price_on_a_litellm_proxy_name_the_cost_map_lacks_bills_pe
 
     assert response._hidden_params["response_cost"] == pytest.approx(0.025)
 
+
 @pytest.mark.asyncio
 async def test_a_deployment_input_price_bills_a_long_prompt_when_the_request_prices_only_output(
     respx_mock: respx.MockRouter,
@@ -946,6 +947,7 @@ async def test_a_deployment_input_price_bills_a_long_prompt_when_the_request_pri
     assert response._hidden_params["response_cost"] == pytest.approx(
         long_input_tokens * 0.00002 + _OUTPUT_TOKENS * 0.0004
     )
+
 
 @pytest.mark.asyncio
 async def test_a_deployment_decisions_rate_bills_a_long_prompt_when_the_request_prices_only_output(
@@ -984,6 +986,7 @@ async def test_a_deployment_decisions_rate_bills_a_long_prompt_when_the_request_
         long_input_tokens * 0.000005 + _OUTPUT_TOKENS * 0.0004
     )
 
+
 @pytest.mark.asyncio
 async def test_a_router_deployment_keeps_its_own_decisions_rate_under_a_request_price(
     respx_mock: respx.MockRouter,
@@ -1007,12 +1010,11 @@ async def test_a_router_deployment_keeps_its_own_decisions_rate_under_a_request_
         model="decisions-rated", **_PROXY_COST_REQUEST, output_cost_per_token=0.0004
     )
 
-    assert response._hidden_params["response_cost"] == pytest.approx(
-        _INPUT_TOKENS * 0.000005 + _OUTPUT_TOKENS * 0.0004
-    )
+    assert response._hidden_params["response_cost"] == pytest.approx(_INPUT_TOKENS * 0.000005 + _OUTPUT_TOKENS * 0.0004)
+
 
 @pytest.mark.asyncio
-async def test_a_litellm_proxy_call_that_sends_only_an_uplift_still_bills_the_served_model(
+async def test_an_uplift_only_litellm_proxy_call_without_a_cost_header_bills_the_served_model(
     respx_mock: respx.MockRouter,
 ) -> None:
     respx_mock.post("https://proxy.example/v1/decisions").respond(json=_UNCACHED_PREDICATE_RESPONSE)
@@ -1105,6 +1107,7 @@ async def test_a_deployment_with_its_own_negative_price_still_answers_decisions(
     response: Final = await router.adecisions(model="credited", **_PROXY_COST_REQUEST)
 
     assert response.answers[0].model_dump() == {"type": "predicate", "name": "is_defect", "probability": 0.9}
+
 
 @pytest.mark.asyncio
 async def test_a_decisions_call_whose_metadata_has_a_key_that_is_not_text_is_answered(
