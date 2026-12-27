@@ -52,3 +52,24 @@ def unwrap_workers_ai_result(payload: object) -> object:
         return _RESPONSE_MAPPING_ADAPTER.validate_python(response_mapping.get("result"))
     except ValidationError:
         return response_mapping
+
+
+def workers_ai_run_api_base(api_base: str | None) -> str:
+    resolved: Final = api_base or get_secret_str("CLOUDFLARE_API_BASE") or workers_ai_default_api_base()
+    if resolved is None:
+        raise ValueError(CLOUDFLARE_MISSING_API_BASE_MESSAGE)
+    return resolved
+
+
+def workers_ai_headers(headers: Mapping[str, str], api_key: str | None) -> dict[str, str]:
+    resolved_key: Final = api_key or get_secret_str("CLOUDFLARE_API_KEY")
+    if not resolved_key:
+        raise ValueError("Missing Cloudflare API Key - set CLOUDFLARE_API_KEY or pass api_key explicitly")
+    caller_headers: Final = {
+        name: value for name, value in headers.items() if name.lower() not in ("authorization", "content-type")
+    }
+    return {
+        **caller_headers,
+        "Authorization": f"Bearer {resolved_key}",
+        "Content-Type": "application/json",
+    }
