@@ -174,12 +174,13 @@ const AddModelForm: React.FC<AddModelFormProps> = ({
     fetchModelAccessGroups();
   }, [accessToken]);
 
-  const { data: plugins } = useQuery({
+  const providerPluginsQuery = {
     queryKey: ["providerPlugins", getGatewayBaseUrl(), userId],
     queryFn: () => getProviderPlugins(accessToken ?? ""),
     enabled: Boolean(accessToken),
     retry: false,
-  });
+  };
+  const { data: plugins } = useQuery(providerPluginsQuery);
   const plugin = plugins?.find((item) => item.provider === selectedProvider);
   const sortedProviderMetadata: ProviderCreateInfo[] = useMemo(() => {
     if (!providerMetadata) {

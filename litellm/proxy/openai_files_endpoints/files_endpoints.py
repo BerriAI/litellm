@@ -110,6 +110,7 @@ from litellm.proxy.openai_files_endpoints.common_utils import (  # noqa: F401  #
     is_base64_encoded_unified_file_id,
     prepare_data_with_credentials,
     provider_upload_model_id,
+    resolved_deployment_model_info,
     router_default_drop_params,
     validate_file_list_limit,
     validate_managed_files_requirement,
@@ -570,6 +571,7 @@ async def route_create_file(
             routed_upload: Final[OpenAIFileObject] = await litellm.acreate_file(
                 **upload_request,
                 custom_llm_provider=credentials["custom_llm_provider"],
+                model_info=resolved_deployment_model_info(llm_router, model),
             )
 
         provider_file_id: Final = routed_upload.id
@@ -919,14 +921,19 @@ async def create_file(
         data["litellm_call_id"] = litellm_call_id
         data["purpose"] = purpose
         data["file"] = uploaded_file_info
+        data["target_model_names"] = (
+            (model_param,)
+            if model_param is not None and target_storage == "default"
+            else tuple(target_model_names_list)
+        )
         hooked_data: Final = await proxy_logging_obj.pre_call_hook(
             user_api_key_dict=user_api_key_dict,
             data=data,
             call_type="acreate_file",
         )
         data = hooked_data if hooked_data is not None else data
-        data.pop("purpose", None)
-        data.pop("file", None)
+        for hook_only_field in ("purpose", "file", "target_model_names"):
+            data.pop(hook_only_field, None)
 
         # /v1/files stores its proxy metadata under litellm_metadata, not metadata
         request_metadata: Final = data.get("metadata") or data.get("litellm_metadata") or EMPTY_MAPPING

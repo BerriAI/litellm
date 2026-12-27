@@ -19,9 +19,10 @@ from litellm.proxy.mcp_server.client_meta import client_meta_for_upstream
 from litellm.proxy.mcp_server.contracts import OperationContext
 from litellm.proxy.mcp_server.mcp_context import get_active_mcp_request_ctx
 from litellm.proxy.mcp_server.scope_challenge import (
+    FORWARDED_TOKEN_METHODS,
     LISTING_METHODS,
     OAuthScopeResponse,
-    is_tool_call_request,
+    request_method,
     scope_response_from_request,
 )
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
@@ -136,8 +137,8 @@ async def record_upstream_tool_authorization(response: httpx2.Response, *, pendi
     if pending is None or not pending.pending or not response.is_success or response.request.method != "POST":
         return
     try:
-        is_tool_call: Final = is_tool_call_request(response.request.content)
+        method: Final = request_method(response.request.content)
     except httpx2.RequestNotRead:
         return
-    if is_tool_call:
+    if method in FORWARDED_TOKEN_METHODS:
         pending.allow()

@@ -3,7 +3,8 @@ import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import islice
+from itertools import accumulate, chain, islice, repeat
+from operator import sub
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
@@ -41,7 +42,7 @@ from litellm.constants import (
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
 )
 from litellm.integrations.otel.runtime import phase_event
-from litellm.litellm_core_utils.core_helpers import as_object_list, has_attributes, require_attributes
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, has_attributes, require_attributes
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
@@ -65,6 +66,7 @@ _FORM_FALLBACK_FIELDS: Final[frozenset[str]] = frozenset(
     {"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"}
 )
 _FORM_FALLBACK_LIST: Final = TypeAdapter(list[object])
+MAX_JSON_NESTING: Final = 1024
 _FORM_ROUTING_NUMBERS: Final[Mapping[str, TypeAdapter[int] | TypeAdapter[float]]] = MappingProxyType(
     {
         "num_retries": TypeAdapter(Annotated[int, Field(ge=0)]),
@@ -416,6 +418,89 @@ def _may_hold_an_integer_orjson_rounds(body: bytes) -> bool:
     return _INTEGER_ABOVE_ORJSON_RANGE in mask or _INTEGER_BELOW_ORJSON_RANGE in mask
 
 
+@dataclass(frozen=True, slots=True)
+class DecodedJson:
+    value: object
+
+
+@dataclass(frozen=True, slots=True)
+class UndecodableJson:
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class JsonNestedTooDeep:
+    reason: str = f"nested deeper than {MAX_JSON_NESTING} levels"
+
+
+NESTED_TOO_DEEP_FOR_THIS_PYTHON: Final = "nested too deep for this Python version to decode"
+
+
+def _is_json_container(value: object) -> bool:
+    return isinstance(value, (dict, list))
+
+
+def _json_members(container: object) -> Collection[object]:
+    mapping: Final = as_str_mapping(container)
+    if mapping is not None:
+        return mapping.values()
+    return as_object_list(container) or ()
+
+
+def _nested_containers(containers: tuple[object, ...]) -> tuple[object, ...]:
+    return tuple(filter(_is_json_container, chain.from_iterable(map(_json_members, containers))))
+
+
+def _nested_deeper_than_limit(value: object) -> bool:
+    outermost: Final = (value,) if _is_json_container(value) else ()
+    levels: Final = accumulate(range(MAX_JSON_NESTING), lambda level, _: _nested_containers(level), initial=outermost)
+    return all(levels)
+
+
+_NESTING_STEP_PLUS_ONE: Final = bytes(2 if byte in b"[{" else 0 for byte in range(256))
+_NOT_A_JSON_BRACKET: Final = bytes(byte for byte in range(256) if byte not in b"[]{}")
+
+
+def _text_nests_deeper_than_limit(text: str) -> bool:
+    """Reads the depth off the brackets outside strings, which costs far less than walking the decoded value."""
+    if text.count("[") + text.count("{") <= MAX_JSON_NESTING:
+        return False
+    outside_strings: Final = "".join(text.replace("\\\\", "").replace('\\"', "").split('"')[::2])
+    steps_plus_one: Final = outside_strings.encode(errors="ignore").translate(
+        _NESTING_STEP_PLUS_ONE, _NOT_A_JSON_BRACKET
+    )
+    return max(accumulate(map(sub, steps_plus_one, repeat(1))), default=0) > MAX_JSON_NESTING
+
+
+def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
+    """``json.loads`` has no depth limit, so JSON nested past ``meteorjson``'s limit would otherwise reach code that
+    walks it recursively, the native bridge included, whose stack overflow kills the worker."""
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
+    except RecursionError:
+        if isinstance(text, str) and not _text_nests_deeper_than_limit(text):
+            return JsonNestedTooDeep(reason=NESTED_TOO_DEEP_FOR_THIS_PYTHON)
+        return JsonNestedTooDeep()
+    except (TypeError, ValueError) as e:
+        return UndecodableJson(str(e))
+    too_deep: Final = (
+        _text_nests_deeper_than_limit(text) if isinstance(text, str) else _nested_deeper_than_limit(decoded)
+    )
+    return JsonNestedTooDeep() if too_deep else DecodedJson(decoded)
+
+
+def _decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
+    """``json.loads`` accepts lone surrogate escapes that no provider or database can encode, so those are refused."""
+    decoded: Final = decode_json_within_nesting_limit(text)
+    if not isinstance(decoded, DecodedJson):
+        return decoded
+    try:
+        json.dumps(decoded.value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as e:
+        return UndecodableJson(str(e))
+    return decoded
+
+
 def _decode_json_object(body: bytes) -> Mapping[str, object]:
     """Only a body that may hold an integer ``meteorjson`` rounds is decoded a second time, by the exact stdlib parser."""
     decoded: Final = _JSON_REQUEST_BODY.validate_python(meteorjson.loads(body))
@@ -442,17 +527,27 @@ class _UnencodableJsonObject:
     pass
 
 
-def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject:
-    """Read the bytes the way Starlette's ``request.json()`` does."""
+def _json_object_reading(value: object) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject:
     try:
-        parsed: Final = _JSON_OBJECT.validate_python(json.loads(body))
-    except (ValueError, RecursionError):
+        parsed: Final = _JSON_OBJECT.validate_python(value)
+    except ValidationError:
         return _NotJsonObject()
     try:
         json.dumps(parsed, ensure_ascii=False).encode("utf-8")
     except UnicodeEncodeError:
         return _UnencodableJsonObject()
     return _ParsedJsonObject(parsed)
+
+
+def _read_json_bytes(body: bytes) -> _ParsedJsonObject | _NotJsonObject | _UnencodableJsonObject | JsonNestedTooDeep:
+    """Read the bytes the way Starlette's ``request.json()`` does."""
+    match decode_json_within_nesting_limit(body):
+        case DecodedJson(value=value):
+            return _json_object_reading(value)
+        case UndecodableJson():
+            return _NotJsonObject()
+        case JsonNestedTooDeep() as too_deep:
+            return too_deep
 
 
 _WITHOUT_JSON_WHITESPACE: Final = str.maketrans("", "", " \t\r\n")
@@ -490,10 +585,10 @@ def _over_repair_limit(body: bytes) -> bool:
     return repair_limit_bytes > 0 and len(body) > repair_limit_bytes
 
 
-def _invalid_json_payload(error: ValueError) -> ProxyException:
-    verbose_proxy_logger.error("Invalid JSON payload received: %s", error)
+def _invalid_json_payload(reason: str) -> ProxyException:
+    verbose_proxy_logger.error("Invalid JSON payload received: %s", reason)
     return ProxyException(
-        message=f"Invalid JSON payload: {error}",
+        message=f"Invalid JSON payload: {reason}",
         type="invalid_request_error",
         param="request_body",
         code=status.HTTP_400_BAD_REQUEST,
@@ -503,7 +598,7 @@ def _invalid_json_payload(error: ValueError) -> ProxyException:
 def _parsed_or_refused(body: bytes, error: ValueError) -> Mapping[str, object]:
     if _over_repair_limit(body):
         if _starts_like_json_object(body):
-            raise _invalid_json_payload(error)
+            raise _invalid_json_payload(str(error))
         return {}
     reading: Final = _read_json_bytes(body)
     match reading:
@@ -512,7 +607,9 @@ def _parsed_or_refused(body: bytes, error: ValueError) -> Mapping[str, object]:
         case _NotJsonObject():
             return {}
         case _UnencodableJsonObject():
-            raise _invalid_json_payload(error)
+            raise _invalid_json_payload(str(error))
+        case JsonNestedTooDeep(reason=reason):
+            raise _invalid_json_payload(reason)
         case _:
             assert_never(reading)
 
@@ -525,15 +622,22 @@ def _is_utf8(body: bytes) -> bool:
     return True
 
 
+def _refuse_json_nested_too_deep(body: bytes) -> None:
+    if isinstance(decode_json_within_nesting_limit(body), JsonNestedTooDeep):
+        raise _invalid_json_payload(JsonNestedTooDeep().reason)
+
+
 def _parse_binary_body(body: bytes) -> dict[str, object]:
     """JSON sent under a binary content type still parses; real binary (protobuf) carries no params -> {}."""
     try:
         return dict(_decode_json_object(body))
     except ValidationError:
-        pass
+        return {}
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
             return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
+    if not _over_repair_limit(body):
+        _refuse_json_nested_too_deep(body)
     return {}
 
 
@@ -605,17 +709,16 @@ def parse_form_metadata(raw_metadata: str) -> object:
     """The JSON body path rejects a lone surrogate escape (``"\\ud800"``) with a
     400 because no provider or database can encode it. ``json.loads`` accepts
     the escape, so the multipart ``metadata`` field gets the same check."""
-    try:
-        parsed: Final = _DECODED_JSON.validate_python(json.loads(raw_metadata))
-        json.dumps(parsed, ensure_ascii=False).encode("utf-8")
-    except (json.JSONDecodeError, UnicodeEncodeError) as e:
-        raise ProxyException(
-            message=f"Invalid form payload: metadata {e}",
-            type="invalid_request_error",
-            param="metadata",
-            code=status.HTTP_400_BAD_REQUEST,
-        ) from e
-    return parsed
+    match _decode_encodable_json_within_nesting_limit(raw_metadata):
+        case DecodedJson(value=parsed):
+            return parsed
+        case UndecodableJson(reason=reason) | JsonNestedTooDeep(reason=reason):
+            raise ProxyException(
+                message=f"Invalid form payload: metadata {reason}",
+                type="invalid_request_error",
+                param="metadata",
+                code=status.HTTP_400_BAD_REQUEST,
+            )
 
 
 def parse_form_fallbacks(raw_fallbacks: str) -> Sequence[object] | str:
@@ -665,6 +768,16 @@ def _reraise_request_size_error(error: Exception) -> None:
 
 
 _FORM_PAYLOAD_FAILURE_SCOPE_KEY: Final = "litellm_form_payload_failure"
+
+
+def _decode_surrogate_repaired_json(body_str: str, primary_error: Exception) -> Mapping[str, object]:
+    match _decode_encodable_json_within_nesting_limit(body_str):
+        case DecodedJson(value=decoded):
+            return _JSON_REQUEST_BODY.validate_python(decoded)
+        case JsonNestedTooDeep(reason=reason):
+            raise _invalid_json_payload(reason)
+        case UndecodableJson():
+            raise _invalid_json_payload(str(primary_error))
 
 
 def _invalid_form_payload(reason: str) -> ProxyException:
@@ -757,10 +870,13 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
                     _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
-                    if not _is_utf8(body) and parses_request_body_like_route():
+                    utf8: Final = _is_utf8(body)
+                    if not utf8 and parses_request_body_like_route():
                         non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
+                    if not utf8:
+                        _refuse_json_nested_too_deep(body)
 
                     # First try the standard json module which is more forgiving
                     # First decode bytes to string if needed
@@ -772,19 +888,7 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                     # This regex finds low surrogates without high surrogates
                     body_str = re.sub(r"(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]", "", body_str)
 
-                    try:
-                        decoded_body: Final = _DECODED_JSON.validate_python(json.loads(body_str))
-                        json.dumps(decoded_body, ensure_ascii=False).encode("utf-8")
-                        parsed_body = dict(_JSON_REQUEST_BODY.validate_python(decoded_body))
-                    except (json.JSONDecodeError, UnicodeEncodeError):
-                        # json.loads accepts lone surrogate escapes that no provider can encode
-                        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
-                        raise ProxyException(
-                            message=f"Invalid JSON payload: {e}",
-                            type="invalid_request_error",
-                            param="request_body",
-                            code=status.HTTP_400_BAD_REQUEST,
-                        )
+                    parsed_body = dict(_decode_surrogate_repaired_json(body_str, e))
 
         # Cache the parsed result
         safe_set_request_parsed_body(request=request, parsed_body=parsed_body)
@@ -843,9 +947,20 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
 _read_request_body: Final = read_request_body
 
 
+_ASSEMBLYAI_UPLOAD_ROUTES: Final[frozenset[str]] = frozenset({"/assemblyai/v2/upload", "/eu.assemblyai/v2/upload"})
+
+
+def is_assemblyai_upload(route: str, content_type: str) -> bool:
+    return (
+        route.rstrip("/") in _ASSEMBLYAI_UPLOAD_ROUTES and _normalize_media_type(content_type) != "multipart/form-data"
+    )
+
+
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith((f"{OPENSEARCH_PASS_THROUGH_ROUTE_PREFIX}/", f"{CURSOR_CLI_PASS_THROUGH_ROUTE_PREFIX}/")):
+        return True
+    if is_assemblyai_upload(route, content_type):
         return True
     media_type: Final = _normalize_media_type(content_type)
     return route.startswith(f"{AZURE_SPEECH_PASS_THROUGH_ROUTE_PREFIX}/") and (
@@ -1245,10 +1360,8 @@ def get_tags_from_request_body(request_body: Mapping[str, object]) -> list[str]:
     # metadata can arrive as a JSON string from multipart/form-data or extra_body;
     # coerce defensively so .get() below never raises AttributeError.
     if isinstance(metadata, str):
-        from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-
-        parsed: Final[object] = _DECODED_JSON.validate_python(safe_json_loads(metadata))
-        metadata = parsed if isinstance(parsed, dict) else {}
+        decoded: Final = decode_json_within_nesting_limit(metadata)
+        metadata = (as_str_mapping(decoded.value) if isinstance(decoded, DecodedJson) else None) or {}
     elif not isinstance(metadata, dict):
         metadata = {}
     tags_in_metadata: Final[object] = metadata.get("tags", [])

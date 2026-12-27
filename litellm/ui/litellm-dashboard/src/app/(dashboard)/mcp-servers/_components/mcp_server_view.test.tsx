@@ -15,9 +15,18 @@ vi.mock(".", () => ({
 }));
 
 vi.mock("./mcp_server_edit", () => ({
-  default: ({ mcpServer, onSuccess }: { mcpServer: MCPServer; onSuccess: (server: MCPServer) => void }) => (
+  default: ({
+    mcpServer,
+    onSuccess,
+    editable,
+  }: {
+    mcpServer: MCPServer;
+    onSuccess: (server: MCPServer) => void;
+    editable?: ReadonlySet<string>;
+  }) => (
     <div>
       edit form
+      <output aria-label="editable groups">{[...(editable ?? [])].join(" ")}</output>
       <button type="button" onClick={() => onSuccess({ ...mcpServer, alias: "renamed" })}>
         save edit
       </button>
@@ -138,6 +147,39 @@ describe("MCPServerView", () => {
   it("hides the Settings tab from non-admins", () => {
     renderView({}, { isProxyAdmin: false });
     expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+  });
+
+  it("offers no Settings tab to someone who may only see servers", () => {
+    renderView({}, { isProxyAdmin: false, permissions: ["mcp.server.read"] });
+    expect(screen.queryByRole("tab", { name: "Settings" })).not.toBeInTheDocument();
+  });
+
+  it("shows the settings read-only to someone who may see a server's configuration", async () => {
+    renderView({}, { isProxyAdmin: false, permissions: ["mcp.server.read", "mcp.server.config.read"] });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+
+    expect(await screen.findByText("MCP Server Settings")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Edit Settings" })).toBeDisabled();
+    expect(screen.queryByText("edit form")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { server: { transport: "stdio" }, groups: "limits metadata" },
+    { server: { auth_type: "aws_sigv4" }, groups: "limits metadata" },
+    { server: { auth_type: "oauth2_token_exchange" }, groups: "limits metadata" },
+    { server: { auth_type: "bearer_token" }, groups: "limits metadata connection" },
+  ])("lets a role edit $groups of a server with $server", async ({ server, groups }) => {
+    const permissions = [
+      ...["mcp.server.read", "mcp.server.limits.update"],
+      ...["mcp.server.metadata.update", "mcp.server.connection.update"],
+    ];
+    renderView(server, { isProxyAdmin: false, permissions });
+
+    await userEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Edit Settings" }));
+
+    expect(await screen.findByRole("status", { name: "editable groups" })).toHaveTextContent(new RegExp(`^${groups}$`));
   });
 
   it("opens the tools viewer on the MCP Tools tab", async () => {
