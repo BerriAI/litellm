@@ -472,5 +472,13 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "api429": {
+    "base_url": "https://gateway.api429.com/v1",
+    "api_key_env": "API429_API_KEY",
+    "api_base_env": "API429_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true
+    }
   }
 }
