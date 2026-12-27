@@ -5929,6 +5929,32 @@
         "a2a": true,
         "generateContent": true
       }
+    },
+    "api429": {
+      "display_name": "API429 (`api429`)",
+      "url": "https://api429.com/en/docs",
+      "endpoints": {
+        "chat_completions": true,
+        "responses": false,
+        "text_completion": false,
+        "embeddings": false,
+        "image_generations": true,
+        "image_edits": true,
+        "audio_transcriptions": false,
+        "audio_speech": true,
+        "rerank": false,
+        "ocr": false,
+        "search": false,
+        "moderations": false,
+        "realtime": false,
+        "video_generations": true,
+        "batches": false,
+        "messages": false,
+        "interactions": false,
+        "systemone": false,
+        "a2a": false,
+        "generateContent": false
+      }
     }
   },
   "endpoints": {

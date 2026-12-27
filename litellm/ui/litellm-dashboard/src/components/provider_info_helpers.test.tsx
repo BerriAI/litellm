@@ -293,6 +293,7 @@ describe("provider_info_helpers", () => {
   describe("provider logo bundled assets", () => {
     it("should map every provider to a bundled logo except the known logoless set, never a raw /ui/assets path", () => {
       const knownLogolessProviders = [
+        Providers.API429,
         Providers.AUTO_ROUTER,
         Providers.Bespoke,
         Providers.Bivia,
