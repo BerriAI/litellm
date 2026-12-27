@@ -3078,7 +3078,7 @@ class CustomStreamWrapper:
                     if response is None:
                         continue
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
@@ -3294,7 +3294,7 @@ class CustomStreamWrapper:
                         continue
 
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
