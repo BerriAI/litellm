@@ -390,6 +390,10 @@ def _without_edge_escapes(span: tuple[int, int], text: str, view: str) -> tuple[
     return start, end
 
 
+def _holds_any(phrases: Sequence[str], text: str) -> bool:
+    return any(phrase in text for phrase in phrases)
+
+
 def _matches_escaped_break_as_written(keyword: str) -> bool:
     """Whether a keyword can match the characters of an escaped line break, which the unescaped view hides."""
     first: Final = keyword[:1]
@@ -1087,7 +1091,7 @@ class ContentFilterGuardrail(CustomGuardrail):
             (span, _without_edge_escapes(span, text, view))
             for span in self._find_pattern_spans_in_view(view, pattern_entry)
         )
-        return [trimmed for span, trimmed in spans if trimmed[0] < trimmed[1] or span[0] == span[1]]
+        return [trimmed if trimmed[0] < trimmed[1] else span for span, trimmed in spans]
 
     def _find_pattern_spans_in_view(self, text: str, pattern_entry: CompiledPatternEntry) -> Sequence[tuple[int, int]]:
         regex: Final[Pattern[str]] = pattern_entry["regex"]
@@ -1749,11 +1753,14 @@ class ContentFilterGuardrail(CustomGuardrail):
             self._handle_conditional_match(matched_phrase, category_name, severity, action, detections)
 
         # Check category keywords
+        keyword_views: Final = tuple(view for view in views if not _holds_any(all_exceptions, view.lower()))
         absent_keywords: Final[frozenset[str]] = (
-            self._category_keywords_absent_from(views[-1]) if len(views) > 1 else frozenset()
+            self._category_keywords_absent_from(views[-1]) if len(keyword_views) > 1 else frozenset()
         )
         category_keyword_match: Final = next(
-            filter(None, (self._check_category_keywords(view, all_exceptions, absent_keywords) for view in views)),
+            filter(
+                None, (self._check_category_keywords(view, all_exceptions, absent_keywords) for view in keyword_views)
+            ),
             None,
         )
         if category_keyword_match:

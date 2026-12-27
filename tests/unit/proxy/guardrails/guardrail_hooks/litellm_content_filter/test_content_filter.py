@@ -2132,3 +2132,42 @@ async def test_keyword_blocked_as_written_wins_over_one_masked_only_after_an_esc
         )
 
     assert exc_info.value.detail["category"] == "harmful_illegal_weapons"
+
+
+@pytest.mark.asyncio
+async def test_blocking_pattern_matching_only_an_escaped_line_break_still_blocks() -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-separator-only",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex",
+                pattern=r"(?<=ID:)\s+(?=\d{3}-\d{2}-\d{4}\b)",
+                name="labelled_id",
+                action=ContentFilterAction.BLOCK,
+            )
+        ],
+    )
+
+    with pytest.raises(HTTPException):
+        await guardrail.apply_guardrail(
+            inputs={"texts": ["ID:\\n123-45-6789"]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+
+@pytest.mark.asyncio
+async def test_prompt_holding_an_exception_phrase_is_not_scanned_for_category_keywords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-exception",
+        categories=[
+            ContentFilterCategoryConfig(category="harm_toxic_abuse", enabled=True, action="BLOCK"),
+            ContentFilterCategoryConfig(category="bias_gender", enabled=True, action="BLOCK"),
+        ],
+    )
+    line: Final = "The quarterly report on gender equality shows steady growth across all regions"
+
+    with_escaped_breaks: Final = await _characters_searched(guardrail, "\\n".join([line] * 40), monkeypatch)
+    as_one_line: Final = await _characters_searched(guardrail, "  ".join([line] * 40), monkeypatch)
+
+    assert with_escaped_breaks <= as_one_line * 1.25
