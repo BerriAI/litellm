@@ -131,8 +131,10 @@ def _page_sql(scope: PerformanceScope, wrapped: bool) -> LiteralString:
     FROM {source.table}
     WHERE date BETWEEN $2 AND $1{where}{group}
     LIMIT $3::int"""
-    if scope != "gateway":
-        return usage
+    return _with_gateway_http_counts(usage) if scope == "gateway" else usage
+
+
+def _with_gateway_http_counts(usage: LiteralString) -> LiteralString:
     # Aggregate independently. A request can invoke several tools or fail before it reaches a model.
     return f"""SELECT usage.*, row_to_json(http) AS gateway_http
     FROM ({usage}) usage CROSS JOIN (
