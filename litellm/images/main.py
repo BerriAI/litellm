@@ -1019,17 +1019,22 @@ def _custom_handler_edit_params(
     return {key: value for key, value in {**kwargs, **requested}.items() if key not in dropped}
 
 
+_ROUTER_OWNED_METADATA_KEYS: Final = ("model_group", "model_group_alias", "deployment", "api_base")
+
+
 def _custom_edit_logging_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
     """Fold the router's ``litellm_metadata`` into the proxy's ``metadata`` for a custom handler edit.
 
     Spend tracking reads ``litellm_metadata`` when both buckets are logged and carries over only the
     ``user_api_key`` keys, which drops the caller IP, user agent and customer budget held in ``metadata``.
+    The router's own fields win, so a caller's ``metadata`` cannot relabel the deployment that served the edit.
     """
     metadata: Final = as_str_mapping(kwargs.get("metadata"))
     litellm_metadata: Final = as_str_mapping(kwargs.get("litellm_metadata"))
     if metadata is None or litellm_metadata is None:
         return kwargs
-    return {"metadata": {**litellm_metadata, **metadata}}
+    routed: Final = {key: litellm_metadata[key] for key in _ROUTER_OWNED_METADATA_KEYS if key in litellm_metadata}
+    return {"metadata": {**litellm_metadata, **metadata, **routed}}
 
 
 @client

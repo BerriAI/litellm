@@ -940,6 +940,7 @@ async def test_custom_handler_image_edit_keeps_caller_metadata_next_to_router_me
             "user_agent": "edit-client/1.0",
             "user_api_end_user_max_budget": 25.0,
             "user_api_key_end_user_id": "customer-1",
+            "model_group": "caller-relabel",
         },
         "litellm_metadata": {"model_group": "client-alias", "deployment": "studio/flare-1"},
         "litellm_logging_obj": logging_obj,
