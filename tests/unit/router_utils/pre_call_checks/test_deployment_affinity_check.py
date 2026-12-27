@@ -1784,7 +1784,12 @@ async def test_a_caller_returns_to_its_pin_in_a_mixed_group_after_one_failover(p
         registered_deployment_ids=lambda model_group, team_id: ("shared", "team"),
         deployments_named=lambda model_name: tuple(deployments.values()) if model_name == "g" else (),
     )
-    metadata: Final = {"user_api_key_hash": "caller-1", "user_api_key_team_id": "team-1", "deployment_model_name": "g"}
+    metadata: Final = {
+        "user_api_key_hash": "caller-1",
+        "user_api_key_team_id": "team-1",
+        "deployment_model_name": "g",
+        "model_group": "g",
+    }
     for served in (pinned, failover):
         await callback.async_pre_call_deployment_hook(
             kwargs={"metadata": metadata, "model_info": deployments[served]["model_info"]}, call_type=None
@@ -1819,3 +1824,31 @@ async def test_a_group_only_affinity_setting_pins_callers_served_by_the_team_dep
 
     assert all(len(ids) == 1 for ids in served.values()), served
     assert {next(iter(ids)) for ids in served.values()} == {"shared", "team"}
+
+
+@pytest.mark.asyncio
+async def test_a_caller_pinned_to_shared_still_gets_a_pin_through_its_teams_public_name():
+    router: Final = litellm.Router(
+        model_list=[
+            _mock_deployment("shared"),
+            *({**MIXED_TEAM_DEPLOYMENT, "model_info": {**MIXED_TEAM_DEPLOYMENT["model_info"], "id": name}} for name in "ab"),
+        ],
+        optional_pre_call_checks=["deployment_affinity"],
+    )
+    callback: Final = next(cb for cb in router.optional_callbacks or () if isinstance(cb, DeploymentAffinityCheck))
+    await callback.pins.set(
+        DeploymentAffinityCheck.get_affinity_cache_key(model_group="g", user_key="caller-1"), {"model_id": "shared"}, 60
+    )
+
+    served: Final = [
+        (
+            await router.acompletion(
+                model="public-g",
+                messages=[{"role": "user", "content": "hi"}],
+                metadata={"user_api_key_hash": "caller-1", "user_api_key_team_id": "team-1"},
+            )
+        )._hidden_params["model_id"]
+        for _ in range(20)
+    ]
+
+    assert served == [served[0]] * 20 and served[0] in ("a", "b")

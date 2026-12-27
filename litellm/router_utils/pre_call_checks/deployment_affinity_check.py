@@ -489,15 +489,21 @@ class DeploymentAffinityCheck(CustomLogger):
     ) -> bool:
         """Whether the caller is already pinned, under the other name of a group mixing shared and
         team-scoped deployments, to a deployment still in that group. A second pin for the deployment a
-        failover reached would otherwise outrank the first one after its deployment recovers."""
+        failover reached would otherwise outrank the first one after its deployment recovers. Only a
+        request for that group's own name reads both pins, so one through a team's public name is left alone."""
         deployment_name: Final = self.get_served_deployment_name(request_kwargs)
-        if self.deployments_named is None or deployment_name is None:
+        metadata_dicts: Final = self._iter_metadata_dicts(request_kwargs)
+        if (
+            self.deployments_named is None
+            or deployment_name is None
+            or self._first_metadata_value(metadata_dicts, "model_group") != deployment_name
+        ):
             return False
         team_ids: Final = frozenset(
             team_id
             for team_id in (
                 self.get_served_team_id(request_kwargs),
-                self._first_metadata_value(self._iter_metadata_dicts(request_kwargs), "user_api_key_team_id"),
+                self._first_metadata_value(metadata_dicts, "user_api_key_team_id"),
             )
             if team_id is not None
         )
