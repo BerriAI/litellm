@@ -1096,6 +1096,56 @@ async def test_a_budget_hold_counts_only_the_outputs_a_reachable_route_returns(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("route", "returned_candidates"),
+    [
+        pytest.param("/v1beta/models/claude-group:generateContent", 1, id="genai-route-the-router-serves"),
+        pytest.param(
+            "/vertex_ai/v1/projects/p/locations/global/publishers/google/models/gemini-3.8-flash:generateContent",
+            3,
+            id="vertex-pass-through",
+        ),
+        pytest.param("/gemini/v1beta/models/gemini-3.8-flash:generateContent", 3, id="gemini-pass-through"),
+    ],
+)
+async def test_a_budget_hold_keeps_every_candidate_a_pass_through_body_asks_for(
+    spend_counter_store: SpendCounterStore, monkeypatch: pytest.MonkeyPatch, route: str, returned_candidates: int
+) -> None:
+    prices: Final = {"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000002}
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "claude-group",
+                "litellm_params": {"model": "anthropic/claude-haiku-5-5", "api_key": "k", **prices},
+            },
+        ],
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    async def reserved(count: int) -> float:
+        result: Final = await reserve_budget_for_request(
+            request_body=_many_outputs_body("claude-group", route, count),
+            route=route,
+            llm_router=router,
+            valid_token=_budgeted_token(),
+            team_object=None,
+            user_object=None,
+            prisma_client=None,
+            user_api_key_cache=UserApiKeyCache(),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=DualCache()),
+        )
+        assert result is not None
+        await reconcile_budget_reservation(result, actual_cost=0.0)
+        return result["reserved_cost"]
+
+    one_output: Final = await reserved(1)
+    one_more_output: Final = await reserved(2) - one_output
+
+    assert await reserved(3) - one_output == pytest.approx((returned_candidates - 1) * one_more_output)
+    assert (one_more_output > 0) is (returned_candidates > 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     ("shape", "aliases", "sent_model", "returned_outputs"),
     [
         pytest.param("chat", {"aliases": {"gpt-4o": "claude-group"}}, "gpt-4o", 1, id="key-alias-to-claude-chat"),

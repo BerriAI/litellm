@@ -397,7 +397,7 @@ async def _with_outputs_a_reachable_route_returns(
     outputs: Final = _asked_outputs(reachable_bodies, route)
     if outputs is None or llm_router is None or not isinstance(model, str):
         return tuple(reachable_bodies)
-    if _gets_a_session_id(request, request_body):
+    if not _router_serves(route) or _gets_a_session_id(request, request_body):
         return tuple(reachable_bodies)
     from litellm.proxy.hooks.parallel_request_limiter_v3 import resolve_returned_outputs
     from litellm.proxy.litellm_pre_call_utils import caller_alias_target
@@ -420,6 +420,11 @@ async def _with_outputs_a_reachable_route_returns(
     ):
         return tuple(reachable_bodies)
     return tuple(_with_one_output(body, outputs) for body in reachable_bodies)
+
+
+def _router_serves(route: str) -> bool:
+    call_types: Final = get_call_types_for_route(route.removeprefix(CLAUDE_CODE_GATEWAY_PREFIX)) or ()
+    return CURSOR_CHAT_COMPLETIONS_ROUTE in route or not _ROUTER_OUTPUT_CALL_TYPES.isdisjoint(call_types)
 
 
 def _gets_a_session_id(request: Request | None, request_body: Mapping[str, object]) -> bool:
@@ -1866,6 +1871,14 @@ _RESPONSES_CREATE_ROUTES: Final = frozenset({"/responses", "/v1/responses", "/op
 _ANTHROPIC_MESSAGES_CALL_TYPES: Final = frozenset({CallTypes.anthropic_messages, CallTypes.aanthropic_messages})
 _COMPLETION_CALL_TYPES: Final = frozenset(
     {CallTypes.acompletion, CallTypes.completion, CallTypes.atext_completion, CallTypes.text_completion}
+)
+_ROUTER_OUTPUT_CALL_TYPES: Final = _COMPLETION_CALL_TYPES | frozenset(
+    {
+        CallTypes.agenerate_content,
+        CallTypes.generate_content,
+        CallTypes.agenerate_content_stream,
+        CallTypes.generate_content_stream,
+    }
 )
 _INFERENCE_CONFIG_MAX_TOKENS: Final = "inferenceConfig.maxTokens"
 _GENERATION_CONFIG_MAX_OUTPUT_TOKENS: Final = "generationConfig.maxOutputTokens"
