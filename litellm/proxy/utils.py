@@ -2250,7 +2250,9 @@ _CALLER_REQUEST_FIELDS_BY_CALL_TYPE: Final[Mapping[str, tuple[str, ...]]] = Mapp
     }
 )
 _GOOGLE_DECISIONS_ROUTE: Final = "/v1beta/decisions"
-_LOG_DB_METRICS_CALL_TYPES: Final = frozenset(("get_data", "insert_data", "update_data", "delete_data"))
+_LOG_DB_METRICS_CALL_TYPES: Final = frozenset(
+    ("get_data", "get_generic_data", "insert_data", "update_data", "delete_data")
+)
 
 
 def _is_text_or_message_prompt(prompt: object) -> bool:
@@ -5308,10 +5310,11 @@ class ProxyLogging:
             )
         )
 
-        logged_by_decorator: Final = call_type in _LOG_DB_METRICS_CALL_TYPES and is_exception_related_to_db(
-            original_exception
+        reported_by_query: Final = call_type in _LOG_DB_METRICS_CALL_TYPES and (
+            isinstance(original_exception, database_transactions.QueryFailure)
+            or is_exception_related_to_db(original_exception)
         )
-        if hasattr(self, "service_logging_obj") and not logged_by_decorator:
+        if hasattr(self, "service_logging_obj") and not reported_by_query:
             await self.service_logging_obj.async_service_failure_hook(
                 service=ServiceTypes.DB,
                 duration=duration,

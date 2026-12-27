@@ -20,6 +20,7 @@ from litellm._service_logger import ServiceTypes
 from litellm.litellm_core_utils import litellm_logging
 from litellm.proxy._types import AlertType, CallInfo, Litellm_EntityType
 from litellm.proxy.utils import ProxyLogging
+from litellm.repositories.transactions import QueryFailure
 
 
 # ---------------------------------------------------------------------------
@@ -292,16 +293,17 @@ async def test_failure_handler_logs_db_error_and_calls_service_logging(proxy_log
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("call_type", ["get_data", "insert_data", "update_data", "delete_data"])
-async def test_failure_handler_alerts_but_leaves_prisma_error_event_to_log_db_metrics(
-    proxy_logging, monkeypatch, call_type
-):
+@pytest.mark.parametrize("call_type", ("get_data", "get_generic_data", "insert_data", "update_data", "delete_data"))
+@pytest.mark.parametrize("error_type", (PrismaError, QueryFailure))
+async def test_failure_handler_alerts_without_reporting_an_observed_query_twice(
+    proxy_logging: ProxyLogging, monkeypatch: pytest.MonkeyPatch, call_type: str, error_type: type[Exception]
+) -> None:
     proxy_logging.alert_types = [AlertType.db_exceptions]
     proxy_logging.alerting_handler = AsyncMock()
     proxy_logging.service_logging_obj = MagicMock(async_service_failure_hook=AsyncMock())
     monkeypatch.setattr(litellm_logging, "capture_exception", None)
     await proxy_logging.failure_handler(
-        original_exception=PrismaError("connection reset"), duration=1.0, call_type=call_type
+        original_exception=error_type("connection reset"), duration=1.0, call_type=call_type
     )
     snapshot = {
         "alerting_handler_scheduled": proxy_logging.alerting_handler.called,

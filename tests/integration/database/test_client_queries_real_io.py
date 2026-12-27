@@ -423,3 +423,37 @@ async def test_repeating_a_secret_manager_delete_emits_one_audit_row_per_removed
             ).format(sql.Identifier(schema)),
             (prior, actor),
         ).fetchall() == [("cyberark", "deleted", True, True), ("hashicorp_vault", "deleted", True, True)]
+
+
+@pytest.mark.asyncio
+async def test_failed_user_read_emits_one_database_event_and_an_alert_then_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg import sql
+
+    from tests.integration._support.prisma_clients import recorded_database_events
+
+    alerted: Final = asyncio.Event()
+    user_id: Final = uuid.uuid4().hex
+
+    async def capture_alert(**_fields: object) -> None:
+        alerted.set()
+
+    with private_schema() as (connection, schema, url):
+        async with connected_proxy_database(url) as client:
+            with recorded_database_events() as events:
+                monkeypatch.setattr(client.proxy_logging_obj, "service_logging_obj", events)
+                monkeypatch.setattr(client.proxy_logging_obj, "alerting_handler", capture_alert)
+                with pytest.raises(QueryFailure):
+                    await client.get_generic_data("user_id", user_id, "users")
+                await asyncio.wait_for(alerted.wait(), timeout=5)
+                assert events.async_service_failure_hook.await_count == 1
+                assert events.spans("find_first", failed=True) == ("postgres.select LiteLLM_UserTable",)
+                connection.execute(
+                    sql.SQL(
+                        'CREATE TABLE {}."LiteLLM_UserTable" (LIKE public."LiteLLM_UserTable" INCLUDING ALL)'
+                    ).format(sql.Identifier(schema))
+                )
+                assert await client.get_generic_data("user_id", user_id, "users") is None
+                assert events.spans("find_first") == ("postgres.select LiteLLM_UserTable",)
+                assert events.async_service_failure_hook.await_count == 1
