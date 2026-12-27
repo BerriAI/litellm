@@ -425,18 +425,6 @@
       "env_vars": []
     },
     {
-      "name": "twilio",
-      "title": "Twilio",
-      "description": "Send SMS, make calls, and manage communication via Twilio. Add your credentials as the last argument, as ACCOUNT_SID/API_KEY:API_SECRET",
-      "icon_url": "/ui/assets/logos/twilio.svg",
-      "category": "Communication",
-      "registry_url": null,
-      "transport": "stdio",
-      "command": "npx",
-      "args": ["-y", "@twilio-alpha/mcp"],
-      "env_vars": []
-    },
-    {
       "name": "supabase",
       "title": "Supabase",
       "description": "Manage Supabase projects, databases, and storage",
