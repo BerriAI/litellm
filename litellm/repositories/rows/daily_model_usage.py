@@ -1,10 +1,7 @@
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustDailyModelUsageRepository
-
-if TYPE_CHECKING:
-    pass
 
 
 class DailyModelUsageRowsRepository:

@@ -6,6 +6,7 @@ from typing import Final
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.repositories.rust_database import utc
 
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 
@@ -89,16 +90,20 @@ _DEFAULTS: Final[Mapping[str, object]] = MappingProxyType(
 )
 
 
-def _fields(row: Mapping[str, object]) -> Mapping[str, object]:
+def _fields(row: Mapping[str, object], *, prisma_timestamps: bool) -> Mapping[str, object]:
     if not frozenset(row).issubset(_COLUMNS):
         raise RejectedSpendLogRow("Spend log insert requires matching known columns")
-    return {key: _json_value(key, value) for key, value in row.items()}
+    return {
+        key: _json_value(key, utc(value) if prisma_timestamps and isinstance(value, datetime) else value)
+        for key, value in row.items()
+    }
 
 
 def encode_cost_update(row: Mapping[str, object]) -> str:
     fields: Final = {field: value for field, value in row.items() if field != "request_id"}
     return safe_dumps(
-        {"updated_at": datetime.now(timezone.utc).isoformat(), **_fields(fields)}, non_finite_as_null=True
+        {"updated_at": datetime.now(timezone.utc).isoformat(), **_fields(fields, prisma_timestamps=True)},
+        non_finite_as_null=True,
     )
 
 
@@ -110,6 +115,9 @@ def encode_spend_logs(rows: Sequence[Mapping[str, object]], *, legacy: bool = Fa
         raise RejectedSpendLogRow("Spend log insert requires matching known columns")
     now: Final = datetime.now(timezone.utc).isoformat()
     return safe_dumps(
-        tuple({"created_at": now, "updated_at": now, **_fields({**_DEFAULTS, **row})} for row in rows),
+        tuple(
+            {"created_at": now, "updated_at": now, **_fields({**_DEFAULTS, **row}, prisma_timestamps=legacy)}
+            for row in rows
+        ),
         non_finite_as_null=True,
     )

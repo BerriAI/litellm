@@ -27,6 +27,7 @@ from litellm.proxy.db.destructive_migrations import WIDE_TEAM_SPEND_KEY_COLUMNS,
 from litellm.proxy.spend_tracking.baseline_accounting import BaselineObservation
 from litellm.proxy.spend_tracking.savings import BaselineCostSnapshot
 from litellm.repositories import transactions
+from litellm.repositories.spend_logs_repository import SpendLogsRepository
 from litellm.types.utils import Usage
 from tests.integration._support.prisma_clients import connected_prisma, connected_proxy_database
 
@@ -640,3 +641,31 @@ async def test_guardrail_increments_preserve_unknown_historical_cost(db: Prisma)
         'SELECT units, cost, untracked_units FROM "LiteLLM_DailyGuardrailUsageUnits" WHERE guardrail_id = $1', guardrail
     )
     assert stored == {"units": 7, "cost": None, "untracked_units": 3}
+
+
+async def test_sparse_legacy_spend_batch_matches_prisma_on_insert_and_replay(db: Prisma) -> None:
+    at: Final = datetime(2026, 1, 4, 0, 0, 0, 123789, tzinfo=timezone(timedelta(hours=7)))
+    common: Final = {"call_type": "completion", "startTime": at, "endTime": at + timedelta(seconds=1)}
+    sparse: Final = {**common, "request_id": uuid.uuid4().hex}
+    explicit: Final = {
+        **common,
+        "request_id": uuid.uuid4().hex,
+        "model_id": None,
+        "spend": 1.25,
+        "metadata": json.dumps({"count": 0}),
+        "request_tags": json.dumps(["priority"]),
+    }
+    native: Final = ({**sparse, "request_id": uuid.uuid4().hex}, {**explicit, "request_id": uuid.uuid4().hex})
+    logs: Final = SpendLogsRepository(db)
+    for expected in (2, 0):
+        assert await db.litellm_spendlogs.create_many(data=[sparse, explicit], skip_duplicates=True) == expected
+        assert await logs.insert_with_deliveries(native) == expected
+    for original, inserted in zip((sparse, explicit), native, strict=True):
+        rows: Final = await db.query_raw(
+            """SELECT to_jsonb(l) - 'request_id' - 'created_at' - 'updated_at' AS stored
+               FROM "LiteLLM_SpendLogs" l WHERE request_id IN ($1, $2)""",
+            original["request_id"],
+            inserted["request_id"],
+        )
+        assert len(rows) == 2
+        assert rows[0]["stored"] == rows[1]["stored"]
