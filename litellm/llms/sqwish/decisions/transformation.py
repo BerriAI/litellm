@@ -21,6 +21,9 @@ from litellm.types.decisions import (
 _TEXT_ONLY_MODEL: Final = "kettei-core"
 _MAX_IMAGES: Final = 8
 _MAX_IMAGE_BYTES: Final = 20 * 1024 * 1024
+# Sqwish takes up to 48 MiB of JSON, and base64 makes 32 MiB of images about 43 MiB. Remote images are fetched
+# against this budget, so a caller's URLs cannot make the proxy buffer more.
+_MAX_TOTAL_IMAGE_BYTES: Final = 32 * 1024 * 1024
 _IMAGE_MEDIA_TYPES: Final = frozenset({"image/png", "image/jpeg", "image/jpg", "image/webp"})
 _URL_SAFE_TO_STANDARD_BASE64: Final = str.maketrans("-_", "+/")
 
@@ -85,6 +88,7 @@ class SqwishDecisionsConfig(BaseDecisionsConfig):
     api_base_env = ("SQWISH_API_BASE", "SQWISH_BASE_URL")
     max_images = _MAX_IMAGES
     max_image_bytes = _MAX_IMAGE_BYTES
+    max_total_image_bytes = _MAX_TOTAL_IMAGE_BYTES
     image_media_types = _IMAGE_MEDIA_TYPES
     inlines_remote_images = True
 
