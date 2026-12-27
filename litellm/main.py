@@ -2161,7 +2161,7 @@ _PROVIDERS_LOGGING_FAILED_CALLS: Final = frozenset(
     {"deepseek", "together_ai", "heroku", "ragflow", "scaledown", "xai", "fireworks_ai", "gigachat", "databricks"}
 )
 _PROVIDERS_LOGGING_RESPONSES: Final = frozenset(
-    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "fal_ai", "openrouter"}
+    {"cometapi", "minimax", "hosted_vllm", "nadir", "edenai", "deapi", "fal_ai", "openrouter"}
 )
 
 
@@ -4752,6 +4752,7 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "minimax": _complete_with_provider_config,
             "hosted_vllm": _complete_with_provider_config,
             "edenai": _complete_with_provider_config,
+            "deapi": _complete_with_provider_config,
             "fal_ai": _complete_with_provider_config,
         }
     ),
@@ -6532,7 +6533,7 @@ def embedding(
                 litellm_params=litellm_params_dict,
                 headers=headers or {},
             )
-        elif custom_llm_provider == "edenai":
+        elif custom_llm_provider in ("edenai", "deapi"):
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -8495,7 +8496,10 @@ def speech(
         custom_llm_provider=custom_llm_provider,
     )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
-    if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
+    if (
+        custom_llm_provider in ("edenai", "deapi", "dashscope", "replicate")
+        and text_to_speech_provider_config is not None
+    ):
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
         response = base_llm_http_handler.text_to_speech_handler(
             model=model,
