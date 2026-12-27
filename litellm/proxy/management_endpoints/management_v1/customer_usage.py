@@ -1,4 +1,4 @@
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import replace
 from enum import Enum
 from functools import partial
@@ -57,31 +57,37 @@ def get_customer_usage_prisma() -> PrismaClient:
     return prisma_client
 
 
-def metadata_table(
-    prisma_client: PrismaClient, entity: CustomerEntity
-) -> Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]]:
+async def _alias_rows(
+    client: PrismaClient, entity: CustomerEntity, identifiers: Sequence[str]
+) -> Sequence[PrismaRecord]:
     if entity is CustomerEntity.ORGANIZATION:
-        return database_rows.CustomerOrganizationRowsRepository(prisma_client).records_by_customer_org_id_in
+        return await fetch_in_chunks(
+            identifiers, database_rows.CustomerOrganizationRowsRepository(client).records_by_customer_org_id_in
+        )
     if entity is CustomerEntity.TEAM:
-        return database_rows.CustomerTeamRowsRepository(prisma_client).records_by_customer_team_id_in
-    return database_rows.CustomerMemberRowsRepository(prisma_client).records_by_customer_member_id_in
+        return await fetch_in_chunks(
+            identifiers, database_rows.CustomerTeamRowsRepository(client).records_by_customer_team_id_in
+        )
+    return await fetch_in_chunks(
+        identifiers, database_rows.CustomerMemberRowsRepository(client).records_by_customer_member_id_in
+    )
 
 
 async def page_aliases(
-    table: Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]],
+    client: PrismaClient,
     entity: CustomerEntity,
     records: Sequence[DailySpendRecord],
 ) -> dict[str, dict[str, object]]:  # mutable-ok: get_daily_activity requires dictionary-returning metadata callbacks
     identifiers: Final = tuple(_OPTIONAL_TEXT.validate_python(getattr(row, entity.value, None)) for row in records)
-    return await customer_aliases(table, entity, tuple(value for value in identifiers if value))
+    return await customer_aliases(client, entity, tuple(value for value in identifiers if value))
 
 
 async def customer_aliases(
-    table: Callable[[Sequence[str]], Awaitable[Sequence[PrismaRecord]]],
+    client: PrismaClient,
     entity: CustomerEntity,
     identifiers: Sequence[str],
 ) -> dict[str, dict[str, object]]:  # mutable-ok: shared daily activity helper accepts dictionary-valued metadata
-    rows: Final = await fetch_in_chunks(identifiers, table)
+    rows: Final = await _alias_rows(client, entity, identifiers)
     values: Final = tuple(row.model_dump() for row in rows)
     return {
         _TEXT.validate_python(row[entity.value]): {
@@ -138,7 +144,7 @@ async def customer_activity(
         page_size=page_size,
         app_id=app_id,
         app_group_id=app_group_id,
-        resolve_entity_metadata=partial(page_aliases, metadata_table(prisma_client, entity), entity),
+        resolve_entity_metadata=partial(page_aliases, prisma_client, entity),
     )
 
 
@@ -236,9 +242,7 @@ async def customer_organization_daily_activity_aggregated(
         model,
         None,
     )
-    aliases: Final = await customer_aliases(
-        metadata_table(prisma_client, CustomerEntity.ORGANIZATION), CustomerEntity.ORGANIZATION, ids
-    )
+    aliases: Final = await customer_aliases(prisma_client, CustomerEntity.ORGANIZATION, ids)
     return await get_daily_activity_aggregated(
         daily_activity_repository(prisma_client),
         replace(scope, app_id=app_id, app_group_id=app_group_id),

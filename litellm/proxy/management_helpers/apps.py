@@ -1,6 +1,6 @@
 import asyncio
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import (
@@ -337,16 +337,14 @@ class AppStore:
             case AppResourceType.VIRTUAL_KEY:
                 return await self.keys.record_by_key_id(resource_id)
 
-    def resource_table(
-        self, resource_type: AppResourceType
-    ) -> database_rows.TeamRowsRepository | database_rows.ProjectRowsRepository | database_rows.KeyLookupRowsRepository:
+    async def _resource_page(self, resource_type: AppResourceType, offset: int, limit: int) -> Sequence[PrismaRecord]:
         match resource_type:
             case AppResourceType.TEAM:
-                return self.teams
+                return await self.teams.app_resource_page(offset, limit)
             case AppResourceType.PROJECT:
-                return self.projects
+                return await self.projects.app_resource_page(offset, limit)
             case AppResourceType.VIRTUAL_KEY:
-                return self.keys
+                return await self.keys.app_resource_page(offset, limit)
 
     async def resource_response(self, resource_type: AppResourceType, row: PrismaRecord) -> AppResource | None:
         record: Final = _ResourceRecord.model_validate(row.model_dump())
@@ -409,7 +407,7 @@ class AppStore:
         selected: Final = resource_type or definition.resource_type
         if selected is None:
             return ()
-        rows: Final = await self.resource_table(selected).app_resource_page(offset, limit)
+        rows: Final = await self._resource_page(selected, offset, limit)
         resolved: Final = await asyncio.gather(*(self.resource_response(selected, row) for row in rows))
         resources: Final = tuple(resource for resource in resolved if resource is not None)
         bindings: Final = await fetch_in_chunks(
