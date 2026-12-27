@@ -8,7 +8,7 @@ import types
 import warnings
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from datetime import datetime
+from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType, SimpleNamespace
 from typing import Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -32,6 +32,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
+from litellm.litellm_core_utils import streaming_handler
 from litellm.responses.mcp import chat_completions_handler
 from litellm.responses.mcp.chat_completions_handler import (
     acompletion_with_mcp,
@@ -3368,11 +3369,26 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
     assert len(respx_mock.calls) == 2
 
 
+class _ClockThatTicksOnEveryRead:
+    """Runs a second further ahead of the real clock on each read, so the order of two reads never depends on speed."""
+
+    def __init__(self) -> None:
+        self._read_at = datetime.now(timezone.utc)
+        self.datetime = self
+
+    def now(self, tz: tzinfo | None = None) -> datetime:
+        self._read_at += timedelta(seconds=1)
+        return self._read_at.astimezone(tz) if tz is not None else self._read_at.astimezone().replace(tzinfo=None)
+
+
 @pytest.mark.asyncio
 async def test_stream_auto_execute_measures_time_to_first_token_from_the_provider_call_of_round_one(
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
+    clock: Final = _ClockThatTicksOnEveryRead()
+    monkeypatch.setattr(streaming_handler, "datetime", clock)
+    monkeypatch.setattr(chat_completions_handler, "datetime", clock)
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-first-token-time", stream=True)
 
