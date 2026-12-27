@@ -3640,8 +3640,6 @@ def test_mark_logging_complete_flags_by_stream_and_event(
         assert "async_failure_logged_attempt" not in logging_obj.model_call_details
 
 
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("concurrent", [False, True])
@@ -21671,3 +21669,25 @@ def test_error_information_tolerates_non_string_keys_and_non_dict_mapping_body()
         original_exception=_MappingProxyBodyError()
     )
     assert fallback_info.get("provider_specific_fields") == {"innererror": {"code": "ContentFiltered"}}
+
+
+def test_output_speed_of_a_stream_with_a_tool_round_counts_the_time_both_provider_calls_streamed(
+    logging_obj: LitellmLogging,
+) -> None:
+    from litellm.litellm_core_utils.core_helpers import start_of_generation_time
+
+    round_one_first_token_at: Final = datetime.datetime(2026, 1, 1, 0, 0, 0)
+    round_one_finished_at: Final = datetime.datetime(2026, 1, 1, 0, 0, 2)
+    follow_up_first_token_at: Final = datetime.datetime(2026, 1, 1, 0, 0, 7)
+
+    logging_obj.record_first_streamed_token(round_one_first_token_at)
+    logging_obj.record_stream_finished_before_another_provider_call(round_one_finished_at)
+    assert start_of_generation_time(logging_obj.model_call_details) == round_one_first_token_at, (
+        "a stream that no later provider call followed lost time it spent streaming"
+    )
+
+    logging_obj.record_first_streamed_token(follow_up_first_token_at)
+
+    assert start_of_generation_time(logging_obj.model_call_details) == datetime.datetime(2026, 1, 1, 0, 0, 5), (
+        "the two seconds round one streamed for were dropped, or the five second tool wait was counted"
+    )

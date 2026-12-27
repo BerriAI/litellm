@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, cast
 
@@ -359,6 +360,9 @@ async def acompletion_with_mcp(
 
             async def _complete_first_round(self) -> ModelResponseStream | None:
                 drained: Final = await self._drain_inner_stream()
+                initial_stream.logging_obj.record_stream_finished_before_another_provider_call(
+                    datetime.now(timezone.utc)
+                )
                 if self._round_billing is not None:
                     self._round_billing.complete_first_round()
                 usage_chunks: Final = tuple(

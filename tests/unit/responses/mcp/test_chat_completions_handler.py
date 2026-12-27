@@ -25,7 +25,10 @@ from starlette.types import Message
 import litellm
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.model.metadata import time_to_first_chunk_seconds
-from litellm.litellm_core_utils.core_helpers import completion_start_time_of_last_provider_call
+from litellm.litellm_core_utils.core_helpers import (
+    completion_start_time_of_last_provider_call,
+    start_of_generation_time,
+)
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
@@ -3390,3 +3393,8 @@ async def test_stream_auto_execute_measures_time_to_first_token_from_the_provide
     follow_up_first_token_at: Final = completion_start_time_of_last_provider_call(logging_obj.model_call_details)
     assert isinstance(follow_up_first_token_at, datetime)
     assert follow_up_first_token_at > first_token_at, "output speed was measured across the tool call"
+    generation_started_at: Final = start_of_generation_time(logging_obj.model_call_details)
+    assert isinstance(generation_started_at, datetime)
+    assert first_token_at < generation_started_at < follow_up_first_token_at, (
+        "output speed must count the time round one streamed and skip the tool call"
+    )

@@ -47,8 +47,8 @@ from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import (
     as_str_mapping,
     attribute_or_none,
-    completion_start_time_of_last_provider_call,
     require_attributes,
+    start_of_generation_time,
 )
 from litellm.litellm_core_utils.internal_call_metadata import is_unbilled_non_inference_call_from_params
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
@@ -528,7 +528,7 @@ class GenAIMetricRecorder:
         if end_ts is None:
             generation_time = duration_s
         else:
-            completion_start_time: Final = completion_start_time_of_last_provider_call(kwargs)
+            completion_start_time: Final = start_of_generation_time(kwargs)
             api_call_start_time: Final = kwargs.get("api_call_start_time")
             if completion_start_time is not None:
                 completion_start: Final = to_seconds(completion_start_time)

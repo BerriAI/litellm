@@ -72,6 +72,7 @@ from litellm.litellm_core_utils.core_helpers import (
     prompt_management_callback_names,
     require_attributes,
     require_get,
+    start_of_generation_time,
     subscript,
     without,
 )
@@ -4359,12 +4360,12 @@ class PrometheusLogger(CustomLogger):
                 label_context=label_context,
             )
 
+            generation_started: Final = start_of_generation_time(request_kwargs)
             latency_per_token: Final = _latency_per_output_token(
                 is_stream=request_kwargs.get("stream") is True,
                 start_time=start_time,
                 end_time=end_time,
-                completion_start_time=request_kwargs.get("last_provider_call_completion_start_time")
-                or request_kwargs.get("completion_start_time"),
+                completion_start_time=generation_started if isinstance(generation_started, datetime) else None,
                 output_tokens=output_tokens,
             )
             if latency_per_token is not None:
