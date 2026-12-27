@@ -2979,11 +2979,12 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 transformed_messages = self._transform_messages_to_otel_semantic_conventions(
                     logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
                 )
-                self.safe_set_attribute(
-                    span=span,
-                    key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
-                    value=safe_dumps(transformed_messages),
-                )
+                if transformed_messages:
+                    self.safe_set_attribute(
+                        span=span,
+                        key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
+                        value=safe_dumps(transformed_messages),
+                    )
 
             # Coalesce the different kwarg names that carry the system
             # prompt depending on the call path:
@@ -3172,9 +3173,9 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             ]
 
         transformed: Final = []
-        is_token_array: Final = isinstance(messages, list) and bool(messages) and isinstance(messages[0], int)
-        for entry in [messages] if is_token_array else messages:
-            msg = entry if has_attributes(entry, _SupportsGetWithDefault, "get") else {"content": str(entry)}
+        for msg in messages:
+            if not has_attributes(msg, _SupportsGetWithDefault, "get"):
+                continue
             msg_fields = msg
             role = msg_fields.get("role", "user")
             content = msg_fields.get("content", "")

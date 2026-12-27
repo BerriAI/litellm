@@ -3806,12 +3806,8 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
             ],
         )
 
-    def test_embedding_token_array_input_is_recorded_and_later_attributes_are_still_set(self):
-        for tokens, expected_texts in (
-            ([1, 2, 3], ["[1, 2, 3]"]),
-            ([[1, 2, 3], [4, 5]], ["[1, 2, 3]", "[4, 5]"]),
-            (["tool_calls id"], ["tool_calls id"]),
-        ):
+    def test_embedding_token_array_input_does_not_stop_later_attributes(self):
+        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], ["tool_calls id"]):
             with self.subTest(tokens=tokens):
                 span = MagicMock()
                 kwargs = {
@@ -3825,11 +3821,8 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
                 OpenTelemetry().set_attributes(span=span, kwargs=kwargs, response_obj={"model": "text-embedding-3-small"})
 
                 attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
-                self.assertEqual(
-                    json.loads(attributes["gen_ai.input.messages"]),
-                    [{"role": "user", "parts": [{"type": "text", "content": text}]} for text in expected_texts],
-                )
                 self.assertIn("gen_ai.operation.name", attributes)
+                self.assertNotIn("gen_ai.input.messages", attributes)
 
     def test_usage_tokens_use_new_naming_convention(self):
         """

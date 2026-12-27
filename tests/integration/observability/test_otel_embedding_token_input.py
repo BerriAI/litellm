@@ -22,17 +22,16 @@ def gateway(audit_sinks: SpanSinks) -> Iterator[Gateway]:
 
 
 @pytest.mark.parametrize(
-    ("tokens", "expected_texts"),
-    [([1, 2, 3], ["[1, 2, 3]"]), ([[1, 2, 3], [4, 5]], ["[1, 2, 3]", "[4, 5]"])],
+    "tokens",
+    [[1, 2, 3], [[1, 2, 3], [4, 5]]],
     ids=["one_token_array", "batch_of_token_arrays"],
 )
-def test_otel_span_records_embedding_token_array_input(
+def test_otel_span_keeps_its_attributes_for_embedding_token_array_input(
     gateway: Gateway,
     audit_sinks: SpanSinks,
     otel_audit_config: AuditConfigWriter,
     tmp_path: Path,
     tokens: list[JsonValue],
-    expected_texts: list[str],
 ) -> None:
     def upstream(request: Request) -> Reply:
         assert request.target.endswith("/embeddings"), request.target
@@ -59,14 +58,12 @@ def test_otel_span_records_embedding_token_array_input(
         response: Final = candidate.request("POST", "/v1/embeddings", {"model": model, "input": tokens})
         assert response.status_code == 200, response.text
 
-        def input_spans() -> tuple[Span, ...]:
+        def operation_spans() -> tuple[Span, ...]:
             return tuple(
                 span
                 for span in recorded_spans(audit_sinks.operator, start)[1]
-                if "gen_ai.input.messages" in span["attributes"]
+                if "gen_ai.operation.name" in span["attributes"]
             )
 
-        spans: Final = eventually(input_spans, lambda values: len(values) > 0, seconds=60)
-        assert [json.loads(str(span["attributes"]["gen_ai.input.messages"])) for span in spans] == [
-            [{"role": "user", "parts": [{"type": "text", "content": text}]} for text in expected_texts]
-        ], spans
+        spans: Final = eventually(operation_spans, lambda values: len(values) > 0, seconds=60)
+        assert not [span for span in spans if "gen_ai.input.messages" in span["attributes"]], spans
