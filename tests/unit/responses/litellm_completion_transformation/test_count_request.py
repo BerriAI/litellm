@@ -16,6 +16,8 @@ from litellm.responses.litellm_completion_transformation.count_request import (
 from litellm.responses.litellm_completion_transformation.transformation import ChatCompletionSession
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _MARK: Final[dict[str, JsonValue]] = {"type": "ephemeral"}
 _MARKED_RESPONSES_REQUEST: Final[dict[str, JsonValue]] = {
     "model": "claude-opus-5-5",

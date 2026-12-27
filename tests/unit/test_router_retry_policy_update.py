@@ -466,6 +466,7 @@ class _FakeConfigTable:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("row_stores")
 async def test_config_update_persists_and_reads_back_retry_policy(monkeypatch):
     """The exact global retry_policy save the UI performs must survive the
     real ``/config/update`` -> DB -> apply -> ``/get/config/callbacks`` path,

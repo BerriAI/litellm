@@ -853,3 +853,37 @@ async def test_apply_search_filter_honours_exact_model_name_in_db_query(writer: 
         assert await search(name.lower(), name) == ([name], 1)
         assert await search(prefix + "other", name) == ([], 0)
         assert await search(name.lower(), None) == ([name, name + "More"], 2)
+
+
+@pytest.mark.asyncio
+async def test_registry_loads_an_exact_name_before_trying_the_requested_deployment_id(
+    writer: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import Router
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.registry_read_through import _resync_model_deployments
+
+    prefix: Final = uuid.uuid4().hex
+    write_rows(
+        """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,model_info,created_by,updated_by)
+           SELECT prefix || id, prefix || name, jsonb_build_object('model','openai/registry-fixture'),
+                  jsonb_build_object('id',prefix || id), prefix, prefix
+             FROM (SELECT %s::text AS prefix) AS seed
+             CROSS JOIN (VALUES ('a','shared'), ('b','shared'), ('shared','other'), ('c','unrelated')) AS t(id,name)""",
+        (prefix,),
+        database_url=writer,
+    )
+    router: Final = Router(model_list=[])
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+        monkeypatch.setattr(proxy_server, "llm_router", router)
+        monkeypatch.setattr(proxy_server, "llm_model_list", None)
+        assert await _resync_model_deployments(prefix + "shared")
+        assert router.registry().has_deployment(prefix + "a")
+        assert router.registry().has_deployment(prefix + "b")
+        assert not router.registry().has_deployment(prefix + "shared")
+        assert not router.registry().has_deployment(prefix + "c")
+        assert await _resync_model_deployments(prefix + "c")
+        assert router.registry().has_deployment(prefix + "c")
+        assert not await _resync_model_deployments(prefix + "missing")

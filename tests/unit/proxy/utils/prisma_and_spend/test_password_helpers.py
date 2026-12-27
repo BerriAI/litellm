@@ -33,6 +33,8 @@ from litellm.proxy.utils import (
     verify_password,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 PASSWORD: Final = "Seed-Lamp-4-River"
 PBKDF2_ROW: Final = "pbkdf2:AAECAwQFBgcICQoLDA0OD+uxhNqRo/3ZFLEaKARqFBT+N3Kqek/SGM/5AvocSN0T"
 EIGHT_CHARACTER_PBKDF2_ROW: Final = "pbkdf2:AAECAwQFBgcICQoLDA0ODxhpezknSiGV0cY8wgaSXYf/xzxcPw49uGdOt/TBvPPH"

@@ -27,6 +27,8 @@ from litellm.types.utils import Message, ModelResponse
 from tests.unit.llms.anthropic.anthropic_docs_refusal import ANTHROPIC_DOCS_REFUSAL_MESSAGE
 from tests.unit.proxy.conftest import httpx_transport
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def test_response_api_handler_merges_metadata_and_service_tier_without_error():
     """Sync path must merge kwargs like async; double-splat raises TypeError."""

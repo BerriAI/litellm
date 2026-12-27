@@ -54,6 +54,8 @@ from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, Respons
 from litellm.types.router import RetryPolicy
 from litellm.types.utils import ADDRESSED_RESPONSE_ID_FIELD, ChatCompletionDeltaToolCall, ModelResponseStream
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 @pytest.mark.respx(assert_all_called=False)

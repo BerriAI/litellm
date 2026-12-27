@@ -19,6 +19,8 @@ from litellm.proxy.proxy_server import ProxyConfig
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _make_db_model(model_name: str, model_id: str):
     """Helper to create a mock DB model record."""
