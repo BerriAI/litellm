@@ -675,6 +675,7 @@ pub(crate) enum IdentityView {
         membership: Option<Py<PyAny>>,
         org: Option<Py<PyAny>>,
         end_user: Option<Py<PyAny>>,
+        db_team_fallback: bool,
     },
 }
 
@@ -709,6 +710,7 @@ impl IdentityView {
             membership: rows(py, jwt.affiliation.holder.membership()),
             org: stored_row(py, jwt.affiliation.org.as_ref()),
             end_user: rows(py, jwt.end_user.as_ref()),
+            db_team_fallback: jwt.db_team_fallback,
         })
     }
 

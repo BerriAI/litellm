@@ -5150,6 +5150,7 @@ class JWTAuthBuilderResult(TypedDict):
     jwt_claims: dict  # Decoded JWT token claims (avoids re-decoding)
     managed_agent_context: ReadOnly[NotRequired[ManagedAgentContext | None]]
     agent_id: ReadOnly[str | None]
+    db_team_fallback: ReadOnly[NotRequired[bool]]
 
 
 class ClientSideFallbackModel(TypedDict, total=False):

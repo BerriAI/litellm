@@ -166,6 +166,7 @@ pub struct JwtIdentity<R: Rows> {
     /// A JWT has no project, and a proxy admin no membership.
     pub affiliation: Affiliation<R>,
     pub end_user: Option<R::EndUser>,
+    pub db_team_fallback: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

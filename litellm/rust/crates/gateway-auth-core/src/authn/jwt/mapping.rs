@@ -520,6 +520,7 @@ mod tests {
                 project: None,
             },
             end_user: None,
+            db_team_fallback: false,
         }
     }
 

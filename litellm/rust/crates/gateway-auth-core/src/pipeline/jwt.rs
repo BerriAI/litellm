@@ -265,6 +265,7 @@ async fn admin<H: AuthHost>(
         agent_id: caller.agent_id,
         managed_agent: None,
         end_user: None,
+        db_team_fallback: false,
     })
 }
 
@@ -350,6 +351,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
         .map(|user| user.teams.as_slice())
         .unwrap_or_default();
 
+    let db_team_fallback = selected_team_id.is_none() && claimed.db_fallback;
     let (team_id, team, membership) = match selected_team_id {
         None if claimed.db_fallback => {
             let found = team::db_team_fallback(
@@ -418,6 +420,7 @@ async fn resolve_jwt_principal<H: AuthHost>(
         end_user,
         grants,
         join_withheld,
+        db_team_fallback,
     })
 }
 
@@ -455,6 +458,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         end_user,
         grants,
         join_withheld,
+        db_team_fallback,
     } = principal;
     let is_proxy_admin = is_proxy_admin(&caller, user.as_ref());
     let user_email = user
@@ -482,6 +486,7 @@ fn identity_of<R: Rows>(claims: Map<String, Value>, principal: Principal<R>) -> 
         managed_agent: caller.agent,
         affiliation,
         end_user,
+        db_team_fallback,
     };
     Authorized {
         identity,

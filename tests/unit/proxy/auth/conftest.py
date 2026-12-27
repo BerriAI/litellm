@@ -60,6 +60,7 @@ def jwt_identity() -> Callable[..., RustIdentity.Jwt]:
             "membership": None,
             "org": None,
             "end_user": None,
+            "db_team_fallback": False,
             **overrides,
         }
         return RustIdentity.Jwt(**fields)  # pyright: ignore[reportArgumentType]  # test double fields

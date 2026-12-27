@@ -172,6 +172,7 @@ def jwt_result(identity: RustIdentity.Jwt, token: str | None) -> JWTAuthBuilderR
         jwt_claims=dict(identity.claims),
         agent_id=identity.agent_id,
         managed_agent_context=identity.managed_agent,
+        db_team_fallback=identity.db_team_fallback,
     )
 
 
@@ -197,6 +198,7 @@ def auth_from_result(result: JWTAuthBuilderResult, parent_otel_span: Span | None
         end_user_id=result["end_user_id"],
         parent_otel_span=parent_otel_span,
         jwt_claims=result["jwt_claims"],
+        jwt_db_team_fallback=bool(result.get("db_team_fallback", False)),
         agent_id=result.get("agent_id"),
         user_tpm_limit=user.tpm_limit if user is not None and not admin else None,
         user_rpm_limit=user.rpm_limit if user is not None and not admin else None,

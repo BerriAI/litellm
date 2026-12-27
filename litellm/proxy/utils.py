@@ -3,6 +3,7 @@ import contextlib
 import copy
 import hashlib
 import inspect
+import itertools
 import json
 import math
 import os
@@ -12065,6 +12066,107 @@ async def _agent_access_group_visible_models(
     )
 
 
+async def _jwt_db_team_fallback_model_listing(
+    *,
+    user_api_key_dict: "UserAPIKeyAuth",
+    llm_router: Optional["Router"],
+    general_settings: Mapping[str, object],
+    user_model: str | None,
+    prisma_client: "PrismaClient",
+    proxy_logging_obj: "ProxyLogging",
+    include_model_access_groups: bool,
+    only_model_access_groups: bool,
+    return_wildcard_routes: bool,
+    user_api_key_cache: "UserApiKeyCache",
+    resolve_agent_ceiling: CeilingResolver,
+    healthy_only: bool | None,
+    include_undiscoverable: bool,
+    served_model: Callable[[str], tuple[str, bool]] | None,
+) -> "AvailableModels | None":
+    from litellm.proxy._types import UI_TEAM_ID
+    from litellm.proxy.auth.auth_checks import get_team_object, get_user_object
+    from litellm.proxy.auth.model_checks import AvailableModels
+    from litellm.proxy.auth.team_grants import team_grants
+
+    if user_api_key_dict.user_id is None:
+        return None
+    try:
+        user_obj: Final = await get_user_object(
+            user_id=user_api_key_dict.user_id,
+            prisma_client=prisma_client,
+            user_api_key_cache=user_api_key_cache,
+            user_id_upsert=False,
+            parent_otel_span=user_api_key_dict.parent_otel_span,
+            proxy_logging_obj=proxy_logging_obj,
+        )
+    except Exception:
+        return None
+    if user_obj is None or not user_obj.teams:
+        return None
+
+    team_ids: Final = tuple(tid for tid in dict.fromkeys(user_obj.teams) if tid and tid != UI_TEAM_ID)
+    if not team_ids:
+        return None
+
+    async def _load_team(tid: str) -> Optional["LiteLLM_TeamTableCachedObj"]:
+        try:
+            team: Final = await get_team_object(
+                team_id=tid,
+                prisma_client=prisma_client,
+                user_api_key_cache=user_api_key_cache,
+                parent_otel_span=user_api_key_dict.parent_otel_span,
+                proxy_logging_obj=proxy_logging_obj,
+            )
+        except Exception:
+            return None
+        if team is None or team.blocked:
+            return None
+        return team
+
+    loaded_teams: Final = await asyncio.gather(*(_load_team(tid) for tid in team_ids))
+    eligible_teams: Final = tuple(team for team in loaded_teams if team is not None)
+    if not eligible_teams:
+        return None
+
+    listings: Final = await asyncio.gather(
+        *(
+            get_available_model_listing_for_user(
+                user_api_key_dict=user_api_key_dict.model_copy(
+                    update={
+                        "jwt_db_team_fallback": False,
+                        "team_id": team.team_id,
+                        **team_grants(
+                            team_object=team,
+                            team_membership=None,
+                            user_id=user_api_key_dict.user_id,
+                        ),
+                    }
+                ),
+                llm_router=llm_router,
+                general_settings=general_settings,
+                user_model=user_model,
+                prisma_client=prisma_client,
+                proxy_logging_obj=proxy_logging_obj,
+                team_id=None,
+                include_model_access_groups=include_model_access_groups,
+                only_model_access_groups=only_model_access_groups,
+                return_wildcard_routes=return_wildcard_routes,
+                user_api_key_cache=user_api_key_cache,
+                resolve_agent_ceiling=resolve_agent_ceiling,
+                healthy_only=healthy_only,
+                include_undiscoverable=include_undiscoverable,
+                served_model=served_model,
+            )
+            for team in eligible_teams
+        )
+    )
+    merged_names: Final = tuple(dict.fromkeys(itertools.chain.from_iterable(listing.names for listing in listings)))
+    merged_aliases: Final = MappingProxyType(
+        dict(itertools.chain.from_iterable(listing.team_alias_targets.items() for listing in listings))
+    )
+    return AvailableModels(merged_names, merged_aliases)
+
+
 async def get_available_models_for_user(
     user_api_key_dict: "UserAPIKeyAuth",
     llm_router: Optional["Router"],
@@ -12156,6 +12258,33 @@ async def get_available_model_listing_for_user(
         team_visible_model_access_groups,
     )
     from litellm.proxy.common_utils.discoverable_model_filter import undiscoverable_model_names
+
+    if (
+        user_api_key_dict.jwt_db_team_fallback
+        and team_id is None
+        and user_api_key_dict.user_id is not None
+        and prisma_client is not None
+        and user_api_key_cache is not None
+        and proxy_logging_obj is not None
+    ):
+        multi_team_listing: Final = await _jwt_db_team_fallback_model_listing(
+            user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
+            general_settings=general_settings,
+            user_model=user_model,
+            prisma_client=prisma_client,
+            proxy_logging_obj=proxy_logging_obj,
+            include_model_access_groups=include_model_access_groups,
+            only_model_access_groups=only_model_access_groups,
+            return_wildcard_routes=return_wildcard_routes,
+            user_api_key_cache=user_api_key_cache,
+            resolve_agent_ceiling=resolve_agent_ceiling,
+            healthy_only=healthy_only,
+            include_undiscoverable=include_undiscoverable,
+            served_model=served_model,
+        )
+        if multi_team_listing is not None:
+            return multi_team_listing
 
     effective_team_id: Final = team_id or user_api_key_dict.team_id
 

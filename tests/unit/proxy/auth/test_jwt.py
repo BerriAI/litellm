@@ -522,3 +522,137 @@ async def test_litellm_jwtauth_public_key_url_and_audience_refuse_any_other_toke
 
     with pytest.raises(Exception, match="Validation fails"):
         _ = await proxy_jwt.verify(config_jwt_settings, token)
+
+
+@pytest.mark.parametrize(
+    ("teams", "headers", "query_team_id", "expected_models"),
+    [
+        pytest.param(["department", "model-access-b"], None, None, ["model-b"], id="empty_team_first"),
+        pytest.param(["model-access-b", "department"], None, None, ["model-b"], id="permission_team_first"),
+        pytest.param(["team-a", "model-access-b"], None, None, ["model-a", "model-b"], id="multiple_permission_teams"),
+        pytest.param(["department", "blocked-team"], None, None, [], id="blocked_team_excluded"),
+        pytest.param(
+            ["department", "model-access-b"],
+            {"x-litellm-team-id": "department"},
+            None,
+            [],
+            id="explicit_team_header_stays_scoped",
+        ),
+        pytest.param(
+            ["department", "model-access-b"],
+            None,
+            "department",
+            [],
+            id="explicit_team_query_stays_scoped",
+        ),
+    ],
+)
+@pytest.mark.asyncio
+async def test_jwt_model_discovery_ignores_team_membership_order(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores,
+    teams: list[str],
+    headers: dict[str, str] | None,
+    query_team_id: str | None,
+    expected_models: list[str],
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LiteLLM_AccessGroupTable, Member
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging, get_available_models_for_user
+    from tests.unit.proxy._prisma import prisma_with_empty_config
+
+    monkeypatch.setenv("JWT_PUBLIC_KEY_URL", _JWKS_URL)
+    monkeypatch.setenv("JWT_ISSUER", _ISSUER)
+    cache: Final = UserApiKeyCache()
+    proxy_logging: Final = ProxyLogging(user_api_key_cache=cache)
+    monkeypatch.setattr(proxy_server, "jwt_http_handler", _Jwks())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", proxy_logging)
+
+    prisma: Final = prisma_with_empty_config()
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma)
+
+    user: Final = LiteLLM_UserTable(
+        user_id="user-1",
+        models=["no-default-models"],
+        teams=teams,
+    )
+    dept_team: Final = LiteLLM_TeamTable(
+        team_id="department",
+        models=["no-default-models"],
+        members_with_roles=[Member(user_id="user-1", role="user")],
+    )
+    perm_team: Final = LiteLLM_TeamTable(
+        team_id="model-access-b",
+        models=["no-default-models"],
+        access_group_ids=["ag-b"],
+        members_with_roles=[Member(user_id="user-1", role="user")],
+    )
+    team_a: Final = LiteLLM_TeamTable(
+        team_id="team-a",
+        models=["model-a"],
+        members_with_roles=[Member(user_id="user-1", role="user")],
+    )
+    blocked_team: Final = LiteLLM_TeamTable(
+        team_id="blocked-team",
+        models=["model-c"],
+        blocked=True,
+        members_with_roles=[Member(user_id="user-1", role="user")],
+    )
+    access_group: Final = LiteLLM_AccessGroupTable(
+        access_group_id="ag-b",
+        access_group_name="ag-b",
+        access_model_names=["model-b"],
+    )
+
+    rust_auth_stores.user.rows["user-1"] = user.model_dump()
+    rust_auth_stores.team.rows["department"] = dept_team.model_dump()
+    rust_auth_stores.team.rows["model-access-b"] = perm_team.model_dump()
+    rust_auth_stores.team.rows["team-a"] = team_a.model_dump()
+    rust_auth_stores.team.rows["blocked-team"] = blocked_team.model_dump()
+    rust_auth_stores.access_group.reader["ag-b"] = access_group
+
+    settings: Final = RustAuthSettings(
+        {"enable_jwt_auth": True},
+        LiteLLM_JWTAuth(
+            user_id_jwt_field="oid",
+            fallback_to_db_teams=True,
+            enforce_team_based_model_access=True,
+        ),
+        core.HostFacts(master_key=None, premium=True, has_db=True),
+    )
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-fake"},
+            }
+            for name in ("model-a", "model-b", "model-c")
+        ]
+    )
+
+    result: Final = await proxy_jwt.authorize(
+        settings,
+        _signed({"oid": "user-1"}),
+        route="/v1/models",
+        request_method="GET",
+        headers=headers,
+        provisioning=False,
+    )
+    auth: Final = proxy_jwt.auth_from_result(result)
+
+    available: Final = await get_available_models_for_user(
+        user_api_key_dict=auth,
+        llm_router=router,
+        general_settings={},
+        user_model=None,
+        prisma_client=prisma,
+        proxy_logging_obj=proxy_logging,
+        team_id=query_team_id,
+        user_api_key_cache=cache,
+    )
+
+    assert available == expected_models

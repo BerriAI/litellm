@@ -367,6 +367,7 @@ class UserAPIKeyAuth(LiteLLM_VerificationTokenView):  # the expected response ob
     # Decoded upstream IdP claims (groups, roles, etc.) propagated by JWT auth machinery
     # and forwarded into outbound tokens by guardrails such as MCPJWTSigner.
     jwt_claims: _UntypedDict | None = None
+    jwt_db_team_fallback: bool = False
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
 
