@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
-from prisma.errors import RecordNotFoundError
 
 import litellm
 import litellm.proxy.proxy_server as ps
@@ -177,11 +176,7 @@ async def test_hashicorp_vault_crud_lifecycle(client, monkeypatch):
         assert litellm.secret_manager_client is None
 
         # 7. DELETE idempotent
-        mock_db.delete = AsyncMock(
-            side_effect=RecordNotFoundError(
-                data={"clientVersion": "0.0.0"}, message="Not found"
-            )
-        )
+        mock_db.delete = AsyncMock(return_value=None)
         assert client.delete(VAULT_URL).status_code == 200
 
         # 8. GET: env var fallback
@@ -424,11 +419,7 @@ async def test_cyberark_crud_lifecycle(client, monkeypatch):
         assert mock_cfg._last_cyberark_config is None
 
         # 6. DELETE idempotent
-        mock_db.delete = AsyncMock(
-            side_effect=RecordNotFoundError(
-                data={"clientVersion": "0.0.0"}, message="Not found"
-            )
-        )
+        mock_db.delete = AsyncMock(return_value=None)
         assert client.delete(CYBERARK_URL).status_code == 200
 
         # 7. GET: env var fallback with masking
@@ -855,25 +846,16 @@ class TestHashicorpVaultAuditLog:
                 "litellm.proxy.management_helpers.audit_logs.create_audit_log_for_update",
                 new=capture,
             ):
-                # Idempotent delete on an empty table → no row, no audit log.
-                mock_db.find_unique = AsyncMock(return_value=None)
-                mock_db.delete = AsyncMock(side_effect=RecordNotFoundError(MagicMock()))
+                mock_db.delete = AsyncMock(return_value=None)
                 r = client.delete(VAULT_URL)
                 assert r.status_code == 200
                 for _ in range(3):
                     await asyncio.sleep(0)
                 assert audit_calls == []
 
-                # Delete a real row → audit log fires with action="deleted".
-                mock_db.find_unique = AsyncMock(
-                    return_value=_db_record(
-                        {
-                            "vault_addr": "enc_https://v.example.com",
-                            "vault_token": "enc_t",
-                        }
-                    )
+                mock_db.delete = AsyncMock(
+                    return_value=_db_record({"vault_addr": "https://v.example.com", "vault_token": "<REDACTED_VALUE>"})
                 )
-                mock_db.delete = AsyncMock(return_value=None)
                 r = client.delete(VAULT_URL)
                 assert r.status_code == 200
                 for _ in range(3):
@@ -883,7 +865,8 @@ class TestHashicorpVaultAuditLog:
             log = audit_calls[0]
             assert log.action == "deleted"
             # The before-snapshot must redact the token before logging.
-            assert "enc_t" not in log.before_value
+            assert set(json.loads(log.before_value)["config"]) == {"vault_addr", "vault_token"}
+            assert "<REDACTED_VALUE>" not in log.before_value
             assert "v.example.com" not in log.before_value
         finally:
             _cleanup()

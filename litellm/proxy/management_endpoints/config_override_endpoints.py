@@ -10,21 +10,12 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
+import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
-from litellm.litellm_core_utils.safe_json_loads import safe_json_loads
-from litellm.proxy.management_helpers.audit_logs import with_audit_actor
-from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.repositories import rows as database_rows
-
-try:
-    from prisma.errors import RecordNotFoundError
-except ImportError:
-    RecordNotFoundError = Exception
-
-import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm.litellm_core_utils.safe_json_loads import safe_json_loads, safe_json_loads_value
 from litellm.litellm_core_utils.sensitive_data_masker import SensitiveDataMasker
 from litellm.llms.custom_httpx.http_handler import get_async_httpx_client
 from litellm.proxy._types import (
@@ -37,6 +28,9 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.management_helpers.audit_logs import with_audit_actor
+from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.custom_http import httpxSpecialProvider
 from litellm.types.proxy.management_endpoints.config_overrides import (
     ConfigOverrideSettingsResponse,
@@ -309,6 +303,11 @@ def _clear_cyberark_state(proxy_config: "ProxyConfig") -> None:
 _STORED_CONFIG_VALUE: Final = TypeAdapter(dict[str, object])
 
 
+def _deleted_config_fields(value: object) -> Mapping[str, object] | None:
+    payload: Final = safe_json_loads_value(value) if isinstance(value, str) else value
+    return _STORED_CONFIG_VALUE.validate_python(payload) if isinstance(payload, dict) else None
+
+
 async def _persist_cyberark_config(
     prisma_client: "PrismaClient",
     proxy_config: "ProxyConfig",
@@ -544,37 +543,15 @@ async def delete_hashicorp_vault_config(
             detail=CommonProxyErrors.db_not_connected_error.value,
         )
 
-    # Capture the prior config before delete so the audit-log row can
-    # show *what* was removed (keys only — values get redacted).
-    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
+    deleted: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type(
         "hashicorp_vault"
     )
-    before_config: dict[str, object] | None = None
-    if existing_record is not None and existing_record.config_value is not None:
-        try:
-            before_config = (  # rebind-ok: pre-existing rebinding on a rename-only line
-                proxy_config.decrypt_db_variables(parse_config_value(existing_record.config_value))
-            )
-        except Exception:
-            before_config = None
-
-    # Delete DB record if it exists — ignore if not found
-    deleted = False
-    try:
-        await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type("hashicorp_vault")
-        deleted = True
-    except RecordNotFoundError:
-        verbose_proxy_logger.debug("No existing Hashicorp Vault config record to delete")
-
     clear_hashicorp_vault_state(proxy_config)
-
-    # Only emit audit log if a row was actually removed; an idempotent
-    # delete on a non-existent row produces no security-relevant change.
-    if deleted:
+    if deleted is not None:
         await _emit_config_override_audit_log(
             object_id="hashicorp_vault",
             action="deleted",
-            before_config=before_config,
+            before_config=_deleted_config_fields(deleted.config_value),
             after_config=None,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,
@@ -847,30 +824,13 @@ async def delete_cyberark_config(
             detail=CommonProxyErrors.db_not_connected_error.value,
         )
 
-    existing_record: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).record_by_config_type(
-        "cyberark"
-    )
-    before_config: dict[str, object] | None = None  # mutable-ok: audit snapshot  # rebind-ok: set when decrypts
-    if existing_record is not None and existing_record.config_value is not None:
-        try:
-            before_config = proxy_config._decrypt_db_variables(parse_config_value(existing_record.config_value))  # pyright: ignore[reportPrivateUsage]  # rebind-ok: populated when the prior record decrypts
-        except Exception:  # noqa: BLE001  # undecryptable prior config must not block deletion
-            before_config = None  # rebind-ok: reset when decryption fails
-
-    deleted = False  # rebind-ok: set true once the DB row is removed
-    try:
-        await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type("cyberark")
-        deleted = True  # rebind-ok: set true once the DB row is removed
-    except RecordNotFoundError:
-        verbose_proxy_logger.debug("No existing CyberArk config record to delete")
-
+    deleted: Final = await database_rows.ConfigOverridesRowsRepository(prisma_client).delete_by_config_type("cyberark")
     _clear_cyberark_state(proxy_config)
-
-    if deleted:
+    if deleted is not None:
         await _emit_config_override_audit_log(
             object_id="cyberark",
             action="deleted",
-            before_config=before_config,
+            before_config=_deleted_config_fields(deleted.config_value),
             after_config=None,
             user_api_key_dict=user_api_key_dict,
             litellm_changed_by=litellm_changed_by,

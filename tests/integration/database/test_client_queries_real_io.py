@@ -369,3 +369,57 @@ async def test_unavailable_legacy_sso_settings_report_the_error_after_saving_the
         assert connection.execute(
             sql.SQL('SELECT id FROM {}."LiteLLM_SSOConfig"').format(sql.Identifier(schema))
         ).fetchall() == [("sso_config",)]
+
+
+@pytest.mark.asyncio
+async def test_repeating_a_secret_manager_delete_emits_one_audit_row_per_removed_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from psycopg import sql
+
+    import litellm
+    from litellm.proxy import proxy_server
+    from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+    from litellm.proxy.management_endpoints import config_override_endpoints as overrides
+    from litellm.proxy.management_helpers.audit_logs import drain_audit_tasks
+
+    actor, prior = uuid.uuid4().hex, uuid.uuid4().hex
+    admin: Final = UserAPIKeyAuth(user_id=actor, user_role=LitellmUserRoles.PROXY_ADMIN)
+    monkeypatch.setattr(litellm, "store_audit_logs", True)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_server.ProxyConfig())
+    for key in (*overrides.HASHICORP_ENV_VAR_MAPPING.values(), *overrides.CYBERARK_ENV_VAR_MAPPING.values()):
+        monkeypatch.delenv(key, raising=False)
+
+    with private_schema("LiteLLM_ConfigOverrides", "LiteLLM_AuditLog") as (connection, schema, url):
+        async with connected_proxy_database(url) as client:
+            monkeypatch.setattr(proxy_server, "prisma_client", client)
+            for name, delete in (
+                ("hashicorp_vault", overrides.delete_hashicorp_vault_config),
+                ("cyberark", overrides.delete_cyberark_config),
+            ):
+                connection.execute(
+                    sql.SQL(
+                        """INSERT INTO {}."LiteLLM_ConfigOverrides" (config_type, config_value, updated_at)
+                        VALUES (%s, jsonb_build_object('region', %s::text), NOW())"""
+                    ).format(sql.Identifier(schema)),
+                    (name, prior),
+                )
+                assert (await delete(admin, actor))["status"] == "success"
+                assert (await delete(admin, actor))["status"] == "success"
+            await drain_audit_tasks()
+
+        assert (
+            connection.execute(
+                sql.SQL('SELECT config_type FROM {}."LiteLLM_ConfigOverrides"').format(sql.Identifier(schema))
+            ).fetchall()
+            == []
+        )
+        assert connection.execute(
+            sql.SQL(
+                """SELECT object_id, action, before_value->'config' ? 'region', position(%s in before_value::text) = 0
+                   FROM {}."LiteLLM_AuditLog" WHERE changed_by = %s ORDER BY object_id"""
+            ).format(sql.Identifier(schema)),
+            (prior, actor),
+        ).fetchall() == [("cyberark", "deleted", True, True), ("hashicorp_vault", "deleted", True, True)]
