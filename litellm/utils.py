@@ -13185,21 +13185,30 @@ class ProviderConfigManager:
         litellm_params: Mapping[str, object] | None = None,
     ) -> BaseGoogleGenAIGenerateContentConfig | None:
         if litellm.LlmProviders.GEMINI == provider:
-            from litellm.llms.gemini.google_genai.transformation import (
-                GoogleGenAIConfig,
-            )
-
-            return GoogleGenAIConfig()
+            return ProviderConfigManager._get_google_genai_config_cached()
         elif litellm.LlmProviders.VERTEX_AI == provider:
             from litellm.llms.vertex_ai.common_utils import uses_vertex_gemini_api
-            from litellm.llms.vertex_ai.google_genai.transformation import (
-                VertexAIGoogleGenAIConfig,
-            )
 
             if not uses_vertex_gemini_api(model, litellm_params):
                 return None
-            return VertexAIGoogleGenAIConfig()
+            return ProviderConfigManager._get_vertex_ai_google_genai_config_cached()
         return None
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _get_google_genai_config_cached() -> BaseGoogleGenAIGenerateContentConfig:
+        from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
+
+        return GoogleGenAIConfig()
+
+    @staticmethod
+    @lru_cache(maxsize=1)
+    def _get_vertex_ai_google_genai_config_cached() -> BaseGoogleGenAIGenerateContentConfig:
+        from litellm.llms.vertex_ai.google_genai.transformation import (
+            VertexAIGoogleGenAIConfig,
+        )
+
+        return VertexAIGoogleGenAIConfig()
 
 
 def get_end_user_id_for_cost_tracking(
