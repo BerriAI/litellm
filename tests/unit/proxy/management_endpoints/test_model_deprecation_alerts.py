@@ -105,9 +105,7 @@ def test_tags_are_scoped_to_model_dates_and_the_visible_keys(client: tuple[TestC
 
     http, _ = client
     grouped = AsyncMock(return_value=[{"api_key": "reporting-one", "tag": "support"}])
-    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(
-        table=SimpleNamespace(group_by=grouped)
-    )
+    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(deprecation_tags=grouped)
     response = http.get(
         "/alerting/model-deprecations/tags",
         params={
@@ -119,13 +117,9 @@ def test_tags_are_scoped_to_model_dates_and_the_visible_keys(client: tuple[TestC
     )
     assert response.status_code == 200
     assert response.json() == [{"api_key": "reporting-one", "tag": "support"}]
-    assert grouped.call_args.kwargs["where"] == {
-        "api_key": {"in": ["reporting-one", "reporting-two"]},
-        "model": "openai/gpt-4-turbo",
-        "date": {"gte": "2026-10-06", "lte": "2026-11-04"},
-        "api_requests": {"gt": 0},
-        "tag": {"not": None},
-    }
+    grouped.assert_awaited_once_with(
+        ("reporting-one", "reporting-two"), "openai/gpt-4-turbo", "2026-10-06", "2026-11-04"
+    )
 
 
 @pytest.mark.parametrize(
@@ -142,9 +136,7 @@ def test_tag_access_matches_alert_visibility(
     http, user = client
     user.user_role = role
     grouped = AsyncMock(return_value=[])
-    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(
-        table=SimpleNamespace(group_by=grouped)
-    )
+    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(deprecation_tags=grouped)
     response = http.get(
         "/alerting/model-deprecations/tags",
         params={"model": "test-model", "api_keys": ["one"], "start_date": "2026-10-06", "end_date": "2026-11-04"},
@@ -164,9 +156,7 @@ def test_tag_query_rejects_more_than_100_keys_before_database_access(client: tup
 
     http, _ = client
     grouped = AsyncMock(return_value=[])
-    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(
-        table=SimpleNamespace(group_by=grouped)
-    )
+    http.app.dependency_overrides[alert_tag_repository] = lambda: SimpleNamespace(deprecation_tags=grouped)
     response = http.get(
         "/alerting/model-deprecations/tags",
         params={

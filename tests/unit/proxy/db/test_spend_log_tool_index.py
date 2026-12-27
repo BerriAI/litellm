@@ -25,6 +25,8 @@ from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.utils import ModelResponse
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _response_with_tool_calls(*names: str) -> SimpleNamespace:
     tool_calls = [SimpleNamespace(function=SimpleNamespace(name=name)) for name in names]
@@ -46,7 +48,7 @@ class _FakeBatcher:
 
 def _prisma(batch_: MagicMock) -> MagicMock:
     prisma = MagicMock()
-    prisma.db.batch_ = batch_
+    prisma.db.tx = batch_
     prisma.db.litellm_spendlogtoolindex.create_many = engine_call()
     return prisma
 
@@ -378,7 +380,7 @@ class TestFlushToolUsageTransactions:
             (txn.request_id, tool_name) for txn in transactions for tool_name in tool_names
         ]
         batcher.litellm_spendlogtoolindex.create_many.assert_not_called()
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
         assert batcher.litellm_dailytoolspend.upsert.call_count == len(tool_names)
 
     @pytest.mark.asyncio
@@ -392,7 +394,7 @@ class TestFlushToolUsageTransactions:
         monkeypatch.setattr("litellm.proxy.db.spend_log_tool_index.asyncio.sleep", fake_sleep)
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         assert prisma.db.litellm_spendlogtoolindex.create_many.await_count == 2
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
         batcher.litellm_dailytoolspend.upsert.assert_called_once()
 
     @pytest.mark.asyncio
@@ -402,13 +404,13 @@ class TestFlushToolUsageTransactions:
         with pytest.raises(httpx.ReadTimeout):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
         prisma.db.litellm_spendlogtoolindex.create_many.assert_awaited_once()
-        prisma.db.batch_.assert_not_called()
+        prisma.db.tx.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_empty_batch_touches_nothing(self):
         prisma, _ = _prisma_with_batcher()
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[])
-        prisma.db.batch_.assert_not_called()
+        prisma.db.tx.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_connection_errors_retry_and_succeed(self, monkeypatch):
@@ -423,7 +425,7 @@ class TestFlushToolUsageTransactions:
 
         monkeypatch.setattr("litellm.proxy.db.spend_log_tool_index.asyncio.sleep", fake_sleep)
         await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        assert prisma.db.batch_.call_count == 2
+        assert prisma.db.tx.call_count == 2
         assert len(sleeps) == 1
         batcher.litellm_dailytoolspend.upsert.assert_called_once()
 
@@ -439,14 +441,14 @@ class TestFlushToolUsageTransactions:
             await flush_tool_usage_transactions(
                 prisma_client=prisma, transactions=[_transaction("r1")], n_retry_times=2
             )
-        assert prisma.db.batch_.call_count == 3
+        assert prisma.db.tx.call_count == 3
 
     @pytest.mark.asyncio
     async def test_non_connection_errors_do_not_retry(self):
         prisma = _prisma(MagicMock(side_effect=ValueError("bad data")))
         with pytest.raises(ValueError, match="bad data"):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("ambiguous_error", ["ReadTimeout", "ReadError"])
@@ -459,7 +461,7 @@ class TestFlushToolUsageTransactions:
         prisma = _prisma(MagicMock(side_effect=error))
         with pytest.raises((httpx.ReadTimeout, httpx.ReadError)):
             await flush_tool_usage_transactions(prisma_client=prisma, transactions=[_transaction("r1")])
-        prisma.db.batch_.assert_called_once()
+        prisma.db.tx.assert_called_once()
 
 
 @pytest.mark.asyncio

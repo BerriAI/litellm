@@ -35,3 +35,34 @@ class DailyGuardrailMetricsRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_DailyGuardrailMetrics.model_validate_json(row) for row in stored]
+
+    async def add_counts(
+        self,
+        guardrail_id: str,
+        date: str,
+        requests_evaluated: int,
+        passed_count: int,
+        blocked_count: int,
+        flagged_count: int,
+    ) -> int:
+        return await self._repository.add_counts(
+            guardrail_id, date, (requests_evaluated, passed_count, blocked_count, flagged_count)
+        )
+
+    async def add_timed_counts(
+        self,
+        guardrail_id: str,
+        date: str,
+        requests_evaluated: int,
+        passed_count: int,
+        blocked_count: int,
+        flagged_count: int,
+        total_latency_ms: float,
+        latency_count: int,
+    ) -> int:
+        return await self._repository.add_timed_counts(
+            guardrail_id,
+            date,
+            (requests_evaluated, passed_count, blocked_count, flagged_count),
+            (total_latency_ms, latency_count),
+        )

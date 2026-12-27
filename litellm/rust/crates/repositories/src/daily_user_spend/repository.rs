@@ -208,6 +208,26 @@ impl DailyUserSpendRepository {
             })
             .await
     }
+    pub async fn roi_by_user_day(
+        &self,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyUserSpend"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::roi_by_user_day(db, start, end).await
+                    })
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

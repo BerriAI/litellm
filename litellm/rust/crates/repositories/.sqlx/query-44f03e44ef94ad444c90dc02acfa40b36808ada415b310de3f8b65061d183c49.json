@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DailyGuardrailMetrics\" AS d (\n    guardrail_id, date, requests_evaluated, passed_count, blocked_count, flagged_count, total_latency_ms, latency_count, created_at, updated_at\n)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC')\nON CONFLICT (guardrail_id, date) DO UPDATE SET\n    requests_evaluated = d.requests_evaluated + EXCLUDED.requests_evaluated,\n    passed_count = d.passed_count + EXCLUDED.passed_count,\n    blocked_count = d.blocked_count + EXCLUDED.blocked_count,\n    flagged_count = d.flagged_count + EXCLUDED.flagged_count,\n    total_latency_ms = d.total_latency_ms + EXCLUDED.total_latency_ms,\n    latency_count = d.latency_count + EXCLUDED.latency_count,\n    updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "44f03e44ef94ad444c90dc02acfa40b36808ada415b310de3f8b65061d183c49"
+}

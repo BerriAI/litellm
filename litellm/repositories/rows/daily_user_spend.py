@@ -78,3 +78,11 @@ class DailyUserSpendRowsRepository:
             start, end_day, api_key, user_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored, float_columns=("saved",))
+
+    async def roi_by_user_day(
+        self, start: str, end: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.roi_by_user_day(
+            start, end, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

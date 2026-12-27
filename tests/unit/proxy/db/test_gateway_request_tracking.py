@@ -7,7 +7,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from itertools import chain
+from itertools import chain, groupby
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -29,6 +29,8 @@ from litellm.proxy.db.gateway_request_tracking import (
 from litellm.proxy.db.log_db_metrics import record_db_io
 from litellm.proxy.middleware.billable_request_metrics_middleware import BillableCategory
 from litellm.types.proxy.gateway_requests import GatewayRequestCounts, GatewayRequestKey
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 _NOW: Final = datetime(2026, 3, 14, 12, 0, tzinfo=timezone.utc)
 _DAY: Final = _NOW.strftime("%Y-%m-%d")
@@ -147,7 +149,7 @@ class FakeDB:
     async def execute_raw(self, query: str, *args: object) -> int:
         record_db_io()
         self.statements.append((query, args))
-        return len(args) // 5
+        return len(json.loads(args[0]))
 
 
 class FakePrismaClient:
@@ -156,33 +158,21 @@ class FakePrismaClient:
 
 
 def _rows_written(client: FakePrismaClient) -> list[tuple[object, ...]]:
-    """Every (date, category, route, successful, failed) tuple the database received, in statement order."""
-    return list(chain.from_iterable(_main_rows_for_statement(query, params) for query, params in client.db.statements))
+    def totals(batch):
+        for key, group in groupby(batch, key=lambda row: (row["date"], row["category"], row["route"])):
+            rows: Final = tuple(group)
+            yield (*key, sum(row["successful_requests"] for row in rows), sum(row["failed_requests"] for row in rows))
 
-
-def _main_param_offset(query: str) -> int:
-    main_query: Final[str] = query[query.index('INSERT INTO "LiteLLM_DailyGatewayRequests"') :]
-    first_placeholder: Final[int] = main_query.index("$")
-    placeholder_type: Final[int] = main_query.index("::", first_placeholder)
-    offset: Final[int] = int(main_query[first_placeholder + 1 : placeholder_type]) - 1
-    return offset
-
-
-def _main_rows_for_statement(query: str, params: tuple[object, ...]) -> list[tuple[object, ...]]:
-    offset: Final[int] = _main_param_offset(query)
-    return [params[offset + i : offset + i + 5] for i in range(0, len(params) - offset, 5)]
+    return list(chain.from_iterable(totals(json.loads(args[0])) for _, args in client.db.statements))
 
 
 def _failure_rows_written(client: FakePrismaClient) -> list[tuple[object, ...]]:
-    return list(
-        chain.from_iterable(_failure_rows_for_statement(query, params) for query, params in client.db.statements)
-    )
-
-
-def _failure_rows_for_statement(query: str, params: tuple[object, ...]) -> list[tuple[object, ...]]:
-    if 'INSERT INTO "LiteLLM_DailyGatewayFailedRequests"' not in query:
-        return []
-    return [params[i : i + 5] for i in range(0, _main_param_offset(query), 5)]
+    rows: Final = chain.from_iterable(json.loads(args[0]) for _, args in client.db.statements)
+    return [
+        (row["date"], row["category"], row["route"], row["status_code"], row["failed_requests"])
+        for row in rows
+        if row["failed_requests"] and row["status_code"] is not None
+    ]
 
 
 def test_commit_increments_with_a_single_statement_for_the_whole_snapshot():
@@ -199,36 +189,10 @@ def test_commit_increments_with_a_single_statement_for_the_whole_snapshot():
     asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=snapshot))
 
     assert len(client.db.statements) == 1
-    sql, params = client.db.statements[0]
-    assert sql.count("ON CONFLICT") == 1
-    assert sql.count("(NOW() AT TIME ZONE 'UTC'))") == 5
-    assert len(params) == 25
+    assert len(_rows_written(client)) == len(snapshot)
 
 
-def test_commit_sql_adds_to_the_existing_row_instead_of_replacing_it():
-    """A worker only knows its own share; the SQL must add EXCLUDED onto the stored count."""
-    client = FakePrismaClient()
-    snapshot = {
-        GatewayRequestKey(date="2026-08-01", category="llm", route="/chat/completions"): (
-            GatewayRequestCounts(successful_requests=7, failed_requests=2)
-        )
-    }
-
-    asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=snapshot))
-
-    sql, params = client.db.statements[0]
-    assert 'INSERT INTO "LiteLLM_DailyGatewayRequests"' in sql
-    assert 'ON CONFLICT ("date", "category", "route") DO UPDATE SET' in sql
-    assert (
-        '"successful_requests" = "LiteLLM_DailyGatewayRequests"."successful_requests" + EXCLUDED."successful_requests"'
-        in sql
-    )
-    assert '"failed_requests" = "LiteLLM_DailyGatewayRequests"."failed_requests" + EXCLUDED."failed_requests"' in sql
-    assert params == ("2026-08-01", "llm", "/chat/completions", 7, 2)
-
-
-def test_commit_placeholders_line_up_with_params():
-    """$n positions are generated per row; a drift here silently swaps a route for a count."""
+def test_commit_keeps_each_routes_counts_separate():
     client = FakePrismaClient()
     snapshot = {
         GatewayRequestKey(date="2026-08-01", category="llm", route="/chat/completions"): (
@@ -241,11 +205,10 @@ def test_commit_placeholders_line_up_with_params():
 
     asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=snapshot))
 
-    sql, params = client.db.statements[0]
-    assert "($1::text, $2::text, $3::text, $4::bigint, $5::bigint," in sql
-    assert "($6::text, $7::text, $8::text, $9::bigint, $10::bigint," in sql
-    assert "$11" not in sql
-    assert params == ("2026-08-01", "llm", "/chat/completions", 1, 0, "2026-08-01", "mcp", "/mcp", 0, 3)
+    assert _rows_written(client) == [
+        ("2026-08-01", "llm", "/chat/completions", 1, 0),
+        ("2026-08-01", "mcp", "/mcp", 0, 3),
+    ]
 
 
 def test_commit_upserts_per_status_and_sums_main_table_counts_in_one_statement():
@@ -259,32 +222,6 @@ def test_commit_upserts_per_status_and_sums_main_table_counts_in_one_statement()
     asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=accumulator.drain()))
 
     assert len(client.db.statements) == 1
-    sql, params = client.db.statements[0]
-    assert sql.startswith('WITH failed AS (INSERT INTO "LiteLLM_DailyGatewayFailedRequests"')
-    assert sql.index('INSERT INTO "LiteLLM_DailyGatewayFailedRequests"') < sql.index(
-        'INSERT INTO "LiteLLM_DailyGatewayRequests"'
-    )
-    assert "$1::text, $2::text, $3::text, $4::integer, $5::bigint" in sql
-    assert "$6::text, $7::text, $8::text, $9::integer, $10::bigint" in sql
-    assert "$11::text, $12::text, $13::text, $14::bigint, $15::bigint" in sql
-    assert "$16" not in sql
-    assert params == (
-        _DAY,
-        "llm",
-        "/chat/completions",
-        429,
-        1,
-        _DAY,
-        "llm",
-        "/chat/completions",
-        500,
-        1,
-        _DAY,
-        "llm",
-        "/chat/completions",
-        2,
-        2,
-    )
     assert _failure_rows_written(client) == [
         (_DAY, "llm", "/chat/completions", 429, 1),
         (_DAY, "llm", "/chat/completions", 500, 1),
@@ -292,7 +229,7 @@ def test_commit_upserts_per_status_and_sums_main_table_counts_in_one_statement()
     assert _rows_written(client) == [(_DAY, "llm", "/chat/completions", 2, 2)]
 
 
-def test_success_only_snapshot_uses_only_the_existing_table_upsert():
+def test_success_only_snapshot_has_no_failed_requests():
     client: Final = FakePrismaClient()
     accumulator: Final = _accumulator()
     _record(accumulator, 200)
@@ -306,9 +243,7 @@ def test_success_only_snapshot_uses_only_the_existing_table_upsert():
 
     asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=snapshot))
 
-    sql, _ = client.db.statements[0]
-    assert sql.startswith('INSERT INTO "LiteLLM_DailyGatewayRequests"')
-    assert "LiteLLM_DailyGatewayFailedRequests" not in sql
+    assert _rows_written(client) == [(_DAY, "llm", "/chat/completions", 1, 0)]
     assert _failure_rows_written(client) == []
 
 
@@ -347,7 +282,7 @@ def test_commit_splits_a_backlog_into_bounded_statements():
 
     assert uncommitted == {}
     assert client.db.execute_raw.await_count == 2
-    assert len(client.db.execute_raw.await_args_list[0].args) - 1 == GATEWAY_REQUESTS_MAX_ROWS_PER_UPSERT * 5
+    assert len(json.loads(client.db.execute_raw.await_args_list[0].args[1])) == GATEWAY_REQUESTS_MAX_ROWS_PER_UPSERT
 
 
 def test_commit_keeps_a_route_total_and_its_status_rows_in_one_statement():
@@ -366,11 +301,11 @@ def test_commit_keeps_a_route_total_and_its_status_rows_in_one_statement():
     asyncio.run(commit_gateway_requests_to_db(prisma_client=client, snapshot=snapshot))
 
     assert client.db.execute_raw.await_count == 2
-    with_last: Final = [
-        awaited.args for awaited in client.db.execute_raw.await_args_list if "/last" in awaited.args[1:]
-    ]
-    assert len(with_last) == 1
-    assert with_last[0][1:].count("/last") == 3
+    last_chunks: Final = tuple(
+        tuple(row["status_code"] for row in json.loads(awaited.args[1]) if row["route"] == "/last")
+        for awaited in client.db.execute_raw.await_args_list
+    )
+    assert tuple(chunk for chunk in last_chunks if chunk) == ((429, 500),)
 
 
 def test_commit_hands_back_only_the_chunks_that_did_not_land():

@@ -27,3 +27,59 @@ pub(super) async fn daily_metrics(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn add_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::AddCountsParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::AddCountsParams {
+        guardrail_id,
+        date,
+        requests_evaluated,
+        passed_count,
+        blocked_count,
+        flagged_count,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/daily_guardrail_metrics/queries/add_counts.sql",
+        guardrail_id,
+        date,
+        requests_evaluated,
+        passed_count,
+        blocked_count,
+        flagged_count
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
+pub(super) async fn add_timed_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::AddTimedCountsParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::AddTimedCountsParams {
+        guardrail_id,
+        date,
+        requests_evaluated,
+        passed_count,
+        blocked_count,
+        flagged_count,
+        total_latency_ms,
+        latency_count,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/daily_guardrail_metrics/queries/add_timed_counts.sql",
+        guardrail_id,
+        date,
+        requests_evaluated,
+        passed_count,
+        blocked_count,
+        flagged_count,
+        total_latency_ms,
+        latency_count
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

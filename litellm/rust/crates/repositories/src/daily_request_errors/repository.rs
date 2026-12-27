@@ -82,4 +82,23 @@ impl DailyRequestErrorsRepository {
             })
             .await
     }
+    pub async fn add_request_errors(
+        &self,
+        rows: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: Some("LiteLLM_DailyRequestErrors"),
+            operation: Some("execute_raw"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::add_request_errors(db, rows).await,
+                )
+            })
+            .await
+    }
 }

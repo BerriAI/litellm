@@ -1,8 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_records
 from litellm.rust_bridge._rust import RustSpendLogToolIndexRepository
 
 if TYPE_CHECKING:
@@ -43,3 +44,6 @@ class SpendLogToolIndexRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_SpendLogToolIndex.model_validate_json(row) for row in stored]
+
+    async def index_tools(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.index_tools(encode_records(rows, ("request_id", "tool_name", "start_time")))

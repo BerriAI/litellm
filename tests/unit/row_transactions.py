@@ -223,6 +223,9 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "add_counts": ("daily_guardrail_metrics", "routed", True),
+        "add_funnel_events": ("shadow_eval_funnel", "routed", True),
+        "latest_checks": ("health_check", "routed", False),
         "release_expired_claims": ("shadow_eval_job", "routed", True),
         "funnel_totals": ("shadow_eval_job", "routed", False),
         "attempt_counts": ("shadow_eval_attempt", "routed", False),
@@ -722,6 +725,71 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if name in {"add_request_errors", "add_route_counts", "record_discoveries"}:
+        domain: Final = {
+            "add_request_errors": "daily_request_errors",
+            "add_route_counts": "daily_gateway_requests",
+            "record_discoveries": "tool",
+        }[name]
+        return await _statement(client.db, domain, name, (json.dumps(args[0]),), True)
+    if name == "latest_for_models":
+        return await _statement(_target(client, "routed", use_writer), "health_check", name, (list(args[0]),), False)
+    if name in {"index_tools", "index_guardrails"}:
+        return await getattr(client.db, table).create_many(data=args[0], skip_duplicates=True)
+    if name == "add_daily_totals":
+        for total in args[0]:
+            key: Final = {field: total[field] for field in ("date", "tool_name")}
+            changes: Final = {field: {"increment": value} for field, value in total.items() if field not in key}
+            client.db.litellm_dailytoolspend.upsert(
+                where={"date_tool_name": key}, data={"create": total, "update": changes}
+            )
+        return len(args[0])
+    if name == "add_timed_counts":
+        fields: Final = (
+            "requests_evaluated",
+            "passed_count",
+            "blocked_count",
+            "flagged_count",
+            "total_latency_ms",
+            "latency_count",
+        )
+        increments: Final = dict(zip(fields, args[2:], strict=True))
+        keys: Final = {"guardrail_id": args[0], "date": args[1]}
+        return await getattr(client.db, table).upsert(
+            where={"guardrail_id_date": keys},
+            data={"create": {**keys, **increments}, "update": {k: {"increment": v} for k, v in increments.items()}},
+        )
+    if name in {"window_for_user", "window_for_team", "window_for_key"}:
+        column: Final = {"window_for_key": "api_key", "window_for_team": "team_id", "window_for_user": "user"}[name]
+        return await getattr(client.db, table).group_by(
+            by=[column], where={column: args[0], "startTime": {"gte": args[1]}}, sum={"spend": True}
+        )
+    if name == "tools_by_input_policy":
+        return await client.db.litellm_tooltable.find_many(
+            where={"input_policy": args[0]} if args[0] else {}, order={"created_at": "desc"}
+        )
+    if name == "set_policies":
+        return await client.db.litellm_tooltable.upsert(
+            where={"tool_name": args[0]["tool_name"]}, data={"create": args[0], "update": args[1]}
+        )
+    if name in {"roi_by_user_day", "top_tools", "daily_for_tools"}:
+        window: Final = {"date": {"gte": args[0], "lte": args[1]}}
+        rows: Final = getattr(client.db, table)
+        if name == "roi_by_user_day":
+            return await rows.group_by(
+                by=["user_id", "date"], sum={"spend": True, "api_requests": True}, where=window, order={"date": "asc"}
+            )
+        if name == "top_tools":
+            return await rows.group_by(
+                by=["tool_name"],
+                sum={"spend": True, "total_tokens": True, "request_count": True},
+                where=window,
+                order={"_sum": {"spend": "desc"}},
+                take=args[2],
+            )
+        return await rows.find_many(
+            where={**window, "tool_name": {"in": list(args[2])}}, order=[{"date": "asc"}, {"spend": "desc"}]
+        )
     if name in ("delete_deployment_day", "insert_deployment_charges", "upsert_deployment_charges"):
         daily: Final = _target(client, "client", True).litellm_dailyteamspend
         day, api_key, model, *batch = args

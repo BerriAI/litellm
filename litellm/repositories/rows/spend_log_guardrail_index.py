@@ -1,8 +1,9 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.row_values import encode_records
 from litellm.rust_bridge._rust import RustSpendLogGuardrailIndexRepository
 
 if TYPE_CHECKING:
@@ -53,4 +54,9 @@ class SpendLogGuardrailIndexRowsRepository:
             rust_database.utc(start) if start is not None else None,
             rust_database.utc(end) if end is not None else None,
             use_writer=rust_database.read_from_writer(use_writer),
+        )
+
+    async def index_guardrails(self, rows: Sequence[Mapping[str, object]]) -> int:
+        return await self._repository.index_guardrails(
+            encode_records(rows, ("request_id", "guardrail_id", "policy_id", "start_time"))
         )

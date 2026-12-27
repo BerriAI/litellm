@@ -12,7 +12,7 @@ POST /v1/tool/policy            - Update the input_policy / output_policy for a 
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias, TypeVar, overload
+from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import Field, TypeAdapter
@@ -22,11 +22,6 @@ from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_DailyToolSpend as PrismaDailyToolSpendRow
-    from prisma.models import LiteLLM_ObjectPermissionTable as PrismaObjectPermissionRow
-    from prisma.models import LiteLLM_SpendLogs as PrismaSpendLogRow
-    from prisma.models import LiteLLM_SpendLogToolIndex as PrismaSpendLogToolIndexRow
-    from prisma.models import LiteLLM_TeamTable as PrismaTeamRow
-    from prisma.models import LiteLLM_VerificationToken as PrismaVerificationTokenRow
 
     from litellm.proxy.utils import PrismaClient
 
@@ -34,16 +29,6 @@ from litellm._logging import verbose_proxy_logger
 from litellm.constants import TOOL_SPEND_TOP_TOOLS
 from litellm.proxy._types import CommonProxyErrors, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.repositories.object_permission_repository import ObjectPermissionRepository
-from litellm.repositories.spend_logs_repository import SpendLogsRepository
-from litellm.repositories.table_repositories import (
-    DailyToolSpendRepository,
-    SpendLogToolIndexRepository,
-)
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.types.tool_management import (
     LiteLLM_ToolTableRow,
     ToolDetailResponse,
@@ -60,70 +45,13 @@ from litellm.types.tool_management import (
     ToolUsageLogsResponse,
 )
 
-_RowT_co = TypeVar("_RowT_co", covariant=True)
-
 if TYPE_CHECKING:
-
-    class _TableOps(Protocol[_RowT_co]):
-        async def find_many(
-            self,
-            where: Mapping[str, object] | None = None,
-            order: Mapping[str, object] | Sequence[Mapping[str, object]] | None = None,
-            skip: int | None = None,
-            take: int | None = None,
-        ) -> Sequence[_RowT_co]: ...
-
-        async def find_unique(self, where: Mapping[str, object]) -> _RowT_co | None: ...
-
-        async def count(self, where: Mapping[str, object] | None = None) -> int: ...
-
-        async def create(self, data: Mapping[str, object]) -> _RowT_co: ...
-
-        async def update_many(
-            self,
-            where: Mapping[str, object],
-            data: Mapping[str, object],
-        ) -> int: ...
-
-        async def delete(self, where: Mapping[str, object]) -> _RowT_co | None: ...
-
-        async def group_by(
-            self,
-            by: Sequence[str],
-            sum: Mapping[str, bool] | None = None,
-            where: Mapping[str, object] | None = None,
-            order: Mapping[str, object] | None = None,
-            take: int | None = None,
-        ) -> Sequence[Mapping[str, object]]: ...
 
     class _SpendLogRow(Protocol):
         @property
         def messages(self) -> object: ...
         @property
         def proxy_server_request(self) -> str | Mapping[str, object] | None: ...
-
-
-@overload
-def _typed_table(repo: DailyToolSpendRepository) -> "_TableOps[PrismaDailyToolSpendRow]": ...
-@overload
-def _typed_table(repo: SpendLogToolIndexRepository) -> "_TableOps[PrismaSpendLogToolIndexRow]": ...
-@overload
-def _typed_table(repo: SpendLogsRepository) -> "_TableOps[PrismaSpendLogRow]": ...
-@overload
-def _typed_table(repo: VerificationTokenRepository) -> "_TableOps[PrismaVerificationTokenRow]": ...
-@overload
-def _typed_table(repo: TeamRepository) -> "_TableOps[PrismaTeamRow]": ...
-@overload
-def _typed_table(repo: ObjectPermissionRepository) -> "_TableOps[PrismaObjectPermissionRow]": ...
-def _typed_table(
-    repo: DailyToolSpendRepository
-    | SpendLogToolIndexRepository
-    | SpendLogsRepository
-    | VerificationTokenRepository
-    | TeamRepository
-    | ObjectPermissionRepository,
-) -> object:
-    return repo.table
 
 
 router: Final = APIRouter()
@@ -276,16 +204,9 @@ async def get_tool_spend(
     start_day: Final = _parse_day_start(start_date) or end_day - timedelta(days=30)
     start_str: Final = start_day.strftime("%Y-%m-%d")
     end_str: Final = end_day.strftime("%Y-%m-%d")
-    date_window: Final = {"date": {"gte": start_str, "lte": end_str}}
-
-    table: Final = _typed_table(DailyToolSpendRepository(prisma_client))
     top_tools: Final = _TOP_TOOL_ROWS.validate_python(
-        await table.group_by(
-            by=["tool_name"],
-            sum={"spend": True, "total_tokens": True, "request_count": True},
-            where=date_window,
-            order={"_sum": {"spend": "desc"}},
-            take=TOOL_SPEND_TOP_TOOLS,
+        await database_rows.DailyToolSpendRowsRepository(prisma_client).top_tools(
+            start_str, end_str, TOOL_SPEND_TOP_TOOLS
         )
         or []
     )
@@ -300,9 +221,8 @@ async def get_tool_spend(
     ]
 
     daily_rows: Final[Sequence[PrismaDailyToolSpendRow]] = (
-        await table.find_many(
-            where={**date_window, "tool_name": {"in": [row.tool_name for row in top_tools]}},
-            order=[{"date": "asc"}, {"spend": "desc"}],
+        await database_rows.DailyToolSpendRowsRepository(prisma_client).daily_for_tools(
+            start_str, end_str, tuple(row.tool_name for row in top_tools)
         )
         if top_tools
         else []

@@ -383,6 +383,7 @@ async def test_guardrail_overview_and_detail_keep_run_counts_before_latency_and_
     from litellm.proxy import proxy_server
     from litellm.proxy._types import UserAPIKeyAuth
     from litellm.proxy.guardrails.usage_endpoints import guardrails_usage_detail, guardrails_usage_overview
+    from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
 
     with migrated_database() as url:
         write_rows(
@@ -409,10 +410,21 @@ async def test_guardrail_overview_and_detail_keep_run_counts_before_latency_and_
             monkeypatch.setattr(proxy_server, "prisma_client", client)
             admin: Final = UserAPIKeyAuth(user_role="proxy_admin")
             date: Final = "2026-04-24"
+            await process_spend_logs_guardrail_usage(
+                client,
+                [
+                    {
+                        "request_id": uuid.uuid4().hex,
+                        "startTime": date + "T11:00:00Z",
+                        "metadata": {"guardrail_information": [{"guardrail_name": "words", "duration": 0.1}]},
+                    }
+                ],
+                pending=PendingRollups(),
+            )
             overview: Final = await guardrails_usage_overview(date, date, admin)
             detail: Final = await guardrails_usage_detail("word-filter", date, date, admin)
-            assert [(r.requestsEvaluated, r.avgLatency) for r in overview.rows if r.id == "word-filter"] == [(4, None)]
-            assert (detail.requestsEvaluated, detail.avgLatency, detail.usage_units) == (4, None, {})
+            assert [(r.requestsEvaluated, r.avgLatency) for r in overview.rows if r.id == "word-filter"] == [(5, None)]
+            assert (detail.requestsEvaluated, detail.avgLatency, detail.usage_units) == (5, None, {})
 
 
 @pytest.mark.asyncio

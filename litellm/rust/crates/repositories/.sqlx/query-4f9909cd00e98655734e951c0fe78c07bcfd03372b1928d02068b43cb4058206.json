@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT jsonb_build_object('spend', SUM(spend)) AS \"_sum\"\n    FROM \"LiteLLM_SpendLogs\"\n    WHERE \"team_id\" = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')\n    GROUP BY \"team_id\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4f9909cd00e98655734e951c0fe78c07bcfd03372b1928d02068b43cb4058206"
+}

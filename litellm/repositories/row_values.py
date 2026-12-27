@@ -1,5 +1,5 @@
 import json
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import Final, TypeVar
 
@@ -22,11 +22,22 @@ def _encoded(value: object, json_field: bool) -> object:
     return value
 
 
-def encode_fields(values: Mapping[str, object], fields: tuple[str, ...], json_fields: tuple[str, ...] = ()) -> str:
-    if not values.keys() <= set(fields):
+def _record(values: Mapping[str, object], fields: frozenset[str], json_fields: tuple[str, ...]) -> Mapping[str, object]:
+    if not values.keys() <= fields:
         raise ValueError("Unexpected field in database write")
-    payload: Final = {key: _encoded(value, key in json_fields) for key, value in values.items()}
+    return {key: _encoded(value, key in json_fields) for key, value in values.items()}
+
+
+def encode_fields(values: Mapping[str, object], fields: tuple[str, ...], json_fields: tuple[str, ...] = ()) -> str:
+    payload: Final = _record(values, frozenset(fields), json_fields)
     return json.dumps(payload, allow_nan=False, ensure_ascii=False, separators=(",", ":"))
+
+
+def encode_records(rows: Sequence[Mapping[str, object]], fields: tuple[str, ...]) -> str:
+    allowed: Final = frozenset(fields)
+    return json.dumps(
+        tuple(_record(row, allowed, ()) for row in rows), allow_nan=False, ensure_ascii=False, separators=(",", ":")
+    )
 
 
 _Row = TypeVar("_Row")

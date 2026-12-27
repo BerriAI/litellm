@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -13,7 +13,7 @@ import pytest
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.caching.redis_cache import RedisCache
+from litellm.caching.redis_batch import request_redis_batch_scope
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.db.spend_counter_reseed import SpendCounterReseed
 from litellm.proxy.spend_tracking.spend_counter_batch import (
@@ -25,19 +25,22 @@ from litellm.proxy.spend_tracking.spend_counter_batch import (
     release_spend_counter_batch,
     spend_counter_batch_scope,
 )
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore
 from litellm.rust_bridge._rust import RedisStoreError
-from litellm.caching.redis_batch import request_redis_batch_scope
 from tests.unit.caching.redis_batch_double import FakeNativePending, FakeNatives, fake_send
-from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 from tests.unit.proxy.spend_tracking.native_budgets_replica import (
     RespRedis,
     install_native_owner,
     native_reservation,
-    reserve_budget_for_request as native_reserve_budget_for_request,
     resp_store,
 )
-from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore
+from tests.unit.proxy.spend_tracking.native_budgets_replica import (
+    reserve_budget_for_request as native_reserve_budget_for_request,
+)
+from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 TOKEN = UserAPIKeyAuth(token="hashed", team_id="team", user_id="user", org_id="org")
 TOKEN_KEYS = frozenset(

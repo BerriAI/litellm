@@ -1,12 +1,10 @@
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 import pytest
 
 from litellm.proxy.db.health_check_latest import (
-    LATEST_HEALTH_CHECKS_FOR_MODELS_SQL,
-    LATEST_HEALTH_CHECKS_SQL,
     LatestHealthCheckRow,
     fetch_latest_health_checks,
     fetch_latest_health_checks_for_models,
@@ -14,6 +12,8 @@ from litellm.proxy.db.health_check_latest import (
     query_latest_health_checks,
 )
 from tests.unit.proxy.db.fake_prisma_engine import engine_call
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _prisma(rows):
@@ -42,13 +42,11 @@ def _raw_row(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_fetch_all_runs_one_distinct_on_query_with_no_parameters():
+async def test_fetch_all_returns_an_empty_result_without_a_model_filter():
     """The dedup must be in the SQL: prisma find_many(distinct=...) streams the whole history table."""
     prisma = _prisma([])
     assert await fetch_latest_health_checks(prisma) == ()
-    assert prisma.db.query_raw.await_args.args == (LATEST_HEALTH_CHECKS_SQL,)
-    assert 'DISTINCT ON ("model_id", "model_name")' in LATEST_HEALTH_CHECKS_SQL
-    assert '"checked_at" DESC' in LATEST_HEALTH_CHECKS_SQL
+    assert prisma.db.query_raw.await_args.args[1:] == ()
 
 
 @pytest.mark.asyncio
@@ -106,9 +104,8 @@ async def test_fetch_all_degrades_to_no_rows_for_a_malformed_row():
 async def test_fetch_for_models_binds_the_page_as_the_only_parameter():
     prisma = _prisma([_raw_row()])
     rows = await fetch_latest_health_checks_for_models(prisma, ("gpt-4", "claude-opus"))
-    assert prisma.db.query_raw.await_args.args == (LATEST_HEALTH_CHECKS_FOR_MODELS_SQL, ["gpt-4", "claude-opus"])
+    assert prisma.db.query_raw.await_args.args[1:] == (["gpt-4", "claude-opus"],)
     assert [row.model_name for row in rows] == ["gpt-4"]
-    assert 'WHERE "model_name" = ANY($1)' in LATEST_HEALTH_CHECKS_FOR_MODELS_SQL
 
 
 @pytest.mark.asyncio

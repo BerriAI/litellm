@@ -48,3 +48,19 @@ class HealthCheckRowsRepository:
             )
         )
         return LiteLLM_HealthCheckTable.model_validate_json(stored)
+
+    async def latest_for_models(
+        self, names: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.latest_for_models(
+            list(names), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("checked_at", "created_at", "updated_at"), float_columns=("response_time_ms",)
+        )
+
+    async def latest_checks(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.latest_checks(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(
+            stored, timestamp_columns=("checked_at", "created_at", "updated_at"), float_columns=("response_time_ms",)
+        )

@@ -65,4 +65,66 @@ impl RustDailyGuardrailMetricsRepository {
             })?,
         )
     }
+
+    fn add_counts<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        date: String,
+        counts: (i64, i64, i64, i64),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (requests_evaluated, passed_count, blocked_count, flagged_count) = counts;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .add_counts(litellm_repositories::AddCountsParams {
+                        guardrail_id: &guardrail_id,
+                        date: &date,
+                        requests_evaluated,
+                        passed_count,
+                        blocked_count,
+                        flagged_count,
+                    })
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn add_timed_counts<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_id: String,
+        date: String,
+        counts: (i64, i64, i64, i64),
+        latency: (f64, i64),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (requests_evaluated, passed_count, blocked_count, flagged_count) = counts;
+        let (total_latency_ms, latency_count) = latency;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .add_timed_counts(litellm_repositories::AddTimedCountsParams {
+                        guardrail_id: &guardrail_id,
+                        date: &date,
+                        requests_evaluated,
+                        passed_count,
+                        blocked_count,
+                        flagged_count,
+                        total_latency_ms,
+                        latency_count,
+                    })
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

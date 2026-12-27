@@ -1285,6 +1285,48 @@ pub(super) async fn insert_request_if_new(
     .await?)
 }
 
+pub(super) async fn window_for_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    window_start: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/window_for_key.sql",
+        entity_id,
+        window_start
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn window_for_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    window_start: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/window_for_team.sql",
+        entity_id,
+        window_start
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn window_for_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    window_start: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/window_for_user.sql",
+        entity_id,
+        window_start
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

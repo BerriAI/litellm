@@ -26,9 +26,6 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
-from litellm.models.budget_window_spend import BudgetWindowSpend
-from litellm.proxy._types import Litellm_EntityType
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from unittest.mock import AsyncMock, MagicMock, call
 
 import pytest
@@ -36,31 +33,34 @@ from pydantic import BaseModel
 
 import litellm
 import litellm.proxy.proxy_server as ps
-from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm._internal_context import current_service_target
 from litellm.constants import GLOBAL_PROXY_SPEND_CACHE_KEY
+from litellm.models.budget_window_spend import BudgetWindowSpend
 from litellm.models.end_user import LiteLLM_EndUserTable
 from litellm.models.tag import LiteLLM_TagTable
 from litellm.models.team import LiteLLM_TeamTable, LiteLLM_TeamTableCachedObj
 from litellm.models.user import LiteLLM_UserTable
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import Litellm_EntityType, UserAPIKeyAuth
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_local
 from litellm.proxy.common_utils.cache_pydantic_utils import CacheCodec, CacheValue
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.team_endpoints import refresh_cached_team
-from litellm.redis.stores.spend_counters import user_window_counter
+from litellm.proxy.spend_tracking import legacy_spend_counters
 from litellm.proxy.spend_tracking.committed_spend import committed_spend_key
 from litellm.proxy.utils import hash_token
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.connection import connect
+from litellm.redis.stores.spend_counters import SpendCounterStore, user_window_counter
 from litellm.rust_bridge._rust import RedisStoreError
 from litellm.types.proxy.carried_budget_state import EntitySpendCounterKeys
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
 from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
-from tests.unit.proxy.spend_tracking.native_budgets_replica import native_reservation
-from litellm.redis.stores.connection import connect
-from litellm.redis.stores.spend_counters import SpendCounterStore
 
 from .conftest import normalize
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _spend_counters(monkeypatch: pytest.MonkeyPatch, **fake: object) -> FakeSpendCounters:
@@ -347,7 +347,9 @@ async def test_get_current_spend_floors_window_against_maintained_row(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_get_current_spend_floors_window_against_logs_when_row_stale(monkeypatch, rust_auth_stores: RustAuthStores):
+async def test_get_current_spend_floors_window_against_logs_when_row_stale(
+    monkeypatch, rust_auth_stores: RustAuthStores
+):
     """A row left behind at a crossed window boundary must not be read as the
     current window's spend; the aggregate stays the fallback."""
     from datetime import timedelta, timezone
@@ -948,7 +950,9 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
 
 @pytest.mark.asyncio
 async def test_reconcile_budget_reservation_for_counter_update_returns_empty_set_when_none():
-    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(budget_reservation=None, response_cost=1.0)
+    result = await legacy_spend_counters._reconcile_budget_reservation_for_counter_update(
+        budget_reservation=None, response_cost=1.0
+    )
     assert result.reserved_counter_keys == frozenset()
     assert result.pending == ()
 

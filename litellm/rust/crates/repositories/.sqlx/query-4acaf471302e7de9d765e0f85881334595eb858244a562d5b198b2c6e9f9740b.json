@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('checked_at', to_char(result.\"checked_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'updated_at', to_char(result.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT DISTINCT ON (\"model_id\", \"model_name\")\n       \"health_check_id\", \"model_name\", \"model_id\", \"status\",\n       \"healthy_count\", \"unhealthy_count\", \"error_message\",\n       \"response_time_ms\", \"details\", \"checked_by\",\n       \"checked_at\", \"created_at\", \"updated_at\"\nFROM \"LiteLLM_HealthCheckTable\"\nORDER BY \"model_id\" ASC, \"model_name\" ASC, \"checked_at\" DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "4acaf471302e7de9d765e0f85881334595eb858244a562d5b198b2c6e9f9740b"
+}

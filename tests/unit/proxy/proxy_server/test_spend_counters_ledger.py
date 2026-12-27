@@ -1,7 +1,7 @@
 from collections import Counter
 from collections.abc import Sequence
-from typing import Final
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,6 +25,8 @@ from tests.unit.proxy.spend_counters_ledger_twin import (
     rust_redis_store,
 )
 from tests.unit.proxy.spend_tracking.native_budgets_replica import RespRedis, native_reservation
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 # The Rust step warms every counter with one MGET and never reads a counter on its own, so the per-counter read hook
 # this scenario pins concurrency with has nothing to observe. tests/charge.rs pins the concurrent scopes in Rust
@@ -288,9 +290,9 @@ async def test_increment_spend_counters_pipeline_failure_invalidates_all_counter
             await _increment_every_spend_counter()
         memory: Final = store.snapshot()
 
-    assert [
-        command[0] for command in redis.commands if command[0] not in ("INCRBYFLOAT", "EXPIRE", "DEL")
-    ] == ["MGET"], "only the warm-check read runs besides the failed pipeline and the invalidation"
+    assert [command[0] for command in redis.commands if command[0] not in ("INCRBYFLOAT", "EXPIRE", "DEL")] == [
+        "MGET"
+    ], "only the warm-check read runs besides the failed pipeline and the invalidation"
     assert redis.deleted() == set(_PENDING_SPEND_COUNTER_KEYS)
     assert redis.values == {}
     assert memory == {}

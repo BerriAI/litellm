@@ -50,4 +50,62 @@ impl DailyGuardrailMetricsRepository {
             })
             .await
     }
+    pub async fn add_counts(&self, input: AddCountsParams<'_>) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "raw",
+            table: Some("LiteLLM_DailyGuardrailMetrics"),
+            operation: Some("raw"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::add_counts(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn add_timed_counts(
+        &self,
+        input: AddTimedCountsParams<'_>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_DailyGuardrailMetrics"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::add_timed_counts(db, input).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct AddCountsParams<'a> {
+    pub guardrail_id: &'a str,
+    pub date: &'a str,
+    pub requests_evaluated: i64,
+    pub passed_count: i64,
+    pub blocked_count: i64,
+    pub flagged_count: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct AddTimedCountsParams<'a> {
+    pub guardrail_id: &'a str,
+    pub date: &'a str,
+    pub requests_evaluated: i64,
+    pub passed_count: i64,
+    pub blocked_count: i64,
+    pub flagged_count: i64,
+    pub total_latency_ms: f64,
+    pub latency_count: i64,
 }

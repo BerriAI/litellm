@@ -1283,7 +1283,9 @@ async def test_tool_usage_flush_requeues_when_the_rollup_row_lock_times_out(
     rollup_batch = MagicMock()
     rollup_batch.__aenter__ = AsyncMock(return_value=MagicMock())
     rollup_batch.__aexit__ = AsyncMock(side_effect=_postgres_lock_timeout())
-    mock_prisma_client.db.batch_ = MagicMock(return_value=rollup_batch)
+    next_transaction: Final = MagicMock()
+    next_transaction.__aenter__ = AsyncMock(return_value=MagicMock(litellm_dailymodelusage=MagicMock()))
+    mock_prisma_client.db.tx = MagicMock(side_effect=(rollup_batch, next_transaction, next_transaction))
     mock_prisma_client.spend_log_transactions = []
     first, second = _tool_usage_transaction("r1"), _tool_usage_transaction("r2")
     mock_prisma_client.tool_usage_transactions = [first, second]
@@ -1297,10 +1299,10 @@ async def test_tool_usage_flush_requeues_when_the_rollup_row_lock_times_out(
     )
 
     assert {
-        "rollup_transactions": mock_prisma_client.db.batch_.call_count,
+        "models_after": mock_prisma_client.model_usage_transactions,
         "queue_after": mock_prisma_client.tool_usage_transactions,
         "autorouter_queue_after": mock_prisma_client.autorouter_turn_transactions,
-    } == {"rollup_transactions": 2, "queue_after": [first, second], "autorouter_queue_after": []}
+    } == {"models_after": [], "queue_after": [first, second], "autorouter_queue_after": []}
 
 
 def _model_usage_transaction(model: str) -> object:

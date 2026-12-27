@@ -6,6 +6,7 @@ that exposes litellm_tooltable.upsert / find_many / find_unique.
 import json
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from itertools import chain
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
@@ -83,25 +84,24 @@ def _make_prisma(
     return prisma
 
 
-def _statement(prisma) -> tuple[str, tuple[object, ...]]:
+def _discoveries(prisma):
     prisma.db.execute_raw.assert_awaited_once()
-    sql, *params = prisma.db.execute_raw.call_args.args
-    return sql, tuple(params)
+    return json.loads(prisma.db.execute_raw.await_args.args[1])
 
 
 @pytest.mark.asyncio
-async def test_batch_upsert_tools_inserts_a_new_tool_with_the_batch_call_count_and_adds_it_on_conflict():
+async def test_batch_upsert_tools_sends_the_batch_call_count_and_origin():
     prisma = _make_prisma()
     await batch_upsert_tools(
         prisma, [{"tool_name": "tool_a", "origin": "mcp_server", "created_by": None, "call_count": 4}]
     )
-    sql, params = _statement(prisma)
-    assert sql.startswith('INSERT INTO "LiteLLM_ToolTable"')
-    assert 'ON CONFLICT ("tool_name") DO UPDATE SET' in sql
-    assert '"call_count" = "LiteLLM_ToolTable"."call_count" + EXCLUDED."call_count"' in sql
-    assert '"input_policy"' not in sql, "policies come from the table defaults and are never overwritten"
-    assert params[1:] == ("tool_a", "mcp_server", 4, "system", "system", None, None, None, None)
-    prisma.db.litellm_tooltable.upsert.assert_not_awaited()
+    (row,) = _discoveries(prisma)
+    assert (row["tool_name"], row["origin"], row["call_count"], row["created_by"]) == (
+        "tool_a",
+        "mcp_server",
+        4,
+        "system",
+    )
 
 
 @pytest.mark.asyncio
@@ -128,19 +128,18 @@ async def test_batch_upsert_tools_drops_oversized_names_but_writes_healthy_rows(
         [{"tool_name": valid_name + "a", "key_alias": "customer"}, {"tool_name": valid_name}],
     )
 
-    _, params = _statement(prisma)
-    assert params[1:] == (valid_name, "user_defined", 1, "system", "system", None, None, None, None)
+    assert [row["tool_name"] for row in _discoveries(prisma)] == [valid_name]
 
 
 @pytest.mark.asyncio
-async def test_batch_upsert_tools_splits_batches_before_the_bind_limit() -> None:
+async def test_batch_upsert_tools_keeps_the_original_chunk_boundary() -> None:
     prisma = _make_prisma()
     names: Final = tuple(f"tool_{i}" for i in range(3277))
     await batch_upsert_tools(prisma, [{"tool_name": name} for name in names])
 
-    params: Final = tuple(call.args[1:] for call in prisma.db.execute_raw.await_args_list)
-    assert tuple(map(len, params)) == (32_760, 10)
-    assert tuple(name for statement in params for name in statement[1::10]) == names
+    chunks: Final = tuple(json.loads(call.args[1]) for call in prisma.db.execute_raw.await_args_list)
+    assert tuple(map(len, chunks)) == (3276, 1)
+    assert tuple(row["tool_name"] for row in chain.from_iterable(chunks)) == names
 
 
 @pytest.mark.asyncio
@@ -152,10 +151,10 @@ async def test_batch_upsert_many_tools_is_one_statement_with_one_row_per_distinc
         {"tool_name": "tool_a", "origin": "user_defined", "created_by": "bob", "call_count": 5},
     ]
     await batch_upsert_tools(prisma, items)
-    sql, params = _statement(prisma)
-    assert sql.count("$1::text") == 1 and "$11::text" in sql and "$21::text" not in sql
-    assert params[1:10] == ("tool_a", "mcp_server", 7, "system", "system", None, None, None, None)
-    assert params[11:20] == ("tool_b", "user_defined", 1, "alice", "alice", None, None, None, None)
+    assert [(r["tool_name"], r["origin"], r["call_count"], r["created_by"]) for r in _discoveries(prisma)] == [
+        ("tool_a", "mcp_server", 7, "system"),
+        ("tool_b", "user_defined", 1, "alice"),
+    ]
 
 
 @pytest.mark.asyncio
@@ -531,11 +530,7 @@ async def test_commit_with_redis_writes_every_workers_tools_in_one_statement_fro
         assert len(redis.lists[REDIS_TOOL_DISCOVERY_BUFFER_KEY]) == 2, "non-holders leave their tools for the holder"
         return
     assert REDIS_TOOL_DISCOVERY_BUFFER_KEY not in redis.lists, "the spend lock must not gate the tool drain"
-    prisma_client.db.execute_raw.assert_awaited_once()
-    sql, *params = prisma_client.db.execute_raw.call_args.args
-    assert sql.startswith('INSERT INTO "LiteLLM_ToolTable"') and 'ON CONFLICT ("tool_name")' in sql
-    rows = {params[i + 1]: params[i + 3] for i in range(0, len(params), 10)}
-    assert rows == {"get_weather": 3, "search": 1}, f"one row per tool summed across workers, got {params}"
+    assert {r["tool_name"]: r["call_count"] for r in _discoveries(prisma_client)} == {"get_weather": 3, "search": 1}
 
 
 @pytest.mark.asyncio
@@ -558,11 +553,7 @@ async def test_commit_without_redis_writes_only_this_workers_tools_in_one_statem
 
     assert redis.lists == {}, "without the buffer flag nothing goes through redis"
     assert queue.flush() == []
-    prisma_client.db.execute_raw.assert_awaited_once()
-    sql, *params = prisma_client.db.execute_raw.call_args.args
-    assert 'ON CONFLICT ("tool_name")' in sql
-    rows = {params[i + 1]: params[i + 3] for i in range(0, len(params), 10)}
-    assert rows == {"get_weather": 2, "search": 1}, f"got {params}"
+    assert {r["tool_name"]: r["call_count"] for r in _discoveries(prisma_client)} == {"get_weather": 2, "search": 1}
 
 
 @pytest.mark.asyncio
@@ -659,7 +650,7 @@ async def test_redis_drain_continues_after_a_failed_chunk_without_replaying_succ
 
     await commit_tool_discoveries(prisma, queue, buffer, lock, True)
 
-    attempted: Final = tuple(call.args[2] for call in prisma.db.execute_raw.await_args_list)
+    attempted: Final = tuple(json.loads(call.args[1])[0]["tool_name"] for call in prisma.db.execute_raw.await_args_list)
     assert attempted == (("first", "middle", "last", "middle") if retried else ("first", "middle", "last"))
     assert REDIS_TOOL_DISCOVERY_BUFFER_KEY not in redis.lists
 

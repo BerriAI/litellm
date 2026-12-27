@@ -15,24 +15,25 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import chain, groupby
-from types import MappingProxyType, TracebackType
-from typing import TYPE_CHECKING, Final, Literal, Protocol
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
-from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS, TOOL_NAME_MAX_UTF8_BYTES
 from litellm.litellm_core_utils.tool_fields import full_names_by_sent_name, recorded_bridged_tools
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.db_span import db_span
-from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
+from litellm.proxy.db.exception_handler import db_write_never_sent
+from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
-from litellm.repositories.table_repositories import SpendLogToolIndexRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -208,32 +209,18 @@ def build_tool_usage_transaction(
     )
 
 
-class _ToolRollupTable(Protocol):
-    def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
+def _tool_totals(rows: Sequence[tuple[str, str, float, int]]) -> tuple[Mapping[str, object], ...]:
+    def total(key: tuple[str, str], group: Iterable[tuple[str, str, float, int]]) -> Mapping[str, object]:
+        entries: Final = tuple(group)
+        return {
+            "date": key[0],
+            "tool_name": key[1],
+            "spend": sum(row[2] for row in entries),
+            "total_tokens": sum(row[3] for row in entries),
+            "request_count": len(entries),
+        }
 
-
-class _ToolRollupBatch(Protocol):
-    @property
-    def litellm_dailytoolspend(self) -> _ToolRollupTable: ...
-
-    def execute_raw(self, query: LiteralString, *args: object) -> None: ...
-
-
-class _ToolRollupBatchManager(Protocol):
-    async def __aenter__(self) -> _ToolRollupBatch: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
-
-
-def _tool_rollup_batch(prisma_client: PrismaClient) -> _ToolRollupBatchManager:
-    batch: Final[_ToolRollupBatchManager] = prisma_client.db.batch_()
-    return batch
+    return tuple(total(key, group) for key, group in groupby(rows, key=lambda entry: (entry[0], entry[1])))
 
 
 async def flush_tool_usage_transactions(
@@ -241,19 +228,7 @@ async def flush_tool_usage_transactions(
     transactions: Sequence[ToolUsageTransaction],
     n_retry_times: int = 3,
 ) -> None:
-    """Write the index rows as bounded standalone statements, then every rollup
-    upsert for the drained queue batch in one transaction. One flush fans out to
-    transactions x tools index rows, so the index write is split by the spend-log
-    statement budgets; a split inside ``batch_()`` would not help, since the
-    batcher ships every queued statement to the query engine as one payload.
-    Retries only ConnectError, the one failure that proves the statements never
-    reached the database; replayed index rows are no-ops under skip_duplicates.
-    Post-send failures (Read timeouts and errors) are ambiguous and are NOT
-    retried: the engine can abandon the transaction open on the pooled
-    connection, so a retry's statements stack into the same transaction and one
-    commit applies both increment sets. Ambiguous failures drop the batch; the
-    caller logs it at error. Callers must not add their own retry around this
-    function."""
+    """Index each chunk independently and add all day totals in one transaction."""
     if not transactions:
         return
 
@@ -267,42 +242,22 @@ async def flush_tool_usage_transactions(
         key=lambda entry: (entry[0], entry[1]),
     )
 
-    index_table: Final = SpendLogToolIndexRepository(prisma_client).table
+    totals: Final = _tool_totals(per_tool_day)
     for attempt in range(n_retry_times + 1):
         try:
             for statement_rows in spend_log_write_batches(
                 index_rows, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
             ):
                 async with db_span("index_spend_log_tools", "LiteLLM_SpendLogToolIndex"):
-                    await index_table.create_many(data=statement_rows, skip_duplicates=True)
+                    await database_rows.SpendLogToolIndexRowsRepository(prisma_client).index_tools(statement_rows)
             async with (
                 db_span("commit_daily_tool_spend", "LiteLLM_DailyToolSpend"),
-                _tool_rollup_batch(prisma_client) as batcher,
+                database_transactions.transaction(prisma_client) as batcher,
             ):
-                batcher.execute_raw(rollup_lock_timeout_sql())
-                for (date_key, tool_name), grouped in groupby(per_tool_day, key=lambda entry: (entry[0], entry[1])):
-                    entries = tuple(grouped)
-                    spend = sum(entry[2] for entry in entries)
-                    total_tokens = sum(entry[3] for entry in entries)
-                    batcher.litellm_dailytoolspend.upsert(
-                        where={"date_tool_name": {"date": date_key, "tool_name": tool_name}},
-                        data={
-                            "create": {
-                                "date": date_key,
-                                "tool_name": tool_name,
-                                "spend": spend,
-                                "total_tokens": total_tokens,
-                                "request_count": len(entries),
-                            },
-                            "update": {
-                                "spend": {"increment": spend},
-                                "total_tokens": {"increment": total_tokens},
-                                "request_count": {"increment": len(entries)},
-                            },
-                        },
-                    )
+                await apply_rollup_lock_timeout(batcher)
+                await database_rows.DailyToolSpendRowsRepository(batcher).add_daily_totals(totals)
             return
-        except DB_RETRY_SAFE_ERROR_TYPES:
-            if attempt >= n_retry_times:
+        except (*DB_RETRY_SAFE_ERROR_TYPES, database_transactions.QueryFailure) as error:
+            if attempt >= n_retry_times or not db_write_never_sent(error):
                 raise
             await asyncio.sleep(2.0**attempt + random.uniform(0, 1))

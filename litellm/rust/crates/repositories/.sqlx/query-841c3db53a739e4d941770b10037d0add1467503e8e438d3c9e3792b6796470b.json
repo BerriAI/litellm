@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_SpendLogToolIndex\" (request_id, tool_name, start_time)\nSELECT request_id, tool_name, start_time FROM jsonb_populate_recordset(NULL::\"LiteLLM_SpendLogToolIndex\", $1)\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "841c3db53a739e4d941770b10037d0add1467503e8e438d3c9e3792b6796470b"
+}

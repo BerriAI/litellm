@@ -37,3 +37,16 @@ pub(super) async fn usage_log_count(
     .fetch_one(executor)
     .await?)
 }
+
+pub(super) async fn index_guardrails(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/spend_log_guardrail_index/queries/index_guardrails.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

@@ -26,3 +26,21 @@ pub(super) async fn tag_activity(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn deprecation_tags(
+    executor: impl sqlx::PgExecutor<'_>,
+    api_keys: &[String],
+    model: &str,
+    start: &str,
+    end: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_tag_spend/queries/deprecation_tags.sql",
+        api_keys,
+        model,
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}

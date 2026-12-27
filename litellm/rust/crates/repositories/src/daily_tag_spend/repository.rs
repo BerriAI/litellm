@@ -49,4 +49,26 @@ impl DailyTagSpendRepository {
             })
             .await
     }
+    pub async fn deprecation_tags(
+        &self,
+        api_keys: &[String],
+        model: &str,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_DailyTagSpend"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::deprecation_tags(db, api_keys, model, start, end).await
+                    })
+            })
+            .await
+    }
 }

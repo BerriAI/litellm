@@ -2028,4 +2028,69 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (entity_id, window_start, *, use_writer=false))]
+    fn window_for_key<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        window_start: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .window_for_key(&entity_id, window_start, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, window_start, *, use_writer=false))]
+    fn window_for_team<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        window_start: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .window_for_team(&entity_id, window_start, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, window_start, *, use_writer=false))]
+    fn window_for_user<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        window_start: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .window_for_user(&entity_id, window_start, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

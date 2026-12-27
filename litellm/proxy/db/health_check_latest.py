@@ -19,31 +19,11 @@ from pydantic import ConfigDict, JsonValue, TypeAdapter, field_validator
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
-
-LATEST_HEALTH_CHECKS_SQL: Final = """
-SELECT DISTINCT ON ("model_id", "model_name")
-       "health_check_id", "model_name", "model_id", "status",
-       "healthy_count", "unhealthy_count", "error_message",
-       "response_time_ms", "details", "checked_by",
-       "checked_at", "created_at", "updated_at"
-FROM "LiteLLM_HealthCheckTable"
-ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC
-"""
-
-LATEST_HEALTH_CHECKS_FOR_MODELS_SQL: Final = """
-SELECT DISTINCT ON ("model_id", "model_name")
-       "health_check_id", "model_name", "model_id", "status",
-       "healthy_count", "unhealthy_count", "error_message",
-       "response_time_ms", "details", "checked_by",
-       "checked_at", "created_at", "updated_at"
-FROM "LiteLLM_HealthCheckTable"
-WHERE "model_name" = ANY($1)
-ORDER BY "model_id" ASC, "model_name" ASC, "checked_at" DESC
-"""
 
 
 class LatestHealthCheckRow(LiteLLMBaseModel):
@@ -78,10 +58,9 @@ _ROWS_ADAPTER: Final = TypeAdapter(tuple[LatestHealthCheckRow, ...])
 
 
 async def query_latest_health_checks(prisma_client: PrismaClient) -> tuple[LatestHealthCheckRow, ...]:
-    from litellm.proxy.utils import query_raw_rows
 
     async with db_span("latest_health_checks", "LiteLLM_HealthCheckTable"):
-        rows: Final = await query_raw_rows(prisma_client.db, LATEST_HEALTH_CHECKS_SQL)
+        rows: Final = await database_rows.HealthCheckRowsRepository(prisma_client).latest_checks()
     return _ROWS_ADAPTER.validate_python(rows)
 
 
@@ -99,10 +78,8 @@ async def fetch_latest_health_checks_for_models(
     if not model_names:
         return ()
     try:
-        from litellm.proxy.utils import query_raw_rows
-
         async with db_span("latest_health_checks", "LiteLLM_HealthCheckTable"):
-            rows: Final = await query_raw_rows(prisma_client.db, LATEST_HEALTH_CHECKS_FOR_MODELS_SQL, list(model_names))
+            rows: Final = await database_rows.HealthCheckRowsRepository(prisma_client).latest_for_models(model_names)
         return _ROWS_ADAPTER.validate_python(rows)
     except Exception as query_err:  # noqa: BLE001  # a paged model list must not fail on its health decoration
         verbose_proxy_logger.error("Error getting latest health checks for models: %s", query_err)

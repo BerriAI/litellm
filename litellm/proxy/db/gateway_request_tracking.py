@@ -21,7 +21,7 @@ the deployment as a whole costs the primary one statement per interval.
 """
 
 import json
-from collections.abc import AsyncIterator, Callable, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from itertools import chain, groupby
 from types import MappingProxyType
@@ -44,6 +44,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.proxy.middleware.billable_request_metrics_middleware import BillableCategory
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.gateway_requests import (
     GatewayRequestCounts,
     GatewayRequestKey,
@@ -58,10 +59,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _EMPTY: Final = GatewayRequestCounts(successful_requests=0, failed_requests=0)
-_TABLE: Final = '"LiteLLM_DailyGatewayRequests"'
-_FAILURE_TABLE: Final = '"LiteLLM_DailyGatewayFailedRequests"'
-_COLUMNS_PER_ROW: Final = 5
-_UTC_NOW: Final = "(NOW() AT TIME ZONE 'UTC')"
 GATEWAY_REQUESTS_JOB_NAME: Final = "update_gateway_requests_job"
 
 _BufferedRow: TypeAlias = tuple[str, str, str, int | None, int, int]
@@ -143,71 +140,18 @@ def _buffered_counts(rows: Iterable[_BufferedRow]) -> Iterator[tuple[GatewayRequ
         )
 
 
-def build_gateway_requests_upsert(snapshot: GatewayRequestSnapshot) -> tuple[str, tuple[str | int, ...]]:
-    """
-    One statement that increments main-table counts across status codes and
-    failure-table counts by status code. Rows are ordered by their conflict
-    keys so concurrent writers lock rows in the same order and cannot deadlock.
-    """
-    main_snapshot: Final = fold_counts(
-        (
-            GatewayRequestKey(date=key.date, category=key.category, route=key.route),
-            counts,
-        )
-        for key, counts in snapshot.items()
+def _gateway_request_rows(snapshot: GatewayRequestSnapshot) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        {
+            "date": key.date,
+            "category": key.category,
+            "route": key.route,
+            "status_code": key.status_code,
+            "successful_requests": value.successful_requests,
+            "failed_requests": value.failed_requests,
+        }
+        for key, value in snapshot.items()
     )
-    ordered: Final = sorted(main_snapshot.items(), key=lambda item: (item[0].date, item[0].category, item[0].route))
-    failed_ordered: Final = tuple(
-        sorted(
-            (
-                (key.date, key.category, key.route, key.status_code, counts.failed_requests)
-                for key, counts in snapshot.items()
-                if key.status_code is not None and counts.failed_requests > 0
-            ),
-            key=lambda row: (row[0], row[1], row[2], row[3] or 0),
-        )
-    )
-    failed_rows: Final = ", ".join(
-        f"(${base + 1}::text, ${base + 2}::text, "
-        f"${base + 3}::text, ${base + 4}::integer, "
-        f"${base + 5}::bigint, {_UTC_NOW})"
-        for base in range(0, len(failed_ordered) * _COLUMNS_PER_ROW, _COLUMNS_PER_ROW)
-    )
-    rows: Final = ", ".join(
-        f"(${base + len(failed_ordered) * _COLUMNS_PER_ROW + 1}::text, "
-        f"${base + len(failed_ordered) * _COLUMNS_PER_ROW + 2}::text, "
-        f"${base + len(failed_ordered) * _COLUMNS_PER_ROW + 3}::text, "
-        f"${base + len(failed_ordered) * _COLUMNS_PER_ROW + 4}::bigint, "
-        f"${base + len(failed_ordered) * _COLUMNS_PER_ROW + 5}::bigint, {_UTC_NOW})"
-        for base in range(0, len(ordered) * _COLUMNS_PER_ROW, _COLUMNS_PER_ROW)
-    )
-    main_sql: Final = (
-        f'INSERT INTO {_TABLE} ("date", "category", "route", "successful_requests", "failed_requests", "updated_at")\n'
-        f"VALUES {rows}\n"
-        'ON CONFLICT ("date", "category", "route") DO UPDATE SET\n'
-        f'  "successful_requests" = {_TABLE}."successful_requests" + EXCLUDED."successful_requests",\n'
-        f'  "failed_requests" = {_TABLE}."failed_requests" + EXCLUDED."failed_requests",\n'
-        f'  "updated_at" = {_UTC_NOW}'
-    )
-    failed_params: Final[tuple[str | int, ...]] = tuple(chain.from_iterable(failed_ordered))
-    main_params: Final[tuple[str | int, ...]] = tuple(
-        value
-        for key, counts in ordered
-        for value in (key.date, key.category, key.route, counts.successful_requests, counts.failed_requests)
-    )
-    if not failed_ordered:
-        return main_sql, main_params
-
-    failure_cte: Final = (
-        f"WITH failed AS (INSERT INTO {_FAILURE_TABLE} "
-        '("date", "category", "route", "status_code", "failed_requests", "updated_at")\n'
-        f"VALUES {failed_rows}\n"
-        'ON CONFLICT ("date", "category", "route", "status_code") DO UPDATE SET\n'
-        f'  "failed_requests" = {_FAILURE_TABLE}."failed_requests" + EXCLUDED."failed_requests",\n'
-        f'  "updated_at" = {_UTC_NOW}\n'
-        'RETURNING "status_code")\n'
-    )
-    return f"{failure_cte}{main_sql}", failed_params + main_params
 
 
 def _route_of(item: tuple[GatewayRequestKey, GatewayRequestCounts]) -> tuple[str, str, str]:
@@ -243,9 +187,10 @@ async def commit_gateway_requests_to_db(
     chunks: Final = tuple(_statement_chunks(snapshot))
     for index, chunk in enumerate(chunks):
         try:
-            sql, params = build_gateway_requests_upsert(chunk)
             async with db_span("commit_gateway_requests", "LiteLLM_DailyGatewayRequests"):
-                await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
+                await database_rows.DailyGatewayRequestsRowsRepository(prisma_client).add_route_counts(
+                    _gateway_request_rows(chunk)
+                )
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry
             verbose_proxy_logger.warning(
                 "Gateway request tracking - statement %d of %d failed, %d rows go back for retry",

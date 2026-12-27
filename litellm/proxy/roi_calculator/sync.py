@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Mapping
 from contextlib import suppress
 from datetime import date, datetime, timedelta, timezone
 from itertools import chain
@@ -60,33 +60,8 @@ class SyncCoordinator(Protocol):
     async def finish(self, owner: str, status: ROISyncStatus, report: ROIReport | None = None) -> bool: ...
 
 
-class _DailySpendTable(Protocol):
-    async def group_by(
-        self,
-        *,
-        by: Sequence[Literal["user_id", "date"]],
-        sum: Mapping[str, object],
-        where: Mapping[str, object],
-        order: Mapping[str, object],
-    ) -> Sequence[Mapping[str, object]]: ...
-
-
-class _UserTable(Protocol):
-    async def find_many(
-        self,
-        *,
-        where: Mapping[str, object],
-    ) -> Sequence[Mapping[str, object]]: ...
-
-
 class _PrismaDatabase(Protocol):
     async def query_raw(self, query: str, *args: object) -> object: ...
-
-    @property
-    def litellm_dailyuserspend(self) -> _DailySpendTable: ...
-
-    @property
-    def litellm_usertable(self) -> _UserTable: ...
 
 
 @runtime_checkable
@@ -130,26 +105,9 @@ async def read_spend(
     start: date,
     end: date,
 ) -> tuple[ROISpendRecord, ...]:
-    database: Final = prisma_client.db
-    daily_table: Final = database.litellm_dailyuserspend
-    group_by: Final = TypeAdapter(list[Literal["user_id", "date"]]).validate_python(("user_id", "date"))
-    sums: Final = _JSON_OBJECT_ADAPTER.validate_python(MappingProxyType({"spend": True, "api_requests": True}))
-    date_filter: Final = _JSON_OBJECT_ADAPTER.validate_python(
-        MappingProxyType(
-            {
-                "date": _JSON_OBJECT_ADAPTER.validate_python(
-                    MappingProxyType({"gte": start.isoformat(), "lte": end.isoformat()})
-                )
-            }
-        )
-    )
-    order: Final = _JSON_OBJECT_ADAPTER.validate_python(MappingProxyType({"date": "asc"}))
     groups: Final = _DAILY_SPEND_GROUPS.validate_python(
-        await daily_table.group_by(
-            by=group_by,
-            sum=sums,
-            where=date_filter,
-            order=order,
+        await database_rows.DailyUserSpendRowsRepository(prisma_client).roi_by_user_day(
+            start.isoformat(), end.isoformat()
         )
     )
     user_ids: Final = tuple(sorted(frozenset(group.user_id for group in groups if group.user_id)))

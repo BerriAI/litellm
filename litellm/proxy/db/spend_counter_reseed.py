@@ -35,7 +35,6 @@ from litellm.redis.stores.spend_counters import END_USER_COUNTER_PREFIX, SPEND_C
 from litellm.redis.stores.spend_counters.types import parse_customer_window_counter, parse_team_member_counter
 from litellm.repositories import rows as database_rows
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
-from litellm.repositories.spend_logs_repository import SpendLogsRepository
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_BudgetWindowSpend
@@ -448,17 +447,14 @@ class SpendCounterReseed:
         group_field: Final = _WINDOW_SPEND_LOG_FIELDS.get(entity_type)
         if group_field is None:
             return None
-        where: Final = {
-            group_field: entity_id,
-            "startTime": {"gte": window_start},
-        }
-
         try:
-            response: Final = await SpendLogsRepository(prisma_client).table.group_by(
-                by=[group_field],
-                where=where,
-                sum={"spend": True},
-            )
+            repository: Final = database_rows.SpendLogRowsRepository(prisma_client)
+            fetch: Final = {
+                "api_key": repository.window_for_key,
+                "team_id": repository.window_for_team,
+                "user": repository.window_for_user,
+            }[group_field]
+            response: Final = await fetch(entity_id, window_start)
         except Exception:
             verbose_proxy_logger.exception(
                 "SpendCounterReseed.window_from_spend_logs: failed for %s=%s",

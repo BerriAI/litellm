@@ -38,6 +38,7 @@ from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logger_obj
 from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
 from litellm.redis.stores.transaction_buffer import TransactionBufferStore
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.request_errors import RequestErrorKey, RequestErrorSnapshot
 from litellm.types.services import ServiceTypes
 
@@ -45,9 +46,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _REQUEST_ERROR_QUEUE_TARGET: Final = "request_error_queue"
-_TABLE: Final = '"LiteLLM_DailyRequestErrors"'
-_COLUMNS_PER_ROW: Final = 7
-_UTC_NOW: Final = "(NOW() AT TIME ZONE 'UTC')"
 REQUEST_ERRORS_JOB_NAME: Final = "update_request_errors_job"
 
 _BufferedRow: TypeAlias = tuple[str, str, str, str, str, int, int]
@@ -149,39 +147,19 @@ def _buffered_counts(entries: Iterable[str | bytes]) -> Iterator[tuple[RequestEr
             )
 
 
-def build_request_errors_upsert(snapshot: RequestErrorSnapshot) -> tuple[str, tuple[str | int, ...]]:
-    """One statement; rows ordered by conflict key so concurrent writers cannot deadlock."""
-    ordered: Final = sorted(
-        ((key, count) for key, count in snapshot.items() if count > 0),
-        key=lambda item: (
-            item[0].date,
-            item[0].api_key,
-            item[0].team_id,
-            item[0].user_id,
-            item[0].model_group,
-            item[0].status_code,
-        ),
+def _request_error_rows(snapshot: RequestErrorSnapshot) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        {
+            "date": key.date,
+            "api_key": key.api_key,
+            "team_id": key.team_id,
+            "user_id": key.user_id,
+            "model_group": key.model_group,
+            "status_code": key.status_code,
+            "failed_requests": value,
+        }
+        for key, value in snapshot.items()
     )
-    rows: Final = ", ".join(
-        f"(${base + 1}::text, ${base + 2}::text, ${base + 3}::text, ${base + 4}::text, "
-        f"${base + 5}::text, ${base + 6}::integer, ${base + 7}::bigint, {_UTC_NOW})"
-        for base in range(0, len(ordered) * _COLUMNS_PER_ROW, _COLUMNS_PER_ROW)
-    )
-    sql: Final = (
-        f"INSERT INTO {_TABLE} "
-        '("date", "api_key", "team_id", "user_id", "model_group", "status_code", "failed_requests", "updated_at")\n'
-        f"VALUES {rows}\n"
-        'ON CONFLICT ("date", "api_key", "team_id", "user_id", "model_group", "status_code") DO UPDATE SET\n'
-        f'  "failed_requests" = {_TABLE}."failed_requests" + EXCLUDED."failed_requests",\n'
-        f'  "updated_at" = {_UTC_NOW}'
-    )
-    params: Final[tuple[str | int, ...]] = tuple(
-        chain.from_iterable(
-            (key.date, key.api_key, key.team_id, key.user_id, key.model_group, key.status_code, count)
-            for key, count in ordered
-        )
-    )
-    return sql, params
 
 
 def _statement_chunks(snapshot: RequestErrorSnapshot) -> Iterator[RequestErrorSnapshot]:
@@ -214,9 +192,10 @@ async def commit_request_errors_to_db(
     chunks: Final = tuple(_statement_chunks(snapshot))
     for index, chunk in enumerate(chunks):
         try:
-            sql, params = build_request_errors_upsert(chunk)
             async with db_span("commit_request_errors", "LiteLLM_DailyRequestErrors"):
-                await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
+                await database_rows.DailyRequestErrorsRowsRepository(prisma_client).add_request_errors(
+                    _request_error_rows(chunk)
+                )
         except asyncio.CancelledError:
             raise RequestErrorCommitCancelled(_rows_from(chunks, index)) from None
         except Exception:  # noqa: BLE001 -- keep the chunks already written, hand back the rest for retry

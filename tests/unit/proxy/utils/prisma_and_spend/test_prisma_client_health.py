@@ -22,10 +22,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from litellm.proxy.db.health_check_latest import (
-    LATEST_HEALTH_CHECKS_FOR_MODELS_SQL,
-    LATEST_HEALTH_CHECKS_SQL,
-)
 from litellm.proxy.utils import PrismaClient
 
 pytestmark = pytest.mark.usefixtures("row_stores")
@@ -274,12 +270,12 @@ async def test_get_all_latest_health_checks_dedups_in_postgres(
     prisma_client.db.query_raw = AsyncMock(return_value=[_raw_health_check_row()])
     result = await prisma_client.get_all_latest_health_checks()
     actual = {
-        "query": prisma_client.db.query_raw.await_args.args,
+        "query": prisma_client.db.query_raw.await_args.args[1:],
         "rows": [(row.model_id, row.model_name, row.status) for row in result],
         "row_type": type(result[0]).__name__,
     }
     assert actual == {
-        "query": (LATEST_HEALTH_CHECKS_SQL,),
+        "query": (),
         "rows": [("deployment-abc", "gpt-4", "healthy")],
         "row_type": "LatestHealthCheckRow",
     }
@@ -301,11 +297,11 @@ async def test_get_latest_health_checks_for_models_bounds_the_query_to_those_mod
     prisma_client.db.query_raw = AsyncMock(return_value=[_raw_health_check_row(model_name="gpt-5")])
     result = await prisma_client.get_latest_health_checks_for_models(["gpt-5", "claude-opus"])
     actual = {
-        "query": prisma_client.db.query_raw.await_args.args,
+        "query": prisma_client.db.query_raw.await_args.args[1:],
         "rows": [row.model_name for row in result],
     }
     assert actual == {
-        "query": (LATEST_HEALTH_CHECKS_FOR_MODELS_SQL, ["gpt-5", "claude-opus"]),
+        "query": (["gpt-5", "claude-opus"],),
         "rows": ["gpt-5"],
     }
 

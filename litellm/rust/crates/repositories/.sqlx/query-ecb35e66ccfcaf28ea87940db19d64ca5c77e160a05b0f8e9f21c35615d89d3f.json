@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ToolTable\" AS r (\"tool_id\", \"tool_name\", \"input_policy\", \"output_policy\", \"created_by\", \"updated_by\", \"created_at\", \"updated_at\")\nSELECT CASE WHEN $1::jsonb ? 'tool_id' THEN v.\"tool_id\" ELSE gen_random_uuid()::text END,\n        v.\"tool_name\",\n        CASE WHEN $1::jsonb ? 'input_policy' THEN v.\"input_policy\" ELSE 'untrusted' END,\n        CASE WHEN $1::jsonb ? 'output_policy' THEN v.\"output_policy\" ELSE 'untrusted' END,\n        v.\"created_by\",\n        v.\"updated_by\",\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\nFROM jsonb_populate_record(NULL::\"LiteLLM_ToolTable\", $1::jsonb) AS v\nON CONFLICT (\"tool_name\") DO UPDATE\nSET (\"input_policy\", \"output_policy\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'input_policy' THEN v.\"input_policy\" ELSE r.\"input_policy\" END,\n        CASE WHEN $2::jsonb ? 'output_policy' THEN v.\"output_policy\" ELSE r.\"output_policy\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        CASE WHEN $2::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ToolTable\", $2::jsonb) AS v\n)\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'assignments', r.\"assignments\"::text,\n    'last_used_at', to_char(r.\"last_used_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ecb35e66ccfcaf28ea87940db19d64ca5c77e160a05b0f8e9f21c35615d89d3f"
+}

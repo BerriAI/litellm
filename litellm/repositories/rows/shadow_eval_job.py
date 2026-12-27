@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
-from litellm.repositories.row_values import encode_fields
+from litellm.repositories.row_values import encode_records
 from litellm.repositories.rust_database import utc
 from litellm.rust_bridge._rust import RustShadowEvalJobRepository
 
@@ -56,35 +56,30 @@ class ShadowEvalJobRowsRepository:
 
     async def claim_legs(self, legs: Sequence[Mapping[str, object]]) -> int:
         return await self._repository.claim_legs(
-            "["
-            + ",".join(
-                encode_fields(
-                    leg,
-                    (
-                        "id",
-                        "group_id",
-                        "target_type",
-                        "target_id",
-                        "router_name",
-                        "router_names",
-                        "models",
-                        "direction",
-                        "baseline_model",
-                        "skip_same_model",
-                        "judge_model",
-                        "shadow_percentage",
-                        "max_turns",
-                        "max_budget",
-                        "created_at",
-                        "created_by",
-                        "ends_at",
-                        "rubric",
-                        "rubric_version",
-                    ),
-                )
-                for leg in legs
+            encode_records(
+                legs,
+                (
+                    "id",
+                    "group_id",
+                    "target_type",
+                    "target_id",
+                    "router_name",
+                    "router_names",
+                    "models",
+                    "direction",
+                    "baseline_model",
+                    "skip_same_model",
+                    "judge_model",
+                    "shadow_percentage",
+                    "max_turns",
+                    "max_budget",
+                    "created_at",
+                    "created_by",
+                    "ends_at",
+                    "rubric",
+                    "rubric_version",
+                ),
             )
-            + "]"
         )
 
     async def seed_funnel(self, job_ids: Sequence[str]) -> int:

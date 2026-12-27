@@ -3580,6 +3580,9 @@ class RustToolRepository:
     def records(self, *, use_writer: bool = False) -> Future[list[str]]: ...
     def record_by_tool_name(self, tool_name: str, *, use_writer: bool = False) -> Future[str | None]: ...
     def records_by_tool_name_in(self, tool_name_in: list[str], *, use_writer: bool = False) -> Future[list[str]]: ...
+    def record_discoveries(self, rows: str) -> Future[int]: ...
+    def tools_by_input_policy(self, policy: str | None, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def set_policies(self, insert_values: str, changes: str) -> Future[str]: ...
 
 @final
 class RustUiSettingsRepository:
@@ -3795,6 +3798,7 @@ class RustDailyRequestErrorsRepository:
     def request_errors_by_status(
         self, start_date: str, end_date: str, entity_limit: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def add_request_errors(self, rows: str) -> Future[int]: ...
 
 @final
 class RustProviderDailyBilledSpendRepository:
@@ -3887,6 +3891,10 @@ class RustDailyGuardrailMetricsRepository:
     def daily_metrics(
         self, start: str, end: str, include_end: bool, guardrail_ids: list[str] | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def add_counts(self, guardrail_id: str, date: str, counts: tuple[int, int, int, int]) -> Future[int]: ...
+    def add_timed_counts(
+        self, guardrail_id: str, date: str, counts: tuple[int, int, int, int], latency: tuple[float, int]
+    ) -> Future[int]: ...
 
 @final
 class RustModelAccessGroupBudgetRepository:
@@ -3935,6 +3943,8 @@ class RustHealthCheckRepository:
         self, model_name: str | None, status: str | None, take: int, skip: int, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
     def record_health_check(self, values: str) -> Future[str]: ...
+    def latest_for_models(self, names: list[str], *, use_writer: bool = False) -> Future[list[str]]: ...
+    def latest_checks(self, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustSpendLogToolIndexRepository:
@@ -3951,6 +3961,7 @@ class RustSpendLogToolIndexRepository:
         *,
         use_writer: bool = False,
     ) -> Future[list[str]]: ...
+    def index_tools(self, rows: str) -> Future[int]: ...
 
 @final
 class RustScheduledJobRunRepository:
@@ -4056,6 +4067,7 @@ class RustSpendLogGuardrailIndexRepository:
         *,
         use_writer: bool = False,
     ) -> Future[int]: ...
+    def index_guardrails(self, rows: str) -> Future[int]: ...
 
 @final
 class RustChatUiMessageRepository:
@@ -4238,6 +4250,7 @@ class RustDailyUserSpendRepository:
     def recorded_router_savings(
         self, start: str, end_day: str, api_key: str | None, user_id: str | None, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def roi_by_user_day(self, start: str, end: str, *, use_writer: bool = False) -> Future[list[str]]: ...
 
 @final
 class RustDailyOrganizationSpendRepository:
@@ -4255,6 +4268,9 @@ class RustDailyTagSpendRepository:
     def upsert_daily_tag(self, rows: str) -> Future[int]: ...
     def tag_activity(
         self, api_keys: list[str] | None, start_date: str | None, end_date: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def deprecation_tags(
+        self, api_keys: list[str], model: str, start: str, end: str, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
 
 @final
@@ -4336,6 +4352,25 @@ class RustManagedVectorStoreRepository:
 class RustAdaptiveRouterSessionRepository:
     def __new__(cls, database: RustDatabase) -> RustAdaptiveRouterSessionRepository: ...
     def record_session_counters(self, insert_values: str, changes: str) -> Future[str]: ...
+
+@final
+class RustDailyGatewayRequestsRepository:
+    def __new__(cls, database: RustDatabase) -> RustDailyGatewayRequestsRepository: ...
+    def add_route_counts(self, rows: str) -> Future[int]: ...
+
+@final
+class RustShadowEvalFunnelRepository:
+    def __new__(cls, database: RustDatabase) -> RustShadowEvalFunnelRepository: ...
+    def add_funnel_events(self, job_id: str, increments: tuple[int, int, int, int, int]) -> Future[int]: ...
+
+@final
+class RustDailyToolSpendRepository:
+    def __new__(cls, database: RustDatabase) -> RustDailyToolSpendRepository: ...
+    def add_daily_totals(self, rows: str) -> Future[int]: ...
+    def top_tools(self, start: str, end: str, take: int, *, use_writer: bool = False) -> Future[list[str]]: ...
+    def daily_for_tools(
+        self, start: str, end: str, tools: list[str], *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
 
 @final
 class RustEndUserRepository:
@@ -4962,6 +4997,15 @@ class RustSpendLogRepository:
     def estimated_rows(self, *, use_writer: bool = False) -> Future[list[str]]: ...
     def matching_spend_logs(self, criteria: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def insert_request_if_new(self, values: str) -> Future[str | None]: ...
+    def window_for_key(
+        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def window_for_team(
+        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def window_for_user(
+        self, entity_id: str, window_start: datetime, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
 
 @final
 class RustTagRepository:
@@ -5462,6 +5506,7 @@ __all__ = [
     "RustDailyCustomerMemberSpendRepository",
     "RustDailyEndUserSpendRepository",
     "RustDailyGatewayFailedRequestsRepository",
+    "RustDailyGatewayRequestsRepository",
     "RustDailyGuardrailMetricsRepository",
     "RustDailyGuardrailUsageUnitsRepository",
     "RustDailyModelUsageRepository",
@@ -5470,6 +5515,7 @@ __all__ = [
     "RustDailyRequestErrorsRepository",
     "RustDailyTagSpendRepository",
     "RustDailyTeamSpendRepository",
+    "RustDailyToolSpendRepository",
     "RustDailyUserSpendRepository",
     "RustDatabase",
     "RustDatabaseFailure",
@@ -5540,6 +5586,7 @@ __all__ = [
     "RustSearchToolsRepository",
     "RustSend",
     "RustShadowEvalAttemptRepository",
+    "RustShadowEvalFunnelRepository",
     "RustShadowEvalJobRepository",
     "RustSkillSubmissionRepository",
     "RustSkillsRepository",

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ToolTable\" AS t (\n    tool_id, tool_name, origin, call_count, created_by, updated_by, key_hash, team_id, key_alias, user_agent,\n    last_used_at, updated_at\n)\nSELECT tool_id, tool_name, origin, call_count, created_by, created_by, key_hash, team_id, key_alias, user_agent,\n       NOW() AT TIME ZONE 'UTC', NOW() AT TIME ZONE 'UTC'\nFROM jsonb_populate_recordset(NULL::\"LiteLLM_ToolTable\", $1)\nORDER BY tool_name\nON CONFLICT (tool_name) DO UPDATE SET\n    call_count = t.call_count + EXCLUDED.call_count,\n    last_used_at = EXCLUDED.last_used_at,\n    updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6fb328629ee016d0480dd0dc411dcdc221b96c2434f0dab27da4e7f828d6589a"
+}

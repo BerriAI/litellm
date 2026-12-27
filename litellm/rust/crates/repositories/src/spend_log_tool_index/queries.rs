@@ -33,3 +33,16 @@ pub(super) async fn tool_usage(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn index_tools(
+    executor: impl sqlx::PgExecutor<'_>,
+    rows: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/spend_log_tool_index/queries/index_tools.sql",
+        sqlx::types::Json(rows) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT user_id, date, jsonb_build_object('spend',SUM(spend),'api_requests',SUM(api_requests)) AS \"_sum\"\n    FROM \"LiteLLM_DailyUserSpend\"\n    WHERE date BETWEEN $1 AND $2\n    GROUP BY user_id, date\n    ORDER BY date ASC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ef5d87a036d5acd1d37c6250a9b670375176684f14bd2e676c571e7b8c7cdb6a"
+}

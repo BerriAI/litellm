@@ -1,6 +1,6 @@
 from collections import Counter
-from typing import Final
 from types import SimpleNamespace
+from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,6 +15,8 @@ from tests.unit.proxy.spend_counters_ledger_twin import (
 )
 from tests.unit.proxy.spend_tracking import test_spend_counter_batch as scenarios
 from tests.unit.proxy.spend_tracking.native_budgets_replica import LostSeedReplyRedis, RespRedis
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 globals().update(ledger_scenarios(scenarios))
 

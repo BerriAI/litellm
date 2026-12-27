@@ -9,13 +9,14 @@ from litellm.constants import MAX_REDIS_BUFFER_DEQUEUE_COUNT, REQUEST_ERRORS_MAX
 from litellm.proxy.db.request_error_tracking import (
     RequestErrorAccumulator,
     RequestErrorRedisBuffer,
-    build_request_errors_upsert,
     commit_request_errors_to_db,
     flush_request_errors,
     fold_counts,
     status_code_from_metadata,
 )
 from litellm.types.proxy.request_errors import RequestErrorKey
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _key(status_code: int = 429, api_key: str = "hash-1", date: str = "2026-10-08") -> RequestErrorKey:
@@ -117,17 +118,6 @@ def test_fold_counts_sums_duplicate_keys() -> None:
     assert fold_counts([(_key(), 1), (_key(), 2), (_key(500), 5)]) == {_key(): 3, _key(500): 5}
 
 
-def test_upsert_orders_rows_by_conflict_key_and_increments_on_conflict() -> None:
-    sql, params = build_request_errors_upsert({_key(500): 1, _key(429, api_key="hash-0"): 2, _key(429): 0})
-    assert params == (
-        "2026-10-08", "hash-0", "team-a", "user-a", "gpt-4o", 429, 2,
-        "2026-10-08", "hash-1", "team-a", "user-a", "gpt-4o", 500, 1,
-    )  # fmt: skip
-    assert sql.count("($") == 2
-    assert 'ON CONFLICT ("date", "api_key", "team_id", "user_id", "model_group", "status_code")' in sql
-    assert '"failed_requests" = "LiteLLM_DailyRequestErrors"."failed_requests" + EXCLUDED."failed_requests"' in sql
-
-
 @pytest.mark.asyncio
 async def test_flush_commits_one_statement_and_drains() -> None:
     prisma_client: Final = MagicMock()
@@ -138,9 +128,17 @@ async def test_flush_commits_one_statement_and_drains() -> None:
     await flush_request_errors(prisma_client, accumulator)
 
     prisma_client.db.execute_raw.assert_awaited_once()
-    assert prisma_client.db.execute_raw.await_args.args[1:] == (
-        "2026-10-08", "hash-1", "team-a", "user-a", "gpt-4o", 429, 1,
-    )  # fmt: skip
+    assert json.loads(prisma_client.db.execute_raw.await_args.args[1]) == [
+        {
+            "date": "2026-10-08",
+            "api_key": "hash-1",
+            "team_id": "team-a",
+            "user_id": "user-a",
+            "model_group": "gpt-4o",
+            "status_code": 429,
+            "failed_requests": 1,
+        }
+    ]
     assert accumulator.drain() == {}
 
 
@@ -167,8 +165,8 @@ async def test_commit_splits_a_large_backlog_into_bounded_statements() -> None:
     assert uncommitted == {}
     assert prisma_client.db.execute_raw.await_count == 2
     first, second = prisma_client.db.execute_raw.await_args_list
-    assert len(first.args) - 1 == REQUEST_ERRORS_MAX_ROWS_PER_UPSERT * 7
-    assert len(second.args) - 1 == 7
+    assert len(json.loads(first.args[1])) == REQUEST_ERRORS_MAX_ROWS_PER_UPSERT
+    assert len(json.loads(second.args[1])) == 1
 
 
 @pytest.mark.asyncio
@@ -353,9 +351,17 @@ async def test_redis_buffer_round_trips_and_leader_commits() -> None:
     await flush_request_errors(prisma_client, accumulator, buffer)
 
     prisma_client.db.execute_raw.assert_awaited_once()
-    assert prisma_client.db.execute_raw.await_args.args[1:] == (
-        "2026-10-08", "hash-1", "team-a", "user-a", "gpt-4o", 429, 3,
-    )  # fmt: skip
+    assert json.loads(prisma_client.db.execute_raw.await_args.args[1]) == [
+        {
+            "date": "2026-10-08",
+            "api_key": "hash-1",
+            "team_id": "team-a",
+            "user_id": "user-a",
+            "model_group": "gpt-4o",
+            "status_code": 429,
+            "failed_requests": 3,
+        }
+    ]
     assert stored == []
     assert accumulator.drain() == {}
 

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DailyRequestErrors\" AS r\n    (date, api_key, team_id, user_id, model_group, status_code, failed_requests, updated_at)\nSELECT date, api_key, team_id, user_id, model_group, status_code, failed_requests, NOW() AT TIME ZONE 'UTC'\nFROM jsonb_to_recordset($1) AS x(\n    date text, api_key text, team_id text, user_id text, model_group text, status_code int, failed_requests bigint\n)\nORDER BY date, api_key, team_id, user_id, model_group, status_code\nON CONFLICT (date, api_key, team_id, user_id, model_group, status_code) DO UPDATE SET\n    failed_requests = r.failed_requests + EXCLUDED.failed_requests,\n    updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a1e3df315337efb2b1cbf771bc7f3defbf421076521364ad5e8568bc13355244"
+}

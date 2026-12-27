@@ -30,10 +30,8 @@ from litellm.proxy.db.exception_handler import (
     db_write_never_sent,
 )
 from litellm.proxy.db.spend_log_tool_index import tool_name_fits_index
-from litellm.proxy.db.tool_table_bulk_upsert import build_tool_bulk_upsert, tool_upsert_chunks
+from litellm.proxy.db.tool_table_bulk_upsert import tool_discovery_rows, tool_upsert_chunks
 from litellm.repositories import rows as database_rows
-from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.table_repositories import ToolRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.tool_management import (
@@ -43,8 +41,6 @@ from litellm.types.tool_management import (
 )
 
 if TYPE_CHECKING:
-    from prisma import models as prisma_db_models
-
     from litellm.proxy.utils import PrismaClient
 
 
@@ -53,11 +49,6 @@ class _ModelDumpMethod(Protocol):
 
 
 _ROW_DICT: Final = TypeAdapter(dict)
-
-
-def _tool_table_actions(prisma_client: "PrismaClient") -> "TableActions[prisma_db_models.LiteLLM_ToolTable]":
-    table: Final[TableActions[prisma_db_models.LiteLLM_ToolTable]] = ToolRepository(prisma_client).table
-    return table
 
 
 def _row_to_model(row: object) -> LiteLLM_ToolTableRow:
@@ -131,10 +122,9 @@ async def _write_tool_chunk(
     rows: Sequence[ToolDiscoveryQueueItem],
     can_requeue: Callable[[Exception], bool],
 ) -> bool:
-    sql, params = build_tool_bulk_upsert(rows)
     try:
         async with db_span("commit_tool_discoveries", "LiteLLM_ToolTable"):
-            await prisma_client.db.execute_raw(sql, *params)  # pyright: ignore[reportAny]  # untyped prisma client
+            await database_rows.ToolRowsRepository(prisma_client).record_discoveries(tool_discovery_rows(rows))
     except Exception as e:  # noqa: BLE001  # a failed statement must not stop the remaining chunks
         if can_requeue(e):
             verbose_proxy_logger.warning("Tool discovery - retrying %d tool rows next tick. Error: %s", len(rows), e)
@@ -255,11 +245,7 @@ async def list_tools(
 ) -> list[LiteLLM_ToolTableRow]:
     """Return all tools, optionally filtered by input_policy, each with the user owning the key that discovered it."""
     try:
-        where: Final[Mapping[str, str]] = {"input_policy": input_policy} if input_policy is not None else {}
-        rows: Final = await _tool_table_actions(prisma_client).find_many(
-            where=where,
-            order={"created_at": "desc"},
-        )
+        rows: Final = await database_rows.ToolRowsRepository(prisma_client).tools_by_input_policy(input_policy)
         return list(await _with_owners(prisma_client, tuple(_row_to_model(row) for row in rows)))
     except Exception as e:
         verbose_proxy_logger.error("tool_registry_writer list_tools error: %s", e)
@@ -314,13 +300,7 @@ async def update_tool_policy(
             if value is not None
         }
 
-        await _tool_table_actions(prisma_client).upsert(
-            where={"tool_name": tool_name},
-            data={
-                "create": create_data,
-                "update": update_data,
-            },
-        )
+        await database_rows.ToolRowsRepository(prisma_client).set_policies(create_data, update_data)
         return await get_tool(prisma_client, tool_name)
     except Exception as e:
         verbose_proxy_logger.error("tool_registry_writer update_tool_policy error: %s", e)

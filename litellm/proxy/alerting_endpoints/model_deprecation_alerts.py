@@ -11,9 +11,9 @@ from pydantic import TypeAdapter
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.deps.database import DatabaseDep
+from litellm.repositories import rows as database_rows
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.daily_activity_buckets import api_key_bucket, api_key_from_bucket
-from litellm.repositories.table_repositories import DailyTagSpendRepository
 from litellm.types.proxy.auth.user_roles import LitellmUserRoles
 from litellm.types.proxy.model_deprecation import DeprecationAlertState, DeprecationAlertUpdate, DeprecationTagUsage
 
@@ -26,10 +26,10 @@ def alert_state_repository(database: DatabaseDep) -> ConfigRepository:
     return ConfigRepository(database.prisma, use_writer=True)
 
 
-def alert_tag_repository(database: DatabaseDep) -> DailyTagSpendRepository:
+def alert_tag_repository(database: DatabaseDep) -> database_rows.DailyTagSpendRowsRepository:
     if database is None:
         raise HTTPException(status_code=503, detail="Model usage tags require a database connection")
-    return DailyTagSpendRepository(database.prisma)
+    return database_rows.DailyTagSpendRowsRepository(database.prisma)
 
 
 def _state_key(model: str, deprecation_date: date) -> str:
@@ -87,24 +87,14 @@ async def get_deprecation_usage_tags(
     start_date: date,
     end_date: date,
     user: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    repository: Annotated[DailyTagSpendRepository, Depends(alert_tag_repository)],
+    repository: Annotated[database_rows.DailyTagSpendRowsRepository, Depends(alert_tag_repository)],
 ) -> tuple[DeprecationTagUsage, ...]:
     """Distinct tags observed with this model for a page of affected reporting key IDs."""
     _require_admin(user, write=False)
     if not 0 <= (end_date - start_date).days < 30:
         raise HTTPException(status_code=422, detail="Select up to 30 consecutive calendar dates")
-    rows: Final = await repository.table.group_by(
-        by=["api_key", "tag"],
-        where={
-            "api_key": {
-                # bounded-ok: query validation limits api_keys to 100 IDs.
-                "in": [api_key_from_bucket(key) for key in api_keys]
-            },
-            "model": model,
-            "date": {"gte": start_date.isoformat(), "lte": end_date.isoformat()},
-            "api_requests": {"gt": 0},
-            "tag": {"not": None},
-        },
+    rows: Final = await repository.deprecation_tags(
+        tuple(api_key_from_bucket(key) for key in api_keys), model, start_date.isoformat(), end_date.isoformat()
     )
     tags: Final = TypeAdapter(tuple[DeprecationTagUsage, ...]).validate_python(rows)
     return tuple(

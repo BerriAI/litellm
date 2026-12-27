@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.db_span import db_span
+from litellm.repositories import rows as database_rows
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -28,15 +29,6 @@ FUNNEL_STAGES: Final[tuple[ShadowEvalFunnelStage, ...]] = (
 )
 
 _pending: dict[str, dict[ShadowEvalFunnelStage, int]] = {}  # mutable-ok: module-level queue, single event loop
-
-_FUNNEL_PLACEHOLDERS: Final = ", ".join(f"${n + 2}" for n in range(len(FUNNEL_STAGES)))
-
-_UPSERT_FUNNEL_SQL: Final = f"""
-INSERT INTO "LiteLLM_ShadowEvalFunnel" (job_id, {", ".join(FUNNEL_STAGES)})
-VALUES ($1, {_FUNNEL_PLACEHOLDERS})
-ON CONFLICT (job_id) DO UPDATE SET
-    {", ".join(f'{stage} = "LiteLLM_ShadowEvalFunnel".{stage} + EXCLUDED.{stage}' for stage in FUNNEL_STAGES)}
-"""
 
 
 def pending_shadow_eval_funnel_events() -> int:
@@ -60,10 +52,13 @@ async def flush_shadow_eval_funnel(prisma_client: "PrismaClient") -> None:
     for job_id, counters in batch.items():
         try:
             async with db_span("flush_shadow_eval_funnel", "LiteLLM_ShadowEvalFunnel"):
-                await prisma_client.db.execute_raw(
-                    _UPSERT_FUNNEL_SQL,
+                await database_rows.ShadowEvalFunnelRowsRepository(prisma_client).add_funnel_events(
                     job_id,
-                    *(counters[stage] for stage in FUNNEL_STAGES),
+                    counters["not_sampled"],
+                    counters["same_model"],
+                    counters["unjudgeable"],
+                    counters["shed"],
+                    counters["withheld"],
                 )
         except Exception as flush_err:  # noqa: BLE001  # drop this leg's batch: a repeated increment is worse than an undercount
             verbose_proxy_logger.error(

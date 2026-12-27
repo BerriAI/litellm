@@ -54,6 +54,7 @@ from .daily_end_user_spend import DailyEndUserSpendRowsRepository as DailyEndUse
 from .daily_gateway_failed_requests import (
     DailyGatewayFailedRequestsRowsRepository as DailyGatewayFailedRequestsRowsRepository,
 )
+from .daily_gateway_requests import DailyGatewayRequestsRowsRepository as DailyGatewayRequestsRowsRepository
 from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as DailyGuardrailMetricsRowsRepository
 from .daily_guardrail_usage_units import (
     DailyGuardrailUsageUnitsRowsRepository as DailyGuardrailUsageUnitsRowsRepository,
@@ -64,6 +65,7 @@ from .daily_policy_metrics import DailyPolicyMetricsRowsRepository as DailyPolic
 from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
 from .daily_tag_spend import DailyTagSpendRowsRepository as DailyTagSpendRowsRepository
 from .daily_team_spend import DailyTeamSpendRowsRepository as DailyTeamSpendRowsRepository
+from .daily_tool_spend import DailyToolSpendRowsRepository as DailyToolSpendRowsRepository
 from .daily_user_spend import DailyUserSpendRowsRepository as DailyUserSpendRowsRepository
 from .deleted_team import DeletedTeamRowsRepository as DeletedTeamRowsRepository
 from .deleted_verification_token import DeletedVerificationTokenRowsRepository as DeletedVerificationTokenRowsRepository
@@ -112,6 +114,7 @@ from .role_assignment import RoleAssignmentRowsRepository as RoleAssignmentRowsR
 from .scheduled_job_run import ScheduledJobRunRowsRepository as ScheduledJobRunRowsRepository
 from .search_tools import SearchToolsRowsRepository as SearchToolsRowsRepository
 from .shadow_eval_attempt import ShadowEvalAttemptRowsRepository as ShadowEvalAttemptRowsRepository
+from .shadow_eval_funnel import ShadowEvalFunnelRowsRepository as ShadowEvalFunnelRowsRepository
 from .shadow_eval_job import ShadowEvalJobRowsRepository as ShadowEvalJobRowsRepository
 from .skill_submission import SkillSubmissionRowsRepository as SkillSubmissionRowsRepository
 from .skills import SkillsRowsRepository as SkillsRowsRepository

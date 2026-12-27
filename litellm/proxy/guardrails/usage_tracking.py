@@ -24,29 +24,13 @@ from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories.table_repositories import (
-    DailyGuardrailMetricsRepository,
-    SpendLogGuardrailIndexRepository,
-)
+from litellm.repositories.transactions import QueryFailure
 
 _UPSERT_RETRY_TIMES: Final = 3
 _MAX_PENDING_ROWS: Final = 10_000
 _DECODED_METADATA: Final = TypeAdapter(object)
 _MAX_TIMED_DURATION_SECONDS: Final = 86_400.0
 _LATENCY_COLUMNS: Final = ("total_latency_ms", "latency_count")
-_UPSERT_COUNTS_ONLY_SQL: Final = """
-INSERT INTO "LiteLLM_DailyGuardrailMetrics"
-    ("guardrail_id", "date", "requests_evaluated", "passed_count", "blocked_count", "flagged_count",
-     "created_at", "updated_at")
-VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
-ON CONFLICT ("guardrail_id", "date") DO UPDATE SET
-    "requests_evaluated" = "LiteLLM_DailyGuardrailMetrics"."requests_evaluated" + EXCLUDED."requests_evaluated",
-    "passed_count" = "LiteLLM_DailyGuardrailMetrics"."passed_count" + EXCLUDED."passed_count",
-    "blocked_count" = "LiteLLM_DailyGuardrailMetrics"."blocked_count" + EXCLUDED."blocked_count",
-    "flagged_count" = "LiteLLM_DailyGuardrailMetrics"."flagged_count" + EXCLUDED."flagged_count",
-    "updated_at" = NOW()
-"""
-
 _RowKey = TypeVar("_RowKey")
 _RowValue = TypeVar("_RowValue")
 
@@ -307,6 +291,8 @@ async def upsert_usage_unit_row(
 
 def latency_columns_are_missing(error: Exception) -> bool:
     """True when the database predates the migration that adds the daily latency columns."""
+    if isinstance(error, QueryFailure):
+        return error.sqlstate == "42703"
     message: Final = str(error)
     return "does not exist" in message and any(column in message for column in _LATENCY_COLUMNS)
 
@@ -317,8 +303,7 @@ async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg
     except Exception as e:
         if not latency_columns_are_missing(e):
             raise
-        await prisma_client.db.execute_raw(
-            _UPSERT_COUNTS_ONLY_SQL,
+        await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).add_counts(
             key.guardrail_id,
             key.date,
             int(agg["requests_evaluated"]),
@@ -331,29 +316,15 @@ async def _upsert_metrics_row(prisma_client: PrismaClient, key: _MetricsKey, agg
 async def _upsert_metrics_row_with_latency(
     prisma_client: PrismaClient, key: _MetricsKey, agg: Mapping[str, float]
 ) -> None:
-    n: Final = int(agg["requests_evaluated"])
-    await DailyGuardrailMetricsRepository(prisma_client).table.upsert(
-        where={"guardrail_id_date": {"guardrail_id": key.guardrail_id, "date": key.date}},
-        data={
-            "create": {
-                "guardrail_id": key.guardrail_id,
-                "date": key.date,
-                "requests_evaluated": n,
-                "passed_count": int(agg["passed_count"]),
-                "blocked_count": int(agg["blocked_count"]),
-                "flagged_count": int(agg["flagged_count"]),
-                "total_latency_ms": agg["total_latency_ms"],
-                "latency_count": int(agg["latency_count"]),
-            },
-            "update": {
-                "requests_evaluated": {"increment": n},
-                "passed_count": {"increment": int(agg["passed_count"])},
-                "blocked_count": {"increment": int(agg["blocked_count"])},
-                "flagged_count": {"increment": int(agg["flagged_count"])},
-                "total_latency_ms": {"increment": agg["total_latency_ms"]},
-                "latency_count": {"increment": int(agg["latency_count"])},
-            },
-        },
+    await database_rows.DailyGuardrailMetricsRowsRepository(prisma_client).add_timed_counts(
+        key.guardrail_id,
+        key.date,
+        int(agg["requests_evaluated"]),
+        int(agg["passed_count"]),
+        int(agg["blocked_count"]),
+        int(agg["flagged_count"]),
+        agg["total_latency_ms"],
+        int(agg["latency_count"]),
     )
 
 
@@ -466,12 +437,11 @@ async def _record_guardrail_usage(
         return
 
     try:
-        index_table: Final = SpendLogGuardrailIndexRepository(prisma_client).table
         for statement_rows in spend_log_write_batches(
             index_rows, SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
         ):
             try:
-                await index_table.create_many(data=statement_rows, skip_duplicates=True)
+                await database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client).index_guardrails(statement_rows)
             except Exception as e:
                 verbose_proxy_logger.debug("Guardrail usage tracking: index create_many skipped: %s", e)
 
