@@ -408,6 +408,10 @@ class MissingMessageRoleError(MalformedRequestFieldError):
     pass
 
 
+class MissingResponsesMessageRoleError(MissingMessageRoleError):
+    pass
+
+
 class UnresolvablePreviousResponseError(MalformedRequestFieldError):
     pass
 
@@ -675,6 +679,9 @@ def logged_class_name(error: BaseException) -> str:
     return logged if isinstance(logged, str) else type(error).__name__
 
 
+CONTEXT_LENGTH_EXCEEDED_CODE: Final = "context_length_exceeded"
+
+
 # sub class of rate limit error - meant to give more granularity for error handling context window exceeded errors
 class ContextWindowExceededError(BadRequestError):
     def __init__(
@@ -701,6 +708,7 @@ class ContextWindowExceededError(BadRequestError):
 
         # set after, to make it clear the raised error is a context window exceeded error
         self.message = f"litellm.ContextWindowExceededError: {self.message}"
+        self.code = CONTEXT_LENGTH_EXCEEDED_CODE
 
     def __str__(self):
         _message = self.message
@@ -1421,6 +1429,13 @@ class MidStreamFallbackError(ServiceUnavailableError):
 
     def __repr__(self):
         return self.__str__()
+
+
+def is_stream_ttft_expiry(exception: BaseException | None) -> bool:
+    return getattr(exception, "stream_ttft_expired", None) is True or (
+        isinstance(exception, MidStreamFallbackError)
+        and getattr(exception.original_exception, "stream_ttft_expired", None) is True
+    )
 
 
 class ModifyResponseException(Exception):

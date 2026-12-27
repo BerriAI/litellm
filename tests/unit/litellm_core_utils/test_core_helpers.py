@@ -6,13 +6,14 @@ import logging
 import operator
 import threading
 from collections.abc import Callable, Container, Iterator, Mapping
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import Final
 
 import httpx
 import pytest
 from openai.types.chat import ChatCompletionChunk
 
+from litellm.constants import AGENT_ATTRIBUTION_METADATA_KEYS
 from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
     RESPONSE_COST_HEADER,
@@ -25,6 +26,7 @@ from litellm.litellm_core_utils.core_helpers import (
     dict_from_pairs,
     drop_params_env_flag,
     env_flag,
+    filter_exceptions_from_params,
     filter_internal_params,
     float_of,
     get_litellm_metadata_from_kwargs,
@@ -48,6 +50,7 @@ from litellm.litellm_core_utils.core_helpers import (
     qualify_provider_stripped_model,
     reconstruct_model_name,
     redact_nested_match_and_regex_keys,
+    safe_deep_copy,
     require_attributes,
     require_get,
     response_cost_in_hidden_params,
@@ -297,6 +300,28 @@ def test_filter_internal_params_drops_only_the_mcp_handler_keys() -> None:
     assert filtered == rest_of_the_call
 
 
+def test_filter_exceptions_from_params_keeps_none_only_when_asked() -> None:
+    tool: Final = {"function": {"name": "file_ticket", "description": None, "parameters": {"enum": ["open", None]}}}
+    params: Final = {
+        "tools": [tool],
+        "metadata": None,
+        "leaked_error": ValueError("must not survive"),
+        "leaked_callback": print,
+        "nested": {"leaked_error": ValueError("must not survive"), "errors": [ValueError("must not survive"), None]},
+    }
+
+    kept: Final = filter_exceptions_from_params(params, keep_none=True)
+    dropped: Final = filter_exceptions_from_params(params)
+
+    assert kept == {"tools": [tool], "metadata": None, "nested": {"errors": [None]}}, (
+        f"keep_none must keep every null while still removing exceptions and callables, got {kept!r}"
+    )
+    assert dropped == {
+        "tools": [{"function": {"name": "file_ticket", "parameters": {"enum": ["open"]}}}],
+        "nested": {"errors": []},
+    }, f"callers that do not ask must keep dropping every null, got {dropped!r}"
+
+
 def test_reconstruct_model_name_prefers_deployment_value():
     """Ensure deployment metadata wins when reconstructing the model name."""
 
@@ -362,6 +387,7 @@ class TestMapFinishReasonAnthropic:
             ("tool_use", "tool_calls"),
             ("compaction", "length"),
             ("pause_turn", "length"),
+            ("schema_enforcement_failed", "length"),
             ("model_context_window_exceeded", "length"),
             ("content_filtered", "content_filter"),
         ],
@@ -558,6 +584,8 @@ def test_normalize_drop_params(value, expected):
         ({"LITELLM_DROP_PARAMS": "true"}, True),
         ({"LITELLM_DROP_PARAMS": " False "}, False),
         ({"LITELLM_DROP_PARAMS": "0"}, False),
+        ({"LITELLM_BEST_EFFORT": "yes"}, True),
+        ({"LITELLM_DROP_PARAMS": "false", "LITELLM_BEST_EFFORT": "true"}, False),
     ],
 )
 def test_drop_params_env_flag_reads_a_flag_without_a_warning(environ, expected, caplog):
@@ -1257,3 +1285,140 @@ def test_str_param_is_none_for_a_value_that_is_not_a_string(wrong: object) -> No
 def test_str_param_reads_a_plain_dict_receiver() -> None:
     assert str_param({"api_key": "sk-dict"}, "api_key") == "sk-dict"
     assert str_param({"api_key": ""}, "api_key") == ""
+
+
+class TestAgentAttributionSurvivesASecondMetadataBucket:
+    _STAMPED: Final = MappingProxyType(
+        {
+            "user_api_key_auth": "auth",
+            "agent_id": "invoice-bot",
+            "actor_agent_id": "invoice-bot",
+            "target_agent_id": None,
+            "billing_agent_id": "invoice-bot",
+            "agent_execution_mode": "delegated",
+            "verified_human_user_id": "maria",
+            "agent_actor_chain": "wlp1agent,0oa1service",
+        }
+    )
+
+    def _resolve(self, metadata: Mapping[str, object], litellm_metadata: Mapping[str, object]) -> Mapping[str, object]:
+        return get_litellm_metadata_from_kwargs(
+            {"litellm_params": {"metadata": dict(metadata), "litellm_metadata": dict(litellm_metadata)}}
+        )
+
+    def test_hook_bucket_gets_every_agent_field_the_proxy_stamped(self) -> None:
+        resolved: Final = self._resolve(self._STAMPED, {"_panw_pre_call_scanned_c1": True})
+
+        assert {key: resolved[key] for key in AGENT_ATTRIBUTION_METADATA_KEYS} == {
+            "agent_id": "invoice-bot",
+            "actor_agent_id": "invoice-bot",
+            "target_agent_id": None,
+            "billing_agent_id": "invoice-bot",
+            "agent_execution_mode": "delegated",
+            "verified_human_user_id": "maria",
+            "agent_actor_chain": "wlp1agent,0oa1service",
+        }
+
+    def test_agent_field_already_in_litellm_metadata_is_kept(self) -> None:
+        resolved: Final = self._resolve(self._STAMPED, {"billing_agent_id": "router-bot", "agent_id": None})
+
+        assert resolved["billing_agent_id"] == "router-bot"
+        assert resolved["agent_id"] is None
+
+    def test_caller_metadata_without_the_proxy_stamp_fills_nothing(self) -> None:
+        caller: Final = {"billing_agent_id": "other-bot", "agent_id": "other-bot", "agent_execution_mode": "x"}
+
+        resolved: Final = self._resolve(caller, {"user_api_key_auth": "auth", "model_group": "gpt"})
+
+        assert resolved == {"user_api_key_auth": "auth", "model_group": "gpt"}
+
+    def test_caller_agent_label_is_not_carried_when_no_agent_was_authenticated(self) -> None:
+        stamped: Final = {**self._STAMPED, "agent_id": "other-bot", "billing_agent_id": None, "actor_agent_id": None}
+
+        resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c6": True})
+
+        assert "agent_id" not in resolved
+        assert resolved.get("billing_agent_id") is None
+
+    def test_absent_actor_chain_stays_absent(self) -> None:
+        stamped: Final = {key: value for key, value in self._STAMPED.items() if key != "agent_actor_chain"}
+
+        resolved: Final = self._resolve(stamped, {"_panw_pre_call_scanned_c2": True})
+
+        assert "agent_actor_chain" not in resolved
+
+
+@pytest.mark.parametrize(
+    "buckets",
+    (("metadata",), ("litellm_metadata",), ("metadata", "litellm_metadata")),
+)
+def test_safe_deep_copy_keeps_each_metadata_bucket_s_own_otel_span(buckets: tuple[str, ...]) -> None:
+    spans: Final = {bucket: threading.Lock() for bucket in buckets}
+    data: Final = {bucket: {"litellm_parent_otel_span": span, "tags": ["a"]} for bucket, span in spans.items()}
+
+    copied: Final = safe_deep_copy(data)
+
+    for bucket, span in spans.items():
+        assert copied[bucket]["litellm_parent_otel_span"] is span, f"the copy of {bucket} lost its span"
+        assert data[bucket]["litellm_parent_otel_span"] is span, f"the caller's {bucket} lost its span"
+        assert copied[bucket]["tags"] == ["a"]
+        assert copied[bucket]["tags"] is not data[bucket]["tags"], f"the copy of {bucket} shares the caller's tags"
+
+
+def test_safe_deep_copy_keeps_the_otel_span_when_both_buckets_are_the_same_dict() -> None:
+    span: Final = threading.Lock()
+    shared: Final = {"litellm_parent_otel_span": span}
+    data: Final = {"metadata": shared, "litellm_metadata": shared}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied["metadata"]["litellm_parent_otel_span"] is span
+    assert copied["litellm_metadata"]["litellm_parent_otel_span"] is span
+    assert shared == {"litellm_parent_otel_span": span}
+
+
+def test_safe_deep_copy_leaves_the_otel_span_on_the_caller_s_metadata_while_it_copies() -> None:
+    span: Final = threading.Lock()
+    seen_during_copy: Final[list[object]] = []  # mutable-ok: filled by the probe while the copy runs
+    metadata: Final[dict[str, object]] = {"litellm_parent_otel_span": span}  # mutable-ok: the caller's own metadata
+
+    class _Probe:
+        def __deepcopy__(self, memo: dict[int, object]) -> "_Probe":  # mutable-ok: deepcopy's own memo
+            seen_during_copy.append(metadata.get("litellm_parent_otel_span"))
+            return self
+
+    metadata["probe"] = _Probe()
+
+    copied: Final = safe_deep_copy({"metadata": metadata})
+
+    assert seen_during_copy == [span]
+    assert copied["metadata"]["litellm_parent_otel_span"] is span
+
+
+def test_safe_deep_copy_keeps_the_caller_s_bucket_when_another_value_in_it_cannot_be_copied() -> None:
+    span: Final = threading.Lock()
+    bucket: Final = {"litellm_parent_otel_span": span, "user_api_key_auth": SimpleNamespace(parent_otel_span=span)}
+
+    copied: Final = safe_deep_copy({"litellm_metadata": bucket})
+
+    assert copied["litellm_metadata"] is bucket
+    assert bucket["litellm_parent_otel_span"] is span
+
+
+def test_safe_deep_copy_leaves_a_missing_otel_span_missing() -> None:
+    data: Final = {"metadata": {"litellm_parent_otel_span": None}}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied == {"metadata": {"litellm_parent_otel_span": None}}
+    assert data == {"metadata": {"litellm_parent_otel_span": None}}
+
+
+@pytest.mark.parametrize("bucket", ("metadata", "litellm_metadata"))
+def test_safe_deep_copy_copies_a_request_whose_metadata_bucket_is_none(bucket: str) -> None:
+    data: Final = {bucket: None, "tags": ["a"]}
+
+    copied: Final = safe_deep_copy(data)
+
+    assert copied == {bucket: None, "tags": ["a"]}
+    assert copied["tags"] is not data["tags"]

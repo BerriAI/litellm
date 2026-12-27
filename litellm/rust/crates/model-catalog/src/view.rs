@@ -9,6 +9,7 @@ use litellm_cost::adjust::CostConfig;
 use litellm_cost::candidates::{self, CandidateTable, NameForms, Registration, RowRef};
 use litellm_cost::price::Adjustments;
 use litellm_cost::row::RowFacts;
+use litellm_llms_types::providers::bedrock::is_bedrock_cross_region_profile_of;
 use serde_json::Value;
 
 use crate::fallback::CapabilityRules;
@@ -17,7 +18,7 @@ use crate::pricing::row_facts;
 use crate::resolve::{Candidates, ModelInfoLookup, lookup};
 use crate::wire::{EntryWire, Fields};
 
-/// The fields that price a call without being a `*cost_per*token*` field, from main's `_NON_TOKEN_RATE_FIELDS`
+/// The fields that price a call without being a `*cost_per*token*` field, from Python's `_NON_TOKEN_RATE_FIELDS`
 const NON_TOKEN_RATE_FIELDS: [&str; 6] = [
     "cost_per_second",
     "input_cost_per_second",
@@ -37,7 +38,7 @@ pub trait CatalogView {
     fn registered_fields(&self, key: &str) -> BTreeSet<String>;
 
     /// The row under `key` lowered for billing as `provider`. A host that keeps lowerings overrides it
-    fn lowered(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
+    fn lower_row(&self, key: &str, provider: &str) -> Option<Arc<LoweredRow>> {
         Some(Arc::new(LoweredRow::lower(self.fields(key)?, provider)))
     }
 }
@@ -58,7 +59,7 @@ pub struct PricingContext {
     pub config: Arc<CostConfig>,
 }
 
-/// One row read and lowered the way main bills it, with `litellm_provider` replaced by the billed provider
+/// One row read and lowered the way Python bills it, with `litellm_provider` replaced by the billed provider
 #[derive(Debug)]
 pub struct LoweredRow {
     pub fields: Arc<Fields>,
@@ -74,7 +75,7 @@ pub struct CatalogRow {
     pub lowered: Arc<LoweredRow>,
 }
 
-/// Port of main's `_cost_map_entry_prices_anything`
+/// Port of Python's `cost_map_entry_prices_anything`
 pub fn prices_anything(fields: &Fields) -> bool {
     fields
         .iter()
@@ -116,14 +117,14 @@ impl<'a, V: CatalogView + ?Sized> CostLookup<'a, V> {
     /// The row under `row_ref`, lowered for its provider. `None` when the table no longer has the key
     pub fn row(&self, row_ref: &RowRef) -> Option<CatalogRow> {
         Some(CatalogRow {
-            lowered: self.table.lowered(&row_ref.key, &row_ref.provider)?,
+            lowered: self.table.lower_row(&row_ref.key, &row_ref.provider)?,
             row_ref: row_ref.clone(),
         })
     }
 }
 
-/// The catalog's answers to litellm-cost's candidate walk. Only row facts cross: which key a name finds, whether a row
-/// declares a rate and what `register_model` wrote. Which rows to try, and in which order, is litellm-cost's
+/// The catalog's answers to litellm-cost's candidate walk. Row facts cross (which key a name finds, whether a row
+/// declares a rate, what `register_model` wrote) and how a name is spelled. Which rows to try, and in which order, is litellm-cost's
 impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
     fn contains(&self, key: &str) -> bool {
         self.table.contains(key)
@@ -182,6 +183,10 @@ impl<V: CatalogView + ?Sized> CandidateTable for CostLookup<'_, V> {
 
     fn is_renamed_model(&self, name: &str) -> bool {
         self.context.names.renamed_models.contains(name)
+    }
+
+    fn is_cross_region_profile_of(&self, requested: &str, served: &str, provider: &str) -> bool {
+        provider == "bedrock" && is_bedrock_cross_region_profile_of(requested, served)
     }
 }
 

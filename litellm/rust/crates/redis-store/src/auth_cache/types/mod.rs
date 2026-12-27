@@ -1,3 +1,4 @@
+mod app;
 mod bag;
 mod budget;
 mod budget_limit;
@@ -16,19 +17,20 @@ mod user;
 
 pub(super) use self::record::decode;
 pub use self::{
+    app::AppDefinitionEntry,
     bag::{Bag, Dict, Ints, Lists},
     budget::{BudgetEntry, BudgetFullEntry},
     budget_limit::BudgetLimitEntry,
-    end_user::{EndUserEntry, ModelRegion},
+    end_user::{EndUserEntry, ModelRegion, RestrictedEndUsers},
     key::KeyEntry,
     member::{MemberEntry, MemberRole},
-    object_permission::ObjectPermissionEntry,
+    object_permission::{ObjectPermissionEntry, ProfileGrants},
     organization::OrganizationEntry,
     organization_membership::OrganizationMembershipEntry,
     project::ProjectEntry,
     record::ExcludedIfNone,
     settings::Settings,
     team::{ModelAliases, ModelTableEntry, TeamEntry},
-    team_membership::TeamMembershipEntry,
+    team_membership::{TeamMembershipEntry, TeamMembershipReservation},
     user::UserEntry,
 };

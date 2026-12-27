@@ -1,0 +1,28 @@
+{{- if .Values.controlPlane.enabled }}
+{{- $service := .Values.controlPlane.service }}
+{{- if and (ne $service.type "ClusterIP") (not .Values.controlPlane.tlsSecretName) }}
+{{- fail "controlPlane.tlsSecretName is required when controlPlane.service.type is not ClusterIP" }}
+{{- end }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "litellm.controlPlane.fullname" . }}
+  labels:
+    {{- include "litellm.controlPlane.labels" . | nindent 4 }}
+  {{- with $service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: {{ $service.type }}
+  {{- with include "litellm.service.extras" $service }}
+  {{- . | nindent 2 }}
+  {{- end }}
+  ports:
+    - port: {{ $service.port }}
+      targetPort: http
+      protocol: TCP
+      name: http
+  selector:
+    {{- include "litellm.controlPlane.selectorLabels" . | nindent 4 }}
+{{- end }}

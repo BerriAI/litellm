@@ -2,6 +2,7 @@
 Unit Tests for the max parallel request limiter v1 for the proxy
 """
 
+import contextlib
 import itertools
 from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime
@@ -9,17 +10,33 @@ from typing import Final
 
 import pytest
 
+from litellm import Router
 from litellm.caching.caching import DualCache
-from litellm.constants import USAGE_ONLY_SETTLEMENT_KEY
+from litellm.constants import (
+    INTERNAL_CALL_ORIGIN_METADATA_KEY,
+    MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    REALTIME_SESSION_SLOT_RELEASED_KEY,
+    USAGE_ONLY_SETTLEMENT_KEY,
+)
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.parallel_request_limiter import (
+    SLOT_RELEASED_BEFORE_LOGGING,
     PROXY_MaxParallelRequestsHandler,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.utils import InternalUsageCache, ProxyLogging, hash_token
 from litellm.types.llms.openai import ResponseAPIUsage, ResponsesAPIResponse
-from litellm.types.utils import CallTypes, EmbeddingResponse, ModelResponse, TextCompletionResponse, Usage
+from litellm.types.utils import (
+    BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN,
+    CallTypes,
+    EmbeddingResponse,
+    ModelResponse,
+    TextCompletionResponse,
+    Usage,
+)
 
 FROZEN_INSTANT: Final = datetime(2026, 1, 31, 23, 59, 30)
 LAST_MICROSECOND_OF_JANUARY: Final = datetime(2026, 1, 31, 23, 59, 59, 999999)
@@ -51,12 +68,8 @@ def _clock_rolling_over_after_first_read() -> Callable[[], datetime]:
     ],
 )
 @pytest.mark.asyncio
-async def test_model_per_key_rate_limit_error_carries_descriptor_key(
-    current: Mapping[str, int] | None, rpm_limit: int
-):
-    handler: Final = PROXY_MaxParallelRequestsHandler(
-        internal_usage_cache=InternalUsageCache(DualCache())
-    )
+async def test_model_per_key_rate_limit_error_carries_descriptor_key(current: Mapping[str, int] | None, rpm_limit: int):
+    handler: Final = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()))
 
     with pytest.raises(ProxyRateLimitError) as exc_info:
         await handler.check_key_in_limits(
@@ -98,6 +111,104 @@ async def test_pre_call_hook_counts_a_cli_session_under_the_per_user_alias_not_t
         key=f"cli-session-alice::{precise_minute}::request_count", litellm_parent_otel_span=None
     )
     assert counted == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}, counted
+
+
+KEY_RPM_LIMIT: Final = 2
+
+
+def _without_a_key(user_id: str, rpm_limit: int | None, **sign_in: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(user_id=user_id, rpm_limit=rpm_limit).model_copy(update=sign_in)
+
+
+def _session_or_key(api_key: str, rpm_limit: int | None, **session: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(api_key=api_key, user_id="alice", rpm_limit=rpm_limit, **session)
+
+
+def _callers(rpm_limit: int | None) -> Mapping[str, UserAPIKeyAuth]:
+    return {
+        "jwt": _without_a_key("alice", rpm_limit, jwt_claims={"sub": "alice"}),
+        "custom_auth": _without_a_key("alice", rpm_limit, authenticated_by_custom_auth=True),
+        "trusted_header": _without_a_key("alice", rpm_limit, via_trusted_header=True),
+        "lite_login": _session_or_key(
+            "cli-session-Qm7xJ2kP9sLw4vT1nR8yAa", rpm_limit, key_alias="cli-session-alice", is_session_token=True
+        ),
+        "virtual_key": _session_or_key(hash_token("sk-limited"), rpm_limit),
+    }
+
+
+def _logged_metadata(caller: UserAPIKeyAuth) -> dict[str, object]:
+    return LiteLLMProxyRequestSetup.add_user_api_key_auth_to_request_metadata(
+        data={"metadata": {}}, user_api_key_dict=caller, _metadata_variable_name="metadata"
+    )["metadata"]
+
+
+async def _is_admitted(handler: PROXY_MaxParallelRequestsHandler, caller: UserAPIKeyAuth, model: str) -> bool:
+    metadata: Final = _logged_metadata(caller)
+    try:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=caller,
+            cache=DualCache(),
+            data={"model": model, "messages": [], "metadata": metadata},
+            call_type="completion",
+        )
+    except ProxyRateLimitError:
+        return False
+    await handler.async_log_success_event(
+        kwargs={"litellm_params": {"metadata": {**metadata, "model_group": model}}},
+        response_obj=Usage(prompt_tokens=20, completion_tokens=30, total_tokens=50),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+    return True
+
+
+@pytest.mark.parametrize("limited_by", ["the_callers_own_limit", "the_models_default_key_limit"])
+@pytest.mark.parametrize(
+    ("sign_in", "admitted"),
+    [
+        ("jwt", [True, True, True]),
+        ("custom_auth", [True, True, True]),
+        ("trusted_header", [True, True, True]),
+        ("lite_login", [True, True, False]),
+        ("virtual_key", [True, True, False]),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_session_key_adds_no_per_key_limit_to_a_caller_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, sign_in: str, admitted: list[bool], limited_by: str
+) -> None:
+    model: Final = "a-model-with-a-default-key-limit"
+    default_limit: Final = (
+        {"default_api_key_rpm_limit": KEY_RPM_LIMIT} if limited_by == "the_models_default_key_limit" else {}
+    )
+    router: Final = Router(
+        model_list=[{"model_name": model, "litellm_params": {"model": f"openai/{SOCKET_MODEL}", **default_limit}}]
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    caller: Final = _callers(KEY_RPM_LIMIT if limited_by == "the_callers_own_limit" else None)[sign_in]
+
+    assert [await _is_admitted(handler, caller, model) for _ in range(3)] == admitted
+
+    await handler.async_log_failure_event(
+        kwargs={
+            "litellm_params": {"metadata": _logged_metadata(caller)},
+            "exception": Exception("upstream boom"),
+        },
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+    response: Final = ModelResponse()
+    await handler.async_post_call_success_hook(data={}, user_api_key_dict=caller, response=response)
+    reported: Final = response._hidden_params.get("additional_headers", {}).get("x-ratelimit-limit-requests")
+    assert reported == (KEY_RPM_LIMIT if limited_by == "the_callers_own_limit" and not all(admitted) else None)
+    assert [
+        await handler.internal_usage_cache.async_get_cache(key=_minute_bucket(counted), litellm_parent_otel_span=None)
+        for counted in ("jwt-session-alice", f"jwt-session-alice::{model}")
+    ] == [None, None]
 
 
 @pytest.mark.parametrize(
@@ -164,10 +275,7 @@ async def test_async_log_success_event_counts_non_chat_response_tokens(response_
             key=f"{scope_id}::{precise_minute}::request_count",
             litellm_parent_otel_span=None,
         )
-        assert current["current_tpm"] == 50, (
-            f"expected 50 tokens counted for {scope_id}, "
-            f"got {current['current_tpm']}"
-        )
+        assert current["current_tpm"] == 50, f"expected 50 tokens counted for {scope_id}, got {current['current_tpm']}"
 
 
 def _socket_turn_events(input_tokens: int, output_tokens: int) -> list[dict[str, object]]:
@@ -254,9 +362,12 @@ async def test_a_pre_call_across_a_minute_rollover_lands_in_the_bucket_of_its_fi
         key=f"{api_key}::{LAST_MINUTE_OF_JANUARY}::request_count", litellm_parent_otel_span=None
     ) == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
     for torn_minute in (FIRST_MINUTE_OF_FEBRUARY, TORN_MINUTE_OF_JANUARY):
-        assert await internal_usage_cache.async_get_cache(
-            key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
-        ) is None
+        assert (
+            await internal_usage_cache.async_get_cache(
+                key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
+            )
+            is None
+        )
 
 
 @pytest.mark.asyncio
@@ -273,11 +384,7 @@ async def test_a_success_event_across_a_minute_rollover_lands_in_the_bucket_of_i
     )
 
     await handler.async_log_success_event(
-        kwargs={
-            "litellm_params": {
-                "metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}
-            }
-        },
+        kwargs={"litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}}},
         response_obj=ModelResponse(usage=Usage(prompt_tokens=5, completion_tokens=2, total_tokens=7)),
         start_time=LAST_MICROSECOND_OF_JANUARY,
         end_time=FIRST_MICROSECOND_OF_FEBRUARY,
@@ -287,9 +394,12 @@ async def test_a_success_event_across_a_minute_rollover_lands_in_the_bucket_of_i
         key=f"{api_key}::{LAST_MINUTE_OF_JANUARY}::request_count", litellm_parent_otel_span=None
     ) == {"current_requests": 0, "current_tpm": 7, "current_rpm": 1}
     for torn_minute in (FIRST_MINUTE_OF_FEBRUARY, TORN_MINUTE_OF_JANUARY):
-        assert await internal_usage_cache.async_get_cache(
-            key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
-        ) is None
+        assert (
+            await internal_usage_cache.async_get_cache(
+                key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
+            )
+            is None
+        )
 
 
 @pytest.mark.asyncio
@@ -319,9 +429,12 @@ async def test_a_failure_event_across_a_minute_rollover_lands_in_the_bucket_of_i
         key=f"{api_key}::{LAST_MINUTE_OF_JANUARY}::request_count", litellm_parent_otel_span=None
     ) == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
     for torn_minute in (FIRST_MINUTE_OF_FEBRUARY, TORN_MINUTE_OF_JANUARY):
-        assert await internal_usage_cache.async_get_cache(
-            key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
-        ) is None
+        assert (
+            await internal_usage_cache.async_get_cache(
+                key=f"{api_key}::{torn_minute}::request_count", litellm_parent_otel_span=None
+            )
+            is None
+        )
 
 
 @pytest.mark.asyncio
@@ -399,7 +512,9 @@ async def test_retry_after_is_the_seconds_until_the_next_minute_of_the_injected_
 @pytest.mark.asyncio
 async def test_websocket_turn_callbacks_keep_the_sockets_slot_until_the_disconnect_release():
     api_key = hash_token("sk-websocket")
-    handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock)
+    handler = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
     bucket = f"{api_key}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
     await handler.internal_usage_cache.async_set_cache(
         key=bucket,
@@ -427,9 +542,46 @@ async def test_websocket_turn_callbacks_keep_the_sockets_slot_until_the_disconne
 
 
 @pytest.mark.asyncio
+async def test_a_realtime_slot_freed_at_hang_up_stays_free_for_the_reconnect_when_the_session_logs_its_usage():
+    api_key: Final = hash_token("sk-realtime-hang-up")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    auth: Final = UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1)
+
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=auth, cache=DualCache(), data={"model": "gpt-realtime"}, call_type="_arealtime"
+        )
+
+    await admit()
+    await handler.release_realtime_session_slot(auth)
+    await admit()
+    await handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.arealtime.value,
+            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+            REALTIME_SESSION_SLOT_RELEASED_KEY: True,
+        },
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=133, completion_tokens=49, total_tokens=182)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    minute: Final = await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    )
+    assert (minute["current_requests"], minute["current_tpm"]) == (1, 182), minute
+    with pytest.raises(ProxyRateLimitError):
+        await admit()
+
+
+@pytest.mark.asyncio
 async def test_a_background_usage_settlement_counts_its_tokens_without_freeing_another_requests_slot():
     api_key = hash_token("sk-background-creator")
-    handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock)
+    handler = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
     bucket = f"{api_key}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
     await handler.internal_usage_cache.async_set_cache(
         key=bucket,
@@ -499,7 +651,10 @@ async def test_a_background_usage_settlement_in_an_uncounted_minute_leaves_the_c
         f"creator-end-user::{minute}::request_count",
     )
     buckets: Final = tuple(
-        [await handler.internal_usage_cache.async_get_cache(key=key, litellm_parent_otel_span=None) for key in bucket_keys]
+        [
+            await handler.internal_usage_cache.async_get_cache(key=key, litellm_parent_otel_span=None)
+            for key in bucket_keys
+        ]
     )
     assert buckets == ({"current_requests": 0, "current_tpm": 12, "current_rpm": 0},) * 5, buckets
     await handler.async_pre_call_hook(
@@ -510,35 +665,62 @@ async def test_a_background_usage_settlement_in_an_uncounted_minute_leaves_the_c
     )
 
 
+def _finished_response(*, background: bool) -> ResponsesAPIResponse:
+    return ResponsesAPIResponse(
+        id="resp_counted_once",
+        created_at=0,
+        output=[],
+        status="completed",
+        background=background,
+        usage=ResponseAPIUsage(input_tokens=1407, output_tokens=10, total_tokens=1417),
+    )
+
+
 @pytest.mark.parametrize(
-    "call_type,response_obj",
+    "call_type,response_obj,call_metadata,counted_tokens",
     [
-        (
-            CallTypes.aresponses.value,
-            ResponsesAPIResponse(
-                id="resp_uncounted",
-                created_at=0,
-                output=[],
-                status="completed",
-                usage=ResponseAPIUsage(input_tokens=1407, output_tokens=10, total_tokens=1417),
-            ),
-        ),
+        (CallTypes.aresponses.value, _finished_response(background=False), {}, 1417),
         (
             CallTypes.anthropic_messages.value,
             {"type": "message", "usage": {"input_tokens": 1407, "output_tokens": 10}},
+            {},
+            0,
         ),
+        (CallTypes.aget_responses.value, _finished_response(background=False), {}, 0),
+        (CallTypes.acancel_responses.value, _finished_response(background=False), {}, 0),
+        (
+            CallTypes.aget_responses.value,
+            _finished_response(background=True),
+            {INTERNAL_CALL_ORIGIN_METADATA_KEY: BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN},
+            1417,
+        ),
+        (
+            CallTypes.aget_responses.value,
+            _finished_response(background=True),
+            {MANAGED_BACKGROUND_RESPONSE_METADATA_KEY: True},
+            0,
+        ),
+        (CallTypes.aget_responses.value, _finished_response(background=True), {}, 1417),
     ],
-    ids=["responses", "messages"],
+    ids=[
+        "responses",
+        "messages",
+        "retrieve-a-stored-response",
+        "cancel-a-stored-response",
+        "bill-a-finished-background-response",
+        "retrieve-a-background-response-the-proxy-bills",
+        "retrieve-a-background-response-nothing-else-bills",
+    ],
 )
 @pytest.mark.asyncio
-async def test_a_response_the_legacy_limiter_does_not_count_stays_uncounted_when_its_row_carries_combined_usage(
-    call_type: str, response_obj: object
+async def test_a_row_carrying_combined_usage_counts_only_the_tokens_its_response_reports(
+    call_type: str, response_obj: object, call_metadata: Mapping[str, object], counted_tokens: int
 ):
     api_key: Final = hash_token("sk-uncounted-route")
     handler: Final = PROXY_MaxParallelRequestsHandler(
         internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
     )
-    key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=1000)
+    key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=10000)
 
     async def call() -> None:
         await handler.async_pre_call_hook(
@@ -549,7 +731,9 @@ async def test_a_response_the_legacy_limiter_does_not_count_stays_uncounted_when
     await handler.async_log_success_event(
         kwargs={
             "call_type": call_type,
-            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+            "litellm_params": {
+                "metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}, **call_metadata}
+            },
             "combined_usage_object": Usage(prompt_tokens=1407, completion_tokens=10, total_tokens=1417),
         },
         response_obj=response_obj,
@@ -561,13 +745,266 @@ async def test_a_response_the_legacy_limiter_does_not_count_stays_uncounted_when
     counted: Final = await handler.internal_usage_cache.async_get_cache(
         key=f"{api_key}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count", litellm_parent_otel_span=None
     )
-    assert counted == {"current_requests": 1, "current_tpm": 0, "current_rpm": 2}, counted
+    assert counted == {"current_requests": 1, "current_tpm": counted_tokens, "current_rpm": 2}, counted
+
+
+SOCKET_MODEL: Final = "gpt-5.4-mini"
+SOCKET_TPM_LIMIT: Final = 20000
+
+
+def _minute_bucket(scope_id: str) -> str:
+    return f"{scope_id}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
+
+
+async def _handler_with_minute(bucket: str, minute_usage: Mapping[str, int]) -> PROXY_MaxParallelRequestsHandler:
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    await handler.internal_usage_cache.async_set_cache(
+        key=bucket, value=dict(minute_usage), litellm_parent_otel_span=None
+    )
+    return handler
+
+
+@pytest.mark.parametrize(
+    "current_tpm,turn_outcome",
+    [
+        (SOCKET_TPM_LIMIT - 1, contextlib.nullcontext()),
+        (SOCKET_TPM_LIMIT, pytest.raises(ProxyRateLimitError, match="rate limit type = key")),
+    ],
+    ids=["below-the-limit", "at-the-limit"],
+)
+@pytest.mark.asyncio
+async def test_a_socket_turn_is_refused_only_once_its_keys_minute_reaches_the_tpm_limit_and_counts_nothing(
+    current_tpm: int, turn_outcome: contextlib.AbstractContextManager[object]
+):
+    api_key: Final = hash_token("sk-socket-turn")
+    minute_usage: Final = {"current_requests": 1, "current_tpm": current_tpm, "current_rpm": 1}
+    handler: Final = await _handler_with_minute(_minute_bucket(api_key), minute_usage)
+    socket_key: Final = UserAPIKeyAuth(
+        api_key=api_key, tpm_limit=SOCKET_TPM_LIMIT, rpm_limit=1, max_parallel_requests=1
+    )
+
+    with turn_outcome:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=socket_key, requested_model=SOCKET_MODEL)
+
+    assert (
+        await handler.internal_usage_cache.async_get_cache(key=_minute_bucket(api_key), litellm_parent_otel_span=None)
+        == minute_usage
+    )
+
+
+@pytest.mark.parametrize(
+    "scope_id,socket_key,descriptor_key",
+    [
+        (
+            hash_token("sk-throttled"),
+            UserAPIKeyAuth(api_key=hash_token("sk-throttled"), tpm_limit=2 * SOCKET_TPM_LIMIT, budget_throttle_pct=0.5),
+            "key",
+        ),
+        (
+            f"{hash_token('sk-model-limited')}::{SOCKET_MODEL}",
+            UserAPIKeyAuth(
+                api_key=hash_token("sk-model-limited"), metadata={"model_tpm_limit": {SOCKET_MODEL: SOCKET_TPM_LIMIT}}
+            ),
+            "model_per_key",
+        ),
+        (
+            "socket-user",
+            UserAPIKeyAuth(api_key="hashed-key", user_id="socket-user", user_tpm_limit=SOCKET_TPM_LIMIT),
+            "user",
+        ),
+        (
+            "socket-team",
+            UserAPIKeyAuth(api_key="hashed-key", team_id="socket-team", team_tpm_limit=SOCKET_TPM_LIMIT),
+            "team",
+        ),
+        (
+            "socket-end-user",
+            UserAPIKeyAuth(api_key="hashed-key", end_user_id="socket-end-user", end_user_tpm_limit=SOCKET_TPM_LIMIT),
+            "customer",
+        ),
+    ],
+    ids=["throttled-key", "key-model", "user", "team", "end-user"],
+)
+@pytest.mark.asyncio
+async def test_a_socket_turn_is_refused_by_every_tpm_limit_a_fresh_request_would_check(
+    scope_id: str, socket_key: UserAPIKeyAuth, descriptor_key: str
+):
+    handler: Final = await _handler_with_minute(
+        _minute_bucket(scope_id), {"current_requests": 1, "current_tpm": SOCKET_TPM_LIMIT, "current_rpm": 1}
+    )
+
+    with pytest.raises(ProxyRateLimitError) as refusal:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=socket_key, requested_model=SOCKET_MODEL)
+
+    assert (refusal.value.descriptor_key, refusal.value.rate_limit_type) == (descriptor_key, "tokens")
+
+
+@pytest.mark.parametrize(
+    "minute_usage,tpm_limit",
+    [
+        ({"current_requests": 0, "current_tpm": SOCKET_TPM_LIMIT, "current_rpm": 1}, SOCKET_TPM_LIMIT),
+        (None, 0),
+    ],
+    ids=["minute-at-the-limit", "no-tokens-allowed"],
+)
+@pytest.mark.asyncio
+async def test_a_refused_socket_turn_gets_the_same_429_a_fresh_request_gets(
+    minute_usage: Mapping[str, int] | None, tpm_limit: int
+):
+    api_key: Final = hash_token("sk-socket-same-429")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    if minute_usage is not None:
+        await handler.internal_usage_cache.async_set_cache(
+            key=_minute_bucket(api_key), value=dict(minute_usage), litellm_parent_otel_span=None
+        )
+    socket_key: Final = UserAPIKeyAuth(api_key=api_key, tpm_limit=tpm_limit)
+
+    with pytest.raises(ProxyRateLimitError) as turn_refusal:
+        await handler.enforce_token_limits_for_frame(user_api_key_dict=socket_key, requested_model=SOCKET_MODEL)
+    with pytest.raises(ProxyRateLimitError) as request_refusal:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=socket_key, cache=DualCache(), data={"model": SOCKET_MODEL}, call_type="aresponses"
+        )
+
+    def wire(error: ProxyRateLimitError) -> tuple[object, ...]:
+        return (error.status_code, error.detail, error.headers, error.rate_limit_type, error.llm_provider)
+
+    assert wire(turn_refusal.value) == wire(request_refusal.value)
+    assert turn_refusal.value.headers == {"retry-after": "30.0"}
+
+
+@pytest.mark.asyncio
+async def test_a_responses_row_without_usage_counts_the_combined_usage_of_a_request_whose_slot_was_released_first():
+    api_key: Final = hash_token("sk-usageless-responses")
+    handler: Final = await _handler_with_minute(
+        _minute_bucket(api_key), {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
+    )
+
+    await handler.async_log_success_event(
+        kwargs={
+            "call_type": CallTypes.aresponses.value,
+            "litellm_params": {"metadata": {"user_api_key": api_key, "user_api_key_model_max_budget": {}}},
+            "combined_usage_object": Usage(prompt_tokens=1407, completion_tokens=10, total_tokens=1417),
+            SLOT_RELEASED_BEFORE_LOGGING: True,
+        },
+        response_obj=ResponsesAPIResponse(id="resp_usageless", created_at=0, output=[], status="completed"),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
+
+
+@pytest.mark.asyncio
+async def test_a_pre_call_reports_the_tokens_and_requests_left_under_the_keys_model_limits():
+    api_key: Final = hash_token("sk-model-remaining")
+    handler: Final = await _handler_with_minute(
+        _minute_bucket(f"{api_key}::{SOCKET_MODEL}"), {"current_requests": 0, "current_tpm": 500, "current_rpm": 3}
+    )
+    data: Final = {"model": SOCKET_MODEL}
+
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(
+            api_key=api_key,
+            metadata={"model_tpm_limit": {SOCKET_MODEL: SOCKET_TPM_LIMIT}, "model_rpm_limit": {SOCKET_MODEL: 10}},
+        ),
+        cache=DualCache(),
+        data=data,
+        call_type="completion",
+    )
+
+    assert data["metadata"] == {
+        f"litellm-key-remaining-tokens-{SOCKET_MODEL}": SOCKET_TPM_LIMIT - 500,
+        f"litellm-key-remaining-requests-{SOCKET_MODEL}": 10 - 4,
+    }
+
+
+MODEL_LIMITS: Final = {"model_tpm_limit": {SOCKET_MODEL: SOCKET_TPM_LIMIT}, "model_rpm_limit": {SOCKET_MODEL: 10}}
+MODEL_LIMITED_USER: Final = "user-model-limited"
+MODEL_LIMITED_TEAM: Final = "team-model-limited"
+
+
+async def _admit_a_model_limited_key_on_a_litellm_metadata_route(
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str
+) -> Mapping[str, object]:
+    litellm_metadata: Final = {
+        "user_api_key": api_key,
+        "user_api_key_user_id": MODEL_LIMITED_USER,
+        "user_api_key_team_id": MODEL_LIMITED_TEAM,
+        "user_api_key_metadata": MODEL_LIMITS,
+        "user_api_key_model_max_budget": {},
+        "model_group": SOCKET_MODEL,
+    }
+    data: Final = {"model": SOCKET_MODEL, "litellm_metadata": litellm_metadata}
+    await handler.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(api_key=api_key, tpm_limit=SOCKET_TPM_LIMIT, metadata=MODEL_LIMITS),
+        cache=DualCache(),
+        data=data,
+        call_type=CallTypes.aresponses.value,
+    )
+    return {"metadata": data["metadata"], "litellm_metadata": litellm_metadata}
+
+
+@pytest.mark.asyncio
+async def test_a_model_limited_key_on_a_litellm_metadata_route_counts_its_tokens_and_frees_its_slot():
+    api_key: Final = hash_token("sk-model-limited-responses")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    litellm_params: Final = await _admit_a_model_limited_key_on_a_litellm_metadata_route(handler, api_key)
+
+    await handler.async_log_success_event(
+        kwargs={"call_type": CallTypes.aresponses.value, "litellm_params": litellm_params},
+        response_obj=_finished_response(background=False),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    async def minute(scope_id: str) -> Mapping[str, int]:
+        return await handler.internal_usage_cache.async_get_cache(
+            key=_minute_bucket(scope_id), litellm_parent_otel_span=None
+        )
+
+    assert await minute(api_key) == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
+    assert await minute(f"{api_key}::{SOCKET_MODEL}") == {"current_requests": 0, "current_tpm": 1417, "current_rpm": 1}
+    assert [(await minute(scope_id))["current_tpm"] for scope_id in (MODEL_LIMITED_USER, MODEL_LIMITED_TEAM)] == [
+        1417,
+        1417,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_failed_call_from_a_model_limited_key_on_a_litellm_metadata_route_frees_its_slot():
+    api_key: Final = hash_token("sk-model-limited-failure")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    litellm_params: Final = await _admit_a_model_limited_key_on_a_litellm_metadata_route(handler, api_key)
+
+    await handler.async_log_failure_event(
+        kwargs={"litellm_params": litellm_params, "exception": Exception("upstream boom")},
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 0, "current_rpm": 1}
 
 
 @pytest.mark.asyncio
 async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     api_key = hash_token("sk-at-limit")
-    handler = PROXY_MaxParallelRequestsHandler(internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock)
+    handler = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
     bucket = f"{api_key}::{FROZEN_INSTANT.strftime('%Y-%m-%d-%H-%M')}::request_count"
     await handler.internal_usage_cache.async_set_cache(
         key=bucket,

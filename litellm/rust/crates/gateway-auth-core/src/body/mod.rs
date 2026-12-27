@@ -3,7 +3,7 @@
 //! A host reads the body into [`Params`] and says what the route reads it as with [`Surface`].
 //! [`needs`] names the model groups and stored credentials the body can reach. The host resolves
 //! the names to a [`Reachable`] through its router and reads the credentials with
-//! [`credentials`], and [`check`] refuses with a [`Rejection`] the caller sees.
+//! [`find_credentials`], and [`check`] refuses with a [`Rejection`] the caller sees.
 
 mod check;
 mod destination;
@@ -29,13 +29,13 @@ use crate::{AuthHost, Error};
 /// The stored credentials [`Needs::credentials`] names, each read through the host's store. A
 /// name the store does not hold is left out, which [`check`] reads as a credential holding
 /// nothing.
-pub async fn credentials<H: AuthHost>(
+pub async fn find_credentials<H: AuthHost>(
     host: &H,
     names: &BTreeSet<String>,
 ) -> Result<Credentials, Error> {
     let mut read = Vec::with_capacity(names.len());
     for name in names {
-        if let Some(values) = host.credential(name).await? {
+        if let Some(values) = host.find_credential(name).await? {
             read.push((name.clone(), values));
         }
     }
@@ -62,7 +62,7 @@ mod tests {
         };
         let names = BTreeSet::from(["missing".to_owned(), "stored".to_owned()]);
 
-        let read = credentials(&host, &names).await.unwrap();
+        let read = find_credentials(&host, &names).await.unwrap();
 
         assert_eq!(
             (read, host.calls.into_inner().unwrap()),

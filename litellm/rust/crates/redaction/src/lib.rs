@@ -5,5 +5,5 @@
 mod secret;
 mod token;
 
-pub use secret::{REDACTED, SecretRedactor};
+pub use secret::{REDACTED, Redacted, SecretRedactor};
 pub use token::TokenRedactor;

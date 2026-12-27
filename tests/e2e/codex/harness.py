@@ -13,7 +13,14 @@ from typing import Final, Literal
 
 from cli_harness.lockdown import isolated_home, locked_down_env
 from cli_harness.rate_limiter import RateBucket, RateLimiter
-from codex.rollout import Compaction, Subagent, rollout_compactions, rollout_parent_thread, rollout_subagent
+from codex.rollout import (
+    Compaction,
+    Subagent,
+    rollout_compactions,
+    rollout_parent_thread,
+    rollout_subagent,
+    rollout_turn_models,
+)
 from codex.run import CodexRun, codex_run
 from e2e_metadata import step
 from pydantic import BaseModel, ConfigDict
@@ -127,17 +134,30 @@ class CodexHarness:
 
     @step('Resume Codex thread {thread_id} on {model} through the proxy with the prompt "{prompt}"')
     def resume(
-        self, thread_id: str, prompt: str, *, model: str, cwd: Path, compact_after_tokens: int | None = None
+        self,
+        thread_id: str,
+        prompt: str,
+        *,
+        model: str,
+        cwd: Path,
+        compact_after_tokens: int | None = None,
+        flags: tuple[str, ...] = (),
     ) -> CodexRun:
         return self._run(
             ("exec", "resume"),
-            (*_compaction_flags(compact_after_tokens), "--model", model, "--", thread_id, prompt),
+            (*_compaction_flags(compact_after_tokens), *flags, "--model", model, "--", thread_id, prompt),
             cwd,
         )
 
     def compactions(self, thread_id: str) -> tuple[Compaction, ...]:
-        rollouts: Final = sorted(self.codex_home.glob(f"sessions/**/rollout-*-{thread_id}.jsonl"))
-        return tuple(chain.from_iterable(rollout_compactions(rollout.read_text()) for rollout in rollouts))
+        return tuple(chain.from_iterable(rollout_compactions(rollout) for rollout in self._rollouts(thread_id)))
+
+    def turn_models(self, thread_id: str) -> tuple[str, ...]:
+        return tuple(chain.from_iterable(rollout_turn_models(rollout) for rollout in self._rollouts(thread_id)))
+
+    def _rollouts(self, thread_id: str) -> tuple[str, ...]:
+        paths: Final = sorted(self.codex_home.glob(f"sessions/**/rollout-*-{thread_id}.jsonl"))
+        return tuple(path.read_text() for path in paths)
 
     def subagents(self, thread_id: str) -> tuple[Subagent, ...]:
         rollouts: Final = tuple(

@@ -3,6 +3,7 @@ Test for google_endpoints/endpoints.py
 """
 
 import asyncio
+import itertools
 import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -262,7 +263,12 @@ _INTERACTION_ID: Final = "abc123"
 _VERTEX_GROUP: Final = "vertex-argon"
 _VERTEX_DEEP_RESEARCH_GROUP: Final = "vertex-dr"
 _DEEP_RESEARCH_AGENT: Final = "deep-research-preview-04-2026"
+_VERTEX_PRICED_GROUP: Final = "vertex-priced"
+_VERTEX_FREE_GROUP: Final = "vertex-free"
+_VERTEX_UNPRICED_GROUP: Final = "vertex-unpriced"
+_VERTEX_INPUT_ONLY_GROUP: Final = "vertex-input-only"
 _SPLIT_GROUP: Final = "vertex-split"
+_SLASHED_VERTEX_GROUP: Final = "google/vertex-argon"
 _SHARED_GROUP: Final = "vertex-shared"
 _LITERAL_STAR_ACCESS_GROUP: Final = "vertex-sha*"
 _SPLIT_DEPLOYMENTS: Final = MappingProxyType({"split-east": "east-project", "split-west": "west-project"})
@@ -272,10 +278,16 @@ _VERTEX_COLLECTION_URL: Final = (
 _VERTEX_INTERACTION_URL: Final = f"{_VERTEX_COLLECTION_URL}/{_INTERACTION_ID}"
 _GEMINI_INTERACTION_URL: Final = f"https://generativelanguage.googleapis.com/v1beta/interactions/{_INTERACTION_ID}"
 _INTERACTION: Final = {"id": _INTERACTION_ID, "object": "interaction", "status": "cancelled"}
-_BY_ID_CALLS: Final = (
-    ("GET", f"/v1beta/interactions/{_INTERACTION_ID}", ""),
-    ("DELETE", f"/v1beta/interactions/{_INTERACTION_ID}", ""),
-    ("POST", f"/v1beta/interactions/{_INTERACTION_ID}/cancel", "/cancel"),
+_GEMINI_REPLY: Final = {
+    "candidates": [{"content": {"role": "model", "parts": [{"text": "Hi there"}]}, "finishReason": "STOP"}],
+    "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 2, "totalTokenCount": 6},
+}
+_INTERACTIONS_COLLECTIONS: Final = ("/v1beta/interactions", "/v1/interactions")
+_BY_ID_CALLS: Final = tuple(
+    (method, f"{collection}/{_INTERACTION_ID}{suffix}", suffix)
+    for collection, (method, suffix) in itertools.product(
+        _INTERACTIONS_COLLECTIONS, (("GET", ""), ("DELETE", ""), ("POST", "/cancel"))
+    )
 )
 _BY_ID_ROUTES: Final = tuple((method, path) for method, path, _ in _BY_ID_CALLS)
 
@@ -287,6 +299,7 @@ def _vertex_deployment(
     deployment_id: str | None = None,
     order: int | None = None,
     access_groups: tuple[str, ...] = (),
+    pricing: Mapping[str, float] = MappingProxyType({}),
 ) -> Mapping[str, object]:
     credentials: Final = {
         "type": "authorized_user",
@@ -303,6 +316,7 @@ def _vertex_deployment(
             "vertex_location": "global",
             "vertex_credentials": json.dumps(credentials),
             **({"order": order} if order is not None else {}),
+            **pricing,
         },
         **(
             {
@@ -336,7 +350,24 @@ def interactions_proxy(
     router: Final = litellm.Router(
         model_list=[
             _vertex_deployment(_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
+            _vertex_deployment(_SLASHED_VERTEX_GROUP, "vertex_ai/gemini-4-argon"),
             _vertex_deployment(_VERTEX_DEEP_RESEARCH_GROUP, f"vertex_ai/{_DEEP_RESEARCH_AGENT}"),
+            _vertex_deployment(
+                _VERTEX_PRICED_GROUP,
+                "vertex_ai/gemini-4-argon",
+                pricing=MappingProxyType({"input_cost_per_token": 0.000001, "output_cost_per_token": 0.000003}),
+            ),
+            _vertex_deployment(
+                _VERTEX_FREE_GROUP,
+                "vertex_ai/gemini-4-argon",
+                pricing=MappingProxyType({"input_cost_per_token": 0.0, "output_cost_per_token": 0.0}),
+            ),
+            _vertex_deployment(_VERTEX_UNPRICED_GROUP, "vertex_ai/litellm-unpriced-interactions-model"),
+            _vertex_deployment(
+                _VERTEX_INPUT_ONLY_GROUP,
+                "vertex_ai/litellm-unpriced-interactions-model",
+                pricing=MappingProxyType({"input_cost_per_token": 0.000001}),
+            ),
             _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "east-project", "split-east", order=1),
             _vertex_deployment(_SPLIT_GROUP, "vertex_ai/gemini-4-argon", "west-project", "split-west", order=2),
             _vertex_deployment(
@@ -477,6 +508,147 @@ def test_interaction_by_id_naming_a_model_the_key_cannot_call_is_refused_before_
     assert not respx_mock.calls
 
 
+_ZERO_TOKEN_USAGE: Final = MappingProxyType({"total_input_tokens": 0, "total_output_tokens": 0, "total_tokens": 0})
+_COMPLETED_USAGE: Final = MappingProxyType(
+    {
+        "total_input_tokens": 1000,
+        "total_output_tokens": 2000,
+        "total_tokens": 3000,
+        "input_tokens_by_modality": [{"modality": "text", "tokens": 1000}],
+    }
+)
+
+
+def _upstream_interaction(
+    respx_mock: respx.MockRouter, status: str, usage: Mapping[str, JsonValue] | None
+) -> respx.Route:
+    return respx_mock.get(_VERTEX_INTERACTION_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": _INTERACTION_ID,
+                "object": "interaction",
+                "status": status,
+                "steps": [{"type": "model_output", "content": [{"type": "text", "text": "Done."}]}],
+                **({} if usage is None else {"usage": dict(usage)}),
+            },
+        )
+    )
+
+
+@pytest.mark.parametrize("path", (f"/v1beta/interactions/{_INTERACTION_ID}", f"/interactions/{_INTERACTION_ID}"))
+@pytest.mark.parametrize(
+    ("params", "headers"),
+    (({"model": _VERTEX_PRICED_GROUP}, {}), ({}, {"x-litellm-model": _VERTEX_PRICED_GROUP})),
+    ids=("query", "header"),
+)
+def test_completed_interaction_read_returns_the_billed_price_in_usage_cost(
+    interactions_proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    path: str,
+    params: Mapping[str, str],
+    headers: Mapping[str, str],
+) -> None:
+    _upstream_interaction(respx_mock, "completed", _COMPLETED_USAGE)
+
+    response: Final = interactions_proxy.get(path, params=params, headers=headers)
+
+    assert response.status_code == 200, response.text
+    body: Final = response.json()
+    cost: Final = body["usage"]["cost"]
+    assert cost > 0
+    assert cost == pytest.approx(float(response.headers["x-litellm-response-cost"]))
+    assert body["usage"] == {**_COMPLETED_USAGE, "cost": cost}
+    assert body["steps"] == [{"type": "model_output", "content": [{"type": "text", "text": "Done."}]}]
+
+
+@pytest.mark.parametrize(
+    ("group", "usage"),
+    (
+        (_VERTEX_FREE_GROUP, _COMPLETED_USAGE),
+        (_VERTEX_PRICED_GROUP, _ZERO_TOKEN_USAGE),
+        (_VERTEX_GROUP, _ZERO_TOKEN_USAGE),
+    ),
+    ids=("free_rates", "zero_tokens_at_deployment_rates", "zero_tokens_at_catalog_rates"),
+)
+def test_completed_interaction_read_at_a_known_zero_price_reports_a_zero_cost(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, group: str, usage: Mapping[str, JsonValue]
+) -> None:
+    _upstream_interaction(respx_mock, "completed", usage)
+
+    response: Final = interactions_proxy.get(f"/v1beta/interactions/{_INTERACTION_ID}", params={"model": group})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["usage"] == {**usage, "cost": 0}
+
+
+def test_completed_interaction_create_body_keeps_the_provider_usage(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    respx_mock.post(_VERTEX_COLLECTION_URL).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "id": _INTERACTION_ID,
+                "object": "interaction",
+                "status": "completed",
+                "usage": dict(_COMPLETED_USAGE),
+            },
+        )
+    )
+
+    response: Final = interactions_proxy.post(
+        "/v1beta/interactions", json={"model": _VERTEX_PRICED_GROUP, "input": "Summarize the report."}
+    )
+
+    assert response.status_code == 200, response.text
+    assert float(response.headers["x-litellm-response-cost"]) > 0
+    assert response.json()["usage"] == dict(_COMPLETED_USAGE)
+
+
+@pytest.mark.parametrize(
+    ("group", "status", "usage"),
+    (
+        (_VERTEX_UNPRICED_GROUP, "completed", _COMPLETED_USAGE),
+        (_VERTEX_UNPRICED_GROUP, "completed", _ZERO_TOKEN_USAGE),
+        (_VERTEX_INPUT_ONLY_GROUP, "completed", _ZERO_TOKEN_USAGE),
+        (_VERTEX_GROUP, "completed", MappingProxyType({"total_tokens": 0})),
+        (_VERTEX_GROUP, "completed", None),
+        (_VERTEX_GROUP, "completed", MappingProxyType({})),
+        (_VERTEX_GROUP, "in_progress", None),
+        (_VERTEX_GROUP, "queued", None),
+        (_VERTEX_GROUP, "requires_action", _COMPLETED_USAGE),
+        (_VERTEX_GROUP, "failed", _COMPLETED_USAGE),
+    ),
+    ids=(
+        "unpriced_model",
+        "zero_tokens_on_unpriced_model",
+        "zero_tokens_on_partially_priced_deployment",
+        "zero_total_without_reported_input_or_output",
+        "completed_without_usage",
+        "completed_with_empty_usage",
+        "in_progress",
+        "queued",
+        "requires_action",
+        "failed",
+    ),
+)
+def test_interaction_read_without_a_completed_priced_usage_returns_the_provider_usage_unchanged(
+    interactions_proxy: TestClient,
+    respx_mock: respx.MockRouter,
+    group: str,
+    status: str,
+    usage: Mapping[str, JsonValue] | None,
+) -> None:
+    _upstream_interaction(respx_mock, status, usage)
+
+    response: Final = interactions_proxy.get(f"/v1beta/interactions/{_INTERACTION_ID}", params={"model": group})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["status"] == status
+    assert response.json().get("usage") == (None if usage is None else dict(usage))
+
+
 _DEEP_RESEARCH_USAGE: Final = {
     "total_input_tokens": 1000,
     "total_cached_tokens": 200,
@@ -518,14 +690,13 @@ def _completed_deep_research(respx_mock: respx.MockRouter) -> respx.Route:
     )
 
 
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_routed_create_with_an_agent_sends_the_agent_with_the_deployment_credentials_and_bills_the_agent(
-    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, collection: str
 ) -> None:
     upstream: Final = _completed_deep_research(respx_mock)
 
-    response: Final = interactions_proxy.post(
-        "/v1beta/interactions", json=_deep_research_create(_VERTEX_DEEP_RESEARCH_GROUP)
-    )
+    response: Final = interactions_proxy.post(collection, json=_deep_research_create(_VERTEX_DEEP_RESEARCH_GROUP))
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls.last.request.content) == {
@@ -646,6 +817,7 @@ def test_a_key_allowed_the_agent_deployment_runs_the_agent(
         ),
     ),
 )
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_for(
     interactions_proxy: TestClient,
     respx_mock: respx.MockRouter,
@@ -654,10 +826,11 @@ def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_fo
     teams: tuple[LiteLLM_TeamTableCachedObj, ...],
     model_group: str,
     status_code: int,
+    collection: str,
 ) -> None:
     with _cached_key(key, *teams) as authorization:
         response: Final = interactions_proxy.post(
-            "/v1beta/interactions", json=_deep_research_create(model_group), headers={"authorization": authorization}
+            collection, json=_deep_research_create(model_group), headers={"authorization": authorization}
         )
 
     assert response.status_code == status_code, response.text
@@ -665,14 +838,15 @@ def test_a_restricted_key_cannot_run_an_agent_it_was_not_given_the_deployment_fo
     assert not google_oauth.calls
 
 
+@pytest.mark.parametrize("collection", _INTERACTIONS_COLLECTIONS)
 def test_routed_create_without_an_agent_still_sends_the_deployment_model(
-    interactions_proxy: TestClient, respx_mock: respx.MockRouter
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, collection: str
 ) -> None:
     upstream: Final = respx_mock.post(_VERTEX_COLLECTION_URL).mock(
         return_value=httpx.Response(200, json={"id": _INTERACTION_ID, "object": "interaction", "status": "completed"})
     )
 
-    response: Final = interactions_proxy.post("/v1beta/interactions", json={"model": _VERTEX_GROUP, "input": "Hi"})
+    response: Final = interactions_proxy.post(collection, json={"model": _VERTEX_GROUP, "input": "Hi"})
 
     assert response.status_code == 200, response.text
     assert json.loads(upstream.calls.last.request.content) == {"model": "gemini-4-argon", "input": "Hi"}
@@ -913,3 +1087,47 @@ def test_a_follow_up_reaches_a_deployment_the_callers_grant_covers(
 
     assert response.status_code == 200, response.text
     assert upstream.call_count == 1
+
+
+def _gemini_action_reply(request: httpx.Request) -> httpx.Response:
+    action: Final = request.url.path.rsplit(":", 1)[1]
+    match action:
+        case "generateContent":
+            return httpx.Response(200, json=_GEMINI_REPLY)
+        case "streamGenerateContent":
+            return httpx.Response(
+                200, text=f"data: {json.dumps(_GEMINI_REPLY)}\n\n", headers={"content-type": "text/event-stream"}
+            )
+        case "countTokens":
+            return httpx.Response(200, json={"totalTokens": 7})
+        case _:
+            raise AssertionError(action)
+
+
+@pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
+@pytest.mark.parametrize("model", [_VERTEX_GROUP, _SLASHED_VERTEX_GROUP])
+@pytest.mark.parametrize(
+    ("action", "answer"),
+    [("generateContent", "Hi there"), ("streamGenerateContent", "Hi there"), ("countTokens", "7")],
+)
+def test_a_google_model_action_post_reaches_the_deployment_under_every_api_version(
+    interactions_proxy: TestClient, respx_mock: respx.MockRouter, version: str, model: str, action: str, answer: str
+) -> None:
+    upstream: Final = respx_mock.post(url__regex=rf"/models/gemini-4-argon:{action}").mock(
+        side_effect=_gemini_action_reply
+    )
+
+    response: Final = interactions_proxy.post(f"{version}/models/{model}:{action}", json=_CONTENTS)
+
+    assert response.status_code == 200, response.text
+    assert answer in response.text
+    assert upstream.call_count == 1
+
+
+@pytest.mark.parametrize("version", ["/v1beta", "/v1", ""])
+def test_proxy_openapi_documents_stream_generate_content_as_server_sent_events(version: str) -> None:
+    from litellm.proxy.proxy_server import app
+
+    operation: Final = app.openapi()["paths"][f"{version}/models/{{model_name}}:streamGenerateContent"]["post"]
+
+    assert "text/event-stream" in operation["responses"]["200"]["content"]

@@ -27,7 +27,7 @@ Usage:
 import base64
 import json
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import ConfigDict, TypeAdapter, with_config
 from typing_extensions import ReadOnly, TypedDict
@@ -110,6 +110,10 @@ class _AttributeTarget(Protocol):
     def __setattr__(self, name: str, value: object, /) -> None: ...
 
 
+class _ModelDumpable(Protocol):
+    def model_dump(self) -> object: ...
+
+
 @with_config(ConfigDict(extra="allow", strict=True))
 class _CodeExecutionToolArgs(TypedDict, total=False):
     code: ReadOnly[str]
@@ -124,11 +128,6 @@ class _GeneratedFileEntry(TypedDict):
 
 _TOOL_CALL_ARGS_ADAPTER: Final = TypeAdapter(_CodeExecutionToolArgs)
 _EXEC_RESULT_FILES_ADAPTER: Final = TypeAdapter(Sequence[_GeneratedFileEntry])
-
-
-def _first_choice(response: _ChatCompletion) -> _ChatChoice:
-    """The first choice of an OpenAI shaped completion response."""
-    return response.choices[0]
 
 
 def _dict_or_none(value: object) -> Mapping[str, object] | None:
@@ -321,75 +320,6 @@ class SkillsInjectionHook(CustomLogger):
 
         return data
 
-    def _process_non_anthropic_model(
-        self,
-        data: dict,
-        litellm_skills: Sequence[LiteLLM_SkillsTable],
-    ) -> dict[str, object]:
-        """
-        Process skills for non-Anthropic models (OpenAI format tools).
-
-        - Converts skills to OpenAI-style tools
-        - Extracts and injects SKILL.md content
-        - Adds execute_code tool for code execution
-        - Stores skill files in metadata for sandbox execution
-        """
-        tools: Final = data.get("tools", [])
-        skill_contents: Final[list[str]] = []
-        all_skill_files: Final[dict[str, dict[str, bytes]]] = {}
-        all_module_paths: Final[list[str]] = []
-
-        for skill in litellm_skills:
-            # Convert skill to OpenAI-style tool
-            tools.append(self.prompt_handler.convert_skill_to_tool(skill))
-
-            # Extract skill content from file if available
-            content = self.prompt_handler.extract_skill_content(skill)
-            if content:
-                skill_contents.append(content)
-
-            # Extract all files for code execution
-            skill_files = self.prompt_handler.extract_all_files(skill)
-            if skill_files:
-                all_skill_files[skill.skill_id] = skill_files
-                # Collect Python module paths
-                for path in skill_files:
-                    if path.endswith(".py"):
-                        all_module_paths.append(path)
-
-        if tools:
-            data["tools"] = tools
-
-        # Inject skill content into system prompt
-        if skill_contents:
-            data = self.prompt_handler.inject_skill_content_to_messages(data, skill_contents)
-
-        # Add litellm_code_execution tool if we have skill files
-        if all_skill_files:
-            from litellm.llms.litellm_proxy.skills.code_execution import (
-                get_litellm_code_execution_tool,
-            )
-
-            data["tools"] = data.get("tools", []) + [get_litellm_code_execution_tool()]
-
-            # Store skill files in litellm_metadata for automatic code execution
-            # Using litellm_metadata instead of metadata to avoid conflicts with user metadata
-            data["litellm_metadata"] = data.get("litellm_metadata", {})
-            data["litellm_metadata"]["_skill_files"] = all_skill_files
-            data["litellm_metadata"]["_litellm_code_execution_enabled"] = True
-
-        # Remove container for non-Anthropic (they don't support it)
-        data.pop("container", None)
-
-        verbose_proxy_logger.debug(
-            "SkillsInjectionHook: Non-Anthropic model - converted %s skills to tools, injected %s skill contents, added execute_code tool with %s modules",
-            len(litellm_skills),
-            len(skill_contents),
-            len(all_module_paths),
-        )
-
-        return data
-
     async def _fetch_skill_from_db(
         self,
         skill_id: str,
@@ -415,33 +345,12 @@ class SkillsInjectionHook(CustomLogger):
             verbose_proxy_logger.warning("SkillsInjectionHook: Error fetching skill %s: %s", skill_id, e)
             return None
 
-    def _is_anthropic_model(self, model: str) -> bool:
-        """
-        Check if the model is an Anthropic model using get_llm_provider.
-
-        Args:
-            model: The model name/identifier
-
-        Returns:
-            True if Anthropic model, False otherwise
-        """
-        try:
-            from litellm.litellm_core_utils.get_llm_provider_logic import (
-                get_llm_provider,
-            )
-
-            _, custom_llm_provider, _, _ = get_llm_provider(model=model)
-            return custom_llm_provider == "anthropic"
-        except Exception:
-            # Fallback to simple check if get_llm_provider fails
-            return "claude" in model.lower() or model.lower().startswith("anthropic/")
-
     async def async_post_call_success_deployment_hook(
         self,
         request_data: dict,
         response: LLMResponseTypes,
         call_type: CallTypes | None,
-    ) -> LLMResponseTypes | None:
+    ) -> object:
         """
         Post-call hook to handle automatic code execution.
 
@@ -560,7 +469,7 @@ class SkillsInjectionHook(CustomLogger):
         data: dict,
         response: object,
         skill_files: dict[str, bytes],
-    ) -> LLMResponseTypes | None:
+    ) -> object:
         """
         Execute the code execution loop for messages API (Anthropic format).
 
@@ -590,23 +499,25 @@ class SkillsInjectionHook(CustomLogger):
         for iteration in range(self.max_iterations):
             # Extract tool calls from current response
             tool_calls = self._extract_tool_calls(current_response)
+            current_mapping = _dict_or_none(current_response)
             stop_reason = (
-                current_response.get("stop_reason")
-                if isinstance(current_response, dict)
+                current_mapping.get("stop_reason")
+                if current_mapping is not None
                 else getattr(current_response, "stop_reason", None)
             )
 
             # Get content for assistant message - convert to plain dicts
             raw_content = (
-                current_response.get("content", [])
-                if isinstance(current_response, dict)
+                current_mapping.get("content", [])
+                if current_mapping is not None
                 else getattr(current_response, "content", [])
             )
             content_blocks: list[object] = []
-            for block in raw_content or []:
-                if isinstance(block, dict):
-                    content_blocks.append(block)
-                elif hasattr(block, "model_dump"):
+            for block in iter_items(raw_content or []):
+                block_mapping = _dict_or_none(block)
+                if block_mapping is not None:
+                    content_blocks.append(block_mapping)
+                elif has_attributes(block, _ModelDumpable, "model_dump"):
                     content_blocks.append(block.model_dump())
                 elif hasattr(block, "__dict__"):
                     content_blocks.append(dict(block.__dict__))
@@ -784,174 +695,11 @@ print('No executable skill module found')
 
         return await self._execute_code(code, skill_files, executor, generated_files)
 
-    async def _execute_code_loop(
-        self,
-        data: dict,
-        response: object,
-        skill_files: dict[str, bytes],
-    ) -> LLMResponseTypes:
-        """
-        Execute the code execution loop until model gives final response.
-
-        Returns the final response with generated files inline.
-        """
-        from litellm.llms.litellm_proxy.skills.code_execution import (
-            LiteLLMInternalTools,
-        )
-        from litellm.llms.litellm_proxy.skills.sandbox_executor import (
-            SkillsSandboxExecutor,
-        )
-
-        model: Final = data.get("model", "")
-        messages: Final = list(data.get("messages", []))
-        tools: Final = data.get("tools", [])
-
-        # Keys to exclude when passing through to acompletion
-        # These are either handled explicitly or are internal LiteLLM fields
-        _EXCLUDED_ACOMPLETION_KEYS: Final = frozenset(
-            {
-                "messages",
-                "model",
-                "tools",
-                "metadata",
-                "litellm_metadata",
-                "container",
-            }
-        )
-
-        kwargs: Final = {k: v for k, v in data.items() if k not in _EXCLUDED_ACOMPLETION_KEYS}
-
-        executor: Final = SkillsSandboxExecutor(timeout=self.sandbox_timeout)
-        generated_files: Final[list[dict[str, object]]] = []
-        current_response: object = response
-
-        for iteration in range(self.max_iterations):
-            # OpenAI format response has choices[0].message
-            choice: _ChatChoice = _first_choice(require_attributes(current_response, _ChatCompletion, "choices"))
-            assistant_message: _ChatMessage = choice.message
-            stop_reason: str | None = choice.finish_reason
-
-            # Build assistant message for conversation history
-            assistant_msg_dict: dict[str, object] = {
-                "role": "assistant",
-                "content": assistant_message.content,
-            }
-            if assistant_message.tool_calls:
-                assistant_msg_dict["tool_calls"] = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in assistant_message.tool_calls
-                ]
-            messages.append(assistant_msg_dict)
-
-            # Check if we're done (no tool calls)
-            if stop_reason != "tool_calls" or not assistant_message.tool_calls:
-                verbose_proxy_logger.debug(
-                    "SkillsInjectionHook: Code execution loop completed after %s iterations, %s files generated",
-                    iteration + 1,
-                    len(generated_files),
-                )
-                # Attach generated files to response
-                return self._attach_files_to_response(current_response, generated_files)
-
-            # Process tool calls
-            for tool_call in assistant_message.tool_calls:
-                tool_name = tool_call.function.name
-
-                if tool_name == LiteLLMInternalTools.CODE_EXECUTION.value:
-                    tool_result = await self._execute_code_tool(
-                        tool_call=tool_call,
-                        skill_files=skill_files,
-                        executor=executor,
-                        generated_files=generated_files,
-                    )
-                else:
-                    # Non-code-execution tool - cannot handle
-                    tool_result = f"Tool '{tool_name}' not handled automatically"
-
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tool_call.id,
-                        "content": tool_result,
-                    }
-                )
-
-            # Make next LLM call using the messages API
-            verbose_proxy_logger.debug("SkillsInjectionHook: Making LLM call iteration %s", iteration + 2)
-            current_response = await litellm.anthropic.acreate(
-                model=model,
-                messages=messages,
-                tools=tools,
-                max_tokens=kwargs.get("max_tokens", 4096),
-            )
-
-        # Max iterations reached
-        verbose_proxy_logger.warning("SkillsInjectionHook: Max iterations (%s) reached", self.max_iterations)
-        return self._attach_files_to_response(current_response, generated_files)
-
-    async def _execute_code_tool(
-        self,
-        tool_call: _ChatToolCall,
-        skill_files: dict[str, bytes],
-        executor: "SkillsSandboxExecutor",
-        generated_files: list[dict[str, object]],
-    ) -> str:
-        """Execute a litellm_code_execution tool call and return result string."""
-        try:
-            args: Final = _TOOL_CALL_ARGS_ADAPTER.validate_python(json.loads(tool_call.function.arguments))
-            code: Final[str] = args.get("code", "")
-
-            verbose_proxy_logger.debug("SkillsInjectionHook: Executing code (%s chars)", len(code))
-
-            exec_result: Final = executor.execute(
-                code=code,
-                skill_files=skill_files,
-            )
-
-            # Build tool result content
-            tool_result = exec_result.get("output", "") or ""
-
-            # Collect generated files
-            if exec_result.get("files"):
-                tool_result += "\n\nGenerated files:"
-                files: Final = _EXEC_RESULT_FILES_ADAPTER.validate_python(exec_result["files"])
-                for f in files:
-                    file_content = base64.b64decode(f["content_base64"])
-                    generated_files.append(
-                        {
-                            "name": f["name"],
-                            "mime_type": f["mime_type"],
-                            "content_base64": f["content_base64"],
-                            "size": len(file_content),
-                        }
-                    )
-                    tool_result += f"\n- {f['name']} ({len(file_content)} bytes)"
-
-                    verbose_proxy_logger.debug(
-                        "SkillsInjectionHook: Generated file %s (%s bytes)", f["name"], len(file_content)
-                    )
-
-            if exec_result.get("error"):
-                tool_result += f"\n\nError:\n{exec_result['error']}"
-
-            return tool_result
-
-        except Exception as e:
-            verbose_proxy_logger.error("SkillsInjectionHook: Code execution failed: %s", e)
-            return f"Code execution failed: {e}"
-
     def _attach_files_to_response(
         self,
-        response: Any,
+        response: object,
         generated_files: Sequence[Mapping[str, object]],
-    ) -> LLMResponseTypes:
+    ) -> object:
         """
         Attach generated files to the response object.
 

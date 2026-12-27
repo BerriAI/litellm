@@ -53,7 +53,7 @@ pub trait Source {
     fn fetch(&self) -> impl Future<Output = Result<Fetched, Failed>> + Send;
 }
 
-/// A document behind an http(s), `s3://` or `gs://` URL, fetched with retries
+/// A document behind an http(s), `s3://`, `gs://` or `file://` URL, fetched with retries. A local file is read once
 #[derive(Clone)]
 pub struct RemoteSource {
     url: String,
@@ -86,7 +86,7 @@ impl Source for RemoteSource {
             access,
             policy,
         } = self;
-        let shown = redacted(url);
+        let shown = redact_url(url);
         let location =
             Location::parse(url).map_err(|error| Failed::of(&shown, &Rejected::fatal(error), 1))?;
         let made = AtomicU32::new(0);
@@ -103,6 +103,7 @@ impl Source for RemoteSource {
                     Location::Gcs(object) => {
                         attempt::gcs(client, &access.gcs, object, policy.timeout).await
                     }
+                    Location::File(path) => attempt::file(path, policy.timeout).await,
                 }
             }
         };
@@ -148,7 +149,7 @@ fn reason(url: &str, cause: &Cause) -> String {
 
 /// Drops userinfo, query and fragment, where presigned URLs and tokens carry credentials. A URL that does not parse
 /// could carry them anywhere, so it is not shown at all
-pub fn redacted(url: &str) -> Cow<'_, str> {
+pub fn redact_url(url: &str) -> Cow<'_, str> {
     let Ok(mut parsed) = Url::parse(url) else {
         return Cow::Borrowed(UNPARSEABLE_URL);
     };

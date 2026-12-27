@@ -3,7 +3,7 @@ import contextvars
 import json
 from collections.abc import Callable, Coroutine, Mapping
 from functools import partial
-from typing import Final, Literal, overload
+from typing import TYPE_CHECKING, Final, Literal, overload
 
 import httpx
 from pydantic import TypeAdapter
@@ -39,6 +39,9 @@ from litellm.types.llms.openai import FileTypes
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CallTypes
 from litellm.utils import ProviderConfigManager, client
+
+if TYPE_CHECKING:
+    from litellm.llms.custom_httpx.container_handler import ContainerEndpointResponse
 
 __all__ = [
     "acreate_container",
@@ -1295,7 +1298,7 @@ def upload_container_file(
     extra_query: dict[str, object] | None = None,
     extra_body: dict[str, object] | None = None,
     **kwargs: object,
-) -> ContainerFileObject | Coroutine[object, object, ContainerFileObject]:
+) -> "ContainerEndpointResponse | Coroutine[object, object, ContainerEndpointResponse]":
     """Upload a file to a container using the OpenAI Container API.
 
     This endpoint allows uploading files directly to a container session,

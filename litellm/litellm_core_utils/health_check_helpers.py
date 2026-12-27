@@ -32,12 +32,21 @@ IMAGE_EDIT_HEALTH_CHECK_PROMPT: Final = (
 )
 
 ANTHROPIC_MESSAGES_HEALTH_CHECK_MAX_TOKENS: Final = 16
+RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS: Final = 16
 WILDCARD_HEALTH_CHECK_SERVED_MODEL_COUNT: Final = 2
 WILDCARD_HEALTH_CHECK_PROVIDER_MODEL_COUNT: Final = 3
 BEDROCK_ANY_MODEL_ROUTES: Final = frozenset({"converse", "invoke"})
 EXTRACTION_HEALTH_CHECK_FIELDS: Final[Mapping[str, Mapping[str, str]]] = MappingProxyType(
     {"reachable": MappingProxyType({"type": "text", "instructions": "Any word from the text"})}
 )
+
+
+def responses_health_check_params(model_params: Mapping[str, object]) -> Mapping[str, object]:
+    params: Final = {k: v for k, v in model_params.items() if k not in ("messages", "max_tokens")}
+    max_tokens: Final = model_params.get("max_tokens")
+    if not isinstance(max_tokens, int) or "max_output_tokens" in params:
+        return params
+    return {**params, "max_output_tokens": max(max_tokens, RESPONSES_HEALTH_CHECK_MIN_OUTPUT_TOKENS)}
 
 
 def native_health_check_mode(
@@ -51,6 +60,10 @@ def native_health_check_mode(
         from litellm.llms.elevenlabs.common_utils import elevenlabs_health_check_mode
 
         return elevenlabs_health_check_mode(model)
+    if custom_llm_provider == "vertex_ai":
+        from litellm.llms.vertex_ai.realtime.transformation import VertexAIRealtimeConfig
+
+        return VertexAIRealtimeConfig.health_check_mode(model)
     if custom_llm_provider != "bedrock_mantle":
         return None
     from litellm.llms.bedrock_mantle.common_utils import mantle_health_check_mode
@@ -394,7 +407,7 @@ class HealthCheckHelpers:
                 filtered_model_params=_filter_model_params(model_params=model_params),
             ),
             "responses": lambda: litellm.aresponses(
-                **_filter_model_params(model_params=model_params),
+                **responses_health_check_params(model_params),
                 input=prompt or "test",
             ),
             "anthropic_messages": lambda: litellm.anthropic_messages(

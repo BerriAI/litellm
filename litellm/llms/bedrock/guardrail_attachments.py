@@ -54,6 +54,9 @@ _IMAGE_FORMAT_BY_MIME: Final[Mapping[str, BedrockImageFormat]] = MappingProxyTyp
 )
 _CHAT_CALL_TYPES: Final = frozenset({CallTypes.completion.value, CallTypes.acompletion.value})
 _RESPONSES_CALL_TYPES: Final = frozenset({CallTypes.responses.value, CallTypes.aresponses.value})
+_DECISIONS_CALL_TYPES: Final = frozenset(
+    {CallTypes.decisions.value, CallTypes.adecisions.value, CallTypes.systemone.value, CallTypes.asystemone.value}
+)
 _OPENAI_IMAGE_TYPES: Final = frozenset({"image_url", "input_image", "computer_screenshot"})
 _OPENAI_UNSCANNABLE_TYPES: Final = frozenset(
     {"file", "input_file", "input_audio", "video_url", "audio_url", "document", "container_upload"}
@@ -94,11 +97,22 @@ def find_request_attachments(
             if _in_scope(entry, skip_tool_messages, scan_only_tool_results)
         )
     )
+    extra_unscannable: Final = () if scan_only_tool_results else _decisions_document_unscannables(data, call_type)
     return RequestAttachments(
         images=tuple(result.item for result in classified if isinstance(result, _Image)),
-        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable)),
+        unscannable=tuple(result.label for result in classified if isinstance(result, _Unscannable))
+        + extra_unscannable,
         document_texts=tuple(result.text for result in classified if isinstance(result, _DocumentText)),
     )
+
+
+def _decisions_document_unscannables(data: Mapping[str, object], call_type: str) -> tuple[str, ...]:
+    if call_type not in _DECISIONS_CALL_TYPES:
+        return ()
+    documents: Final = data.get("documents")
+    if _is_list(documents):
+        return ("document",) * len(documents)
+    return ()
 
 
 def _classify_entry(entry: _Block, classify: _BlockClassifier) -> tuple[_Image | _Unscannable | _DocumentText, ...]:
@@ -138,22 +152,19 @@ def _messages_and_classifier(
         return _mappings(data.get("messages")), _classify_openai_block, _no_nested_blocks
     if call_type == CallTypes.anthropic_messages.value:
         return _mappings(data.get("messages")), _classify_anthropic_block, _anthropic_tool_result_blocks
-    if call_type in _RESPONSES_CALL_TYPES:
+    if call_type in _RESPONSES_CALL_TYPES or call_type in _DECISIONS_CALL_TYPES:
         return _mappings(data.get("input")), _classify_openai_block, _no_nested_blocks
-    if call_type == CallTypes.allm_passthrough_route.value and _is_bedrock_converse(data):
+    if call_type == CallTypes.allm_passthrough_route.value and data.get("custom_llm_provider") == "bedrock":
         body: Final = data.get("data")
-        messages: Final = _mappings(body.get("messages") if _is_mapping(body) else None)
-        return messages, _classify_converse_block, _converse_tool_result_blocks
+        endpoint: Final = data.get("endpoint")
+        if _is_mapping(body) and isinstance(endpoint, str):
+            action: Final = endpoint.rstrip("/").rsplit("/", 1)[-1]
+            messages: Final = _mappings(body.get("messages"))
+            if action in _CONVERSE_ACTIONS:
+                return messages, _classify_converse_block, _converse_tool_result_blocks
+            if action in {"invoke", "invoke-with-response-stream"} and isinstance(body.get("anthropic_version"), str):
+                return messages, _classify_invoke_block, _anthropic_tool_result_blocks
     return (), _classify_nothing, _no_nested_blocks
-
-
-def _is_bedrock_converse(data: Mapping[str, object]) -> bool:
-    endpoint: Final = data.get("endpoint")
-    return (
-        data.get("custom_llm_provider") == "bedrock"
-        and isinstance(endpoint, str)
-        and endpoint.rstrip("/").rsplit("/", 1)[-1] in _CONVERSE_ACTIONS
-    )
 
 
 def _is_mapping(value: object) -> TypeGuard[Mapping[str, object]]:  # guard-ok: isinstance narrows correctly; predicate is trivially correct  # fmt: skip
@@ -257,6 +268,18 @@ def _classify_openai_block(block: Mapping[str, object]) -> _Classified:
     if isinstance(block_type, str) and block_type in _OPENAI_UNSCANNABLE_TYPES:
         return _Unscannable(block_type)
     return None
+
+
+def _classify_invoke_block(block: Mapping[str, object]) -> _Classified:
+    if block.get("type") != "search_result":
+        return _classify_anthropic_block(block)
+    parts: Final = (
+        block.get("source"),
+        block.get("title"),
+        *(part.get("text") for part in _mappings(block.get("content"))),
+    )
+    text: Final = "\n".join(part for part in parts if isinstance(part, str) and part)
+    return _DocumentText(text) if text else None
 
 
 def _classify_anthropic_block(block: Mapping[str, object]) -> _Classified:

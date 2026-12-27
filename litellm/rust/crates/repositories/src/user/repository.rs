@@ -6,6 +6,7 @@ use litellm_db::Call;
 use serde_json::Value;
 
 use super::queries::{self, User};
+use crate::database::DefaultSchema;
 use crate::{Database, Inserted, Side, database::Connections};
 
 const GET_USER_OBJECT: Call = Call {
@@ -40,7 +41,7 @@ const CREATE_USER: Call = Call {
 
 /// Who is signing in: the requested id plus the sign-in's SSO id and email. `links_any_user` is
 /// `LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER`, which lets an email match any row and skips the SSO link guards.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SignIn {
     pub user_id: String,
     pub sso_user_id: Option<String>,
@@ -156,6 +157,20 @@ impl UserRepository {
         Ok(resolved.user.map(|user| Resolution { user, sso_link }))
     }
 
+    /// The user `sign_in` resolves to, read without linking its SSO id: the id or SSO id match, else the email
+    /// match [`Self::resolve`] would link. For a caller that decides on the user before it lets anything be written.
+    pub async fn find(
+        &self,
+        sign_in: &SignIn,
+        side: Side,
+    ) -> Result<Option<User>, litellm_db::Error> {
+        self.database
+            .run(GET_USER_OBJECT, || async {
+                find_once(&mut &self.database, sign_in, side).await
+            })
+            .await
+    }
+
     /// Whether a user other than `user_id` holds `user_email`, ignoring case.
     pub async fn email_belongs_to_another_user(
         &self,
@@ -163,10 +178,11 @@ impl UserRepository {
         user_id: &str,
     ) -> Result<bool, litellm_db::Error> {
         self.database
-            .run(FIND_FIRST_USER, || async {
-                let mut session = self.database.session(Side::Read).await?;
-                queries::email_belongs_to_another_user(session.executor(), user_email, user_id)
-                    .await
+            .run(FIND_FIRST_USER, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::email_belongs_to_another_user(db, user_email, user_id).await
+                    })
             })
             .await
     }
@@ -180,15 +196,11 @@ impl UserRepository {
         links_any_user: bool,
     ) -> Result<Option<String>, litellm_db::Error> {
         self.database
-            .run(UPDATE_MANY_USERS, || async {
-                let mut session = self.database.session(Side::Writer).await?;
-                queries::backfill_user_email(
-                    session.executor(),
-                    user_id,
-                    user_email,
-                    links_any_user,
-                )
-                .await
+            .run(UPDATE_MANY_USERS, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::backfill_user_email(db, user_id, user_email, links_any_user).await
+                    })
             })
             .await
     }
@@ -215,9 +227,11 @@ impl UserRepository {
         user_role: &str,
     ) -> Result<Option<User>, litellm_db::Error> {
         self.database
-            .run(UPDATE_USER, || async {
-                let mut session = self.database.session(Side::Writer).await?;
-                queries::set_user_role(session.executor(), user_id, user_role).await
+            .run(UPDATE_USER, || {
+                self.database
+                    .query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_user_role(db, user_id, user_role).await
+                    })
             })
             .await
     }
@@ -243,9 +257,10 @@ impl UserRepository {
         let database = self.database.clone();
         litellm_call_scope::spawn_in_call(async move {
             let outcome = database
-                .run(UPDATE_USER, || async {
-                    let mut session = database.session(Side::Writer).await?;
-                    queries::set_sso_user_id(session.executor(), &user_id, &sso_user_id).await
+                .run(UPDATE_USER, || {
+                    database.query(Side::Writer, DefaultSchema::Public, async |db| {
+                        queries::set_sso_user_id(db, &user_id, &sso_user_id).await
+                    })
                 })
                 .await;
             if let Err(error) = outcome {
@@ -368,19 +383,46 @@ pub(super) async fn resolve_once(
     }
 }
 
+/// The id or SSO id match, else the email match, with nothing linked.
+pub(super) async fn find_once(
+    connections: &mut impl Connections,
+    sign_in: &SignIn,
+    side: Side,
+) -> Result<Option<User>, litellm_db::Error> {
+    let found = connections
+        .with(side, async |db| {
+            queries::find_user(db, Some(&sign_in.user_id), sign_in.sso_user_id.as_deref()).await
+        })
+        .await?;
+    let (None, Some((user_email, unlinked_only))) = (&found, email_match(sign_in)) else {
+        return Ok(found);
+    };
+    connections
+        .with(side, async |db| {
+            queries::find_user_by_email(db, user_email, unlinked_only).await
+        })
+        .await
+}
+
+/// The email a sign-in may be matched by, and whether only a row with no SSO id matches it, which holds for a
+/// sign-in that carries an SSO id. `None` without an email or with an unverified one.
+fn email_match(sign_in: &SignIn) -> Option<(&str, bool)> {
+    let user_email = sign_in.user_email.as_deref()?;
+    (sign_in.links_any_user || sign_in.email_verified != Some(false)).then_some((
+        user_email,
+        !sign_in.links_any_user && sign_in.sso_user_id.is_some(),
+    ))
+}
+
 /// A user with no row for the requested id or SSO id, found by email unless the email is unverified. With an SSO
 /// id, only an unlinked row matches, and it is linked only if no other sign-in linked that SSO id first.
 async fn resolve_by_email(
     connections: &mut impl Connections,
     sign_in: &SignIn,
 ) -> Result<Resolved, litellm_db::Error> {
-    let Some(user_email) = &sign_in.user_email else {
+    let Some((user_email, unlinked_only)) = email_match(sign_in) else {
         return Ok(None.into());
     };
-    if !(sign_in.links_any_user || sign_in.email_verified != Some(false)) {
-        return Ok(None.into());
-    }
-    let unlinked_only = !sign_in.links_any_user && sign_in.sso_user_id.is_some();
     let by_email = connections
         .with(Side::Read, async |db| {
             queries::find_user_by_email(db, user_email, unlinked_only).await

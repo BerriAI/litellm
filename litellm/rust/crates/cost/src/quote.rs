@@ -1,5 +1,5 @@
 use crate::call::CallContext;
-use crate::money::UnitPrice;
+use crate::money::{Multiplier, UnitPrice};
 use crate::price::{
     Band, BandEdge, CacheReadFallback, CacheReadMode, CacheTtl, Channel, InputUnit, Meter,
     OffPeakRates, OutputUnit, Price, Prices, ServiceTier, TokenKind, When,
@@ -49,7 +49,7 @@ impl Quote<'_> {
         match meter {
             Meter::Input(InputUnit::Token(TokenKind::Text)) => self
                 .off_peak(|rates| rates.input)
-                .or_else(|| self.listed(meter))
+                .or_else(|| self.listed_price(meter))
                 .map(Rate::own),
             Meter::Output(OutputUnit::Token(TokenKind::Text)) => self.text_output(),
             Meter::Output(OutputUnit::ReasoningToken) => self.reasoning(),
@@ -66,43 +66,60 @@ impl Quote<'_> {
                 ttl: CacheTtl::Default,
             } => self
                 .off_peak(|rates| rates.cache_write)
-                .or_else(|| self.listed(meter))
+                .or_else(|| self.listed_price(meter))
                 .map(Rate::own)
-                .or_else(|| self.borrowed(&Meter::TEXT_INPUT)),
+                .or_else(|| self.fallback_rate(&Meter::TEXT_INPUT)),
             Meter::CacheWrite {
                 kind: TokenKind::Text,
-                ttl: CacheTtl::OneHour | CacheTtl::TwelveHours,
+                ttl: CacheTtl::OneHour,
             } => self
                 .long_lived_write(meter)
                 .map(Rate::own)
-                .or_else(|| self.borrowed(&Meter::CACHE_WRITE)),
-            Meter::CacheRead { mode, .. } => self.listed(meter).map(Rate::own).or_else(|| {
-                self.borrowed(&Meter::CacheRead {
-                    kind: TokenKind::Text,
-                    mode: *mode,
+                .or_else(|| self.one_hour_write_at_the_published_premium()),
+            Meter::CacheWrite {
+                kind: TokenKind::Text,
+                ttl: CacheTtl::TwelveHours,
+            } => self
+                .long_lived_write(meter)
+                .map(Rate::own)
+                .or_else(|| self.fallback_rate(&Meter::CACHE_WRITE)),
+            Meter::CacheRead { mode, .. } => {
+                self.listed_price(meter).map(Rate::own).or_else(|| {
+                    self.fallback_rate(&Meter::CacheRead {
+                        kind: TokenKind::Text,
+                        mode: *mode,
+                    })
                 })
-            }),
+            }
             Meter::Input(InputUnit::Token(_)) => self
-                .listed(meter)
+                .listed_price(meter)
                 .map(Rate::own)
-                .or_else(|| self.borrowed(&Meter::TEXT_INPUT)),
+                .or_else(|| self.fallback_rate(&Meter::TEXT_INPUT)),
             Meter::Output(OutputUnit::Token(_)) => self
-                .listed(meter)
+                .listed_price(meter)
                 .map(Rate::own)
-                .or_else(|| self.borrowed(&Meter::TEXT_OUTPUT)),
+                .or_else(|| self.fallback_rate(&Meter::TEXT_OUTPUT)),
             _ => self.base(meter, ServiceTier::Standard).map(Rate::own),
         }
     }
 
-    /// An output price that is missing or 0.0 at the base band borrows the image token price,
-    /// since an image generation row prices every output token as an image token
+    /// A missing text price or a catalog zero at the base band borrows the image token price.
+    /// A scheduled text rate applies in its own band and later bands without a text rate.
+    /// Keep the registered zero that replaced it wherever that text rate applied.
     fn text_output(&self) -> Option<Rate> {
         const IMAGE: Meter = Meter::Output(OutputUnit::Token(TokenKind::Image));
         if let Some(rate) = self.off_peak(|rates| rates.output) {
             return Some(Rate::own(rate));
         }
         match self.highest(&Meter::TEXT_OUTPUT, |_| true) {
-            Some((when, rate)) if when.band != Band::Base || rate.get() != 0.0 => {
+            Some((when, rate))
+                if when.band != Band::Base
+                    || rate.get() != 0.0
+                    || self
+                        .prices
+                        .registered_text_output_from()
+                        .is_some_and(|band| self.reaches(band)) =>
+            {
                 Some(Rate::own(rate))
             }
             base => self
@@ -119,7 +136,13 @@ impl Quote<'_> {
     /// A tier that prices output but not reasoning bills reasoning as output, ahead of the
     /// standard reasoning price
     fn reasoning(&self) -> Option<Rate> {
-        if let Some(rate) = self.off_peak(|rates| rates.reasoning) {
+        if let Some(rate) = self.off_peak.and_then(|rates| {
+            rates
+                .reasoning_by_tier
+                .get(&self.tier)
+                .copied()
+                .or(rates.reasoning)
+        }) {
             return Some(Rate::own(rate));
         }
         let tier_prices_output = self.tier != ServiceTier::Standard
@@ -128,7 +151,7 @@ impl Quote<'_> {
             Some((when, rate)) if !(tier_prices_output && when == When::default()) => {
                 Some(Rate::own(rate))
             }
-            _ => self.borrowed(&Meter::TEXT_OUTPUT),
+            _ => self.fallback_rate(&Meter::TEXT_OUTPUT),
         }
     }
 
@@ -150,9 +173,9 @@ impl Quote<'_> {
                 let (off_peak, input) = self.off_peak.zip(input_to_halve)?;
                 Some(from_input(off_peak.input.unwrap_or(input)))
             })
-            .or_else(|| self.listed(&Meter::CACHE_READ).map(Rate::own))
+            .or_else(|| self.listed_price(&Meter::CACHE_READ).map(Rate::own))
             .or_else(|| input_to_halve.map(from_input))
-            .or_else(|| self.borrowed(&Meter::TEXT_INPUT))
+            .or_else(|| self.fallback_rate(&Meter::TEXT_INPUT))
     }
 
     /// A row with no explicit price anywhere reads an explicit cache at the implicit rate. One
@@ -160,15 +183,49 @@ impl Quote<'_> {
     /// explicit price
     fn explicit_cache_read(&self) -> Option<Rate> {
         let off_peak_explicit = self.off_peak(|rates| rates.explicit_cache_read);
-        let listed = self.listed(&Meter::EXPLICIT_CACHE_READ);
+        let listed = self.listed_price(&Meter::EXPLICIT_CACHE_READ);
         off_peak_explicit
             .or_else(|| listed.and(self.off_peak(|rates| rates.cache_read)))
             .or(listed)
             .map(Rate::own)
-            .or_else(|| self.borrowed(&Meter::CACHE_READ))
+            .or_else(|| self.fallback_rate(&Meter::CACHE_READ))
     }
 
-    /// A long-lived write reads a band only when its own tier prices it there. Main falls back to
+    /// A row with no one-hour write price bills one at twice its input rate, or at 1.6 times its five-minute write
+    /// rate when that is higher, the premiums Anthropic and Bedrock publish (2x input and 1.25x input,
+    /// https://platform.claude.com/docs/en/about-claude/pricing), so it never bills at the five-minute rate. The two
+    /// agree on a row whose write is 1.25x its input, where float rounding must not flip the choice to the write. A
+    /// row that lists writes as free keeps them free
+    fn one_hour_write_at_the_published_premium(&self) -> Option<Rate> {
+        let write = self.fallback_rate(&Meter::CACHE_WRITE);
+        let lists_writes_as_free = self
+            .rate(&Meter::CACHE_WRITE)
+            .is_some_and(|own| own.fallback_from.is_none() && own.unit_price.get() == 0.0);
+        let twice_input = self
+            .rate(&Meter::TEXT_INPUT)
+            .filter(|_| !lists_writes_as_free)
+            .map(|input| Rate {
+                unit_price: input.unit_price.doubled(),
+                fallback_from: Some(Meter::TEXT_INPUT),
+            });
+        let scaled_write = write
+            .zip(Multiplier::new(2.0 / 1.25))
+            .map(|(write, ratio)| Rate {
+                unit_price: write.unit_price * ratio,
+                fallback_from: write.fallback_from,
+            });
+        match (twice_input, scaled_write) {
+            (Some(twice_input), Some(scaled_write))
+                if scaled_write.unit_price.get() > twice_input.unit_price.get() * (1.0 + 1e-9) =>
+            {
+                Some(scaled_write)
+            }
+            (Some(twice_input), _) => Some(twice_input),
+            (None, scaled_write) => scaled_write,
+        }
+    }
+
+    /// A long-lived write reads a band only when its own tier prices it there. Python falls back to
     /// the standard tier at the base band but not inside a band
     fn long_lived_write(&self, meter: &Meter) -> Option<UnitPrice> {
         self.highest(meter, |when| {
@@ -191,7 +248,7 @@ impl Quote<'_> {
         ))
     }
 
-    fn borrowed(&self, from: &Meter) -> Option<Rate> {
+    fn fallback_rate(&self, from: &Meter) -> Option<Rate> {
         let rate = self.rate(from)?;
         Some(Rate {
             unit_price: rate.unit_price,
@@ -203,7 +260,7 @@ impl Quote<'_> {
         tier == self.tier || tier == ServiceTier::Standard
     }
 
-    fn listed(&self, meter: &Meter) -> Option<UnitPrice> {
+    fn listed_price(&self, meter: &Meter) -> Option<UnitPrice> {
         self.highest(meter, |_| true).map(|(_, rate)| rate)
     }
 
@@ -253,7 +310,7 @@ mod tests {
     use crate::schedule::{Schedule, Window};
     use crate::testing::{
         AUDIO_INPUT, BASE, CACHE_WRITE_HOUR, IMAGE_OUTPUT, call, off_peak_all_day, over, prices,
-        prices_with, quoted, tier_call,
+        prices_with, quote_rate, tier_call,
     };
 
     use ServiceTier::{Flex, Priority, Standard};
@@ -264,6 +321,10 @@ mod tests {
     const CACHE_READ: Meter = Meter::CACHE_READ;
     const EXPLICIT: Meter = Meter::EXPLICIT_CACHE_READ;
     const CACHE_WRITE: Meter = Meter::CACHE_WRITE;
+    const CACHE_WRITE_TWELVE_HOURS: Meter = Meter::CacheWrite {
+        kind: TokenKind::Text,
+        ttl: CacheTtl::TwelveHours,
+    };
 
     fn inclusive() -> Billing {
         Billing {
@@ -291,7 +352,7 @@ mod tests {
             billing,
         );
         assert_eq!(
-            quoted(&prices, &call(), prompt_tokens, &INPUT),
+            quote_rate(&prices, &call(), prompt_tokens, &INPUT),
             Some((expected, None))
         );
     }
@@ -316,7 +377,7 @@ mod tests {
             (OUTPUT, Priority, over(200_000), 30.0),
         ]);
         assert_eq!(
-            quoted(&prices, &tier_call(tier), prompt_tokens, &meter),
+            quote_rate(&prices, &tier_call(tier), prompt_tokens, &meter),
             Some((expected, None))
         );
     }
@@ -330,9 +391,12 @@ mod tests {
             (OUTPUT, Standard, BASE, 10.0),
             (OUTPUT, Standard, over(128_000), 20.0),
         ]);
-        assert_eq!(quoted(&prices, &call(), 250_000, &INPUT), Some((3.0, None)));
         assert_eq!(
-            quoted(&prices, &call(), 250_000, &OUTPUT),
+            quote_rate(&prices, &call(), 250_000, &INPUT),
+            Some((3.0, None))
+        );
+        assert_eq!(
+            quote_rate(&prices, &call(), 250_000, &OUTPUT),
             Some((20.0, None))
         );
     }
@@ -346,14 +410,17 @@ mod tests {
             (AUDIO_INPUT, Priority, over(200_000), 9.0),
         ]);
         assert_eq!(
-            quoted(&prices, &call(), 200_001, &AUDIO_INPUT),
+            quote_rate(&prices, &call(), 200_001, &AUDIO_INPUT),
             Some((7.0, None))
         );
         assert_eq!(
-            quoted(&prices, &tier_call(Priority), 200_001, &AUDIO_INPUT),
+            quote_rate(&prices, &tier_call(Priority), 200_001, &AUDIO_INPUT),
             Some((9.0, None))
         );
-        assert_eq!(quoted(&prices, &call(), 200_001, &INPUT), Some((1.0, None)));
+        assert_eq!(
+            quote_rate(&prices, &call(), 200_001, &INPUT),
+            Some((1.0, None))
+        );
     }
 
     #[rstest]
@@ -363,7 +430,6 @@ mod tests {
     #[case::image_output(IMAGE_OUTPUT, OUTPUT, 3.0)]
     #[case::cache_read(CACHE_READ, INPUT, 1.0)]
     #[case::cache_write(CACHE_WRITE, INPUT, 1.0)]
-    #[case::one_hour_write_through_write_to_input(CACHE_WRITE_HOUR, INPUT, 1.0)]
     #[case::cached_audio_through_cache_read_to_input(
         Meter::CacheRead { kind: TokenKind::Audio, mode: CacheReadMode::Implicit },
         INPUT,
@@ -378,7 +444,7 @@ mod tests {
     ) {
         let prices = prices(&[(INPUT, Standard, BASE, 1.0), (OUTPUT, Standard, BASE, 3.0)]);
         assert_eq!(
-            quoted(&prices, &call(), 10, &meter),
+            quote_rate(&prices, &call(), 10, &meter),
             Some((expected, Some(from)))
         );
     }
@@ -391,12 +457,79 @@ mod tests {
             (CACHE_READ, Standard, BASE, 0.1),
         ]);
         assert_eq!(
-            quoted(&prices, &call(), 10, &CACHE_WRITE_HOUR),
+            quote_rate(&prices, &call(), 10, &CACHE_WRITE_TWELVE_HOURS),
             Some((1.25, Some(CACHE_WRITE)))
         );
         assert_eq!(
-            quoted(&prices, &call(), 10, &EXPLICIT),
+            quote_rate(&prices, &call(), 10, &EXPLICIT),
             Some((0.1, Some(CACHE_READ)))
+        );
+    }
+
+    #[rstest]
+    #[case::twice_the_input(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(INPUT))
+    )]
+    #[case::twice_the_input_of_the_band_the_prompt_reaches(
+        &[(INPUT, Standard, BASE, 1.0), (INPUT, Standard, over(200_000), 3.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        200_001,
+        (6.0, Some(INPUT))
+    )]
+    #[case::twice_the_input_of_the_call_tier(
+        &[(INPUT, Standard, BASE, 1.0), (INPUT, Priority, BASE, 1.5), (CACHE_WRITE, Standard, BASE, 1.25)],
+        tier_call(Priority),
+        10,
+        (3.0, Some(INPUT))
+    )]
+    #[case::its_own_price_stands(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 1.25), (CACHE_WRITE_HOUR, Standard, BASE, 1.7)],
+        call(),
+        10,
+        (1.7, None)
+    )]
+    #[case::scaled_write_rate_without_an_input_rate(
+        &[(CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(CACHE_WRITE))
+    )]
+    #[case::free_when_the_row_lists_writes_as_free(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 0.0)],
+        call(),
+        10,
+        (0.0, Some(CACHE_WRITE))
+    )]
+    #[case::scaled_write_rate_when_the_input_is_free(
+        &[(INPUT, Standard, BASE, 0.0), (CACHE_WRITE, Standard, BASE, 1.25)],
+        call(),
+        10,
+        (2.0, Some(CACHE_WRITE))
+    )]
+    #[case::scaled_write_rate_when_it_beats_twice_the_input(
+        &[(INPUT, Standard, BASE, 1.0), (CACHE_WRITE, Standard, BASE, 2.5)],
+        call(),
+        10,
+        (4.0, Some(CACHE_WRITE))
+    )]
+    #[case::twice_the_input_when_a_rounded_write_ties_it(
+        &[(INPUT, Standard, BASE, 1e-6), (CACHE_WRITE, Standard, BASE, 1.25e-6)],
+        call(),
+        10,
+        (2e-6, Some(INPUT))
+    )]
+    fn a_one_hour_write_without_its_own_price_bills_the_published_premium(
+        #[case] rates: &[(Meter, ServiceTier, Band, f64)],
+        #[case] call: CallContext,
+        #[case] prompt_tokens: u64,
+        #[case] expected: (f64, Option<Meter>),
+    ) {
+        assert_eq!(
+            quote_rate(&prices(rates), &call, prompt_tokens, &CACHE_WRITE_HOUR),
+            Some(expected)
         );
     }
 
@@ -413,7 +546,7 @@ mod tests {
             (meter.clone(), Priority, BASE, 16.0),
         ]);
         assert_eq!(
-            quoted(&prices, &tier_call(Priority), 200_000, &meter),
+            quote_rate(&prices, &tier_call(Priority), 200_000, &meter),
             Some((4.0, None))
         );
     }
@@ -422,7 +555,7 @@ mod tests {
     fn a_unit_meter_without_a_price_has_no_rate() {
         let prices = prices(&[(INPUT, Standard, BASE, 1.0)]);
         assert_eq!(
-            quoted(&prices, &call(), 10, &Meter::Input(InputUnit::Character)),
+            quote_rate(&prices, &call(), 10, &Meter::Input(InputUnit::Character)),
             None
         );
     }
@@ -455,7 +588,7 @@ mod tests {
         #[case] expected: Option<(f64, Option<Meter>)>,
     ) {
         assert_eq!(
-            quoted(&prices(rates), &call(), prompt_tokens, &OUTPUT),
+            quote_rate(&prices(rates), &call(), prompt_tokens, &OUTPUT),
             expected
         );
     }
@@ -473,7 +606,7 @@ mod tests {
             (IMAGE_OUTPUT, Priority, BASE, 11.0),
         ]);
         assert_eq!(
-            quoted(&prices, &tier_call(tier), 10, &OUTPUT),
+            quote_rate(&prices, &tier_call(tier), 10, &OUTPUT),
             Some((expected, Some(IMAGE_OUTPUT)))
         );
     }
@@ -505,7 +638,7 @@ mod tests {
         #[case] expected: (f64, Option<Meter>),
     ) {
         assert_eq!(
-            quoted(&prices(rates), &tier_call(tier), 10, &REASONING),
+            quote_rate(&prices(rates), &tier_call(tier), 10, &REASONING),
             Some(expected)
         );
     }
@@ -519,11 +652,11 @@ mod tests {
             (REASONING, Standard, over(32_000), 8.0),
         ]);
         assert_eq!(
-            quoted(&prices, &call(), 32_001, &REASONING),
+            quote_rate(&prices, &call(), 32_001, &REASONING),
             Some((8.0, None))
         );
         assert_eq!(
-            quoted(&prices, &call(), 32_000, &REASONING),
+            quote_rate(&prices, &call(), 32_000, &REASONING),
             Some((5.0, None))
         );
     }
@@ -533,7 +666,7 @@ mod tests {
     #[case::output(OUTPUT, (1.5, None))]
     #[case::cache_read_has_its_own_off_peak_price(CACHE_READ, (0.05, None))]
     #[case::cache_write_borrows_the_off_peak_input(CACHE_WRITE, (0.5, Some(INPUT)))]
-    #[case::one_hour_write_follows_the_off_peak_write(CACHE_WRITE_HOUR, (0.5, Some(INPUT)))]
+    #[case::one_hour_write_doubles_the_off_peak_input(CACHE_WRITE_HOUR, (1.0, Some(INPUT)))]
     #[case::reasoning_keeps_its_standard_price(REASONING, (5.0, None))]
     #[case::audio_input_keeps_its_standard_price(AUDIO_INPUT, (7.0, None))]
     fn an_open_window_swaps_in_the_off_peak_rates(
@@ -557,7 +690,7 @@ mod tests {
             }),
             Billing::default(),
         );
-        assert_eq!(quoted(&prices, &call(), 200, &meter), Some(expected));
+        assert_eq!(quote_rate(&prices, &call(), 200, &meter), Some(expected));
     }
 
     #[rstest]
@@ -575,11 +708,11 @@ mod tests {
             Billing::default(),
         );
         assert_eq!(
-            quoted(&prices, &call(), 10, &CACHE_WRITE),
+            quote_rate(&prices, &call(), 10, &CACHE_WRITE),
             Some((1.25, None))
         );
         assert_eq!(
-            quoted(&prices, &call(), 10, &CACHE_WRITE_HOUR),
+            quote_rate(&prices, &call(), 10, &CACHE_WRITE_HOUR),
             Some((2.0, None))
         );
     }
@@ -595,7 +728,7 @@ mod tests {
             Billing::default(),
         );
         assert_eq!(
-            quoted(&prices, &call(), 10, &REASONING),
+            quote_rate(&prices, &call(), 10, &REASONING),
             Some((1.5, Some(OUTPUT)))
         );
     }
@@ -619,7 +752,7 @@ mod tests {
             ),
             Billing::default(),
         );
-        assert_eq!(quoted(&prices, &call(), 10, &INPUT), Some((1.0, None)));
+        assert_eq!(quote_rate(&prices, &call(), 10, &INPUT), Some((1.0, None)));
     }
 
     #[rstest]
@@ -663,7 +796,7 @@ mod tests {
         #[case] expected: (f64, Option<Meter>),
     ) {
         let prices = prices_with(rates, off_peak_all_day(off_peak), Billing::default());
-        assert_eq!(quoted(&prices, &call(), 10, &EXPLICIT), Some(expected));
+        assert_eq!(quote_rate(&prices, &call(), 10, &EXPLICIT), Some(expected));
     }
 
     #[rstest]
@@ -683,7 +816,7 @@ mod tests {
             (CACHE_WRITE_HOUR, Priority, over(200_000), 8.0),
         ]);
         assert_eq!(
-            quoted(&prices, &tier_call(tier), prompt_tokens, &CACHE_WRITE_HOUR),
+            quote_rate(&prices, &tier_call(tier), prompt_tokens, &CACHE_WRITE_HOUR),
             Some((expected, None))
         );
     }
@@ -735,7 +868,7 @@ mod tests {
     ) {
         let prices = prices_with(rates, off_peak.and_then(off_peak_all_day), fireworks());
         assert_eq!(
-            quoted(&prices, &tier_call(Priority), prompt_tokens, &CACHE_READ),
+            quote_rate(&prices, &tier_call(Priority), prompt_tokens, &CACHE_READ),
             Some(expected)
         );
     }
@@ -746,8 +879,8 @@ mod tests {
     #[case::custom_pricing(CallContext { overlay: Some(Prices::default()), ..call() })]
     fn a_call_this_crate_cannot_price_yet_has_no_rates(#[case] call: CallContext) {
         let prices = prices(&[(INPUT, Standard, BASE, 1.0), (OUTPUT, Standard, BASE, 3.0)]);
-        assert_eq!(quoted(&prices, &call, 10, &INPUT), None);
-        assert_eq!(quoted(&prices, &call, 10, &REASONING), None);
+        assert_eq!(quote_rate(&prices, &call, 10, &INPUT), None);
+        assert_eq!(quote_rate(&prices, &call, 10, &REASONING), None);
     }
 
     #[rstest]
@@ -765,6 +898,6 @@ mod tests {
             None,
             Billing::default(),
         );
-        assert_eq!(quoted(&prices, &call(), 10, &INPUT), None);
+        assert_eq!(quote_rate(&prices, &call(), 10, &INPUT), None);
     }
 }

@@ -31,4 +31,10 @@ describe("BudgetWindowsEditor", () => {
     fireEvent.click(screen.getByRole("button", { name: "+ Add Budget Window" }));
     expect(onChange).toHaveBeenCalledWith([{ budget_duration: "24h", max_budget: null }]);
   });
+
+  it("tells the user a weekly window resets on Monday, the day the proxy resets a 7d budget", () => {
+    renderWithProviders(<BudgetWindowsEditor value={[{ budget_duration: "7d", max_budget: 5 }]} onChange={vi.fn()} />);
+
+    expect(screen.getByText(/Resets every Monday at midnight UTC/)).toBeInTheDocument();
+  });
 });

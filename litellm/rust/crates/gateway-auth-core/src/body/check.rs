@@ -313,7 +313,7 @@ impl Check<'_> {
             let Some(value) = body.get(param) else {
                 continue;
             };
-            if self.admitted(judged, param, value)?.is_none() {
+            if self.admission(judged, param, value)?.is_none() {
                 return Err(banned_param_error(param));
             }
         }
@@ -399,7 +399,7 @@ impl Check<'_> {
     /// The loop body of `check_banned_params`: the first of those who can let a caller set
     /// `param` that does, asked in the order the Python loop tried them. The deployments are
     /// asked last.
-    fn admitted(
+    fn admission(
         &self,
         judged: Judged,
         param: &str,
@@ -844,7 +844,7 @@ mod tests {
                     credentials: Lookup::Read(&credentials),
                 };
                 let value = request.body.get(param)?;
-                check.admitted(Judged::Root, param, value).ok().flatten()
+                check.admission(Judged::Root, param, value).ok().flatten()
             })
         }
     }

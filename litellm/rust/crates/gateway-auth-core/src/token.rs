@@ -1,7 +1,7 @@
 use std::fmt;
 
+use aws_lc_rs::digest::{SHA256, digest};
 use litellm_secret_value::SecretValue;
-use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::authn::jwt::is_jwt;
@@ -17,7 +17,7 @@ impl Token {
         Self(value.into())
     }
 
-    /// The token main reports for a key a JWT mapped to, which is the hash the key stores.
+    /// The token Python reports for a key a JWT mapped to, which is the hash the key stores.
     pub(crate) fn from_stored(hash: &KeyHash) -> Self {
         Self::new(hash.as_str())
     }
@@ -39,10 +39,10 @@ impl Token {
     }
 
     pub fn hash(&self) -> KeyHash {
-        KeyHash(format!("{:x}", Sha256::digest(self.expose().as_bytes())))
+        KeyHash(hex::encode(digest(&SHA256, self.expose().as_bytes())))
     }
 
-    pub(crate) fn masked(&self) -> String {
+    pub(crate) fn mask(&self) -> String {
         let chars: Vec<char> = self.expose().chars().collect();
         if chars.len() <= 8 {
             return "****".to_owned();
@@ -100,7 +100,7 @@ pub(crate) enum Shown<'a> {
 
 impl Shown<'_> {
     /// `abbreviate_api_key`
-    pub(crate) fn abbreviated(self, min_custom_key_length: usize) -> String {
+    pub(crate) fn abbreviate_api_key(self, min_custom_key_length: usize) -> String {
         let text = match self {
             Self::Presented(token) => token.expose(),
             Self::Stored(hash) => hash.as_str(),
@@ -122,13 +122,26 @@ mod tests {
 
     const MASTER: &str = "sk-master";
 
-    #[test]
-    fn hashes_with_sha256() {
-        // FIPS 180-2 test vector for "abc"
-        assert_eq!(
-            Token::new("abc").hash().as_str(),
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+    #[rstest]
+    #[case::fips_180_2_abc(
+        "abc",
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    )]
+    #[case::virtual_key(
+        "sk-a1b2c3d4",
+        "f393cd8b654baaa3028cd002c5ea4414e557ecc5b3d499c189664e8afe82c501"
+    )]
+    #[case::utf8(
+        "sk-ü-ключ",
+        "8e1d3098ad382cd3a697ee19302f4d163fbadf6232b198b9625e4401b265efc1"
+    )]
+    #[case::empty("", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")]
+    #[case::several_blocks_and_a_leading_zero_byte(
+        &format!("sk-{}", "a".repeat(200)),
+        "00fed7a1efaa37d6fdfb785d1a80ccf4b8111a872d213216a1dd1eff73e0bbb6"
+    )]
+    fn hashes_as_python_hash_token(#[case] token: &str, #[case] expected: &str) {
+        assert_eq!(Token::new(token).hash().as_str(), expected);
     }
 
     #[rstest]
@@ -157,7 +170,7 @@ mod tests {
         #[case] expected: &str,
     ) {
         assert_eq!(
-            Shown::Presented(&Token::new(token)).abbreviated(min_custom_key_length),
+            Shown::Presented(&Token::new(token)).abbreviate_api_key(min_custom_key_length),
             expected
         );
     }

@@ -39,7 +39,10 @@ impl RoutingCache {
     }
 
     /// Each counter's value, `None` for one nothing counted.
-    pub(crate) async fn counted(&self, counters: &[Counter]) -> Result<Vec<Option<Number>>, Error> {
+    pub(crate) async fn read_counters(
+        &self,
+        counters: &[Counter],
+    ) -> Result<Vec<Option<Number>>, Error> {
         self.usage.get_many(counters).await
     }
 }
@@ -61,7 +64,7 @@ fn whole_as_int(amount: f64) -> Number {
     }
 }
 
-fn stored(cooldown: &CooldownValue) -> Cooldown {
+fn to_stored_cooldown(cooldown: &CooldownValue) -> Cooldown {
     Cooldown {
         exception_received: cooldown.exception_received.clone(),
         status_code: cooldown.status_code.clone(),
@@ -114,7 +117,7 @@ fn limit_counter(counter: &LimitCounter) -> Counter {
 }
 
 impl RouterCache for RoutingCache {
-    async fn cooldowns(
+    async fn get_cooldowns(
         &self,
         ids: &[String],
     ) -> Result<Vec<Option<CooldownValue>>, litellm_cache::Error> {
@@ -138,7 +141,7 @@ impl RouterCache for RoutingCache {
         ttl: Duration,
     ) -> Result<(), litellm_cache::Error> {
         self.cooldowns
-            .put(id, &stored(cooldown), ttl)
+            .put(id, &to_stored_cooldown(cooldown), ttl)
             .await
             .map_err(cache_error)
     }
@@ -185,7 +188,7 @@ impl RouterCache for RoutingCache {
         Ok(())
     }
 
-    async fn usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
+    async fn get_usage(&self, window: &UsageWindow) -> Result<UsageCounts, litellm_cache::Error> {
         let read = self
             .usage
             .get_many(&[counter(window, Kind::Tpm), counter(window, Kind::Rpm)])
@@ -255,7 +258,7 @@ impl RouterCache for RoutingCache {
             .map(|counts| counts.into_iter().map(Number::as_f64).collect()))
     }
 
-    async fn outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
+    async fn get_outcomes(&self, id: &str) -> Result<Outcomes, litellm_cache::Error> {
         Ok(self.outcomes.of(id))
     }
 

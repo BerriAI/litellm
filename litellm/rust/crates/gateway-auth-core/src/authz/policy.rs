@@ -4,7 +4,7 @@ use http::Method;
 
 use super::TeamEligibility;
 use crate::{
-    KeyDenial,
+    KeyDenial, Model,
     authn::{
         jwt::{JwtRequest, JwtSettings},
         key::KeySettings,
@@ -17,7 +17,7 @@ use crate::{
 pub(crate) struct Target<'a> {
     pub(crate) route: &'a str,
     pub(crate) method: Option<&'a Method>,
-    pub(crate) model: Option<&'a str>,
+    pub(crate) model: Model<'a>,
     pub(crate) forwarded_routes: ForwardedRoutes<'a>,
     /// `RouteChecks.is_auth_enforced_pass_through_route(route, method)`
     pub(crate) auth_enforced_pass_through: bool,
@@ -69,7 +69,7 @@ impl<'a> RoutePolicy<'a> {
     pub(crate) fn team_eligibility(&self, target: &Target<'a>) -> TeamEligibility<'a> {
         TeamEligibility {
             route_allowed: target.auth_enforced_pass_through
-                || self.jwt.team_routes().permits(target.route),
+                || self.jwt.team_routes().lists_for_team(target.route),
             passthrough: PassthroughRequest {
                 route: target.route,
                 auth_enforced: target.auth_enforced_pass_through,
@@ -77,5 +77,15 @@ impl<'a> RoutePolicy<'a> {
                 jwt_team_allowed_routes: Some(self.jwt.team_routes()),
             },
         }
+    }
+
+    /// Whether the caller may be added to the selected team for this target. Only a route the
+    /// team routes list for picking a team and do not grant, a fine-tuning job read by the
+    /// provider's id, is left out, so every other request still gets its member limits.
+    pub(crate) fn team_grants_route(&self, target: &Target<'_>) -> bool {
+        let routes = self.jwt.team_routes();
+        target.auth_enforced_pass_through
+            || !routes.lists_for_team(target.route)
+            || routes.permits(target.route)
     }
 }
