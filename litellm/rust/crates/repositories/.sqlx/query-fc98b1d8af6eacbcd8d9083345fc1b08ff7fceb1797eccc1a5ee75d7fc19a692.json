@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS locked FROM \"LiteLLM_TeamTable\" WHERE TRUE ORDER BY team_id COLLATE \"C\" FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fc98b1d8af6eacbcd8d9083345fc1b08ff7fceb1797eccc1a5ee75d7fc19a692"
+}

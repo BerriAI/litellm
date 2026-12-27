@@ -40,6 +40,24 @@ pub(super) async fn upsert_daily_team_wide(
     .rows_affected())
 }
 
+pub(super) async fn team_keys_in_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams: &[String],
+    first: &str,
+    last: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_team_spend/queries/team_keys_in_window.sql",
+        teams,
+        first,
+        last,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

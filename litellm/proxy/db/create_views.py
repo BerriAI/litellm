@@ -1,4 +1,6 @@
+import asyncio
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Final, Protocol
 
 from litellm import verbose_logger
@@ -46,6 +48,11 @@ async def create_view_tolerating_race(db: SupportsExecuteRaw, view_name: str, dd
         if not any(marker in str(e).lower() for marker in _VIEW_ALREADY_EXISTS_MARKERS):
             raise
         verbose_logger.debug("%s already created by a concurrent replica", view_name)
+
+
+async def _view_sql(name: str) -> str:
+    path: Final = Path(__file__).with_name("views") / f"{name}.sql"
+    return await asyncio.to_thread(path.read_text, encoding="utf-8")
 
 
 async def create_missing_views(db: SupportsRawQueries) -> None:
@@ -98,18 +105,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-        CREATE OR REPLACE VIEW "MonthlyGlobalSpend" AS 
-        SELECT
-        DATE("startTime") AS date, 
-        SUM("spend") AS spend 
-        FROM 
-        "LiteLLM_SpendLogs" 
-        WHERE 
-        "startTime" >= (CURRENT_DATE - INTERVAL '30 days')
-        GROUP BY 
-        DATE("startTime");
-        """
+        sql_query = await _view_sql("MonthlyGlobalSpend")
         await create_view_tolerating_race(db, "MonthlyGlobalSpend", sql_query)
 
     try:
@@ -119,26 +115,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-        CREATE OR REPLACE VIEW "Last30dKeysBySpend" AS
-        SELECT 
-        L."api_key", 
-        V."key_alias",
-        V."key_name",
-        SUM(L."spend") AS total_spend
-        FROM
-        "LiteLLM_SpendLogs" L
-        LEFT JOIN 
-        "LiteLLM_VerificationToken" V
-        ON
-        L."api_key" = V."token"
-        WHERE
-        L."startTime" >= (CURRENT_DATE - INTERVAL '30 days')
-        GROUP BY
-        L."api_key", V."key_alias", V."key_name"
-        ORDER BY
-        total_spend DESC;
-        """
+        sql_query = await _view_sql("Last30dKeysBySpend")
         await create_view_tolerating_race(db, "Last30dKeysBySpend", sql_query)
 
     try:
@@ -148,21 +125,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-        CREATE OR REPLACE VIEW "Last30dModelsBySpend" AS
-        SELECT
-        "model",
-        SUM("spend") AS total_spend
-        FROM
-        "LiteLLM_SpendLogs"
-        WHERE
-        "startTime" >= (CURRENT_DATE - INTERVAL '30 days')
-        AND "model" != ''
-        GROUP BY
-        "model"
-        ORDER BY
-        total_spend DESC;
-        """
+        sql_query = await _view_sql("Last30dModelsBySpend")
         await create_view_tolerating_race(db, "Last30dModelsBySpend", sql_query)
     try:
         await db.query_raw("""SELECT 1 FROM "MonthlyGlobalSpendPerKey" LIMIT 1""")
@@ -171,20 +134,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-            CREATE OR REPLACE VIEW "MonthlyGlobalSpendPerKey" AS 
-            SELECT
-            DATE("startTime") AS date, 
-            SUM("spend") AS spend,
-            api_key as api_key
-            FROM 
-            "LiteLLM_SpendLogs" 
-            WHERE 
-            "startTime" >= (CURRENT_DATE - INTERVAL '30 days')
-            GROUP BY 
-            DATE("startTime"),
-            api_key;
-        """
+        sql_query = await _view_sql("MonthlyGlobalSpendPerKey")
         await create_view_tolerating_race(db, "MonthlyGlobalSpendPerKey", sql_query)
     try:
         await db.query_raw("""SELECT 1 FROM "MonthlyGlobalSpendPerUserPerKey" LIMIT 1""")
@@ -193,22 +143,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-            CREATE OR REPLACE VIEW "MonthlyGlobalSpendPerUserPerKey" AS 
-            SELECT
-            DATE("startTime") AS date, 
-            SUM("spend") AS spend,
-            api_key as api_key,
-            "user" as "user"
-            FROM 
-            "LiteLLM_SpendLogs" 
-            WHERE 
-            "startTime" >= (CURRENT_DATE - INTERVAL '30 days')
-            GROUP BY 
-            DATE("startTime"),
-            "user",
-            api_key;
-        """
+        sql_query = await _view_sql("MonthlyGlobalSpendPerUserPerKey")
         await create_view_tolerating_race(db, "MonthlyGlobalSpendPerUserPerKey", sql_query)
 
     try:
@@ -218,16 +153,7 @@ async def create_missing_views(db: SupportsRawQueries) -> None:
         error_msg = str(e).lower()
         if not any(marker in error_msg for marker in _VIEW_NOT_FOUND_MARKERS):
             raise
-        sql_query = """
-        CREATE OR REPLACE VIEW "DailyTagSpend" AS
-        SELECT
-            jsonb_array_elements_text(request_tags) AS individual_request_tag,
-            DATE(s."startTime") AS spend_date,
-            COUNT(*) AS log_count,
-            SUM(spend) AS total_spend
-        FROM "LiteLLM_SpendLogs" s
-        GROUP BY individual_request_tag, DATE(s."startTime");
-        """
+        sql_query = await _view_sql("DailyTagSpend")
         await create_view_tolerating_race(db, "DailyTagSpend", sql_query)
 
     try:

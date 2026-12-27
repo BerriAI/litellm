@@ -48,6 +48,8 @@ from litellm.types.repositories.daily_activity import (
     KeyMetadataRow,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _raise_missing_error_meta() -> None:
     raise AttributeError("'NoneType' object has no attribute 'get'")
@@ -850,8 +852,6 @@ async def test_get_daily_activity_aggregated_with_endpoint_breakdown():
     mock_prisma.db.query_raw.assert_called_once()
 
 
-
-
 @pytest.mark.asyncio
 async def test_recovered_key_metadata_preserves_resolved_tags_after_user_details(
     monkeypatch: pytest.MonkeyPatch,
@@ -895,20 +895,6 @@ async def test_recovered_key_metadata_preserves_resolved_tags_after_user_details
     attach_details.assert_awaited_once()
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 _DAILY_USER_SPEND: Final = '"LiteLLM_DailyUserSpend"'
 _SPEND_LOGS: Final = '"LiteLLM_SpendLogs"'
 
@@ -942,8 +928,6 @@ def _spend_log_row(digest: str, key_alias: str, user_id: str) -> dict[str, str |
         "first_owner": user_id,
         "last_owner": user_id,
     }
-
-
 
 
 @pytest.mark.asyncio
@@ -986,7 +970,7 @@ async def test_get_daily_activity_recovers_a_session_key_alias_from_spend_logs_a
     key_metadata = result.results[0].breakdown.api_keys[session_digest].metadata
     assert key_metadata.key_alias == "cli-session-alias"
     assert key_metadata.user_email == "session@example.com"
-    ((_, digests, start, end),) = [call.args for call in spend_log_query_raw.call_args_list]
+    ((_, digests, start, end, _),) = [call.args for call in spend_log_query_raw.call_args_list]
     assert digests == [session_digest]
     assert (start, end) == (datetime(2023, 12, 31), datetime(2024, 1, 3))
 
@@ -1287,6 +1271,8 @@ async def test_aggregated_activity_preserves_metadata_for_deleted_keys():
     # Deleted table returns the metadata
     mock_deleted_key = MagicMock()
     mock_deleted_key.token = "deleted-key-hash"
+    mock_deleted_key.deleted_at = datetime(2024, 1, 2)
+    mock_deleted_key.metadata = None
     mock_deleted_key.key_alias = "toto-test-2"
     mock_deleted_key.team_id = "69cd4b77-b095-4489-8c46-4f2f31d840a2"
     mock_deleted_key.user_id = "deleted-key-owner"
@@ -2591,8 +2577,6 @@ async def test_get_daily_activity_aggregated_with_entity_breakdown():
     assert daily.breakdown.api_keys["key-1"].metrics.spend == 12.0
 
 
-
-
 def test_spend_logs_window_pads_min_minus_one_day_and_max_plus_two_days():
     from litellm.proxy.management_endpoints.common_daily_activity import spend_logs_window
 
@@ -2605,14 +2589,6 @@ def test_spend_logs_window_is_none_when_no_date_parses():
     from litellm.proxy.management_endpoints.common_daily_activity import spend_logs_window
 
     assert spend_logs_window({"garbage", ""}) is None
-
-
-
-
-
-
-
-
 
 
 def test_raise_public_maps_invalid_date_range_to_400() -> None:

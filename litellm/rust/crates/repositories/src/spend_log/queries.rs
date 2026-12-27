@@ -264,6 +264,692 @@ pub(super) async fn take_over_zero_cost_log(
     .rows_affected())
 }
 
+pub(super) async fn cache_activity_groups(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CacheActivityGroupsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::CacheActivityGroupsParams {
+        start,
+        end,
+        aliases,
+        models,
+        excluded,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/cache_activity_groups.sql",
+        start,
+        end,
+        sqlx::types::Json(aliases) as _,
+        sqlx::types::Json(models) as _,
+        sqlx::types::Json(excluded) as _,
+        unrestricted,
+        owner,
+        sqlx::types::Json(teams) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn cache_activity_errors(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CacheActivityErrorsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::CacheActivityErrorsParams {
+        start,
+        end,
+        aliases,
+        models,
+        excluded,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/cache_activity_errors.sql",
+        start,
+        end,
+        sqlx::types::Json(aliases) as _,
+        sqlx::types::Json(models) as _,
+        sqlx::types::Json(excluded) as _,
+        unrestricted,
+        owner,
+        sqlx::types::Json(teams) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn cache_key_alias_options(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CacheKeyAliasOptionsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::CacheKeyAliasOptionsParams {
+        start,
+        end,
+        excluded,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/cache_key_alias_options.sql",
+        start,
+        end,
+        sqlx::types::Json(excluded) as _,
+        unrestricted,
+        owner,
+        sqlx::types::Json(teams) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn cache_model_options(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::CacheModelOptionsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::CacheModelOptionsParams {
+        start,
+        end,
+        excluded,
+        unrestricted,
+        owner,
+        teams,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/cache_model_options.sql",
+        start,
+        end,
+        sqlx::types::Json(excluded) as _,
+        unrestricted,
+        owner,
+        sqlx::types::Json(teams) as _
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn prompt_caching_requests(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::PromptCachingRequestsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::PromptCachingRequestsParams {
+        start,
+        end,
+        take,
+        cursor_time,
+        cursor_id,
+        selection,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/prompt_caching_requests.sql",
+        start,
+        end,
+        take,
+        cursor_time,
+        cursor_id,
+        selection
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_spend_by_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::TeamSpendByUserParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::TeamSpendByUserParams {
+        start,
+        end,
+        teams,
+        owner,
+        key_scope,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/team_spend_by_user.sql",
+        start,
+        end,
+        teams,
+        owner,
+        key_scope
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn alias_history(
+    executor: impl sqlx::PgExecutor<'_>,
+    digests: &[String],
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    probe_size: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/alias_history.sql",
+        digests,
+        start,
+        end,
+        probe_size
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn global_activity(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/global_activity.sql", start, end)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn user_activity(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_activity.sql",
+        start,
+        end,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn activity_by_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/activity_by_model.sql", start, end)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn user_model_activity(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_model_activity.sql",
+        start,
+        end,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn user_provider_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_provider_spend.sql",
+        start,
+        end,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn global_provider_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/global_provider_spend.sql",
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn report_for_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::ReportForKeyParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::ReportForKeyParams {
+        start,
+        end,
+        api_key,
+        team_id,
+        customer_id,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/report_for_key.sql",
+        start,
+        end,
+        api_key,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn report_for_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::ReportForUserParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::ReportForUserParams {
+        start,
+        end,
+        user_id,
+        team_id,
+        customer_id,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/report_for_user.sql",
+        start,
+        end,
+        user_id,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn report_by_customer(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    team_id: Option<&str>,
+    customer_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/report_by_customer.sql",
+        start,
+        end,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn report_by_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    team_id: Option<&str>,
+    customer_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/report_by_key.sql",
+        start,
+        end,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn key_model_breakdown(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    api_key: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/key_model_breakdown.sql",
+        start,
+        end,
+        api_key
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn organization_model_breakdown(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    organization_id: &str,
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/organization_model_breakdown.sql",
+        start,
+        end,
+        organization_id,
+        team_ids
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn spend_by_team_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/spend_by_team_alias.sql", start, end)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn tag_totals_in_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/tag_totals_in_window.sql", start, end)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn team_model_breakdown(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/team_model_breakdown.sql",
+        start,
+        end,
+        team_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn user_model_breakdown(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_model_breakdown.sql",
+        start,
+        end,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn all_request_tags(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/all_request_tags.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn monthly_total(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_total.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn end_user_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    api_key: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/end_user_totals.sql",
+        start,
+        end,
+        api_key
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn monthly_user_key_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    api_key: &str,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/monthly_user_key_spend.sql",
+        api_key,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn monthly_user_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_user_spend.sql", user_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn top_user_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/top_user_keys.sql", user_id, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn monthly_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_keys.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn top_monthly_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/top_monthly_keys.sql", take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn monthly_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_logs.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn monthly_key_logs(
+    executor: impl sqlx::PgExecutor<'_>,
+    api_key: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_key_logs.sql", api_key)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn top_monthly_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/top_monthly_models.sql", take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn top_user_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: Option<&str>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/top_user_models.sql", user_id, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn daily_team_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/daily_team_totals.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn refresh_monthly_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/spend_log/queries/refresh_monthly_spend.sql")
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
+pub(super) async fn monthly_spend_view_kind(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/monthly_spend_view_kind.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn all_end_users(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/all_end_users.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn daily_tag_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: &str,
+    end: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/daily_tag_spend.sql", start, end)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn selected_tag_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: &str,
+    end: &str,
+    tags: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/selected_tag_spend.sql",
+        start,
+        end,
+        tags
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_report(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    team_id: Option<&str>,
+    customer_id: Option<&str>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/team_report.sql",
+        start,
+        end,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn customer_team_report(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+    team_id: &str,
+    customer_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/customer_team_report.sql",
+        start,
+        end,
+        team_id,
+        customer_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn disable_bitmap_scans(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/spend_log/queries/disable_bitmap_scans.sql")
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

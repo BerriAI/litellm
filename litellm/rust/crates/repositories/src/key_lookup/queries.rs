@@ -701,6 +701,49 @@ pub(super) async fn creator_billing_details(
     )
 }
 
+pub(super) async fn current_digest_details(
+    executor: impl sqlx::PgExecutor<'_>,
+    digests: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/current_digest_details.sql", digests)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn global_reset_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/global_reset_keys.sql", after, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_keys_for_global_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/key_lookup/queries/lock_keys_for_global_reset.sql")
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn reset_all_key_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/key_lookup/queries/reset_all_key_spend.sql")
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

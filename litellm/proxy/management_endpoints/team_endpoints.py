@@ -259,7 +259,7 @@ from litellm.proxy.utils import (
     PrismaClient,
     ProxyLogging,
     handle_exception_on_proxy,
-    query_raw_within_statement_timeout,
+    read_spend_rows,
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import team_counter, team_window_counter
@@ -7993,34 +7993,6 @@ def aggregated_date_range_error(start_date: str | None, end_date: str | None) ->
     return None
 
 
-def _team_user_spend_sql(*, team_count: int, restrict_to_user: bool, narrow_to_api_keys: bool) -> str:
-    team_placeholders: Final = ", ".join(f"${i}" for i in range(3, 3 + team_count))
-    user_clause: Final = f' AND sl."user" = ${3 + team_count}' if restrict_to_user else ""
-    api_key_placeholder: Final = 3 + team_count + (1 if restrict_to_user else 0)
-    api_key_clause: Final = f" AND sl.api_key = ANY(${api_key_placeholder}::text[])" if narrow_to_api_keys else ""
-    return f"""
-        SELECT
-            sl.team_id,
-            sl."user" AS user_id,
-            u.user_email,
-            u.user_alias,
-            SUM(sl.spend)::float AS spend,
-            SUM(sl.prompt_tokens)::bigint AS prompt_tokens,
-            SUM(sl.completion_tokens)::bigint AS completion_tokens,
-            SUM(sl.total_tokens)::bigint AS total_tokens,
-            COUNT(*)::bigint AS api_requests,
-            COUNT(*) FILTER (WHERE sl.status IS DISTINCT FROM 'failure')::bigint AS successful_requests,
-            COUNT(*) FILTER (WHERE sl.status = 'failure')::bigint AS failed_requests
-        FROM "LiteLLM_SpendLogs" sl
-        LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = sl."user"
-        WHERE sl."startTime" >= $1::timestamp
-            AND sl."startTime" < $2::timestamp + INTERVAL '1 day'
-            AND sl.team_id IN ({team_placeholders}){user_clause}{api_key_clause}
-        GROUP BY sl.team_id, sl."user", u.user_email, u.user_alias
-        ORDER BY spend DESC, sl.team_id, sl."user"
-    """
-
-
 class _TeamUserSpendDbRow(TypedDict):
     team_id: ReadOnly[str]
     user_id: ReadOnly[str | None]
@@ -8086,25 +8058,20 @@ async def get_team_spend_by_user(
         return TeamUserSpendResponse(start_date=start_date, end_date=end_date, results=())
 
     own_user_only: Final = scope.api_key_filter is not None
-    user_param: Final = (user_api_key_dict.user_id or "",) if own_user_only else ()
     scoped_api_keys: Final = await spend_log_api_keys_for_teams(
         prisma_client, scoped_team_ids, date.fromisoformat(start_date), date.fromisoformat(end_date)
     )
-    api_key_param: Final = (list(scoped_api_keys),) if scoped_api_keys is not None else ()
     async with db_span("team_user_spend", "LiteLLM_SpendLogs"):
         rows: Final = _TEAM_USER_SPEND_ROWS.validate_python(
-            await query_raw_within_statement_timeout(
+            await read_spend_rows(
                 prisma_client,
-                _team_user_spend_sql(
-                    team_count=len(scoped_team_ids),
-                    restrict_to_user=own_user_only,
-                    narrow_to_api_keys=scoped_api_keys is not None,
+                lambda tx: database_rows.SpendLogRowsRepository(tx).team_spend_by_user(
+                    start_date,
+                    end_date,
+                    scoped_team_ids,
+                    (user_api_key_dict.user_id or "") if own_user_only else None,
+                    scoped_api_keys,
                 ),
-                start_date,
-                end_date,
-                *scoped_team_ids,
-                *user_param,
-                *api_key_param,
                 what="Spend per user",
             )
         )

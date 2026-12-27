@@ -20,6 +20,8 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
 )
 from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_spend_query_uses_timestamp_filtering():

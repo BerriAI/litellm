@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) || jsonb_build_object('start_time', to_char(result.\"start_time\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'end_time', to_char(result.\"end_time\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\"\nFROM (\nSELECT request_id, \"startTime\" AS start_time, \"endTime\" AS end_time,\n       model, model_id, custom_llm_provider, spend,\n       CASE WHEN jsonb_typeof(metadata->'usage_object') = 'object'\n            THEN metadata->'usage_object' END AS usage_object,\n       CASE WHEN jsonb_typeof(metadata->'cost_breakdown') = 'object'\n            THEN metadata->'cost_breakdown' END AS cost_breakdown,\n       CASE WHEN jsonb_typeof(metadata->'litellm_gateway_injected_cache') = 'string'\n            THEN metadata->>'litellm_gateway_injected_cache' END AS gateway_marker\nFROM \"LiteLLM_SpendLogs\"\nWHERE \"startTime\" >= ($1::text::timestamptz AT TIME ZONE 'UTC')\n  AND \"startTime\" <= ($2::text::timestamptz AT TIME ZONE 'UTC')\n  AND COALESCE(LOWER(cache_hit), 'false') != 'true'\n  AND (CASE $6::text\n        WHEN 'all' THEN ((jsonb_typeof(metadata->'litellm_gateway_injected_cache') = 'string' AND (metadata->>'litellm_gateway_injected_cache' = '' OR metadata->>'litellm_gateway_injected_cache' = model_id)) OR TRUNC(COALESCE(NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,cache_read_input_tokens}') = 'number' THEN (metadata #> '{usage_object,cache_read_input_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,cache_read_input_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,cache_read_input_tokens}' = 'false'::jsonb THEN 0 END), 0), NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,prompt_tokens_details,cached_tokens}') = 'number' THEN (metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' = 'false'::jsonb THEN 0 END), 0), 0)) > 0 OR TRUNC(COALESCE(NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,cache_creation_input_tokens}') = 'number' THEN (metadata #> '{usage_object,cache_creation_input_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,cache_creation_input_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,cache_creation_input_tokens}' = 'false'::jsonb THEN 0 END), 0), NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,prompt_tokens_details,cache_write_tokens}') = 'number' THEN (metadata #> '{usage_object,prompt_tokens_details,cache_write_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,prompt_tokens_details,cache_write_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,prompt_tokens_details,cache_write_tokens}' = 'false'::jsonb THEN 0 END), 0), NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,prompt_tokens_details,cache_creation_tokens}') = 'number' THEN (metadata #> '{usage_object,prompt_tokens_details,cache_creation_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,prompt_tokens_details,cache_creation_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,prompt_tokens_details,cache_creation_tokens}' = 'false'::jsonb THEN 0 END), 0), 0)) > 0)\n        WHEN 'injected' THEN (jsonb_typeof(metadata->'litellm_gateway_injected_cache') = 'string' AND (metadata->>'litellm_gateway_injected_cache' = '' OR metadata->>'litellm_gateway_injected_cache' = model_id))\n        WHEN 'hits' THEN TRUNC(COALESCE(NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,cache_read_input_tokens}') = 'number' THEN (metadata #> '{usage_object,cache_read_input_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,cache_read_input_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,cache_read_input_tokens}' = 'false'::jsonb THEN 0 END), 0), NULLIF((CASE WHEN jsonb_typeof(metadata #> '{usage_object,prompt_tokens_details,cached_tokens}') = 'number' THEN (metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' #>> '{}')::numeric WHEN metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' = 'true'::jsonb THEN 1 WHEN metadata #> '{usage_object,prompt_tokens_details,cached_tokens}' = 'false'::jsonb THEN 0 END), 0), 0)) > 0\n        ELSE FALSE END)\n  AND ($4::text::timestamptz IS NULL OR\n       (\"startTime\", request_id) < (($4::text::timestamptz AT TIME ZONE 'UTC'), $5::text))\nORDER BY \"startTime\" DESC, request_id DESC\nLIMIT $3::integer\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6d79fa6adbf1dd8572543157201776487013082c63842248f72079f940ac6198"
+}

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT keys.digest,\n    first_row.key_alias AS first_alias,\n    last_row.key_alias AS last_alias,\n    first_row.team_id AS first_team,\n    last_row.team_id AS last_team,\n    first_row.user_id AS first_owner,\n    last_row.user_id AS last_owner\nFROM unnest($1::text[]) AS keys(digest)\nLEFT JOIN LATERAL (\n    SELECT \"startTime\", key_alias, team_id, user_id\n    FROM (\n        SELECT \"startTime\",\n            NULLIF(metadata->>'user_api_key_alias', '') AS key_alias,\n            COALESCE(NULLIF(team_id, ''), NULLIF(metadata->>'user_api_key_team_id', '')) AS team_id,\n            COALESCE(NULLIF(\"user\", ''), NULLIF(metadata->>'user_api_key_user_id', '')) AS user_id\n        FROM (\n            SELECT \"startTime\", metadata, team_id, \"user\"\n            FROM \"LiteLLM_SpendLogs\"\n            WHERE api_key = keys.digest\n              AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')\n              AND \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')\n            ORDER BY \"startTime\" ASC\n            LIMIT $4::bigint\n        ) edge\n    ) named\n    WHERE COALESCE(key_alias, user_id, team_id) IS NOT NULL\n    ORDER BY \"startTime\" ASC\n    LIMIT 1\n    ) first_row ON true\nLEFT JOIN LATERAL (\n    SELECT COALESCE(first_row.\"startTime\", (\n        SELECT \"startTime\"\n        FROM \"LiteLLM_SpendLogs\"\n        WHERE api_key = keys.digest\n          AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')\n          AND \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')\n        ORDER BY \"startTime\" ASC\n        OFFSET ($4::bigint - 1)\n        LIMIT 1\n    )) AS stopped_at\n) oldest_probe ON true\nLEFT JOIN LATERAL (\n    SELECT \"startTime\", key_alias, team_id, user_id\n    FROM (\n        SELECT \"startTime\",\n            NULLIF(metadata->>'user_api_key_alias', '') AS key_alias,\n            COALESCE(NULLIF(team_id, ''), NULLIF(metadata->>'user_api_key_team_id', '')) AS team_id,\n            COALESCE(NULLIF(\"user\", ''), NULLIF(metadata->>'user_api_key_user_id', '')) AS user_id\n        FROM (\n            SELECT \"startTime\", metadata, team_id, \"user\"\n            FROM \"LiteLLM_SpendLogs\"\n            WHERE api_key = keys.digest\n              AND \"startTime\" >= oldest_probe.stopped_at\n              AND \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')\n            ORDER BY \"startTime\" DESC\n            LIMIT $4::bigint\n        ) edge\n    ) named\n    WHERE COALESCE(key_alias, user_id, team_id) IS NOT NULL\n    ORDER BY \"startTime\" DESC\n    LIMIT 1\n    ) last_row ON true\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Timestamptz",
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c90927c9208c9b2622556a62117d2812f267d0e0745366df97b833e6d6388285"
+}

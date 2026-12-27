@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_VerificationToken\" SET spend = 0.0, updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "afc7b2577155d6e0522eccfd5773cb02c13c414b4f053f22b7cb0fc3fddc4710"
+}

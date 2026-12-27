@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from typing import cast
+from typing import Final, cast
 
 import pytest
 from pydantic import BaseModel
@@ -100,3 +100,18 @@ def test_decode_turns_a_json_answer_into_the_model() -> None:
 
 def test_decode_answers_none_for_a_missing_row() -> None:
     assert rust_database.decode(_Row, None) is None
+
+
+@pytest.mark.parametrize(
+    ("fraction", "expected"),
+    ((".000000", ""), (".100000", ".100"), (".123400", ".123400"), (".000001", ".000001")),
+)
+def test_raw_query_results_preserve_timestamp_precision_and_numeric_types(fraction: str, expected: str) -> None:
+    timestamp: Final = f"2026-01-02T12:00:00{fraction}+00:00"
+    payload: Final = f'{{"at":"{timestamp}", "message":"{timestamp}", "amount":1, "count":1, "end":null}}'
+    (row,) = rust_database.raw_rows((payload,), timestamp_columns=("at", "end"), float_columns=("amount",))
+    assert row["at"] == f"2026-01-02T12:00:00{expected}+00:00"
+    assert row["message"] == timestamp
+    assert row["end"] is None
+    assert isinstance(row["amount"], float)
+    assert isinstance(row["count"], int)

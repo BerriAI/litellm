@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    individual_request_tag,\n    spend_date,\n    log_count,\n    total_spend\nFROM \"DailyTagSpend\"\nWHERE spend_date >= $1::text::date AND spend_date <= $2::text::date\nORDER BY total_spend DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "5a251c0886a68fb8a9538feb2f5a2aed1df34b1f3d96cb143568f268c467486a"
+}

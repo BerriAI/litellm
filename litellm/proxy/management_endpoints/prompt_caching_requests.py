@@ -14,7 +14,8 @@ from litellm.proxy.spend_tracking.savings import (
     marks_gateway_injection,
     prompt_caching_savings_for_request,
 )
-from litellm.proxy.utils import query_raw_within_statement_timeout
+from litellm.proxy.utils import read_spend_rows
+from litellm.repositories import rows as database_rows
 from litellm.types.integrations.anthropic_cache_control_hook import GATEWAY_INJECTED_CACHE_METADATA_KEY
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.management_endpoints.prompt_caching_requests import (
@@ -28,61 +29,6 @@ if TYPE_CHECKING:
     from litellm.router import Router
 
 router: Final = APIRouter()
-
-
-def _numeric_token_sql(path: str) -> str:
-    value: Final = f"metadata #> '{{usage_object,{path}}}'"
-    return (
-        f"CASE WHEN jsonb_typeof({value}) = 'number' THEN ({value} #>> '{{}}')::numeric "
-        f"WHEN {value} = 'true'::jsonb THEN 1 WHEN {value} = 'false'::jsonb THEN 0 END"
-    )
-
-
-def _cache_tokens_sql(*paths: str) -> str:
-    candidates: Final = ", ".join(f"NULLIF(({_numeric_token_sql(path)}), 0)" for path in paths)
-    return f"TRUNC(COALESCE({candidates}, 0))"
-
-
-_CACHE_READ_SQL: Final = _cache_tokens_sql("cache_read_input_tokens", "prompt_tokens_details,cached_tokens")
-_CACHE_CREATION_SQL: Final = _cache_tokens_sql(
-    "cache_creation_input_tokens",
-    "prompt_tokens_details,cache_write_tokens",
-    "prompt_tokens_details,cache_creation_tokens",
-)
-_GATEWAY_INJECTED_SQL: Final = (
-    f"(jsonb_typeof(metadata->'{GATEWAY_INJECTED_CACHE_METADATA_KEY}') = 'string' "
-    f"AND (metadata->>'{GATEWAY_INJECTED_CACHE_METADATA_KEY}' = '' "
-    f"OR metadata->>'{GATEWAY_INJECTED_CACHE_METADATA_KEY}' = model_id))"
-)
-_FILTER_SQL: Final = MappingProxyType(
-    {
-        "all": f"({_GATEWAY_INJECTED_SQL} OR {_CACHE_READ_SQL} > 0 OR {_CACHE_CREATION_SQL} > 0)",
-        "injected": _GATEWAY_INJECTED_SQL,
-        "hits": f"{_CACHE_READ_SQL} > 0",
-    }
-)
-
-
-def prompt_caching_requests_sql(filter: PromptCachingRequestFilter) -> str:
-    return f"""
-        SELECT request_id, "startTime" AS start_time, "endTime" AS end_time,
-               model, model_id, custom_llm_provider, spend,
-               CASE WHEN jsonb_typeof(metadata->'usage_object') = 'object'
-                    THEN metadata->'usage_object' END AS usage_object,
-               CASE WHEN jsonb_typeof(metadata->'cost_breakdown') = 'object'
-                    THEN metadata->'cost_breakdown' END AS cost_breakdown,
-               CASE WHEN jsonb_typeof(metadata->'{GATEWAY_INJECTED_CACHE_METADATA_KEY}') = 'string'
-                    THEN metadata->>'{GATEWAY_INJECTED_CACHE_METADATA_KEY}' END AS gateway_marker
-        FROM "LiteLLM_SpendLogs"
-        WHERE "startTime" >= ($1::text::timestamptz AT TIME ZONE 'UTC')
-          AND "startTime" <= ($2::text::timestamptz AT TIME ZONE 'UTC')
-          AND COALESCE(LOWER(cache_hit), 'false') != 'true'
-          AND {_FILTER_SQL[filter]}
-          AND ($4::text::timestamptz IS NULL OR
-               ("startTime", request_id) < (($4::text::timestamptz AT TIME ZONE 'UTC'), $5::text))
-        ORDER BY "startTime" DESC, request_id DESC
-        LIMIT $3::integer
-    """
 
 
 class _PromptCachingRow(LiteLLMBaseModel):
@@ -156,14 +102,16 @@ async def get_prompt_caching_requests(
         else cursor_start_time
     )
     rows: Final = _REQUEST_ROWS.validate_python(
-        await query_raw_within_statement_timeout(
+        await read_spend_rows(
             prisma_client,
-            prompt_caching_requests_sql(filter),
-            start.isoformat(),
-            end.isoformat(),
-            page_size + 1,
-            cursor_time.isoformat() if cursor_time is not None else None,
-            cursor_request_id,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).prompt_caching_requests(
+                start.isoformat(),
+                end.isoformat(),
+                page_size + 1,
+                cursor_time.isoformat() if cursor_time is not None else None,
+                cursor_request_id,
+                filter,
+            ),
             what="Prompt caching requests",
         )
     )

@@ -31,13 +31,13 @@ class SkillSubmissionRowsRepository:
 
     async def visible_submission(self, submission_id: str, submitted_by: str | None) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.visible_submission(submission_id, submitted_by)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("created_at", "base_updated_at", "reviewed_at"))
 
     async def visible_submissions(
         self, submitted_by: str | None, status: str | None, page_size: int, page_offset: int
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.visible_submissions(submitted_by, status, page_size, page_offset)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("created_at", "base_updated_at", "reviewed_at"))
 
     async def lock_submission(self, submission_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_submission(submission_id)

@@ -75,7 +75,7 @@ DATABASE_URL=postgresql://... cargo test -p litellm-repositories --locked -- --i
 make rust-sqlx-prepare
 ```
 
-CI runs `cargo sqlx prepare --check` in this crate and fails when the metadata is stale
+CI runs `cargo run -p litellm-db-testing --locked --bin sqlx-prepare -- --check` from `litellm/rust`. This starts the same migrated PostgreSQL fixture, adds the legacy team spend key, and installs the six report views from `litellm/proxy/db/views`. A database with only the Prisma migrations lacks the views that the proxy creates on startup. Keep the view SQL shared with startup, and run the tests against the unmodified migration schema with `SQLX_OFFLINE=true` to use the prepared descriptions at compile time.
 
 ## Adding a repository
 

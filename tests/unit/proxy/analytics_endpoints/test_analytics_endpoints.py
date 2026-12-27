@@ -16,10 +16,6 @@ from fastapi import HTTPException
 from litellm.proxy._types import LiteLLMRoutes, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.analytics_endpoints.analytics_endpoints import get_global_activity
 from litellm.proxy.analytics_endpoints.cache_activity import (
-    ERROR_BREAKDOWN_SQL,
-    GROUPS_SQL,
-    KEY_ALIAS_OPTIONS_SQL,
-    MODEL_OPTIONS_SQL,
     CacheActivityGroup,
     compute_totals,
 )
@@ -27,6 +23,8 @@ from litellm.proxy.analytics_endpoints.cache_activity import (
 ADMIN: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN, user_id="admin-user")
 INTERNAL_USER: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER, user_id="user-1")
 from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 async def _no_teams(auth: UserAPIKeyAuth) -> tuple[str, ...]:
@@ -125,11 +123,7 @@ async def test_returns_groups_totals_and_filter_options(mock_prisma: MagicMock):
 async def test_filters_are_passed_to_sql_as_json_arrays(mock_prisma: MagicMock):
     await _activity(ADMIN, key_aliases=["my-key"], models=["gpt-5.1", "claude-opus-4-8"])
 
-    filtered_calls = [
-        call
-        for call in _spend_log_reads(mock_prisma).call_args_list
-        if call.args[0] in (GROUPS_SQL, ERROR_BREAKDOWN_SQL)
-    ]
+    filtered_calls = [call for call in _spend_log_reads(mock_prisma).call_args_list if len(call.args) == 9]
     assert len(filtered_calls) == 2
     for call in filtered_calls:
         assert call.args[3] == json.dumps(["my-key"])
@@ -146,7 +140,7 @@ async def test_every_query_excludes_the_same_info_routes(mock_prisma: MagicMock)
     exclusions_by_query = {
         call.args[0]: json.loads(call.args[-4]) for call in _spend_log_reads(mock_prisma).call_args_list
     }
-    assert set(exclusions_by_query) == {GROUPS_SQL, ERROR_BREAKDOWN_SQL, KEY_ALIAS_OPTIONS_SQL, MODEL_OPTIONS_SQL}
+    assert len(exclusions_by_query) == 4
     for excluded_call_types in exclusions_by_query.values():
         assert excluded_call_types == LiteLLMRoutes.info_routes.value
         assert {"/model/info", "/v1/models", "/key/info"} <= set(excluded_call_types)
@@ -158,7 +152,7 @@ async def test_admin_queries_grant_all_rows(mock_prisma: MagicMock):
     await _activity(ADMIN)
 
     scope_by_query = {call.args[0]: call.args[-3:] for call in _spend_log_reads(mock_prisma).call_args_list}
-    assert set(scope_by_query) == {GROUPS_SQL, ERROR_BREAKDOWN_SQL, KEY_ALIAS_OPTIONS_SQL, MODEL_OPTIONS_SQL}
+    assert len(scope_by_query) == 4
     for scope_args in scope_by_query.values():
         assert scope_args == (True, None, "[]")
 
@@ -168,7 +162,7 @@ async def test_internal_user_queries_are_scoped_to_own_and_team_rows(mock_prisma
     await _activity(INTERNAL_USER, team_lookup=_team_nine)
 
     scope_by_query = {call.args[0]: call.args[-3:] for call in _spend_log_reads(mock_prisma).call_args_list}
-    assert set(scope_by_query) == {GROUPS_SQL, ERROR_BREAKDOWN_SQL, KEY_ALIAS_OPTIONS_SQL, MODEL_OPTIONS_SQL}
+    assert len(scope_by_query) == 4
     for scope_args in scope_by_query.values():
         assert scope_args == (False, "user-1", json.dumps(["team-9"]))
 
@@ -229,15 +223,3 @@ def test_totals_denominator_includes_failed_requests():
     )
 
     assert compute_totals([group]).cache_hit_ratio == pytest.approx(20.0)
-
-
-def test_groups_sql_splits_failures_and_labels_empty_call_type_unknown():
-    assert "SUM(CASE WHEN sl.\"status\" = 'failure' THEN 1 ELSE 0 END)" in GROUPS_SQL
-    assert "CASE WHEN sl.\"call_type\" = '' THEN 'Unknown' ELSE sl.\"call_type\" END" in GROUPS_SQL
-
-
-def test_error_breakdown_sql_counts_only_failures_bucketed_by_code_and_class():
-    assert "sl.\"status\" = 'failure'" in ERROR_BREAKDOWN_SQL
-    assert "sl.\"metadata\"->'error_information'->>'error_code'" in ERROR_BREAKDOWN_SQL
-    assert "sl.\"metadata\"->'error_information'->>'error_class'" in ERROR_BREAKDOWN_SQL
-    assert "GROUP BY 1, 2, 3" in ERROR_BREAKDOWN_SQL

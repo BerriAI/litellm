@@ -1239,3 +1239,14 @@ def test_native_write_replay_requires_proof_the_statement_never_ran(
     failure.requeue_safe = safe
     failure.transaction_expired = expired
     assert db_write_never_sent(failure) is never_sent
+
+
+@pytest.mark.parametrize("unavailable", [True, False])
+def test_optional_query_outage_does_not_authorize_replaying_a_write(unavailable: bool) -> None:
+    failure: Final = QueryFailure("query failed")
+    failure.unavailable = unavailable
+    failure.sqlstate = None if unavailable else "23505"
+    failure.requeue_safe = False
+    failure.transaction_expired = False
+    assert PrismaDBExceptionHandler.is_database_service_unavailable_error(failure) is unavailable
+    assert not db_write_never_sent(failure)

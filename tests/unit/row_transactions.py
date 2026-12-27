@@ -38,13 +38,15 @@ def _translate_failure() -> Iterator[None]:
             if isinstance(error, ForeignKeyViolationError)
             else "55P03"
             if PrismaDBExceptionHandler.is_lock_timeout_error(error)
+            else "57014"
+            if PrismaDBExceptionHandler.is_statement_timeout_error(error)
             else None
         )
         if not expired and state is None:
             raise
         failure: Final = transactions.QueryFailure(str(error))
         failure.transaction_expired = expired
-        failure.statement_timed_out = False
+        failure.statement_timed_out = state == "57014"
         failure.requeue_safe = expired or state in {"55P03", "57014"}
         failure.sqlstate = state
         failure.unavailable = expired
@@ -69,6 +71,15 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
             client.writer_db, max_wait=timedelta(seconds=2), timeout=timedelta(seconds=5)
         ) as snapshot:
             yield DirectClient(snapshot)
+        return
+    if options.get("mode") == "read" and "statement_timeout_ms" in options:
+        with _translate_failure():
+            async with client.read_db.tx(
+                max_wait=timedelta(milliseconds=options["max_wait_ms"]),
+                timeout=timedelta(milliseconds=options["timeout_ms"]),
+            ) as reader:
+                await reader.execute_raw(f"SET LOCAL statement_timeout = {options['statement_timeout_ms']}")
+                yield DirectClient(reader)
         return
     if options.get("timeout_ms") == 30000 and getattr_static(client.db, "batch_", None) is not None:
         batch: Final = client.db.batch_()
@@ -197,6 +208,63 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "cache_activity_groups": ("spend_log", "client", False),
+        "cache_activity_errors": ("spend_log", "client", False),
+        "cache_key_alias_options": ("spend_log", "client", False),
+        "cache_model_options": ("spend_log", "client", False),
+        "prompt_caching_requests": ("spend_log", "client", False),
+        "team_spend_by_user": ("spend_log", "client", False),
+        "alias_history": ("spend_log", "client", False),
+        "current_digest_details": ("key_lookup", "routed", False),
+        "deleted_digest_details": ("deleted_verification_token", "routed", False),
+        "owners_by_key": ("daily_user_spend", "client", False),
+        "captured_daily_totals": ("daily_user_spend", "routed", False),
+        "stored_billing_totals": ("provider_daily_billed_spend", "routed", False),
+        "team_keys_in_window": ("daily_team_spend", "client", False),
+        "user_keys_in_window": ("daily_user_spend", "client", False),
+        "global_reset_keys": ("key_lookup", "routed", False),
+        "global_reset_teams": ("team", "routed", False),
+        "global_activity": ("spend_log", "routed", False),
+        "activity_exceptions": ("error_logs", "routed", False),
+        "deployment_exceptions": ("error_logs", "routed", False),
+        "user_activity": ("spend_log", "routed", False),
+        "activity_by_model": ("spend_log", "routed", False),
+        "user_model_activity": ("spend_log", "routed", False),
+        "user_provider_spend": ("spend_log", "routed", False),
+        "global_provider_spend": ("spend_log", "routed", False),
+        "report_for_key": ("spend_log", "client", False),
+        "report_for_user": ("spend_log", "client", False),
+        "report_by_customer": ("spend_log", "client", False),
+        "report_by_key": ("spend_log", "client", False),
+        "key_model_breakdown": ("spend_log", "client", False),
+        "organization_model_breakdown": ("spend_log", "client", False),
+        "spend_by_team_alias": ("spend_log", "routed", False),
+        "tag_totals_in_window": ("spend_log", "routed", False),
+        "team_model_breakdown": ("spend_log", "client", False),
+        "user_model_breakdown": ("spend_log", "client", False),
+        "all_request_tags": ("spend_log", "routed", False),
+        "monthly_total": ("spend_log", "routed", False),
+        "end_user_totals": ("spend_log", "routed", False),
+        "monthly_user_key_spend": ("spend_log", "routed", False),
+        "monthly_user_spend": ("spend_log", "routed", False),
+        "top_user_keys": ("spend_log", "routed", False),
+        "monthly_keys": ("spend_log", "routed", False),
+        "top_monthly_keys": ("spend_log", "routed", False),
+        "monthly_logs": ("spend_log", "routed", False),
+        "monthly_key_logs": ("spend_log", "routed", False),
+        "top_monthly_models": ("spend_log", "routed", False),
+        "top_user_models": ("spend_log", "routed", False),
+        "daily_team_totals": ("spend_log", "routed", False),
+        "refresh_monthly_spend": ("spend_log", "routed", True),
+        "monthly_spend_view_kind": ("spend_log", "routed", False),
+        "lock_teams_for_global_reset": ("team", "client", False),
+        "lock_keys_for_global_reset": ("key_lookup", "client", False),
+        "all_end_users": ("spend_log", "routed", False),
+        "daily_tag_spend": ("spend_log", "routed", False),
+        "selected_tag_spend": ("spend_log", "routed", False),
+        "team_report": ("spend_log", "client", False),
+        "customer_team_report": ("spend_log", "client", False),
+        "disable_bitmap_scans": ("spend_log", "client", True),
         "lock_artifact": ("artifact", "client", False),
         "lock_threads": ("artifact_comment", "client", False),
         "lock_artifact_owner": ("user", "client", False),
@@ -630,6 +698,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         from tests.unit.proxy.artifacts.fakes import answer_artifact
 
         return await answer_artifact(getattr(_target(client, "routed", use_writer), table), name, args)
+    if name in ("reset_all_team_spend", "reset_all_key_spend"):
+        return await getattr(_target(client, "client", use_writer), table).update_many(data={"spend": 0.0}, where={})
     if raw := _STATEMENTS.get(name):
         domain, route, execute = raw
         return await _statement(_target(client, route, use_writer), domain, name, args, execute)

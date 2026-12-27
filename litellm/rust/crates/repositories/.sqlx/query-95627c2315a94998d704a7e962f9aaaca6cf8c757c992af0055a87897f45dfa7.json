@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT * FROM \"MonthlyGlobalSpendPerUserPerKey\"\nWHERE \"api_key\" = $1 AND \"user\" = $2\nORDER BY \"date\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "95627c2315a94998d704a7e962f9aaaca6cf8c757c992af0055a87897f45dfa7"
+}

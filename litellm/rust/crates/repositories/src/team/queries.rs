@@ -694,6 +694,38 @@ pub(super) async fn reset_spend_page(
     .rows_affected())
 }
 
+pub(super) async fn global_reset_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    after: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/global_reset_teams.sql", after, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn lock_teams_for_global_reset(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/team/queries/lock_teams_for_global_reset.sql")
+        .fetch_all(executor)
+        .await?;
+    Ok(())
+}
+
+pub(super) async fn reset_all_team_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/team/queries/reset_all_team_spend.sql")
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

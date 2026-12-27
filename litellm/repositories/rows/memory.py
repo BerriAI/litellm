@@ -27,7 +27,7 @@ class MemoryRowsRepository:
         self, viewer: str | None, agent: str | None, team: str | None, grants: str, configured: bool, key: str
     ) -> Mapping[str, object] | None:
         stored: Final = await self._repository.visible_fact((viewer, agent, team, grants, configured), key)
-        return next(iter(rust_database.raw_rows(stored)), None)
+        return next(iter(rust_database.raw_rows(stored, timestamp_columns=("updated_at",))), None)
 
     async def insert_fact(
         self,
@@ -95,7 +95,7 @@ class MemoryRowsRepository:
             (embedding, model, distances),
             (limit, offset),
         )
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("updated_at",))
 
     async def list_spaces(
         self, viewer: str | None, agent: str | None, team: str | None, grants: str, configured: bool

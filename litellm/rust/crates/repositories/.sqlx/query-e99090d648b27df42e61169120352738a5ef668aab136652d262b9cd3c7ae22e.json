@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH top_api_keys AS (\n    SELECT\n        api_key,\n        SUM(spend) as total_spend\n    FROM\n        \"LiteLLM_SpendLogs\"\n    WHERE\n        \"user\" = $1\n    GROUP BY\n        api_key\n    ORDER BY\n        total_spend DESC\n    LIMIT $2  -- Adjust this number to get more or fewer top keys\n)\nSELECT\n    t.api_key,\n    t.total_spend,\n    v.key_alias,\n    v.key_name\nFROM\n    top_api_keys t\nLEFT JOIN\n    \"LiteLLM_VerificationToken\" v ON t.api_key = v.token\nORDER BY\n    t.total_spend DESC\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e99090d648b27df42e61169120352738a5ef668aab136652d262b9cd3c7ae22e"
+}

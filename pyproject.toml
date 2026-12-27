@@ -375,6 +375,7 @@ include = [
     "litellm/proxy/common_utils/codex_bedrock_mantle_models_0.166.0.json",
     "litellm/proxy/common_utils/codex_bedrock_runtime_models_0.166.0.json",
     "litellm/proxy/schema.prisma",
+    "litellm/proxy/db/views/*.sql",
     { path = "model_prices_and_context_window.json", format = "sdist" },
 ]
 exclude = [
@@ -598,6 +599,7 @@ banned-module-level-imports = ["prisma"]
 "litellm.rust_bridge._rust.RustCustomerHierarchyRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustEndUserRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustUserRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
+"litellm.rust_bridge._rust.RustErrorLogsRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustArtifactCommentRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustDailyModelUsageRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."
 "litellm.rust_bridge._rust.RustOrganizationBudgetEmailRepository".msg = "Use a Python repository in litellm/repositories/; only it may reach a Rust repository."

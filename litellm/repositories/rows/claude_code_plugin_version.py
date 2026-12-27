@@ -37,13 +37,13 @@ class ClaudeCodePluginVersionRowsRepository:
 
     async def published_version(self, plugin_id: str, enabled: bool, version_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.published_version(plugin_id, enabled, version_id)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("published_at",))
 
     async def published_versions(
         self, plugin_id: str, enabled: bool, page_size: int, page_offset: int
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.published_versions(plugin_id, enabled, page_size, page_offset)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("published_at",))
 
     async def archive_version(
         self, version_id: str, plugin_id: str, enabled: bool, *, use_writer: bool = False

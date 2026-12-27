@@ -8,7 +8,8 @@ from pydantic import TypeAdapter
 
 from litellm.proxy._types import LiteLLMRoutes
 from litellm.proxy.auth.authorization import ReadScope, read_scope_bind_params
-from litellm.proxy.utils import query_raw_within_statement_timeout
+from litellm.proxy.utils import read_spend_rows
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -54,88 +55,6 @@ class CacheActivityResponse(LiteLLMBaseModel):
     error_breakdown: tuple[CacheActivityErrorBucket, ...]
 
 
-GROUPS_SQL: Final = """
-    SELECT
-        CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
-        (COUNT(*)
-            - SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)
-            - SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END))::int AS api_requests,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN 1 ELSE 0 END)::int AS cache_hits,
-        SUM(CASE WHEN sl."status" = 'failure' THEN 1 ELSE 0 END)::int AS failed_requests,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') = 'True' THEN sl."completion_tokens" ELSE 0 END)::int
-            AS cached_completion_tokens,
-        SUM(CASE WHEN COALESCE(sl."cache_hit", '') != 'True' THEN sl."completion_tokens" ELSE 0 END)::int
-            AS generated_completion_tokens
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND ($3::jsonb = '[]'::jsonb
-            OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
-        AND ($4::jsonb = '[]'::jsonb
-            OR sl."model" IN (SELECT jsonb_array_elements_text($4::jsonb)))
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))
-        AND ($6::boolean
-            OR sl."user" = $7
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
-    GROUP BY 1
-    ORDER BY (COUNT(*)) DESC
-"""
-
-ERROR_BREAKDOWN_SQL: Final = """
-    SELECT
-        CASE WHEN sl."call_type" = '' THEN 'Unknown' ELSE sl."call_type" END AS call_type,
-        COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_code', ''), 'Unknown') AS error_code,
-        COALESCE(NULLIF(sl."metadata"->'error_information'->>'error_class', ''), 'Unknown') AS error_class,
-        COUNT(*)::int AS count
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."status" = 'failure'
-        AND sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND ($3::jsonb = '[]'::jsonb
-            OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
-        AND ($4::jsonb = '[]'::jsonb
-            OR sl."model" IN (SELECT jsonb_array_elements_text($4::jsonb)))
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))
-        AND ($6::boolean
-            OR sl."user" = $7
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($8::jsonb)))
-    GROUP BY 1, 2, 3
-    ORDER BY (COUNT(*)) DESC
-"""
-
-KEY_ALIAS_OPTIONS_SQL: Final = """
-    SELECT DISTINCT COALESCE(vt."key_alias", 'Unnamed Key') AS key_alias
-    FROM "LiteLLM_SpendLogs" sl
-    LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($3::jsonb))
-        AND ($4::boolean
-            OR sl."user" = $5
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($6::jsonb)))
-    ORDER BY 1
-"""
-
-MODEL_OPTIONS_SQL: Final = """
-    SELECT DISTINCT sl."model" AS model
-    FROM "LiteLLM_SpendLogs" sl
-    WHERE
-        sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
-        AND sl."model" != ''
-        AND sl."call_type" NOT IN (SELECT jsonb_array_elements_text($3::jsonb))
-        AND ($4::boolean
-            OR sl."user" = $5
-            OR sl."team_id" IN (SELECT jsonb_array_elements_text($6::jsonb)))
-    ORDER BY 1
-"""
-
-
 class _KeyAliasRow(LiteLLMBaseModel):
     key_alias: str
 
@@ -176,44 +95,32 @@ async def get_cache_activity(
     models_json: Final = json.dumps(list(models))
     scope_params: Final = read_scope_bind_params(read_scope)
     group_rows, error_rows, key_alias_rows, model_rows = await asyncio.gather(
-        query_raw_within_statement_timeout(
+        read_spend_rows(
             prisma_client,
-            GROUPS_SQL,
-            start_date,
-            end_date,
-            key_aliases_json,
-            models_json,
-            INFO_ROUTES_JSON,
-            *scope_params,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).cache_activity_groups(
+                start_date, end_date, key_aliases_json, models_json, INFO_ROUTES_JSON, *scope_params
+            ),
             what="Cache activity",
         ),
-        query_raw_within_statement_timeout(
+        read_spend_rows(
             prisma_client,
-            ERROR_BREAKDOWN_SQL,
-            start_date,
-            end_date,
-            key_aliases_json,
-            models_json,
-            INFO_ROUTES_JSON,
-            *scope_params,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).cache_activity_errors(
+                start_date, end_date, key_aliases_json, models_json, INFO_ROUTES_JSON, *scope_params
+            ),
             what="Cache activity",
         ),
-        query_raw_within_statement_timeout(
+        read_spend_rows(
             prisma_client,
-            KEY_ALIAS_OPTIONS_SQL,
-            start_date,
-            end_date,
-            INFO_ROUTES_JSON,
-            *scope_params,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).cache_key_alias_options(
+                start_date, end_date, INFO_ROUTES_JSON, *scope_params
+            ),
             what="Cache activity",
         ),
-        query_raw_within_statement_timeout(
+        read_spend_rows(
             prisma_client,
-            MODEL_OPTIONS_SQL,
-            start_date,
-            end_date,
-            INFO_ROUTES_JSON,
-            *scope_params,
+            lambda tx: database_rows.SpendLogRowsRepository(tx).cache_model_options(
+                start_date, end_date, INFO_ROUTES_JSON, *scope_params
+            ),
             what="Cache activity",
         ),
     )

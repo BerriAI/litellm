@@ -469,6 +469,969 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn cache_activity_groups(
+        &self,
+        input: CacheActivityGroupsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cache_activity_groups(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn cache_activity_errors(
+        &self,
+        input: CacheActivityErrorsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cache_activity_errors(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn cache_key_alias_options(
+        &self,
+        input: CacheKeyAliasOptionsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cache_key_alias_options(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn cache_model_options(
+        &self,
+        input: CacheModelOptionsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::cache_model_options(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn prompt_caching_requests(
+        &self,
+        input: PromptCachingRequestsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::prompt_caching_requests(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn team_spend_by_user(
+        &self,
+        input: TeamSpendByUserParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::team_spend_by_user(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn alias_history(
+        &self,
+        digests: &[String],
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        probe_size: i64,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::alias_history(db, digests, start, end, probe_size).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn global_activity(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::global_activity(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_activity(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_activity(db, start, end, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn activity_by_model(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::activity_by_model(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_model_activity(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_model_activity(db, start, end, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_provider_spend(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_provider_spend(db, start, end, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn global_provider_spend(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::global_provider_spend(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn report_for_key(
+        &self,
+        input: ReportForKeyParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::report_for_key(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn report_for_user(
+        &self,
+        input: ReportForUserParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::report_for_user(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn report_by_customer(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        team_id: Option<&str>,
+        customer_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::report_by_customer(db, start, end, team_id, customer_id).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn report_by_key(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        team_id: Option<&str>,
+        customer_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::report_by_key(db, start, end, team_id, customer_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn key_model_breakdown(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        api_key: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::key_model_breakdown(db, start, end, api_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn organization_model_breakdown(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        organization_id: &str,
+        team_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::organization_model_breakdown(
+                            db,
+                            start,
+                            end,
+                            organization_id,
+                            team_ids,
+                        )
+                        .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn spend_by_team_alias(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::spend_by_team_alias(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn tag_totals_in_window(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::tag_totals_in_window(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn team_model_breakdown(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::team_model_breakdown(db, start, end, team_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_model_breakdown(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_model_breakdown(db, start, end, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn all_request_tags(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::all_request_tags(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_total(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_total(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn end_user_totals(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        api_key: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::end_user_totals(db, start, end, api_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_user_key_spend(
+        &self,
+        api_key: &str,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_user_key_spend(db, api_key, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_user_spend(
+        &self,
+        user_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_user_spend(db, user_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn top_user_keys(
+        &self,
+        user_id: Option<&str>,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::top_user_keys(db, user_id, take).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_keys(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_keys(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn top_monthly_keys(
+        &self,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::top_monthly_keys(db, take).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_logs(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_logs(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_key_logs(
+        &self,
+        api_key: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_key_logs(db, api_key).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn top_monthly_models(
+        &self,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::top_monthly_models(db, take).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn top_user_models(
+        &self,
+        user_id: Option<&str>,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::top_user_models(db, user_id, take).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn daily_team_totals(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::daily_team_totals(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn refresh_monthly_spend(&self) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::refresh_monthly_spend(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn monthly_spend_view_kind(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::monthly_spend_view_kind(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn all_end_users(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::all_end_users(db).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn daily_tag_spend(
+        &self,
+        start: &str,
+        end: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::daily_tag_spend(db, start, end).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn selected_tag_spend(
+        &self,
+        start: &str,
+        end: &str,
+        tags: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::selected_tag_spend(db, start, end, tags).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn team_report(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        team_id: Option<&str>,
+        customer_id: Option<&str>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::team_report(db, start, end, team_id, customer_id).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn customer_team_report(
+        &self,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        team_id: &str,
+        customer_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::customer_team_report(db, start, end, team_id, customer_id).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn disable_bitmap_scans(&self) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::disable_bitmap_scans(db).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -959,4 +1922,85 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct CacheActivityGroupsParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub aliases: &'a serde_json::value::RawValue,
+    pub models: &'a serde_json::value::RawValue,
+    pub excluded: &'a serde_json::value::RawValue,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a serde_json::value::RawValue,
+}
+
+#[derive(Clone, Copy)]
+pub struct CacheActivityErrorsParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub aliases: &'a serde_json::value::RawValue,
+    pub models: &'a serde_json::value::RawValue,
+    pub excluded: &'a serde_json::value::RawValue,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a serde_json::value::RawValue,
+}
+
+#[derive(Clone, Copy)]
+pub struct CacheKeyAliasOptionsParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub excluded: &'a serde_json::value::RawValue,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a serde_json::value::RawValue,
+}
+
+#[derive(Clone, Copy)]
+pub struct CacheModelOptionsParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub excluded: &'a serde_json::value::RawValue,
+    pub unrestricted: bool,
+    pub owner: Option<&'a str>,
+    pub teams: &'a serde_json::value::RawValue,
+}
+
+#[derive(Clone, Copy)]
+pub struct PromptCachingRequestsParams<'a> {
+    pub start: &'a str,
+    pub end: &'a str,
+    pub take: i32,
+    pub cursor_time: Option<&'a str>,
+    pub cursor_id: Option<&'a str>,
+    pub selection: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct TeamSpendByUserParams<'a> {
+    pub start: &'a str,
+    pub end: &'a str,
+    pub teams: &'a [String],
+    pub owner: Option<&'a str>,
+    pub key_scope: Option<&'a [String]>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReportForKeyParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub api_key: &'a str,
+    pub team_id: Option<&'a str>,
+    pub customer_id: Option<&'a str>,
+}
+
+#[derive(Clone, Copy)]
+pub struct ReportForUserParams<'a> {
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub user_id: &'a str,
+    pub team_id: Option<&'a str>,
+    pub customer_id: Option<&'a str>,
 }

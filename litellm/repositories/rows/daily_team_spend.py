@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
@@ -27,3 +27,11 @@ class DailyTeamSpendRowsRepository:
 
     async def upsert_daily_team_wide(self, rows: str) -> int:
         return await self._repository.upsert_daily_team_wide(rows)
+
+    async def team_keys_in_window(
+        self, teams: Sequence[str], first: str, last: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_keys_in_window(
+            list(teams), first, last, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

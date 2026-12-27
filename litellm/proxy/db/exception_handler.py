@@ -234,6 +234,8 @@ class PrismaDBExceptionHandler:
         ``RecordNotFoundError``, etc.) are excluded — the DB IS reachable and
         the request itself is what failed.
         """
+        if isinstance(e, RustDatabaseFailure):
+            return e.unavailable
         if isinstance(e, DB_CONNECTION_ERROR_TYPES):
             return True
         if isinstance(e, ProxyException) and e.type == ProxyErrorTypes.no_db_connection:

@@ -7301,6 +7301,33 @@ _SPEND_LOG_READ_STATEMENT_TIMEOUT: Final = timedelta(seconds=SPEND_LOG_READ_STAT
 _STATEMENT_TIMEOUT_TRANSACTION_GRACE: Final = timedelta(seconds=5)
 
 
+async def read_spend_rows(
+    prisma_client: object,
+    read: Callable[[database_transactions.QueryTransaction], Awaitable[Sequence[Mapping[str, object]]]],
+    *,
+    what: str = "Spend logs",
+    hint: str = "Pick a shorter date range",
+    timeout: timedelta = _SPEND_LOG_READ_STATEMENT_TIMEOUT,
+) -> Sequence[Mapping[str, object]]:
+    milliseconds: Final = int(timeout / timedelta(milliseconds=1))
+    try:
+        async with database_transactions.transaction(
+            prisma_client,
+            mode="read",
+            max_wait_ms=milliseconds,
+            timeout_ms=milliseconds + int(_STATEMENT_TIMEOUT_TRANSACTION_GRACE / timedelta(milliseconds=1)),
+            statement_timeout_ms=milliseconds,
+        ) as tx:
+            return await read(tx)
+    except (database_transactions.QueryFailure, httpx.ReadTimeout) as error:
+        if not (PrismaDBExceptionHandler.is_statement_timeout_error(error) or isinstance(error, httpx.ReadTimeout)):
+            raise
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail={"error": f"{what} took longer than {int(timeout.total_seconds())}s. {hint}"},
+        ) from error
+
+
 class _ReadTransactionClient(Protocol):
     @property
     def read_db(self) -> PrismaWrapper: ...

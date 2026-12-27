@@ -58,7 +58,7 @@ class BudgetWindowSpendRowsRepository:
             (rust_database.utc(window_start), opening_spend, increment),
             rust_database.utc(written_at),
         )
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("window_start",))
 
     async def write_window(
         self,

@@ -6,6 +6,7 @@ tests/unit/proxy/analytics_endpoints/test_analytics_endpoints.py.
 """
 
 import json
+import os
 import uuid
 from collections.abc import AsyncIterator
 from datetime import datetime
@@ -13,16 +14,10 @@ from typing import Final
 
 import pytest
 import pytest_asyncio
-from prisma import Prisma
-
-from litellm.proxy.analytics_endpoints.cache_activity import (
-    ERROR_BREAKDOWN_SQL,
-    GROUPS_SQL,
-    INFO_ROUTES_JSON,
-    KEY_ALIAS_OPTIONS_SQL,
-    MODEL_OPTIONS_SQL,
-)
-from tests.integration._support.prisma_clients import connected_prisma
+from litellm.proxy.analytics_endpoints.cache_activity import INFO_ROUTES_JSON
+from litellm.proxy.utils import PrismaClient
+from litellm.repositories.rows import SpendLogRowsRepository
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -46,8 +41,8 @@ NO_GRANTS: Final = (False, None, "[]")
 
 
 @pytest_asyncio.fixture(scope="module", loop_scope="session")
-async def db() -> AsyncIterator[Prisma]:
-    async with connected_prisma() as client:
+async def db() -> AsyncIterator[PrismaClient]:
+    async with connected_proxy_database(os.environ["DATABASE_URL"]) as client:
         yield client
 
 
@@ -62,7 +57,7 @@ async def _spend_log(
     team_id: str = "",
 ) -> None:
     metadata: Final = {"error_information": {"error_code": error_code, "error_class": "ProxyException"}}
-    await db.execute_raw(
+    await db.writer_db.execute_raw(
         'INSERT INTO "LiteLLM_SpendLogs" ("request_id", "call_type", "api_key", "startTime", "endTime", "model", '
         '"status", "metadata", "user", "team_id") '
         "VALUES ($1, $2, $3, $4::timestamp, $4::timestamp, $5, $6, $7::jsonb, $8, $9)",
@@ -85,7 +80,7 @@ async def seeded(db):
         (INFO_ONLY_KEY, INFO_ONLY_ALIAS),
         (OUTSIDER_KEY, OUTSIDER_ALIAS),
     ):
-        await db.execute_raw(
+        await db.writer_db.execute_raw(
             'INSERT INTO "LiteLLM_VerificationToken" ("token", "key_alias") VALUES ($1, $2)', token, alias
         )
     await _spend_log(db, INFERENCE_KEY, "acompletion", "success", model=INFERENCE_MODEL, user=OWNER)
@@ -99,12 +94,14 @@ async def seeded(db):
     await _spend_log(db, OUTSIDER_KEY, "acompletion", "success", model=INFERENCE_MODEL, user=OUTSIDER)
     yield
     keys: Final = [INFERENCE_KEY, INFO_ONLY_KEY, OUTSIDER_KEY]
-    await db.execute_raw('DELETE FROM "LiteLLM_SpendLogs" WHERE "api_key" = ANY($1::text[])', keys)
-    await db.execute_raw('DELETE FROM "LiteLLM_VerificationToken" WHERE "token" = ANY($1::text[])', keys)
+    await db.writer_db.execute_raw('DELETE FROM "LiteLLM_SpendLogs" WHERE "api_key" = ANY($1::text[])', keys)
+    await db.writer_db.execute_raw('DELETE FROM "LiteLLM_VerificationToken" WHERE "token" = ANY($1::text[])', keys)
 
 
 async def _groups(db, key_aliases: list[str], scope: tuple = GRANT_ALL) -> dict[str, dict]:
-    rows: Final = await db.query_raw(GROUPS_SQL, DAY, DAY, json.dumps(key_aliases), NO_FILTER, INFO_ROUTES_JSON, *scope)
+    rows: Final = await SpendLogRowsRepository(db).cache_activity_groups(
+        DAY, DAY, json.dumps(key_aliases), NO_FILTER, INFO_ROUTES_JSON, *scope
+    )
     return {row["call_type"]: row for row in rows}
 
 
@@ -120,8 +117,7 @@ async def test_key_with_only_info_route_traffic_has_no_groups(db):
 
 
 async def test_error_breakdown_drops_info_routes(db):
-    rows: Final = await db.query_raw(
-        ERROR_BREAKDOWN_SQL,
+    rows: Final = await SpendLogRowsRepository(db).cache_activity_errors(
         DAY,
         DAY,
         json.dumps([INFERENCE_ALIAS, INFO_ONLY_ALIAS]),
@@ -136,8 +132,10 @@ async def test_error_breakdown_drops_info_routes(db):
 
 
 async def test_filter_options_only_offer_values_that_return_analytics(db):
-    key_alias_rows: Final = await db.query_raw(KEY_ALIAS_OPTIONS_SQL, DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL)
-    model_rows: Final = await db.query_raw(MODEL_OPTIONS_SQL, DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL)
+    key_alias_rows: Final = await SpendLogRowsRepository(db).cache_key_alias_options(
+        DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL
+    )
+    model_rows: Final = await SpendLogRowsRepository(db).cache_model_options(DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL)
     key_aliases: Final = {row["key_alias"] for row in key_alias_rows}
     models: Final = {row["model"] for row in model_rows}
     assert INFERENCE_ALIAS in key_aliases and INFO_ONLY_ALIAS not in key_aliases
@@ -162,8 +160,7 @@ async def test_scope_without_grants_returns_nothing(db):
 
 
 async def test_scoped_error_breakdown_excludes_other_users_failures(db):
-    rows: Final = await db.query_raw(
-        ERROR_BREAKDOWN_SQL,
+    rows: Final = await SpendLogRowsRepository(db).cache_activity_errors(
         DAY,
         DAY,
         json.dumps([INFERENCE_ALIAS, INFO_ONLY_ALIAS]),
@@ -175,11 +172,15 @@ async def test_scoped_error_breakdown_excludes_other_users_failures(db):
 
 
 async def test_scoped_filter_options_hide_other_users_key_aliases(db):
-    unscoped_rows: Final = await db.query_raw(KEY_ALIAS_OPTIONS_SQL, DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL)
+    unscoped_rows: Final = await SpendLogRowsRepository(db).cache_key_alias_options(
+        DAY, DAY, INFO_ROUTES_JSON, *GRANT_ALL
+    )
     assert OUTSIDER_ALIAS in {row["key_alias"] for row in unscoped_rows}, (
         "seed must make the outsider visible to admins"
     )
 
-    scoped_rows: Final = await db.query_raw(KEY_ALIAS_OPTIONS_SQL, DAY, DAY, INFO_ROUTES_JSON, *_owner_scope([]))
+    scoped_rows: Final = await SpendLogRowsRepository(db).cache_key_alias_options(
+        DAY, DAY, INFO_ROUTES_JSON, *_owner_scope([])
+    )
     scoped_aliases: Final = {row["key_alias"] for row in scoped_rows}
     assert INFERENCE_ALIAS in scoped_aliases and OUTSIDER_ALIAS not in scoped_aliases

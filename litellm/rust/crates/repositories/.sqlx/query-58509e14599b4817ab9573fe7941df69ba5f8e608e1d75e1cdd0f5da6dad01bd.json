@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT 1 AS locked FROM \"LiteLLM_VerificationToken\" WHERE TRUE ORDER BY token COLLATE \"C\" FOR UPDATE\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "locked",
+        "type_info": "Int4",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "58509e14599b4817ab9573fe7941df69ba5f8e608e1d75e1cdd0f5da6dad01bd"
+}

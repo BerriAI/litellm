@@ -10413,6 +10413,7 @@ def _queued_spend_row(agent_id: object) -> Mapping[str, object]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("row_stores")
 @pytest.mark.parametrize(
     "agent_id, written_agent_id",
     [

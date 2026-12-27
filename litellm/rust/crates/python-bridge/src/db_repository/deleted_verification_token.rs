@@ -79,4 +79,24 @@ impl RustDeletedVerificationTokenRepository {
             })?,
         )
     }
+    #[pyo3(signature = (digests, *, use_writer=false))]
+    fn deleted_digest_details<'py>(
+        &self,
+        py: Python<'py>,
+        digests: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .deleted_digest_details(&digests, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

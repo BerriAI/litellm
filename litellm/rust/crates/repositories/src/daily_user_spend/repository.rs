@@ -47,6 +47,72 @@ impl DailyUserSpendRepository {
             })
             .await
     }
+    pub async fn owners_by_key(
+        &self,
+        keys: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::owners_by_key(db, keys).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn captured_daily_totals(
+        &self,
+        start: &str,
+        end: &str,
+        providers: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::captured_daily_totals(db, start, end, providers).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_keys_in_window(
+        &self,
+        user_id: &str,
+        first: &str,
+        last: &str,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_keys_in_window(db, user_id, first, last, take).await,
+                )
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    model,\n    SUM(spend) as total_spend,\n    SUM(total_tokens) as total_tokens\nFROM\n    \"LiteLLM_SpendLogs\"\nWHERE\n    \"user\" = $1\nGROUP BY\n    model\nORDER BY\n    total_spend DESC\nLIMIT $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e1047a998caabf2b7ca470e37d34af7f7eeb7900cc54cd177752086000234ea1"
+}

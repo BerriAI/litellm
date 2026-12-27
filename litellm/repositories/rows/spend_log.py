@@ -124,3 +124,445 @@ class SpendLogRowsRepository:
 
     async def take_over_zero_cost_log(self, request_id: str, call_type: str, changes: Mapping[str, object]) -> int:
         return await self._repository.take_over_zero_cost_log(request_id, call_type, encode_cost_update(changes))
+
+    async def cache_activity_groups(
+        self,
+        start: datetime,
+        end: datetime,
+        aliases: str,
+        models: str,
+        excluded: str,
+        unrestricted: bool,
+        owner: str | None,
+        teams: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.cache_activity_groups(
+            (rust_database.utc(start), rust_database.utc(end)),
+            (aliases, models, excluded),
+            (unrestricted, owner, teams),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def cache_activity_errors(
+        self,
+        start: datetime,
+        end: datetime,
+        aliases: str,
+        models: str,
+        excluded: str,
+        unrestricted: bool,
+        owner: str | None,
+        teams: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.cache_activity_errors(
+            (rust_database.utc(start), rust_database.utc(end)),
+            (aliases, models, excluded),
+            (unrestricted, owner, teams),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def cache_key_alias_options(
+        self,
+        start: datetime,
+        end: datetime,
+        excluded: str,
+        unrestricted: bool,
+        owner: str | None,
+        teams: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.cache_key_alias_options(
+            (rust_database.utc(start), rust_database.utc(end)),
+            excluded,
+            (unrestricted, owner, teams),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def cache_model_options(
+        self,
+        start: datetime,
+        end: datetime,
+        excluded: str,
+        unrestricted: bool,
+        owner: str | None,
+        teams: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.cache_model_options(
+            (rust_database.utc(start), rust_database.utc(end)),
+            excluded,
+            (unrestricted, owner, teams),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def prompt_caching_requests(
+        self,
+        start: str,
+        end: str,
+        take: int,
+        cursor_time: str | None,
+        cursor_id: str | None,
+        selection: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.prompt_caching_requests(
+            (start, end),
+            take,
+            (cursor_time, cursor_id),
+            selection,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend"), timestamp_columns=("start_time", "end_time"))
+
+    async def team_spend_by_user(
+        self,
+        start: str,
+        end: str,
+        teams: Sequence[str],
+        owner: str | None,
+        key_scope: Sequence[str] | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_spend_by_user(
+            (start, end),
+            list(teams),
+            owner,
+            list(key_scope) if key_scope is not None else None,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def alias_history(
+        self, digests: Sequence[str], start: datetime, end: datetime, probe_size: int
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.alias_history(
+            list(digests), rust_database.utc(start), rust_database.utc(end), probe_size
+        )
+        return rust_database.raw_rows(stored)
+
+    async def global_activity(
+        self, start: datetime, end: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.global_activity(
+            rust_database.utc(start), rust_database.utc(end), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("date",))
+
+    async def user_activity(
+        self, start: datetime, end: datetime, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_activity(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            user_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("date",))
+
+    async def activity_by_model(
+        self, start: datetime, end: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.activity_by_model(
+            rust_database.utc(start), rust_database.utc(end), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("date",))
+
+    async def user_model_activity(
+        self, start: datetime, end: datetime, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_model_activity(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            user_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("date",))
+
+    async def user_provider_spend(
+        self, start: datetime, end: datetime, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_provider_spend(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            user_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def global_provider_spend(
+        self, start: datetime, end: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.global_provider_spend(
+            rust_database.utc(start), rust_database.utc(end), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def report_for_key(
+        self,
+        start: datetime,
+        end: datetime,
+        api_key: str,
+        team_id: str | None,
+        customer_id: str | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.report_for_key(
+            (rust_database.utc(start), rust_database.utc(end)),
+            api_key,
+            (team_id, customer_id),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def report_for_user(
+        self,
+        start: datetime,
+        end: datetime,
+        user_id: str,
+        team_id: str | None,
+        customer_id: str | None,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.report_for_user(
+            (rust_database.utc(start), rust_database.utc(end)),
+            user_id,
+            (team_id, customer_id),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def report_by_customer(
+        self, start: datetime, end: datetime, team_id: str | None, customer_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.report_by_customer(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            team_id,
+            customer_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("group_by_day",))
+
+    async def report_by_key(
+        self, start: datetime, end: datetime, team_id: str | None, customer_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.report_by_key(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            team_id,
+            customer_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def key_model_breakdown(
+        self, start: datetime, end: datetime, api_key: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_model_breakdown(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            api_key,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def organization_model_breakdown(
+        self, start: datetime, end: datetime, organization_id: str, team_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.organization_model_breakdown(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            organization_id,
+            list(team_ids),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def spend_by_team_alias(
+        self, start: datetime, end: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.spend_by_team_alias(
+            rust_database.utc(start), rust_database.utc(end), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def tag_totals_in_window(
+        self, start: datetime, end: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.tag_totals_in_window(
+            rust_database.utc(start), rust_database.utc(end), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def team_model_breakdown(
+        self, start: datetime, end: datetime, team_id: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_model_breakdown(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            team_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def user_model_breakdown(
+        self, start: datetime, end: datetime, user_id: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_model_breakdown(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            user_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_cost", "total_input_tokens", "total_output_tokens"))
+
+    async def all_request_tags(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.all_request_tags(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored)
+
+    async def monthly_total(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_total(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def end_user_totals(
+        self, start: datetime, end: datetime, api_key: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.end_user_totals(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            api_key,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def monthly_user_key_spend(
+        self, api_key: str, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_user_key_spend(
+            api_key, user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def monthly_user_spend(
+        self, user_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_user_spend(
+            user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def top_user_keys(
+        self, user_id: str | None, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.top_user_keys(
+            user_id, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def monthly_keys(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_keys(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def top_monthly_keys(self, take: int, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.top_monthly_keys(
+            take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def monthly_logs(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_logs(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def monthly_key_logs(self, api_key: str, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_key_logs(
+            api_key, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def top_monthly_models(self, take: int, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.top_monthly_models(
+            take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def top_user_models(
+        self, user_id: str | None, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.top_user_models(
+            user_id, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def daily_team_totals(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.daily_team_totals(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def refresh_monthly_spend(self) -> int:
+        return await self._repository.refresh_monthly_spend()
+
+    async def monthly_spend_view_kind(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.monthly_spend_view_kind(
+            use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def all_end_users(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.all_end_users(use_writer=rust_database.read_from_writer(use_writer))
+        return rust_database.raw_rows(stored)
+
+    async def daily_tag_spend(
+        self, start: str, end: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.daily_tag_spend(
+            start, end, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("total_spend",))
+
+    async def selected_tag_spend(
+        self, start: str, end: str, tags: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.selected_tag_spend(
+            start, end, list(tags), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("log_count", "total_spend"))
+
+    async def team_report(
+        self, start: datetime, end: datetime, team_id: str | None, customer_id: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_report(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            team_id,
+            customer_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("group_by_day",))
+
+    async def customer_team_report(
+        self, start: datetime, end: datetime, team_id: str, customer_id: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.customer_team_report(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            team_id,
+            customer_id,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored, timestamp_columns=("group_by_day",))
+
+    async def disable_bitmap_scans(self) -> int:
+        return await self._repository.disable_bitmap_scans()

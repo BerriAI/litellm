@@ -33,3 +33,48 @@ pub(super) async fn keys_using_model(
     .fetch_all(executor)
     .await?)
 }
+
+pub(super) async fn owners_by_key(
+    executor: impl sqlx::PgExecutor<'_>,
+    keys: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/daily_user_spend/queries/owners_by_key.sql", keys)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn captured_daily_totals(
+    executor: impl sqlx::PgExecutor<'_>,
+    start: &str,
+    end: &str,
+    providers: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/captured_daily_totals.sql",
+        start,
+        end,
+        providers
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn user_keys_in_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    first: &str,
+    last: &str,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/daily_user_spend/queries/user_keys_in_window.sql",
+        user_id,
+        first,
+        last,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}

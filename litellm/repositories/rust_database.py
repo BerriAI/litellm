@@ -97,8 +97,31 @@ def connected_repository(kind: Callable[[RustDatabase], RepositoryT], client: ob
 _RAW_ROW: Final = TypeAdapter(dict[str, JsonValue])
 
 
-def raw_rows(stored: Sequence[str]) -> Sequence[Mapping[str, object]]:
-    return tuple(_RAW_ROW.validate_json(row) for row in stored)
+def _raw_timestamp(value: str) -> str:
+    if value.endswith(".000000+00:00"):
+        return value[:-13] + "+00:00"
+    if value.endswith("000+00:00"):
+        return value[:-9] + "+00:00"
+    return value
+
+
+def raw_rows(
+    stored: Sequence[str], *, float_columns: tuple[str, ...] = (), timestamp_columns: tuple[str, ...] = ()
+) -> Sequence[Mapping[str, object]]:
+    def as_column(key: str, value: JsonValue) -> JsonValue:
+        if key in float_columns and isinstance(value, int):
+            return float(value)
+        if key in timestamp_columns and isinstance(value, str):
+            return _raw_timestamp(value)
+        return value
+
+    def as_row(payload: str) -> Mapping[str, object]:
+        decoded: Final = _RAW_ROW.validate_json(payload)
+        if not float_columns and not timestamp_columns:
+            return decoded
+        return {key: as_column(key, value) for key, value in decoded.items()}
+
+    return tuple(as_row(row) for row in stored)
 
 
 def decode(model_class: type[ModelT], payload: str | None) -> ModelT | None:

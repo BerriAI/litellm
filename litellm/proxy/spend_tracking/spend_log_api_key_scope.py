@@ -8,31 +8,12 @@ from typing import Final
 
 from pydantic import ConfigDict, TypeAdapter
 
-from litellm.proxy.utils import PrismaClient, query_raw_within_statement_timeout
+from litellm.proxy.utils import PrismaClient, read_spend_rows
+from litellm.repositories import rows as database_rows
 from litellm.types.llms.base import LiteLLMBaseModel
 
 SPEND_LOG_API_KEY_SCOPE_MAX_KEYS: Final = 5000
 _WHAT: Final = "Spend log key lookup"
-
-_USER_API_KEYS_SQL: Final = """
-SELECT DISTINCT api_key FROM (
-    SELECT api_key FROM "LiteLLM_DailyUserSpend"
-    WHERE user_id = $1 AND date >= $2 AND date <= $3
-    UNION ALL
-    SELECT token AS api_key FROM "LiteLLM_VerificationToken" WHERE user_id = $1
-) owned
-LIMIT $4
-"""
-
-_TEAM_API_KEYS_SQL: Final = """
-SELECT DISTINCT api_key FROM (
-    SELECT api_key FROM "LiteLLM_DailyTeamSpend"
-    WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3
-    UNION ALL
-    SELECT token AS api_key FROM "LiteLLM_VerificationToken" WHERE team_id = ANY($1::text[])
-) owned
-LIMIT $4
-"""
 
 
 class _ApiKeyRow(LiteLLMBaseModel):
@@ -62,8 +43,12 @@ async def spend_log_api_keys_for_user(
     """The api_keys that can carry this user's spend logs in the window, or None when there are too many to help."""
     first, last = _daily_dates_around(start, end)
     return _narrowing_keys(
-        await query_raw_within_statement_timeout(
-            prisma_client, _USER_API_KEYS_SQL, user_id, first, last, SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1, what=_WHAT
+        await read_spend_rows(
+            prisma_client,
+            lambda tx: database_rows.DailyUserSpendRowsRepository(tx).user_keys_in_window(
+                user_id, first, last, SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1
+            ),
+            what=_WHAT,
         )
     )
 
@@ -73,13 +58,11 @@ async def spend_log_api_keys_for_teams(
 ) -> tuple[str, ...] | None:
     first, last = _daily_dates_around(start, end)
     return _narrowing_keys(
-        await query_raw_within_statement_timeout(
+        await read_spend_rows(
             prisma_client,
-            _TEAM_API_KEYS_SQL,
-            list(team_ids),
-            first,
-            last,
-            SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1,
+            lambda tx: database_rows.DailyTeamSpendRowsRepository(tx).team_keys_in_window(
+                list(team_ids), first, last, SPEND_LOG_API_KEY_SCOPE_MAX_KEYS + 1
+            ),
             what=_WHAT,
         )
     )

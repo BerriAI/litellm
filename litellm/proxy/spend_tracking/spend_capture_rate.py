@@ -71,19 +71,6 @@ ANTHROPIC_BILLED_LITELLM_PROVIDERS: Final = ("anthropic", "anthropic_text")
 
 CaptureRatePublisher: TypeAlias = Callable[[SpendCaptureProvider, float | None], None]
 
-_CAPTURED_SPEND_BY_DAY_SQL: Final = """
-    SELECT date, COALESCE(SUM(spend), 0)::float AS spend
-    FROM "LiteLLM_DailyUserSpend"
-    WHERE date >= $1 AND date <= $2 AND custom_llm_provider = ANY($3::text[])
-    GROUP BY date
-"""
-
-_STORED_BILL_BY_DAY_SQL: Final = """
-    SELECT date, billed_spend AS spend
-    FROM "LiteLLM_ProviderDailyBilledSpend"
-    WHERE provider = $1 AND date >= $2 AND date <= $3 AND scope = $4
-"""
-
 
 @dataclass(frozen=True, slots=True)
 class ProviderBillingCredentialMissing:
@@ -119,14 +106,8 @@ async def captured_spend_by_day(
     end_date: date,
 ) -> Mapping[str, float]:
     """LiteLLM's tracked spend per UTC day (ISO date) for the given ``custom_llm_provider`` values."""
-    from litellm.proxy.utils import query_raw_rows
-
-    rows: Final = await query_raw_rows(
-        prisma_client.db,
-        _CAPTURED_SPEND_BY_DAY_SQL,
-        start_date.isoformat(),
-        end_date.isoformat(),
-        tuple(litellm_providers),
+    rows: Final = await database_rows.DailyUserSpendRowsRepository(prisma_client).captured_daily_totals(
+        start_date.isoformat(), end_date.isoformat(), tuple(litellm_providers)
     )
     return MappingProxyType({row.date: row.spend for row in _CAPTURED_SPEND_ROWS.validate_python(rows)})
 
@@ -135,10 +116,8 @@ async def stored_bill_by_day(
     prisma_client: "PrismaClient", *, provider: SpendCaptureProvider, start_date: date, end_date: date, scope: str
 ) -> Mapping[str, float]:
     """The provider's bill per UTC day (ISO date) for the days the scheduled check stored under ``scope``."""
-    from litellm.proxy.utils import query_raw_rows
-
-    rows: Final = await query_raw_rows(
-        prisma_client.db, _STORED_BILL_BY_DAY_SQL, provider, start_date.isoformat(), end_date.isoformat(), scope
+    rows: Final = await database_rows.ProviderDailyBilledSpendRowsRepository(prisma_client).stored_billing_totals(
+        provider, start_date.isoformat(), end_date.isoformat(), scope
     )
     return MappingProxyType({row.date: row.spend for row in _CAPTURED_SPEND_ROWS.validate_python(rows)})
 

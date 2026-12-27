@@ -1097,4 +1097,72 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (digests, *, use_writer=false))]
+    fn current_digest_details<'py>(
+        &self,
+        py: Python<'py>,
+        digests: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .current_digest_details(&digests, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (after, take, *, use_writer=false))]
+    fn global_reset_keys<'py>(
+        &self,
+        py: Python<'py>,
+        after: String,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .global_reset_keys(&after, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_keys_for_global_reset<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .lock_keys_for_global_reset()
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn reset_all_key_spend<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.reset_all_key_spend().await.map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

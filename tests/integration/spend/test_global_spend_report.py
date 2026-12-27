@@ -27,6 +27,7 @@ def _team_entries(report: JsonValue, day: str, team_names: frozenset[str]) -> di
         object_value(row) for row in report if string_value(object_value(row)["group_by_day"]).startswith(day)
     ]
     assert len(days) == 1, report
+    assert days[0]["group_by_day"] == f"{day}T00:00:00+00:00"
     teams: Final = days[0]["teams"]
     assert isinstance(teams, list)
     return {

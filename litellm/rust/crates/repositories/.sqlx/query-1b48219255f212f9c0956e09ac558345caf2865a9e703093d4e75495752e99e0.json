@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT api_key, MIN(user_id) AS first_owner, MAX(user_id) AS last_owner\nFROM \"LiteLLM_DailyUserSpend\"\nWHERE api_key = ANY($1::text[]) AND user_id IS NOT NULL AND user_id <> ''\nGROUP BY api_key\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1b48219255f212f9c0956e09ac558345caf2865a9e703093d4e75495752e99e0"
+}

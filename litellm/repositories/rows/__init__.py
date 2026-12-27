@@ -70,6 +70,7 @@ from .deprecated_verification_token import (
     DeprecatedVerificationTokenRowsRepository as DeprecatedVerificationTokenRowsRepository,
 )
 from .end_user import EndUserRowsRepository as EndUserRowsRepository
+from .error_logs import ErrorLogsRowsRepository as ErrorLogsRowsRepository
 from .guardrail import GuardrailRowsRepository as GuardrailRowsRepository
 from .health_check import HealthCheckRowsRepository as HealthCheckRowsRepository
 from .invitation_link import InvitationLinkRowsRepository as InvitationLinkRowsRepository

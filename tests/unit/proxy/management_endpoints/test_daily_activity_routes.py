@@ -59,6 +59,8 @@ from litellm.types.repositories.daily_activity import (
 )
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @dataclass(frozen=True, slots=True)
 class _Activity:

@@ -11,7 +11,7 @@ class OrganizationBudgetEmailRowsRepository:
 
     async def charged_organizations(self, organization_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.charged_organizations(list(organization_ids))
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))
 
     async def clear_pending_recipient(
         self, organization_id: str, period: str, percentage: str, attempt: int, digest: str
@@ -31,4 +31,4 @@ class OrganizationBudgetEmailRowsRepository:
 
     async def reserve_crossings(self) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.reserve_crossings()
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at", "next_attempt_at"))

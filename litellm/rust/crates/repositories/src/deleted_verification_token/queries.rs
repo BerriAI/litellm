@@ -34,6 +34,18 @@ pub(super) async fn records_by_token_in(
     .await?)
 }
 
+pub(super) async fn deleted_digest_details(
+    executor: impl sqlx::PgExecutor<'_>,
+    digests: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_verification_token/queries/deleted_digest_details.sql",
+        digests
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

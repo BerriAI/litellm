@@ -69,4 +69,24 @@ impl DeletedVerificationTokenRepository {
             })
             .await
     }
+    pub async fn deleted_digest_details(
+        &self,
+        digests: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::deleted_digest_details(db, digests).await,
+                )
+            })
+            .await
+    }
 }

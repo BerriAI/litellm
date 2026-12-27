@@ -70,4 +70,27 @@ impl DailyTeamSpendRepository {
             })
             .await
     }
+    pub async fn team_keys_in_window(
+        &self,
+        teams: &[String],
+        first: &str,
+        last: &str,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::team_keys_in_window(db, teams, first, last, take).await,
+                )
+            })
+            .await
+    }
 }

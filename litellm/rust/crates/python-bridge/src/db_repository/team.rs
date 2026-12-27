@@ -887,4 +887,51 @@ impl RustTeamRepository {
             })?,
         )
     }
+    #[pyo3(signature = (after, take, *, use_writer=false))]
+    fn global_reset_teams<'py>(
+        &self,
+        py: Python<'py>,
+        after: String,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .global_reset_teams(&after, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn lock_teams_for_global_reset<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .lock_teams_for_global_reset()
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn reset_all_team_spend<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository.reset_all_team_spend().await.map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

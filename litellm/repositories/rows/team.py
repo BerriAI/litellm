@@ -243,7 +243,7 @@ class TeamRowsRepository:
 
     async def lock_for_agent_grant(self, team_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_for_agent_grant(team_id)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("created_at",))
 
     async def link_agent_grant(self, permission_id: str, team_id: str) -> int:
         return await self._repository.link_agent_grant(permission_id, team_id)
@@ -275,3 +275,17 @@ class TeamRowsRepository:
 
     async def reset_spend_page(self, rows: str) -> int:
         return await self._repository.reset_spend_page(rows)
+
+    async def global_reset_teams(
+        self, after: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.global_reset_teams(
+            after, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def lock_teams_for_global_reset(self) -> None:
+        await self._repository.lock_teams_for_global_reset()
+
+    async def reset_all_team_spend(self) -> int:
+        return await self._repository.reset_all_team_spend()

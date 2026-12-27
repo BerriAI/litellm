@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SET LOCAL enable_bitmapscan = off\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "3cfabe8e2656ac696ea81c68e7a31dedeb9a1f17e83635c1cc9507e63acf24a8"
+}

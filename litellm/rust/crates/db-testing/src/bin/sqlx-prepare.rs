@@ -10,6 +10,7 @@ use sqlx::Executor;
 async fn main() -> Result<ExitCode, Error> {
     let postgres = MigratedPostgres::start().await?;
     add_legacy_team_spend_key(&postgres).await?;
+    add_spend_views(&postgres).await?;
     let status = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned()))
         .args(["sqlx", "prepare"])
         .args(env::args().skip(1))
@@ -39,5 +40,19 @@ async fn add_legacy_team_spend_key(postgres: &MigratedPostgres) -> Result<(), Er
                    mcp_namespaced_tool_name, endpoint, user_id, ai_tool)"#,
         )
         .await?;
+    Ok(())
+}
+
+async fn add_spend_views(postgres: &MigratedPostgres) -> Result<(), Error> {
+    for view in [
+        include_str!("../../../../../proxy/db/views/DailyTagSpend.sql"),
+        include_str!("../../../../../proxy/db/views/Last30dKeysBySpend.sql"),
+        include_str!("../../../../../proxy/db/views/Last30dModelsBySpend.sql"),
+        include_str!("../../../../../proxy/db/views/MonthlyGlobalSpend.sql"),
+        include_str!("../../../../../proxy/db/views/MonthlyGlobalSpendPerKey.sql"),
+        include_str!("../../../../../proxy/db/views/MonthlyGlobalSpendPerUserPerKey.sql"),
+    ] {
+        postgres.pool().execute(view).await?;
+    }
     Ok(())
 }

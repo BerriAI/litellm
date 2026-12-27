@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT DISTINCT api_key FROM (\n    SELECT api_key FROM \"LiteLLM_DailyTeamSpend\"\n    WHERE team_id = ANY($1::text[]) AND date >= $2 AND date <= $3\n    UNION ALL\n    SELECT token AS api_key FROM \"LiteLLM_VerificationToken\" WHERE team_id = ANY($1::text[])\n) owned\nLIMIT $4\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "af420dad124c4f865116201ed11f4638dbb8a01b0cdcb48f96c3b3f1ff983d42"
+}

@@ -1,13 +1,12 @@
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from types import MappingProxyType
-from typing import Final, Literal, Protocol, TypeVar
+from typing import Final, Literal, TypeVar
 
-from pydantic import ConfigDict, TypeAdapter
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
@@ -24,78 +23,14 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.litellm_logging import is_valid_sha256_hash
 from litellm.proxy.db.db_span import db_span, db_spanned
-from litellm.proxy.utils import PrismaClient, query_raw_rows
+from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks
-from litellm.repositories.key_metadata_sql import ACTIVE_TOKEN_DIGEST_SQL, DELETED_TOKEN_DIGEST_SQL
 from litellm.types.llms.base import LiteLLMBaseModel
 
 _T = TypeVar("_T")
 
-
-def _named_spend_log_edge_row_sql(
-    direction: Literal["ASC", "DESC"], since: Literal["$2::timestamp", "oldest_probe.stopped_at"]
-) -> str:
-    return f"""
-    SELECT "startTime", key_alias, team_id, user_id
-    FROM (
-        SELECT "startTime",
-            NULLIF(metadata->>'user_api_key_alias', '') AS key_alias,
-            COALESCE(NULLIF(team_id, ''), NULLIF(metadata->>'user_api_key_team_id', '')) AS team_id,
-            COALESCE(NULLIF("user", ''), NULLIF(metadata->>'user_api_key_user_id', '')) AS user_id
-        FROM (
-            SELECT "startTime", metadata, team_id, "user"
-            FROM "LiteLLM_SpendLogs"
-            WHERE api_key = keys.digest
-              AND "startTime" >= {since}
-              AND "startTime" < $3::timestamp
-            ORDER BY "startTime" {direction}
-            LIMIT {SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE}
-        ) edge
-    ) named
-    WHERE COALESCE(key_alias, user_id, team_id) IS NOT NULL
-    ORDER BY "startTime" {direction}
-    LIMIT 1
-    """
-
-
-_OLDEST_PROBE_STOPPED_AT_SQL: Final = f"""
-    SELECT COALESCE(first_row."startTime", (
-        SELECT "startTime"
-        FROM "LiteLLM_SpendLogs"
-        WHERE api_key = keys.digest
-          AND "startTime" >= $2::timestamp
-          AND "startTime" < $3::timestamp
-        ORDER BY "startTime" ASC
-        OFFSET {SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE - 1}
-        LIMIT 1
-    )) AS stopped_at
-"""
-
-_SPEND_LOG_ALIAS_SQL: Final = f"""
-SELECT keys.digest,
-    first_row.key_alias AS first_alias,
-    last_row.key_alias AS last_alias,
-    first_row.team_id AS first_team,
-    last_row.team_id AS last_team,
-    first_row.user_id AS first_owner,
-    last_row.user_id AS last_owner
-FROM unnest($1::text[]) AS keys(digest)
-LEFT JOIN LATERAL ({_named_spend_log_edge_row_sql("ASC", "$2::timestamp")}) first_row ON true
-LEFT JOIN LATERAL ({_OLDEST_PROBE_STOPPED_AT_SQL}) oldest_probe ON true
-LEFT JOIN LATERAL ({_named_spend_log_edge_row_sql("DESC", "oldest_probe.stopped_at")}) last_row ON true
-"""
-
-_DAILY_USER_SPEND_OWNER_SQL: Final = """
-SELECT api_key, MIN(user_id) AS first_owner, MAX(user_id) AS last_owner
-FROM "LiteLLM_DailyUserSpend"
-WHERE api_key = ANY($1::text[]) AND user_id IS NOT NULL AND user_id <> ''
-GROUP BY api_key
-"""
-
-_SPEND_LOG_STATEMENT_TIMEOUT_SQL: Final = f"SET LOCAL statement_timeout = {SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS}"
-_SPEND_LOG_NO_BITMAP_SCAN_SQL: Final = "SET LOCAL enable_bitmapscan = off"
-_SPEND_LOG_TRANSACTION_TIMEOUT: Final = timedelta(milliseconds=2 * SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS)
 
 _HASHED_JWT_PREFIX: Final = "hashed-jwt-"
 _CLI_SESSION_KEY_PREFIX: Final = f"{CLI_SESSION_KEY_PREFIX}-"
@@ -147,7 +82,6 @@ class _DailyUserSpendOwnerRow(LiteLLMBaseModel):
     last_owner: str | None = None
 
 
-_RAW_ROWS: Final = TypeAdapter(Sequence[dict[str, object]], config=ConfigDict(strict=True))
 _TOKEN_DIGEST_ROWS: Final = TypeAdapter(tuple[_TokenDigestRow, ...])
 _SPEND_LOG_DIGEST_ROWS: Final = TypeAdapter(tuple[_SpendLogDigestRow, ...])
 _DAILY_USER_SPEND_OWNER_ROWS: Final = TypeAdapter(tuple[_DailyUserSpendOwnerRow, ...])
@@ -173,44 +107,53 @@ async def _db_or_empty(
         return None
 
 
-class _SpendLogTransaction(Protocol):
-    async def execute_raw(self, query: str, /) -> int: ...
+async def _daily_owners(prisma_client: PrismaClient, keys: AbstractSet[str]) -> Sequence[Mapping[str, object]]:
+    async with (
+        db_span("recover_key_metadata", "LiteLLM_DailyUserSpend"),
+        database_transactions.transaction(
+            prisma_client,
+            timeout_ms=2 * SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS,
+            statement_timeout_ms=SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS,
+        ) as tx,
+    ):
+        return await database_rows.DailyUserSpendRowsRepository(tx).owners_by_key(sorted(keys))
 
-    async def query_raw(self, query: str, /, *args: object) -> object: ...
 
-
-def _spend_log_transaction(prisma_client: PrismaClient) -> AbstractAsyncContextManager[_SpendLogTransaction]:
-    return prisma_client.db.tx(timeout=_SPEND_LOG_TRANSACTION_TIMEOUT)
-
-
-async def _rows_within_the_statement_timeout(
-    prisma_client: PrismaClient,
-    sql: str,
-    *params: object,
-    table: str,
-    planner_settings: tuple[str, ...] = (),
+async def _aliases_in_window(
+    prisma_client: PrismaClient, digests: AbstractSet[str], start: datetime, end: datetime
 ) -> Sequence[Mapping[str, object]]:
     async with (
-        db_span("recover_key_metadata", table),
-        _spend_log_transaction(prisma_client) as transaction,
+        db_span("recover_key_metadata", "LiteLLM_SpendLogs"),
+        database_transactions.transaction(
+            prisma_client,
+            timeout_ms=2 * SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS,
+            statement_timeout_ms=SPEND_LOG_KEY_METADATA_QUERY_TIMEOUT_MS,
+        ) as tx,
     ):
-        await transaction.execute_raw(_SPEND_LOG_STATEMENT_TIMEOUT_SQL)
-        for setting in planner_settings:
-            await transaction.execute_raw(setting)
-        return _RAW_ROWS.validate_python(await transaction.query_raw(sql, *params))
+        await database_rows.SpendLogRowsRepository(tx).disable_bitmap_scans()
+        return await database_rows.SpendLogRowsRepository(tx).alias_history(
+            sorted(digests), start, end, SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE
+        )
 
 
 async def _reverse_hash_key_metadata(
     prisma_client: PrismaClient,
-    sql: str,
     wanted: AbstractSet[str],
     *,
-    table: str,
+    table: Literal["LiteLLM_VerificationToken", "LiteLLM_DeletedVerificationToken"],
     warning: str,
 ) -> Mapping[str, KeyMetadataDict]:
     rows: Final = await _db_or_empty(
         lambda: db_spanned(
-            "recover_key_metadata", table, lambda: query_raw_rows(prisma_client.db, sql, sorted(wanted))
+            "recover_key_metadata",
+            table,
+            lambda: (
+                database_rows.KeyLookupRowsRepository(prisma_client).current_digest_details(sorted(wanted))
+                if table == "LiteLLM_VerificationToken"
+                else database_rows.DeletedVerificationTokenRowsRepository(prisma_client).deleted_digest_details(
+                    sorted(wanted)
+                )
+            ),
         ),
         warning,
         len(wanted),
@@ -233,9 +176,7 @@ async def recover_key_owner_from_daily_spend(
     if not keys:
         return _EMPTY_KEY_OWNERS
     rows: Final = await _db_or_empty(
-        lambda: _rows_within_the_statement_timeout(
-            prisma_client, _DAILY_USER_SPEND_OWNER_SQL, sorted(keys), table="LiteLLM_DailyUserSpend"
-        ),
+        lambda: _daily_owners(prisma_client, keys),
         "Failed daily-spend key owner recovery for %d keys: %s",
         len(keys),
     )
@@ -389,7 +330,6 @@ async def recover_double_hashed_key_metadata(
 
     from_active: Final = await _reverse_hash_key_metadata(
         prisma_client,
-        ACTIVE_TOKEN_DIGEST_SQL,
         sha_missing,
         table="LiteLLM_VerificationToken",
         warning="Failed reverse-hash recovery against active keys for %d missing keys: %s",
@@ -399,7 +339,6 @@ async def recover_double_hashed_key_metadata(
         return from_active
     from_deleted: Final = await _reverse_hash_key_metadata(
         prisma_client,
-        DELETED_TOKEN_DIGEST_SQL,
         still_missing,
         table="LiteLLM_DeletedVerificationToken",
         warning="Failed reverse-hash recovery against deleted keys for %d missing keys: %s",
@@ -438,15 +377,7 @@ async def _query_spend_log_metadata(
 ) -> Mapping[str, KeyMetadataDict] | None:
     start, end = window
     rows: Final = await _db_or_empty(
-        lambda: _rows_within_the_statement_timeout(
-            prisma_client,
-            _SPEND_LOG_ALIAS_SQL,
-            sorted(digests),
-            start,
-            end,
-            table="LiteLLM_SpendLogs",
-            planner_settings=(_SPEND_LOG_NO_BITMAP_SCAN_SQL,),
-        ),
+        lambda: _aliases_in_window(prisma_client, digests, start, end),
         "Failed spend-log alias recovery for %d missing keys: %s",
         len(digests),
     )

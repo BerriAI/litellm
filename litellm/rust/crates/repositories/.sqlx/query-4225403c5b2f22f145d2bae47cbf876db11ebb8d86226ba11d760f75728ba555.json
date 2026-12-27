@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "REFRESH MATERIALIZED VIEW \"MonthlyGlobalSpend\"\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "4225403c5b2f22f145d2bae47cbf876db11ebb8d86226ba11d760f75728ba555"
+}

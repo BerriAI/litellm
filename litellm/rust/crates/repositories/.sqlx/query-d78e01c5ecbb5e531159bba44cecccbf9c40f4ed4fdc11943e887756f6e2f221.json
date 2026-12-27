@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT DISTINCT COALESCE(vt.\"key_alias\", 'Unnamed Key') AS key_alias\nFROM \"LiteLLM_SpendLogs\" sl\nLEFT JOIN \"LiteLLM_VerificationToken\" vt ON sl.\"api_key\" = vt.\"token\"\nWHERE\n    sl.\"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')\n    AND sl.\"startTime\" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')\n    AND sl.\"call_type\" NOT IN (SELECT jsonb_array_elements_text($3::jsonb))\n    AND ($4::boolean\n        OR sl.\"user\" = $5\n        OR sl.\"team_id\" IN (SELECT jsonb_array_elements_text($6::jsonb)))\nORDER BY 1\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Jsonb",
+        "Bool",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d78e01c5ecbb5e531159bba44cecccbf9c40f4ed4fdc11943e887756f6e2f221"
+}

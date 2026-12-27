@@ -11,11 +11,11 @@ from pydantic import JsonValue
 
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import SPEND_LOG_KEY_METADATA_ROWS_PER_PROBE
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.spend_tracking.key_metadata_recovery import recover_key_metadata_from_spend_logs
-from litellm.proxy.utils import PrismaClient, ProxyLogging, hash_token
+from litellm.proxy.utils import hash_token
 from tests.integration._support.client import eventually
 from tests.integration._support.database import scratch_database, write_rows
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 _SPEND_LOGS_DDL: Final = """
     CREATE TABLE "LiteLLM_SpendLogs" (
@@ -158,12 +158,8 @@ async def _recover(
     window: tuple[datetime, datetime],
 ) -> Mapping[str, JsonValue]:
     monkeypatch.setenv("DATABASE_URL", database_url)
-    client: Final = PrismaClient(database_url, ProxyLogging(UserApiKeyCache()))
-    await client.connect()
-    try:
+    async with connected_proxy_database(database_url) as client:
         return await recover_key_metadata_from_spend_logs(client, digests, window, cache=InMemoryCache())
-    finally:
-        await client.disconnect()
 
 
 @pytest.mark.asyncio

@@ -378,3 +378,25 @@ class KeyLookupRowsRepository:
             token, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_VerificationToken, stored)
+
+    async def current_digest_details(
+        self, digests: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.current_digest_details(
+            list(digests), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def global_reset_keys(
+        self, after: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.global_reset_keys(
+            after, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def lock_keys_for_global_reset(self) -> None:
+        await self._repository.lock_keys_for_global_reset()
+
+    async def reset_all_key_spend(self) -> int:
+        return await self._repository.reset_all_key_spend()

@@ -36,7 +36,7 @@ class ArtifactRowsRepository:
 
     async def lock_artifact(self, artifact_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_artifact(artifact_id)
-        return rust_database.raw_rows(stored)
+        return rust_database.raw_rows(stored, timestamp_columns=("updated_at",))
 
     async def artifact_with_shares(
         self, artifact_id: str, with_page: bool, *, use_writer: bool = False

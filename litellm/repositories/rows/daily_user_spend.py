@@ -19,3 +19,23 @@ class DailyUserSpendRowsRepository:
             model, (start, end), (offset, take), use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def owners_by_key(self, keys: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owners_by_key(list(keys))
+        return rust_database.raw_rows(stored)
+
+    async def captured_daily_totals(
+        self, start: str, end: str, providers: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.captured_daily_totals(
+            start, end, list(providers), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored, float_columns=("spend",))
+
+    async def user_keys_in_window(
+        self, user_id: str, first: str, last: str, take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_keys_in_window(
+            user_id, first, last, take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

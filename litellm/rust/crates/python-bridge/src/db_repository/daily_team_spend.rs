@@ -73,4 +73,27 @@ impl RustDailyTeamSpendRepository {
             })?,
         )
     }
+    #[pyo3(signature = (teams, first, last, take, *, use_writer=false))]
+    fn team_keys_in_window<'py>(
+        &self,
+        py: Python<'py>,
+        teams: Vec<String>,
+        first: String,
+        last: String,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_keys_in_window(&teams, &first, &last, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

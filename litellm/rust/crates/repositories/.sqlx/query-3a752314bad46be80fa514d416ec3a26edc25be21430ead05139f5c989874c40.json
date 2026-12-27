@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n        sl.team_id,\n        sl.\"user\" AS user_id,\n        u.user_email,\n        u.user_alias,\n        SUM(sl.spend)::float AS spend,\n        SUM(sl.prompt_tokens)::bigint AS prompt_tokens,\n        SUM(sl.completion_tokens)::bigint AS completion_tokens,\n        SUM(sl.total_tokens)::bigint AS total_tokens,\n        COUNT(*)::bigint AS api_requests,\n        COUNT(*) FILTER (WHERE sl.status IS DISTINCT FROM 'failure')::bigint AS successful_requests,\n        COUNT(*) FILTER (WHERE sl.status = 'failure')::bigint AS failed_requests\n    FROM \"LiteLLM_SpendLogs\" sl\n    LEFT JOIN \"LiteLLM_UserTable\" u ON u.user_id = sl.\"user\"\n    WHERE sl.\"startTime\" >= $1::text::timestamp\n        AND sl.\"startTime\" < $2::text::timestamp + INTERVAL '1 day'\n        AND sl.team_id = ANY($3::text[])\nAND ($4::text IS NULL OR sl.\"user\" = $4)\nAND ($5::text[] IS NULL OR sl.api_key = ANY($5))\n    GROUP BY sl.team_id, sl.\"user\", u.user_email, u.user_alias\n    ORDER BY spend DESC, sl.team_id, sl.\"user\"\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Text",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3a752314bad46be80fa514d416ec3a26edc25be21430ead05139f5c989874c40"
+}
