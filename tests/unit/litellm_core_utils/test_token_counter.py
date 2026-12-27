@@ -2653,68 +2653,34 @@ _REASONING_SUMMARY: Final = "Compare both prices first."
 _REASONING_CONTENT: Final = "The second option costs less per unit."
 
 
-@pytest.mark.parametrize("model", ["gpt-4o", "anthropic/claude-sonnet-4-5", "databricks/databricks-claude-sonnet-4", ""])
 @pytest.mark.parametrize(
-    ("reasoning_fields", "carried_texts"),
+    "model",
+    ["mistral/mistral-small-latest", "gemini/gemini-2.5-flash", "anthropic/claude-sonnet-4-5", "gpt-4o", ""],
+)
+@pytest.mark.parametrize(
+    "reasoning_fields",
     [
-        ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
-        (
-            {
-                "summary": ({"type": "summary_text", "text": _REASONING_SUMMARY},),
-                "content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}],
-                "encrypted_content": None,
-                "status": "completed",
-            },
-            [_REASONING_SUMMARY, _REASONING_CONTENT, "completed"],
-        ),
-        ({"summary": _REASONING_SUMMARY, "content": [_REASONING_CONTENT]}, [_REASONING_SUMMARY, _REASONING_CONTENT]),
-        ({"summary": [], "encrypted_content": _REASONING_CONTENT}, [_REASONING_CONTENT]),
-        ({"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]}, [_REASONING_CONTENT]),
-        ({"summary": [], "replayed_prompt": {"nested": [_REASONING_SUMMARY]}}, [_REASONING_SUMMARY]),
-        ({}, []),
+        {"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
+        {
+            "summary": ({"type": "summary_text", "text": _REASONING_SUMMARY},),
+            "content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}],
+            "encrypted_content": None,
+            "status": "completed",
+        },
+        {"summary": [], "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000},
+        {"text": _REASONING_SUMMARY, "summary": []},
+        {},
     ],
 )
-def test_reasoning_item_counts_at_least_every_text_it_carries(
-    reasoning_fields: Mapping[str, object], carried_texts: Sequence[str], model: str
+def test_reasoning_item_adds_no_tokens_to_the_turn_it_is_replayed_in(
+    reasoning_fields: Mapping[str, object], model: str
 ) -> None:
     with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **reasoning_fields})
-    carried: Final = token_counter_new(
-        model=model,
-        messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in ("rs_1", *carried_texts))),
-    )
-    counted: Final = token_counter_new(model=model, messages=with_reasoning)
+    without: Final = token_counter_new(model=model, messages=_history_with_assistant_parts())
 
-    assert counted >= carried
-    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=counted)
-    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=counted + 1)
-
-
-@pytest.mark.parametrize("model", ["gpt-4o", "anthropic/claude-sonnet-4-5", ""])
-def test_reasoning_item_with_a_text_counts_that_text(model: str) -> None:
-    with_reasoning: Final = _history_with_assistant_parts(
-        {"type": "reasoning", "text": _REASONING_SUMMARY, "summary": [{"type": "summary_text", "text": "Unsent."}]}
-    )
-    as_text: Final = _history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
-
-    assert token_counter_new(model=model, messages=with_reasoning) == token_counter_new(model=model, messages=as_text)
-
-
-@pytest.mark.parametrize(
-    "padded_fields",
-    [
-        {"id": "padding " * 2_000},
-        {"encrypted_content": "padding " * 2_000},
-        {"summary": [{"type": "summary_text", "text": "", "annotations": "padding " * 2_000}]},
-        {"summary": [{"type": "summary_text", "text": "x"}] * 2_000},
-    ],
-)
-def test_reasoning_item_padding_is_never_counted_as_free(padded_fields: Mapping[str, object]) -> None:
-    plain: Final = token_counter_new(model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning"}))
-    padded: Final = token_counter_new(
-        model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning", **padded_fields})
-    )
-
-    assert padded - plain >= 2_000
+    assert token_counter_new(model=model, messages=with_reasoning) == without
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=without)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=without + 1)
 
 
 def test_count_content_list_rejects_unknown_type():
