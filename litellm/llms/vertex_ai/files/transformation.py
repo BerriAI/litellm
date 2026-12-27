@@ -53,7 +53,7 @@ from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import 
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
-from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role
+from litellm.llms.base_llm.base_utils import map_developer_role_to_system_role_for_batch
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.files.batch_records import (
     responses_batch_body_to_chat_body,
@@ -1467,7 +1467,7 @@ def _openai_batch_jsonl_entry_to_vertex_line(
         if _is_responses_batch_entry(openai_entry)
         else entry_body
     )
-    chat_messages: Final = map_developer_role_to_system_role(chat_request_body.get("messages", []))
+    chat_messages: Final = map_developer_role_to_system_role_for_batch(chat_request_body.get("messages", []))
     if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
         return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
