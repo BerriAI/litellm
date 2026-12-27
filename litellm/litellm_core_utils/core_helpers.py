@@ -142,7 +142,14 @@ _LAX_BOOL: Final = TypeAdapter(bool)
 
 
 def api_call_start_time_of_first_token(kwargs: Mapping[str, object]) -> datetime | float | str | None:
-    started: Final = kwargs.get("first_token_api_call_start_time") or kwargs.get("api_call_start_time")
+    started: Final = kwargs.get(
+        "api_call_start_time" if "first_token_api_call_start_time" not in kwargs else "first_token_api_call_start_time"
+    )
+    return started if isinstance(started, (datetime, float, str)) else None
+
+
+def completion_start_time_of_last_provider_call(kwargs: Mapping[str, object]) -> datetime | float | str | None:
+    started: Final = kwargs.get("last_provider_call_completion_start_time") or kwargs.get("completion_start_time")
     return started if isinstance(started, (datetime, float, str)) else None
 
 

@@ -4363,7 +4363,8 @@ class PrometheusLogger(CustomLogger):
                 is_stream=request_kwargs.get("stream") is True,
                 start_time=start_time,
                 end_time=end_time,
-                completion_start_time=request_kwargs.get("completion_start_time"),
+                completion_start_time=request_kwargs.get("last_provider_call_completion_start_time")
+                or request_kwargs.get("completion_start_time"),
                 output_tokens=output_tokens,
             )
             if latency_per_token is not None:

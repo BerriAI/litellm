@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.batch_utils import defers_batch_cost
 from litellm.litellm_core_utils.core_helpers import (
     api_call_start_time_of_first_token,
     as_str_mapping,
+    completion_start_time_of_last_provider_call,
     has_attributes,
     iter_items,
     json_contains,
@@ -2077,7 +2078,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
             return
 
         # Calculate generation time
-        completion_start_time: Final = kwargs.get("completion_start_time", None)
+        completion_start_time: Final = completion_start_time_of_last_provider_call(kwargs)
         api_call_start_time: Final = kwargs.get("api_call_start_time", None)
 
         # Convert end_time to timestamp (handles datetime, float, and string)

@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import (
     _FINISH_REASON_MAP,
     RESPONSE_COST_HEADER,
     KeywordArguments,
+    api_call_start_time_of_first_token,
     bind_budget_reservation_to_callbacks,
     budget_reservation_from_metadata,
     callable_of,
@@ -50,10 +51,10 @@ from litellm.litellm_core_utils.core_helpers import (
     qualify_provider_stripped_model,
     reconstruct_model_name,
     redact_nested_match_and_regex_keys,
-    safe_deep_copy,
     require_attributes,
     require_get,
     response_cost_in_hidden_params,
+    safe_deep_copy,
     set_item,
     set_provider_response_headers_in_hidden_params,
     spread,
@@ -1422,3 +1423,17 @@ def test_safe_deep_copy_copies_a_request_whose_metadata_bucket_is_none(bucket: s
 
     assert copied == {bucket: None, "tags": ["a"]}
     assert copied["tags"] is not data["tags"]
+
+
+def test_a_first_token_that_no_provider_call_produced_has_no_api_call_start_time() -> None:
+    follow_up_call_started_at: Final = datetime.datetime(2026, 1, 1, 0, 0, 5)
+
+    assert (
+        api_call_start_time_of_first_token(
+            {"first_token_api_call_start_time": None, "api_call_start_time": follow_up_call_started_at}
+        )
+        is None
+    )
+    assert api_call_start_time_of_first_token({"api_call_start_time": follow_up_call_started_at}) is (
+        follow_up_call_started_at
+    )

@@ -4743,7 +4743,8 @@ class Logging(LiteLLMLoggingBaseClass):
     def clear_completion_start_time(self) -> None:
         self.completion_start_time = None
         self.model_call_details["completion_start_time"] = None
-        self.model_call_details["first_token_api_call_start_time"] = None
+        self.model_call_details.pop("first_token_api_call_start_time", None)
+        self.model_call_details.pop("last_provider_call_completion_start_time", None)
 
     def normalize_endpoint_logging_result(self, result: object) -> object:
         call_type: Final[object] = self.call_type
@@ -5165,7 +5166,8 @@ class Logging(LiteLLMLoggingBaseClass):
             ):
                 self.completion_start_time = end_time
                 self.model_call_details["completion_start_time"] = self.completion_start_time
-                self.model_call_details["first_token_api_call_start_time"] = None
+                self.model_call_details.pop("first_token_api_call_start_time", None)
+                self.model_call_details.pop("last_provider_call_completion_start_time", None)
 
             self.model_call_details["log_event_type"] = "successful_api_call"
             self.model_call_details["end_time"] = end_time
