@@ -135,19 +135,6 @@ _SPEND_COLUMNS: Final = (
     "customer_margin_spend",
 )
 
-_CASTS: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        **{column: "bigint" for column in _COUNTER_COLUMNS},
-        **{column: "double precision" for column in _SPEND_COLUMNS},
-        "cache_cost": "double precision",
-        "priced_cache_tokens": "bigint",
-    }
-)
-
-
-def _quoted(columns: Sequence[str]) -> str:
-    return ", ".join(f'"{column}"' for column in columns)
-
 
 def _as_text(value: object) -> str:
     return "" if value is None else str(value)
@@ -255,48 +242,6 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),
         *(("request_id",) if table.carries_request_id else ()),
     )
-
-
-def build_bulk_upsert(
-    table: DailySpendTable,
-    batch: Sequence[tuple[tuple[str, ...], SpendRow]],
-    defaulted_key_columns: tuple[str, ...] = (),
-) -> tuple[str, tuple[SqlValue, ...]]:
-    """The single statement writing one merged batch, plus its positional arguments.
-
-    ``defaulted_key_columns`` are columns of a wider unique key an older release still
-    writes against. They are left to their column default on insert and only named in the
-    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
-    columns: Final = _insert_columns(table)
-    quoted_table: Final = f'"{table.name}"'
-    rows: Final = ", ".join(
-        "("
-        + ", ".join(
-            f"${row_index * len(columns) + offset + 1}::{_CASTS.get(column, 'text')}"
-            for offset, column in enumerate(columns)
-        )
-        + ", (NOW() AT TIME ZONE 'UTC'))"
-        for row_index in range(len(batch))
-    )
-    increments: Final = ", ".join(
-        f'"{column}" = {quoted_table}."{column}" + EXCLUDED."{column}"' for column in columns if column in _CASTS
-    )
-    # request_id names one arbitrary contributing request, so an entry carrying none must
-    # not blank out the one already recorded.
-    request_id_update: Final = (
-        f', "request_id" = COALESCE(EXCLUDED."request_id", {quoted_table}."request_id")'
-        if table.carries_request_id
-        else ""
-    )
-    conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
-    sql: Final = (
-        f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
-        f"VALUES {rows}\n"
-        f"ON CONFLICT ({_quoted(conflict_columns)}) DO UPDATE SET\n"
-        f"  {increments}{request_id_update},\n"
-        f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
-    )
-    return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))
 
 
 async def write_daily_spend(

@@ -111,6 +111,9 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "DailyModelUsageRowsRepository": ("litellm_dailymodelusage", MappingProxyType({})),
+        "OrganizationBudgetEmailRowsRepository": ("litellm_organizationbudgetemail", MappingProxyType({})),
+        "CronJobRowsRepository": ("litellm_cronjob", MappingProxyType({})),
         "DailyTagSpendRowsRepository": ("litellm_dailytagspend", MappingProxyType({})),
         "DailyAgentSpendRowsRepository": ("litellm_dailyagentspend", MappingProxyType({})),
         "DailyOrganizationSpendRowsRepository": ("litellm_dailyorganizationspend", MappingProxyType({})),

@@ -152,6 +152,19 @@ pub(super) async fn delete_rows_by_user_id_in(
     .rows_affected())
 }
 
+pub(super) async fn charge_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/end_user/queries/charge_user.sql", user_id, cost)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

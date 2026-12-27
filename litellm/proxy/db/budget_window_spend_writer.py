@@ -14,16 +14,15 @@ interval of increments queued elsewhere: the same lag the SpendLogs aggregate
 it replaces (and every other spend column) already has.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from itertools import chain, groupby
-from types import TracebackType
 from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import BaseModel, ConfigDict, TypeAdapter
-from typing_extensions import LiteralString, ReadOnly, TypedDict
+from typing_extensions import LiteralString
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import float_of
@@ -35,32 +34,11 @@ from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     window_spend_group_key,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.budget_window_spend_repository import BudgetWindowSpendRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
-
-
-_SELECT_EXISTING_ROWS_SQL: Final = (
-    'SELECT entity_type, entity_id, window_duration FROM "LiteLLM_BudgetWindowSpend" '
-    "WHERE (entity_type, entity_id, window_duration) "
-    "IN (SELECT * FROM unnest($1::text[], $2::text[], $3::text[]))"
-)
-
-_UPSERT_WINDOW_SPEND_SQL: Final = (
-    'INSERT INTO "LiteLLM_BudgetWindowSpend" '
-    "(entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at) "
-    "VALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), $5, "
-    "($7::timestamptz AT TIME ZONE 'UTC'), ($7::timestamptz AT TIME ZONE 'UTC')) "
-    "ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE SET "
-    "spend = CASE "
-    'WHEN "LiteLLM_BudgetWindowSpend".window_start >= EXCLUDED.window_start '
-    'THEN "LiteLLM_BudgetWindowSpend".spend + $6 '
-    "ELSE EXCLUDED.spend "
-    "END, "
-    'window_start = GREATEST("LiteLLM_BudgetWindowSpend".window_start, EXCLUDED.window_start), '
-    "updated_at = ($7::timestamptz AT TIME ZONE 'UTC')"
-)
 
 
 _ROLL_WINDOW_SPEND_ROWS_SQL: Final = (
@@ -72,68 +50,6 @@ _ROLL_WINDOW_SPEND_ROWS_SQL: Final = (
     "WHERE stored.entity_type = $1 AND stored.entity_id = $2 "
     "AND stored.window_duration = pending.duration AND stored.window_start < pending.window_start"
 )
-
-_HAS_DELIVERY: Final = 'EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id)'
-
-_SETTLED_SPEND_LOG_FILTER: Final = (
-    ' AND NOT EXISTS (SELECT 1 FROM "LiteLLM_SpendLogDelivery" delivery '
-    'WHERE delivery.request_id = "LiteLLM_SpendLogs".request_id '
-    "AND delivery.state IN ('pending', 'parked'))"
-)
-
-_SEED_FROM_SPEND_LOGS_KEY_SQL: Final = (
-    "SELECT COALESCE(SUM(spend), 0.0) AS total, "
-    "COALESCE(SUM(spend) FILTER (WHERE "
-    + _HAS_DELIVERY
-    + " OR \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')), 0.0) "
-    "AS before_batch "
-    'FROM "LiteLLM_SpendLogs" '
-    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
-)
-
-_SEED_FROM_SPEND_LOGS_TEAM_SQL: Final = (
-    "SELECT COALESCE(SUM(spend), 0.0) AS total, "
-    "COALESCE(SUM(spend) FILTER (WHERE "
-    + _HAS_DELIVERY
-    + " OR \"startTime\" < ($3::timestamptz AT TIME ZONE 'UTC')), 0.0) "
-    "AS before_batch "
-    'FROM "LiteLLM_SpendLogs" '
-    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
-)
-
-_SEED_FROM_SPEND_LOGS_KEY_UNBOUNDED_SQL: Final = (
-    "SELECT COALESCE(SUM(spend), 0.0) AS total, COALESCE(SUM(spend), 0.0) AS before_batch "
-    'FROM "LiteLLM_SpendLogs" '
-    "WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
-)
-
-_SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL: Final = (
-    "SELECT COALESCE(SUM(spend), 0.0) AS total, COALESCE(SUM(spend), 0.0) AS before_batch "
-    'FROM "LiteLLM_SpendLogs" '
-    "WHERE team_id = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC')" + _SETTLED_SPEND_LOG_FILTER
-)
-
-_SEED_FROM_SPEND_LOGS_USER_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_SQL.replace("team_id =", '"user" =')
-_SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL: Final = _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL.replace(
-    "team_id =", '"user" ='
-)
-
-_UPSERT_TRANSACTION_TIMEOUT: Final = timedelta(seconds=60)
-
-
-class _SeedTotalsRow(TypedDict):
-    total: ReadOnly[float | None]
-    before_batch: ReadOnly[float | None]
-
-
-class _ExistingKeyRow(TypedDict):
-    entity_type: ReadOnly[str]
-    entity_id: ReadOnly[str]
-    window_duration: ReadOnly[str]
-
-
-_SEED_TOTALS_ROWS: Final = TypeAdapter(tuple[_SeedTotalsRow, ...])
-_EXISTING_KEY_ROWS: Final = TypeAdapter(tuple[_ExistingKeyRow, ...])
 
 
 class CommittedWindowSpend(BaseModel):
@@ -163,76 +79,8 @@ def _with_charged_reset(
     )
 
 
-class _SeedTotalsQuery(Protocol):
-    async def __call__(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
-class _ExistingKeysQuery(Protocol):
-    async def __call__(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
-class _UpsertBatch(Protocol):
-    def execute_raw(self, query: LiteralString, *args: object) -> None: ...
-
-
-class _UpsertBatchManager(Protocol):
-    async def __aenter__(self) -> _UpsertBatch: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
-
-
-class _UpsertTransaction(Protocol):
-    def batch_(self) -> _UpsertBatchManager: ...
-
-    async def query_raw(self, query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]: ...
-
-
 class WindowSpendRollTransaction(Protocol):
     async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
-
-
-class _UpsertTransactionManager(Protocol):
-    async def __aenter__(self) -> _UpsertTransaction: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
-
-
-def _seed_totals_query(prisma_client: "PrismaClient") -> _SeedTotalsQuery:
-    from litellm.proxy.utils import query_raw_rows
-
-    database: Final = prisma_client.db
-
-    async def query_raw(query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]:
-        return await query_raw_rows(database, query, *args)
-
-    return query_raw
-
-
-def _existing_keys_query(prisma_client: "PrismaClient") -> _ExistingKeysQuery:
-    from litellm.proxy.utils import query_raw_rows
-
-    database: Final = prisma_client.db
-
-    async def query_raw(query: LiteralString, *args: object) -> Sequence[Mapping[str, object]]:
-        return await query_raw_rows(database, query, *args)
-
-    return query_raw
-
-
-def _upsert_transaction(prisma_client: "PrismaClient") -> _UpsertTransactionManager:
-    return prisma_client.db.tx(timeout=_UPSERT_TRANSACTION_TIMEOUT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,7 +107,7 @@ class WindowSpendLogsAggregate(Protocol):
         entity_id: str,
         window_start: datetime,
         batch_started_at: datetime | None,
-        query: _SeedTotalsQuery | None = None,
+        outer_transaction: database_transactions.QueryTransaction | None = None,
     ) -> WindowSeedTotals | None: ...
 
 
@@ -269,7 +117,7 @@ async def spend_logs_seed_totals(
     entity_id: str,
     window_start: datetime,
     batch_started_at: datetime | None,
-    query: _SeedTotalsQuery | None = None,
+    outer_transaction: database_transactions.QueryTransaction | None = None,
 ) -> WindowSeedTotals | None:
     """LiteLLM_SpendLogs spend for one entity since window_start, both in full
     and up to the start of the batch being flushed, in one scan.
@@ -287,28 +135,22 @@ async def spend_logs_seed_totals(
     counts everything: that can only over-count once, which enforcement
     tolerates, whereas under-counting is a budget bypass.
     """
-    queries: Final = (
-        (_SEED_FROM_SPEND_LOGS_KEY_SQL, _SEED_FROM_SPEND_LOGS_KEY_UNBOUNDED_SQL)
-        if entity_type == Litellm_EntityType.KEY.value
-        else (_SEED_FROM_SPEND_LOGS_TEAM_SQL, _SEED_FROM_SPEND_LOGS_TEAM_UNBOUNDED_SQL)
-        if entity_type == Litellm_EntityType.TEAM.value
-        else (_SEED_FROM_SPEND_LOGS_USER_SQL, _SEED_FROM_SPEND_LOGS_USER_UNBOUNDED_SQL)
-        if entity_type == Litellm_EntityType.USER.value
-        else None
+    logs: Final = database_rows.SpendLogRowsRepository(
+        prisma_client if outer_transaction is None else outer_transaction
     )
-    if queries is None:
+    readers: Final = {
+        Litellm_EntityType.KEY.value: (logs.key_window_seed, logs.key_window_seed_before_batch),
+        Litellm_EntityType.TEAM.value: (logs.team_window_seed, logs.team_window_seed_before_batch),
+        Litellm_EntityType.USER.value: (logs.user_window_seed, logs.user_window_seed_before_batch),
+    }.get(entity_type)
+    if readers is None:
         return None
-    read: Final = query or _seed_totals_query(prisma_client)
+    unbounded, bounded = readers
     async with db_span("seed_window_spend", "LiteLLM_SpendLogs"):
         rows: Final = (
-            await read(queries[1], entity_id, window_start)
+            await unbounded(entity_id, window_start)
             if batch_started_at is None
-            else await read(
-                queries[0],
-                entity_id,
-                window_start,
-                _exclusion_upper_bound(batch_started_at),
-            )
+            else await bounded(entity_id, window_start, _exclusion_upper_bound(batch_started_at))
         )
     if not rows:
         return WindowSeedTotals(total=0.0, before_batch=0.0)
@@ -335,11 +177,12 @@ def _primary_key(transaction: WindowSpendTransaction) -> tuple[str, str, str]:
 async def _existing_primary_keys(
     prisma_client: "PrismaClient",
     transactions: tuple[WindowSpendTransaction, ...],
-    query: _ExistingKeysQuery | None = None,
+    outer_transaction: database_transactions.QueryTransaction | None = None,
 ) -> frozenset[tuple[object, object, object]]:
     async with db_span("select_window_spend_rows", "LiteLLM_BudgetWindowSpend"):
-        rows: Final = await (query or _existing_keys_query(prisma_client))(
-            _SELECT_EXISTING_ROWS_SQL,
+        rows: Final = await database_rows.BudgetWindowSpendRowsRepository(
+            prisma_client if outer_transaction is None else outer_transaction
+        ).existing_windows(
             tuple(transaction["entity_type"] for transaction in transactions),
             tuple(transaction["entity_id"] for transaction in transactions),
             tuple(transaction["window_duration"] for transaction in transactions),
@@ -352,7 +195,7 @@ async def _seed_base_for_missing_row(
     transaction: WindowSpendTransaction,
     existing_primary_keys: frozenset[tuple[object, object, object]],
     spend_logs_aggregate: WindowSpendLogsAggregate,
-    query: _SeedTotalsQuery | None = None,
+    outer_transaction: database_transactions.QueryTransaction | None = None,
 ) -> float:
     """Spend already recorded for a window that has no row yet.
 
@@ -372,14 +215,14 @@ async def _seed_base_for_missing_row(
             window_start=window_start,
             batch_started_at=_transaction_started_at(transaction),
         )
-        if query is None
+        if outer_transaction is None
         else await spend_logs_aggregate(
             prisma_client=prisma_client,
             entity_type=transaction["entity_type"],
             entity_id=transaction["entity_id"],
             window_start=window_start,
             batch_started_at=_transaction_started_at(transaction),
-            query=query,
+            outer_transaction=outer_transaction,
         )
     )
     if totals is None:
@@ -427,30 +270,11 @@ def _upsert_params(
     )
 
 
-def _existing_keys_in(transaction: _UpsertTransaction) -> _ExistingKeysQuery:
-    async def query_raw(query: LiteralString, *args: object) -> Sequence[_ExistingKeyRow]:
-        return _EXISTING_KEY_ROWS.validate_python(await transaction.query_raw(query, *args))
-
-    return query_raw
-
-
-def _seed_totals_in(transaction: _UpsertTransaction) -> _SeedTotalsQuery:
-    async def query_raw(query: LiteralString, *args: object) -> Sequence[_SeedTotalsRow]:
-        return _SEED_TOTALS_ROWS.validate_python(await transaction.query_raw(query, *args))
-
-    return query_raw
-
-
-def _transaction_reads(transaction: _UpsertTransaction) -> tuple[_ExistingKeysQuery, _SeedTotalsQuery]:
-    """Reads made inside an enclosing transaction share its connection, so they cannot wait on it."""
-    return _existing_keys_in(transaction), _seed_totals_in(transaction)
-
-
 async def commit_window_spend_updates(
     prisma_client: "PrismaClient",
     transactions: Sequence[WindowSpendTransaction],
     spend_logs_aggregate: WindowSpendLogsAggregate = spend_logs_seed_totals,
-    outer_transaction: _UpsertTransaction | None = None,
+    outer_transaction: database_transactions.QueryTransaction | None = None,
     *,
     capture_spend: bool = False,
 ) -> tuple[CommittedWindowSpend, ...]:
@@ -468,11 +292,10 @@ async def commit_window_spend_updates(
         return ()
 
     ordered: Final = tuple(sorted(transactions, key=window_spend_group_key))
-    reads: Final = _transaction_reads(outer_transaction) if outer_transaction is not None else (None, None)
     existing_primary_keys: Final = await _existing_primary_keys(
         prisma_client=prisma_client,
         transactions=ordered,
-        query=reads[0],
+        outer_transaction=outer_transaction,
     )
     seed_bases: Final = tuple(
         [
@@ -481,7 +304,7 @@ async def commit_window_spend_updates(
                 transaction=transaction,
                 existing_primary_keys=existing_primary_keys,
                 spend_logs_aggregate=spend_logs_aggregate,
-                query=reads[1],
+                outer_transaction=outer_transaction,
             )
             for transaction in ordered
         ]
@@ -496,7 +319,9 @@ async def commit_window_spend_updates(
     async with (
         db_span("commit_window_spend_updates", "LiteLLM_BudgetWindowSpend"),
         (
-            nullcontext(outer_transaction) if outer_transaction is not None else _upsert_transaction(prisma_client)
+            nullcontext(outer_transaction)
+            if outer_transaction is not None
+            else database_transactions.transaction(prisma_client, timeout_ms=60000)
         ) as db_transaction,
     ):
         groups: Final = tuple(
@@ -519,7 +344,7 @@ async def commit_window_spend_updates(
 
 
 async def _write_windows(
-    database: _UpsertTransaction,
+    database: database_transactions.QueryTransaction,
     items: tuple[tuple[WindowSpendTransaction, float], ...],
     now: datetime,
     capture: bool,
@@ -530,9 +355,7 @@ async def _write_windows(
                 [
                     _with_charged_reset(
                         _COMMITTED_WINDOWS.validate_python(
-                            await database.query_raw(
-                                _UPSERT_WINDOW_SPEND_SQL
-                                + " RETURNING entity_type, entity_id, window_duration, window_start, spend",
+                            await database_rows.BudgetWindowSpendRowsRepository(database).write_and_return_window(
                                 *_upsert_params(transaction, seed_base, now),
                             )
                         ),
@@ -542,9 +365,9 @@ async def _write_windows(
                 ]
             )
         )
-    async with database.batch_() as batcher:
-        for transaction, seed_base in items:
-            batcher.execute_raw(_UPSERT_WINDOW_SPEND_SQL, *_upsert_params(transaction, seed_base, now))
+    windows: Final = database_rows.BudgetWindowSpendRowsRepository(database)
+    for transaction, seed_base in items:
+        await windows.write_window(*_upsert_params(transaction, seed_base, now))
     return ()
 
 

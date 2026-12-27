@@ -6,11 +6,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import groupby
-from types import TracebackType
-from typing import TYPE_CHECKING, Final, Protocol
+from typing import TYPE_CHECKING, Final
 
 from pydantic import TypeAdapter, ValidationError
-from typing_extensions import LiteralString
 
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
@@ -18,38 +16,19 @@ from litellm.constants import (
     MODEL_INSIGHTS_TASK_TAG_PREFIX,
 )
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES, SpendLogsPayload
+from litellm.proxy.db.exception_handler import db_write_never_sent
 from litellm.proxy.db.model_insights_tasks import load_model_insight_tasks
-from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
+from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
+_WRITE_ERRORS: Final = (*DB_RETRY_SAFE_ERROR_TYPES, database_transactions.QueryFailure)
 _METADATA: Final = TypeAdapter(dict[str, object])
 _TAGS: Final = TypeAdapter(list[object])
-
-
-class _UpsertTable(Protocol):
-    def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
-
-
-class ModelUsageBatch(Protocol):
-    @property
-    def litellm_dailymodelusage(self) -> _UpsertTable: ...
-
-    def execute_raw(self, query: LiteralString, *args: object) -> None: ...
-
-
-class ModelUsageBatchManager(Protocol):
-    async def __aenter__(self) -> ModelUsageBatch: ...
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_value: BaseException | None,
-        traceback: TracebackType | None,
-        /,
-    ) -> bool | None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,11 +118,6 @@ def build_model_usage_transaction(payload: SpendLogsPayload) -> ModelUsageTransa
     )
 
 
-def _model_usage_batch(prisma_client: PrismaClient) -> ModelUsageBatchManager:
-    batch: Final[ModelUsageBatchManager] = prisma_client.db.batch_()
-    return batch
-
-
 def _sort_key(transaction: ModelUsageTransaction) -> tuple[str, str, str, str, str]:
     key: Final = transaction.key
     return (key.date, key.model_group, key.model, key.custom_llm_provider, key.task_type)
@@ -154,16 +128,13 @@ async def flush_model_usage_transactions(
     transactions: Sequence[ModelUsageTransaction],
     n_retry_times: int = 3,
 ) -> None:
-    """One upsert per rollup row for the whole drained batch, in a single transaction and in key order so
-    concurrent pods take row locks in the same order. Only ConnectError is retried: it proves nothing reached
-    the database, while a retry after an ambiguous post-send failure could double-count the increments."""
     if not transactions:
         return
     ordered: Final = sorted(transactions, key=_sort_key)
     for attempt in range(n_retry_times + 1):
         try:
-            async with _model_usage_batch(prisma_client) as batcher:
-                batcher.execute_raw(rollup_lock_timeout_sql())
+            async with database_transactions.transaction(prisma_client, timeout_ms=60000) as tx:
+                await apply_rollup_lock_timeout(tx)
                 for key, grouped in groupby(ordered, key=lambda transaction: transaction.key):
                     entries = tuple(grouped)
                     spend = sum(entry.spend for entry in entries)
@@ -180,8 +151,8 @@ async def flush_model_usage_transactions(
                         "custom_llm_provider": key.custom_llm_provider,
                         "task_type": key.task_type,
                     }
-                    queue_model_usage_upsert(
-                        batcher,
+                    await write_model_usage(
+                        tx,
                         key_fields,
                         {
                             "spend": spend,
@@ -195,19 +166,27 @@ async def flush_model_usage_transactions(
                         },
                     )
             return
-        except DB_RETRY_SAFE_ERROR_TYPES:
-            if attempt >= n_retry_times:
+        except _WRITE_ERRORS as error:
+            if attempt >= n_retry_times or not db_write_never_sent(error):
                 raise
             await asyncio.sleep(2.0**attempt + random.uniform(0, 1))
 
 
-def queue_model_usage_upsert(
-    batcher: ModelUsageBatch, key_fields: Mapping[str, str], increments: Mapping[str, int | float]
+async def write_model_usage(
+    tx: database_transactions.QueryTransaction, key_fields: Mapping[str, str], increments: Mapping[str, int | float]
 ) -> None:
-    batcher.litellm_dailymodelusage.upsert(
-        where={"date_model_group_model_custom_llm_provider_task_type": key_fields},
-        data={
-            "create": {**key_fields, **increments},
-            "update": {name: {"increment": value} for name, value in increments.items()},
-        },
+    await database_rows.DailyModelUsageRowsRepository(tx).increment_usage(
+        key_fields["date"],
+        key_fields["model_group"],
+        key_fields["model"],
+        key_fields["custom_llm_provider"],
+        key_fields["task_type"],
+        increments["spend"],
+        int(increments["prompt_tokens"]),
+        int(increments["completion_tokens"]),
+        int(increments["request_count"]),
+        int(increments["successful_requests"]),
+        int(increments["failed_requests"]),
+        int(increments["total_response_time_ms"]),
+        int(increments["timed_requests"]),
     )

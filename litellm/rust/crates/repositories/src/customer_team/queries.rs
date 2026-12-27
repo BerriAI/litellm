@@ -207,3 +207,18 @@ pub(super) async fn record_by_customer_team_id_with_budget(
     .fetch_optional(executor)
     .await?)
 }
+
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_team_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/customer_team/queries/increment_spend.sql",
+        customer_team_id,
+        cost
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

@@ -4,7 +4,6 @@
 //! mirroring the Python ledger writer (`SpendLogsRepository._insert_ledger`).
 
 use chrono::NaiveDateTime;
-use serde_json::{Value, value::RawValue};
 use sqlx::{PgExecutor, types::Json};
 
 use litellm_db::Error;
@@ -44,7 +43,7 @@ pub(super) async fn window_spend(
 /// any `request_id` already stored, and returns the ids it inserted.
 pub(super) async fn insert_spend_log_rows(
     executor: impl PgExecutor<'_>,
-    records: Json<Box<RawValue>>,
+    records: Json<impl serde::Serialize + Send + Sync>,
 ) -> Result<Vec<String>, Error> {
     Ok(sqlx::query_file_scalar!(
         "src/spend_log/queries/insert_spend_log_rows.sql",
@@ -58,11 +57,11 @@ pub(super) async fn insert_spend_log_rows(
 /// `delivery_id` already stored, and returns the ids it accepted.
 pub(super) async fn insert_spend_log_deliveries(
     executor: impl PgExecutor<'_>,
-    payloads: Value,
+    payloads: impl serde::Serialize + Send + Sync,
 ) -> Result<Vec<String>, Error> {
     Ok(sqlx::query_file_scalar!(
         "src/spend_log/queries/insert_spend_log_deliveries.sql",
-        payloads
+        Json(payloads) as _
     )
     .fetch_all(executor)
     .await?)
@@ -156,6 +155,113 @@ pub(super) async fn interaction_billed(
     )
     .fetch_one(executor)
     .await?)
+}
+
+pub(super) async fn key_window_seed(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/key_window_seed.sql",
+        entity_id,
+        start_at
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn key_window_seed_before_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/key_window_seed_before_batch.sql",
+        entity_id,
+        start_at,
+        before
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_window_seed(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/team_window_seed.sql",
+        entity_id,
+        start_at
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_window_seed_before_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/team_window_seed_before_batch.sql",
+        entity_id,
+        start_at,
+        before
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn user_window_seed(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_window_seed.sql",
+        entity_id,
+        start_at
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn user_window_seed_before_batch(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_id: &str,
+    start_at: chrono::DateTime<chrono::Utc>,
+    before: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/user_window_seed_before_batch.sql",
+        entity_id,
+        start_at,
+        before
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn take_over_zero_cost_log(
+    executor: impl sqlx::PgExecutor<'_>,
+    request_id: &str,
+    call_type: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/spend_log/queries/take_over_zero_cost_log.sql",
+        request_id,
+        call_type,
+        sqlx::types::Json(changes) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
 }
 
 #[cfg(test)]

@@ -19,6 +19,8 @@ from litellm.proxy.db.model_usage_rollup import (
 )
 from litellm.types.utils import BACKGROUND_RESPONSE_COST_POLL_CALL_ORIGIN
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _FakeBatcher:
     def __init__(self) -> None:
@@ -34,7 +36,7 @@ class _FakeBatcher:
 
 def _prisma(batch_: MagicMock) -> MagicMock:
     prisma = MagicMock()
-    prisma.db.batch_ = batch_
+    prisma.db.tx = batch_
     return prisma
 
 
@@ -220,7 +222,7 @@ async def test_a_background_response_billing_row_adds_spend_but_no_request() -> 
 async def test_flush_with_no_transactions_touches_nothing() -> None:
     prisma = _prisma(MagicMock())
     await flush_model_usage_transactions(prisma_client=prisma, transactions=[])
-    prisma.db.batch_.assert_not_called()
+    prisma.db.tx.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -231,7 +233,7 @@ async def test_flush_retries_connection_errors(monkeypatch: pytest.MonkeyPatch) 
 
     await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
 
-    assert prisma.db.batch_.call_count == 2
+    assert prisma.db.tx.call_count == 2
     batcher.litellm_dailymodelusage.upsert.assert_called_once()
 
 
@@ -242,7 +244,7 @@ async def test_flush_does_not_retry_ambiguous_errors() -> None:
     with pytest.raises(httpx.ReadTimeout):
         await flush_model_usage_transactions(prisma_client=prisma, transactions=[_transaction("gpt-5", 0.1)])
 
-    prisma.db.batch_.assert_called_once()
+    prisma.db.tx.assert_called_once()
 
 
 @pytest.mark.asyncio

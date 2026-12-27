@@ -130,4 +130,43 @@ impl RustTagRepository {
             })?,
         )
     }
+
+    fn creation_times<'py>(
+        &self,
+        py: Python<'py>,
+        tag_names: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .creation_times(&tag_names)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn increment_spend<'py>(
+        &self,
+        py: Python<'py>,
+        tag_name: String,
+        cost: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .increment_spend(&tag_name, cost)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

@@ -2,10 +2,11 @@ from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from inspect import getattr_static
+from inspect import getattr_static, isawaitable
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
+from unittest.mock import Mock
 
 from litellm.repositories import transactions
 
@@ -42,6 +43,7 @@ def _translate_failure() -> Iterator[None]:
             raise
         failure: Final = transactions.QueryFailure(str(error))
         failure.transaction_expired = expired
+        failure.statement_timed_out = False
         failure.requeue_safe = expired or state in {"55P03", "57014"}
         failure.sqlstate = state
         failure.unavailable = expired
@@ -56,10 +58,14 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
     if isinstance(client, DirectClient):
         yield client
         return
-    candidate: Final = getattr(client, "writer_db", None)
+    candidate: Final = (
+        getattr(client, "writer_db", None)
+        if not isinstance(client, Mock) or getattr_static(client, "writer_db", None) is not None
+        else None
+    )
     owner: Final = (
         client
-        if getattr_static(client, "tx", None) is not None
+        if getattr_static(client, "tx", None) is not None or (isinstance(client, Mock) and "tx" in dir(client))
         else candidate
         if candidate is not None and hasattr(candidate, "tx")
         else client.db
@@ -151,6 +157,35 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "reclaim_deliveries": ("spend_log_delivery", "client", False),
+        "defer_deliveries": ("spend_log_delivery", "client", True),
+        "record_failure": ("spend_log_delivery", "client", False),
+        "claim_retries": ("spend_log_delivery", "client", False),
+        "claim_fresh": ("spend_log_delivery", "client", False),
+        "park_undecodable": ("spend_log_delivery", "client", True),
+        "backlog": ("spend_log_delivery", "client", False),
+        "cleanup_applied": ("spend_log_delivery", "client", True),
+        "storage": ("spend_log_delivery", "client", False),
+        "mark_applied": ("spend_log_delivery", "client", True),
+        "acquire_drain_lock": ("cron_job", "client", False),
+        "release_drain_lock": ("cron_job", "client", True),
+        "charged_organizations": ("organization_budget_email", "client", False),
+        "clear_pending_recipient": ("organization_budget_email", "client", True),
+        "record_crossings": ("organization_budget_email", "client", True),
+        "renew_recipient": ("organization_budget_email", "client", True),
+        "prune_crossings": ("organization_budget_email", "client", True),
+        "reserve_crossings": ("organization_budget_email", "client", False),
+        "creation_times": ("tag", "client", False),
+        "lock_team": ("team_membership", "client", True),
+        "apply_member_charges": ("team_membership", "client", True),
+        "existing_windows": ("budget_window_spend", "reader", False),
+        "write_and_return_window": ("budget_window_spend", "client", False),
+        "key_window_seed": ("spend_log", "reader", False),
+        "key_window_seed_before_batch": ("spend_log", "reader", False),
+        "team_window_seed": ("spend_log", "reader", False),
+        "team_window_seed_before_batch": ("spend_log", "reader", False),
+        "user_window_seed": ("spend_log", "reader", False),
+        "user_window_seed_before_batch": ("spend_log", "reader", False),
         "observation_page": ("auto_router_baseline_observation", "client", False),
         "create_comparison": ("auto_router_baseline_observation", "client", True),
         "lock_comparison": ("auto_router_baseline_observation", "client", False),
@@ -519,6 +554,19 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             order={"id": "desc"},
             take=take,
         )
+    if name in {
+        "increment_spend",
+        "increment_usage",
+        "charge_user",
+        "write_window",
+        "limit_rollup_lock_wait",
+        "insert_spend_log_rows",
+        "insert_spend_log_deliveries",
+        "delete_spend_log_deliveries",
+        "spend_log_jobs_charged_by_legacy",
+        "take_over_zero_cost_log",
+    }:
+        return await _accounting(client, table, name, args)
     if name in {"record_turn", "record_user_turn"}:
         return await _target(client, "client", use_writer).execute_raw(name, *args)
     if raw := _STATEMENTS.get(name):
@@ -734,3 +782,117 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             )
         case _:
             raise AttributeError((name, table))
+
+
+_SPEND_KEYS: Final = MappingProxyType(
+    {
+        "litellm_customerorganizationtable": ("customer_org_id",),
+        "litellm_customerteamtable": ("customer_team_id",),
+        "litellm_customermembertable": ("customer_member_id",),
+        "litellm_appgrouptable": ("app_group_id",),
+        "litellm_appgroupcustomerorgtable": ("app_group_id", "customer_org_id"),
+        "litellm_apptable": ("app_id",),
+        "litellm_appcustomerorgtable": ("app_id", "customer_org_id"),
+        "litellm_appcustomermembertable": ("app_id", "customer_member_id"),
+        "litellm_tagtable": ("tag_name",),
+        "litellm_agentstable": ("agent_id",),
+        "litellm_modelaccessgroupbudgettable": ("access_group_name",),
+        "litellm_projecttable": ("project_id",),
+        "litellm_organizationtable": ("organization_id",),
+        "litellm_organizationmembership": ("organization_id", "user_id"),
+        "litellm_teamtable": ("team_id",),
+        "litellm_usertable": ("user_id",),
+        "litellm_verificationtoken": ("token",),
+    }
+)
+_USAGE_FIELDS: Final = MappingProxyType(
+    {
+        "litellm_dailymodelusage": (
+            "date",
+            "model_group",
+            "model",
+            "custom_llm_provider",
+            "task_type",
+            "spend",
+            "prompt_tokens",
+            "completion_tokens",
+            "request_count",
+            "successful_requests",
+            "failed_requests",
+            "total_response_time_ms",
+            "timed_requests",
+        ),
+        "litellm_dailyguardrailusageunits": (
+            "guardrail_id",
+            "date",
+            "team_id",
+            "api_key",
+            "usage_unit",
+            "units",
+            "cost",
+            "untracked_units",
+        ),
+    }
+)
+
+
+async def _accounting(client: object, table: str, name: str, args: Sequence[object]) -> object:
+    from litellm.repositories.spend_log_insert import encode_spend_logs
+
+    db: Final = _target(client, "client", False)
+    if name == "increment_spend":
+        keys: Final = _SPEND_KEYS[table]
+        cost: Final = {"increment": args[len(keys)]}
+        changes: Final = {
+            "spend": cost,
+            **({"total_spend": cost, "last_active": args[-1]} if table == "litellm_verificationtoken" else {}),
+        }
+        async with db.batch_() as batch:
+            return getattr(batch, table).update_many(
+                where=dict(zip(keys, args[: len(keys)], strict=True)), data=changes
+            )
+    if name == "charge_user":
+        async with db.batch_() as charges:
+            return charges.litellm_endusertable.upsert(
+                where={"user_id": args[0]},
+                data={
+                    "create": {"user_id": args[0], "spend": args[1], "blocked": False},
+                    "update": {"spend": {"increment": args[1]}},
+                },
+            )
+    if name == "increment_usage":
+        fields: Final = _USAGE_FIELDS[table]
+        values: Final = dict(zip(fields, args, strict=True))
+        where: Final = {"_".join(fields[:5]): {key: values[key] for key in fields[:5]}}
+        data: Final = {"create": values, "update": {key: {"increment": values[key]} for key in fields[5:]}}
+        if table == "litellm_dailymodelusage":
+            if getattr_static(db, table, None) is not None:
+                return db.litellm_dailymodelusage.upsert(where=where, data=data)
+            async with db.batch_() as usage_batch:
+                return usage_batch.litellm_dailymodelusage.upsert(where=where, data=data)
+        guardrail_db: Final = db if isinstance(client, DirectClient) else client.db
+        return await guardrail_db.litellm_dailyguardrailusageunits.upsert(where=where, data=data)
+    if name == "limit_rollup_lock_wait":
+        result: Final = db.execute_raw(f"SET LOCAL lock_timeout = {args[0]}")
+        return await result if isawaitable(result) else result
+    if name == "write_window":
+        async with db.batch_() as windows:
+            return windows.execute_raw(
+                (_SOURCE / "budget_window_spend/queries/write_window.sql").read_text().strip(), *args
+            )
+    if name == "take_over_zero_cost_log":
+        return await client.db.litellm_spendlogs.update_many(
+            data={k: v for k, v in args[2].items() if k != "request_id"},
+            where={"request_id": args[0], "call_type": args[1], "spend": 0.0, "status": "success"},
+        )
+    if name == "insert_spend_log_rows":
+        if len(args) > 1 and args[1]:
+            return await client.db.litellm_spendlogs.create_many(data=args[0], skip_duplicates=True)
+        await _statement(db, "spend_log", name, (encode_spend_logs(args[0]),), False)
+        return len(args[0])
+    if name == "delete_spend_log_deliveries":
+        return await _statement(db, "spend_log", name, args, True)
+    source: Final = "select_" + name if name == "spend_log_jobs_charged_by_legacy" else name
+    rows: Final = await _statement(db, "spend_log", source, args, False)
+    column: Final = "delivery_id" if name == "insert_spend_log_deliveries" else "request_id"
+    return [row[column] for row in rows]

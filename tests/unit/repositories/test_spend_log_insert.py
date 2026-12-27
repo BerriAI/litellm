@@ -1,9 +1,9 @@
-from datetime import datetime, timezone
 import json
+from datetime import datetime, timezone
 
 import pytest
 
-from litellm.repositories.spend_log_insert import spend_log_insert_statement
+from litellm.repositories.spend_log_insert import encode_spend_logs
 
 
 @pytest.mark.parametrize(
@@ -12,18 +12,24 @@ from litellm.repositories.spend_log_insert import spend_log_insert_statement
 )
 def test_insert_rejects_empty_unknown_or_inconsistent_columns(rows):
     with pytest.raises(ValueError, match="Spend log insert requires"):
-        spend_log_insert_statement(rows)
+        encode_spend_logs(rows)
 
 
 def test_insert_keeps_json_and_timestamps_in_bound_data():
     timestamp = datetime(2026, 11, 2, tzinfo=timezone.utc)
     request_id = "request'); DROP TABLE unrelated; --"
-    statement, encoded = spend_log_insert_statement(({
-        "request_id": request_id, "startTime": timestamp, "metadata": '{"project":"project"}',
-        "request_tags": '["tag"]', "messages": '[{"role":"user","content":"hello"}]',
-    },))
+    encoded = encode_spend_logs(
+        (
+            {
+                "request_id": request_id,
+                "startTime": timestamp,
+                "metadata": '{"project":"project"}',
+                "request_tags": '["tag"]',
+                "messages": '[{"role":"user","content":"hello"}]',
+            },
+        )
+    )
     row = json.loads(encoded)[0]
-    assert request_id not in statement
     assert row["request_id"] == request_id
     assert row["startTime"] == timestamp.isoformat()
     assert row["metadata"] == {"project": "project"}

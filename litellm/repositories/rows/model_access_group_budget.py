@@ -29,3 +29,6 @@ class ModelAccessGroupBudgetRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_ModelAccessGroupBudgetTable.model_validate_json(row) for row in stored]
+
+    async def increment_spend(self, access_group_name: str, cost: float) -> int:
+        return await self._repository.increment_spend(access_group_name, cost)

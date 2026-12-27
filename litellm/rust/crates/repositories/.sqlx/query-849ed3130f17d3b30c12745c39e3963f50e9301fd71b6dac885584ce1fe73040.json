@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_UserTable\"\nSET spend = spend + $2,\n    updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'UTC'\nWHERE user_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "849ed3130f17d3b30c12745c39e3963f50e9301fd71b6dac885584ce1fe73040"
+}

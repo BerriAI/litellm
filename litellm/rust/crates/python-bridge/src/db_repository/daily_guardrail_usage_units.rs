@@ -43,4 +43,35 @@ impl RustDailyGuardrailUsageUnitsRepository {
             })?,
         )
     }
+
+    fn increment_usage<'py>(
+        &self,
+        py: Python<'py>,
+        identity: (String, String, String, String, String),
+        usage: (i64, f64, i64),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (guardrail_id, date, team_id, api_key, usage_unit) = identity;
+        let (units, cost, untracked_units) = usage;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .increment_usage(litellm_repositories::IncrementGuardrailUsageParams {
+                        guardrail_id: &guardrail_id,
+                        date: &date,
+                        team_id: &team_id,
+                        api_key: &api_key,
+                        usage_unit: &usage_unit,
+                        units,
+                        cost,
+                        untracked_units,
+                    })
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

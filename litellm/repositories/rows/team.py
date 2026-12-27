@@ -247,3 +247,6 @@ class TeamRowsRepository:
 
     async def link_agent_grant(self, permission_id: str, team_id: str) -> int:
         return await self._repository.link_agent_grant(permission_id, team_id)
+
+    async def increment_spend(self, team_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(team_id, cost)

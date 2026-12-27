@@ -788,6 +788,26 @@ impl UserRepository {
             })
             .await
     }
+    pub async fn increment_spend(
+        &self,
+        user_id: &str,
+        cost: f64,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::increment_spend(db, user_id, cost).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

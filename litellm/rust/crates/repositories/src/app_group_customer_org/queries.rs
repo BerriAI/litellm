@@ -69,3 +69,20 @@ pub(super) async fn record_by_app_group_id_and_customer_org_id(
     .fetch_optional(executor)
     .await?)
 }
+
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_group_id: &str,
+    customer_org_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/app_group_customer_org/queries/increment_spend.sql",
+        app_group_id,
+        customer_org_id,
+        cost
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}

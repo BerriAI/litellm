@@ -141,6 +141,19 @@ pub(super) async fn lock_project_allowlists(
     .await?)
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/project/queries/increment_spend.sql", project_id, cost)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

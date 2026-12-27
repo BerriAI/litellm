@@ -66,3 +66,6 @@ class AppCustomerOrgRowsRepository:
             app_id, customer_org_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_AppCustomerOrgTable, stored)
+
+    async def increment_spend(self, app_id: str, customer_org_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(app_id, customer_org_id, cost)

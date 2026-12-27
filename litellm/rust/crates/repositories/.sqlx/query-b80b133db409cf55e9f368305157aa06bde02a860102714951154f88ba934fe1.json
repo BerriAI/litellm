@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_OrganizationBudgetEmail\"\n    (organization_id, period, budget_reset_at, spend, max_budget, percentage, pending)\nSELECT organization_id, period, budget_reset_at, spend, max_budget, percentage, pending\nFROM jsonb_to_recordset($1::jsonb) AS crossing(\n    organization_id text, period text, budget_reset_at timestamp, spend float8,\n    max_budget float8, percentage text, pending text[])\nON CONFLICT (organization_id, period, percentage) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b80b133db409cf55e9f368305157aa06bde02a860102714951154f88ba934fe1"
+}

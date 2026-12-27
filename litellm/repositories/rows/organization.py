@@ -102,3 +102,6 @@ class OrganizationRowsRepository:
     async def lock_org_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_org_allowlists(model_name)
         return rust_database.raw_rows(stored)
+
+    async def increment_spend(self, organization_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(organization_id, cost)

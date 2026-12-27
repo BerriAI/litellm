@@ -7,7 +7,6 @@ from typing import (
     Final,
     Literal,
     Protocol,
-    cast,  # noqa: TID251  # generated Prisma transaction signatures cannot express the borrowed transaction protocol
 )
 
 from litellm._logging import verbose_proxy_logger
@@ -23,7 +22,6 @@ from litellm.repositories.accounting_delivery_repository import (
     DeliveryBatchResult,
     DeliveryProjection,
     DrainLock,
-    LedgerDatabase,
     LedgerTransaction,
 )
 from litellm.secret_managers.main import str_to_bool
@@ -82,9 +80,7 @@ async def flush_accounting_deliveries(
     started: Final = time.monotonic()
     deadline: Final = started + _drain_seconds()
     repository: Final = AccountingDeliveryRepository(
-        cast(  # cast-ok: PrismaClient.tx owns writer routing and yields the generated transaction
-            LedgerDatabase, prisma_client
-        ),
+        prisma_client,
         drain_lock=DrainLock(writer.pod_lock_manager.pod_id, timedelta(seconds=DEFAULT_CRON_JOB_LOCK_TTL_SECONDS)),
         transaction_timeout=timedelta(
             seconds=float(os.environ.get("LITELLM_ACCOUNTING_DELIVERY_TRANSACTION_TIMEOUT_SECONDS", "60"))

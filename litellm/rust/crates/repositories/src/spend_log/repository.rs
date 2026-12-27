@@ -224,6 +224,251 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn key_window_seed(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::key_window_seed(db, entity_id, start_at).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn key_window_seed_before_batch(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::key_window_seed_before_batch(db, entity_id, start_at, before).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn team_window_seed(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::team_window_seed(db, entity_id, start_at).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn team_window_seed_before_batch(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::team_window_seed_before_batch(db, entity_id, start_at, before)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn user_window_seed(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::user_window_seed(db, entity_id, start_at).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn user_window_seed_before_batch(
+        &self,
+        entity_id: &str,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::user_window_seed_before_batch(db, entity_id, start_at, before)
+                            .await
+                    },
+                )
+            })
+            .await
+    }
+    pub async fn insert_spend_log_deliveries(
+        &self,
+        payloads: &serde_json::value::RawValue,
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::insert_spend_log_deliveries(db, payloads).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn delete_spend_log_deliveries(
+        &self,
+        delivery_ids: &[String],
+    ) -> Result<(), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::delete_spend_log_deliveries(db, delivery_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn insert_spend_log_rows(
+        &self,
+        records: &serde_json::value::RawValue,
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::insert_spend_log_rows(db, Json(records)).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn spend_log_jobs_charged_by_legacy(
+        &self,
+        request_ids: &[String],
+    ) -> Result<Vec<String>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::spend_log_jobs_charged_by_legacy(db, request_ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn take_over_zero_cost_log(
+        &self,
+        request_id: &str,
+        call_type: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| {
+                        queries::take_over_zero_cost_log(db, request_id, call_type, changes).await
+                    },
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

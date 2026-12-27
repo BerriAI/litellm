@@ -40,6 +40,7 @@ _ISOLATED_TABLES: Final = (
     "LiteLLM_AutoRouterSession",
     "LiteLLM_AutoRouterUserSession",
     "LiteLLM_DailyAgentSpend",
+    "LiteLLM_DailyGuardrailUsageUnits",
     "LiteLLM_DailyEndUserSpend",
     "LiteLLM_DailyOrganizationSpend",
     "LiteLLM_DailyTagSpend",
@@ -580,3 +581,62 @@ async def test_team_batches_accumulate_under_the_installed_key(db: Prisma, legac
         'SELECT model, api_requests, spend FROM "LiteLLM_DailyTeamSpend" WHERE team_id = $1', identity["team_id"]
     )
     assert rows == [{"model": "", "api_requests": 6, "spend": 1.5}]
+
+
+async def test_tag_batches_increment_every_counter_and_keep_the_latest_known_request(db: Prisma) -> None:
+    tag: Final = uuid.uuid4().hex
+    counters: Final = {
+        "prompt_tokens": 11,
+        "completion_tokens": 12,
+        "api_requests": 13,
+        "successful_requests": 9,
+        "failed_requests": 4,
+        "cache_read_input_tokens": 15,
+        "cache_creation_input_tokens": 16,
+        "compression_saved_tokens": 17,
+        "total_response_time_ms": 18,
+        "timed_requests": 6,
+        "spend": 1.25,
+        "compression_savings_spend": 0.25,
+        "prompt_caching_savings_spend": 0.5,
+        "gateway_injected_caching_savings_spend": 0.75,
+        "autorouter_savings_spend": 1.0,
+        "guardrail_spend": 1.5,
+        "customer_margin_spend": 0.125,
+    }
+    table: Final = DAILY_SPEND_TABLES["tag"]
+    for request in ("first", "second", None):
+        async with _transaction(db, 5000, None) as tx:
+            assert (
+                await write_daily_spend(
+                    tx,
+                    table,
+                    merge_by_conflict_key(
+                        table, ({"tag": tag, "date": "2026-01-01", "api_key": tag, "request_id": request, **counters},)
+                    ),
+                )
+                == 1
+            )
+    (stored,) = await db.query_raw('SELECT * FROM "LiteLLM_DailyTagSpend" WHERE tag = $1', tag)
+    assert stored["request_id"] == "second"
+    assert {key: stored[key] for key in counters} == {key: 3 * value for key, value in counters.items()}
+
+
+async def test_guardrail_increments_preserve_unknown_historical_cost(db: Prisma) -> None:
+    from litellm.repositories.rows import DailyGuardrailUsageUnitsRowsRepository
+
+    guardrail: Final = uuid.uuid4().hex
+    await db.execute_raw(
+        """INSERT INTO "LiteLLM_DailyGuardrailUsageUnits"
+        (guardrail_id, date, team_id, api_key, usage_unit, units, cost, untracked_units, updated_at)
+        VALUES ($1, '2026-01-01', '', '', 'requests', 3, NULL, 2, now())""",
+        guardrail,
+    )
+    async with _transaction(db, 5000, None) as tx:
+        await DailyGuardrailUsageUnitsRowsRepository(tx).increment_usage(
+            guardrail, "2026-01-01", "", "", "requests", 4, 0.5, 1
+        )
+    (stored,) = await db.query_raw(
+        'SELECT units, cost, untracked_units FROM "LiteLLM_DailyGuardrailUsageUnits" WHERE guardrail_id = $1', guardrail
+    )
+    assert stored == {"units": 7, "cost": None, "untracked_units": 3}

@@ -24,3 +24,18 @@ class DailyGuardrailUsageUnitsRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_DailyGuardrailUsageUnits.model_validate_json(row) for row in stored]
+
+    async def increment_usage(
+        self,
+        guardrail_id: str,
+        date: str,
+        team_id: str,
+        api_key: str,
+        usage_unit: str,
+        units: int,
+        cost: float,
+        untracked_units: int,
+    ) -> int:
+        return await self._repository.increment_usage(
+            (guardrail_id, date, team_id, api_key, usage_unit), (units, cost, untracked_units)
+        )

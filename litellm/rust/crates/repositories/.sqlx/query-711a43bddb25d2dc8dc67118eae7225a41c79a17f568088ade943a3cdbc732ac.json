@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_AppCustomerOrgTable\"\nSET spend = spend + $3\nWHERE app_id = $1 AND customer_org_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "711a43bddb25d2dc8dc67118eae7225a41c79a17f568088ade943a3cdbc732ac"
+}

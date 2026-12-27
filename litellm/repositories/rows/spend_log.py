@@ -1,7 +1,9 @@
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
 from litellm.repositories import rust_database
+from litellm.repositories.spend_log_insert import encode_cost_update, encode_spend_logs
 from litellm.rust_bridge._rust import RustSpendLogRepository
 
 if TYPE_CHECKING:
@@ -50,3 +52,75 @@ class SpendLogRowsRepository:
         return await self._repository.interaction_billed(
             interaction_id, use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def key_window_seed(
+        self, entity_id: str, start_at: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_window_seed(
+            entity_id, rust_database.utc(start_at), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def key_window_seed_before_batch(
+        self, entity_id: str, start_at: datetime, before: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_window_seed_before_batch(
+            entity_id,
+            rust_database.utc(start_at),
+            rust_database.utc(before),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def team_window_seed(
+        self, entity_id: str, start_at: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_window_seed(
+            entity_id, rust_database.utc(start_at), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def team_window_seed_before_batch(
+        self, entity_id: str, start_at: datetime, before: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.team_window_seed_before_batch(
+            entity_id,
+            rust_database.utc(start_at),
+            rust_database.utc(before),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def user_window_seed(
+        self, entity_id: str, start_at: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_window_seed(
+            entity_id, rust_database.utc(start_at), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def user_window_seed_before_batch(
+        self, entity_id: str, start_at: datetime, before: datetime, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.user_window_seed_before_batch(
+            entity_id,
+            rust_database.utc(start_at),
+            rust_database.utc(before),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def insert_spend_log_deliveries(self, payloads: str) -> list[str]:
+        return await self._repository.insert_spend_log_deliveries(payloads)
+
+    async def delete_spend_log_deliveries(self, delivery_ids: Sequence[str]) -> None:
+        await self._repository.delete_spend_log_deliveries(list(delivery_ids))
+
+    async def insert_spend_log_rows(self, records: Sequence[Mapping[str, object]], legacy: bool = False) -> int:
+        return len(await self._repository.insert_spend_log_rows(encode_spend_logs(records, legacy=legacy)))
+
+    async def spend_log_jobs_charged_by_legacy(self, request_ids: Sequence[str]) -> list[str]:
+        return await self._repository.spend_log_jobs_charged_by_legacy(list(request_ids))
+
+    async def take_over_zero_cost_log(self, request_id: str, call_type: str, changes: Mapping[str, object]) -> int:
+        return await self._repository.take_over_zero_cost_log(request_id, call_type, encode_cost_update(changes))

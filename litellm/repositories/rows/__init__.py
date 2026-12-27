@@ -37,6 +37,7 @@ from .claude_code_plugin_upload import ClaudeCodePluginUploadRowsRepository as C
 from .claude_code_plugin_version import ClaudeCodePluginVersionRowsRepository as ClaudeCodePluginVersionRowsRepository
 from .config import ConfigRowsRepository as ConfigRowsRepository
 from .config_overrides import ConfigOverridesRowsRepository as ConfigOverridesRowsRepository
+from .cron_job import CronJobRowsRepository as CronJobRowsRepository
 from .customer_budget_increase_request import (
     CustomerBudgetIncreaseRequestRowsRepository as CustomerBudgetIncreaseRequestRowsRepository,
 )
@@ -55,6 +56,7 @@ from .daily_guardrail_metrics import DailyGuardrailMetricsRowsRepository as Dail
 from .daily_guardrail_usage_units import (
     DailyGuardrailUsageUnitsRowsRepository as DailyGuardrailUsageUnitsRowsRepository,
 )
+from .daily_model_usage import DailyModelUsageRowsRepository as DailyModelUsageRowsRepository
 from .daily_organization_spend import DailyOrganizationSpendRowsRepository as DailyOrganizationSpendRowsRepository
 from .daily_policy_metrics import DailyPolicyMetricsRowsRepository as DailyPolicyMetricsRowsRepository
 from .daily_request_errors import DailyRequestErrorsRowsRepository as DailyRequestErrorsRowsRepository
@@ -87,6 +89,7 @@ from .model import ModelRowsRepository as ModelRowsRepository
 from .model_access_group_budget import ModelAccessGroupBudgetRowsRepository as ModelAccessGroupBudgetRowsRepository
 from .object_permission import ObjectPermissionRowsRepository as ObjectPermissionRowsRepository
 from .organization import OrganizationRowsRepository as OrganizationRowsRepository
+from .organization_budget_email import OrganizationBudgetEmailRowsRepository as OrganizationBudgetEmailRowsRepository
 from .organization_membership import OrganizationMembershipRowsRepository as OrganizationMembershipRowsRepository
 from .performance_alert_state import PerformanceAlertStateRowsRepository as PerformanceAlertStateRowsRepository
 from .policy import PolicyRowsRepository as PolicyRowsRepository

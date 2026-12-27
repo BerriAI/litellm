@@ -2,7 +2,6 @@
 
 import hashlib
 import json
-import re
 from collections.abc import AsyncIterator
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import replace
@@ -12,7 +11,6 @@ import pytest
 
 from litellm.proxy.db.daily_spend_bulk_upsert import (
     DAILY_SPEND_TABLES,
-    build_bulk_upsert,
     conflict_key,
     hashed_row_id,
     merge_by_conflict_key,
@@ -88,86 +86,6 @@ def test_distinct_keys_are_not_merged_and_are_ordered_deterministically():
 
     assert [txn["tag"] for _, txn in merged] == ["a-team", "m-team", "z-team"]
     assert merged == merge_by_conflict_key(TAG_TABLE, tuple(reversed(unordered)))
-
-
-def test_one_statement_carries_every_row_in_the_batch():
-    batch = merge_by_conflict_key(TAG_TABLE, tuple(tag_txn(tag=f"team-{i}") for i in range(100)))
-
-    sql, params = build_bulk_upsert(TAG_TABLE, batch)
-
-    assert sql.count("INSERT INTO") == 1
-    assert len(re.findall(r"ON CONFLICT", sql)) == 1
-    # 27 bound columns per row plus the inlined updated_at, so the row count is what
-    # separates one multi-row statement from a hundred single-row ones.
-    assert len(params) == 100 * 27
-    assert "$2600::text" in sql
-    assert sql.count("(NOW() AT TIME ZONE 'UTC')") == 100 + 1
-
-
-def test_conflict_target_is_the_full_unique_constraint():
-    sql, _ = build_bulk_upsert(TAG_TABLE, merge_by_conflict_key(TAG_TABLE, (tag_txn(),)))
-
-    conflict_target = re.search(r"ON CONFLICT \(([^)]*)\)", sql)
-    assert conflict_target is not None
-    assert conflict_target.group(1) == (
-        '"tag", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint"'
-    )
-
-
-def test_defaulted_key_columns_widen_the_conflict_target_without_being_inserted():
-    team_txn = {**{k: v for k, v in tag_txn().items() if k not in ("tag", "request_id")}, "team_id": "team-a"}
-    sql, _ = build_bulk_upsert(
-        TEAM_TABLE, merge_by_conflict_key(TEAM_TABLE, (team_txn,)), defaulted_key_columns=("user_id", "ai_tool")
-    )
-
-    conflict_target = re.search(r"ON CONFLICT \(([^)]*)\)", sql)
-    assert conflict_target is not None
-    assert conflict_target.group(1) == (
-        '"team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint", '
-        '"user_id", "ai_tool"'
-    )
-    insert_columns = sql.split("VALUES", 1)[0]
-    assert '"user_id"' not in insert_columns
-    assert '"ai_tool"' not in insert_columns
-
-
-@pytest.mark.parametrize(
-    "column",
-    [
-        "prompt_tokens",
-        "completion_tokens",
-        "spend",
-        "guardrail_spend",
-        "customer_margin_spend",
-        "api_requests",
-        "successful_requests",
-        "failed_requests",
-        "total_response_time_ms",
-        "timed_requests",
-    ],
-)
-def test_counters_increment_rather_than_overwrite(column):
-    """An overwrite would silently discard every earlier flush's spend for that row."""
-    sql, _ = build_bulk_upsert(TAG_TABLE, merge_by_conflict_key(TAG_TABLE, (tag_txn(),)))
-
-    assert f'"{column}" = "LiteLLM_DailyTagSpend"."{column}" + EXCLUDED."{column}"' in sql
-
-
-def test_request_id_is_preserved_when_a_later_batch_carries_none():
-    sql, params = build_bulk_upsert(TAG_TABLE, merge_by_conflict_key(TAG_TABLE, (tag_txn(request_id=None),)))
-
-    assert '"request_id" = COALESCE(EXCLUDED."request_id", "LiteLLM_DailyTagSpend"."request_id")' in sql
-    assert None in params
-
-
-def test_non_tag_tables_carry_no_request_id_column():
-    user_txn = {**tag_txn(), "user_id": "u-1"}
-    del user_txn["tag"]
-
-    sql, _ = build_bulk_upsert(USER_TABLE, merge_by_conflict_key(USER_TABLE, (user_txn,)))
-
-    assert "request_id" not in sql
-    assert '"user_id"' in sql
 
 
 class _RecordingDb:
@@ -256,14 +174,7 @@ def test_customer_daily_rows_keep_historical_parent_attribution_when_member_id_i
         ("team-before", "org-before", 0.5),
         ("team-after", "org-after", 0.75),
     }
-    sql, params = build_bulk_upsert(table, merged)
-    assert 'ON CONFLICT ("id")' in sql
-    assert all(identity in params for identity in ("member", "team-before", "org-before", "team-after", "org-after"))
-    row_ids = {params[index] for index in range(0, len(params), len(params) // 2)}
-    assert len(row_ids) == 2
-    assert row_ids == {params[0] for _, _ in (build_bulk_upsert(table, merged[:1]),)} | {
-        build_bulk_upsert(table, merged[1:])[1][0]
-    }
+    assert len({hashed_row_id(table, key) for key, _ in merged}) == 2
 
 
 def test_customer_daily_aliases_of_one_model_keep_separate_rows_under_a_stable_id():
@@ -278,10 +189,7 @@ def test_customer_daily_aliases_of_one_model_keep_separate_rows_under_a_stable_i
         ),
     )
     assert sorted((row["model_group"], row["spend"]) for _, row in merged) == [("alias-a", 0.5), ("alias-b", 0.25)]
-    _, params = build_bulk_upsert(table, merged)
-    first_id, second_id = params[0], params[len(params) // 2]
-    assert first_id != second_id
-    assert build_bulk_upsert(table, merged[:1])[1][0] == first_id
+    assert len({hashed_row_id(table, key) for key, _ in merged}) == 2
 
 
 def test_app_daily_rows_split_but_empty_app_preserves_the_pre_app_hash() -> None:
@@ -316,7 +224,7 @@ def test_app_daily_rows_split_but_empty_app_preserves_the_pre_app_hash() -> None
         ),
     )
     assert len(merged) == 3
-    ids: Final = tuple(build_bulk_upsert(table, (row,))[1][0] for row in merged)
+    ids: Final = tuple(hashed_row_id(table, key) for key, _ in merged)
     assert len(set(ids)) == 3 and legacy_id in ids
     assert sorted(row["spend"] for _, row in merged) == [0.25, 0.25, 0.5]
 

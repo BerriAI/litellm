@@ -77,3 +77,9 @@ class TeamMembershipRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_TeamMembership.model_validate_json(row) for row in stored]
+
+    async def lock_team(self, team_id: str) -> None:
+        await self._repository.lock_team(team_id)
+
+    async def apply_member_charges(self, members: str) -> int:
+        return await self._repository.apply_member_charges(members)

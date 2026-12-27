@@ -218,4 +218,20 @@ impl EndUserRepository {
             })
             .await
     }
+    pub async fn charge_user(&self, user_id: &str, cost: f64) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "upsert",
+            table: Some("LiteLLM_EndUserTable"),
+            operation: Some("upsert"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::charge_user(db, user_id, cost).await,
+                )
+            })
+            .await
+    }
 }

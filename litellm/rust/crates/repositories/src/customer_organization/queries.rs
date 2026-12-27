@@ -309,6 +309,21 @@ pub(super) async fn records_by_customer_org_id_in(
     .await?)
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    customer_org_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/customer_organization/queries/increment_spend.sql",
+        customer_org_id,
+        cost
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

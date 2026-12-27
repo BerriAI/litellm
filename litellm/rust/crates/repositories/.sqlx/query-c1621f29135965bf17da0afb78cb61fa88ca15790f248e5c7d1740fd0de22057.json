@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT (SELECT COUNT(*) FROM \"LiteLLM_SpendLogDelivery\" WHERE is_batch) AS batch_count,\npg_total_relation_size('\"LiteLLM_SpendLogDelivery\"') AS table_bytes\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c1621f29135965bf17da0afb78cb61fa88ca15790f248e5c7d1740fd0de22057"
+}

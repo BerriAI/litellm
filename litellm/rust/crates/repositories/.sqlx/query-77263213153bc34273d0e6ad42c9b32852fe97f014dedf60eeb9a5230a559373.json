@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_CronJob\" SET ttl = (NOW() AT TIME ZONE 'UTC')\nWHERE cronjob_id = 'accounting_delivery' AND pod_id = $1 AND last_updated::text = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "77263213153bc34273d0e6ad42c9b32852fe97f014dedf60eeb9a5230a559373"
+}

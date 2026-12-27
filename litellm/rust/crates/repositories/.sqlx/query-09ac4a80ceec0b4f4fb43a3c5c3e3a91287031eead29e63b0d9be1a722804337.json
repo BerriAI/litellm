@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DailyModelUsage\" (\n    date, model_group, model, custom_llm_provider, task_type,\n    spend, prompt_tokens, completion_tokens, request_count, successful_requests, failed_requests, total_response_time_ms, timed_requests, updated_at\n)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, CURRENT_TIMESTAMP AT TIME ZONE 'UTC')\nON CONFLICT (date, model_group, model, custom_llm_provider, task_type) DO UPDATE\nSET spend = \"LiteLLM_DailyModelUsage\".spend + EXCLUDED.spend,\n    prompt_tokens = \"LiteLLM_DailyModelUsage\".prompt_tokens + EXCLUDED.prompt_tokens,\n    completion_tokens = \"LiteLLM_DailyModelUsage\".completion_tokens + EXCLUDED.completion_tokens,\n    request_count = \"LiteLLM_DailyModelUsage\".request_count + EXCLUDED.request_count,\n    successful_requests = \"LiteLLM_DailyModelUsage\".successful_requests + EXCLUDED.successful_requests,\n    failed_requests = \"LiteLLM_DailyModelUsage\".failed_requests + EXCLUDED.failed_requests,\n    total_response_time_ms = \"LiteLLM_DailyModelUsage\".total_response_time_ms + EXCLUDED.total_response_time_ms,\n    timed_requests = \"LiteLLM_DailyModelUsage\".timed_requests + EXCLUDED.timed_requests,\n    updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Float8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "09ac4a80ceec0b4f4fb43a3c5c3e3a91287031eead29e63b0d9be1a722804337"
+}

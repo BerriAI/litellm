@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_SpendLogs\" AS existing\nSET (\n    \"call_type\",\n    \"api_key\",\n    \"spend\",\n    \"total_tokens\",\n    \"prompt_tokens\",\n    \"completion_tokens\",\n    \"startTime\",\n    \"endTime\",\n    \"request_duration_ms\",\n    \"completionStartTime\",\n    \"model\",\n    \"model_id\",\n    \"model_group\",\n    \"custom_llm_provider\",\n    \"api_base\",\n    \"user\",\n    \"metadata\",\n    \"cache_hit\",\n    \"cache_key\",\n    \"request_tags\",\n    \"team_id\",\n    \"organization_id\",\n    \"end_user\",\n    \"requester_ip_address\",\n    \"messages\",\n    \"response\",\n    \"session_id\",\n    \"status\",\n    \"mcp_namespaced_tool_name\",\n    \"billing_agent_id\",\n    \"agent_id\",\n    \"proxy_server_request\",\n    \"litellm_call_id\",\n    \"created_at\",\n    \"updated_at\"\n) = (\n    SELECT changed.\"call_type\",\n        changed.\"api_key\",\n        changed.\"spend\",\n        changed.\"total_tokens\",\n        changed.\"prompt_tokens\",\n        changed.\"completion_tokens\",\n        changed.\"startTime\",\n        changed.\"endTime\",\n        changed.\"request_duration_ms\",\n        changed.\"completionStartTime\",\n        changed.\"model\",\n        changed.\"model_id\",\n        changed.\"model_group\",\n        changed.\"custom_llm_provider\",\n        changed.\"api_base\",\n        changed.\"user\",\n        changed.\"metadata\",\n        changed.\"cache_hit\",\n        changed.\"cache_key\",\n        changed.\"request_tags\",\n        changed.\"team_id\",\n        changed.\"organization_id\",\n        changed.\"end_user\",\n        changed.\"requester_ip_address\",\n        changed.\"messages\",\n        changed.\"response\",\n        changed.\"session_id\",\n        changed.\"status\",\n        changed.\"mcp_namespaced_tool_name\",\n        changed.\"billing_agent_id\",\n        changed.\"agent_id\",\n        changed.\"proxy_server_request\",\n        changed.\"litellm_call_id\",\n        changed.\"created_at\",\n        changed.\"updated_at\"\n    FROM jsonb_populate_record(existing, $3::jsonb) AS changed\n)\nWHERE existing.request_id = $1 AND existing.call_type = $2\n  AND existing.status = 'success' AND existing.spend = 0\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "890bd87aaf3f789c6885e29f8612887c050795c25a4660d759f9198158409e27"
+}

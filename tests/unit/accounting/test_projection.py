@@ -7,8 +7,8 @@ from typing import Final
 import pytest
 from pydantic import TypeAdapter
 
-from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.application import _window
+from litellm.accounting.delivery_projection import entity_transactions, project_deliveries
 from litellm.accounting.projection import project
 from litellm.accounting.snapshot import build_accounting_payload
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY

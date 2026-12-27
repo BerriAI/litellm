@@ -102,4 +102,25 @@ impl RustAppCustomerMemberRepository {
             })?,
         )
     }
+
+    fn increment_spend<'py>(
+        &self,
+        py: Python<'py>,
+        app_id: String,
+        customer_member_id: String,
+        cost: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .increment_spend(&app_id, &customer_member_id, cost)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

@@ -14,6 +14,8 @@ from litellm.proxy.guardrails.usage_tracking import (
     process_spend_logs_guardrail_usage,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _prisma() -> MagicMock:
     client = MagicMock()

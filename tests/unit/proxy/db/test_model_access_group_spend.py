@@ -13,6 +13,8 @@ from litellm.proxy.db.db_transaction_queue.redis_update_buffer import RedisUpdat
 from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_request_model_access_groups
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 class _FakeRouter:
     """Deployment lookup returning the access groups each deployment declares."""

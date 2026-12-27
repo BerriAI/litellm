@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH expired AS (\n    SELECT mail.organization_id, mail.period, mail.percentage FROM \"LiteLLM_OrganizationBudgetEmail\" mail\n    JOIN \"LiteLLM_OrganizationTable\" org USING (organization_id)\n    JOIN \"LiteLLM_BudgetTable\" budget USING (budget_id)\n    WHERE mail.next_attempt_at IS NULL AND mail.budget_reset_at < CURRENT_TIMESTAMP - INTERVAL '1 day'\n      AND mail.budget_reset_at IS DISTINCT FROM budget.budget_reset_at\n    ORDER BY mail.budget_reset_at LIMIT 32 FOR UPDATE OF mail SKIP LOCKED\n)\nDELETE FROM \"LiteLLM_OrganizationBudgetEmail\" mail USING expired\nWHERE (mail.organization_id, mail.period, mail.percentage) = (expired.organization_id, expired.period, expired.percentage)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "bdba6fc7a102b9c1fe0c3648e83b70d59991e27155515dcd12e6aa5f48df1a90"
+}

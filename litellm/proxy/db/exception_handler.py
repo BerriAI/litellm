@@ -287,6 +287,8 @@ class PrismaDBExceptionHandler:
         """True iff Postgres refused the rows themselves: a base ``DataError``, or a raw query failing with a data
         exception (SQLSTATE class 22), integrity violation (class 23) or a value too large for an index (class 54). Systemic raw failures such as a missing
         table (42P01) or a deadlock (40P01) stay False so the batch is retried instead of dropped."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate is not None and e.sqlstate[:2] in _REJECTED_ROW_SQLSTATE_CLASSES
         try:
             import prisma
         except ImportError:
@@ -361,6 +363,8 @@ class PrismaDBExceptionHandler:
     @staticmethod
     def is_deadlock_error(e: Exception) -> bool:
         """True iff ``e`` is a Postgres deadlock (P2034 / 40P01) surfaced through prisma."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate == "40P01"
         try:
             import prisma
         except ImportError:
@@ -460,8 +464,10 @@ class PrismaDBExceptionHandler:
 
     @staticmethod
     def is_transaction_expired_error(e: Exception) -> bool:
-        """True iff Prisma rolled back an interactive transaction that outlived its timeout, so nothing it wrote
+        """True iff the database rolled back an interactive transaction that outlived its timeout, so nothing it wrote
         was committed."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.transaction_expired
         try:
             import prisma
         except ImportError:
@@ -471,9 +477,9 @@ class PrismaDBExceptionHandler:
 
     @staticmethod
     def is_statement_timeout_error(e: Exception) -> bool:
-        """True iff Postgres cancelled a statement for exceeding ``statement_timeout`` (SQLSTATE 57014)."""
+        """True if PostgreSQL or a transaction deadline interrupted a running statement."""
         if isinstance(e, RustDatabaseFailure):
-            return e.sqlstate == _STATEMENT_TIMEOUT_SQLSTATE
+            return e.sqlstate == _STATEMENT_TIMEOUT_SQLSTATE or e.statement_timed_out
         try:
             import prisma
         except ImportError:

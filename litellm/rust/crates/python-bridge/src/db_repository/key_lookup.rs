@@ -863,4 +863,25 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+
+    fn increment_spend<'py>(
+        &self,
+        py: Python<'py>,
+        token: String,
+        cost: f64,
+        active_at: chrono::DateTime<chrono::Utc>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .increment_spend(&token, cost, active_at)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

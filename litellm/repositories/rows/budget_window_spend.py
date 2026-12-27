@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
@@ -28,4 +28,50 @@ class BudgetWindowSpendRowsRepository:
     ) -> int:
         return await self._repository.roll_window(
             entity_type, entity_id, duration, rust_database.utc(window_start), rust_database.utc(now)
+        )
+
+    async def existing_windows(
+        self,
+        entity_types: Sequence[str],
+        entity_ids: Sequence[str],
+        durations: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.existing_windows(
+            list(entity_types), list(entity_ids), list(durations), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def write_and_return_window(
+        self,
+        entity_type: str,
+        entity_id: str,
+        duration: str,
+        window_start: datetime,
+        opening_spend: float,
+        increment: float,
+        written_at: datetime,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.write_and_return_window(
+            (entity_type, entity_id, duration),
+            (rust_database.utc(window_start), opening_spend, increment),
+            rust_database.utc(written_at),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def write_window(
+        self,
+        entity_type: str,
+        entity_id: str,
+        duration: str,
+        window_start: datetime,
+        opening_spend: float,
+        increment: float,
+        written_at: datetime,
+    ) -> int:
+        return await self._repository.write_window(
+            (entity_type, entity_id, duration),
+            (rust_database.utc(window_start), opening_spend, increment),
+            rust_database.utc(written_at),
         )

@@ -20,6 +20,8 @@ import litellm.proxy.utils as utils_mod
 from litellm.proxy.db.spend_log_batching import spend_log_row_bytes
 from litellm.proxy.utils import PrismaClient, ProxyUpdateSpend, enqueue_spend_logs
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture(autouse=True)
 def reset_spend_log_queue_bytes() -> Iterator[None]:
@@ -87,6 +89,7 @@ async def test_update_end_user_spend_retries_on_connect_error(
     original exception bubbles up via ``_raise_failed_update_spend_exception``.
     """
     import httpx
+
     import litellm.proxy.utils as utils_mod
 
     sleeps: list[float] = []
@@ -351,6 +354,7 @@ async def test_update_spend_logs_failure_raises_after_retries(
     via ``_raise_failed_update_spend_exception``.
     """
     import httpx
+
     import litellm.proxy.utils as utils_mod
 
     async def _fake_sleep(_: float) -> None:

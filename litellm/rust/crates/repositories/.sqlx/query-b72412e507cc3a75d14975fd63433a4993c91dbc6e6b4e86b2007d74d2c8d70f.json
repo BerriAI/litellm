@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT COALESCE(SUM(spend), 0.0) AS total, COALESCE(SUM(spend), 0.0) AS before_batch FROM \"LiteLLM_SpendLogs\" WHERE api_key = $1 AND \"startTime\" >= ($2::timestamptz AT TIME ZONE 'UTC') AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_SpendLogDelivery\" delivery WHERE delivery.request_id = \"LiteLLM_SpendLogs\".request_id AND delivery.state IN ('pending', 'parked'))\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "b72412e507cc3a75d14975fd63433a4993c91dbc6e6b4e86b2007d74d2c8d70f"
+}

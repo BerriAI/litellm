@@ -208,7 +208,7 @@ impl Scope {
             step(&mut active.transaction).await
         })
         .await
-        .map_err(|_| Error::TransactionTimedOut)??;
+        .map_err(|_| Error::TransactionStatementTimedOut)??;
         *slot = Some(active);
         Ok(value)
     }

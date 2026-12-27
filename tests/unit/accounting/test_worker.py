@@ -28,13 +28,14 @@ from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KE
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter, lock_teams
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import PrismaClient, ProxyLogging
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryProjection,
     LedgerTransaction,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 _FIELDS: Final = TypeAdapter(dict[str, object])
 _INCREMENTS: Final = TypeAdapter(dict[str, dict[str, float]])
@@ -202,8 +203,7 @@ class _CustomerLedger:
 
     async def execute(self, query: str, *args: object) -> int:
         if query.startswith('INSERT INTO "LiteLLM_DailyCustomerMemberSpend"'):
-            columns: Final = re.findall(r'"([a-z_]+)"', query.split("VALUES", 1)[0])[:-1]
-            values: Final = dict(zip(columns, args, strict=True))
+            (values,) = _CUSTOMER_ROWS.validate_json(str(args[0]))
             self.daily = {
                 name: self.daily.get(name, 0) + value
                 for name, value in values.items()
@@ -224,6 +224,7 @@ class _CustomerLedger:
         return 1
 
 
+_CUSTOMER_ROWS: Final = TypeAdapter(tuple[dict[str, object], ...])
 _CUSTOMER_PAYLOAD: Final = json.dumps(
     {
         "request_id": "customer-completed-request",
@@ -731,9 +732,9 @@ async def _statement_limit_ms(seconds_left: float) -> int:
     await repository.apply_pending(_raising_for("r1", ValueError("rejected")), retry_only=True, max_attempts=3)
     transaction: Final = database.tx.return_value.__aenter__.return_value
     (limit,) = {call.args[0] for call in transaction.execute_raw.await_args_list if "statement_timeout" in call.args[0]}
-    matched: Final = re.fullmatch(r"SET LOCAL statement_timeout = '(\d+)s'", limit)
+    matched: Final = re.fullmatch(r"SET LOCAL statement_timeout = '?(\d+)(ms)?'?", limit)
     assert matched is not None, limit
-    return int(matched[1]) * 1000
+    return int(matched[1])
 
 
 @pytest.mark.asyncio

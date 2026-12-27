@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_DailyGuardrailUsageUnits\" (\n    guardrail_id, date, team_id, api_key, usage_unit,\n    units, cost, untracked_units, updated_at\n)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, CURRENT_TIMESTAMP AT TIME ZONE 'UTC')\nON CONFLICT (guardrail_id, date, team_id, api_key, usage_unit) DO UPDATE\nSET units = \"LiteLLM_DailyGuardrailUsageUnits\".units + EXCLUDED.units,\n    cost = \"LiteLLM_DailyGuardrailUsageUnits\".cost + EXCLUDED.cost,\n    untracked_units = \"LiteLLM_DailyGuardrailUsageUnits\".untracked_units + EXCLUDED.untracked_units,\n    updated_at = EXCLUDED.updated_at\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Float8",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d09dbb04ef9441e8d9cd69d5e44e5e0e0221226fbc61647170b215fc81c8c154"
+}

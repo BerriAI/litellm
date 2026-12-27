@@ -11,10 +11,9 @@ from datetime import datetime, timezone
 from functools import partial
 from itertools import groupby
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypeVar
+from typing import Final, NamedTuple, Protocol, TypeVar
 
 from pydantic import TypeAdapter
-from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_BYTES, SPEND_LOG_WRITE_BATCH_MAX_ROWS
@@ -23,16 +22,12 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import DB_RETRY_SAFE_ERROR_TYPES
 from litellm.proxy.db.spend_log_batching import spend_log_write_batches
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.table_repositories import (
     DailyGuardrailMetricsRepository,
-    DailyGuardrailUsageUnitsRepository,
     SpendLogGuardrailIndexRepository,
 )
-
-if TYPE_CHECKING:
-    from prisma import types as prisma_types
-
 
 _UPSERT_RETRY_TIMES: Final = 3
 _MAX_PENDING_ROWS: Final = 10_000
@@ -85,18 +80,6 @@ def _usage_unit_increment(units: int, cost: float | None) -> UsageUnitIncrement:
 class _MetricsKey(NamedTuple):
     guardrail_id: str
     date: str
-
-
-class _UsageUnitCompoundKey(TypedDict):
-    guardrail_id: ReadOnly[str]
-    date: ReadOnly[str]
-    team_id: ReadOnly[str]
-    api_key: ReadOnly[str]
-    usage_unit: ReadOnly[str]
-
-
-class _UsageUnitWhereUnique(TypedDict):
-    guardrail_id_date_team_id_api_key_usage_unit: ReadOnly[_UsageUnitCompoundKey]
 
 
 class PendingRollups:
@@ -303,51 +286,23 @@ def _sum_usage_unit_increments(
     )
 
 
-class GuardrailUsageDatabase(Protocol):
-    @property
-    def litellm_dailyguardrailusageunits(self) -> TableActions[object]: ...
-
-
 async def upsert_usage_unit_row(
     prisma_client: PrismaClient,
     key: UsageUnitKey,
     increment: UsageUnitIncrement,
-    outer_transaction: GuardrailUsageDatabase | None = None,
+    outer_transaction: database_transactions.QueryTransaction | None = None,
 ) -> None:
-    row: Final[prisma_types.LiteLLM_DailyGuardrailUsageUnitsCreateInput] = {
-        "guardrail_id": key.guardrail_id,
-        "date": key.date,
-        "team_id": key.team_id,
-        "api_key": key.api_key,
-        "usage_unit": key.usage_unit,
-        "units": increment.units,
-        "cost": increment.cost,
-        "untracked_units": increment.untracked_units,
-    }
-    where: Final[_UsageUnitWhereUnique] = {
-        "guardrail_id_date_team_id_api_key_usage_unit": {
-            "guardrail_id": key.guardrail_id,
-            "date": key.date,
-            "team_id": key.team_id,
-            "api_key": key.api_key,
-            "usage_unit": key.usage_unit,
-        }
-    }
-    # A row written before the cost column has NULL cost, and NULL + x stays NULL, so it keeps reading as unknown
-    data: Final[prisma_types.LiteLLM_DailyGuardrailUsageUnitsUpsertInput] = {
-        "create": row,
-        "update": {
-            "units": {"increment": increment.units},
-            "cost": {"increment": increment.cost},
-            "untracked_units": {"increment": increment.untracked_units},
-        },
-    }
-    table: Final = (
-        outer_transaction.litellm_dailyguardrailusageunits
-        if outer_transaction is not None
-        else DailyGuardrailUsageUnitsRepository(prisma_client).table
+    db: Final = prisma_client if outer_transaction is None else outer_transaction
+    await database_rows.DailyGuardrailUsageUnitsRowsRepository(db).increment_usage(
+        key.guardrail_id,
+        key.date,
+        key.team_id,
+        key.api_key,
+        key.usage_unit,
+        increment.units,
+        increment.cost,
+        increment.untracked_units,
     )
-    await table.upsert(where=where, data=data)
 
 
 def latency_columns_are_missing(error: Exception) -> bool:

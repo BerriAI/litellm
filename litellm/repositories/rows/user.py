@@ -167,3 +167,6 @@ class UserRowsRepository:
     async def lock_user_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_user_allowlists(model_name)
         return rust_database.raw_rows(stored)
+
+    async def increment_spend(self, user_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(user_id, cost)

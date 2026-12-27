@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BudgetWindowSpend\" (entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at) VALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), $5, ($7::timestamptz AT TIME ZONE 'UTC'), ($7::timestamptz AT TIME ZONE 'UTC')) ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE SET spend = CASE WHEN \"LiteLLM_BudgetWindowSpend\".window_start >= EXCLUDED.window_start THEN \"LiteLLM_BudgetWindowSpend\".spend + $6 ELSE EXCLUDED.spend END, window_start = GREATEST(\"LiteLLM_BudgetWindowSpend\".window_start, EXCLUDED.window_start), updated_at = ($7::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Float8",
+        "Float8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f7785eb02d2e8952da591366bc5c9eddc01b3344db17449253a2159ceaeae3ab"
+}

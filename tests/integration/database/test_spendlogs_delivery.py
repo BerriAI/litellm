@@ -4,7 +4,7 @@ import threading
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from itertools import chain, count
 from pathlib import Path
 from typing import Final
@@ -21,6 +21,9 @@ from litellm_proxy_extras.request_log_indexes import (
 from prisma import Prisma
 
 from litellm.proxy.db.db_spend_update_writer import lock_teams
+from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.repositories.accounting_delivery_repository import (
     AccountingDeliveryRepository,
     DeliveryBatchResult,
@@ -28,8 +31,9 @@ from litellm.repositories.accounting_delivery_repository import (
     DrainLock,
     LedgerTransaction,
 )
-from litellm.repositories.spend_log_insert import spend_log_insert_statement
+from litellm.repositories.spend_log_insert import encode_spend_logs
 from tests.integration._support.database import scratch_database
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.integration._support.timing import assert_enforced_within
 
 _MIGRATIONS: Final = Path(__file__).resolve().parents[3] / "litellm/proxy-extras/litellm_proxy_extras/migrations"
@@ -39,16 +43,43 @@ _RUST_DELIVERY_INSERT: Final = (
 )
 
 
+_QUERIES: Final = Path(__file__).resolve().parents[3] / "litellm/rust/crates/repositories/src"
+_LOG_INSERT: Final = (_QUERIES / "spend_log/queries/insert_spend_log_rows.sql").read_text()
+_DELIVERIES: Final = _QUERIES / "spend_log_delivery/queries"
+
+
+def _totals(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("CREATE TABLE totals (spend float8 NOT NULL,updated_at timestamp)")
+    connection.execute("INSERT INTO totals(spend) VALUES (0)")
+    connection.execute("""CREATE VIEW "LiteLLM_OrganizationTable" AS
+        SELECT 'total'::text AS organization_id, spend, updated_at FROM totals""")
+
+
+def _slow_totals(connection: psycopg.Connection[tuple[object, ...]]) -> None:
+    connection.execute("""
+        CREATE FUNCTION delay_total() RETURNS trigger LANGUAGE plpgsql AS
+        $$ BEGIN PERFORM pg_sleep(3); RETURN NEW; END $$;
+        CREATE TRIGGER delay_charge BEFORE UPDATE ON totals
+        FOR EACH ROW EXECUTE FUNCTION delay_total();
+    """)
+
+
 @pytest.fixture
 def delivery_database(request: pytest.FixtureRequest) -> Iterator[psycopg.Connection[tuple[object, ...]]]:
     with scratch_database("spendlogs_delivery") as url, psycopg.connect(url, autocommit=True) as connection:
+        connection.execute("SET TIME ZONE 'UTC'")
         if getattr(request, "param", "public") == "ledger_tenant":
             connection.execute("CREATE SCHEMA ledger_tenant")
             connection.execute("SET search_path TO ledger_tenant")
         connection.execute((_MIGRATIONS / "20261027000000_add_accounting_ledger_tables/migration.sql").read_text())
         connection.execute("""CREATE TABLE "LiteLLM_SpendLogs" (
             request_id text PRIMARY KEY, call_type text NOT NULL, spend float8 NOT NULL DEFAULT 0,
-            status text,
+            status text, api_key text, total_tokens int, prompt_tokens int, completion_tokens int,
+            "endTime" timestamp(3), request_duration_ms int, "completionStartTime" timestamp(3), model text,
+            model_id text,model_group text,custom_llm_provider text,api_base text,"user" text,
+            cache_hit text, cache_key text, request_tags jsonb, team_id text, organization_id text,
+            end_user text, requester_ip_address text, messages jsonb, response jsonb, session_id text,
+            mcp_namespaced_tool_name text, billing_agent_id text,agent_id text,proxy_server_request jsonb,litellm_call_id text,
             metadata jsonb DEFAULT '{}', "startTime" timestamp(3) NOT NULL,
             created_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
             updated_at timestamp(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
@@ -62,11 +93,9 @@ def _insert(
 ) -> None:
     from psycopg.types.json import Jsonb
 
-    statement: Final = spend_log_insert_statement(rows)
+    encoded: Final = encode_spend_logs(rows)
     with connection.transaction():
-        inserted: Final = {
-            row[0] for row in connection.execute(statement[0].replace("$1", "%s"), (statement[1],)).fetchall()
-        }
+        inserted: Final = {row[0] for row in connection.execute(_LOG_INSERT.replace("$1", "%s"), (encoded,)).fetchall()}
         for row in rows:
             if ledger and row["request_id"] in inserted:
                 connection.execute(
@@ -127,7 +156,9 @@ async def test_delivery_first_acceptance_deduplicates_all_storage_modes(
         delivery_database.execute('DELETE FROM "LiteLLM_SpendLogs"')
 
     async def apply(transaction, deliveries):
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(deliveries[0].row["spend"]))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(deliveries[0].row["spend"])
+        )
 
     worker = AccountingDeliveryRepository(delivery_client)
     assert (await worker.apply_pending(apply)).applied == 1
@@ -179,7 +210,6 @@ async def test_batch_charged_before_the_ledger_is_not_charged_again(
 async def test_transaction_a_rolls_back_payload_and_log_on_failure(delivery_database, delivery_client, table):
     from types import SimpleNamespace
 
-    from prisma.errors import PrismaError
     from psycopg import sql
 
     from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -190,8 +220,9 @@ async def test_transaction_a_rolls_back_payload_and_log_on_failure(delivery_data
         )
     )
     repository = SpendLogsRepository(SimpleNamespace(db=delivery_client, writer_db=delivery_client))
-    with pytest.raises(PrismaError):
+    with pytest.raises(transactions.QueryFailure) as failure:
         await repository.insert_with_deliveries(tuple(_with_payload(_row(name)) for name in ("good", "poison")))
+    assert failure.value.sqlstate == "23514"
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (0,)
     assert delivery_database.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (0,)
 
@@ -202,19 +233,17 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
 ) -> None:
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     client: Final = Prisma(datasource={"url": url})
-    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
-    delivery_database.execute("INSERT INTO totals VALUES (0)")
+    _totals(delivery_database)
     _insert(delivery_database, (_row("bad"), _row("good")))
 
     async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw(
-            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(row.row["spend"])) for row in rows)
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", sum((float(str(row.row["spend"])) for row in rows))
         )
         if any(row.row["request_id"] == "bad" for row in rows):
             raise ValueError("Invalid projected destination")
 
-    await client.connect()
-    try:
+    async with connected_proxy_database(url), client:
         repository: Final = AccountingDeliveryRepository(client)
         failed: Final = await repository.apply_pending(apply, max_attempts=2)
         assert failed.failed == 2
@@ -233,8 +262,6 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
             'SELECT request_id, state::text FROM "LiteLLM_SpendLogDelivery" ORDER BY request_id'
         ).fetchall() == [("bad", "parked"), ("good", "applied")]
         assert (await repository.apply_pending(apply)).applied == 0
-    finally:
-        await client.disconnect()
 
 
 @pytest.mark.asyncio
@@ -245,9 +272,9 @@ async def test_a_locked_database_defers_new_and_retried_deliveries_for_seconds_w
     delivery_database.execute("""UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 8 WHERE delivery_id = 'retried'""")
 
     async def apply(transaction, deliveries):
-        await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
-        await transaction.execute_raw(
-            "UPDATE totals SET spend = spend + $1::float8", sum(float(row.row["spend"]) for row in deliveries)
+        await apply_rollup_lock_timeout(transaction, 50)
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", sum((float(row.row["spend"]) for row in deliveries))
         )
 
     repository = AccountingDeliveryRepository(delivery_client)
@@ -290,18 +317,19 @@ def _teams_of(
 
 
 async def _charge_teams(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
-    await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
+    await apply_rollup_lock_timeout(transaction, 50)
     await lock_teams(transaction, _teams_of(deliveries))
     for delivery in deliveries:
-        await transaction.execute_raw(
-            "UPDATE team_totals SET spend = spend + $1::float8 WHERE team = $2",
-            float(str(delivery.row["spend"])),
-            _team(delivery)[0],
+        await database_rows.TeamRowsRepository(transaction).increment_spend(
+            _team(delivery)[0], float(str(delivery.row["spend"]))
         )
 
 
 def _team_totals(connection: psycopg.Connection[tuple[object, ...]], teams: Sequence[str]) -> None:
-    connection.execute("CREATE TABLE team_totals (team text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    connection.execute(
+        "CREATE TABLE team_totals (team text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0, updated_at timestamp)"
+    )
+    connection.execute('CREATE VIEW "LiteLLM_TeamTable" AS SELECT team AS team_id,spend,updated_at FROM team_totals')
     connection.execute("INSERT INTO team_totals (team) SELECT unnest(%s::text[])", (list(teams),))
 
 
@@ -404,6 +432,7 @@ async def test_a_lock_held_on_one_team_leaves_only_that_teams_retries_waiting_se
     ids=["split-by-team", "one-team"],
 )
 async def test_a_delivery_another_worker_deferred_after_a_lock_timeout_keeps_that_workers_delay(
+    monkeypatch: pytest.MonkeyPatch,
     delivery_database: psycopg.Connection[tuple[object, ...]],
     delivery_client: Prisma,
     names: tuple[str, ...],
@@ -418,12 +447,13 @@ async def test_a_delivery_another_worker_deferred_after_a_lock_timeout_keeps_tha
         await applied.put(tuple(str(item.row["request_id"]) for item in deliveries))
         await _charge_teams(transaction, deliveries)
 
+    _change_before_second_transaction(
+        monkeypatch,
+        delivery_database,
+        """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = '2999-01-01' WHERE delivery_id = 'held-1'""",
+    )
     repository: Final = AccountingDeliveryRepository(
-        _ChangedElsewhereBeforeSecondTransaction(
-            delivery_client,
-            delivery_database,
-            """UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = '2999-01-01' WHERE delivery_id = 'held-1'""",
-        ),
+        delivery_client,
         clock=lambda: 0.0,
     )
 
@@ -451,17 +481,15 @@ def _team_unless_solo(delivery: DeliveryProjection) -> tuple[str, ...]:
 async def _lock_teams_then_charge_keys(
     transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]
 ) -> None:
-    await transaction.execute_raw("SET LOCAL lock_timeout = '50ms'")
+    await apply_rollup_lock_timeout(transaction, 50)
     await lock_teams(transaction, _teams_of(deliveries, _team_unless_solo))
     await _charge_keys(transaction, deliveries)
 
 
 async def _charge_keys(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
     for delivery in deliveries:
-        await transaction.execute_raw(
-            "UPDATE key_totals SET spend = spend + $1::float8 WHERE key = $2",
-            float(str(delivery.row["spend"])),
-            _key(delivery),
+        await database_rows.KeyLookupRowsRepository(transaction).increment_spend(
+            _key(delivery), float(str(delivery.row["spend"])), datetime.now(timezone.utc)
         )
 
 
@@ -548,7 +576,12 @@ async def test_a_lock_timeout_holds_back_every_delivery_of_the_lock_group_that_m
     rows: list[tuple[object, ...]],
     spend: list[tuple[object, ...]],
 ) -> None:
-    delivery_database.execute("CREATE TABLE key_totals (key text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0)")
+    delivery_database.execute(
+        "CREATE TABLE key_totals (key text PRIMARY KEY, spend float8 NOT NULL DEFAULT 0,total_spend float8 DEFAULT 0,last_active timestamp,updated_at timestamp)"
+    )
+    delivery_database.execute(
+        'CREATE VIEW "LiteLLM_VerificationToken" AS SELECT key AS token,spend,total_spend,last_active,updated_at FROM key_totals'
+    )
     delivery_database.execute("INSERT INTO key_totals (key) VALUES ('a'), ('b')")
     seed(delivery_database, names)
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
@@ -632,29 +665,32 @@ async def test_after_two_locked_teams_the_rest_of_the_batch_waits_untried_at_the
     ]
 
 
-class _ChangedElsewhereBeforeSecondTransaction:
-    def __init__(
-        self,
-        client: Prisma,
-        database: psycopg.Connection[tuple[object, ...]],
-        statement: str,
-        timeout: timedelta = timedelta(minutes=1),
-    ) -> None:
-        self._client: Final = client
-        self._database: Final = database
-        self._statement: Final = statement
-        self._timeout: Final = timeout
-        self._transactions: Final = count(1)
+def _change_before_second_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+    database: psycopg.Connection[tuple[object, ...]],
+    statement: str,
+    timeout: timedelta = timedelta(minutes=1),
+) -> None:
+    start: Final = transactions.transaction
+    attempts: Final = count(1)
 
-    def tx(self, *, timeout: timedelta) -> AbstractAsyncContextManager[Prisma]:
-        if next(self._transactions) == 2:
-            self._database.execute(self._statement)
-        return self._client.tx(timeout=min(timeout, self._timeout))
+    def open_transaction(
+        client: object, *, timeout_ms: int, statement_timeout_ms: int | None = None
+    ) -> AbstractAsyncContextManager[LedgerTransaction]:
+        if next(attempts) == 2:
+            database.execute(statement)
+        return start(
+            client,
+            timeout_ms=min(timeout_ms, int(timeout.total_seconds() * 1000)),
+            statement_timeout_ms=statement_timeout_ms,
+        )
+
+    monkeypatch.setattr(transactions, "transaction", open_transaction)
 
 
 @pytest.mark.asyncio
 async def test_a_failed_full_batch_is_scheduled_for_retry_within_one_short_transaction(
-    delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
+    monkeypatch: pytest.MonkeyPatch, delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
     batch: Final = 5000
     _insert(delivery_database, tuple(_row(f"request-{index}") for index in range(batch)))
@@ -663,14 +699,13 @@ async def test_a_failed_full_batch_is_scheduled_for_retry_within_one_short_trans
     async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
         raise ConnectionError("database went away")
 
-    repository: Final = AccountingDeliveryRepository(
-        _ChangedElsewhereBeforeSecondTransaction(
-            delivery_client,
-            delivery_database,
-            """UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 7 WHERE delivery_id = 'request-1'""",
-            timedelta(seconds=2),
-        )
+    _change_before_second_transaction(
+        monkeypatch,
+        delivery_database,
+        """UPDATE "LiteLLM_SpendLogDelivery" SET attempts = 7 WHERE delivery_id = 'request-1'""",
+        timedelta(seconds=2),
     )
+    repository: Final = AccountingDeliveryRepository(delivery_client)
     before_failure: Final = delivery_database.execute("SELECT NOW() AT TIME ZONE 'UTC'").fetchall()[0][0]
     result: Final = await repository.apply_pending(apply, batch_size=batch, retry_only=False)
 
@@ -690,13 +725,9 @@ async def test_a_failed_full_batch_is_scheduled_for_retry_within_one_short_trans
 async def delivery_client(delivery_database: psycopg.Connection[tuple[object, ...]]) -> AsyncIterator[Prisma]:
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{delivery_database.info.dbname}"))
     client: Final = Prisma(datasource={"url": url})
-    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
-    delivery_database.execute("INSERT INTO totals VALUES (0)")
-    await client.connect()
-    try:
+    _totals(delivery_database)
+    async with connected_proxy_database(url), client:
         yield client
-    finally:
-        await client.disconnect()
 
 
 _RETRY_INDEX_NAME: Final = "LiteLLM_SpendLogDelivery_retry_due_idx"
@@ -750,7 +781,9 @@ async def test_two_drains_at_once_claim_different_rows_and_charge_each_once(
         await charge(transaction, rows)
 
     async def charge(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(str(rows[0].row["spend"]))
+        )
 
     repository: Final = AccountingDeliveryRepository(delivery_client)
     first: Final = asyncio.create_task(repository.apply_pending(apply, batch_size=1))
@@ -770,8 +803,8 @@ async def test_two_drains_at_once_claim_different_rows_and_charge_each_once(
 
 
 async def _charge_total(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-    await transaction.execute_raw(
-        "UPDATE totals SET spend = spend + $1::float8", sum(float(str(delivery.row["spend"])) for delivery in rows)
+    await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+        "total", sum((float(str(delivery.row["spend"])) for delivery in rows))
     )
 
 
@@ -888,8 +921,9 @@ async def test_a_batch_that_would_still_be_running_when_its_drain_lock_expires_i
     delivery_database.execute((_MIGRATIONS / "20250329084805_new_cron_job_table/migration.sql").read_text())
     _insert(delivery_database, (_row("slow"),))
 
+    _slow_totals(delivery_database)
+
     async def charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("SELECT pg_sleep(3)")
         await _charge_total(transaction, rows)
 
     repository: Final = AccountingDeliveryRepository(
@@ -965,7 +999,7 @@ def test_a_hand_built_due_retry_index_is_adopted_in_its_own_schema_and_a_rerun_b
 def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
     delivery_database: psycopg.Connection[tuple[object, ...]], plan_cache_mode: str, due_retries: int
 ) -> None:
-    from litellm.repositories.accounting_delivery_repository import _CLAIM_RETRY
+    _CLAIM_RETRY: Final = (_DELIVERIES / "claim_retries.sql").read_text()
 
     delivery_database.execute(
         'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, next_attempt_at) '
@@ -1000,7 +1034,7 @@ def test_a_retry_claim_reads_only_due_retries_behind_a_large_fresh_backlog(
 def test_a_fresh_claim_reads_only_fresh_rows_behind_a_large_due_retry_backlog(
     delivery_database: psycopg.Connection[tuple[object, ...]], plan_cache_mode: str, fresh_rows: int
 ) -> None:
-    from litellm.repositories.accounting_delivery_repository import _CLAIM_FRESH
+    _CLAIM_FRESH: Final = (_DELIVERIES / "claim_fresh.sql").read_text()
 
     delivery_database.execute(
         'INSERT INTO "LiteLLM_SpendLogDelivery" '
@@ -1037,7 +1071,7 @@ def test_a_fresh_claim_reads_only_fresh_rows_behind_a_large_due_retry_backlog(
 def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_table(
     delivery_database: psycopg.Connection[tuple[object, ...]], batch_rows: int
 ) -> None:
-    from litellm.repositories.accounting_delivery_repository import _STORAGE
+    _STORAGE: Final = (_DELIVERIES / "storage.sql").read_text()
 
     delivery_database.execute(
         'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch) '
@@ -1054,7 +1088,7 @@ def test_the_storage_report_counts_batch_rows_without_reading_a_large_non_batch_
     assert table_pages is not None and table_pages[0] > 1000
 
     counted: Final = delivery_database.execute(_STORAGE).fetchone()
-    assert counted is not None and counted[0] == batch_rows
+    assert counted is not None and counted[0]["batch_count"] == batch_rows
     explained: Final = delivery_database.execute(f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {_STORAGE}").fetchone()
     assert explained is not None
     plan: Final = explained[0][0]["Plan"]
@@ -1069,8 +1103,7 @@ async def test_a_delivery_the_rust_writer_stores_is_due_on_a_database_behind_utc
 
     name: Final = delivery_database.info.dbname
     delivery_database.execute(f"ALTER DATABASE \"{name}\" SET timezone = 'America/Los_Angeles'")
-    delivery_database.execute("CREATE TABLE totals (spend float8 NOT NULL)")
-    delivery_database.execute("INSERT INTO totals VALUES (0)")
+    _totals(delivery_database)
     delivery_database.execute("SET TimeZone = 'UTC'")
     _insert(delivery_database, (_row("utc"),), ledger=False)
     delivery_database.execute(
@@ -1090,16 +1123,15 @@ async def test_a_delivery_the_rust_writer_stores_is_due_on_a_database_behind_utc
     )
 
     async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(str(rows[0].row["spend"]))
+        )
 
     url: Final = urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
     client: Final = Prisma(datasource={"url": url})
-    await client.connect()
-    try:
+    async with connected_proxy_database(url), client:
         assert (await client.query_raw("SHOW TimeZone"))[0]["TimeZone"] == "America/Los_Angeles"
         result: Final = await AccountingDeliveryRepository(client).apply_pending(apply)
-    finally:
-        await client.disconnect()
     assert result.applied == 1
     assert delivery_database.execute("SELECT spend FROM totals").fetchone() == (0.5,)
 
@@ -1114,7 +1146,9 @@ async def test_cancelled_worker_rolls_back_and_restart_applies_once(
     hold: Final = asyncio.Event()
 
     async def interrupted(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(str(rows[0].row["spend"]))
+        )
         wrote.set()
         await hold.wait()
 
@@ -1131,7 +1165,9 @@ async def test_cancelled_worker_rolls_back_and_restart_applies_once(
     )
 
     async def complete(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(str(rows[0].row["spend"]))
+        )
 
     assert (await repository.apply_pending(complete)).applied == 1
     assert (await repository.apply_pending(complete)).applied == 0
@@ -1146,7 +1182,9 @@ async def test_worker_applies_accounting_after_spend_logs_are_deleted(
     delivery_database.execute('DELETE FROM "LiteLLM_SpendLogs"')
 
     async def apply(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
-        await transaction.execute_raw("UPDATE totals SET spend = spend + $1::float8", float(str(rows[0].row["spend"])))
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", float(str(rows[0].row["spend"]))
+        )
 
     repository: Final = AccountingDeliveryRepository(delivery_client)
     assert (await repository.apply_pending(apply)).applied == 1
@@ -1180,7 +1218,7 @@ async def test_receipt_cleanup_keeps_pending_and_parked_rows_and_reports_lag(
 async def test_backlog_reads_only_unapplied_deliveries_however_many_receipts_are_retained(
     delivery_database: psycopg.Connection[tuple[object, ...]], delivery_client: Prisma
 ) -> None:
-    from litellm.repositories.accounting_delivery_repository import _BACKLOG
+    _BACKLOG: Final = (_DELIVERIES / "backlog.sql").read_text()
 
     delivery_database.execute(
         'INSERT INTO "LiteLLM_SpendLogDelivery" (delivery_id, request_id, accounting_payload, is_batch, state, applied_at) '
@@ -1264,8 +1302,8 @@ async def test_a_payload_the_engine_cannot_decode_never_blocks_other_deliveries(
     )
 
     async def apply(transaction, deliveries):
-        await transaction.execute_raw(
-            "UPDATE totals SET spend = spend + $1::float8", sum(float(row.row["spend"]) for row in deliveries)
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", sum((float(row.row["spend"]) for row in deliveries))
         )
 
     repository = AccountingDeliveryRepository(delivery_client)
@@ -1490,7 +1528,6 @@ async def _charge_unless_bad(transaction: LedgerTransaction, rows: tuple[Deliver
 
 async def _charge_slowly(transaction: LedgerTransaction, rows: tuple[DeliveryProjection, ...]) -> None:
     await _charge_total(transaction, rows)
-    await transaction.execute_raw("SELECT pg_sleep(3)")
 
 
 @pytest.mark.asyncio
@@ -1507,6 +1544,8 @@ async def test_a_batch_that_keeps_failing_is_retried_whole_after_4_then_8_second
     error: str,
 ) -> None:
     _insert(delivery_database, (_row("a"), _row("bad"), _row("c")))
+    if apply is _charge_slowly:
+        _slow_totals(delivery_database)
     repository: Final = AccountingDeliveryRepository(
         delivery_client, transaction_timeout=timedelta(seconds=transaction_seconds)
     )
@@ -1548,8 +1587,8 @@ async def test_healthy_retries_apply_together_in_one_batch(
 
     async def apply(transaction: LedgerTransaction, deliveries: tuple[DeliveryProjection, ...]) -> None:
         await batches.put(tuple(str(item.row["request_id"]) for item in deliveries))
-        await transaction.execute_raw(
-            "UPDATE totals SET spend = spend + $1::float8", sum(float(str(item.row["spend"])) for item in deliveries)
+        await database_rows.OrganizationRowsRepository(transaction).increment_spend(
+            "total", sum((float(str(item.row["spend"])) for item in deliveries))
         )
 
     result: Final = await AccountingDeliveryRepository(delivery_client, clock=lambda: 0.0).apply_pending(

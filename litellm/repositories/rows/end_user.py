@@ -74,3 +74,6 @@ class EndUserRowsRepository:
 
     async def delete_rows_by_user_id_in(self, user_id_in: Sequence[str]) -> int:
         return await self._repository.delete_rows_by_user_id_in(list(user_id_in))
+
+    async def charge_user(self, user_id: str, cost: float) -> int:
+        return await self._repository.charge_user(user_id, cost)

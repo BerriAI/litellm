@@ -197,6 +197,21 @@ pub(super) async fn lock_org_allowlists(
     .await?)
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/organization/queries/increment_spend.sql",
+        organization_id,
+        cost
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

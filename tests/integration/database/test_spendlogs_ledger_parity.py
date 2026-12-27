@@ -1,36 +1,37 @@
-import contextlib
 import asyncio
+import contextlib
 import json
 import os
-import uuid
 import subprocess
 import sys
 import time
-from collections.abc import AsyncIterator, Iterator, Awaitable
+import uuid
+from collections.abc import AsyncIterator, Awaitable, Iterator
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Final, TypeVar
 
 import psycopg
-from psycopg import sql
 import pytest
-import litellm
+from psycopg import sql
 
+import litellm
 from litellm.accounting.application import apply_deliveries
 from litellm.caching.dual_cache import DualCache
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.constants import BILLED_RETRY_ATTEMPT_METADATA_KEY, INTERNAL_CALL_ORIGIN_METADATA_KEY
-from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
 from litellm.proxy import proxy_server
 from litellm.proxy._types import SpendLogsMetadataFields
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
 from litellm.proxy.db.model_usage_rollup import flush_model_usage_transactions
 from litellm.proxy.guardrails.usage_tracking import PendingRollups, process_spend_logs_guardrail_usage
-from litellm.proxy.utils import PrismaClient
-from litellm.redis.stores.auth_cache import AuthObject
 from litellm.proxy.hooks.model_budget_shared_windows import DatabaseSharedWindows
 from litellm.proxy.hooks.model_max_budget_limiter import PROXY_VirtualKeyModelMaxBudgetLimiter
+from litellm.proxy.spend_tracking.spend_tracking_utils import spend_log_row_with_retained_metadata
+from litellm.proxy.utils import PrismaClient
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rust_database
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.accounting_delivery_repository import AccountingDeliveryRepository
 from litellm.repositories.database import Database
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
@@ -86,7 +87,7 @@ async def test_worker_drains_a_backlog_in_one_run_one_configured_batch_per_trans
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     writer = DBSpendUpdateWriter()
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0.25)
         stored = await client.writer_db.query_raw('SELECT to_jsonb(s) AS row FROM "LiteLLM_SpendLogs" s')
@@ -104,7 +105,7 @@ async def test_worker_drains_a_backlog_in_one_run_one_configured_batch_per_trans
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (row_count * 0.25,)
             assert connection.execute('SELECT COUNT(*) FROM "LiteLLM_DailyUserSpend"').fetchone() == (row_count if distinct_models else 1,)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -123,13 +124,13 @@ async def test_worker_removes_more_expired_receipts_than_one_cleanup_batch_in_on
             "SELECT 'expired-' || n, 'expired-' || n, '{}'::jsonb, false, 'applied', "
             "CURRENT_TIMESTAMP - INTERVAL '2 days' FROM generate_series(1, 501) AS n"
         )
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         await flush_accounting_deliveries(DBSpendUpdateWriter(), client, proxy_server.proxy_logging_obj)
         with psycopg.connect(parity_database) as connection:
             assert connection.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery"').fetchone() == (0,)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -173,7 +174,7 @@ async def test_worker_checks_storage_and_repeats_delay_alerts_once_per_interval(
         await flush_accounting_deliveries(writer, client, alerts)
         return tuple(message.split(",")[0] for message in alerts.messages[before:])
 
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         first: Final = await flush_at(0.0)
         with psycopg.connect(parity_database, autocommit=True) as connection:
@@ -184,7 +185,7 @@ async def test_worker_checks_storage_and_repeats_delay_alerts_once_per_interval(
         within: Final = (await flush_at(10.0), await flush_at(99.0))
         after: Final = await flush_at(100.0)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
     delayed: Final = "Accounting deliveries are delayed. Pending=1"
     assert first == ("Accounting delivery storage requires review. Retained batches=0", delayed)
@@ -231,10 +232,7 @@ async def test_registered_proxy_callbacks_charge_model_windows_before_persisting
     )
     logging.model_call_details["response_cost"] = 0.25
     response = ModelResponse(id="registered-window", model="ledger-test", usage=Usage(prompt_tokens=10, completion_tokens=5))
-    await client.db.connect()
-    database: Final = await Database.open(
-        client, parity_database, None, writer_connections=2, reader_connections=0
-    )
+    database: Final = await _open_database(client, parity_database)
     try:
         await logging.async_success_handler(response, _NOW, _NOW, standard_logging_object={
             "model": "ledger-test", "model_group": "ledger-test", "response_cost": 0.25,
@@ -251,7 +249,11 @@ async def test_registered_proxy_callbacks_charge_model_windows_before_persisting
             assert connection.execute('SELECT spend FROM "LiteLLM_SpendLogs"').fetchall() == [(0.25,)]
     finally:
         await database.aclose()
-        await client.db.disconnect()
+
+
+async def _open_database(client: PrismaClient, url: str) -> Database:
+    await client.db.connect()
+    return await Database.open(client, url, None, writer_connections=2, reader_connections=0)
 
 
 @pytest.fixture(scope="module")
@@ -279,6 +281,8 @@ def ledger_schema() -> str:
 @pytest.fixture
 def parity_database(ledger_schema: str) -> Iterator[str]:
     with scratch_database("spendlogs_parity") as url, psycopg.connect(url, autocommit=True) as connection:
+        connection.execute("SET TIME ZONE 'UTC'")
+        connection.execute(sql.SQL("ALTER DATABASE {} SET timezone TO 'UTC'").format(sql.Identifier(connection.info.dbname)))
         connection.execute(ledger_schema)
         connection.execute(
             "INSERT INTO \"LiteLLM_BudgetTable\" (budget_id, created_by, updated_by) VALUES ('budget', 'test', 'test')"
@@ -381,10 +385,7 @@ async def _assert_legacy_database_parity(
     client.model_usage_transactions = []
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    await client.db.connect()
-    database: Final = await Database.open(
-        client, parity_database, None, writer_connections=2, reader_connections=0
-    )
+    database: Final = await _open_database(client, parity_database)
     results = []
     try:
         for path in ("legacy", "ledger"):
@@ -520,6 +521,7 @@ async def _assert_legacy_database_parity(
                     await SpendLogsRepository(client).insert_with_deliveries(stored_rows)
             elif path == "ledger" and export_url is not None:
                 import httpx
+
                 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
                 from litellm.proxy.utils import ProxyUpdateSpend
 
@@ -667,7 +669,7 @@ def _prime_reset(url: str, reset_kind: str) -> None:
 
 
 async def _apply_reset(reset_kind: str, client: PrismaClient) -> None:
-    from litellm.proxy._types import ResetSpendRequest, UserAPIKeyAuth, LitellmUserRoles
+    from litellm.proxy._types import LitellmUserRoles, ResetSpendRequest, UserAPIKeyAuth
     from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
     from litellm.proxy.management_endpoints.key_management_endpoints import reset_key_spend_fn
     from litellm.proxy.management_endpoints.team_endpoints import reset_team_member_spend_fn
@@ -708,7 +710,6 @@ async def test_baseline_correction_order_preserves_frozen_request_savings(
 
 
 async def _publish_savings_correction(client: PrismaClient, row) -> None:
-    from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
     from litellm.proxy.db.baseline_accounting import (
         BaselinePublication,
         DailyBaselineAttribution,
@@ -716,6 +717,7 @@ async def _publish_savings_correction(client: PrismaClient, row) -> None:
         _Change,
         _publish,
     )
+    from litellm.proxy.route_llm_request import ROUTE_ENDPOINT_MAPPING
 
     metadata_before = (
         await client.writer_db.query_raw(
@@ -762,7 +764,7 @@ async def _publish_savings_correction(client: PrismaClient, row) -> None:
             ),
         ),
     )
-    async with client.writer_db.tx() as transaction:
+    async with database_transactions.transaction(client) as transaction:
         await _publish(transaction, (change,))
     metadata_after = (
         await client.writer_db.query_raw(
@@ -803,11 +805,12 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
     entity_type: str,
 ):
     from datetime import timedelta
-    from litellm.proxy.db.budget_window_spend_writer import spend_logs_seed_totals, commit_window_spend_updates
+
+    from litellm.proxy.db.budget_window_spend_writer import commit_window_spend_updates, spend_logs_seed_totals
 
     monkeypatch.setenv("DATABASE_URL", parity_database)
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         for request_id, cost, offset in (
             ("old-legacy", 2.0, -1),
@@ -852,7 +855,7 @@ async def test_window_seed_excludes_pending_and_parked_but_preserves_legacy_cuto
         rows = await client.writer_db.query_raw('SELECT spend FROM "LiteLLM_BudgetWindowSpend"')
         assert rows[0]["spend"] == 10.0
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize("disable_logs", [False, True])
@@ -870,7 +873,7 @@ async def test_batch_claim_failure_queues_an_atomic_retry_and_repeated_retrieve_
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", disable_logs)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
 
 
     try:
@@ -898,7 +901,7 @@ async def test_batch_claim_failure_queues_an_atomic_retry_and_repeated_retrieve_
             assert connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall() == [("applied",)]
             assert connection.execute('SELECT COUNT(*) FROM "LiteLLM_SpendLogs"').fetchone() == (int(not disable_logs),)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -916,7 +919,7 @@ async def test_failed_claim_over_a_legacy_zero_batch_row_still_charges_it_once(
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0)
         await drain_logging_tasks()
@@ -944,7 +947,7 @@ async def test_failed_claim_over_a_legacy_zero_batch_row_still_charges_it_once(
             ).fetchall() == [(0.0,)]
             assert connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall() == [("applied",)]
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -952,12 +955,13 @@ async def test_worker_exposes_invalid_accounting_as_delayed_then_parked_work(
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ):
     from prometheus_client import REGISTRY
+
     from litellm.accounting.worker import flush_accounting_deliveries
 
     monkeypatch.setenv("DATABASE_URL", parity_database)
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     writer = DBSpendUpdateWriter()
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         with psycopg.connect(parity_database, autocommit=True) as connection:
             connection.execute(
@@ -985,7 +989,7 @@ async def test_worker_exposes_invalid_accounting_as_delayed_then_parked_work(
             ).fetchall() == [("parked", 5, "KeyError")]
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (0,)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -1002,6 +1006,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
     parity_database: str, monkeypatch: pytest.MonkeyPatch
 ):
     from prometheus_client import REGISTRY
+
     from litellm.accounting.worker import flush_accounting_deliveries
     from litellm.caching.redis_cache import RedisCache
     from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManager
@@ -1013,7 +1018,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
     writer = DBSpendUpdateWriter(redis_cache=cache)
     writer.pod_lock_manager.redis_cache = cache
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         reports_before: Final = REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count")
         assert reports_before is not None
@@ -1052,7 +1057,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
         assert await other_leader.acquire_lock(cronjob_id="accounting_delivery", allow_reentrant=False)
     finally:
         await other_leader.release_lock(cronjob_id="accounting_delivery")
-        await client.db.disconnect()
+        await database.aclose()
         await cache.disconnect()
 
 
@@ -1083,7 +1088,7 @@ async def test_zero_cost_legacy_batch_row_is_charged_once_across_a_flag_change(
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": False})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0)
         await drain_logging_tasks()
@@ -1113,7 +1118,7 @@ async def test_zero_cost_legacy_batch_row_is_charged_once_across_a_flag_change(
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (0.25,)
             assert connection.execute('SELECT spend, api_requests FROM "LiteLLM_DailyUserSpend"').fetchall() == [(0.25, 2)]
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize("failing_table", [
@@ -1141,7 +1146,7 @@ async def test_spend_logs_cleanup_does_not_remove_pending_accounting(parity_data
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     cleanup = SpendLogCleanup(clock=lambda: 0)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0.25)
         delete_sql = 'DELETE FROM "LiteLLM_SpendLogs" WHERE request_id IN (SELECT request_id FROM "LiteLLM_SpendLogs" WHERE "startTime" < $1::timestamp LIMIT $2::integer)'
@@ -1153,7 +1158,7 @@ async def test_spend_logs_cleanup_does_not_remove_pending_accounting(parity_data
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=$$user$$').fetchone() == (0.25,)
             assert connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall() == [("applied",)]
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize("mode", ["local", "url", "disabled"])
@@ -1172,7 +1177,7 @@ async def test_ledger_charged_batch_is_not_charged_again_after_flag_disable(
     monkeypatch.setattr(proxy_server, "disable_spend_logs", mode == "disabled")
     if mode == "url":
         monkeypatch.setenv("SPEND_LOGS_URL", "http://127.0.0.1:1")
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0)
         assert await _retrieve_batch(writer, 0.25)
@@ -1196,7 +1201,7 @@ async def test_ledger_charged_batch_is_not_charged_again_after_flag_disable(
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (expected_spend,)
             assert connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall() == [(expected_state,)]
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize("disabled", [False, True])
@@ -1252,7 +1257,7 @@ async def test_spend_logs_url_without_an_export_client_keeps_local_logs_and_char
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await writer.update_database(
             token="2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683", user_id="user", end_user_id=None, team_id="team", org_id=None,
@@ -1280,7 +1285,7 @@ async def test_spend_logs_url_without_an_export_client_keeps_local_logs_and_char
             assert connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall() == [("applied",)]
             assert connection.execute('SELECT spend FROM "LiteLLM_VerificationToken" WHERE token=\'2c70e12b7a0646f92279f427c7b38e7334d8e5389cff167a1dc30e73f826b683\'').fetchone() == (0.25,)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @contextlib.asynccontextmanager
@@ -1293,11 +1298,11 @@ async def _ledger_client(parity_database: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": True})
     monkeypatch.setattr(proxy_server, "disable_spend_logs", False)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         yield client
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 async def _record_call(
@@ -1500,7 +1505,7 @@ async def test_retained_batch_storage_threshold_alerts_without_deleting_receipts
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_ALERT_BYTES", "1" if threshold == "bytes" else "1073741824")
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     alerts = SimpleNamespace(alerting_handler=AsyncMock())
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         with psycopg.connect(parity_database, autocommit=True) as connection:
             connection.execute(
@@ -1521,7 +1526,7 @@ async def test_retained_batch_storage_threshold_alerts_without_deleting_receipts
             level="High", alert_type=AlertType.failed_tracking_spend,
         )
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.parametrize("backlog", ["retries", "expired"])
@@ -1539,7 +1544,7 @@ async def test_worker_drains_recovered_and_expired_work_at_its_configured_capaci
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
     writer = DBSpendUpdateWriter()
     monkeypatch.setattr(proxy_server, "prisma_client", client)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0.25)
         with psycopg.connect(parity_database, autocommit=True) as connection:
@@ -1566,7 +1571,7 @@ async def test_worker_drains_recovered_and_expired_work_at_its_configured_capaci
                 'SELECT COUNT(*) FROM "LiteLLM_SpendLogDelivery" WHERE state=\'pending\' OR request_id LIKE \'expired-%\''
              ).fetchone() == ((3 - min(batch_size, 3)) if backlog == "retries" else max(0, 1100 - batch_size * 2),)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -1583,7 +1588,7 @@ async def test_analytics_overflow_across_requests_still_applies_every_charge(
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     writer = DBSpendUpdateWriter()
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         assert await _retrieve_batch(writer, 0.25)
         stored = await client.writer_db.query_raw('SELECT to_jsonb(s) AS row FROM "LiteLLM_SpendLogs" s')
@@ -1611,7 +1616,7 @@ async def test_analytics_overflow_across_requests_still_applies_every_charge(
                 'SELECT api_requests, compression_saved_tokens FROM "LiteLLM_DailyUserSpend"'
             ).fetchone() == (4, 3 * 2**40)
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -1639,7 +1644,7 @@ async def test_customer_daily_usage_is_atomic_with_accounting_and_survives_budge
     monkeypatch.setattr(proxy_server, "prisma_client", client)
     writer = DBSpendUpdateWriter()
     _seed_customer_hierarchy(parity_database)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         ids = {"customer_member_id": "member", "customer_team_id": "customer-team", "customer_org_id": "customer-org"}
         request_ids = {f"user_api_key_{key}": value for key, value in ids.items()}
@@ -1739,7 +1744,7 @@ async def test_customer_daily_usage_is_atomic_with_accounting_and_survives_budge
                 == daily_before
             )
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 def _seed_customer_hierarchy(parity_database: str) -> None:
@@ -1773,7 +1778,7 @@ async def test_customer_budget_reset_keeps_charges_landing_after_the_reset_and_i
         for table in tables:
             connection.execute(sql.SQL("UPDATE {} SET spend=7").format(sql.Identifier(table)))
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         job = ResetBudgetJob(proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client)
         await job.reset_budget_for_litellm_budget_table()
@@ -1793,7 +1798,7 @@ async def test_customer_budget_reset_keeps_charges_landing_after_the_reset_and_i
                 "SELECT budget_reset_at > %s FROM \"LiteLLM_BudgetTable\" WHERE budget_id='budget'", (_NOW,)
             ).fetchall() == [(True,)]
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -1819,7 +1824,7 @@ async def test_customer_member_reset_follows_an_active_override_window_else_the_
             ("override", now + timedelta(days=-1 if expired else 1)),
         )
     client = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
+    database: Final = await _open_database(client, parity_database)
     try:
         job = ResetBudgetJob(proxy_logging_obj=proxy_server.proxy_logging_obj, prisma_client=client)
         await job.reset_budget_for_litellm_budget_table()
@@ -1834,7 +1839,7 @@ async def test_customer_member_reset_follows_an_active_override_window_else_the_
             (spend,) = connection.execute('SELECT spend FROM "LiteLLM_CustomerMemberTable"').fetchone()
             assert spend == 0.0
     finally:
-        await client.db.disconnect()
+        await database.aclose()
 
 
 @pytest.mark.asyncio
@@ -1900,8 +1905,7 @@ async def test_customer_budget_reset_reloads_the_cached_organization_alias_spend
 async def _customer_database(parity_database: str) -> AsyncIterator[PrismaClient]:
     """The Prisma client the reset job writes through, with the Rust database the hierarchy reads open beside it."""
     client: Final = PrismaClient(database_url=parity_database, proxy_logging_obj=proxy_server.proxy_logging_obj)
-    await client.db.connect()
-    database: Final = await Database.open(client, parity_database, None, writer_connections=2, reader_connections=0)
+    database: Final = await _open_database(client, parity_database)
     try:
         yield client
     finally:

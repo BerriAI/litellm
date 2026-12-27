@@ -95,6 +95,30 @@ pub(super) async fn record_by_tag_name(
     )
 }
 
+pub(super) async fn creation_times(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_names: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/tag/queries/creation_times.sql", tag_names)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_name: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/tag/queries/increment_spend.sql", tag_name, cost)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

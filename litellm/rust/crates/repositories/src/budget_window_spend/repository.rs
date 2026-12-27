@@ -132,4 +132,90 @@ impl BudgetWindowSpendRepository {
             })
             .await
     }
+    pub async fn existing_windows(
+        &self,
+        entity_types: &[String],
+        entity_ids: &[String],
+        durations: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| {
+                        queries::existing_windows(db, entity_types, entity_ids, durations).await
+                    },
+                )
+            })
+            .await
+    }
+
+    pub async fn write_and_return_window(
+        &self,
+        input: WriteAndReturnWindowParams<'_>,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::write_and_return_window(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn write_window(
+        &self,
+        input: WriteWindowParams<'_>,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "execute_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::write_window(db, input).await,
+                )
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct WriteAndReturnWindowParams<'a> {
+    pub entity_type: &'a str,
+    pub entity_id: &'a str,
+    pub duration: &'a str,
+    pub window_start: chrono::DateTime<chrono::Utc>,
+    pub opening_spend: f64,
+    pub increment: f64,
+    pub written_at: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WriteWindowParams<'a> {
+    pub entity_type: &'a str,
+    pub entity_id: &'a str,
+    pub duration: &'a str,
+    pub window_start: chrono::DateTime<chrono::Utc>,
+    pub opening_spend: f64,
+    pub increment: f64,
+    pub written_at: chrono::DateTime<chrono::Utc>,
 }

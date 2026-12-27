@@ -13,6 +13,8 @@ pub enum Error {
     /// A transaction did not commit within the deadline its caller gave it, so it was rolled back.
     #[error("transaction timed out")]
     TransactionTimedOut,
+    #[error("transaction timed out during a statement")]
+    TransactionStatementTimedOut,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::IntoStaticStr)]
@@ -85,7 +87,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::TransactionStatementTimedOut => false,
         }
     }
 
@@ -95,7 +98,8 @@ impl Error {
             Self::Query(_)
             | Self::ConnectProbe(_)
             | Self::InvalidDuration(_)
-            | Self::TransactionTimedOut => false,
+            | Self::TransactionTimedOut
+            | Self::TransactionStatementTimedOut => false,
         }
     }
 
@@ -103,7 +107,8 @@ impl Error {
         match self {
             Self::ConnectProbe(_)
             | Self::Query(sqlx::Error::PoolTimedOut | sqlx::Error::PoolClosed)
-            | Self::TransactionTimedOut => true,
+            | Self::TransactionTimedOut
+            | Self::TransactionStatementTimedOut => true,
             Self::Query(sqlx::Error::Database(_)) => self.kind() != ErrorKind::DataRejected,
             _ => false,
         }
@@ -250,6 +255,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::expired_during_statement(
+        Error::TransactionStatementTimedOut,
+        ErrorKind::Other,
+        false,
+        false,
+        true
+    )]
     #[case::transaction_timed_out(Error::TransactionTimedOut, ErrorKind::Other, false, false, true)]
     fn classifies_errors_raised_outside_sqlx(
         #[case] error: Error,

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT tag_name, to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.MS') AS created_at\nFROM \"LiteLLM_TagTable\"\nWHERE tag_name = ANY($1::text[])\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e40e8d6d012f70f14afe3376e343d370c87011e071c5f7c15ba1d5daf34d691c"
+}

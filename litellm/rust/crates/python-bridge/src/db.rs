@@ -165,7 +165,15 @@ pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
         value.setattr("constraint", error.constraint())?;
         value.setattr(
             "transaction_expired",
-            matches!(error, litellm_db::Error::TransactionTimedOut),
+            matches!(
+                error,
+                litellm_db::Error::TransactionTimedOut
+                    | litellm_db::Error::TransactionStatementTimedOut
+            ),
+        )?;
+        value.setattr(
+            "statement_timed_out",
+            matches!(error, litellm_db::Error::TransactionStatementTimedOut),
         )?;
         value.setattr("unavailable", error.is_unavailable())?;
         value.setattr("requeue_safe", error.is_requeue_safe())?;

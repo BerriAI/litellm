@@ -214,4 +214,24 @@ impl RustEndUserRepository {
             })?,
         )
     }
+
+    fn charge_user<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+        cost: f64,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .charge_user(&user_id, cost)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

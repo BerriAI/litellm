@@ -291,4 +291,34 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    fn lock_team<'py>(&self, py: Python<'py>, team_id: String) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository.lock_team(&team_id).await.map_err(map_error)
+            })?,
+        )
+    }
+
+    fn apply_member_charges<'py>(
+        &self,
+        py: Python<'py>,
+        members: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let members = super::json_document("members", members)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .apply_member_charges(&members)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

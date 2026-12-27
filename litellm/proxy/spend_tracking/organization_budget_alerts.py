@@ -11,9 +11,9 @@ from litellm.proxy.common_utils.budget_alerts import (
     parse_threshold_emails,
     recipient_digest,
 )
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.organization_budget_email_repository import (
     BudgetCrossing,
-    BudgetEmailTransaction,
     ChargedOrganization,
     ReservedCrossing,
     charged_organizations,
@@ -61,7 +61,7 @@ def _crossed_threshold(spend: float, charge: float, threshold: float) -> bool:
 
 
 async def record_organization_budget_alerts(
-    tx: BudgetEmailTransaction, charges: Mapping[str, float], logging: "ProxyLogging"
+    tx: database_transactions.QueryTransaction, charges: Mapping[str, float], logging: "ProxyLogging"
 ) -> None:
     if "email" not in (logging.alerting or ()) or logging.email_logging_instance is None:
         return
@@ -76,7 +76,7 @@ async def retry_organization_budget_alerts(database: "PrismaClient", logging: "P
     emailer: Final = logging.email_logging_instance
     if "email" not in (logging.alerting or ()) or emailer is None:
         return
-    async with database.tx() as transaction:
+    async with database_transactions.transaction(database) as transaction:
         events: Final = await reserve_crossings(transaction)
     orgs: Final = OrganizationRepository(database)
     for event in events:
@@ -93,7 +93,7 @@ async def _keep_reserved(database: "PrismaClient", event: ReservedCrossing, dige
     while True:
         await asyncio.sleep(20)
         try:
-            async with database.tx() as tx:
+            async with database_transactions.transaction(database) as tx:
                 if not await renew_recipient(tx, event, digest):
                     return
         except Exception:  # noqa: BLE001  # retry transient database failures before the 60-second lease expires
@@ -108,7 +108,7 @@ async def _deliver_recipient(
     emailer: "BudgetAlertEmailer",
 ) -> None:
     # A later event in the reserved batch may already belong to a different worker.
-    async with database.tx() as tx:
+    async with database_transactions.transaction(database) as tx:
         if not await renew_recipient(tx, event, digest):
             return
     renewal: Final = asyncio.create_task(_keep_reserved(database, event, digest))
@@ -122,7 +122,7 @@ async def _deliver_recipient(
             )
         elif await emailer.budget_alerts(type="max_budget_alert", user_info=info) is False:
             return
-        async with database.tx() as completed:
+        async with database_transactions.transaction(database) as completed:
             await clear_pending_recipient(completed, event, digest)
     finally:
         renewal.cancel()

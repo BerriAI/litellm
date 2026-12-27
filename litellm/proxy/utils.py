@@ -118,6 +118,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import (
@@ -494,11 +495,6 @@ class _EndUserBatchTable(Protocol):
     def upsert(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
 
-class _EndUserSpendBatch(Protocol):
-    @property
-    def litellm_endusertable(self) -> _EndUserBatchTable: ...
-
-
 class _BatchUpdateTable(Protocol):
     def update(self, *, where: Mapping[str, object], data: Mapping[str, object]) -> None: ...
 
@@ -530,16 +526,6 @@ def query_raw_rows(
     db: PrismaWrapper | RoutingPrismaWrapper, query: str, *args: object
 ) -> Awaitable[Sequence[Mapping[str, object]]]:
     return db.query_raw(query, *args)
-
-
-class _EndUserSpendTransaction(Protocol):
-    def batch_(self) -> contextlib.AbstractAsyncContextManager[_EndUserSpendBatch]: ...
-
-
-def _end_user_spend_transaction(
-    db: PrismaWrapper | RoutingPrismaWrapper, timeout: timedelta
-) -> contextlib.AbstractAsyncContextManager[_EndUserSpendTransaction]:
-    return db.tx(timeout=timeout)
 
 
 unified_guardrail: Final = UnifiedLLMGuardrails()
@@ -10492,6 +10478,12 @@ async def dequeue_spend_logs(prisma_client: PrismaClient, limit: int) -> list[di
     return popped
 
 
+async def _write_end_user_charges(tx: database_transactions.QueryTransaction, charges: Mapping[str, float]) -> None:
+    writer: Final = database_rows.EndUserRowsRepository(tx)
+    for end_user_id, cost in sorted(charges.items()):
+        await writer.charge_user(end_user_id, cost)
+
+
 class ProxyUpdateSpend:
     @staticmethod
     async def update_end_user_spend(
@@ -10499,7 +10491,7 @@ class ProxyUpdateSpend:
         prisma_client: PrismaClient,
         proxy_logging_obj: ProxyLogging,
         end_user_list_transactions: dict[str, float],
-        outer_transaction: _EndUserSpendTransaction | None = None,
+        outer_transaction: database_transactions.QueryTransaction | None = None,
     ):
         for i in range(n_retry_times + 1):
             start_time = time.time()
@@ -10509,27 +10501,10 @@ class ProxyUpdateSpend:
                     (
                         contextlib.nullcontext(outer_transaction)
                         if outer_transaction is not None
-                        else _end_user_spend_transaction(prisma_client.db, timedelta(seconds=60))
+                        else database_transactions.transaction(prisma_client, timeout_ms=60000)
                     ) as transaction,
                 ):
-                    batcher: _EndUserSpendBatch
-                    async with transaction.batch_() as batcher:
-                        # Sort by end_user_id for consistent lock ordering across pods to prevent deadlocks.
-                        for end_user_id, response_cost in sorted(end_user_list_transactions.items()):
-                            if litellm.max_end_user_budget is not None:
-                                pass
-                            batcher.litellm_endusertable.upsert(
-                                where={"user_id": end_user_id},
-                                data={
-                                    "create": {
-                                        "user_id": end_user_id,
-                                        "spend": response_cost,
-                                        "blocked": False,
-                                    },
-                                    "update": {"spend": {"increment": response_cost}},
-                                },
-                            )
-
+                    await _write_end_user_charges(transaction, end_user_list_transactions)
                 break
             except Exception as e:
                 if outer_transaction is not None:

@@ -200,6 +200,19 @@ pub(super) async fn delete_agent(
     )
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    agent_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/agent/queries/increment_spend.sql", agent_id, cost)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

@@ -111,3 +111,6 @@ class AppRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_AppTable.model_validate_json(row) for row in stored]
+
+    async def increment_spend(self, app_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(app_id, cost)

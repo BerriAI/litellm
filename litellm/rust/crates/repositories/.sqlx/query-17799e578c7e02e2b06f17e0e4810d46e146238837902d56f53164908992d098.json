@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nINSERT INTO \"LiteLLM_CronJob\" AS lease (cronjob_id, pod_id, status, last_updated, ttl)\nVALUES ('accounting_delivery', $1, 'ACTIVE', (NOW() AT TIME ZONE 'UTC'),\n    (NOW() AT TIME ZONE 'UTC') + make_interval(secs => $2::double precision))\nON CONFLICT (cronjob_id) DO UPDATE\nSET pod_id = EXCLUDED.pod_id, status = EXCLUDED.status, last_updated = EXCLUDED.last_updated, ttl = EXCLUDED.ttl\nWHERE lease.ttl <= (NOW() AT TIME ZONE 'UTC')\nRETURNING lease.last_updated::text AS taken_at\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "17799e578c7e02e2b06f17e0e4810d46e146238837902d56f53164908992d098"
+}

@@ -1,21 +1,18 @@
 import asyncio
-from unittest.mock import Mock
+import math
 from typing import Final
-
-import pytest
-from fastapi import Request
-
-import litellm
-from unittest.mock import MagicMock, patch, AsyncMock
-
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-import math
+import pytest
+
 from litellm.constants import SPEND_LOG_WRITE_BATCH_MAX_ROWS
 from litellm.proxy.db import baseline_accounting
 from litellm.proxy.spend_tracking.baseline_accounting import BaselineObservation
 from litellm.proxy.spend_tracking.savings import BaselineCostSnapshot
 from litellm.proxy.utils import update_spend, update_spend_logs_job
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 # The flush chunks the queue by BATCH_SIZE and then splits each chunk by the row
 # budget, so statement counts below are derived from both rather than hardcoded.
@@ -538,12 +535,12 @@ class _StatementValidatingRepository:
         self.charges_kept = []
 
     async def insert_with_deliveries(self, rows):
-        from litellm.repositories.spend_log_insert import spend_log_insert_statement
+        from litellm.repositories.spend_log_insert import encode_spend_logs
 
         if all(row.get("accounting_log_disabled") for row in rows):
             self.charges_kept.extend(row["request_id"] for row in rows)
             return len(rows)
-        spend_log_insert_statement(rows)
+        encode_spend_logs(rows)
         self.written.extend(row["request_id"] for row in rows)
         return len(rows)
 

@@ -73,3 +73,6 @@ class ProjectRowsRepository:
     async def lock_project_allowlists(self, model_name: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_project_allowlists(model_name)
         return rust_database.raw_rows(stored)
+
+    async def increment_spend(self, project_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(project_id, cost)

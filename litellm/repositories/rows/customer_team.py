@@ -159,3 +159,6 @@ class CustomerTeamRowsRepository:
             customer_team_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.decode(LiteLLM_CustomerTeamTable, stored)
+
+    async def increment_spend(self, customer_team_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(customer_team_id, cost)

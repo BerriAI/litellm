@@ -177,4 +177,249 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (entity_id, start_at, *, use_writer=false))]
+    fn key_window_seed<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .key_window_seed(&entity_id, start_at, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, start_at, before, *, use_writer=false))]
+    fn key_window_seed_before_batch<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .key_window_seed_before_batch(
+                        &entity_id,
+                        start_at,
+                        before,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, start_at, *, use_writer=false))]
+    fn team_window_seed<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_window_seed(&entity_id, start_at, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, start_at, before, *, use_writer=false))]
+    fn team_window_seed_before_batch<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_window_seed_before_batch(
+                        &entity_id,
+                        start_at,
+                        before,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, start_at, *, use_writer=false))]
+    fn user_window_seed<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .user_window_seed(&entity_id, start_at, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (entity_id, start_at, before, *, use_writer=false))]
+    fn user_window_seed_before_batch<'py>(
+        &self,
+        py: Python<'py>,
+        entity_id: String,
+        start_at: chrono::DateTime<chrono::Utc>,
+        before: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .user_window_seed_before_batch(
+                        &entity_id,
+                        start_at,
+                        before,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    fn insert_spend_log_deliveries<'py>(
+        &self,
+        py: Python<'py>,
+        payloads: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let payloads = super::json_document("payloads", payloads)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_spend_log_deliveries(&payloads)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn delete_spend_log_deliveries<'py>(
+        &self,
+        py: Python<'py>,
+        delivery_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                repository
+                    .delete_spend_log_deliveries(&delivery_ids)
+                    .await
+                    .map_err(map_error)
+            })?,
+        )
+    }
+
+    fn insert_spend_log_rows<'py>(
+        &self,
+        py: Python<'py>,
+        records: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let records = super::json_document("records", records)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .insert_spend_log_rows(&records)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn spend_log_jobs_charged_by_legacy<'py>(
+        &self,
+        py: Python<'py>,
+        request_ids: Vec<String>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .spend_log_jobs_charged_by_legacy(&request_ids)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    fn take_over_zero_cost_log<'py>(
+        &self,
+        py: Python<'py>,
+        request_id: String,
+        call_type: String,
+        changes: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let changes = super::json_document("changes", changes)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .take_over_zero_cost_log(&request_id, &call_type, &changes)
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

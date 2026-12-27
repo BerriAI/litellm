@@ -13,12 +13,12 @@ pins the connection behind AWS RDS Proxy. ``SET`` takes no bind parameters, so t
 integer millisecond budget is formatted into the statement.
 """
 
-from typing import Protocol
-
 from typing_extensions import LiteralString
 
 from litellm.constants import SPEND_ROLLUP_LOCK_TIMEOUT_MS
 from litellm.proxy.db.db_transaction_queue.spend_logs_partition_manager import trusted_sql
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 
 def lock_timeout_sql(timeout_ms: int) -> LiteralString:
@@ -29,10 +29,10 @@ def rollup_lock_timeout_sql(timeout_ms: int | None = None) -> LiteralString:
     return lock_timeout_sql(SPEND_ROLLUP_LOCK_TIMEOUT_MS if timeout_ms is None else timeout_ms)
 
 
-class _RawExecutor(Protocol):
-    async def execute_raw(self, query: LiteralString, *args: object) -> int: ...
-
-
-async def apply_rollup_lock_timeout(transaction: _RawExecutor, timeout_ms: int | None = None) -> None:
+async def apply_rollup_lock_timeout(
+    transaction: database_transactions.QueryTransaction, timeout_ms: int | None = None
+) -> None:
     """Bound the row-lock waits of the open ``transaction`` for the rest of its life."""
-    _ = await transaction.execute_raw(rollup_lock_timeout_sql(timeout_ms))
+    _ = await database_rows.SpendLogDeliveryRowsRepository(transaction).limit_rollup_lock_wait(
+        SPEND_ROLLUP_LOCK_TIMEOUT_MS if timeout_ms is None else timeout_ms
+    )

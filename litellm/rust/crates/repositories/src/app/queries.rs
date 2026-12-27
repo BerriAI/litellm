@@ -96,6 +96,19 @@ pub(super) async fn visible_page(
     .await?)
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    app_id: &str,
+    cost: f64,
+) -> Result<u64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file!("src/app/queries/increment_spend.sql", app_id, cost)
+            .execute(executor)
+            .await?
+            .rows_affected(),
+    )
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

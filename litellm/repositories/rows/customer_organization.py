@@ -192,3 +192,6 @@ class CustomerOrganizationRowsRepository:
             list(customer_org_id_in), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_CustomerOrganizationTable.model_validate_json(row) for row in stored]
+
+    async def increment_spend(self, customer_org_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(customer_org_id, cost)

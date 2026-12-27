@@ -198,4 +198,24 @@ impl ProjectRepository {
             })
             .await
     }
+    pub async fn increment_spend(
+        &self,
+        project_id: &str,
+        cost: f64,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_ProjectTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::increment_spend(db, project_id, cost).await,
+                )
+            })
+            .await
+    }
 }

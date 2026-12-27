@@ -89,6 +89,77 @@ pub(super) async fn roll_window(
     .rows_affected())
 }
 
+pub(super) async fn existing_windows(
+    executor: impl sqlx::PgExecutor<'_>,
+    entity_types: &[String],
+    entity_ids: &[String],
+    durations: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget_window_spend/queries/existing_windows.sql",
+        entity_types,
+        entity_ids,
+        durations
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn write_and_return_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::WriteAndReturnWindowParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::WriteAndReturnWindowParams {
+        entity_type,
+        entity_id,
+        duration,
+        window_start,
+        opening_spend,
+        increment,
+        written_at,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/budget_window_spend/queries/write_and_return_window.sql",
+        entity_type,
+        entity_id,
+        duration,
+        window_start,
+        opening_spend,
+        increment,
+        written_at
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn write_window(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::WriteWindowParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::WriteWindowParams {
+        entity_type,
+        entity_id,
+        duration,
+        window_start,
+        opening_spend,
+        increment,
+        written_at,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/budget_window_spend/queries/write_window.sql",
+        entity_type,
+        entity_id,
+        duration,
+        window_start,
+        opening_spend,
+        increment,
+        written_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

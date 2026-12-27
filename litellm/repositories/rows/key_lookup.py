@@ -319,3 +319,6 @@ class KeyLookupRowsRepository:
 
     async def revoke_agent_keys(self, agent_id: str) -> int:
         return await self._repository.revoke_agent_keys(agent_id)
+
+    async def increment_spend(self, token: str, cost: float, active_at: datetime) -> int:
+        return await self._repository.increment_spend(token, cost, rust_database.utc(active_at))

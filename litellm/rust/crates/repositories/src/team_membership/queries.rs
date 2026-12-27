@@ -421,6 +421,19 @@ pub(super) async fn memberships_by_team_and_users(
     .await?)
 }
 
+pub(super) async fn apply_member_charges(
+    executor: impl sqlx::PgExecutor<'_>,
+    members: &serde_json::value::RawValue,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/team_membership/queries/apply_member_charges.sql",
+        sqlx::types::Json(members) as _
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -544,6 +544,23 @@ pub(super) async fn revoke_agent_keys(
     )
 }
 
+pub(super) async fn increment_spend(
+    executor: impl sqlx::PgExecutor<'_>,
+    token: &str,
+    cost: f64,
+    active_at: chrono::DateTime<chrono::Utc>,
+) -> Result<u64, litellm_db::Error> {
+    Ok(sqlx::query_file!(
+        "src/key_lookup/queries/increment_spend.sql",
+        token,
+        cost,
+        active_at
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

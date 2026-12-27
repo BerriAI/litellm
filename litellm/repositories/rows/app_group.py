@@ -55,3 +55,6 @@ class AppGroupRowsRepository:
 
         stored: Final = await self._repository.page(skip, take, use_writer=rust_database.read_from_writer(use_writer))
         return [LiteLLM_AppGroupTable.model_validate_json(row) for row in stored]
+
+    async def increment_spend(self, app_group_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(app_group_id, cost)

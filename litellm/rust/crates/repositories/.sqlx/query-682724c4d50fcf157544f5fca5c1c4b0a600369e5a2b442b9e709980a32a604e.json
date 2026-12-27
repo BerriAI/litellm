@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nINSERT INTO \"LiteLLM_BudgetWindowSpend\" (entity_type, entity_id, window_duration, window_start, spend, created_at, updated_at) VALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'), $5, ($7::timestamptz AT TIME ZONE 'UTC'), ($7::timestamptz AT TIME ZONE 'UTC')) ON CONFLICT (entity_type, entity_id, window_duration) DO UPDATE SET spend = CASE WHEN \"LiteLLM_BudgetWindowSpend\".window_start >= EXCLUDED.window_start THEN \"LiteLLM_BudgetWindowSpend\".spend + $6 ELSE EXCLUDED.spend END, window_start = GREATEST(\"LiteLLM_BudgetWindowSpend\".window_start, EXCLUDED.window_start), updated_at = ($7::timestamptz AT TIME ZONE 'UTC') RETURNING entity_type, entity_id, window_duration, window_start, spend\n)\nSELECT to_jsonb(result) || jsonb_build_object('window_start', to_char(result.\"window_start\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Float8",
+        "Float8",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "682724c4d50fcf157544f5fca5c1c4b0a600369e5a2b442b9e709980a32a604e"
+}

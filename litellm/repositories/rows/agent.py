@@ -189,3 +189,6 @@ class AgentRowsRepository:
 
         stored: Final = await self._repository.delete_agent(agent_id)
         return rust_database.decode(LiteLLM_AgentsTable, stored)
+
+    async def increment_spend(self, agent_id: str, cost: float) -> int:
+        return await self._repository.increment_spend(agent_id, cost)

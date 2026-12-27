@@ -38,8 +38,6 @@ from litellm.proxy._types import (
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_spend_update_writer import (
     _SPEND_TABLE_COMMIT_ORDER,
-    _TEAM_ADVISORY_LOCK_SQL,
-    _TEAM_MEMBER_SPEND_SQL,
     DBSpendUpdateWriter,
     _spend_tables_left_to_send,
     _SpendTableName,
@@ -1597,21 +1595,8 @@ async def test_commit_spend_updates_to_db_writes_team_member_spend_in_one_roster
     )
 
     _lock_timeout_call, lock_call, spend_call = mock_transaction.execute_raw.await_args_list
-    lock_statement, locked_team_id = lock_call.args
-    assert lock_statement is _TEAM_ADVISORY_LOCK_SQL
-    assert locked_team_id == team_id
-    assert "pg_advisory_xact_lock(hashtext($1))" in lock_statement
-    statement, members = spend_call.args
-    assert statement is _TEAM_MEMBER_SPEND_SQL
-    assert json.loads(members) == [{"user_id": user_id, "team_id": team_id, "cost": response_cost}]
-    assert 'INSERT INTO "LiteLLM_TeamMembership"' in statement
-    assert "members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', member.user_id))" in statement
-    assert "ON CONFLICT (user_id, team_id) DO UPDATE" in statement
-    assert 'spend = "LiteLLM_TeamMembership".spend + EXCLUDED.spend' in statement
-    assert (
-        'total_spend = GREATEST("LiteLLM_TeamMembership".total_spend, "LiteLLM_TeamMembership".spend)'
-        " + EXCLUDED.total_spend"
-    ) in statement
+    assert lock_call.args[1] == team_id
+    assert json.loads(spend_call.args[1]) == [{"user_id": user_id, "team_id": team_id, "cost": response_cost}]
 
 
 @pytest.mark.asyncio
@@ -1645,11 +1630,7 @@ async def test_commit_spend_updates_to_db_orders_team_member_rows_by_team_then_u
 
     _lock_timeout_call, *lock_calls, spend_call = mock_transaction.execute_raw.await_args_list
     _statement, members = spend_call.args
-    assert [lock_call.args for lock_call in lock_calls] == [
-        (_TEAM_ADVISORY_LOCK_SQL, "eng"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng-b"),
-        (_TEAM_ADVISORY_LOCK_SQL, "eng2"),
-    ]
+    assert [lock_call.args[1] for lock_call in lock_calls] == ["eng", "eng-b", "eng2"]
     assert [(row["team_id"], row["user_id"], row["cost"]) for row in json.loads(members)] == [
         ("eng", "user_x", 0.3),
         ("eng", "user_y", 0.2),
@@ -4836,7 +4817,7 @@ async def test_commit_spend_updates_does_not_retry_non_deadlock_data_error(monke
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
 
-    with pytest.raises(UniqueViolationError):
+    with pytest.raises(QueryFailure) as failure:
         await DBSpendUpdateWriter()._commit_spend_updates_to_db(
             prisma_client=mock_prisma_client,
             n_retry_times=3,
@@ -4844,6 +4825,7 @@ async def test_commit_spend_updates_does_not_retry_non_deadlock_data_error(monke
             db_spend_update_transactions=_empty_spend_transactions(key_list_transactions={"sk-abc": 0.5}),
         )
 
+    assert failure.value.sqlstate == "23505"
     mock_prisma_client.db.tx.assert_called_once()
 
 
@@ -4975,7 +4957,7 @@ async def test_commit_spend_updates_raises_after_exhausting_lock_timeout_retries
     proxy_logging = MagicMock()
     proxy_logging.failure_handler = AsyncMock()
 
-    with pytest.raises(PrismaDataError, match="lock timeout"):
+    with pytest.raises(QueryFailure) as failure:
         await DBSpendUpdateWriter()._commit_spend_updates_to_db(
             prisma_client=mock_prisma_client,
             n_retry_times=2,
@@ -4983,6 +4965,7 @@ async def test_commit_spend_updates_raises_after_exhausting_lock_timeout_retries
             db_spend_update_transactions=_empty_spend_transactions(key_list_transactions={"sk-abc": 0.5}),
         )
 
+    assert failure.value.sqlstate == "55P03"
     assert mock_prisma_client.db.tx.call_count == 3
 
 

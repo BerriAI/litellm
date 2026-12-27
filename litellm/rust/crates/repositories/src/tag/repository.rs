@@ -137,4 +137,44 @@ impl TagRepository {
             })
             .await
     }
+    pub async fn creation_times(
+        &self,
+        tag_names: &[String],
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::creation_times(db, tag_names).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn increment_spend(
+        &self,
+        tag_name: &str,
+        cost: f64,
+    ) -> Result<u64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update_many",
+            table: Some("LiteLLM_TagTable"),
+            operation: Some("update_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::increment_spend(db, tag_name, cost).await,
+                )
+            })
+            .await
+    }
 }

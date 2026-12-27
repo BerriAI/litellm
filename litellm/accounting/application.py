@@ -9,16 +9,17 @@ from pydantic import TypeAdapter
 from litellm.accounting.delivery_projection import entity_transactions, project_deliveries, tag_spend
 from litellm.accounting.projection import Contribution
 from litellm.proxy.db.budget_window_spend_writer import CommittedWindowSpend, commit_window_spend_updates
-from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, build_bulk_upsert, merge_by_conflict_key
+from litellm.proxy.db.daily_spend_bulk_upsert import DAILY_SPEND_TABLES, merge_by_conflict_key, write_daily_spend
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.db_transaction_queue.window_spend_update_queue import (
     WindowSpendTransaction,
     build_window_spend_transaction,
 )
 from litellm.proxy.db.destructive_migrations import destructive_migration_runner
-from litellm.proxy.db.model_usage_rollup import queue_model_usage_upsert
+from litellm.proxy.db.model_usage_rollup import write_model_usage
 from litellm.proxy.db.rollup_lock_timeout import apply_rollup_lock_timeout
 from litellm.proxy.spend_tracking.customer_budget_alerts import CustomerBudgetAlerting
+from litellm.repositories import rows as database_rows
 from litellm.repositories.accounting_delivery_repository import DeliveryProjection, LedgerTransaction
 
 if TYPE_CHECKING:
@@ -26,11 +27,6 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 
-_TAG_CREATION_TIMES: Final = """
-SELECT tag_name, to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS') AS created_at
-FROM "LiteLLM_TagTable"
-WHERE tag_name = ANY($1::text[])
-"""
 _DATETIME: Final = TypeAdapter(datetime)
 
 
@@ -63,7 +59,7 @@ async def _tag_spend_since_creation(
         return {}
     created_at: Final = {
         str(row["tag_name"]): _utc(row["created_at"])
-        for row in await transaction.query_raw(_TAG_CREATION_TIMES, list(tag_names))
+        for row in await database_rows.TagRowsRepository(transaction).creation_times(list(tag_names))
     }
     charges: Final = tuple(
         chain.from_iterable(_charges_since_creation(delivery, created_at) for delivery in deliveries)
@@ -118,15 +114,16 @@ async def apply_deliveries(
         )
         merged = merge_by_conflict_key(table, rows)
         for offset in range(0, len(merged), 100):
-            sql, params = build_bulk_upsert(
-                table, merged[offset : offset + 100], destructive_migration_runner.defaulted_key_columns(table.name)
-            )
             async with db_span("upsert_daily_spend", table.name):
-                await transaction.execute_raw(sql, *params)
-    async with transaction.batch_() as batcher:
-        for item in contributions:
-            if item.table == "LiteLLM_DailyModelUsage":
-                queue_model_usage_upsert(batcher, dict(item.key), dict(item.increments))
+                await write_daily_spend(
+                    transaction,
+                    table,
+                    merged[offset : offset + 100],
+                    destructive_migration_runner.defaulted_key_columns(table.name),
+                )
+    for item in contributions:
+        if item.table == "LiteLLM_DailyModelUsage":
+            await write_model_usage(transaction, dict(item.key), dict(item.increments))
     for item in contributions:
         if item.table == "LiteLLM_DailyGuardrailUsageUnits":
             key = dict(item.key)
