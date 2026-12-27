@@ -1584,9 +1584,7 @@ async def update_mcp_server(
     # A url change re-points the server at a potentially different upstream, so any discovered or
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
-    old_issuer: Final = (
-        (_blank_to_none(getattr(existing, "issuer", None)) or _blank_to_none(discovered_issuer)) if existing else None
-    )
+    old_issuer: Final = (_blank_to_none(existing.issuer) or _blank_to_none(discovered_issuer)) if existing else None
     issuer_changed: Final = bool(
         issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
     )
