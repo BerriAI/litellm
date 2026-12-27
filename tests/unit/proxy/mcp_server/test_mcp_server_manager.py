@@ -2800,35 +2800,6 @@ class TestMCPServerManager:
         assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is True
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("auth_type", [MCPAuth.true_passthrough, MCPAuth.oauth_delegate])
-    async def test_a_tool_refusing_a_token_the_upstream_still_accepts_asks_for_no_new_sign_in(self, auth_type):
-        server = self._passthrough_call_server(auth_type)
-        manager = MCPServerManager()
-        mock_client = AsyncMock()
-        mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, "Bearer"))
-        mock_client.list_tools_page = AsyncMock(return_value=ListToolsResult(tools=[]))
-        manager.create_mcp_client = AsyncMock(return_value=mock_client)
-
-        with pytest.raises(MCPUpstreamAuthError) as exc_info:
-            await self._run_call_regular(manager, server)
-
-        assert (exc_info.value.status_code, exc_info.value.client_reauth) == (401, False)
-
-    @pytest.mark.asyncio
-    async def test_a_refused_tool_call_with_no_time_left_to_recheck_the_token_still_asks_for_sign_in(self):
-        server = self._passthrough_call_server(MCPAuth.oauth_delegate).model_copy(update={"timeout": 1.0})
-        manager = MCPServerManager()
-        mock_client = AsyncMock()
-        mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, "Bearer"))
-        mock_client.list_tools_page = AsyncMock(return_value=ListToolsResult(tools=[]))
-        manager.create_mcp_client = AsyncMock(return_value=mock_client)
-
-        with pytest.raises(MCPUpstreamAuthError) as exc_info:
-            await self._run_call_regular(manager, server)
-
-        assert (exc_info.value.client_reauth, mock_client.list_tools_page.await_count) == (True, 0)
-
-    @pytest.mark.asyncio
     async def test_managed_scope_challenge_requires_reauthorization_without_retry(self):
         server = MCPServer(
             server_id="managed-scope",
@@ -12847,6 +12818,81 @@ async def _outcome(operation: Awaitable[object]) -> object:
         return await operation
     except Exception as error:
         return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "listing_status", "timeout", "asks_for_sign_in", "upstream_calls"),
+    [
+        (MCPAuth.oauth_delegate, 200, None, False, ["tools/call", "tools/list"]),
+        (MCPAuth.true_passthrough, 200, None, False, ["tools/call", "tools/list"]),
+        (MCPAuth.oauth_delegate, 401, None, True, ["tools/call", "tools/list"]),
+        (MCPAuth.true_passthrough, 401, None, True, ["tools/call", "tools/list"]),
+        (MCPAuth.oauth_delegate, 200, 1.0, True, ["tools/call"]),
+    ],
+    ids=[
+        "delegate-token-still-lists",
+        "passthrough-token-still-lists",
+        "delegate-token-refused",
+        "passthrough-token-refused",
+        "no-time-left-to-recheck",
+    ],
+)
+async def test_a_tool_call_401_asks_for_sign_in_only_when_the_upstream_no_longer_accepts_the_token(
+    auth_type: MCPAuth,
+    listing_status: int,
+    timeout: float | None,
+    asks_for_sign_in: bool,
+    upstream_calls: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method in ("tools/call", "tools/list"):
+            seen.append(method)
+        if method == "tools/call" or (method == "tools/list" and listing_status == 401):
+            return httpx2.Response(401, headers={"www-authenticate": "Bearer"})
+        result: Final = (
+            {"tools": []}
+            if method == "tools/list"
+            else {
+                "protocolVersion": (payload.get("params") or {}).get("protocolVersion"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "upstream", "version": "1"},
+            }
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    server: Final = MCPServer(
+        server_id="pt-call",
+        name="pt-call-server",
+        url="https://up.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        timeout=timeout,
+    )
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+
+    with pytest.raises(MCPUpstreamAuthError) as refusal:
+        await manager._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="tool",
+            arguments={},
+            tasks=[],
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers={"authorization": "Bearer caller-upstream-token"},
+            proxy_logging_obj=None,
+        )
+
+    assert (refusal.value.status_code, refusal.value.client_reauth, seen) == (401, asks_for_sign_in, upstream_calls)
 
 
 class TestMCPToolsListAuthSurfacing:
