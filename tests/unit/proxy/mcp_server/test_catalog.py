@@ -58,6 +58,8 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests._support.mcp_auth_profiles import tickets_server
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 CatalogKind = Literal["tools", "prompts", "resources", "templates"]
 OptionalCatalogResult = ListPromptsResult | ListResourcesResult | ListResourceTemplatesResult
 

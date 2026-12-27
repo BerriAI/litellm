@@ -13,6 +13,8 @@ from fastapi.testclient import TestClient
 from litellm.litellm_core_utils.get_blog_posts import BLOG_POSTS_TTL_SECONDS, BlogPost, BlogPostsResponse, GetBlogPosts
 from litellm.proxy.public_endpoints.public_endpoints import get_litellm_blog_posts
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 SAMPLE_POSTS = (
     BlogPost(
         title="Test Post",

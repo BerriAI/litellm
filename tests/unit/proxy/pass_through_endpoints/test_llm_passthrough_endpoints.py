@@ -24,7 +24,7 @@ from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
-pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+pytestmark: Final = pytest.mark.usefixtures("row_stores", "drained_logging_worker")
 
 
 @pytest.mark.asyncio

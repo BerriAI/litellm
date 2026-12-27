@@ -27,6 +27,8 @@ from fastapi.testclient import TestClient
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from .conftest import VOLATILE_KEYS, normalize
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 def _seed_settings_store(monkeypatch, db_row: dict, yaml_values: dict | None = None) -> None:
     """Point proxy_config.settings at a store holding the same row the mocked table returns,
@@ -265,13 +267,20 @@ def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_i
     assert persisted["success_callback"] == ["langfuse"]
 
 
-@pytest.mark.parametrize("payload,field", [
-    ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
-    *[({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
-      for value in ([], ["X-Tenant-ID"])],
-    *[({"general_settings": {"fail_startup_on_invalid_guardrail": value}}, "fail_startup_on_invalid_guardrail")
-      for value in (True, False)],
-])
+@pytest.mark.parametrize(
+    "payload,field",
+    [
+        ({"router_settings": {"assistants_config": {"enabled": True}}}, "assistants_config"),
+        *[
+            ({"general_settings": {"required_customer_headers": value}}, "required_customer_headers")
+            for value in ([], ["X-Tenant-ID"])
+        ],
+        *[
+            ({"general_settings": {"fail_startup_on_invalid_guardrail": value}}, "fail_startup_on_invalid_guardrail")
+            for value in (True, False)
+        ],
+    ],
+)
 def test_config_update_rejects_assistants_config(client, auth_as, mock_prisma, monkeypatch, payload, field):
     from litellm.proxy import proxy_server as ps
     from litellm.proxy._types import LitellmUserRoles
@@ -549,15 +558,18 @@ def test_config_field_update_non_admin_rejected(client, auth_as, mock_prisma, mo
     assert "error" in response.json().get("detail", {})
 
 
-@pytest.mark.parametrize("field,value,message", [
-    ("not_a_real_field_xyz", 1, "Invalid field"),
-    ("required_customer_headers", ["X-Tenant-ID"], "can only be set in the YAML config file"),
-    (
-        "fail_startup_on_invalid_guardrail",
-        True,
-        "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
-    ),
-])
+@pytest.mark.parametrize(
+    "field,value,message",
+    [
+        ("not_a_real_field_xyz", 1, "Invalid field"),
+        ("required_customer_headers", ["X-Tenant-ID"], "can only be set in the YAML config file"),
+        (
+            "fail_startup_on_invalid_guardrail",
+            True,
+            "general_settings.fail_startup_on_invalid_guardrail can only be set in the YAML config file",
+        ),
+    ],
+)
 def test_config_field_update_invalid_field(client, auth_as, mock_prisma, monkeypatch, field, value, message):
     """Unknown field_name is rejected with 400 + 'Invalid field=' detail."""
     from litellm.proxy import proxy_server as ps

@@ -15,6 +15,8 @@ from litellm.proxy.management.roles.permissions import NeedsPermissions, NeedsPr
 from litellm.proxy.mcp_server.role_view import server_shown
 from litellm.proxy.mcp_server.role_writes import RoleEdit, prepare_role_edit
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 LIMITS: Final = Permission.MCP_SERVER_LIMITS_UPDATE
 METADATA: Final = Permission.MCP_SERVER_METADATA_UPDATE
 CONNECTION: Final = Permission.MCP_SERVER_CONNECTION_UPDATE

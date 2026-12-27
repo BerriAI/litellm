@@ -39,6 +39,8 @@ from litellm.responses.utils import ResponsesAPIRequestUtils
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy._prisma import prisma_with_empty_config
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _BASE: Final = "https://chatgpt.com/backend-api/codex"
 _TOKEN: Final = "test-subscription-token"
 _HEADERS: Final = {"authorization": f"Bearer {_TOKEN}", "x-litellm-api-key": MASTER_KEY}

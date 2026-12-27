@@ -20,6 +20,8 @@ from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.management_endpoints import mcp_management_endpoints as endpoints
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _Test = TypeVar("_Test", bound=Callable[..., None])
 SALT: Final = "unit-test-salt"
 NOW: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)

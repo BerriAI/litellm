@@ -41,7 +41,7 @@ LISTEN_PATHS: Final = ("/deepgram/v1/listen", "/deepgram/listen")
 SPEAK_PATHS: Final = ("/deepgram/v1/speak", "/deepgram/speak")
 NOVA_2_STREAMING_KEY: Final = "deepgram/streaming/nova-2"
 
-pytestmark: Final = pytest.mark.usefixtures("local_model_cost_map")
+pytestmark: Final = pytest.mark.usefixtures("row_stores", "local_model_cost_map")
 
 
 def _price_nova_2_streaming(monkeypatch: pytest.MonkeyPatch) -> None:

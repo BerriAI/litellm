@@ -19,6 +19,8 @@ from litellm.proxy.mcp_server import operations as mcp_operations
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from tests.unit.proxy.rust_auth_stores import FakeKeyStore, RustAuthStores, install_rust_auth_stores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _MASTER_KEY: Final = "master-key"
 _VIRTUAL_KEY_PREFIX: Final = "sk"
 _CALLER_KEY: Final = f"{_VIRTUAL_KEY_PREFIX}-caller"

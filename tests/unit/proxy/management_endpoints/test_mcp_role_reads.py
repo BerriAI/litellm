@@ -25,6 +25,8 @@ from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 SECRET: Final = "zq-stored-secret"
 READ: Final = frozenset({Permission.MCP_SERVER_READ})
 TOOLS: Final = "/v1/mcp/server/other/tools"

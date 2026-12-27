@@ -56,6 +56,8 @@ from litellm.proxy.utils import PrismaClient
 
 from .conftest import normalize
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @asynccontextmanager
 async def _closing_prisma(prisma: MagicMock) -> AsyncIterator[None]:
@@ -804,10 +806,6 @@ class _SampleTD(TypedDict):
     b: str
 
 
-
-
-
-
 # ---------------------------------------------------------------------------
 # _resolve_pydantic_type
 # ---------------------------------------------------------------------------
@@ -819,10 +817,6 @@ class _SampleModelA(BaseModel):
 
 class _SampleModelB(BaseModel):
     y: str
-
-
-
-
 
 
 # ---------------------------------------------------------------------------
@@ -1237,7 +1231,7 @@ async def test_tuning_baseline_v3_is_created_alongside_the_legacy_row():
 
     prisma_client = MagicMock()
     prisma_client.db.litellm_config.find_unique = AsyncMock(return_value=None)
-    prisma_client.db.litellm_config.create = AsyncMock()
+    prisma_client.writer_db.litellm_config.create = AsyncMock()
     deployment = {
         "model_name": "a",
         "litellm_params": {"model": "auto_router/complexity_router", "complexity_router_config": {}},
@@ -1246,7 +1240,7 @@ async def test_tuning_baseline_v3_is_created_alongside_the_legacy_row():
     result = await ProxyStartupEvent._load_heuristic_v1_tuning_baselines(prisma_client, [deployment])
 
     assert result == {'yaml:["a",[]]': DEFAULT_TUNING_FINGERPRINT}
-    assert prisma_client.db.litellm_config.create.await_args.kwargs["data"] == {
+    assert prisma_client.writer_db.litellm_config.create.await_args.kwargs["data"] == {
         "param_name": "auto_router_tuning_baseline_v3",
         "param_value": json.dumps(dict(result)),
     }
@@ -1277,13 +1271,13 @@ async def test_scorer_baseline_upgrade_preserves_existing_routers_and_is_not_ref
             else None
         )
     )
-    prisma_client.db.litellm_config.create = AsyncMock()
+    prisma_client.writer_db.litellm_config.create = AsyncMock()
 
     baseline = await ProxyStartupEvent._load_heuristic_v1_tuning_baselines(prisma_client, deployments)
 
     assert baseline == snapshot_tuning_baselines(deployments)
     assert mutable_tuned_identities(deployments, baseline) == frozenset()
-    prisma_client.db.litellm_config.create.assert_awaited_once_with(
+    prisma_client.writer_db.litellm_config.create.assert_awaited_once_with(
         data={"param_name": "auto_router_tuning_baseline_v3", "param_value": json.dumps(dict(baseline))}
     )
     prisma_client.db.litellm_config.find_unique.side_effect = None
@@ -1302,7 +1296,7 @@ async def test_scorer_baseline_upgrade_preserves_existing_routers_and_is_not_ref
 
     assert reloaded == baseline
     assert mutable_tuned_identities(changed, reloaded) == frozenset({'yaml:["a",[]]'})
-    prisma_client.db.litellm_config.create.assert_awaited_once()
+    prisma_client.writer_db.litellm_config.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio
