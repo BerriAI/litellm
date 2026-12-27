@@ -191,7 +191,8 @@ class RouterBudgetLimiting(CustomLogger):
         self._redis_increment_queue_lock = asyncio.Lock()
         self._redis_increment_flush_lock = asyncio.Lock()
         self._detached_increment_operations: tuple[RedisPipelineIncrementOperation, ...] | None = None
-        self._sync_task: asyncio.Task[None] = asyncio.create_task(self.periodic_sync_in_memory_spend_with_redis())
+        self._sync_task: asyncio.Task[None] | None = None
+        self._provider_windows_to_open: tuple[tuple[str, GenericBudgetInfo], ...] = ()
         self._retired = False
         self._provider_windows_to_reopen: frozenset[str] = frozenset()
         self._flush_after_retire: asyncio.Task[None] | None = None
@@ -201,13 +202,30 @@ class RouterBudgetLimiting(CustomLogger):
         self._init_provider_budgets()
         self._init_deployment_budgets(model_list=model_list)
         self._init_tag_budgets()
+        self._start_background_work()
 
         # Add self to litellm callbacks if it's a list
         if isinstance(litellm.callbacks, list):
             litellm.logging_callback_manager.add_litellm_callback(self)
 
+    def _start_background_work(self) -> None:
+        try:
+            loop: Final = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        if self._retired or self._sync_task_runs_on(loop):
+            return
+        self._sync_task = loop.create_task(self.periodic_sync_in_memory_spend_with_redis())
+        for provider, budget_config in self._provider_windows_to_open:
+            loop.create_task(self._init_provider_budget_in_cache(provider=provider, budget_config=budget_config))
+
+    def _sync_task_runs_on(self, loop: asyncio.AbstractEventLoop) -> bool:
+        running: Final = self._sync_task
+        return running is not None and running.get_loop() is loop
+
     def retire(self) -> None:
-        self._sync_task.cancel()
+        if self._sync_task is not None:
+            self._sync_task.cancel()
         self._retired = True
         self._schedule_flush_after_retire()
 
@@ -248,6 +266,7 @@ class RouterBudgetLimiting(CustomLogger):
             and openai spend > openai budget limit
                 then skip this deployment
         """
+        self._start_background_work()
 
         # If a single deployment is passed, convert it to a list
         if isinstance(healthy_deployments, dict):
@@ -604,6 +623,7 @@ class RouterBudgetLimiting(CustomLogger):
         call_type: Final = callback_fields.get("call_type")
         if isinstance(call_type, str) and call_type in _PAYLOADLESS_CALL_TYPES:
             return
+        self._start_background_work()
         standard_logging_payload: Final[StandardLoggingPayload | None] = kwargs.get("standard_logging_object", None)
         if standard_logging_payload is None:
             raise ValueError("standard_logging_payload is required")
@@ -1000,12 +1020,7 @@ class RouterBudgetLimiting(CustomLogger):
                         budget_limit=config.get("budget_limit"),
                         time_period=config.get("time_period"),
                     )
-                asyncio.create_task(
-                    self._init_provider_budget_in_cache(
-                        provider=provider,
-                        budget_config=self.provider_budget_config[provider],
-                    )
-                )
+                self._provider_windows_to_open += ((provider, self.provider_budget_config[provider]),)
 
             verbose_router_logger.debug("Initalized Provider budget config: %s", self.provider_budget_config)
 
