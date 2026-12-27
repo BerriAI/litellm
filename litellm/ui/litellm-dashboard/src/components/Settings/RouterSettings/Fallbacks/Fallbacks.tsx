@@ -220,8 +220,13 @@ const Fallbacks: React.FC<FallbacksProps> = ({ accessToken, userRole, userID }) 
       fallbacks: updatedFallbacks,
     };
 
+    // The proxy re-adds the config file's default_fallbacks to a list with no "*" entry, so
+    // deleting the "*" row saves an empty one, which turns the default off and is hidden on read
     const payload = {
-      router_settings: updatedSettings,
+      router_settings: {
+        ...updatedSettings,
+        fallbacks: key === "*" ? [...updatedFallbacks, { "*": [] }] : updatedFallbacks,
+      },
     };
 
     try {
