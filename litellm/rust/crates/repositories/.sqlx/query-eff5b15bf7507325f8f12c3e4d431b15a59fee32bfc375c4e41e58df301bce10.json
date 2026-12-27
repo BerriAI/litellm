@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_WorkflowRun\" SET status = $2, updated_at = NOW() AT TIME ZONE 'UTC'\nWHERE run_id = $1\nRETURNING run_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "run_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "eff5b15bf7507325f8f12c3e4d431b15a59fee32bfc375c4e41e58df301bce10"
+}

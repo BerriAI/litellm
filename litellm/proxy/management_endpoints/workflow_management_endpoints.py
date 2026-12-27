@@ -13,16 +13,11 @@ POST   /v1/workflows/runs/{run_id}/messages     - Append conversation message
 GET    /v1/workflows/runs/{run_id}/messages     - Fetch conversation history
 """
 
-import json
-from collections.abc import Mapping, Sequence
-from typing import Final, Literal, Protocol, TypedDict
+from collections.abc import Mapping
+from typing import Final, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
-try:
-    from prisma.errors import UniqueViolationError
-except ImportError:
-    UniqueViolationError = None
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import (
     CommonProxyErrors,
@@ -31,21 +26,12 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.repositories.table_repositories import (
-    WorkflowEventRepository,
-    WorkflowMessageRepository,
-    WorkflowRunRepository,
-)
+from litellm.repositories.workflow_repository import WorkflowRepository, WorkflowRun
 from litellm.types.llms.base import LiteLLMBaseModel
 
 router: Final = APIRouter()
 
 _MAX_SEQUENCE_RETRIES: Final = 5
-
-
-def _json(value: object) -> str:
-    """Serialize a Python value for prisma-client-py Json fields (must be a string)."""
-    return json.dumps(value)
 
 
 def _is_admin(user_api_key_dict: UserAPIKeyAuth) -> bool:
@@ -102,108 +88,10 @@ class WorkflowMessageCreateRequest(LiteLLMBaseModel):
     session_id: str | None = None
 
 
-class _RunRow(Protocol):
-    @property
-    def created_by(self) -> str | None: ...
-
-
-class _SeqRow(Protocol):
-    @property
-    def sequence_number(self) -> int: ...
-
-
-class _RunCreateData(TypedDict, total=False):
-    workflow_type: str
-    created_by: str | None
-    input: str
-    metadata: str
-
-
-class _RunWhere(TypedDict, total=False):
-    workflow_type: str
-    status: str | Mapping[str, Sequence[str]]
-    created_by: str
-
-
-class _RunUpdateData(TypedDict, total=False):
-    status: WorkflowRunStatus
-    output: str
-    metadata: str
-
-
-class _EventCreateData(TypedDict, total=False):
-    run_id: str
-    event_type: str
-    step_name: str
-    sequence_number: int
-    data: str
-
-
-class _MessageCreateData(TypedDict, total=False):
-    run_id: str
-    role: str
-    content: str
-    sequence_number: int
-    session_id: str
-
-
-class _EventTable(Protocol):
-    async def create(self, *, data: _EventCreateData) -> object: ...
-
-
-class _RunTable(Protocol):
-    async def update(self, *, where: Mapping[str, str], data: Mapping[str, str]) -> object: ...
-
-
-class _WorkflowTx(Protocol):
-    @property
-    def litellm_workflowevent(self) -> _EventTable: ...
-
-    @property
-    def litellm_workflowrun(self) -> _RunTable: ...
-
-
-async def _append_event_in_tx(
-    tx: _WorkflowTx, run_id: str, event_data: _EventCreateData, new_status: str | None
-) -> object:
-    event: Final = await tx.litellm_workflowevent.create(data=event_data)
-    if new_status:
-        await tx.litellm_workflowrun.update(
-            where={"run_id": run_id},
-            data={"status": new_status},
-        )
-    return event
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-async def _get_next_sequence_number(prisma_client: object, run_id: str, table: str) -> int:
-    """Return MAX(sequence_number) + 1 for the given run, for either events or messages."""
-    if table == "events":
-        rows: Sequence[_SeqRow] = await WorkflowEventRepository(prisma_client).table.find_many(
-            where={"run_id": run_id},
-            order={"sequence_number": "desc"},
-            take=1,
-        )
-    else:
-        rows = await WorkflowMessageRepository(prisma_client).table.find_many(
-            where={"run_id": run_id},
-            order={"sequence_number": "desc"},
-            take=1,
-        )
-    return (rows[0].sequence_number + 1) if rows else 0
-
-
 async def _require_run(
-    prisma_client: object,
-    run_id: str,
-    user_api_key_dict: UserAPIKeyAuth | None = None,
-) -> _RunRow:
-    """Return the run or raise 404. For non-admin callers, also enforce key ownership."""
-    run: Final[_RunRow | None] = await WorkflowRunRepository(prisma_client).table.find_unique(where={"run_id": run_id})
+    run_id: str, user_api_key_dict: UserAPIKeyAuth | None = None, *, latest: bool = False
+) -> WorkflowRun:
+    run: Final = await WorkflowRepository().find(run_id, latest=latest)
     if run is None:
         raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
     if user_api_key_dict is not None and not _is_admin(user_api_key_dict):
@@ -241,16 +129,7 @@ async def create_workflow_run(
     if caller is None:
         raise HTTPException(status_code=403, detail="Impersonated callers cannot create workflow runs.")
     try:
-        create_data: Final[_RunCreateData] = {
-            "workflow_type": data.workflow_type,
-            "created_by": caller,
-        }
-        if data.input is not None:
-            create_data["input"] = _json(data.input)
-        if data.metadata is not None:
-            create_data["metadata"] = _json(data.metadata)
-        run: Final[_RunRow] = await WorkflowRunRepository(prisma_client).table.create(data=create_data)
-        return run
+        return await WorkflowRepository().create(data.workflow_type, caller, data.input, data.metadata)
     except Exception as e:
         verbose_proxy_logger.exception("Error creating workflow run: %s", e)
         raise HTTPException(status_code=500, detail=str(e))
@@ -276,26 +155,13 @@ async def list_workflow_runs(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    where: Final[_RunWhere] = {}
-    if workflow_type:
-        where["workflow_type"] = workflow_type
-    if status:
-        statuses: Final = [s.strip() for s in status.split(",")]
-        where["status"] = {"in": statuses} if len(statuses) > 1 else statuses[0]
-
-    # Non-admin callers are scoped to their own key.
-    if not user_api_key_has_admin_view(user_api_key_dict):
-        caller: Final = _caller_key(user_api_key_dict)
-        if caller is None:
-            return {"runs": (), "count": 0}
-        where["created_by"] = caller
-
+    scoped: Final = _read_scope_caller(user_api_key_dict)
+    owner: Final = _caller_key(scoped) if scoped is not None else None
+    if scoped is not None and owner is None:
+        return {"runs": (), "count": 0}
+    statuses: Final = [value.strip() for value in status.split(",")] if status else None
     try:
-        runs: Final[Sequence[object]] = await WorkflowRunRepository(prisma_client).table.find_many(
-            where=where,
-            order={"created_at": "desc"},
-            take=limit,
-        )
+        runs: Final = await WorkflowRepository().runs(workflow_type or None, statuses, owner, limit)
         return {"runs": runs, "count": len(runs)}
     except Exception as e:
         verbose_proxy_logger.exception("Error listing workflow runs: %s", e)
@@ -318,17 +184,7 @@ async def get_workflow_run(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
     try:
-        run: Final[_RunRow | None] = await WorkflowRunRepository(prisma_client).table.find_unique(
-            where={"run_id": run_id},
-            include={"events": {"order_by": {"sequence_number": "desc"}, "take": 1}},
-        )
-        if run is None:
-            raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-        if not user_api_key_has_admin_view(user_api_key_dict):
-            caller: Final = _caller_key(user_api_key_dict)
-            if not caller or run.created_by != caller:
-                raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
-        return run
+        return await _require_run(run_id, _read_scope_caller(user_api_key_dict), latest=True)
     except HTTPException:
         raise
     except Exception as e:
@@ -352,25 +208,13 @@ async def update_workflow_run(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    update: Final[_RunUpdateData] = {}
-    if data.status is not None:
-        update["status"] = data.status
-    if data.output is not None:
-        update["output"] = _json(data.output)
-    if data.metadata is not None:
-        update["metadata"] = _json(data.metadata)
-
-    if not update:
+    if data.status is None and data.output is None and data.metadata is None:
         raise HTTPException(status_code=400, detail="No fields to update")
 
-    # Enforce ownership before writing.
-    await _require_run(prisma_client, run_id, user_api_key_dict)
+    await _require_run(run_id, user_api_key_dict)
 
     try:
-        run: Final[_RunRow | None] = await WorkflowRunRepository(prisma_client).table.update(
-            where={"run_id": run_id},
-            data=update,
-        )
+        run: Final = await WorkflowRepository().update(run_id, data.status, data.output, data.metadata)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
         return run
@@ -402,44 +246,23 @@ async def append_workflow_event(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    await _require_run(prisma_client, run_id, user_api_key_dict)
+    await _require_run(run_id, user_api_key_dict)
 
     new_status: Final = _EVENT_STATUS_MAP.get(data.event_type)
 
-    for attempt in range(_MAX_SEQUENCE_RETRIES):
-        try:
-            seq = await _get_next_sequence_number(prisma_client, run_id, "events")
-            event_data: _EventCreateData = {
-                "run_id": run_id,
-                "event_type": data.event_type,
-                "step_name": data.step_name,
-                "sequence_number": seq,
-            }
-            if data.data is not None:
-                event_data["data"] = _json(data.data)
-
-            async with prisma_client.db.tx() as tx:
-                event: object = await _append_event_in_tx(tx, run_id, event_data, new_status)
-
-            return event
-
-        except Exception as e:
-            if UniqueViolationError is not None and isinstance(e, UniqueViolationError):
-                if attempt == _MAX_SEQUENCE_RETRIES - 1:
-                    verbose_proxy_logger.exception(
-                        "Sequence number collision after %d retries for run %s",
-                        _MAX_SEQUENCE_RETRIES,
-                        run_id,
-                    )
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Concurrent write conflict — please retry",
-                    )
-                continue
-            verbose_proxy_logger.exception("Error appending workflow event: %s", e)
-            raise HTTPException(status_code=500, detail=str(e))
-
-    raise HTTPException(status_code=500, detail="Failed to append event")  # pragma: no cover
+    try:
+        for _ in range(_MAX_SEQUENCE_RETRIES):
+            if (
+                event := await WorkflowRepository().append_event(
+                    run_id, data.event_type, data.step_name, data.data, new_status
+                )
+            ) is not None:
+                return event
+    except Exception as e:
+        verbose_proxy_logger.exception("Error appending workflow event: %s", e)
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    verbose_proxy_logger.error("Sequence number collision after %d retries for run %s", _MAX_SEQUENCE_RETRIES, run_id)
+    raise HTTPException(status_code=409, detail="Concurrent write conflict — please retry")
 
 
 @router.get(
@@ -458,14 +281,10 @@ async def list_workflow_events(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    await _require_run(prisma_client, run_id, _read_scope_caller(user_api_key_dict))
+    await _require_run(run_id, _read_scope_caller(user_api_key_dict))
 
     try:
-        events: Final[Sequence[object]] = await WorkflowEventRepository(prisma_client).table.find_many(
-            where={"run_id": run_id},
-            order={"sequence_number": "asc"},
-            take=limit,
-        )
+        events: Final = await WorkflowRepository().events(run_id, limit)
         return {"events": events, "count": len(events)}
     except Exception as e:
         verbose_proxy_logger.exception("Error listing workflow events: %s", e)
@@ -491,39 +310,19 @@ async def append_workflow_message(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    await _require_run(prisma_client, run_id, user_api_key_dict)
+    await _require_run(run_id, user_api_key_dict)
 
-    for attempt in range(_MAX_SEQUENCE_RETRIES):
-        try:
-            seq = await _get_next_sequence_number(prisma_client, run_id, "messages")
-            msg_data: _MessageCreateData = {
-                "run_id": run_id,
-                "role": data.role,
-                "content": data.content,
-                "sequence_number": seq,
-            }
-            if data.session_id is not None:
-                msg_data["session_id"] = data.session_id
-            msg: object = await WorkflowMessageRepository(prisma_client).table.create(data=msg_data)
-            return msg
-
-        except Exception as e:
-            if UniqueViolationError is not None and isinstance(e, UniqueViolationError):
-                if attempt == _MAX_SEQUENCE_RETRIES - 1:
-                    verbose_proxy_logger.exception(
-                        "Sequence number collision after %d retries for run %s",
-                        _MAX_SEQUENCE_RETRIES,
-                        run_id,
-                    )
-                    raise HTTPException(
-                        status_code=409,
-                        detail="Concurrent write conflict — please retry",
-                    )
-                continue
-            verbose_proxy_logger.exception("Error appending workflow message: %s", e)
-            raise HTTPException(status_code=500, detail=str(e))
-
-    raise HTTPException(status_code=500, detail="Failed to append message")  # pragma: no cover
+    try:
+        for _ in range(_MAX_SEQUENCE_RETRIES):
+            if (
+                message := await WorkflowRepository().append_message(run_id, data.role, data.content, data.session_id)
+            ) is not None:
+                return message
+    except Exception as e:
+        verbose_proxy_logger.exception("Error appending workflow message: %s", e)
+        raise HTTPException(status_code=500, detail=str(e)) from e
+    verbose_proxy_logger.error("Sequence number collision after %d retries for run %s", _MAX_SEQUENCE_RETRIES, run_id)
+    raise HTTPException(status_code=409, detail="Concurrent write conflict — please retry")
 
 
 @router.get(
@@ -542,14 +341,10 @@ async def list_workflow_messages(
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
-    await _require_run(prisma_client, run_id, _read_scope_caller(user_api_key_dict))
+    await _require_run(run_id, _read_scope_caller(user_api_key_dict))
 
     try:
-        messages: Final[Sequence[object]] = await WorkflowMessageRepository(prisma_client).table.find_many(
-            where={"run_id": run_id},
-            order={"sequence_number": "asc"},
-            take=limit,
-        )
+        messages: Final = await WorkflowRepository().messages(run_id, limit)
         return {"messages": messages, "count": len(messages)}
     except Exception as e:
         verbose_proxy_logger.exception("Error listing workflow messages: %s", e)

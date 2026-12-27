@@ -1,0 +1,144 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT run_id, session_id, workflow_type, status, created_by, created_at, updated_at,\n          input AS \"input: RawJson\", output AS \"output: RawJson\", metadata AS \"metadata: RawJson\",\n          CASE WHEN $2 THEN (\n              SELECT COALESCE(jsonb_agg(latest), '[]'::jsonb)\n              FROM (\n                  SELECT event_id, run_id, event_type, step_name, sequence_number, data, created_at\n                  FROM \"LiteLLM_WorkflowEvent\"\n                  WHERE run_id = r.run_id\n                  ORDER BY sequence_number DESC\n                  LIMIT 1\n              ) AS latest\n          ) END AS \"events?: Json<Vec<WorkflowEvent>>\"\nFROM \"LiteLLM_WorkflowRun\" AS r\nWHERE r.run_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "run_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "session_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "workflow_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "workflow_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "created_by",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "created_by"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "created_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "updated_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "input: RawJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "output: RawJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "output"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "metadata: RawJson",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_WorkflowRun\"",
+            "name": "metadata"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "events?: Json<Vec<WorkflowEvent>>",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      null
+    ]
+  },
+  "hash": "14bac096cb36c57f9ccdc0576c69002c8edd9f5bb6e40fc467e88240d1888b35"
+}

@@ -23,6 +23,7 @@ mod tag;
 mod team;
 mod team_membership;
 mod user;
+mod workflow;
 
 pub(crate) use access_group::RustAccessGroupRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
@@ -46,6 +47,7 @@ pub(crate) use tag::RustTagRepository;
 pub(crate) use team::RustTeamRepository;
 pub(crate) use team_membership::RustTeamMembershipRepository;
 pub(crate) use user::RustUserRepository;
+pub(crate) use workflow::RustWorkflowRepository;
 
 fn json<T: serde::Serialize>(value: Option<&T>) -> pyo3::PyResult<Option<String>> {
     value.map(litellm_host_python::json_dumps).transpose()

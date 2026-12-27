@@ -91,6 +91,7 @@ mod _rust {
         RustModelAccessGroupRepository, RustObjectPermissionRepository, RustOrganizationRepository,
         RustProjectRepository, RustProxyModelRepository, RustSpendLogRepository, RustTagRepository,
         RustTeamMembershipRepository, RustTeamRepository, RustUserRepository,
+        RustWorkflowRepository,
     };
     #[cfg(feature = "panic-test")]
     #[pymodule_export]
@@ -303,6 +304,7 @@ mod tests {
                 "RustCustomerHierarchyRepository",
                 "RustEndUserRepository",
                 "RustUserRepository",
+                "RustWorkflowRepository",
                 "RustOrganizationRepository",
                 "RustTeamMembershipRepository",
                 "RustTeamRepository",

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COALESCE(MAX(sequence_number)::bigint + 1, 0) AS \"next!\"\nFROM \"LiteLLM_WorkflowMessage\"\nWHERE run_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "next!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "587666aa7b9b3cbeb804ee0a51d7b4c40460d71a34a2a3d97c8871afd08fe892"
+}

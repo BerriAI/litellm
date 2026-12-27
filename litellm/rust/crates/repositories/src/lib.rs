@@ -46,6 +46,7 @@ mod test_support;
 mod ui_settings;
 mod user;
 mod utc_timestamp;
+mod workflow;
 
 pub use access_group::{AccessGroup, AccessGroupRepository};
 pub use agent_identity::AgentIdentityRepository;
@@ -88,3 +89,4 @@ pub use user::{
     LensPrivacy, NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User,
     UserRepository,
 };
+pub use workflow::{WorkflowEvent, WorkflowMessage, WorkflowRepository, WorkflowRun};
