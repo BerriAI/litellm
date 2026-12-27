@@ -1,4 +1,5 @@
 import asyncio
+import datetime as datetime_module
 import gc
 import json
 import queue
@@ -10,7 +11,7 @@ from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone, tzinfo
 from types import MappingProxyType, SimpleNamespace
-from typing import Final, cast
+from typing import ClassVar, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -32,7 +33,7 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.proxy.mcp_server.faults.list_outcomes import AggregateToolListing
-from litellm.litellm_core_utils import streaming_handler
+from litellm.litellm_core_utils import litellm_logging, streaming_handler
 from litellm.responses.mcp import chat_completions_handler
 from litellm.responses.mcp.chat_completions_handler import (
     acompletion_with_mcp,
@@ -3369,16 +3370,25 @@ async def test_auto_execute_runs_a_tool_call_finished_before_the_cut(
     assert len(respx_mock.calls) == 2
 
 
-class _ClockThatTicksOnEveryRead:
-    """Runs a second further ahead of the real clock on each read, so the order of two reads never depends on speed."""
+class _AnyDatetimeIsAnInstance(type(datetime)):
+    def __instancecheck__(cls, instance: object) -> bool:
+        return isinstance(instance, datetime)
 
-    def __init__(self) -> None:
-        self._read_at = datetime.now(timezone.utc)
-        self.datetime = self
 
-    def now(self, tz: tzinfo | None = None) -> datetime:
-        self._read_at += timedelta(seconds=1)
-        return self._read_at.astimezone(tz) if tz is not None else self._read_at.astimezone().replace(tzinfo=None)
+class _DatetimeThatTicksOnEveryRead(datetime, metaclass=_AnyDatetimeIsAnInstance):
+    _read_at: ClassVar[datetime] = datetime(2026, 1, 1, tzinfo=timezone.utc)
+
+    @classmethod
+    def now(cls, tz: tzinfo | None = None) -> datetime:
+        cls._read_at += timedelta(seconds=1)
+        return cls._read_at.astimezone(tz) if tz is not None else cls._read_at.astimezone().replace(tzinfo=None)
+
+
+class _DatetimeModuleThatTicksOnEveryRead:
+    datetime: Final = _DatetimeThatTicksOnEveryRead
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(datetime_module, name)
 
 
 @pytest.mark.asyncio
@@ -3386,9 +3396,10 @@ async def test_stream_auto_execute_measures_time_to_first_token_from_the_provide
     respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ):
     _serve_chat_rounds(respx_mock, monkeypatch, (_streamed(_CHAT_ROUND_ONE), _streamed(_CHAT_ROUND_TWO)))
-    clock: Final = _ClockThatTicksOnEveryRead()
-    monkeypatch.setattr(streaming_handler, "datetime", clock)
-    monkeypatch.setattr(chat_completions_handler, "datetime", clock)
+    monkeypatch.setattr(_DatetimeThatTicksOnEveryRead, "_read_at", datetime(2026, 1, 1, tzinfo=timezone.utc))
+    for reads_the_module_clock in (litellm_logging, streaming_handler):
+        monkeypatch.setattr(reads_the_module_clock, "datetime", _DatetimeModuleThatTicksOnEveryRead())
+    monkeypatch.setattr(chat_completions_handler, "datetime", _DatetimeThatTicksOnEveryRead)
     recorder: Final = _ChatRoundRecorder()
     logging_obj: Final = _chat_rounds_logging_obj(recorder, "mcp-chat-stream-first-token-time", stream=True)
 
@@ -3405,7 +3416,7 @@ async def test_stream_auto_execute_measures_time_to_first_token_from_the_provide
     )
     time_to_first_token: Final = time_to_first_chunk_seconds(logging_obj.model_call_details)
     assert time_to_first_token is not None
-    assert time_to_first_token >= 0, "the first token time was measured from the follow-up round's provider call"
+    assert time_to_first_token > 0, "the first token time was measured from the follow-up round's provider call"
     follow_up_first_token_at: Final = completion_start_time_of_last_provider_call(logging_obj.model_call_details)
     assert isinstance(follow_up_first_token_at, datetime)
     assert follow_up_first_token_at > first_token_at, "output speed was measured across the tool call"
