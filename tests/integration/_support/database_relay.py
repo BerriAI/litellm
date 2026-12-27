@@ -197,13 +197,13 @@ class StatementMarkerScanner:
 
 
 class ExecutionCountingRelay:
-    """Counts how often a named prepared statement carrying ``marker`` is run, however often it was prepared."""
+    """Counts how often a named prepared statement carrying any marker is run, however often it was prepared."""
 
-    def __init__(self, upstream_host: str, upstream_port: int, marker: bytes) -> None:
+    def __init__(self, upstream_host: str, upstream_port: int, markers: tuple[bytes, ...]) -> None:
         self.port: Final = allocate_port()
         self._upstream_host: Final = upstream_host
         self._upstream_port: Final = upstream_port
-        self._marker: Final = marker
+        self._markers: Final = markers
         self._server: Final = LoopbackServer(self.port, self._serve)
         self._scanners: tuple[StatementMarkerScanner, ...] = ()
 
@@ -219,7 +219,7 @@ class ExecutionCountingRelay:
 
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
-        scanner: Final = StatementMarkerScanner((self._marker,))
+        scanner: Final = StatementMarkerScanner(self._markers)
         self._scanners = (*self._scanners, scanner)
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
@@ -544,10 +544,12 @@ def held_statement_relay(
 
 
 @contextmanager
-def execution_counting_relay(database_url: str, marker: bytes) -> Generator[tuple[ExecutionCountingRelay, str]]:
+def execution_counting_relay(
+    database_url: str, markers: tuple[bytes, ...]
+) -> Generator[tuple[ExecutionCountingRelay, str]]:
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
-    relay: Final = ExecutionCountingRelay(parts.hostname, parts.port, marker)
+    relay: Final = ExecutionCountingRelay(parts.hostname, parts.port, markers)
     try:
         relay.start()
         yield relay, plaintext_database_url(_relayed_url(database_url, relay.port))

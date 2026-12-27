@@ -19,12 +19,12 @@ from integration._support.database_relay import ExecutionCountingRelay, executio
 from integration._support.mcp import McpPeer, mcp_peer, tool_calls
 from integration._support.oauth_server import AuthorizationServer, oauth_server
 from integration._support.process import CONFIGURATION, owned_proxy
+from integration._support.redis_process import owned_redis
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import TypeAdapter
 
 _DEFAULTS: Final = Path(__file__).resolve().parents[1] / "proxy_config.yaml"
-# The statement only the grant read runs: other permission lookups quote the schema too.
-_GRANT_READ: Final = b'FROM "LiteLLM_ObjectPermissionTable"'
+_GRANT_READS: Final = (b"mcp_auth_profiles", b'SELECT * FROM "LiteLLM_ObjectPermissionTable"')
 _PLAIN: Final = "plain-stable"
 _PROFILED: Final = "profiled-stable"
 _AUDIENCE: Final = "litellm"
@@ -185,8 +185,9 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         oauth_server() as authorization,
         wire_server(jwks) as identity_provider,
         gateway_from_environment() as shared,
+        owned_redis(directory) as cache,
         scratch_database("grant_reads") as database_url,
-        execution_counting_relay(database_url, _GRANT_READ) as (relay, relayed_url),
+        execution_counting_relay(database_url, _GRANT_READS) as (relay, relayed_url),
     ):
         settings: Final = CONFIGURATION.validate_python(yaml.safe_load(_DEFAULTS.read_text()))
         config: Final = directory / "config.yaml"
@@ -224,6 +225,8 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         environment: Final = {
             _SECRET_ENV: _SECRET,
             "DATABASE_URL": relayed_url,
+            "REDIS_HOST": cache.host,
+            "REDIS_PORT": str(cache.port),
             "JWT_PUBLIC_KEY_URL": identity_provider.url + "/jwks",
             "JWT_AUDIENCE": _AUDIENCE,
             "JWT_ISSUER": issuer,

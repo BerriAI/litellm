@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (to_jsonb(r) - 'version') || jsonb_build_object(\n    'litellm_params', r.\"litellm_params\"::text,\n    'agent_card_params', r.\"agent_card_params\"::text,\n    'static_headers', r.\"static_headers\"::text,\n    'extra_headers', COALESCE(to_jsonb(r.\"extra_headers\"), '[]'::jsonb),\n    'kill_switch', r.\"kill_switch\"::text,\n    'agent_access_groups', COALESCE(to_jsonb(r.\"agent_access_groups\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'object_permission', (\n        SELECT jsonb_build_object(\n            'object_permission_id', j0.\"object_permission_id\",\n            'mcp_servers', COALESCE(to_jsonb(j0.\"mcp_servers\"), '[]'::jsonb),\n            'mcp_access_groups', COALESCE(to_jsonb(j0.\"mcp_access_groups\"), '[]'::jsonb),\n            'mcp_tool_permissions', j0.\"mcp_tool_permissions\"::text,\n            'vector_stores', COALESCE(to_jsonb(j0.\"vector_stores\"), '[]'::jsonb),\n            'agents', COALESCE(to_jsonb(j0.\"agents\"), '[]'::jsonb),\n            'agent_access_groups', COALESCE(to_jsonb(j0.\"agent_access_groups\"), '[]'::jsonb),\n            'models', COALESCE(to_jsonb(j0.\"models\"), '[]'::jsonb),\n            'blocked_tools', COALESCE(to_jsonb(j0.\"blocked_tools\"), '[]'::jsonb),\n            'mcp_toolsets', COALESCE(to_jsonb(j0.\"mcp_toolsets\"), '[]'::jsonb),\n            'search_tools', COALESCE(to_jsonb(j0.\"search_tools\"), '[]'::jsonb),\n            'mcp_tool_search_enabled', j0.\"mcp_tool_search_enabled\",\n            'mcp_tool_search_ranking', j0.\"mcp_tool_search_ranking\",\n            'mcp_tool_search_embedding_model', j0.\"mcp_tool_search_embedding_model\",\n            'skills', COALESCE(to_jsonb(j0.\"skills\"), '[]'::jsonb),\n            'apps', COALESCE(to_jsonb(j0.\"apps\"), '[]'::jsonb)\n        )\n        FROM \"LiteLLM_ObjectPermissionTable\" AS j0\n        WHERE j0.\"object_permission_id\" = r.\"object_permission_id\"\n    ),\n    'identity', (\n        SELECT to_jsonb(j1) || jsonb_build_object(\n            'required_roles', COALESCE(to_jsonb(j1.\"required_roles\"), '[]'::jsonb),\n            'required_scopes', COALESCE(to_jsonb(j1.\"required_scopes\"), '[]'::jsonb),\n            'last_authenticated_at', to_char(j1.\"last_authenticated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_AgentIdentity\" AS j1\n        WHERE j1.\"agent_id\" = r.\"agent_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AgentsTable\" AS r\nWHERE r.\"agent_name\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "dbcce55f20f87a3ed8da060bc5773dbae8b28b84d61743e14698ccfa2e7bb561"
+}

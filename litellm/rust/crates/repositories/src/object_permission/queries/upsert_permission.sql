@@ -35,7 +35,8 @@ SET ("mcp_servers", "mcp_access_groups", "mcp_tool_permissions", "vector_stores"
         CASE WHEN $2::jsonb ? 'apps' THEN v."apps" ELSE r."apps" END
     FROM jsonb_populate_record(NULL::"LiteLLM_ObjectPermissionTable", $2::jsonb) AS v
 )
-RETURNING (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(
+RETURNING jsonb_build_object(
+    'object_permission_id', r."object_permission_id",
     'mcp_servers', COALESCE(to_jsonb(r."mcp_servers"), '[]'::jsonb),
     'mcp_access_groups', COALESCE(to_jsonb(r."mcp_access_groups"), '[]'::jsonb),
     'mcp_tool_permissions', r."mcp_tool_permissions"::text,
@@ -46,6 +47,9 @@ RETURNING (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(
     'blocked_tools', COALESCE(to_jsonb(r."blocked_tools"), '[]'::jsonb),
     'mcp_toolsets', COALESCE(to_jsonb(r."mcp_toolsets"), '[]'::jsonb),
     'search_tools', COALESCE(to_jsonb(r."search_tools"), '[]'::jsonb),
+    'mcp_tool_search_enabled', r."mcp_tool_search_enabled",
+    'mcp_tool_search_ranking', r."mcp_tool_search_ranking",
+    'mcp_tool_search_embedding_model', r."mcp_tool_search_embedding_model",
     'skills', COALESCE(to_jsonb(r."skills"), '[]'::jsonb),
     'apps', COALESCE(to_jsonb(r."apps"), '[]'::jsonb)
 ) AS "row!: crate::RawJson"

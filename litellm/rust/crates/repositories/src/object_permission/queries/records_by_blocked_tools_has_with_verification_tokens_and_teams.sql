@@ -1,4 +1,5 @@
-SELECT (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(
+SELECT jsonb_build_object(
+    'object_permission_id', r."object_permission_id",
     'mcp_servers', COALESCE(to_jsonb(r."mcp_servers"), '[]'::jsonb),
     'mcp_access_groups', COALESCE(to_jsonb(r."mcp_access_groups"), '[]'::jsonb),
     'mcp_tool_permissions', r."mcp_tool_permissions"::text,
@@ -9,6 +10,9 @@ SELECT (to_jsonb(r) - 'mcp_auth_profiles') || jsonb_build_object(
     'blocked_tools', COALESCE(to_jsonb(r."blocked_tools"), '[]'::jsonb),
     'mcp_toolsets', COALESCE(to_jsonb(r."mcp_toolsets"), '[]'::jsonb),
     'search_tools', COALESCE(to_jsonb(r."search_tools"), '[]'::jsonb),
+    'mcp_tool_search_enabled', r."mcp_tool_search_enabled",
+    'mcp_tool_search_ranking', r."mcp_tool_search_ranking",
+    'mcp_tool_search_embedding_model', r."mcp_tool_search_embedding_model",
     'skills', COALESCE(to_jsonb(r."skills"), '[]'::jsonb),
     'apps', COALESCE(to_jsonb(r."apps"), '[]'::jsonb),
     'verification_tokens', (

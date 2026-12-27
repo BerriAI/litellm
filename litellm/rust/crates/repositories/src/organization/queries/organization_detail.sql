@@ -68,7 +68,8 @@ SELECT to_jsonb(r) || jsonb_build_object(
         WHERE j2."organization_id" = r."organization_id"
     ),
     'object_permission', (
-        SELECT (to_jsonb(j3) - 'mcp_auth_profiles') || jsonb_build_object(
+        SELECT jsonb_build_object(
+            'object_permission_id', j3."object_permission_id",
             'mcp_servers', COALESCE(to_jsonb(j3."mcp_servers"), '[]'::jsonb),
             'mcp_access_groups', COALESCE(to_jsonb(j3."mcp_access_groups"), '[]'::jsonb),
             'mcp_tool_permissions', j3."mcp_tool_permissions"::text,
@@ -79,6 +80,9 @@ SELECT to_jsonb(r) || jsonb_build_object(
             'blocked_tools', COALESCE(to_jsonb(j3."blocked_tools"), '[]'::jsonb),
             'mcp_toolsets', COALESCE(to_jsonb(j3."mcp_toolsets"), '[]'::jsonb),
             'search_tools', COALESCE(to_jsonb(j3."search_tools"), '[]'::jsonb),
+            'mcp_tool_search_enabled', j3."mcp_tool_search_enabled",
+            'mcp_tool_search_ranking', j3."mcp_tool_search_ranking",
+            'mcp_tool_search_embedding_model', j3."mcp_tool_search_embedding_model",
             'skills', COALESCE(to_jsonb(j3."skills"), '[]'::jsonb),
             'apps', COALESCE(to_jsonb(j3."apps"), '[]'::jsonb)
         )

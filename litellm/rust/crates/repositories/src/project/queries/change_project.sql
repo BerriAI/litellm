@@ -41,7 +41,8 @@ RETURNING to_jsonb(r) || jsonb_build_object(
         WHERE j0."budget_id" = r."budget_id"
     ),
     'object_permission', (
-        SELECT (to_jsonb(j1) - 'mcp_auth_profiles') || jsonb_build_object(
+        SELECT jsonb_build_object(
+            'object_permission_id', j1."object_permission_id",
             'mcp_servers', COALESCE(to_jsonb(j1."mcp_servers"), '[]'::jsonb),
             'mcp_access_groups', COALESCE(to_jsonb(j1."mcp_access_groups"), '[]'::jsonb),
             'mcp_tool_permissions', j1."mcp_tool_permissions"::text,
@@ -52,6 +53,9 @@ RETURNING to_jsonb(r) || jsonb_build_object(
             'blocked_tools', COALESCE(to_jsonb(j1."blocked_tools"), '[]'::jsonb),
             'mcp_toolsets', COALESCE(to_jsonb(j1."mcp_toolsets"), '[]'::jsonb),
             'search_tools', COALESCE(to_jsonb(j1."search_tools"), '[]'::jsonb),
+            'mcp_tool_search_enabled', j1."mcp_tool_search_enabled",
+            'mcp_tool_search_ranking', j1."mcp_tool_search_ranking",
+            'mcp_tool_search_embedding_model', j1."mcp_tool_search_embedding_model",
             'skills', COALESCE(to_jsonb(j1."skills"), '[]'::jsonb),
             'apps', COALESCE(to_jsonb(j1."apps"), '[]'::jsonb)
         )
