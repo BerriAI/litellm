@@ -10,14 +10,13 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 import litellm
-from litellm.caching.caching import DualCache
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 from litellm.proxy.agent_discovery.credentials import environment
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.credential_hydration import hydrate_named_credential_authoritative
 from litellm.proxy.credential_endpoints.endpoints import router as credential_router
-from litellm.proxy.utils import PrismaClient, ProxyLogging
+from tests.integration._support.prisma_clients import connected_proxy_database
 
 pytestmark: Final = pytest.mark.asyncio
 
@@ -33,9 +32,6 @@ async def test_a_saved_reference_is_read_or_refused(monkeypatch: pytest.MonkeyPa
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "proxy-own")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "proxy-own")
     monkeypatch.setattr(litellm, "credential_list", [])
-    prisma: Final = PrismaClient(os.environ["DATABASE_URL"], ProxyLogging(DualCache()))
-    await prisma.connect()
-    monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
     app: Final = FastAPI()
     app.include_router(credential_router)
     app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
@@ -45,12 +41,16 @@ async def test_a_saved_reference_is_read_or_refused(monkeypatch: pytest.MonkeyPa
     source: Final = DiscoverySource(
         name="prod", credential_name=name, provider="aws_agentcore", account="123456789012", region="us-east-1"
     )
-    lookup: Final = partial(hydrate_named_credential_authoritative, prisma_client=prisma)
     values: Final = {
         "aws_access_key_id": "os.environ/FINANCE_AWS_ID",
         "aws_secret_access_key": "os.environ/FINANCE_AWS_SECRET",
     }
-    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api:
+    async with (
+        connected_proxy_database(os.environ["DATABASE_URL"]) as prisma,
+        AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as api,
+    ):
+        monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma)
+        lookup: Final = partial(hydrate_named_credential_authoritative, prisma_client=prisma)
         try:
             added: Final = await api.post(
                 "/credentials", json={"credential_name": name, "credential_values": values, "credential_info": {}}
@@ -68,4 +68,3 @@ async def test_a_saved_reference_is_read_or_refused(monkeypatch: pytest.MonkeyPa
                     await environment(source, lookup)
         finally:
             await api.delete(f"/credentials/{name}")
-            await prisma.disconnect()
