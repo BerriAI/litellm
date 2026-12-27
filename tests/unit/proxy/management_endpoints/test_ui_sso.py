@@ -2065,10 +2065,14 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
     with (
         patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
         patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
-        patch.object(SSOAuthenticationHandler, "upsert_sso_user", new=AsyncMock(return_value=stored)) as upsert,
+        patch.object(
+            SSOAuthenticationHandler,
+            "upsert_sso_user",
+            new=AsyncMock(side_effect=lambda **kwargs: kwargs["user_info"]),
+        ),
         patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
     ):
-        await get_user_info_from_db(
+        signed_in: Final = await get_user_info_from_db(
             result=CustomOpenID(id="idp-1", email="new@example.com", provider="generic", team_ids=[]),
             prisma_client=MagicMock(),
             user_api_key_cache=MagicMock(),
@@ -2085,7 +2089,7 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
             alternate_user_id="idp-1",
         )
 
-    assert upsert.await_args.kwargs["user_info"] is stored
+    assert signed_in is stored, "the sign-in must update the stored account, not try to create a second one"
 
 
 @pytest.mark.asyncio
