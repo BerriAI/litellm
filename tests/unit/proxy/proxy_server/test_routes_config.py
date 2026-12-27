@@ -244,6 +244,63 @@ def test_config_update_persists_only_the_router_settings_keys_the_request_set(
     assert persisted == {"retry_policy": {"TimeoutErrorRetries": 3}}
 
 
+def test_deleting_the_default_fallbacks_row_keeps_it_deleted_after_the_settings_reload(
+    client, auth_as, mock_prisma, monkeypatch
+):
+    from litellm import Router
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+    from litellm.router_api import ChangeSet
+
+    table = _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps.proxy_config, "add_deployment", AsyncMock())
+    router = Router(
+        model_list=[
+            {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "sk-your-key"}}
+            for name in ("primary", "backup")
+        ],
+        default_fallbacks=["backup"],
+    )
+    monkeypatch.setattr(ps, "llm_router", router)
+    try:
+        with auth_as(LitellmUserRoles.PROXY_ADMIN):
+            shown_before = client.get("/get/config/callbacks").json()["router_settings"]["fallbacks"]
+            ps.proxy_config.router_settings.load_yaml({"default_fallbacks": ["backup"]})
+            response = client.post("/config/update", json={"router_settings": {"fallbacks": []}})
+            persisted = json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"])
+            router.apply(ChangeSet(settings=persisted))
+            shown_after = client.get("/get/config/callbacks").json()["router_settings"]["fallbacks"]
+    finally:
+        ps.proxy_config.router_settings.load_yaml({})
+
+    assert response.status_code == 200, response.text
+    assert shown_before == [{"*": ["backup"]}]
+    assert router.settings().as_dict()["fallbacks"] == [{"*": []}], "the reload brought the default fallback back"
+    assert shown_after == []
+
+
+def test_saving_other_fallbacks_keeps_the_default_fallbacks_row_the_dashboard_sent_back(
+    client, auth_as, mock_prisma, monkeypatch
+):
+    from litellm.proxy import proxy_server as ps
+    from litellm.proxy._types import LitellmUserRoles
+
+    table = _install_litellm_config(mock_prisma)
+    monkeypatch.setattr(ps, "prisma_client", mock_prisma)
+    monkeypatch.setattr(ps.proxy_config, "add_deployment", AsyncMock())
+    ps.proxy_config.router_settings.load_yaml({"default_fallbacks": ["backup"]})
+    fallbacks = [{"primary": ["other"]}, {"*": ["backup"]}]
+    try:
+        with auth_as(LitellmUserRoles.PROXY_ADMIN):
+            response = client.post("/config/update", json={"router_settings": {"fallbacks": fallbacks}})
+    finally:
+        ps.proxy_config.router_settings.load_yaml({})
+
+    assert response.status_code == 200, response.text
+    assert json.loads(table.upsert.call_args.kwargs["data"]["create"]["param_value"]) == {"fallbacks": fallbacks}
+
+
 def test_config_update_accepts_a_config_owned_success_callback_the_file_spells_in_mixed_case(
     client, auth_as, mock_prisma, monkeypatch
 ):

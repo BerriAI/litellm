@@ -23071,6 +23071,35 @@ async def invitation_delete(
 
 
 #### CONFIG MANAGEMENT ####
+_DEFAULT_FALLBACKS_TURNED_OFF: Final[Mapping[str, JsonValue]] = MappingProxyType({"*": []})
+
+
+def _with_default_fallbacks_turned_off_when_removed(
+    router_settings_updates: Mapping[str, JsonValue], default_fallbacks: object
+) -> Mapping[str, JsonValue]:
+    """A saved ``fallbacks`` list is the whole list the admin wants. The router re-adds its
+    ``default_fallbacks`` to any list without a ``"*"`` entry, so a list saved without one
+    stores an empty ``"*"`` entry to keep the default the admin removed turned off."""
+    fallbacks: Final = router_settings_updates.get("fallbacks")
+    if (
+        not default_fallbacks
+        or not isinstance(fallbacks, list)
+        or any(isinstance(entry, dict) and "*" in entry for entry in fallbacks)
+    ):
+        return router_settings_updates
+    return {**router_settings_updates, "fallbacks": [*fallbacks, dict(_DEFAULT_FALLBACKS_TURNED_OFF)]}
+
+
+def _without_turned_off_default_fallbacks(router_settings: Mapping[str, object]) -> Mapping[str, object]:
+    fallbacks: Final = as_object_list(router_settings.get("fallbacks"))
+    if fallbacks is None:
+        return router_settings
+    return {
+        **router_settings,
+        "fallbacks": [entry for entry in fallbacks if entry != _DEFAULT_FALLBACKS_TURNED_OFF],
+    }
+
+
 @router.post(
     "/config/update",
     openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
@@ -23170,6 +23199,9 @@ async def update_config(
         )
         proxy_config.reject_config_owned_writes(section_name="litellm_settings", changed_keys=raw_litellm_settings)
         proxy_config.reject_config_owned_writes(section_name="router_settings", changed_keys=router_settings_updates)
+        stored_router_settings_updates: Final = _with_default_fallbacks_turned_off_when_removed(
+            router_settings_updates, proxy_config.router_settings.resolved().get("default_fallbacks")
+        )
 
         async def _read_section(param_name: str) -> dict:
             row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
@@ -23265,7 +23297,7 @@ async def update_config(
         if isinstance(raw_router_settings, dict):
             existing = await _read_section("router_settings")
             before_router_settings: Final = copy.deepcopy(existing)
-            new_router_settings: Final = {**existing, **router_settings_updates}
+            new_router_settings: Final = {**existing, **stored_router_settings_updates}
             await _upsert_section("router_settings", new_router_settings)
             asyncio.create_task(
                 create_config_audit_log(
@@ -24517,7 +24549,7 @@ async def get_config(
         if llm_router is None:
             _router_settings = {}
         else:
-            _router_settings = llm_router.settings().as_dict()
+            _router_settings = _without_turned_off_default_fallbacks(llm_router.settings().as_dict())
 
         return {
             "status": "success",
