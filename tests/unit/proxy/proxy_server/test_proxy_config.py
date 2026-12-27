@@ -75,7 +75,7 @@ from litellm.utils import get_model_cost_key
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 from tests.unit.proxy.conftest import start_as_fips_build
 from litellm.models.model import StoredProxyModel
-from tests.unit.proxy.rust_auth_stores import RustAuthStores, proxy_model_row
+from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
 from .conftest import normalize
 
@@ -2313,10 +2313,9 @@ def _db_model_sync(monkeypatch: pytest.MonkeyPatch, proxy_config: ProxyConfig) -
     monkeypatch.setattr(proxy_server, "get_config_param", AsyncMock(return_value=None))
     monkeypatch.setattr(proxy_config, "_init_non_llm_objects_in_db", AsyncMock())
     monkeypatch.setattr(proxy_config, "get_models_from_db", AsyncMock(return_value=[]))
-    fake_prisma: Final = MagicMock()
-    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
+    install_rust_auth_stores(monkeypatch)
     return functools.partial(
-        proxy_config.add_deployment_locked, prisma_client=fake_prisma, proxy_logging_obj=MagicMock()
+        proxy_config.add_deployment_locked, prisma_client=MagicMock(), proxy_logging_obj=MagicMock()
     )
 
 
@@ -3271,7 +3270,9 @@ async def test_bucket_config_reload_keeps_sending_the_old_key_when_the_router_re
     ids=["file-copy-edited", "file-copy-dropped"],
 )
 async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_credential_the_file_also_names(
-    monkeypatch: pytest.MonkeyPatch, edited_credential_list: Sequence[Mapping[str, object]]
+    monkeypatch: pytest.MonkeyPatch,
+    edited_credential_list: Sequence[Mapping[str, object]],
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     with _luna_upstream() as (api_base, authorizations):
         vault_model: Final = {
@@ -3287,8 +3288,8 @@ async def test_bucket_config_reload_keeps_sending_the_key_the_db_stores_for_a_cr
         monkeypatch.setattr("litellm.proxy.proxy_server.store_model_in_db", True)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
-        stored_in_db: Final = _fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
-        await proxy_config.get_credentials(prisma_client=stored_in_db)
+        rust_auth_stores.credential.rows.append(_encrypted_credential_row("luna-vault", "luna-db-key"))
+        await proxy_config.get_credentials(prisma_client=MagicMock())
         bucket.config = {
             "credential_list": edited_credential_list,
             "model_list": [vault_model, _luna_entry("luna-new")],
@@ -3333,6 +3334,7 @@ async def test_bucket_config_reload_uses_the_files_key_for_a_name_the_api_create
 @pytest.mark.asyncio
 async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_longer_stores_that_credential(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     with _luna_upstream() as (api_base, authorizations):
         vault_model: Final = {
@@ -3349,12 +3351,10 @@ async def test_bucket_config_reload_sends_the_files_key_again_once_the_db_no_lon
         proxy_config, router = await _boot_from_bucket(monkeypatch, bucket)
         monkeypatch.setattr("litellm.proxy.proxy_server.master_key", "sk-master")
         monkeypatch.delenv("LITELLM_SALT_KEY", raising=False)
-        await proxy_config.get_credentials(
-            prisma_client=_fake_prisma_with_encrypted_credential("luna-vault", "luna-db-key")
-        )
-        emptied_db: Final = MagicMock()
-        emptied_db.db.litellm_credentialstable.find_many = AsyncMock(return_value=[])
-        await proxy_config.get_credentials(prisma_client=emptied_db)
+        rust_auth_stores.credential.rows.append(_encrypted_credential_row("luna-vault", "luna-db-key"))
+        await proxy_config.get_credentials(prisma_client=MagicMock())
+        rust_auth_stores.credential.rows.clear()
+        await proxy_config.get_credentials(prisma_client=MagicMock())
         key_once_the_db_dropped_it: Final = litellm.credential_list[0].credential_values["api_key"]
         bucket.config = {
             "credential_list": [{**_LUNA_CREDENTIAL, "credential_values": {"api_key": "luna-file-key-edited"}}],
@@ -7519,11 +7519,15 @@ async def test_ProxyConfig_get_credentials_carries_the_stored_display_name_and_m
 @pytest.mark.asyncio
 async def test_ProxyConfig_get_credentials_reads_a_reference_again_on_every_load(
     monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
 ) -> None:
     from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 
     pc = ProxyConfig()
-    fake_prisma = _fake_prisma_with_encrypted_credential("vault-cred", "os.environ/PROXY_CONFIG_ROTATED_KEY")
+    fake_prisma: Final = MagicMock()
+    rust_auth_stores.credential.rows.append(
+        _encrypted_credential_row("vault-cred", "os.environ/PROXY_CONFIG_ROTATED_KEY")
+    )
     _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
 
     monkeypatch.setenv("PROXY_CONFIG_ROTATED_KEY", "secret-before-rotation")

@@ -13,6 +13,7 @@ from litellm.proxy.common_utils.credential_hydration import (
 )
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
 from litellm.types.utils import CredentialItem
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 @pytest.mark.asyncio
@@ -127,7 +128,9 @@ def test_an_unreadable_reference_stays_as_written_even_when_an_earlier_load_read
 
 
 @pytest.mark.asyncio
-async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_credential_read_from_the_db_has_its_reference_read(
+    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores
+) -> None:
     monkeypatch.setenv("LITELLM_SALT_KEY", "hydration-test-salt")
     monkeypatch.setenv(_REFERENCE_ENV, "secret-from-the-reference")
     row = {
@@ -136,7 +139,7 @@ async def test_a_credential_read_from_the_db_has_its_reference_read(monkeypatch:
         "credential_info": {},
     }
     prisma = MagicMock()
-    prisma.db.litellm_credentialstable.find_unique = AsyncMock(return_value=row)
+    rust_auth_stores.credential.rows.append(row)
     monkeypatch.setattr(litellm, "credential_list", [])
 
     resolved: Final = await hydrate_named_credential_authoritative("vault-cred", prisma)

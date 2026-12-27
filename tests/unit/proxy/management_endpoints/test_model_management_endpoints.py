@@ -6882,9 +6882,11 @@ class TestConcurrentModelWritesDoNotEvictEachOther:
         """
         import asyncio
 
+        from litellm.proxy import proxy_server
         from litellm.proxy._types import ReconcileOutcome
         from litellm.proxy.proxy_server import ProxyConfig
 
+        monkeypatch.setattr(proxy_server, "DB_RECONCILE_LOCK", asyncio.Lock())
         depth = 0
         observed_max = 0
 

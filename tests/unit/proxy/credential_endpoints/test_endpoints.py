@@ -458,8 +458,6 @@ def test_update_credential_never_syncs_a_null_into_the_in_memory_credential(rest
     assert synced.credential_values["api_key"] == "sk-rotated"
 
 
-
-
 class _InstallCredentialStore(Protocol):
     def __call__(
         self,
@@ -3616,9 +3614,7 @@ def test_uploaded_app_key_is_encrypted_at_rest_and_masked_on_read(
         }
     )
     assert response.status_code == 200, response.text
-    encrypted: Final = create.call_args.args[0].credential_values[
-        "github_copilot_app_private_key"
-    ]
+    encrypted: Final = create.call_args.args[0].credential_values["github_copilot_app_private_key"]
     assert app_pem not in encrypted
     assert decrypt_value_helper(encrypted, "github_copilot_app_private_key") == app_pem
     listed: Final = _list_credentials()
@@ -3742,7 +3738,7 @@ def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_th
     credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
-    credential_store(create=AsyncMock(return_value=None))
+    credential_store(create=AsyncMock(return_value=True))
 
     created = _post_credential(
         {
@@ -3804,10 +3800,12 @@ def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(
     served = CredentialItem(
         credential_name="plain-cred", credential_values={"api_key": "<API_KEY>"}, credential_info={}
     )
-    update_by_name = AsyncMock(return_value=None)
-    create = AsyncMock(return_value=None)
+    update_by_name = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=True)
     credential_store(
-        find_by_name=AsyncMock(side_effect=lambda name: _encrypted_row(served) if name == "plain-cred" else None),
+        find_by_name=AsyncMock(
+            side_effect=lambda name, *, prefer_writer: _encrypted_row(served) if name == "plain-cred" else None
+        ),
         update_by_name=update_by_name,
         create=create,
     )
@@ -3924,7 +3922,7 @@ def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_it
             ),
         ),
         llm_router=router,
-        create=AsyncMock(return_value=None),
+        create=AsyncMock(return_value=True),
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
 
