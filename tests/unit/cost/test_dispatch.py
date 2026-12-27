@@ -8586,6 +8586,14 @@ def test_combine_usage_objects_sums_mirrored_cache_write_fields_once():
     assert combined_pair.prompt_tokens_details.cache_creation_tokens == 100
 
 
+@pytest.mark.filterwarnings("error::pydantic.warnings.PydanticDeprecatedSince211")
+def test_combine_usage_objects_sums_without_deprecated_pydantic_instance_access():
+    """Pydantic 2.11 deprecates reading model_fields and model_computed_fields from an instance."""
+    usage = Usage(prompt_tokens=100, completion_tokens=10, total_tokens=110)
+    combined = BaseTokenUsageProcessor.combine_usage_objects([usage, usage])
+    assert (combined.prompt_tokens, combined.completion_tokens, combined.total_tokens) == (200, 20, 220)
+
+
 def test_select_model_name_strips_unregistered_alias_prefix(_local_model_cost_map):
     """A router-facing model_name alias containing "/" whose leading segment is NOT a
     registered provider must not be double-prefixed into a non-existent cost key.

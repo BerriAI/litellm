@@ -1,3 +1,5 @@
+import pytest
+
 from litellm.litellm_core_utils.model_response_utils import (
     is_model_response_stream_empty,
 )
@@ -58,3 +60,10 @@ def test_is_model_response_stream_empty_with_custom_value():
 
     setattr(chunk.choices[0].delta, "custom_field", "test")
     assert is_model_response_stream_empty(chunk) is False
+
+
+@pytest.mark.filterwarnings("error::pydantic.warnings.PydanticDeprecatedSince211")
+def test_is_model_response_stream_empty_without_deprecated_pydantic_instance_access():
+    """Pydantic 2.11 deprecates reading model_fields and model_computed_fields from an instance."""
+    chunk = ModelResponseStream(choices=[StreamingChoices(index=0, delta=Delta(content=None))])
+    assert is_model_response_stream_empty(chunk) is True
