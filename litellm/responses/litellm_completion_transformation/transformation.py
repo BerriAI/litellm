@@ -994,9 +994,14 @@ def _thinking_blocks_of(reasoning_messages: Sequence[object]) -> tuple[object, .
 
 
 def _are_side_by_side_thinking_blocks_of_unknown_place(reasoning_messages: Sequence[object]) -> bool:
+    from litellm.llms.anthropic.common_utils import is_narration_block
+
     blocks: Final = _thinking_blocks_of(reasoning_messages)
     return len(blocks) > 1 and all(
-        message_field(block, "type") == "thinking" and message_field(block, "text_offset") is None for block in blocks
+        message_field(block, "type") == "thinking"
+        and message_field(block, "text_offset") is None
+        and not is_narration_block(block)
+        for block in blocks
     )
 
 
@@ -2503,7 +2508,9 @@ class LiteLLMCompletionResponsesConfig:
         a reasoning item holding several unmarked blocks ahead of text and a
         client tool call was saved before blocks recorded their place, with
         text between them. That item keeps only its newest block, since Claude
-        rejects the blocks side by side.
+        rejects the blocks side by side. It is also on for a name that hides a
+        model that does bind them, such as an inference profile ARN, so an item
+        with a narration block, which only those models write, keeps every block.
         """
         messages: list[
             AllMessageValues
