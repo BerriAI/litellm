@@ -5251,6 +5251,69 @@ def test_redact_prompt_leaks_ends_a_cut_off_value_where_litellm_adds_text(error_
     assert _redact_prompt_leaks_in_error_string(error_text) == redacted
 
 
+CHAINED_TRACEBACK_LINE: Final = "\n\nThe above exception was the direct cause of the following exception:\n\n"
+
+
+@pytest.mark.parametrize(
+    ("error_text", "redacted"),
+    [
+        (
+            '{"input": "secret one' + NO_FALLBACK_LINE + ' secret two", "model": "m"}',
+            '{"input": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+        ('{"input": "secret one' + CHAINED_TRACEBACK_LINE + 'secret two"}', '{"input": "REDACTED_BY_LITELM"}'),
+        (
+            '{"detail": [{"input": "secret one' + NO_FALLBACK_LINE + ' secret two"}]}' + NO_FALLBACK_LINE,
+            '{"detail": [{"input": "REDACTED_BY_LITELM"}]}' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"error": "{\\"input\\": \\"secret one' + NO_FALLBACK_LINE + ' secret two\\"}"}',
+            '{"error": "{\\"input\\": \\"REDACTED_BY_LITELM\\"}"}',
+        ),
+        (
+            '{"messages": [{"role": "user", "content": "secret one'
+            + NO_FALLBACK_LINE
+            + ' secret two"}], "model": "m"}',
+            '{"messages": "REDACTED_BY_LITELM", "model": "m"}',
+        ),
+        (
+            '{"messages": [{"content": "secret one' + NO_FALLBACK_LINE + ' secret two"}]}' + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"}' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"input": "secret one' + NO_FALLBACK_LINE + " secret two" + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"messages": [{"content": "secret one' + NO_FALLBACK_LINE + " secret two" + NO_FALLBACK_LINE,
+            '{"messages": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+        (
+            '{"input": "secret one'
+            + CHAINED_TRACEBACK_LINE
+            + "secret two"
+            + NO_FALLBACK_LINE
+            + " secret three"
+            + NO_FALLBACK_LINE,
+            '{"input": "REDACTED_BY_LITELM"' + NO_FALLBACK_LINE,
+        ),
+    ],
+    ids=[
+        "closed_string_holding_the_router_line",
+        "closed_string_holding_a_chained_traceback_line",
+        "closed_string_holding_the_router_line_before_the_router_line",
+        "closed_escaped_string_holding_the_router_line",
+        "closed_array_holding_the_router_line",
+        "closed_array_holding_the_router_line_before_the_router_line",
+        "cut_string_holding_the_router_line_before_the_router_line",
+        "cut_array_holding_the_router_line_before_the_router_line",
+        "cut_string_holding_both_lines_before_the_router_line",
+    ],
+)
+def test_redact_prompt_leaks_redacts_past_an_added_line_the_prompt_holds_itself(error_text: str, redacted: str) -> None:
+    assert _redact_prompt_leaks_in_error_string(error_text) == redacted
+
+
 @pytest.mark.parametrize(
     ("error_text", "redacted"),
     [
@@ -5277,7 +5340,9 @@ def test_redact_prompt_leaks_redacts_a_quoted_value_across_line_breaks_to_its_cl
 
 
 def test_redact_prompt_leaks_redacts_the_content_of_an_object_repr() -> None:
-    error_text: Final = "1 validation error\n  input_value=Message(role='user', content='secret prompt', Contents = 'x')"
+    error_text: Final = (
+        "1 validation error\n  input_value=Message(role='user', content='secret prompt', Contents = 'x')"
+    )
 
     assert _redact_prompt_leaks_in_error_string(error_text) == (
         "1 validation error\n  input_value=Message(role='user', content=\"REDACTED_BY_LITELM\", "
@@ -5294,7 +5359,7 @@ def test_sanitize_error_information_redacts_every_prompt_key_in_error_text() -> 
     )
     kept: Final = (
         "MistralException - Input should be <Roles.system: 'system'> or <Roles.user: 'user'> "
-        "{'Contents': \"REDACTED_BY_LITELM\", 'system': \"REDACTED_BY_LITELM\", \"flagged_input\": \"REDACTED_BY_LITELM\"}"
+        '{\'Contents\': "REDACTED_BY_LITELM", \'system\': "REDACTED_BY_LITELM", "flagged_input": "REDACTED_BY_LITELM"}'
     )
     error_info: Final[StandardLoggingPayloadErrorInformation] = {
         "error_code": "422",

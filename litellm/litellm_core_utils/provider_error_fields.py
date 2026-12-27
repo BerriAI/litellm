@@ -1,6 +1,6 @@
 import json
 import re
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -41,6 +41,7 @@ _BACKSLASH_RUN: Final = re.compile(r"\\*")
 _LINE_BREAKS: Final = r"\n\r"
 _CLOSES: Final = "(?![A-Za-z0-9_])"
 _VALUE_CONTINUES: Final = r"(?:[ \t\n\r]*[}\])])*[ \t\n\r]*(?:,[ \t\n\r]*[\"']|\Z)"
+_VALUE_CONTINUES_FROM: Final = re.compile(_VALUE_CONTINUES)
 _LITELLM_ADDED_LINE: Final = re.compile(
     re.escape(ROUTER_OUTCOME_LEAD)
     + r"|\n\n(?:The above exception was the direct cause of the following exception"
@@ -132,10 +133,11 @@ def redact_prompt_leaks_in_error_string(text: str, marker: str = REDACTED_BY_LIT
     Pydantic's ``input_value=`` or a repr's ``content=`` is replaced in place. A key written with backslash-escaped
     quotes (a JSON body embedded in a JSON string, at any depth) gets a replacement escaped the same way, so the
     surrounding text stays valid. A quoted value runs to its closing quote, and a quote followed by a letter, digit or
-    underscore only closes a backslash-escaped value on its own line. A value that never closes was cut off, so it runs to
-    the next line LiteLLM or Python added (the router's ``LiteLLM: model group`` line, a chained traceback's separator),
-    else to the end of the text, stopping at the router's truncation note when only the router's skipped-fallback
-    sentences sit between that note and that point.
+    underscore only closes a backslash-escaped value on its own line. A line LiteLLM or Python added (the router's
+    ``LiteLLM: model group`` line, a chained traceback's separator) does not end a value that closes past it before any
+    later key, since a prompt can hold that line itself. A value that never closes was cut off, so it runs to the last
+    such line before the next key that follows one, else to the end of the text, stopping at the router's truncation
+    note when only the router's skipped-fallback sentences sit between that note and that point.
     """
     if not text:
         return text
@@ -146,7 +148,7 @@ def _pieces_with_prompt_values_redacted(text: str, marker: str) -> Iterator[str]
     added_lines: Final = tuple(added.start() for added in _LITELLM_ADDED_LINE.finditer(text))
     position = 0  # rebind-ok: scan cursor that moves past each key and redacted value
     while (key := _PROMPT_KEY.search(text, position)) is not None:
-        value = _prompt_value(text, key, _next_added_line(added_lines, key.end(), len(text)))
+        value = _prompt_value(text, key, added_lines)
         yield text[position : key.end()]
         if value is not None:
             yield _redaction(marker, value.run, value.quote)
@@ -166,7 +168,52 @@ def _next_added_line(added_lines: tuple[int, ...], position: int, text_end: int)
     return added_lines[index] if index < len(added_lines) else text_end
 
 
-def _prompt_value(text: str, key: re.Match[str], limit: int) -> _PromptValue | None:
+def _cut_off_limit(text: str, start: int, added_lines: tuple[int, ...]) -> int:
+    """Where a value that never closes stops: the last added line before the next key that follows an added line."""
+    first: Final = _next_added_line(added_lines, start, len(text))
+    if first == len(text):
+        return first
+    later_key: Final = _PROMPT_KEY.search(text, first)
+    return added_lines[bisect_right(added_lines, len(text) if later_key is None else later_key.start()) - 1]
+
+
+def _structure_follows(text: str, end: int, added_lines: tuple[int, ...]) -> bool:
+    return _VALUE_CONTINUES_FROM.match(text, end, _next_added_line(added_lines, end, len(text))) is not None
+
+
+def _closed_string_end(text: str, start: int, quote: str, run: int, added_lines: tuple[int, ...]) -> int | None:
+    """
+    The end of a quoted value. An added line only ends the value when no quote closes it: a prompt can hold that
+    line itself, so a closing quote past it, before any later key, still ends it when it is backslash-escaped like the
+    opening one or the enclosing structure follows it.
+    """
+    closing: Final = _string_end(quote, run)
+    first: Final = _next_added_line(added_lines, start, len(text))
+    within: Final = closing.match(text, start, first)
+    if within is not None or first == len(text):
+        return None if within is None else within.end()
+    later_key: Final = _PROMPT_KEY.search(text, first)
+    bound: Final = len(text) if later_key is None else later_key.start()
+    position = start  # rebind-ok: scan cursor that moves past each quote that does not end the value
+    while (closed := closing.match(text, position)) is not None and closed.end() <= bound:
+        if run or _structure_follows(text, closed.end(), added_lines):
+            return closed.end()
+        position = closed.end()
+    return None
+
+
+def _closed_bracket_end(
+    text: str, start: int, opening: str, skip: re.Pattern[str], added_lines: tuple[int, ...]
+) -> int | None:
+    limit: Final = _next_added_line(added_lines, start, len(text))
+    within: Final = _bracket_value_end(text, start, opening, skip, limit)
+    if within is not None or limit == len(text):
+        return within
+    beyond: Final = _bracket_value_end(text, start, opening, skip, len(text))
+    return beyond if beyond is not None and _structure_follows(text, beyond, added_lines) else None
+
+
+def _prompt_value(text: str, key: re.Match[str], added_lines: tuple[int, ...]) -> _PromptValue | None:
     key_run: Final = key.end(1) - key.start(1)
     if key_run != key.end(2) - key.start(2):
         return None
@@ -174,14 +221,17 @@ def _prompt_value(text: str, key: re.Match[str], limit: int) -> _PromptValue | N
     value_run: Final = _backslash_run(text, start)
     first: Final = text[start + value_run : start + value_run + 1]
     if first in _QUOTES and value_run >= key_run:
-        string_end: Final = _string_end(first, value_run).match(text, start + value_run + 1, limit)
+        string_end: Final = _closed_string_end(text, start + value_run + 1, first, value_run, added_lines)
         return _PromptValue(
-            _cut_off_end(text, start, limit) if string_end is None else string_end.end(), value_run, first
+            _cut_off_end(text, start, added_lines) if string_end is None else string_end, value_run, first
         )
     if first in _CLOSING_BRACKETS and not value_run:
         key_quote: Final = text[key.start() + key_run] if key_run else ""
         skip: Final = _bracket_skip(first, key_quote, key_run)
-        return _PromptValue(_bracket_value_end(text, start, first, skip, limit), key_run, key_quote)
+        bracket_end: Final = _closed_bracket_end(text, start, first, skip, added_lines)
+        return _PromptValue(
+            _cut_off_end(text, start, added_lines) if bracket_end is None else bracket_end, key_run, key_quote
+        )
     return None
 
 
@@ -190,12 +240,13 @@ def _backslash_run(text: str, position: int) -> int:
     return 0 if run is None else run.end() - position
 
 
-def _cut_off_end(text: str, start: int, limit: int) -> int:
+def _cut_off_end(text: str, start: int, added_lines: tuple[int, ...]) -> int:
+    limit: Final = _cut_off_limit(text, start, added_lines)
     leads: Final = tuple(lead.start() for lead in _TRUNCATED_DETAIL_NOTE_LEAD.finditer(text, start, limit))
     return next((lead for lead in reversed(leads) if _TRUNCATED_DETAIL_NOTE.match(text, lead, limit)), limit)
 
 
-def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str], limit: int) -> int:
+def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str], limit: int) -> int | None:
     closing: Final = _CLOSING_BRACKETS[opening]
     depth = 0  # rebind-ok: nesting depth of the bracket being matched
     position = start  # rebind-ok: scan cursor that jumps from one bracket to the next
@@ -207,9 +258,9 @@ def _bracket_value_end(text: str, start: int, opening: str, skip: re.Pattern[str
         elif text[stop] == closing:
             return stop + 1
         else:
-            return _cut_off_end(text, start, limit)
+            return None
         position = stop + 1
-    return _cut_off_end(text, start, limit)
+    return None
 
 
 def _skipped_to(text: str, position: int, skip: re.Pattern[str], limit: int) -> int:
