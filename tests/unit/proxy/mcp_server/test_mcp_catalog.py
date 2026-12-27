@@ -159,7 +159,9 @@ ZOOM_URL: Final = next(preset["url"] for preset in HOSTED if preset["name"] == "
 @pytest.mark.parametrize(
     ("overrides", "submitted", "method"),
     [
-        ({"url": ZOOM_URL}, {"client_id": "app"}, "client_secret_basic"),
+        ({"url": ZOOM_URL}, {"client_id": "app", "client_secret": "<SECRET>"}, "client_secret_basic"),
+        ({"url": ZOOM_URL}, {"client_id": "app"}, None),
+        ({"url": ZOOM_URL}, {"client_id": "app", "client_secret": ""}, None),
         ({"url": ZOOM_URL}, {"client_id": "app", "token_endpoint_auth_method": "client_secret_post"}, None),
         ({"url": ZOOM_URL, "token_endpoint_auth_method": "client_secret_post"}, {"client_id": "app"}, None),
         ({"url": ZOOM_URL, "client_id": "saved"}, {"client_id": "app"}, None),
