@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BackgroundInteractionSettlement\" (interaction_id, custom_llm_provider, create_context, created_at)\nVALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9953f3b03f2475c6fdf0f62b2abc45df4cfd7f171ad6b4196c10205ae0ae0758"
+}

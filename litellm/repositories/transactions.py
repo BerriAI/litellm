@@ -7,6 +7,10 @@ from litellm.repositories.rust_database import QueryTransaction
 from litellm.rust_bridge._rust import RustDatabaseFailure as QueryFailure
 
 
+def is_connected() -> bool:
+    return rust_database.current() is not None
+
+
 @asynccontextmanager
 async def transaction(
     client: object,

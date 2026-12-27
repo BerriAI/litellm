@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'create_context', r.\"create_context\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'poll_lease_expires_at', to_char(r.\"poll_lease_expires_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_BackgroundResponseCreator\" AS r\nWHERE r.created_at > ($1::timestamptz AT TIME ZONE 'UTC')\n  AND (r.poll_lease_expires_at IS NULL OR r.poll_lease_expires_at < ($2::timestamptz AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "db318583c1bd9b36a67f7e3b22bd07a4759190686db39d7f9bba091059b591e0"
+}

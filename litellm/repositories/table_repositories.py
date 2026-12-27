@@ -342,22 +342,6 @@ class AdaptiveRouterSessionRepository(PrismaTableRepository["prisma_models.LiteL
     table_name = "litellm_adaptiveroutersession"
 
 
-class BackgroundInteractionSettlementRepository(
-    PrismaTableRepository["prisma_models.LiteLLM_BackgroundInteractionSettlement"]
-):
-    table_name = "litellm_backgroundinteractionsettlement"
-
-
-class BackgroundResponseSettlementRepository(
-    PrismaTableRepository["prisma_models.LiteLLM_BackgroundResponseSettlement"]
-):
-    table_name = "litellm_backgroundresponsesettlement"
-
-
-class BackgroundResponseCreatorRepository(PrismaTableRepository["prisma_models.LiteLLM_BackgroundResponseCreator"]):
-    table_name = "litellm_backgroundresponsecreator"
-
-
 class RetiredAgentRepository(PrismaTableRepository["prisma_models.LiteLLM_RetiredAgent"]):
     table_name = "litellm_retiredagent"
 

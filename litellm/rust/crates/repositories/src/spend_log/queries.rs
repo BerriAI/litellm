@@ -146,6 +146,18 @@ pub(super) async fn branch_spend(
     .await?)
 }
 
+pub(super) async fn interaction_billed(
+    executor: impl sqlx::PgExecutor<'_>,
+    interaction_id: &str,
+) -> Result<bool, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/interaction_billed.sql",
+        interaction_id
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

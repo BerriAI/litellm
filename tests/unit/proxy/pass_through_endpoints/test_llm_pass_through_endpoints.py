@@ -31,7 +31,6 @@ from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from starlette.datastructures import FormData, Headers
 
-from litellm.redis.stores.auth_cache import AuthObject
 import litellm
 from litellm._logging import LevelRoutingStreamHandler
 from litellm.caching.caching import DualCache
@@ -54,7 +53,19 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
-from litellm.proxy.proxy_server import UserApiKeyCache
+from litellm.proxy.pass_through_endpoints.background_response_creator import (
+    BackgroundResponseCreateContext,
+    PrismaBackgroundResponseCreatorStore,
+)
+from litellm.proxy.pass_through_endpoints.background_response_polling import (
+    BackgroundResponsePoller,
+    BackgroundResponsePollRequest,
+    Fetched,
+    FetchOutcome,
+)
+from litellm.proxy.pass_through_endpoints.background_response_settlement import (
+    PrismaBackgroundResponseSettlementStore,
+)
 from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     BaseOpenAIPassThroughHandler,
     _fal_target,
@@ -84,29 +95,18 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
     vertex_proxy_route,
     vllm_proxy_route,
 )
-from litellm.proxy.pass_through_endpoints.background_response_creator import (
-    BackgroundResponseCreateContext,
-    PrismaBackgroundResponseCreatorStore,
-)
-from litellm.proxy.pass_through_endpoints.background_response_polling import (
-    BackgroundResponsePoller,
-    BackgroundResponsePollRequest,
-    Fetched,
-    FetchOutcome,
-)
-from litellm.proxy.pass_through_endpoints.background_response_settlement import (
-    PrismaBackgroundResponseSettlementStore,
-)
 from litellm.proxy.pass_through_endpoints.success_handler import PassThroughEndpointLogging
+from litellm.proxy.proxy_server import UserApiKeyCache
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_spend_logs_id
 from litellm.proxy.utils import ProxyLogging, hash_token
+from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.litellm_params import RoutingStrategyName
 from litellm.types.passthrough_endpoints.vertex_ai import VertexPassThroughCredentials
 from litellm.types.utils import CallTypes, CallTypesLiteral
 from tests._master_key import MASTER_KEY as SHARED_MASTER_KEY
-from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.llms.bedrock.event_loop_probe import EventLoopProbe, host_in_loop_probing_vault
+from tests.unit.proxy._prisma import prisma_with_empty_config
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
 
 pytestmark = pytest.mark.usefixtures("row_stores")
@@ -4763,8 +4763,10 @@ def _delete_tracked_response(
     claims: Final = _SettlementClaims()
     passthrough_logging: Final = PassThroughEndpointLogging(
         log_dispatch=record_creator_bill,
-        background_response_settlement=PrismaBackgroundResponseSettlementStore(table=lambda: claims, timeout_seconds=5),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            client=lambda: claims, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: True),
     )
     with (
@@ -4885,8 +4887,10 @@ def test_deleting_a_finished_gemini_interaction_reads_it_with_the_key_the_route_
     claims: Final = _SettlementClaims()
     passthrough_logging: Final = PassThroughEndpointLogging(
         log_dispatch=record_creator_bill,
-        background_response_settlement=PrismaBackgroundResponseSettlementStore(table=lambda: claims, timeout_seconds=5),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            client=lambda: claims, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: True),
     )
     monkeypatch.setenv("GEMINI_API_KEY", "upstream-gemini-key")
@@ -4927,8 +4931,10 @@ async def test_a_delete_through_a_configured_openai_route_bills_the_creator_with
     claims: Final = _SettlementClaims()
     passthrough_logging: Final = PassThroughEndpointLogging(
         log_dispatch=record_creator_bill,
-        background_response_settlement=PrismaBackgroundResponseSettlementStore(table=lambda: claims, timeout_seconds=5),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_settlement=PrismaBackgroundResponseSettlementStore(
+            client=lambda: claims, timeout_seconds=5
+        ),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(fetch=fetch, database_configured=lambda: True),
     )
 
@@ -11124,7 +11130,6 @@ class TestAzureSpeechProxyRoutePathTraversal:
 
 
 def _azure_speech_real_auth_attrs(custom_auth: object | None = None) -> dict[str, object]:
-    from litellm.caching.caching import DualCache
     from litellm.proxy.utils import ProxyLogging
 
     user_api_key_cache: Final = UserApiKeyCache()

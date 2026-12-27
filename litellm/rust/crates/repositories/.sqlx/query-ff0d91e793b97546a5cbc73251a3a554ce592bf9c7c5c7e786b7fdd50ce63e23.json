@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BackgroundResponseCreator\" (response_id, upstream_url, create_context, poll_lease_expires_at)\nVALUES ($1, $2, $3, ($4::timestamptz AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ff0d91e793b97546a5cbc73251a3a554ce592bf9c7c5c7e786b7fdd50ce63e23"
+}

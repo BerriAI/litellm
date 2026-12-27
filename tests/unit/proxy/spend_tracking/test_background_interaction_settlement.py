@@ -2,6 +2,7 @@ import asyncio
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Optional
 
 import pytest
@@ -10,23 +11,25 @@ import litellm.interactions.background_cost_polling as bg
 from litellm import Router
 from litellm.constants import BACKGROUND_INTERACTION_SETTLEMENT_CLAIM_LEASE_SECONDS
 from litellm.interactions.background_cost_polling import (
-    _create_context,
     BackgroundInteractionPollContext,
+    PendingBackgroundInteraction,
+    PollSchedule,
+    _create_context,
     configure_background_settlement_store,
     maybe_settle_background_interaction_before_delete,
-    PendingBackgroundInteraction,
     poll_and_log_background_interaction_cost,
-    PollSchedule,
     resume_unsettled_background_interactions,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.proxy.spend_tracking.background_interaction_settlement import (
+    PrismaBackgroundSettlementStore,
     configure_background_interaction_settlement,
     fetch_with_deployment_credentials,
     install_background_interaction_settlement,
-    PrismaBackgroundSettlementStore,
 )
 from litellm.types.interactions import InteractionsAPIResponse
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 USAGE_BLOCK = {
     "total_tokens": 175,
@@ -114,8 +117,9 @@ def _store(
     claim_lease_seconds: float = BACKGROUND_INTERACTION_SETTLEMENT_CLAIM_LEASE_SECONDS,
 ) -> PrismaBackgroundSettlementStore:
     return PrismaBackgroundSettlementStore(
-        table=table,
-        spend_logs=_FakeSpendLogs(),
+        client=SimpleNamespace(
+            db=SimpleNamespace(litellm_backgroundinteractionsettlement=table, litellm_spendlogs=_FakeSpendLogs())
+        ),
         spend_logs_kept=lambda: True,
         claimed_by=claimed_by,
         claim_lease_seconds=claim_lease_seconds,
@@ -254,16 +258,16 @@ class _MissingSettlementTable:
 
 @pytest.mark.asyncio
 async def test_a_missing_table_holds_no_rows_and_takes_no_registration():
-    from prisma.errors import TableNotFoundError
+    from litellm.repositories.transactions import QueryFailure
 
     store = _store(_MissingSettlementTable(), claimed_by="replica-a:1")
 
-    with pytest.raises(TableNotFoundError):
+    with pytest.raises(QueryFailure):
         await store.register(_pending("interactions/bg-1"))
     assert await store.pending("interactions/bg-1") is None
     assert await store.is_claimed("interactions/bg-1") is False
     assert await store.claim("interactions/bg-1") is False
-    with pytest.raises(TableNotFoundError):
+    with pytest.raises(QueryFailure):
         await store.unsettled()
 
 
@@ -350,8 +354,12 @@ async def test_a_takeover_records_the_bill_a_settler_wrote_before_dying_instead_
     previous_store = bg._STORE.store
     try:
         resumed = await configure_background_interaction_settlement(
-            table=table,
-            spend_logs=_FakeSpendLogs(request_ids=("interactions/bg-billed-then-died",)),
+            client=SimpleNamespace(
+                db=SimpleNamespace(
+                    litellm_backgroundinteractionsettlement=table,
+                    litellm_spendlogs=_FakeSpendLogs(request_ids=("interactions/bg-billed-then-died",)),
+                )
+            ),
             spend_logs_kept=lambda: True,
             claimed_by="replica-b:1",
             fetch_interaction=fetch,
@@ -385,8 +393,9 @@ async def test_with_spend_logs_off_a_takeover_leaves_the_interaction_unbilled_in
     previous_store = bg._STORE.store
     try:
         resumed = await configure_background_interaction_settlement(
-            table=table,
-            spend_logs=_FakeSpendLogs(),
+            client=SimpleNamespace(
+                db=SimpleNamespace(litellm_backgroundinteractionsettlement=table, litellm_spendlogs=_FakeSpendLogs())
+            ),
             spend_logs_kept=lambda: False,
             claimed_by="replica-b:1",
             fetch_interaction=fetch,
@@ -428,8 +437,11 @@ async def test_a_takeover_whose_spend_log_read_failed_retries_and_bills_instead_
     previous_store = bg._STORE.store
     try:
         (resumed,) = await configure_background_interaction_settlement(
-            table=table,
-            spend_logs=_SpendLogsWhoseFirstReadFails(),
+            client=SimpleNamespace(
+                db=SimpleNamespace(
+                    litellm_backgroundinteractionsettlement=table, litellm_spendlogs=_SpendLogsWhoseFirstReadFails()
+                )
+            ),
             spend_logs_kept=lambda: True,
             claimed_by="replica-b:1",
             fetch_interaction=fetch,
@@ -508,8 +520,9 @@ async def test_configure_installs_the_store_and_resumes_the_orphaned_rows():
     previous_store = bg._STORE.store
     try:
         resumed = await configure_background_interaction_settlement(
-            table=table,
-            spend_logs=_FakeSpendLogs(),
+            client=SimpleNamespace(
+                db=SimpleNamespace(litellm_backgroundinteractionsettlement=table, litellm_spendlogs=_FakeSpendLogs())
+            ),
             spend_logs_kept=lambda: True,
             claimed_by="replica-b:1",
             fetch_interaction=fetch,
@@ -658,8 +671,9 @@ async def test_a_resumed_poll_fetches_with_the_credentials_of_the_deployment_tha
     previous_store = bg._STORE.store
     try:
         (resumed,) = await configure_background_interaction_settlement(
-            table=table,
-            spend_logs=_FakeSpendLogs(),
+            client=SimpleNamespace(
+                db=SimpleNamespace(litellm_backgroundinteractionsettlement=table, litellm_spendlogs=_FakeSpendLogs())
+            ),
             spend_logs_kept=lambda: True,
             claimed_by="replica-b:1",
             fetch_interaction=fetch_with_deployment_credentials(lambda: router, fetch),

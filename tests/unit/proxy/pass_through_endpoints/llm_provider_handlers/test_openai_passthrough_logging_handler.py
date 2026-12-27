@@ -8,7 +8,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType, SimpleNamespace
-from typing import Any, Dict, Final, List
+from typing import Final, List
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -65,6 +65,8 @@ from litellm.types.passthrough_endpoints.pass_through_endpoints import (
     PassthroughStandardLoggingPayload,
 )
 from litellm.types.utils import ModelResponse, Usage
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 class TestOpenAIPassthroughLoggingHandler:
@@ -2445,7 +2447,7 @@ def _settling_passthrough_logging(
 ) -> PassThroughEndpointLogging:
     return PassThroughEndpointLogging(
         background_response_settlement=PrismaBackgroundResponseSettlementStore(
-            table=lambda: table, timeout_seconds=timeout_seconds
+            client=lambda: table, timeout_seconds=timeout_seconds
         )
     )
 
@@ -3541,9 +3543,9 @@ def _creator_billing_passthrough_logging(
         creator_logging_wiring=creator_logging_wiring,
         log_dispatch=rows,
         background_response_settlement=PrismaBackgroundResponseSettlementStore(
-            table=lambda: settlements, timeout_seconds=settlement_timeout_seconds
+            client=lambda: settlements, timeout_seconds=settlement_timeout_seconds
         ),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(
             fetch=fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
         ),
@@ -5416,9 +5418,9 @@ def _fal_settling_passthrough_logging(
     return PassThroughEndpointLogging(
         log_dispatch=rows,
         background_response_settlement=PrismaBackgroundResponseSettlementStore(
-            table=lambda: settlements, timeout_seconds=5
+            client=lambda: settlements, timeout_seconds=5
         ),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         fal_ai_job_poller_=BackgroundResponsePoller(
             fetch=fetch,
             schedule=FAST_POLLS,
@@ -5444,9 +5446,9 @@ def _shared_gateway_passthrough_logging(
     return PassThroughEndpointLogging(
         log_dispatch=rows,
         background_response_settlement=PrismaBackgroundResponseSettlementStore(
-            table=lambda: settlements, timeout_seconds=5
+            client=lambda: settlements, timeout_seconds=5
         ),
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(
             fetch=openai_fetch, schedule=schedule, database_configured=lambda: polls, now=lambda: now
         ),

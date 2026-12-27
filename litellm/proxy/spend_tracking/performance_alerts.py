@@ -15,6 +15,7 @@ from litellm.models.performance_alert import (
     target_day,
 )
 from litellm.repositories.performance_alert_repository import KEY_DATE_INDEX
+from litellm.repositories.transactions import QueryFailure
 
 RUN_INTERVAL: Final = timedelta(minutes=5)
 RUN_BUDGET_SECONDS: Final = 10.0
@@ -87,5 +88,5 @@ async def run_performance_alerts(
             )
     except SweepOwnershipLostError:
         verbose_proxy_logger.info("Performance alerts run ended, another worker took over")
-    except (PrismaError, ValidationError, TimeoutError) as exc:
+    except (PrismaError, QueryFailure, ValidationError, TimeoutError) as exc:
         verbose_proxy_logger.warning("Performance alerts run ended early (%s)", type(exc).__name__)

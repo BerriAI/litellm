@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BackgroundResponseCreator\" SET poll_lease_expires_at = ($3::timestamptz AT TIME ZONE 'UTC')\nWHERE response_id = $1 AND (poll_lease_expires_at IS NULL OR poll_lease_expires_at < ($2::timestamptz AT TIME ZONE 'UTC'))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b184849373d3b69bec32de5e20ae3d7c226d5507e95185c14716d63e61d6eff5"
+}

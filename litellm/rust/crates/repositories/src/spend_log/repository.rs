@@ -205,6 +205,25 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn interaction_billed(
+        &self,
+        interaction_id: &str,
+        side: crate::Side,
+    ) -> Result<bool, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::interaction_billed(db, interaction_id).await
+                    })
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

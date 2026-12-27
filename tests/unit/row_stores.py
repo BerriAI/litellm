@@ -111,6 +111,12 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "BackgroundInteractionSettlementRowsRepository": (
+            "litellm_backgroundinteractionsettlement",
+            MappingProxyType({}),
+        ),
+        "BackgroundResponseSettlementRowsRepository": ("litellm_backgroundresponsesettlement", MappingProxyType({})),
+        "BackgroundResponseCreatorRowsRepository": ("litellm_backgroundresponsecreator", MappingProxyType({})),
         "MemoryRowsRepository": ("litellm_memorytable", MappingProxyType({})),
         "PerformanceAlertStateRowsRepository": ("litellm_performancealertstate", MappingProxyType({})),
         "ChatUiMessageRowsRepository": ("litellm_chatuimessage", MappingProxyType({})),

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BackgroundInteractionSettlement\" SET settled_at = ($2::timestamptz AT TIME ZONE 'UTC'), outcome = $3, create_context = '{}'::jsonb\nWHERE interaction_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cccdb2d2c1a9a946aeb9ed8621339c31ce952b85f04fe74de96a5c67f36ee9a1"
+}

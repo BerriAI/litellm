@@ -158,11 +158,16 @@ async def test_losing_the_claim_mid_run_stops_quietly() -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_database_wide_failure_ends_the_run_without_skipping_anything() -> None:
+@pytest.mark.parametrize("native", (False, True))
+async def test_a_database_wide_failure_ends_the_run_without_skipping_anything(native: bool) -> None:
     class Unavailable(Store):
         async def evaluate_page(self, owner: str, state: SweepState, limit: int) -> SweepState:
             from prisma.errors import RawQueryError
 
+            from litellm.repositories.transactions import QueryFailure
+
+            if native:
+                raise QueryFailure("too many clients")
             raise RawQueryError({"user_facing_error": {"message": "FATAL: sorry, too many clients already"}})
 
     store: Final = Unavailable()

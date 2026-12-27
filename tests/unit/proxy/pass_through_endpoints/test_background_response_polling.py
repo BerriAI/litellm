@@ -28,6 +28,8 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
     sweep_periodically,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 RESUMED_AT: Final = datetime(2026, 10, 17, 16, 0, 0, tzinfo=timezone.utc)
 RESPONSES_URL: Final = "https://api.openai.com/v1/responses"
 RESPONSE_ID: Final = "resp_080b10ff5d740c69006ad3de732e5087"
@@ -162,7 +164,7 @@ class _UnreachableLeases(_CreatorTable):
 
 
 def _store(table: _CreatorTable) -> PrismaBackgroundResponseCreatorStore:
-    return PrismaBackgroundResponseCreatorStore(table=lambda: table, timeout_seconds=5)
+    return PrismaBackgroundResponseCreatorStore(client=lambda: table, timeout_seconds=5)
 
 
 async def _credential(api_base: str) -> Mapping[str, str]:

@@ -9,7 +9,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeVar
 
 from pydantic import ValidationError
-from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import (
@@ -28,8 +27,8 @@ from litellm.interactions.background_cost_polling import (
     fetch_background_interaction,
     resume_unsettled_background_interactions,
 )
-from litellm.repositories.spend_logs_repository import SpendLogsRepository
-from litellm.repositories.table_repositories import BackgroundInteractionSettlementRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.interactions import InteractionsAPIResponse
 from litellm.types.router import CredentialLiteLLMParams
 
@@ -53,90 +52,16 @@ class _SettlementRow(Protocol):
     def settled_at(self) -> datetime | None: ...
 
 
-class _NewSettlementRow(TypedDict):
-    interaction_id: ReadOnly[str]
-    custom_llm_provider: ReadOnly[str]
-    create_context: ReadOnly[object]
-    created_at: ReadOnly[datetime]
-
-
-class _RowKey(TypedDict):
-    interaction_id: ReadOnly[str]
-
-
-class _UnclaimedRowKey(TypedDict):
-    interaction_id: ReadOnly[str]
-    claimed_at: ReadOnly[None]
-
-
-class _Before(TypedDict):
-    lt: ReadOnly[datetime]
-
-
-class _ExpiredClaimRowKey(TypedDict):
-    interaction_id: ReadOnly[str]
-    settled_at: ReadOnly[None]
-    claimed_at: ReadOnly[_Before]
-
-
-class _OwnClaimRowKey(TypedDict):
-    interaction_id: ReadOnly[str]
-    claimed_by: ReadOnly[str]
-    settled_at: ReadOnly[None]
-
-
-class _UnsettledRows(TypedDict):
-    settled_at: ReadOnly[None]
-
-
-class _Claim(TypedDict):
-    claimed_at: ReadOnly[datetime]
-    claimed_by: ReadOnly[str]
-
-
-class _Outcome(TypedDict):
-    settled_at: ReadOnly[datetime]
-    outcome: ReadOnly[SettlementOutcome]
-    create_context: ReadOnly[object]
-
-
-class _SettlementTableActions(Protocol):
-    def create(self, *, data: _NewSettlementRow) -> Awaitable[_SettlementRow]: ...
-
-    def find_unique(self, *, where: _RowKey) -> Awaitable[_SettlementRow | None]: ...
-
-    def find_many(self, *, where: _UnsettledRows) -> Awaitable[Sequence[_SettlementRow]]: ...
-
-    def update_many(
-        self, *, data: _Claim | _Outcome, where: _RowKey | _UnclaimedRowKey | _ExpiredClaimRowKey | _OwnClaimRowKey
-    ) -> Awaitable[int]: ...
-
-
-class _SpendLogKey(TypedDict):
-    request_id: ReadOnly[str]
-
-
-class _SpendLogLookup(Protocol):
-    def find_unique(self, *, where: _SpendLogKey) -> Awaitable[object | None]: ...
-
-
-_CLEARED_CREATE_CONTEXT: Final[Mapping[str, object]] = MappingProxyType({})
 _T = TypeVar("_T")
 
 
 async def _read_from_a_table_that_may_not_exist(query: Awaitable[_T], when_missing: _T) -> _T:
-    from prisma.errors import TableNotFoundError  # noqa: PLC0415  # local import: prisma may be ungenerated at load
-
     try:
         return await query
-    except TableNotFoundError:
+    except transactions.QueryFailure as error:
+        if error.sqlstate != "42P01":
+            raise
         return when_missing
-
-
-def _json(data: Mapping[str, object]) -> object:
-    from prisma import Json  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
-
-    return Json.keys(**data)
 
 
 def _pending_row(row: _SettlementRow, claim_expires_at: datetime | None) -> tuple[PendingBackgroundInteraction, ...]:
@@ -174,20 +99,17 @@ class PrismaBackgroundSettlementStore:
     tell, so a takeover bills nothing rather than risk billing twice.
     """
 
-    table: _SettlementTableActions
-    spend_logs: _SpendLogLookup
+    client: object
     spend_logs_kept: Callable[[], bool]
     claimed_by: str
     claim_lease_seconds: float = BACKGROUND_INTERACTION_SETTLEMENT_CLAIM_LEASE_SECONDS
 
     async def register(self, pending: PendingBackgroundInteraction) -> None:
-        await self.table.create(
-            data=_NewSettlementRow(
-                interaction_id=pending.interaction_id,
-                custom_llm_provider=pending.custom_llm_provider,
-                create_context=_json(pending.create_context.model_dump(mode="json")),
-                created_at=pending.created_at,
-            )
+        await database_rows.BackgroundInteractionSettlementRowsRepository(self.client).register_interaction(
+            pending.interaction_id,
+            pending.custom_llm_provider,
+            pending.create_context.model_dump_json(),
+            pending.created_at,
         )
 
     async def pending(self, interaction_id: str) -> PendingBackgroundInteraction | None:
@@ -201,16 +123,10 @@ class PrismaBackgroundSettlementStore:
         return row is not None and self._is_owned(row)
 
     async def claim(self, interaction_id: str) -> bool:
-        if await self._claim_where(_UnclaimedRowKey(interaction_id=interaction_id, claimed_at=None)):
+        if await self._claim_where(interaction_id):
             return True
         settled_before: Final = await self._outcome_a_dead_settler_left(interaction_id)
-        took_over: Final = await self._claim_where(
-            _ExpiredClaimRowKey(
-                interaction_id=interaction_id,
-                settled_at=None,
-                claimed_at=_Before(lt=datetime.now(timezone.utc) - self._lease),
-            )
-        )
+        took_over: Final = await self._claim_where(interaction_id, datetime.now(timezone.utc) - self._lease)
         if not took_over or settled_before is None:
             return took_over
         if settled_before == "unsettled":
@@ -223,15 +139,14 @@ class PrismaBackgroundSettlementStore:
         return False
 
     async def renew_claim(self, interaction_id: str) -> None:
-        await self.table.update_many(
-            data=_Claim(claimed_at=datetime.now(timezone.utc), claimed_by=self.claimed_by),
-            where=_OwnClaimRowKey(interaction_id=interaction_id, claimed_by=self.claimed_by, settled_at=None),
+        await database_rows.BackgroundInteractionSettlementRowsRepository(self.client).renew_interaction(
+            interaction_id, self.claimed_by, datetime.now(timezone.utc)
         )
 
-    async def _claim_where(self, where: _UnclaimedRowKey | _ExpiredClaimRowKey) -> bool:
+    async def _claim_where(self, interaction_id: str, expired_before: datetime | None = None) -> bool:
         claimed_rows: Final = await _read_from_a_table_that_may_not_exist(
-            self.table.update_many(
-                data=_Claim(claimed_at=datetime.now(timezone.utc), claimed_by=self.claimed_by), where=where
+            database_rows.BackgroundInteractionSettlementRowsRepository(self.client).claim_interaction(
+                interaction_id, self.claimed_by, datetime.now(timezone.utc), expired_before
             ),
             when_missing=0,
         )
@@ -240,7 +155,7 @@ class PrismaBackgroundSettlementStore:
     async def _outcome_a_dead_settler_left(self, interaction_id: str) -> Literal["billed", "unsettled"] | None:
         if not self.spend_logs_kept():
             return "unsettled"
-        if await self.spend_logs.find_unique(where=_SpendLogKey(request_id=interaction_id)) is None:
+        if not await database_rows.SpendLogRowsRepository(self.client).interaction_billed(interaction_id):
             return None
         return "billed"
 
@@ -259,19 +174,21 @@ class PrismaBackgroundSettlementStore:
 
     async def _row(self, interaction_id: str) -> _SettlementRow | None:
         return await _read_from_a_table_that_may_not_exist(
-            self.table.find_unique(where=_RowKey(interaction_id=interaction_id)), when_missing=None
+            database_rows.BackgroundInteractionSettlementRowsRepository(self.client).interaction_settlement(
+                interaction_id
+            ),
+            when_missing=None,
         )
 
     async def record_outcome(self, interaction_id: str, outcome: SettlementOutcome) -> None:
-        await self.table.update_many(
-            data=_Outcome(
-                settled_at=datetime.now(timezone.utc), outcome=outcome, create_context=_json(_CLEARED_CREATE_CONTEXT)
-            ),
-            where=_RowKey(interaction_id=interaction_id),
+        await database_rows.BackgroundInteractionSettlementRowsRepository(self.client).settle_interaction(
+            interaction_id, datetime.now(timezone.utc), outcome
         )
 
     async def unsettled(self) -> Sequence[PendingBackgroundInteraction]:
-        rows: Final = await self.table.find_many(where=_UnsettledRows(settled_at=None))
+        rows: Final = await database_rows.BackgroundInteractionSettlementRowsRepository(
+            self.client
+        ).unsettled_interactions()
         return tuple(chain.from_iterable(_pending_row(row, self._claim_expires_at(row)) for row in rows))
 
 
@@ -330,8 +247,7 @@ def fetch_with_deployment_credentials(
 
 
 async def configure_background_interaction_settlement(
-    table: _SettlementTableActions,
-    spend_logs: _SpendLogLookup,
+    client: object,
     spend_logs_kept: Callable[[], bool],
     claimed_by: str,
     fetch_interaction: FetchInteraction = fetch_background_interaction,
@@ -340,7 +256,7 @@ async def configure_background_interaction_settlement(
     if not BACKGROUND_INTERACTION_COST_POLLING_ENABLED:
         return ()
     store: Final = PrismaBackgroundSettlementStore(
-        table=table, spend_logs=spend_logs, spend_logs_kept=spend_logs_kept, claimed_by=claimed_by
+        client=client, spend_logs_kept=spend_logs_kept, claimed_by=claimed_by
     )
     configure_background_settlement_store(store)
     resumed: Final = await resume_unsettled_background_interactions(store, fetch_interaction, schedule)
@@ -352,10 +268,11 @@ async def configure_background_interaction_settlement(
 async def install_background_interaction_settlement(
     prisma_client: "PrismaClient", router: Callable[[], "Router | None"], spend_logs_kept: Callable[[], bool]
 ) -> None:
+    if not transactions.is_connected():
+        return
     try:
         await configure_background_interaction_settlement(
-            table=BackgroundInteractionSettlementRepository(prisma_client).table,
-            spend_logs=SpendLogsRepository(prisma_client).table,
+            client=prisma_client,
             spend_logs_kept=spend_logs_kept,
             claimed_by=f"{socket.gethostname()}:{os.getpid()}",
             fetch_interaction=fetch_with_deployment_credentials(router),

@@ -14,6 +14,7 @@ from litellm.interactions.background_cost_polling import PollSchedule
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import get_standard_logging_object_payload
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import SpendLogsPayload
 from litellm.proxy.pass_through_endpoints.background_response_creator import PrismaBackgroundResponseCreatorStore
 from litellm.proxy.pass_through_endpoints.background_response_polling import (
     BackgroundResponsePoller,
@@ -32,9 +33,10 @@ from litellm.proxy.pass_through_endpoints.success_handler import (
     PassThroughEndpointLogging,
 )
 from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
-from litellm.proxy._types import SpendLogsPayload
 from litellm.types.passthrough_endpoints.pass_through_endpoints import EndpointType
 from litellm.types.utils import ClaudeSubscriptionUsage
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 MODEL = "gemini-stream-pricing-probe"
 PROMPT_TOKENS = 1000
@@ -371,9 +373,7 @@ async def test_failed_anthropic_stream_records_partial_usage_off_the_event_loop(
     logging_obj.get_router_model_id.return_value = None
     logging_obj.attempt_scoped_copy.return_value = logging_obj
     logging_obj.dispatch_failure_handlers = AsyncMock()
-    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(
-        side_effect=logging_obj.dispatch_failure_handlers
-    )
+    logging_obj.dispatch_attempt_failure_handlers = AsyncMock(side_effect=logging_obj.dispatch_failure_handlers)
 
     _, took, lags = await timed_with_loop_lags(
         lambda: PassThroughStreamingHandler.schedule_stream_failure_logging(
@@ -483,9 +483,7 @@ class _CreatorRows:
 
 class _FirstPoll:
     def __init__(self) -> None:
-        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = (
-            asyncio.get_running_loop().create_future()
-        )
+        self.request: Final[asyncio.Future[BackgroundResponsePollRequest]] = asyncio.get_running_loop().create_future()
 
     async def __call__(self, request: BackgroundResponsePollRequest) -> FetchOutcome:
         if not self.request.done():
@@ -527,7 +525,7 @@ async def _streamed_background_create(
     custom_llm_provider: str | None = "openai",
 ) -> None:
     passthrough_logging: Final = PassThroughEndpointLogging(
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         background_response_poller=BackgroundResponsePoller(
             fetch=fetch,
             schedule=PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0),
@@ -633,7 +631,7 @@ async def test_a_fal_submit_relayed_as_a_stream_records_its_creator_and_polls_it
     creators: Final = _CreatorRows()
     fetch: Final = _FirstPoll()
     passthrough_logging: Final = PassThroughEndpointLogging(
-        background_response_creators=PrismaBackgroundResponseCreatorStore(table=lambda: creators, timeout_seconds=5),
+        background_response_creators=PrismaBackgroundResponseCreatorStore(client=lambda: creators, timeout_seconds=5),
         fal_ai_job_poller_=BackgroundResponsePoller(
             fetch=fetch,
             schedule=PollSchedule(initial_interval_seconds=0.001, max_interval_seconds=0.001, timeout_seconds=5.0),

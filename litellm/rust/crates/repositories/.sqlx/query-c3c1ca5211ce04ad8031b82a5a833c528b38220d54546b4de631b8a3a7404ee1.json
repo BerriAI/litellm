@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_BackgroundInteractionSettlement\" SET claimed_by = $2, claimed_at = ($3::timestamptz AT TIME ZONE 'UTC')\nWHERE interaction_id = $1\n  AND (($4::timestamptz IS NULL AND claimed_at IS NULL)\n       OR (settled_at IS NULL AND claimed_at < ($4::timestamptz AT TIME ZONE 'UTC')))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c3c1ca5211ce04ad8031b82a5a833c528b38220d54546b4de631b8a3a7404ee1"
+}

@@ -12,6 +12,15 @@ from .app_group_customer_org import AppGroupCustomerOrgRowsRepository as AppGrou
 from .artifact import ArtifactRowsRepository as ArtifactRowsRepository
 from .audit_log import AuditLogRowsRepository as AuditLogRowsRepository
 from .auto_router_session import AutoRouterSessionRowsRepository as AutoRouterSessionRowsRepository
+from .background_interaction_settlement import (
+    BackgroundInteractionSettlementRowsRepository as BackgroundInteractionSettlementRowsRepository,
+)
+from .background_response_creator import (
+    BackgroundResponseCreatorRowsRepository as BackgroundResponseCreatorRowsRepository,
+)
+from .background_response_settlement import (
+    BackgroundResponseSettlementRowsRepository as BackgroundResponseSettlementRowsRepository,
+)
 from .budget import BudgetRowsRepository as BudgetRowsRepository
 from .budget_window_spend import BudgetWindowSpendRowsRepository as BudgetWindowSpendRowsRepository
 from .cache_config import CacheConfigRowsRepository as CacheConfigRowsRepository

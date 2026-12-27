@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_BackgroundResponseSettlement\" WHERE response_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6b9e8be4ab91f3e1146283651b87720de26d091c68b1fb54a3c12784edd93d5f"
+}

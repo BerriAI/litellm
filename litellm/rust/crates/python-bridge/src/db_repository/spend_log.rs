@@ -157,4 +157,24 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (interaction_id, *, use_writer=false))]
+    fn interaction_billed<'py>(
+        &self,
+        py: Python<'py>,
+        interaction_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .interaction_billed(&interaction_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

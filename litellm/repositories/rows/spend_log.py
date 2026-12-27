@@ -45,3 +45,8 @@ class SpendLogRowsRepository:
             start_date, end_date, repositories, casefold_repo, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def interaction_billed(self, interaction_id: str, *, use_writer: bool = False) -> bool:
+        return await self._repository.interaction_billed(
+            interaction_id, use_writer=rust_database.read_from_writer(use_writer)
+        )

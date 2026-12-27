@@ -384,7 +384,83 @@ def _target(client: object, route: str, use_writer: bool) -> object:
     return client.db
 
 
+async def _background(rows: object, name: str, args: Sequence[object]) -> object:
+    import json
+
+    from prisma import Json
+
+    match name:
+        case "claim_response":
+            return await rows.create_many([{"response_id": args[0]}], skip_duplicates=True)
+        case "release_response" | "forget_creator":
+            return await rows.delete_many(where={"response_id": args[0]})
+        case "prune_creators":
+            return await rows.delete_many(where={"created_at": {"lt": args[0]}})
+        case "register_creator":
+            return await rows.create(
+                data={
+                    "response_id": args[0],
+                    "upstream_url": args[1],
+                    "create_context": Json(json.loads(args[2])),
+                    "poll_lease_expires_at": args[3],
+                }
+            )
+        case "response_creator":
+            return await rows.find_unique(where={"response_id": args[0]})
+        case "unleased_creators" | "take_lease" | "renew_lease":
+            expiry: Final = "poll_lease_expires_at"
+            open_lease: Final = {"OR": ({expiry: None}, {expiry: {"lt": args[1]}})}
+            if name == "unleased_creators":
+                return await rows.find_many(where={"created_at": {"gt": args[0]}, **open_lease})
+            return await rows.update_many(
+                data={expiry: args[-1]}, where={"response_id": args[0], **(open_lease if name == "take_lease" else {})}
+            )
+        case "interaction_billed":
+            return await rows.find_unique(where={"request_id": args[0]}) is not None
+        case "register_interaction":
+            return await rows.create(
+                data={
+                    "interaction_id": args[0],
+                    "custom_llm_provider": args[1],
+                    "create_context": Json(json.loads(args[2])),
+                    "created_at": args[3],
+                }
+            )
+        case "interaction_settlement":
+            return await rows.find_unique(where={"interaction_id": args[0]})
+        case "unsettled_interactions":
+            return await rows.find_many(where={"settled_at": None})
+        case "settle_interaction":
+            return await rows.update_many(
+                data={"settled_at": args[1], "outcome": args[2], "create_context": Json({})},
+                where={"interaction_id": args[0]},
+            )
+        case "renew_interaction" | "claim_interaction":
+            predicate: Final = (
+                {"claimed_by": args[1], "settled_at": None}
+                if name == "renew_interaction"
+                else {"claimed_at": None}
+                if args[3] is None
+                else {"settled_at": None, "claimed_at": {"lt": args[3]}}
+            )
+            return await rows.update_many(
+                data={"claimed_at": args[2], "claimed_by": args[1]}, where={"interaction_id": args[0], **predicate}
+            )
+        case _:
+            raise AssertionError(name)
+
+
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+    if table.startswith("litellm_background") or name == "interaction_billed":
+        from prisma.errors import TableNotFoundError
+
+        target: Final = client.db if isinstance(client, DirectClient) else getattr(client.db, table)
+        try:
+            return await _background(target, name, args)
+        except TableNotFoundError as exc:
+            absent: Final = transactions.QueryFailure(str(exc))
+            absent.sqlstate = "42P01"
+            raise absent from exc
     if name == "enroll_interactive_human":
         subject: Final = args[0]
         key: Final = {k: subject[k] for k in ("issuer", "tenant_id", "oid")}

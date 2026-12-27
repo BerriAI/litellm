@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_BackgroundResponseSettlement\" (response_id) VALUES ($1)\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5c4bc87b868b22f03fdc6c6a305758aaff4b2af8f843d2315e8870ac98136df5"
+}

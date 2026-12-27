@@ -7,7 +7,6 @@ from typing import Final, Protocol, TypeAlias, TypeVar
 
 import httpx
 from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
-from typing_extensions import ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS, X_LITELLM_DISABLE_CALLBACKS
@@ -15,7 +14,8 @@ from litellm.interactions.background_cost_polling import is_carried_metadata_key
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, proxy_request_headers
 from litellm.litellm_core_utils.internal_call_metadata import BUDGET_RESERVATION_METADATA_KEYS
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.repositories.table_repositories import BackgroundResponseCreatorRepository
+from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 
 
 class BackgroundResponseCreateContext(BaseModel):
@@ -161,59 +161,6 @@ class _CreatorRow(Protocol):
     def create_context(self) -> object: ...
 
 
-class _NewCreatorRow(TypedDict):
-    response_id: ReadOnly[str]
-    upstream_url: ReadOnly[str]
-    create_context: ReadOnly[object]
-    poll_lease_expires_at: ReadOnly[datetime]
-
-
-class _CreatorKey(TypedDict):
-    response_id: ReadOnly[str]
-
-
-class _Later(TypedDict):
-    gt: ReadOnly[datetime]
-
-
-class _Earlier(TypedDict):
-    lt: ReadOnly[datetime]
-
-
-class _LeaseExpiry(TypedDict):
-    poll_lease_expires_at: ReadOnly[_Earlier | None]
-
-
-class _UnleasedCreator(TypedDict):
-    response_id: ReadOnly[str]
-    OR: ReadOnly[tuple[_LeaseExpiry, ...]]
-
-
-class _UnleasedSince(TypedDict):
-    created_at: ReadOnly[_Later]
-    OR: ReadOnly[tuple[_LeaseExpiry, ...]]
-
-
-class _CreatedBefore(TypedDict):
-    created_at: ReadOnly[_Earlier]
-
-
-class _Lease(TypedDict):
-    poll_lease_expires_at: ReadOnly[datetime]
-
-
-class BackgroundResponseCreatorTable(Protocol):
-    def create(self, *, data: _NewCreatorRow) -> Awaitable[object]: ...
-
-    def find_unique(self, *, where: _CreatorKey) -> Awaitable[_CreatorRow | None]: ...
-
-    def find_many(self, *, where: _UnleasedSince) -> Awaitable[Sequence[_CreatorRow]]: ...
-
-    def update_many(self, *, data: _Lease, where: _CreatorKey | _UnleasedCreator) -> Awaitable[int]: ...
-
-    def delete_many(self, *, where: _CreatorKey | _CreatedBefore) -> Awaitable[int]: ...
-
-
 @dataclass(frozen=True, slots=True)
 class LeaseRenewed:
     pass
@@ -252,18 +199,10 @@ class BackgroundResponseCreatorStore(Protocol):
     async def prune(self, created_before: datetime) -> None: ...
 
 
-def _proxy_creator_table() -> BackgroundResponseCreatorTable | None:
+def _proxy_client() -> object | None:
     from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global, set after load
 
-    if prisma_client is None:
-        return None
-    return BackgroundResponseCreatorRepository(prisma_client).table
-
-
-def _json(data: Mapping[str, object]) -> object:
-    from prisma import Json  # noqa: PLC0415  # local import: prisma may be ungenerated at module load in some tools
-
-    return Json(dict(data))
+    return prisma_client
 
 
 def _creators(row: _CreatorRow) -> tuple[BackgroundResponseCreator, ...]:
@@ -278,59 +217,50 @@ def _creators(row: _CreatorRow) -> tuple[BackgroundResponseCreator, ...]:
     return (BackgroundResponseCreator(response_id=row.response_id, upstream_url=row.upstream_url, context=context),)
 
 
-def _lease_expired_by(now: datetime) -> tuple[_LeaseExpiry, ...]:
-    return (_LeaseExpiry(poll_lease_expires_at=None), _LeaseExpiry(poll_lease_expires_at=_Earlier(lt=now)))
-
-
 _Result = TypeVar("_Result")
 
 
 @dataclass(frozen=True, slots=True)
 class PrismaBackgroundResponseCreatorStore:
-    table: Callable[[], BackgroundResponseCreatorTable | None] = _proxy_creator_table
+    client: Callable[[], object | None] = _proxy_client
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
     async def register(self, creator: BackgroundResponseCreator, poll_lease_expires_at: datetime) -> None:
-        new_row: Final = _NewCreatorRow(
-            response_id=creator.response_id,
-            upstream_url=creator.upstream_url,
-            create_context=_json(creator.context.model_dump(mode="json")),
-            poll_lease_expires_at=poll_lease_expires_at,
-        )
         await self._query(
-            lambda table: table.create(data=new_row),
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).register_creator(
+                creator.response_id, creator.upstream_url, creator.context.model_dump_json(), poll_lease_expires_at
+            ),
             None,
             f"record the creator of background response {creator.response_id}, so a read bills its reader",
         )
 
     async def creator(self, response_id: str) -> BackgroundResponseCreator | CreatorLookupFailed | None:
-        from prisma.errors import TableNotFoundError  # noqa: PLC0415  # local import: prisma may be ungenerated at load
-
-        table: Final = self.table()
-        if table is None:
+        client: Final = self.client()
+        if client is None:
             return None
         try:
             row: Final = await asyncio.wait_for(
-                table.find_unique(where=_CreatorKey(response_id=response_id)), timeout=self.timeout_seconds
+                database_rows.BackgroundResponseCreatorRowsRepository(client).response_creator(response_id),
+                timeout=self.timeout_seconds,
             )
-        except TableNotFoundError:
-            return None
         except Exception as e:  # noqa: BLE001  # an unknown creator defers the bill instead of billing the reader
+            if isinstance(e, transactions.QueryFailure) and e.sqlstate == "42P01":
+                return None
             verbose_proxy_logger.warning("Could not look up the creator of background response %s: %s", response_id, e)
             return CREATOR_LOOKUP_FAILED
         return None if row is None else next(iter(_creators(row)), None)
 
     async def forget(self, response_id: str) -> None:
         await self._query(
-            lambda table: table.delete_many(where=_CreatorKey(response_id=response_id)),
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).forget_creator(response_id),
             0,
             f"forget the creator of settled background response {response_id}",
         )
 
     async def unleased(self, created_after: datetime, now: datetime) -> Sequence[BackgroundResponseCreator]:
         rows: Final = await self._query(
-            lambda table: table.find_many(
-                where=_UnleasedSince(created_at=_Later(gt=created_after), OR=_lease_expired_by(now))
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).unleased_creators(
+                created_after, now
             ),
             (),
             "list the unleased background responses to resume polling",
@@ -339,9 +269,8 @@ class PrismaBackgroundResponseCreatorStore:
 
     async def take_lease(self, response_id: str, now: datetime, until: datetime) -> bool:
         taken: Final = await self._query(
-            lambda table: table.update_many(
-                data=_Lease(poll_lease_expires_at=until),
-                where=_UnleasedCreator(response_id=response_id, OR=_lease_expired_by(now)),
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).take_lease(
+                response_id, now, until
             ),
             0,
             f"take the poll lease of background response {response_id}",
@@ -350,8 +279,8 @@ class PrismaBackgroundResponseCreatorStore:
 
     async def renew_lease(self, response_id: str, until: datetime) -> LeaseRenewal:
         renewed: Final = await self._query(
-            lambda table: table.update_many(
-                data=_Lease(poll_lease_expires_at=until), where=_CreatorKey(response_id=response_id)
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).renew_lease(
+                response_id, until
             ),
             None,
             f"renew the poll lease of background response {response_id}",
@@ -362,22 +291,22 @@ class PrismaBackgroundResponseCreatorStore:
 
     async def prune(self, created_before: datetime) -> None:
         await self._query(
-            lambda table: table.delete_many(where=_CreatedBefore(created_at=_Earlier(lt=created_before))),
+            lambda client: database_rows.BackgroundResponseCreatorRowsRepository(client).prune_creators(created_before),
             0,
             "delete the creators of background responses past their retention",
         )
 
     async def _query(
         self,
-        query: Callable[[BackgroundResponseCreatorTable], Awaitable[_Result]],
+        query: Callable[[object], Awaitable[_Result]],
         when_unavailable: _Result,
         action: str,
     ) -> _Result:
         try:
-            table: Final = self.table()
-            if table is None:
+            client: Final = self.client()
+            if client is None:
                 return when_unavailable
-            return await asyncio.wait_for(query(table), timeout=self.timeout_seconds)
+            return await asyncio.wait_for(query(client), timeout=self.timeout_seconds)
         except Exception as e:  # noqa: BLE001  # a creator store failure degrades to billing the reader as before
             verbose_proxy_logger.warning("Could not %s: %s", action, e)
             return when_unavailable
