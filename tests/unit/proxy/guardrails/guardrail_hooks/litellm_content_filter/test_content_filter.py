@@ -11,6 +11,7 @@ Tests 40 different sentences to validate the conditional matching logic:
 import importlib
 import json
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final, Literal
@@ -2027,3 +2028,73 @@ async def test_windows_path_that_looks_like_an_escaped_line_break_is_still_match
     )
 
     assert result["texts"] == ["open [SHARE_PATH_REDACTED] today"]
+
+
+@pytest.mark.parametrize("pattern", [r"\s?\d{3}-\d{2}-\d{4}\s?", r"\s*\d{3}-\d{2}-\d{4}\s*", r"\s+\d{3}-\d{2}-\d{4}"])
+@pytest.mark.asyncio
+async def test_pattern_allowing_edge_whitespace_leaves_the_escaped_line_breaks_around_a_masked_value(
+    pattern: str,
+) -> None:
+    guardrail: Final = ContentFilterGuardrail(
+        guardrail_name="cf-edge-whitespace",
+        patterns=[
+            ContentFilterPattern(
+                pattern_type="regex", pattern=pattern, name="employee_id", action=ContentFilterAction.MASK
+            )
+        ],
+    )
+
+    result: Final = await guardrail.apply_guardrail(
+        inputs={"texts": ["Records:\\n123-45-6789\\r\\nend"]},
+        request_data={"metadata": {}},
+        input_type="request",
+    )
+
+    assert result["texts"] == ["Records:\\n[EMPLOYEE_ID_REDACTED]\\r\\nend"]
+
+
+def _toxic_abuse_filter() -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="cf-toxic-abuse",
+        categories=[ContentFilterCategoryConfig(category="harm_toxic_abuse", enabled=True, action="BLOCK")],
+    )
+
+
+async def _characters_searched(guardrail: ContentFilterGuardrail, text: str, monkeypatch: pytest.MonkeyPatch) -> int:
+    searched: Final[list[int]] = []
+    search: Final = re.search
+
+    def counting_search(pattern: str, string: str, flags: int = 0) -> re.Match[str] | None:
+        searched.append(len(string))
+        return search(pattern, string, flags)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(re, "search", counting_search)
+        result: Final = await guardrail.apply_guardrail(
+            inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert result["texts"] == [text]
+    return sum(searched)
+
+
+@pytest.mark.asyncio
+async def test_escaped_line_breaks_do_not_double_the_category_keyword_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    guardrail: Final = _toxic_abuse_filter()
+    lines: Final = ["The quarterly report shows steady growth across all regions and teams"] * 40
+
+    as_one_line: Final = await _characters_searched(guardrail, "  ".join(lines), monkeypatch)
+    with_escaped_breaks: Final = await _characters_searched(guardrail, "\\n".join(lines), monkeypatch)
+
+    assert with_escaped_breaks <= as_one_line * 1.25
+
+
+@pytest.mark.parametrize("text", ["open C:\\naked today", "Notes:\\nnaked", "Notes:\\r\\nraging boner"])
+@pytest.mark.asyncio
+async def test_category_keyword_is_blocked_as_written_and_after_an_escaped_line_break(text: str) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _toxic_abuse_filter().apply_guardrail(
+            inputs={"texts": [text]}, request_data={"metadata": {}}, input_type="request"
+        )
+
+    assert exc_info.value.detail["category"] == "harm_toxic_abuse"
