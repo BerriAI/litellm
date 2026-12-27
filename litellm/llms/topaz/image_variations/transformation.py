@@ -36,8 +36,8 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
         api_base: str | None,
         api_key: str | None,
         model: str,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         stream: bool | None = None,
     ) -> str:
         return join_api_base(api_base or "https://api.topazlabs.com", "image/v1/enhance")
@@ -45,16 +45,17 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
     def map_openai_params(
         self,
         non_default_params: dict,
-        optional_params: dict,
+        optional_params: dict[str, object],
         model: str,
         drop_params: bool,
-    ) -> dict:
+    ) -> dict[str, object]:
         for k, v in non_default_params.items():
             if k == "response_format":
                 optional_params["output_format"] = v
             elif k == "size":
                 split_v = v.split("x")
-                assert len(split_v) == 2, "size must be in the format of widthxheight"
+                if len(split_v) != 2:
+                    raise ValueError("size must be in the format of widthxheight")
                 optional_params["output_width"] = split_v[0]
                 optional_params["output_height"] = split_v[1]
         return optional_params
@@ -99,8 +100,8 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
         self,
         model: str | None,
         image: FileTypes,
-        optional_params: dict,
-        headers: dict,
+        optional_params: dict[str, object],
+        headers: Mapping[str, object],
     ) -> HttpHandlerRequestFields:
         request_params: Final = HttpHandlerRequestFields(
             files={"image": self.prepare_file_tuple(image)},
@@ -135,10 +136,10 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
         raw_response: ClientResponse,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         image: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
     ) -> ImageResponse:
@@ -154,10 +155,10 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
         raw_response: Response,
         model_response: ImageResponse,
         logging_obj: LiteLLMLoggingObj,
-        request_data: dict,
+        request_data: Mapping[str, object],
         image: FileTypes,
-        optional_params: dict,
-        litellm_params: dict,
+        optional_params: Mapping[str, object],
+        litellm_params: Mapping[str, object],
         encoding: "Tokenizer | None",
         api_key: str | None = None,
     ) -> ImageResponse:
@@ -167,7 +168,9 @@ class TopazImageVariationConfig(TopazModelInfo, BaseImageVariationConfig):
 
         return self._common_transform_response_image_variation(image_content, response_ms)
 
-    def get_error_class(self, error_message: str, status_code: int, headers: dict | Headers) -> BaseLLMException:
+    def get_error_class(
+        self, error_message: str, status_code: int, headers: dict[str, object] | Headers
+    ) -> BaseLLMException:
         return TopazException(
             status_code=status_code,
             message=error_message,

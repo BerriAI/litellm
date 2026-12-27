@@ -6,6 +6,7 @@ import pytest
 from litellm._internal_context import current_service_target
 from litellm.caching.redis_batch import Batch, request_redis_batch_scope
 from litellm.caching.redis_cache import RedisCache
+from litellm.redis.store_settings import RedisStoreSettings
 from litellm.redis.stores.connection import RedisStores, connect
 from litellm.redis.stores.spend_counters import (
     SPEND_COUNTERS_TARGET,
@@ -25,8 +26,7 @@ from litellm.redis.stores.spend_counters import (
     team_window_counter,
     user_counter,
 )
-from litellm.redis.store_settings import RedisStoreSettings
-from litellm.rust_bridge._native import NativeRedisClient, NativeRedisStoreError, NativeSpendCounters, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError, SpendCounters, SpendRead
 from tests.unit.caching.redis_batch_double import FakeNatives, fake_send
 
 from .spend_counters_double import FakeSpendCounters
@@ -39,7 +39,7 @@ _KEYS: Final = (
     (key_window_counter("88dc28d0", "30d"), "spend:key:88dc28d0:window:30d"),
     (team_counter("team-a"), "spend:team:team-a"),
     (team_window_counter("team-a", "1h"), "spend:team:team-a:window:1h"),
-    (team_member_counter("user:with:colons", "team-a"), "spend:team_member:user:with:colons:team-a"),
+    (team_member_counter("user@example.com", "team-a"), "spend:team_member:user@example.com:team-a"),
     (user_counter("user@example.com"), "spend:user:user@example.com"),
     (end_user_counter("customer é 1"), "spend:end_user:customer é 1"),
     (org_counter("org-1"), "spend:org:org-1"),
@@ -63,12 +63,46 @@ _KEYS: Final = (
 
 @pytest.mark.parametrize(("built", "key"), _KEYS, ids=[key for _, key in _KEYS])
 def test_python_builds_every_key_the_native_store_formats(built: str, key: str) -> None:
-    store: Final = NativeSpendCounters(None)
+    store: Final = SpendCounters(None)
 
     store.set_local(built, 1.5)
 
     assert built == key
     assert store.snapshot() == {key: 1.5}
+
+
+@pytest.mark.parametrize(
+    ("team_id", "built", "stored"),
+    [
+        ("idp:group%1", "spend:team_member:u:idp%3Agroup%251", "spend:team_member:u:idp:group%1"),
+        ("a%3Ab", "spend:team_member:u:a%253Ab", "spend:team_member:u:a%3Ab"),
+    ],
+)
+def test_a_team_member_counter_is_stored_under_the_key_older_releases_wrote(
+    team_id: str, built: str, stored: str
+) -> None:
+    """Python passes the escaped key so it parses back to the member, and the store holds the counter under the
+    unescaped key, which a pod on an older release reads and writes during a rolling upgrade."""
+    store: Final = SpendCounters(None)
+
+    store.set_local(team_member_counter("u", team_id), 1.5)
+
+    assert team_member_counter("u", team_id) == built
+    assert store.snapshot() == {stored: 1.5}
+    assert store.get_local(built) == 1.5
+
+
+def test_members_whose_unescaped_keys_would_match_keep_separate_counters() -> None:
+    """A colon in the user id would make the unescaped key match another member's, so that member is stored with
+    both ids escaped."""
+    store: Final = SpendCounters(None)
+
+    store.set_local(team_member_counter("u", "a:b"), 1.5)
+    store.set_local(team_member_counter("u:a", "b"), 2.5)
+
+    assert store.snapshot() == {"spend:team_member:u:a:b": 1.5, "spend:team_member:u%3Aa:b": 2.5}
+    assert store.get_local(team_member_counter("u", "a:b")) == 1.5
+    assert store.get_local(team_member_counter("u:a", "b")) == 2.5
 
 
 @pytest.mark.parametrize(
@@ -106,7 +140,7 @@ def test_a_read_decodes_what_redis_cache_decodes(wire: str, spend: float) -> Non
 )
 def test_the_native_store_refuses_keys_outside_the_spend_counter_keyspace(key: str) -> None:
     with pytest.raises(ValueError, match="a spend counter is a spend:\* key"):
-        NativeSpendCounters(None).get_local(key)
+        SpendCounters(None).get_local(key)
 
 
 @pytest.mark.asyncio
@@ -130,12 +164,12 @@ async def test_without_redis_the_native_store_counts_and_answers_from_memory() -
     [("timeout", True), ("breaker_open", True), ("transport", False), ("rejected", False), ("memory", False)],
 )
 def test_only_a_timeout_or_an_open_breaker_lets_a_post_call_increment_drop(kind: str, dropped: bool) -> None:
-    assert is_unavailable(NativeRedisStoreError(kind, "message")) is dropped
+    assert is_unavailable(RedisStoreError(kind, "message")) is dropped
     assert not is_unavailable(TimeoutError(kind))
 
 
 def _connection(host: str, *, ttl: int) -> RedisStores:
-    client: Final = NativeRedisClient.connect(
+    client: Final = RedisClient.connect(
         RedisStoreSettings(redis_kwargs={"host": host, "port": 1}, namespace=None, default_ttl=ttl, breaker=None)
     )
     assert client is not None
@@ -181,8 +215,8 @@ async def test_post_call_increments_go_on_the_requests_native_post_call_batch_un
 
 @pytest.mark.asyncio
 async def test_an_unreachable_redis_fails_writes_as_transport_and_serves_reads_from_memory() -> None:
-    store: Final = NativeSpendCounters(
-        NativeRedisClient.connect(
+    store: Final = SpendCounters(
+        RedisClient.connect(
             RedisStoreSettings(
                 redis_kwargs={"host": "127.0.0.1", "port": 1, "socket_timeout": 0.2},
                 namespace=None,
@@ -193,9 +227,27 @@ async def test_an_unreachable_redis_fails_writes_as_transport_and_serves_reads_f
     )
     store.set_local("spend:key:k", 4.0)
 
-    with pytest.raises(NativeRedisStoreError) as failure:
+    with pytest.raises(RedisStoreError) as failure:
         await store.increment("spend:key:k", 1.0)
 
     assert failure.value.args[0] == "transport"
     assert not is_unavailable(failure.value)
     assert await store.read("spend:key:k") == SpendRead(None, from_redis=False)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key",
+    (
+        "spend:app_group:group:lifetime",
+        "spend:app_group_customer_org:group:org:lifetime",
+        "spend:app_group:group:window:1mo@2026-11-01T00:00:00+00:00",
+        "spend:app_group_customer_org:group%3Aorg:window:1mo@2026-11-01T00:00:00+00:00",
+    ),
+)
+async def test_group_counters_accumulate_and_reseed_through_the_rust_store(key: str) -> None:
+    store: Final = SpendCounterStore(connect(None).spend_counters())
+    assert await store.seed(key, 2, increment_if_lost=False) == 2
+    assert await store.increment(key, 0.5) == 2.5
+    assert await store.read(key) == (2.5, False)
+    assert store.snapshot() == {key: 2.5}

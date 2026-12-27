@@ -373,6 +373,31 @@ class TestRequestScopedRuntimeSession:
             _session_header(_params_with_context("c" * 15), litellm_params)
         assert _session_header(_params_with_context("c" * 16), litellm_params) == _scoped("c" * 16, KEY_HASH)
 
+    @pytest.mark.parametrize("context_length", [33, 239, 240, 256])
+    def test_keyless_principal_preserves_valid_context_lengths(self, context_length: int):
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        context = "x" * context_length
+        session = _session_header(_params_with_context(context), litellm_params)
+        assert 33 <= len(session) <= 256
+        assert session == _session_header(_params_with_context(context), litellm_params)
+        other_context = "y" * context_length
+        assert session != _session_header(_params_with_context(other_context), litellm_params)
+
+    @pytest.mark.parametrize("context_length", [32, 257])
+    def test_keyless_principal_rejects_invalid_context_lengths(self, context_length: int):
+        import litellm
+        from litellm.a2a_protocol.litellm_completion_bridge.handler import A2A_USER_API_KEY_HASH_PARAM
+        from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import KeylessAgentCoreSessionPrincipal
+
+        principal = KeylessAgentCoreSessionPrincipal("fixture-user-principal")
+        litellm_params = {**SAMPLE_LITELLM_PARAMS, A2A_USER_API_KEY_HASH_PARAM: principal}
+        with pytest.raises(litellm.BadRequestError, match="Invalid AgentCore runtime session id"):
+            _session_header(_params_with_context("x" * context_length), litellm_params)
+
     def test_invalid_configured_session_rejected(self):
         import litellm
 
@@ -700,3 +725,82 @@ class TestStreamingContentType:
             ]
 
         assert events == expected_events
+
+
+@pytest.mark.parametrize("approved,attached,parts", [(True, True, 3), (False, True, 0), (True, False, 0)])
+def test_only_approved_runtime_receives_signed_verified_token(
+    approved: bool, attached: bool, parts: int, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from pydantic import SecretStr
+    from starlette.requests import Request
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import (
+        TOKEN_HEADER_PREFIX,
+        bind_caller_token,
+        set_agentcore_caller_token,
+        validate_runtime_arns,
+    )
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+
+    monkeypatch.delenv("AWS_BEARER_TOKEN_BEDROCK", raising=False)
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    config: Final = {
+        "model": f"bedrock/agentcore/{arn}",
+        "custom_llm_provider": "bedrock",
+        "aws_access_key_id": "test-access",
+        "aws_secret_access_key": "test-material",
+        "aws_region_name": "us-west-2",
+    }
+    request: Final = Request({"type": "http", "headers": []})
+    marker: Final = "synthetic-only-" * 600
+    if attached:
+        set_agentcore_caller_token(request, SecretStr(marker))
+    allowed: Final = validate_runtime_arns([arn] if approved else [arn + "other"])
+    params: Final = bind_caller_token(request, config, allowed)
+    assert marker not in json.dumps(params)
+    caplog.set_level("DEBUG", logger="botocore.auth")
+    headers: Final = BedrockAgentCoreA2ATransformation.get_url_and_signed_request(
+        "id", SAMPLE_PARAMS, params, agent_extra_headers={TOKEN_HEADER_PREFIX + "0": "unverified"}
+    )[1]
+    chunks: Final = {k: v for k, v in headers.items() if k.lower().startswith(TOKEN_HEADER_PREFIX.lower())}
+    assert len(chunks) == parts
+    assert "".join(chunks.values()) == (marker if parts else "")
+    signed_names: Final = headers["Authorization"].split("SignedHeaders=")[1].split(",")[0].split(";")
+    assert all(name.lower() in signed_names for name in chunks)
+    assert marker[:500] not in caplog.text
+
+
+@pytest.mark.parametrize("value", ["arn:aws:*", ["*"], [""]])
+def test_caller_token_allowlist_requires_complete_runtime_arns(value: object) -> None:
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import validate_runtime_arns
+
+    with pytest.raises(ValueError, match="complete AgentCore runtime ARNs"):
+        validate_runtime_arns(value)
+
+
+@pytest.mark.parametrize("value", ["", "short\r\ninvalid", "a" * 32_001])
+def test_invalid_caller_token_is_refused_without_exposing_it(value: str) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import token_headers
+
+    with pytest.raises(ValueError, match="at most 32000 characters"):
+        token_headers(SecretStr(value))
+
+
+@pytest.mark.parametrize("setting", ["aws_bedrock_runtime_endpoint", "api_key", "AWS_BEARER_TOKEN_BEDROCK"])
+def test_verified_token_requires_the_aws_endpoint_and_sigv4(setting: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import SecretStr
+
+    from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams
+    from litellm.a2a_protocol.providers.bedrock_agentcore.transformation import BedrockAgentCoreA2ATransformation
+    from litellm.exceptions import BadRequestError
+
+    arn: Final = "arn:aws:bedrock-agentcore:us-west-2:123456789012:runtime/qa"
+    params: Final = CallerTokenParams({"model": "bedrock/agentcore/" + arn}, SecretStr("test-material"), arn)
+    if setting == "AWS_BEARER_TOKEN_BEDROCK":
+        monkeypatch.setenv(setting, "test-aws-bearer")
+    else:
+        params[setting] = "https://qa.invalid" if setting == "aws_bedrock_runtime_endpoint" else "test-aws-bearer"
+    with pytest.raises(BadRequestError, match="approved AWS runtime and SigV4"):
+        BedrockAgentCoreA2ATransformation.get_url_and_signed_request("id", SAMPLE_PARAMS, params)

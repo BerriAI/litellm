@@ -36,9 +36,10 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_access_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    delete_cache_access_object,  # pyright: ignore[reportPrivateUsage]  # the access-group endpoints reach for this same cache primitive
+    delete_cache_access_object,  # pyright: ignore[reportUnusedImport]  # backwards-compatible package export
 )
 from litellm.proxy.db.routing_prisma_wrapper import writer_wrapper
+from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
 from litellm.repositories.access_group_repository import AccessGroupRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -60,24 +61,43 @@ class _PrismaClientView(Protocol):
     def db(self) -> "PrismaWrapper | RoutingPrismaWrapper": ...
 
 
+# Same group lock order as access_group_team_sync.
+_LOCK_LISTED_GROUPS: Final = (
+    'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" '
+    'WHERE "access_group_id" = ANY($2::text[]) ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
+)
+
 _ATTACH_KEY_SQL: Final = (
-    'UPDATE "LiteLLM_AccessGroupTable" '
+    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
     'SET "assigned_key_ids" = array_append("assigned_key_ids", $1) '
-    'WHERE "access_group_id" = ANY($2::text[]) AND NOT ($1 = ANY("assigned_key_ids")) '
+    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND NOT ($1 = ANY("assigned_key_ids")) '
     'RETURNING "access_group_id"'
 )
 
 _DETACH_KEY_SQL: Final = (
-    'UPDATE "LiteLLM_AccessGroupTable" '
+    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
     'SET "assigned_key_ids" = array_remove("assigned_key_ids", $1) '
-    'WHERE "access_group_id" = ANY($2::text[]) AND $1 = ANY("assigned_key_ids") '
+    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) AND $1 = ANY("assigned_key_ids") '
     'RETURNING "access_group_id"'
 )
 
+# Lists a new key once even where the group already names it, and returns every group that exists.
+_LIST_NEW_KEY_SQL: Final = (
+    _LOCK_LISTED_GROUPS + 'UPDATE "LiteLLM_AccessGroupTable" '
+    'SET "assigned_key_ids" = array_append(array_remove("assigned_key_ids", $1), $1) '
+    'WHERE "access_group_id" IN (SELECT "access_group_id" FROM locked) RETURNING "access_group_id"'
+)
+
+_EXISTING_GROUPS_SQL: Final = (
+    'SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE "access_group_id" = ANY($1::text[])'
+)
+
 _REPOINT_KEY_SQL: Final = (
+    'WITH locked AS (SELECT "access_group_id" FROM "LiteLLM_AccessGroupTable" WHERE $1 = ANY("assigned_key_ids") '
+    'ORDER BY "access_group_id" COLLATE "C" FOR UPDATE) '
     'UPDATE "LiteLLM_AccessGroupTable" '
     'SET "assigned_key_ids" = array_append(array_remove(array_remove("assigned_key_ids", $1), $2), $2) '
-    'WHERE $1 = ANY("assigned_key_ids") '
+    'WHERE $1 = ANY("assigned_key_ids") AND "access_group_id" IN (SELECT "access_group_id" FROM locked) '
     'RETURNING "access_group_id"'
 )
 
@@ -88,25 +108,10 @@ def _raw_executor(prisma_client: object) -> _RawExecutor:
     return writer_wrapper(db)  # pyright: ignore[reportReturnType]  # untyped Prisma client behind the pin
 
 
-async def _invalidate_access_group_cache(access_group_id: str) -> None:
-    """
-    Drop an access group entry from both the in-memory and Redis caches.
-
-    Uses a lazy import of user_api_key_cache and proxy_logging_obj from proxy_server
-    to avoid circular imports, following the same pattern as key_management_endpoints.
-    """
-    from litellm.proxy.proxy_server import proxy_logging_obj, user_api_key_cache
-
-    await delete_cache_access_object(
-        access_group_id=access_group_id,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-    )
-
-
 async def _invalidate_moved_groups(moved_rows: Sequence[object]) -> None:
-    for row in moved_rows:
-        await _invalidate_access_group_cache(_MovedGroupRow.model_validate(row).access_group_id)
+    await invalidate_access_group_caches(
+        tuple(_MovedGroupRow.model_validate(row).access_group_id for row in moved_rows)
+    )
 
 
 async def _write_membership(prisma_client: object, sql: str, access_group_ids: frozenset[str], key_token: str) -> None:
@@ -116,6 +121,21 @@ async def _write_membership(prisma_client: object, sql: str, access_group_ids: f
     await _invalidate_moved_groups(
         await _raw_executor(prisma_client).query_raw(sql, key_token, sorted(access_group_ids))
     )
+
+
+async def missing_access_groups(prisma_client: object, group_ids: Sequence[str]) -> Sequence[str]:
+    rows: Final = await _raw_executor(prisma_client).query_raw(_EXISTING_GROUPS_SQL, group_ids)
+    found: Final = frozenset(_MovedGroupRow.model_validate(row).access_group_id for row in rows)
+    return sorted(frozenset(group_ids) - found)
+
+
+async def attach_new_key_to_groups(tx: _RawExecutor, key_token: str, group_ids: Sequence[str]) -> None:
+    if group_ids:
+        attached: Final = await tx.query_raw(_LIST_NEW_KEY_SQL, key_token, group_ids)
+        if len(attached) != len(group_ids):
+            from fastapi import HTTPException
+
+            raise HTTPException(status_code=409, detail="Access group membership changed. Retry key creation.")
 
 
 async def sync_key_access_group_membership(

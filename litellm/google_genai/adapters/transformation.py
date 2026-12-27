@@ -1,8 +1,8 @@
 import json
 import re
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Iterator, Mapping, Sequence
 from itertools import chain
-from types import MappingProxyType
+from types import MappingProxyType, TracebackType
 from typing import Annotated, Final, TypeAlias, TypeVar, cast
 
 from pydantic import (
@@ -21,11 +21,13 @@ from typing_extensions import ReadOnly, Required, TypedDict
 
 from litellm import verbose_logger
 from litellm.exceptions import BadRequestError
-from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, iter_items
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.get_supported_openai_params import get_supported_openai_params
+from litellm.litellm_core_utils.hidden_params import PricedAtStreamEnd
 from litellm.litellm_core_utils.json_validation_rule import normalize_json_schema_types, normalize_tool_schema
 from litellm.litellm_core_utils.prompt_templates.common_utils import filter_value_from_dict
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionAssistantMessage,
@@ -150,7 +152,7 @@ _ADAPTER_DEFAULT_GENERATION_CONFIG: Final[Mapping[str, JsonValue]] = MappingProx
 )
 _CONFIG_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _JSON_OBJECT_SCHEMA: Final = TypeAdapter(dict[str, JsonValue])
-_Validated: Final = TypeVar("_Validated")
+_Validated = TypeVar("_Validated")
 _GENAI_CONTENT_PARTS: Final = TypeAdapter(Sequence[object])
 _GENAI_INLINE_DATA: Final = TypeAdapter(_GenAIInlineData)
 _GENAI_FILE_DATA: Final = TypeAdapter(_GenAIFileData)
@@ -174,6 +176,41 @@ def _adapter_honors(key: str, value: object, keeps_response_format: bool) -> boo
 
 def _first_present(config: Mapping[str, object], keys: Sequence[str]) -> object | None:
     return next((config[key] for key in keys if config.get(key) is not None), None)
+
+
+GOOGLE_GENAI_CONFIG_FIELDS: Final = ("config", "generationConfig", "generation_config")
+
+
+def google_genai_config_field(data: object) -> str | None:
+    fields: Final = as_str_mapping(data)
+    if fields is None:
+        return None
+    return next((field for field in GOOGLE_GENAI_CONFIG_FIELDS if fields.get(field)), None)
+
+
+def google_genai_request_config(data: object) -> object:
+    fields: Final = as_str_mapping(data)
+    config_field: Final = google_genai_config_field(fields)
+    if fields is None or config_field is None:
+        return None
+    return fields[config_field]
+
+
+def generate_content_body_to_completion(body: Mapping[str, object], model: str) -> _GenAICompletionRequest | None:
+    contents: Final = body.get("contents")
+    if not isinstance(contents, (dict, list)):
+        return None
+    config: Final = google_genai_request_config(body)
+    return GoogleGenAIAdapter().translate_generate_content_to_completion(
+        model=model,
+        contents=contents,
+        config=config if isinstance(config, dict) else None,
+        systemInstruction=body.get("systemInstruction"),
+        system_instruction=body.get("system_instruction"),
+        tools=body.get("tools"),
+        toolConfig=body.get("toolConfig"),
+        tool_config=body.get("tool_config"),
+    )
 
 
 _INTEGER_STRING: Final = re.compile(r"[+-]?\d+")
@@ -262,7 +299,7 @@ def _deployment_supports_response_format(model: str, custom_llm_provider: str | 
     return supported_params is None or "response_format" in supported_params
 
 
-def _genai_media_part(part: Mapping[str, object]) -> ChatCompletionImageObject | ChatCompletionFileObject | None:
+def genai_media_part(part: Mapping[str, object]) -> ChatCompletionImageObject | ChatCompletionFileObject | None:
     inline: Final = _validated(_GENAI_INLINE_DATA, part.get("inline_data")) or _validated(
         _GENAI_INLINE_DATA, part.get("inlineData")
     )
@@ -296,7 +333,7 @@ def _genai_message_part(part: object) -> _GenAIMessagePart | None:
     if fields is None:
         return None
     text: Final = fields.get("text")
-    return ChatCompletionTextObject(type="text", text=text) if isinstance(text, str) else _genai_media_part(fields)
+    return ChatCompletionTextObject(type="text", text=text) if isinstance(text, str) else genai_media_part(fields)
 
 
 def _genai_content_parts(value: object) -> Sequence[object]:
@@ -324,7 +361,7 @@ def _genai_tool_response(part: object) -> ChatCompletionToolMessage | None:
         for part in (_validated(_GENAI_CONTENT_PARTS, response.get("parts", ())) or ())
         if (part_fields := _validated(_CONFIG_FIELDS, part)) is not None
     )
-    media: Final = tuple(converted for fields in media_fields if (converted := _genai_media_part(fields)) is not None)
+    media: Final = tuple(converted for fields in media_fields if (converted := genai_media_part(fields)) is not None)
     return ChatCompletionToolMessage(
         role="tool",
         tool_call_id=f"call_{response.get('name', 'unknown')}",
@@ -388,6 +425,33 @@ def _is_single_content(contents: object) -> bool:
     return isinstance(contents, dict)
 
 
+class GoogleGenAISSEStream(AsyncGenerator[bytes, None], PricedAtStreamEnd):
+    def __init__(self, byte_stream: AsyncGenerator[bytes, None], bridged: Mapping[str, object]) -> None:
+        self._byte_stream: Final = byte_stream
+        self._hidden_params: Final[dict[str, object]] = dict(bridged)  # mutable-ok: the proxy tags it
+
+    async def __anext__(self) -> bytes:
+        return await self._byte_stream.__anext__()
+
+    async def asend(self, value: None) -> bytes:
+        return await self._byte_stream.asend(value)
+
+    async def athrow(
+        self,
+        typ: BaseException | type[BaseException],
+        val: object = None,
+        tb: TracebackType | None = None,
+    ) -> bytes:
+        if val is None and tb is None:
+            return await self._byte_stream.athrow(typ)
+        if isinstance(typ, BaseException):
+            return await self._byte_stream.athrow(typ, None, tb)
+        return await self._byte_stream.athrow(typ, val, tb)
+
+    async def aclose(self) -> None:
+        await self._byte_stream.aclose()
+
+
 class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
     """
     Wrapper for streaming Google GenAI generate_content responses.
@@ -411,6 +475,12 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
         finish_chunk: Final = self.finish_chunk_awaiting_usage
         self.finish_chunk_awaiting_usage = None
         return finish_chunk
+
+    def close(self) -> None:
+        close_if_supported(attribute_or_none(self, "completion_stream"))
+
+    async def aclose(self) -> None:
+        await aclose_if_supported(attribute_or_none(self, "completion_stream"))
 
     def __next__(self):
         try:
@@ -487,7 +557,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
                                 tool_call_data["arguments"],
                             )
                     if parts:
-                        final_chunk: Final = {
+                        final_chunk: Final[_JsonDict] = {
                             "candidates": [
                                 {
                                     "content": {"parts": parts, "role": "model"},
@@ -518,7 +588,7 @@ class GoogleGenAIStreamWrapper(AdapterCompletionStreamWrapper):
             else:
                 yield chunk
 
-    async def async_google_genai_sse_wrapper(self) -> AsyncIterator[bytes]:
+    async def async_google_genai_sse_wrapper(self) -> AsyncGenerator[bytes, None]:
         """
         Async version of google_genai_sse_wrapper.
         """
@@ -669,7 +739,7 @@ class GoogleGenAIAdapter:
     def translate_completion_output_params_streaming(
         self,
         completion_stream: object,
-    ) -> AsyncIterator[bytes] | None:
+    ) -> AsyncGenerator[bytes, None] | None:
         """Transform streaming completion output to Google GenAI format"""
         google_genai_wrapper: Final = GoogleGenAIStreamWrapper(completion_stream=completion_stream)
         # Return the SSE-wrapped version for proper event formatting

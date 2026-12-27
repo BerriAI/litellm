@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterator, Iterable, Mapping, Se
 from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 
 from pydantic import BaseModel, TypeAdapter, ValidationError
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from typing_extensions import ReadOnly, TypedDict
 from websockets.asyncio.client import ClientConnection, connect
 
 from litellm import DualCache
@@ -48,19 +48,6 @@ class AimGuardrailMissingSecrets(Exception):
     pass
 
 
-class AimRequiredAction(TypedDict):
-    """The ``required_action`` block of an Aim ``/fw/v1/analyze`` response."""
-
-    action_type: ReadOnly[NotRequired[str]]
-    detection_message: ReadOnly[str]
-
-
-class AimAnalysisResult(TypedDict):
-    """The ``analysis_result`` block of an Aim ``/fw/v1/analyze`` response."""
-
-    policy_drill_down: ReadOnly[Mapping[str, object]]
-
-
 class AimRedactedMessage(TypedDict):
     """One entry of Aim's ``redacted_chat.all_redacted_messages``."""
 
@@ -78,27 +65,11 @@ _REDACTED_CHAT_ADAPTER: Final = TypeAdapter(AimRedactedChat)
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
-class AimAnalyzeResponse(TypedDict):
-    """Body returned by Aim's ``POST /fw/v1/analyze``."""
-
-    required_action: ReadOnly[AimRequiredAction]
-    analysis_result: ReadOnly[AimAnalysisResult]
-    redacted_chat: ReadOnly[NotRequired[AimRedactedChat]]
-
-
 class AimOutputGuardrailResult(TypedDict, total=False):
     """Outcome of inspecting one model completion with Aim."""
 
     detection_message: ReadOnly[object]
     redacted_output: ReadOnly[str]
-
-
-class AimStreamMessage(TypedDict, total=False):
-    """One frame of Aim's ``/fw/v1/analyze/stream`` websocket protocol."""
-
-    verified_chunk: ReadOnly[Mapping[str, object]]
-    done: ReadOnly[bool]
-    blocking_message: ReadOnly[str]
 
 
 AimStreamChunk: TypeAlias = BaseModel | Mapping[str, object] | str | bytes
@@ -144,7 +115,7 @@ class AimGuardrail(CustomGuardrail):
             raise AimGuardrailMissingSecrets(msg)
         self.api_base = api_base or os.environ.get("AIM_API_BASE") or "https://api.aim.security"
         self.ws_api_base = self.api_base.replace("http://", "ws://").replace("https://", "wss://")
-        self.dlp_entities: list[dict] = []
+        self.dlp_entities: list[dict[str, object]] = []
         self._max_dlp_entities = 100
         super().__init__(**kwargs)
 
@@ -152,9 +123,9 @@ class AimGuardrail(CustomGuardrail):
         self,
         user_api_key_dict: UserAPIKeyAuth,
         cache: DualCache,
-        data: dict,
+        data: dict[str, object],
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         verbose_proxy_logger.debug("Inside AIM Pre-Call Hook")
         # /embeddings carries ``input`` — documents being indexed, not a prompt — which
         # the flatten lifts into synthetic chat messages. A verdict on that text then
@@ -166,10 +137,10 @@ class AimGuardrail(CustomGuardrail):
 
     async def async_moderation_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         call_type: CallTypesLiteral,
-    ) -> Exception | str | dict | None:
+    ) -> Exception | str | dict[str, object] | None:
         verbose_proxy_logger.debug("Inside AIM Moderation Hook")
         if is_non_conversational_call_type(call_type) and not self.inspect_embeddings:
             verbose_proxy_logger.debug("Aim: skipping non-conversational call type %s", call_type)
@@ -178,7 +149,7 @@ class AimGuardrail(CustomGuardrail):
         await self.call_aim_guardrail(data, hook="moderation", key_alias=user_api_key_dict.key_alias)
         return data
 
-    async def call_aim_guardrail(self, data: dict, hook: str, key_alias: str | None) -> dict:
+    async def call_aim_guardrail(self, data: dict, hook: str, key_alias: str | None) -> dict[str, object]:
         user_email: Final = data.get("metadata", {}).get("headers", {}).get("x-aim-user-email")
         call_id: Final = data.get("litellm_call_id")
         headers: Final = self._build_aim_headers(
@@ -211,7 +182,7 @@ class AimGuardrail(CustomGuardrail):
         return data
 
     @staticmethod
-    def _build_aim_inspection_messages(data: dict) -> list[dict[str, str]]:
+    def _build_aim_inspection_messages(data: dict[str, object]) -> list[dict[str, str]]:
         """AIM validates against the OpenAI chat schema. Bare ``role: "tool"``
         without ``tool_call_id`` and bare ``role: "function"`` without ``name``
         are rejected; the flatten drops those fields, so any role outside
@@ -238,7 +209,7 @@ class AimGuardrail(CustomGuardrail):
         )
         raise self._rejection(str(detection_message), openai_code="content_policy_violation")
 
-    def _anonymize_request(self, res: SupportsGet, data: dict) -> dict:
+    def _anonymize_request(self, res: SupportsGet, data: dict[str, object]) -> dict[str, object]:
         verbose_proxy_logger.info("Aim: anonymize action")
         redacted_chat: Final = res.get("redacted_chat")
         if not redacted_chat:
@@ -377,7 +348,7 @@ class AimGuardrail(CustomGuardrail):
 
     async def async_post_call_success_hook(
         self,
-        data: dict,
+        data: dict[str, object],
         user_api_key_dict: UserAPIKeyAuth,
         response: LLMResponseTypes,
     ) -> LLMResponseTypes:
@@ -466,7 +437,7 @@ class AimGuardrail(CustomGuardrail):
         await websocket.send(json.dumps({"done": True}))
 
     @staticmethod
-    def get_config_model() -> type["GuardrailConfigModel"] | None:
+    def get_config_model() -> type["GuardrailConfigModel[BaseModel]"] | None:
         from litellm.types.proxy.guardrails.guardrail_hooks.aim import (
             AimGuardrailConfigModel,
         )

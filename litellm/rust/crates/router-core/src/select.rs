@@ -13,9 +13,10 @@ use litellm_router_types::RoutingStrategy;
 use crate::{
     Call, RouterStateSnapshot,
     config::Op,
-    error::Error,
+    error::{Error, RaisedBy},
     health_routing::WhenAllUnhealthy,
     host::{RouterHost, RouterRequest, RoutingContext, SelectStage},
+    precall::PreCallFacts,
     registry::{Deployment, Registry, ResolveKind},
     resolve::{Caller, resolve_request},
     strategy::{StrategyScope, request_override, routing_context},
@@ -73,15 +74,19 @@ pub struct Candidates {
     pub name: String,
     pub model_group: String,
     pub kind: ResolveKind,
-    /// Every deployment the caller may use (after the team filter).
+    /// Every deployment the caller may use (after the team filter), less the batch-only ones it skips.
     pub all: Vec<Arc<Deployment>>,
     pub healthy: Vec<Arc<Deployment>>,
+    /// The call skips the group's batch-only deployments, decided before a capability filter
+    /// drops any of the group's other deployments.
+    pub skips_batch_only: bool,
     /// The provider-prefixed spelling the name resolved under (`get_pattern`), when the host
     /// was asked for one.
     pub wildcard_request: Option<String>,
     /// The group the host stamped the pick as served for when a pre-routing hook rewrote the name
     /// (a Claude Code subagent's bound router): a fallback lookup key.
     pub served_as: Option<String>,
+    pub pre_call: PreCallFacts,
 }
 
 impl Candidates {
@@ -94,6 +99,15 @@ impl Candidates {
             model: self.failed_model(registry),
             request_ids: Some(self.all.iter().map(|d| d.id.clone()).collect()),
         }
+    }
+
+    /// How many of `all` the request can route to: a call outside the batch and file APIs does
+    /// not count the batch-only deployments it skips.
+    pub(crate) fn routable(&self) -> usize {
+        if self.skips_batch_only {
+            return self.all.iter().filter(|d| !d.serves_only_batches()).count();
+        }
+        self.all.len()
     }
 
     pub(crate) fn failed_model(&self, registry: &Registry) -> String {
@@ -115,6 +129,7 @@ pub(crate) struct SelectInputs {
     pub failed_ids: Vec<String>,
     /// A weighted failover hop's `_excluded_deployment_ids`: never picked.
     pub excluded_ids: Arc<[String]>,
+    pub refused_ids: Vec<String>,
     /// Stop before the plugins, order and skip filters: the group less cooldowns and blocked
     /// deployments, which `_async_get_healthy_deployments` counts when deciding whether to retry.
     pub count_only: bool,
@@ -124,11 +139,13 @@ pub(crate) struct SelectInputs {
     /// A fallback hop: `run_async_fallback` pops the request's `_target_order`, so only the
     /// hop's own order applies.
     pub fallback_hop: bool,
+    pub refuse_uncertain: bool,
 }
 
 /// `simple_shuffle`: weighted by `_router_weights[group]`, else `weight`, else `rpm`, else
 /// `tpm`, each normalized by its maximum, else uniform. A metric is read only when every set
-/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`).
+/// before it weighed nothing, and a non-numeric one fails the pick then (`_metric_weight`). A
+/// negative, infinite or NaN metric weighs nothing.
 pub fn simple_shuffle(
     deployments: &[Arc<Deployment>],
     model_group: &str,
@@ -150,7 +167,15 @@ pub fn simple_shuffle(
     let metric_sets = ["weight", "rpm", "tpm"].into_iter().map(|metric| {
         deployments
             .iter()
-            .map(|d| d.metric_weight(metric))
+            .map(|d| {
+                d.metric_weight(metric).map(|weight| {
+                    if weight.is_finite() {
+                        weight.max(0.0)
+                    } else {
+                        0.0
+                    }
+                })
+            })
             .collect::<Option<Vec<_>>>()
             .ok_or(Error::NonNumericWeight { metric })
     });
@@ -253,6 +278,36 @@ fn without_deployments_that_cannot_batch(
         .collect()
 }
 
+pub(crate) fn skips_batch_only(request: &RouterRequest, pool: &[Arc<Deployment>]) -> bool {
+    !request.batch_create
+        && !request.batch_api
+        && !pinned_to_batch_only(request, pool)
+        && pool.iter().any(|d| !d.serves_only_batches())
+}
+
+fn pinned_to_batch_only(request: &RouterRequest, pool: &[Arc<Deployment>]) -> bool {
+    request
+        .pinned_deployment_id
+        .as_deref()
+        .is_some_and(|pinned| {
+            pool.iter()
+                .any(|d| d.id == pinned && d.serves_only_batches())
+        })
+}
+
+fn without_batch_only_deployments(
+    skips_batch_only: bool,
+    healthy: Vec<Arc<Deployment>>,
+) -> Vec<Arc<Deployment>> {
+    if !skips_batch_only {
+        return healthy;
+    }
+    healthy
+        .into_iter()
+        .filter(|d| !d.serves_only_batches())
+        .collect()
+}
+
 impl<H: RouterHost> Call<'_, H> {
     fn context<'a>(
         &'a self,
@@ -279,7 +334,7 @@ impl<H: RouterHost> Call<'_, H> {
     }
 
     /// The eligible deployments for `name`, in filter-chain order.
-    pub(crate) async fn candidates(
+    pub(crate) async fn select_candidates(
         &self,
         snapshot: &RouterStateSnapshot,
         op: &Op,
@@ -296,7 +351,7 @@ impl<H: RouterHost> Call<'_, H> {
         {
             let ctx = self.context(snapshot, op, request, name, name, StrategyScope::Default);
             self.host
-                .routing_plugin_models(&ctx, request.pre_routes)
+                .run_routing_plugins(&ctx, request.pre_routes)
                 .await?
         } else {
             None
@@ -314,7 +369,7 @@ impl<H: RouterHost> Call<'_, H> {
             Some(model) => {
                 let scope = StrategyScope::Default;
                 let ctx = self.context(snapshot, op, request, model, model, scope);
-                self.host.provider_request(&ctx).await?
+                self.host.infer_provider_request(&ctx).await?
             }
             None => None,
         };
@@ -323,6 +378,7 @@ impl<H: RouterHost> Call<'_, H> {
         let caller = Caller {
             team_id: request.team_id.as_deref(),
             proxy_admin: request.proxy_admin,
+            key_models: &request.key_models,
             allowed_models: &request.allowed_models,
             endpoint,
             requested: inputs.requested.as_deref().unwrap_or(name),
@@ -361,6 +417,12 @@ impl<H: RouterHost> Call<'_, H> {
                 },
             });
         }
+        let skip_batch_only = skips_batch_only(request, &all);
+        let listed =
+            request.pass_through == Some(PassThrough::Listed) && !resolution.kind.is_single();
+        if !resolution.kind.is_single() && !listed {
+            all = without_batch_only_deployments(skip_batch_only, all);
+        }
         // `filter_web_search_deployments` runs before `request_deployments` is read, so every later
         // stage sees the group without the deployments it dropped.
         if request.web_search && !inputs.count_only && !resolution.kind.is_single() {
@@ -395,8 +457,6 @@ impl<H: RouterHost> Call<'_, H> {
                 all = capable;
             }
         }
-        let listed =
-            request.pass_through == Some(PassThrough::Listed) && !resolution.kind.is_single();
         if listed {
             all.retain(|d| uses_pass_through(d));
             if all.is_empty() {
@@ -420,7 +480,7 @@ impl<H: RouterHost> Call<'_, H> {
             Vec::new()
         } else {
             let ids: Vec<String> = all.iter().map(|d| d.id.clone()).collect();
-            self.health().active_cooldowns(&ids).await?
+            self.health().cooling(&ids, !skip_batch_only).await?
         };
         // Health-check filtering runs before the cooldown filter, except for a deployment named
         // by its id and the healthy count a retry decision reads.
@@ -432,8 +492,13 @@ impl<H: RouterHost> Call<'_, H> {
             } else {
                 WhenAllUnhealthy::KeepAll
             };
+            let unpaused: Vec<Arc<Deployment>> = all
+                .iter()
+                .filter(|d| !d.model_info.blocked)
+                .cloned()
+                .collect();
             self.health()
-                .health_check_filter(settings, all.clone(), when_all_unhealthy)
+                .health_check_filter(settings, unpaused, when_all_unhealthy)
                 .await
         };
         let mut healthy: Vec<Arc<Deployment>> = checked
@@ -495,7 +560,14 @@ impl<H: RouterHost> Call<'_, H> {
             ctx.excluded_ids = &inputs.excluded_ids;
             ctx.skipped_ids = &inputs.failed_ids;
             ctx.target_order = inputs.target_order.or(request_order);
-            let filtered = self.host.callback_filters(&ctx, healthy).await?;
+            let filtered = self
+                .host
+                .filter_deployments_by_callbacks(&ctx, healthy)
+                .await
+                .map_err(|failure| Error::Attempt {
+                    failure,
+                    raised_by: RaisedBy::CallbackFilter,
+                })?;
             healthy = filtered.kept;
             filtered.preferred
         } else {
@@ -505,7 +577,8 @@ impl<H: RouterHost> Call<'_, H> {
             let healthy = if resolution.kind.is_single() {
                 healthy
             } else {
-                without_deployments_that_cannot_batch(request, &all, healthy)
+                let healthy = without_deployments_that_cannot_batch(request, &all, healthy);
+                without_batch_only_deployments(skip_batch_only, healthy)
             };
             return Ok(Candidates {
                 name: name.to_owned(),
@@ -513,14 +586,16 @@ impl<H: RouterHost> Call<'_, H> {
                 kind: resolution.kind,
                 all,
                 healthy,
+                skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                pre_call: PreCallFacts::default(),
             });
         }
 
         if listed {
-            if settings.enable_pre_call_checks && !resolution.kind.is_single() {
-                healthy = self
+            let pre_call = if settings.enable_pre_call_checks && !resolution.kind.is_single() {
+                let (filtered, facts) = self
                     .pre_call_checks(
                         snapshot,
                         op,
@@ -531,7 +606,16 @@ impl<H: RouterHost> Call<'_, H> {
                         healthy,
                     )
                     .await?;
-            }
+                healthy = crate::precall::settle(
+                    &resolution.group,
+                    filtered.kept,
+                    &filtered.uncertain,
+                    inputs.refuse_uncertain,
+                )?;
+                facts
+            } else {
+                PreCallFacts::default()
+            };
             // Only a priority group narrows a listed pass-through pick by order.
             let priority = resolution.kind == ResolveKind::RoutingGroup
                 && registry.routing_groups().iter().any(|g| {
@@ -551,8 +635,10 @@ impl<H: RouterHost> Call<'_, H> {
                 kind: resolution.kind,
                 all,
                 healthy,
+                skips_batch_only: skip_batch_only,
                 wildcard_request,
                 served_as: None,
+                pre_call,
             });
         }
 
@@ -571,19 +657,24 @@ impl<H: RouterHost> Call<'_, H> {
                 .await?;
         }
 
-        if settings.enable_pre_call_checks && !resolution.kind.is_single() {
-            healthy = self
-                .pre_call_checks(
-                    snapshot,
-                    op,
-                    request,
-                    &resolution.group,
-                    name,
-                    &all,
-                    healthy,
-                )
-                .await?;
-        }
+        let (uncertain, pre_call) =
+            if settings.enable_pre_call_checks && !resolution.kind.is_single() {
+                let (filtered, facts) = self
+                    .pre_call_checks(
+                        snapshot,
+                        op,
+                        request,
+                        &resolution.group,
+                        name,
+                        &all,
+                        healthy,
+                    )
+                    .await?;
+                healthy = filtered.kept;
+                (filtered.uncertain, facts)
+            } else {
+                (BTreeMap::new(), PreCallFacts::default())
+            };
 
         if request.filter_tags && !healthy.is_empty() {
             let mut ctx = self.context(
@@ -599,7 +690,8 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         if !resolution.kind.is_single() {
-            healthy = crate::routing_plugins::narrow(healthy, plugin_models.as_deref())?;
+            healthy =
+                crate::routing_plugins::narrow(healthy, plugin_models.as_deref(), resolution.kind)?;
         }
 
         // `_without_declared_text_only_deployments`: an image request skips the deployments that
@@ -652,6 +744,13 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
 
+        healthy = crate::precall::settle(
+            &resolution.group,
+            healthy,
+            &uncertain,
+            inputs.refuse_uncertain,
+        )?;
+
         // `deployments_admitting_embedding_batch`: an embedding pick keeps the deployments whose
         // input limit admits the batch; when none does, the host keeps what the pick waits for or
         // the 400 names.
@@ -695,7 +794,9 @@ impl<H: RouterHost> Call<'_, H> {
         }
 
         healthy.retain(|d| {
-            !request.excluded_ids.contains(&d.id) && !inputs.excluded_ids.contains(&d.id)
+            !request.excluded_ids.contains(&d.id)
+                && !inputs.excluded_ids.contains(&d.id)
+                && !inputs.refused_ids.contains(&d.id)
         });
 
         if !inputs.skipped_ids.is_empty() || !request.retry_skipped_ids.is_empty() {
@@ -730,8 +831,10 @@ impl<H: RouterHost> Call<'_, H> {
             kind: resolution.kind,
             all,
             healthy,
+            skips_batch_only: skip_batch_only,
             wildcard_request,
             served_as: None,
+            pre_call,
         })
     }
 
@@ -746,7 +849,7 @@ impl<H: RouterHost> Call<'_, H> {
         name: &str,
         pool: &[Arc<Deployment>],
         healthy: Vec<Arc<Deployment>>,
-    ) -> Result<Vec<Arc<Deployment>>, Error> {
+    ) -> Result<(crate::precall::Filtered, PreCallFacts), Error> {
         let mut ctx = self.context(
             snapshot,
             op,
@@ -756,8 +859,9 @@ impl<H: RouterHost> Call<'_, H> {
             StrategyScope::Default,
         );
         ctx.pool = pool;
-        let facts = self.host.pre_call_facts(&ctx, &healthy).await?;
-        crate::precall::filter(model_group, healthy, pool, &facts)
+        let facts = self.host.find_pre_call_facts(&ctx, &healthy).await?;
+        let filtered = crate::precall::filter(model_group, healthy, pool, &facts)?;
+        Ok((filtered, facts))
     }
 
     /// Pick one of `candidates.healthy` with the group's strategy.
@@ -780,7 +884,7 @@ impl<H: RouterHost> Call<'_, H> {
                 .first()
                 .cloned()
                 .ok_or_else(no_deployment)?;
-            if let Some(strategy) = request_override(request.routing_strategy.as_deref())
+            if let Some(strategy) = request_override(request.routing_strategy.as_ref())
                 && !matches!(
                     strategy,
                     RoutingStrategy::SimpleShuffle | RoutingStrategy::Unset
@@ -811,7 +915,7 @@ impl<H: RouterHost> Call<'_, H> {
         let (strategy, scope) = routing_context(
             &snapshot.registry,
             &snapshot.settings.routing_strategy,
-            request.routing_strategy.as_deref(),
+            request.routing_strategy.as_ref(),
             &candidates.kind,
             &candidates.model_group,
         );
@@ -890,6 +994,22 @@ mod tests {
     }
 
     #[rstest]
+    #[case::negative_weight(json!({"model": "openai/a", "weight": -1}), json!({"model": "openai/b", "weight": 1}))]
+    #[case::negative_rpm(json!({"model": "openai/a", "rpm": -5}), json!({"model": "openai/b", "rpm": 1}))]
+    #[case::negative_tpm(json!({"model": "openai/a", "tpm": -5}), json!({"model": "openai/b", "tpm": 1}))]
+    fn shuffle_never_picks_a_negative_metric_over_a_positive_one(
+        #[case] negative: serde_json::Value,
+        #[case] positive: serde_json::Value,
+        #[values(0.0, 0.5, 0.99)] draw: f64,
+    ) {
+        let deployments = [deployment("a", negative), deployment("b", positive)];
+        let picked = simple_shuffle(&deployments, "g", None, &Fixed(draw))
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.id, "b");
+    }
+
+    #[rstest]
     fn shuffle_prefers_request_weights() {
         let deployments = [
             deployment("a", json!({"model": "openai/a", "weight": 100})),
@@ -900,5 +1020,80 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(picked.id, "b");
+    }
+
+    fn declared(id: &str, params: serde_json::Value, mode: &str) -> Arc<Deployment> {
+        let spec: DeploymentSpec = serde_json::from_value(json!({
+            "model_name": "g", "litellm_params": params, "model_info": {"id": id, "mode": mode},
+        }))
+        .unwrap();
+        Arc::new(Deployment::from_spec(spec).unwrap())
+    }
+
+    fn chat() -> Arc<Deployment> {
+        declared("chat", json!({"model": "azure/chat"}), "chat")
+    }
+
+    fn azure_batch(id: &str) -> Arc<Deployment> {
+        declared(id, json!({"model": "azure/batch"}), "batch")
+    }
+
+    fn ids(deployments: &[Arc<Deployment>]) -> Vec<&str> {
+        deployments.iter().map(|d| d.id.as_str()).collect()
+    }
+
+    #[rstest]
+    #[case::an_azure_model(json!({"model": "azure/batch"}), vec!["chat"])]
+    #[case::an_azure_ai_model(json!({"model": "azure_ai/batch"}), vec!["chat"])]
+    #[case::azure_named_by_custom_llm_provider(
+        json!({"model": "batch", "custom_llm_provider": "azure"}),
+        vec!["chat"]
+    )]
+    #[case::another_provider_serves_more_than_batches(json!({"model": "openai/batch"}), vec!["chat", "batch"])]
+    fn a_call_outside_the_batch_api_skips_azure_batch_only_deployments(
+        #[case] batch_params: serde_json::Value,
+        #[case] expected: Vec<&str>,
+    ) {
+        let pool = vec![chat(), declared("batch", batch_params, "batch")];
+        let kept = without_batch_only_deployments(
+            skips_batch_only(&RouterRequest::default(), &pool),
+            pool.clone(),
+        );
+        assert_eq!(ids(&kept), expected);
+    }
+
+    #[rstest]
+    #[case::a_batch_create(
+        RouterRequest { batch_create: true, ..RouterRequest::default() },
+        vec![chat(), azure_batch("batch")],
+        vec![chat(), azure_batch("batch")],
+        vec!["chat", "batch"]
+    )]
+    #[case::a_batch_or_file_call(
+        RouterRequest { batch_api: true, ..RouterRequest::default() },
+        vec![chat(), azure_batch("batch")],
+        vec![chat(), azure_batch("batch")],
+        vec!["chat", "batch"]
+    )]
+    #[case::a_group_with_only_batch_deployments(
+        RouterRequest::default(),
+        vec![azure_batch("b1"), azure_batch("b2")],
+        vec![azure_batch("b1"), azure_batch("b2")],
+        vec!["b1", "b2"]
+    )]
+    #[case::a_cooling_chat_deployment_leaves_nothing(
+        RouterRequest::default(),
+        vec![chat(), azure_batch("batch")],
+        vec![azure_batch("batch")],
+        vec![]
+    )]
+    fn batch_only_deployments_stay_for_batch_calls_and_batch_only_groups(
+        #[case] request: RouterRequest,
+        #[case] all: Vec<Arc<Deployment>>,
+        #[case] healthy: Vec<Arc<Deployment>>,
+        #[case] expected: Vec<&str>,
+    ) {
+        let kept = without_batch_only_deployments(skips_batch_only(&request, &all), healthy);
+        assert_eq!(ids(&kept), expected);
     }
 }

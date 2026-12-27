@@ -3,7 +3,7 @@ use std::sync::Arc;
 use litellm_repositories::AgentIdentityRepository;
 use pyo3::prelude::*;
 
-use crate::db::{NativeDatabase, map_error};
+use crate::db::{RustDatabase, map_error};
 
 /// The agent identity repository.
 #[pyclass(frozen)]
@@ -12,7 +12,7 @@ pub(crate) struct RustAgentIdentityRepository(Arc<AgentIdentityRepository>);
 #[pymethods]
 impl RustAgentIdentityRepository {
     #[new]
-    fn new(database: &NativeDatabase) -> PyResult<Self> {
+    fn new(database: &RustDatabase) -> PyResult<Self> {
         Ok(Self(Arc::new(AgentIdentityRepository::new(
             database.repository_database()?,
         ))))

@@ -4,14 +4,18 @@ Unit tests for Perplexity embedding transformation logic.
 
 import base64
 import datetime
+import json
 import struct
+from typing import Final
 from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from pydantic import ValidationError
 
+import litellm
 from litellm.litellm_core_utils.litellm_logging import Logging
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.perplexity.embedding.transformation import (
     PerplexityEmbeddingConfig,
     PerplexityEmbeddingError,
@@ -437,3 +441,86 @@ def test_perplexity_embedding_bills_the_cost_perplexity_reports_over_the_text_to
     )
 
     assert billed == pytest.approx(reported_cost)
+
+
+def test_perplexity_embedding_float_encoding_format_is_served_from_the_provider_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PERPLEXITYAI_API_KEY", "test-key")
+
+    def perplexity_api(request: httpx.Request) -> httpx.Response:
+        assert json.loads(request.content) == {"model": "pplx-embed-v1-0.6b", "input": ["hi"]}
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "pplx-embed-v1-0.6b",
+                "data": [{"object": "embedding", "index": 0, "embedding": base64.b64encode(b"\x7f\x00").decode()}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+
+    response: Final = litellm.embedding(
+        model="perplexity/pplx-embed-v1-0.6b",
+        input=["hi"],
+        encoding_format="float",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(perplexity_api))),
+    )
+
+    assert response.data[0]["embedding"] == [1.0, 0.0]
+
+
+def _perplexity_returning(embedding: str) -> httpx.MockTransport:
+    return httpx.MockTransport(
+        lambda request: httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "model": "pplx-embed-v1-0.6b",
+                "data": [{"object": "embedding", "index": 0, "embedding": embedding}],
+                "usage": {"prompt_tokens": 1, "total_tokens": 1},
+            },
+        )
+    )
+
+
+async def _embed(sync_mode: bool, upstream_embedding: str, **params: str) -> EmbeddingResponse:
+    transport: Final = _perplexity_returning(upstream_embedding)
+    if sync_mode:
+        return litellm.embedding(
+            model="perplexity/pplx-embed-v1-0.6b",
+            input=["hi"],
+            api_key="unused",
+            client=HTTPHandler(client=httpx.Client(transport=transport)),
+            **params,
+        )
+    return await litellm.aembedding(
+        model="perplexity/pplx-embed-v1-0.6b",
+        input=["hi"],
+        api_key="unused",
+        client=AsyncHTTPHandler(transport=transport),
+        **params,
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_perplexity_base64_binary_embedding_is_returned_packed_instead_of_decoded_as_int8(
+    sync_mode: bool,
+) -> None:
+    packed: Final = base64.b64encode(bytes([0b10110000, 0b00001111])).decode()
+
+    response: Final = await _embed(sync_mode, packed, encoding_format="base64_binary")
+
+    assert response.data[0]["embedding"] == packed
+
+
+@pytest.mark.parametrize("params", [{}, {"encoding_format": "base64_int8"}])
+@pytest.mark.parametrize("sync_mode", [True, False])
+async def test_perplexity_base64_int8_embedding_is_still_decoded_to_floats(
+    sync_mode: bool, params: dict[str, str]
+) -> None:
+    encoded: Final = base64.b64encode(struct.pack("3b", 127, 0, -127)).decode()
+
+    response: Final = await _embed(sync_mode, encoded, **params)
+
+    assert response.data[0]["embedding"] == [1.0, 0.0, -1.0]

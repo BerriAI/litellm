@@ -1,7 +1,8 @@
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
-import { renderWithProviders, screen, testQueryClient, waitFor } from "@/../tests/test-utils";
+import { type AutoRouterDeployment, autoRouterListKey, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { act, renderWithProviders, screen, testQueryClient, waitFor, within } from "@/../tests/test-utils";
 
 import { AutoRoutersPanel } from "./AutoRoutersPanel";
 
@@ -36,10 +37,12 @@ vi.mock("@/components/edit_auto_router/edit_auto_router_modal", () => ({
   ),
 }));
 
+const createResult = vi.hoisted(() => ({ created: null as AutoRouterDeployment | null }));
+
 vi.mock("@/components/add_model/add_auto_router_tab", () => ({
   __esModule: true,
-  default: ({ handleOk }: { handleOk: () => void }) => (
-    <button type="button" onClick={handleOk}>
+  default: ({ handleOk }: { handleOk: (created: AutoRouterDeployment | null) => void }) => (
+    <button type="button" onClick={() => handleOk(createResult.created)}>
       Submit auto router
     </button>
   ),
@@ -95,7 +98,16 @@ const DEPLOYMENTS = [
   },
 ];
 
-const pageOf = (data: typeof DEPLOYMENTS) => ({
+const CREATED_ROUTER = {
+  model_name: "new-heuristic-router",
+  litellm_params: {
+    model: "auto_router/complexity_router",
+    complexity_router_config: { tiers: {}, classifier_type: "heuristic" },
+  },
+  model_info: { id: "auto-new", db_model: true, created_at: "2026-08-01T00:00:00.000000+00:00" },
+};
+
+const pageOf = <T,>(data: T[]) => ({
   data,
   total_count: data.length,
   current_page: 1,
@@ -154,6 +166,7 @@ describe("AutoRoutersPanel", () => {
     modelInfoCall.mockReset();
     modelDeleteCall.mockClear();
     openModel.mockClear();
+    createResult.created = CREATED_ROUTER;
     mockDeploymentsPage();
   });
 
@@ -184,8 +197,9 @@ describe("AutoRoutersPanel", () => {
     expect(openModel).toHaveBeenCalledWith("auto-2");
   });
 
-  it("opens the create form in a dialog and refetches the list after a create", async () => {
+  it("opens the create form in a dialog and refetches the list after a create the server gave no id for", async () => {
     const user = userEvent.setup();
+    createResult.created = null;
     renderPanel();
 
     await screen.findByText("tri-tier-router");
@@ -312,5 +326,138 @@ describe("AutoRoutersPanel", () => {
     // Page one holds the ten newest, so the two oldest are the ones pushed off it.
     expect(screen.queryByRole("button", { name: "router-01-oldest" })).not.toBeInTheDocument();
     expect(routerNamesInOrder()[0]).toBe("router-12-newest");
+  });
+
+  describe("after a confirmed create", () => {
+    const listKey = autoRouterListKey("user-1", "Admin");
+
+    const createRouter = async (user: ReturnType<typeof userEvent.setup>) => {
+      await user.click(screen.getByRole("button", { name: "Add Auto Router" }));
+      await user.click(await screen.findByRole("button", { name: "Submit auto router" }));
+    };
+
+    const refetchList = () => act(() => testQueryClient.invalidateQueries({ queryKey: listKey }));
+
+    it("shows the new router at once without requesting the list again", async () => {
+      const user = userEvent.setup();
+      renderPanel();
+      await screen.findByText("tri-tier-router");
+      const callsBeforeCreate = modelInfoCall.mock.calls.length;
+
+      await createRouter(user);
+
+      expect(await screen.findByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
+      expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(0);
+      expect(modelInfoCall).toHaveBeenCalledTimes(callsBeforeCreate);
+    });
+
+    it("keeps the new router when a list request started before the create answers late", async () => {
+      const user = userEvent.setup();
+      renderPanel();
+      await screen.findByText("tri-tier-router");
+      const lateRead = Promise.withResolvers<ReturnType<typeof pageOf>>();
+      modelInfoCall.mockReturnValueOnce(lateRead.promise);
+      try {
+        act(() => void testQueryClient.invalidateQueries({ queryKey: listKey }));
+        await waitFor(() => expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(1));
+
+        await createRouter(user);
+        await screen.findByRole("button", { name: "new-heuristic-router" });
+        expect(testQueryClient.isFetching({ queryKey: listKey })).toBe(0);
+        await act(async () => lateRead.resolve(pageOf(DEPLOYMENTS)));
+
+        expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
+        expect(testQueryClient.getQueryState(listKey)?.fetchStatus).toBe("idle");
+      } finally {
+        lateRead.resolve(pageOf(DEPLOYMENTS));
+        await act(() => lateRead.promise);
+      }
+    });
+
+    it("shows the server's copy, once, when a later read lists the router", async () => {
+      const user = userEvent.setup();
+      renderPanel();
+      await screen.findByText("tri-tier-router");
+      await createRouter(user);
+      await screen.findByRole("button", { name: "new-heuristic-router" });
+
+      const serverCopy = {
+        ...CREATED_ROUTER,
+        litellm_params: {
+          ...CREATED_ROUTER.litellm_params,
+          complexity_router_config: { tiers: {}, classifier_type: "llm" },
+        },
+      };
+      modelInfoCall.mockResolvedValue(pageOf([...DEPLOYMENTS, serverCopy]));
+      await refetchList();
+
+      const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
+      await waitFor(() => expect(within(newRouterRow()).getByText("LLM Classifier")).toBeInTheDocument());
+      expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
+    });
+
+    it("drops the new router when a later read does not list it", async () => {
+      const user = userEvent.setup();
+      renderPanel();
+      await screen.findByText("tri-tier-router");
+      await createRouter(user);
+      await screen.findByRole("button", { name: "new-heuristic-router" });
+
+      await refetchList();
+
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "new-heuristic-router" })).not.toBeInTheDocument(),
+      );
+      expect(screen.getByRole("button", { name: "tri-tier-router" })).toBeInTheDocument();
+    });
+
+    it("does not add a second row when the list already holds the created router", async () => {
+      const user = userEvent.setup();
+      const listedCopy = {
+        ...CREATED_ROUTER,
+        litellm_params: {
+          ...CREATED_ROUTER.litellm_params,
+          complexity_router_config: { tiers: {}, classifier_type: "llm" },
+        },
+      };
+      modelInfoCall.mockResolvedValue(pageOf([...DEPLOYMENTS, listedCopy]));
+      renderPanel();
+      await screen.findByRole("button", { name: "new-heuristic-router" });
+
+      await createRouter(user);
+
+      const newRouterRow = () => screen.getByRole("row", { name: /new-heuristic-router/ });
+      await waitFor(() => expect(within(newRouterRow()).getByText("Heuristic")).toBeInTheDocument());
+      expect(screen.getAllByRole("button", { name: "new-heuristic-router" })).toHaveLength(1);
+    });
+
+    it("still refreshes the other model lists", async () => {
+      const DeployedModels = () => {
+        const { data } = useModelsInfo();
+        return <span>deployed models: {data?.total_count ?? "loading"}</span>;
+      };
+      const user = userEvent.setup();
+      renderWithProviders(
+        <>
+          <AutoRoutersPanel
+            accessToken="token"
+            userRole="Admin"
+            userID="u-admin"
+            isViewOnly={false}
+            teams={null}
+            createScope="unscoped-ok"
+          />
+          <DeployedModels />
+        </>,
+      );
+      await screen.findByText(`deployed models: ${DEPLOYMENTS.length}`);
+      await screen.findByText("tri-tier-router");
+      modelInfoCall.mockResolvedValue(pageOf(DEPLOYMENTS.slice(1)));
+
+      await createRouter(user);
+
+      expect(await screen.findByText(`deployed models: ${DEPLOYMENTS.length - 1}`)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "new-heuristic-router" })).toBeInTheDocument();
+    });
   });
 });

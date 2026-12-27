@@ -2,10 +2,13 @@ import React, { useState } from "react";
 import type { TFunction } from "i18next";
 import { Trans, useTranslation } from "react-i18next";
 import { z } from "zod";
-import { SortingState } from "@tanstack/react-table";
 import { Inbox, Plus, X } from "lucide-react";
 import { useMCPToolsets } from "@/app/(dashboard)/hooks/mcpServers/useMCPToolsets";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
+import { useToolsetAddableServers } from "@/app/(dashboard)/hooks/mcpServers/useToolsetAddableServers";
+import { useMyPermissions } from "@/app/(dashboard)/hooks/roles/useMyPermissions";
+import { mcpPageAccess } from "./mcpAccess";
 import { useQueryClient } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer/debouncer";
 import {
@@ -13,7 +16,7 @@ import {
   type MCPServerToolEntry,
   type MCPServerToolsState,
 } from "@/app/(dashboard)/hooks/mcpServers/useMCPServerTools";
-import { DataTable } from "@/components/shared/DataTable";
+import { DataTable, useUrlTableState, type UrlTableStateOptions } from "@/components/shared/DataTable";
 import { createMCPToolset, updateMCPToolset, deleteMCPToolset, getGatewayBaseUrl } from "@/components/networking";
 import { MCPServer, MCPToolset, MCPToolsetTool } from "@/components/mcp_tools/types";
 import { FieldGroup } from "@/components/ui/field";
@@ -25,18 +28,29 @@ import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "
 import { UiLoadingSpinner } from "@/components/ui/ui-loading-spinner";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { toast } from "@/lib/toast";
+import { hasPermission } from "@/utils/permissions";
 import { displayToolName, getMCPToolsetTableColumns } from "./MCPToolsetTableColumns";
 import {
   deselectTools,
   filterServerTools,
   isToolSelected,
   matchesServerName,
+  pickableServers,
+  pickableTools,
   selectTools,
   selectionState,
   toggleTool,
   type SelectionState,
 } from "./toolsetSelection";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+
+const TOOLSET_TABLE_STATE: UrlTableStateOptions<never> = {
+  sortFields: ["toolset_name", "created_at"],
+  defaultSort: { id: "created_at", desc: true },
+  defaultPageSize: 25,
+  filterColumns: [],
+  keyPrefix: "toolset_",
+};
 
 interface MCPToolsetsTabProps {
   accessToken: string | null;
@@ -56,6 +70,8 @@ const SEARCH_DEBOUNCE_WAIT_MS = 300;
 const IDLE_SERVER_TOOLS: MCPServerToolsState = { tools: [], status: "idle" };
 
 const NO_SERVERS: ReadonlySet<string> = new Set();
+
+const NO_TOOLS: readonly MCPToolsetTool[] = [];
 
 // The modal stays mounted while closed, so fetch only while it is open; otherwise a finished
 // search keeps every server's query live and refetches all of them in the background.
@@ -98,11 +114,12 @@ const buildServerViews = (
   servers: readonly MCPServer[],
   toolsByServer: ReadonlyMap<string, MCPServerToolsState>,
   search: string,
+  pickable: (serverId: string, tools: readonly MCPServerToolEntry[]) => readonly MCPServerToolEntry[],
 ): ServerView[] =>
   servers.flatMap((server) => {
     const state = toolsByServer.get(server.server_id) ?? IDLE_SERVER_TOOLS;
     const names = [server.alias ?? "", server.server_name ?? ""];
-    const visibleTools = filterServerTools(search, names, state.tools);
+    const visibleTools = filterServerTools(search, names, pickable(server.server_id, state.tools));
     if (isHiddenBySearch(search, names, state, visibleTools)) return [];
     return [{ server, serverName: server.alias || server.server_name || server.server_id, state, visibleTools }];
   });
@@ -254,6 +271,7 @@ interface CreateToolsetModalProps {
   onClose: () => void;
   onSave: (name: string, description: string | undefined, tools: MCPToolsetTool[]) => Promise<void>;
   initialToolset?: MCPToolset;
+  limitedToRoleServers: boolean;
 }
 
 const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
@@ -261,7 +279,25 @@ const toolsetFormDefaults = (toolset?: MCPToolset): ToolsetFormValues => ({
   description: toolset?.description || "",
 });
 
-function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToolsetModalProps) {
+const savedToolsOf = (toolset?: MCPToolset): readonly MCPToolsetTool[] => toolset?.tools ?? NO_TOOLS;
+
+function PickerNote({ loading, noServers }: { loading: boolean; noServers: boolean }) {
+  const { t } = useTranslation();
+  if (loading) {
+    return (
+      <div className="flex justify-center py-3">
+        <UiLoadingSpinner className="size-4" />
+      </div>
+    );
+  }
+  return (
+    <p className="text-muted-foreground text-sm">
+      {noServers ? t("mcpServers.toolsetsTab.modal.noServers") : t("mcpServers.toolsetsTab.modal.noSearchMatches")}
+    </p>
+  );
+}
+
+function CreateToolsetModal({ open, onClose, onSave, initialToolset, limitedToRoleServers }: CreateToolsetModalProps) {
   const { t } = useTranslation();
   const toolsetSchema = React.useMemo(() => buildToolsetSchema(t), [t]);
   const form = useZodForm(toolsetSchema, { defaultValues: toolsetFormDefaults(initialToolset) });
@@ -270,17 +306,29 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
   const [search, setSearch] = useState("");
   const [debouncedSearch] = useDebouncedValue(search, { wait: SEARCH_DEBOUNCE_WAIT_MS });
   const [expandedServerIds, setExpandedServerIds] = useState<ReadonlySet<string>>(() => new Set());
-  const { data: mcpServers = [], isSuccess: serversLoaded } = useMCPServers();
+  const { data: listedServers = [], isSuccess: serversLoaded } = useMCPServers();
+  const listedServerIds = React.useMemo(() => listedServers.map((s) => s.server_id), [listedServers]);
+  const { serverIds: addableServerIds, loading: addableServersLoading } = useToolsetAddableServers(
+    limitedToRoleServers,
+    open,
+    listedServerIds,
+  );
+  const savedTools = savedToolsOf(initialToolset);
+  const mcpServers = React.useMemo(
+    () => pickableServers(listedServers, addableServerIds, savedTools),
+    [listedServers, addableServerIds, savedTools],
+  );
   const serverIds = React.useMemo(() => mcpServers.map((s) => s.server_id), [mcpServers]);
   const searching = search.trim() !== "" && debouncedSearch.trim() !== "";
   const fetchServerIds = React.useMemo(
     () => serversToFetch(open, searching, serverIds, expandedServerIds),
     [open, searching, serverIds, expandedServerIds],
   );
-  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds);
+  const { permissions } = useMyPermissions();
+  const toolsByServer = useMCPServerTools(serverIds, fetchServerIds, hasPermission(permissions, "mcp.server.read"));
   const serverPrefixById = React.useMemo(
-    () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
-    [mcpServers],
+    () => new Map(listedServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
+    [listedServers],
   );
 
   React.useEffect(() => {
@@ -325,7 +373,9 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
   };
 
   const searchActive = search.trim() !== "";
-  const serverViews = buildServerViews(mcpServers, toolsByServer, search);
+  const serverViews = buildServerViews(mcpServers, toolsByServer, search, (serverId, tools) =>
+    pickableTools(serverId, tools, addableServerIds, savedTools),
+  );
   const { matchingTools, pendingServerCount } = searchActive
     ? summarizeSearch(serverViews)
     : { matchingTools: [], pendingServerCount: 0 };
@@ -417,12 +467,8 @@ function CreateToolsetModal({ open, onClose, onSave, initialToolset }: CreateToo
               </div>
             )}
             <div className="space-y-2 overflow-y-auto" style={{ maxHeight: 300 }}>
-              {serverViews.length === 0 ? (
-                <p className="text-muted-foreground text-sm">
-                  {mcpServers.length === 0
-                    ? t("mcpServers.toolsetsTab.modal.noServers")
-                    : t("mcpServers.toolsetsTab.modal.noSearchMatches")}
-                </p>
+              {addableServersLoading || serverViews.length === 0 ? (
+                <PickerNote loading={addableServersLoading} noServers={mcpServers.length === 0} />
               ) : (
                 serverViews.map(({ server, serverName, state, visibleTools }) => (
                   <ServerToolGroup
@@ -581,6 +627,7 @@ function ToolsetUsageGuide() {
 
 export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const { data: toolsets = [], isLoading } = useMCPToolsets();
   const { data: mcpServers = [] } = useMCPServers();
@@ -589,7 +636,10 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleteId, setDeleteId] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const isAdmin = userRole === "Admin" || userRole === "proxy_admin";
+  const { permissions } = useMyPermissions();
+  const { canWriteToolsets, isFullAdmin } = mcpPageAccess(userRole, permissions);
+  const canWrite = !controlPlane && canWriteToolsets;
+  const limitedToRoleServers = !controlPlane && !isFullAdmin;
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;
@@ -623,17 +673,17 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
     () => new Map(mcpServers.map((s) => [s.server_id, s.alias || s.server_name || s.server_id])),
     [mcpServers],
   );
-  const [sorting, setSorting] = useState<SortingState>([]);
+  const { sorting, onSortingChange, pagination, onPaginationChange } = useUrlTableState(TOOLSET_TABLE_STATE);
   const columns = React.useMemo(() => {
     const deps = {
-      isAdmin,
+      isAdmin: canWrite,
       serverPrefixById,
       onEditClick: setEditToolset,
       onDeleteClick: setDeleteId,
       t,
     };
     return getMCPToolsetTableColumns(deps);
-  }, [isAdmin, serverPrefixById, t]);
+  }, [canWrite, serverPrefixById, t]);
 
   return (
     <div className="mt-4">
@@ -642,7 +692,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           <h3 className="text-lg font-medium text-foreground">{t("mcpServers.toolsetsTab.header.title")}</h3>
           <p className="text-muted-foreground text-sm">{t("mcpServers.toolsetsTab.header.description")}</p>
         </div>
-        {isAdmin && (
+        {canWrite && (
           <Button onClick={() => setCreateOpen(true)}>
             <Plus />
             {t("mcpServers.toolsetsTab.header.newToolset")}
@@ -659,14 +709,21 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
         getRowId={(toolset, index) => toolset.toolset_id || String(index)}
         sortingMode="client"
         sorting={sorting}
-        onSortingChange={setSorting}
+        onSortingChange={onSortingChange}
+        pagination={pagination}
+        onPaginationChange={onPaginationChange}
         isLoading={isLoading}
         loadingMessage={t("mcpServers.toolsetsTab.loading")}
         noDataMessage={<ToolsetsEmptyState />}
         size="compact"
       />
 
-      <CreateToolsetModal open={createOpen} onClose={() => setCreateOpen(false)} onSave={handleCreate} />
+      <CreateToolsetModal
+        open={createOpen}
+        onClose={() => setCreateOpen(false)}
+        onSave={handleCreate}
+        limitedToRoleServers={limitedToRoleServers}
+      />
 
       {editToolset && (
         <CreateToolsetModal
@@ -674,6 +731,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           onClose={() => setEditToolset(null)}
           onSave={handleUpdate}
           initialToolset={editToolset}
+          limitedToRoleServers={limitedToRoleServers}
         />
       )}
 

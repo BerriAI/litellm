@@ -39,10 +39,11 @@ import React, { useCallback, useMemo, useState } from "react";
 import type { ParseKeys } from "i18next";
 import { useTranslation } from "react-i18next";
 import { canModifyKey } from "@/utils/keyPermissions";
-import { isProxyAdminRole } from "@/utils/roles";
+import { hasProxyWideSpendView, isProxyAdminRole } from "@/utils/roles";
 
 import { KeyResponse, Team } from "../key_team_helpers/key_list";
 import KeyInfoView from "../templates/key_info_view";
+import { KeyDetailSkeleton } from "../templates/key_detail/KeyDetailSkeleton";
 import { getKeyTableColumns, KEY_TABLE_HIDDEN_COLUMNS, KEY_TABLE_SORT_FIELDS } from "./keyTableColumns";
 import { VirtualKeysBulkActions } from "./VirtualKeysBulkActions";
 
@@ -200,13 +201,9 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
       allTeams,
       organizations,
       teamMemberBudgets,
-      onSelectKey: (key: KeyResponse) => {
-        resetDetailState();
-        void setSelectedKeyId(key.token);
-      },
       applyUserBudgetToTeamKeys,
     }),
-    [allTeams, organizations, teamMemberBudgets, setSelectedKeyId, applyUserBudgetToTeamKeys, resetDetailState],
+    [allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys],
   );
   const isReadOnly = isViewOnly || !isAuthorized || isAuthLoading;
   const bulkSelectionAllowed = Boolean(accessToken && userId) && !isReadOnly && keyListOptions.status !== "deleted";
@@ -305,7 +302,17 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
 
   if (selectedKeyId) {
     if (!selectedKey && !selectedKeyLoadFailed) {
-      return <div className="p-4 text-sm text-muted-foreground">{t("apiKeys.virtualKeysTable.loadingKey")}</div>;
+      return (
+        <KeyDetailSkeleton
+          keyId={selectedKeyId}
+          backButtonText={t("keyDetail.keyInfoView.backToKeys")}
+          onBack={() => {
+            resetDetailState();
+            void setSelectedKeyId(null);
+          }}
+          showAutoRouter={hasProxyWideSpendView(userRole)}
+        />
+      );
     }
     return (
       <div className="w-full h-full overflow-hidden">
@@ -338,6 +345,13 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
         data={keyList}
         columns={columns}
         getRowId={(row) => row.token}
+        onRowClick={(key) => {
+          resetDetailState();
+          void setSelectedKeyId(key.token);
+        }}
+        getRowLabel={(key) =>
+          t("apiKeys.virtualKeysTable.openKeyRowLabel", { name: key.key_alias || key.key_name || key.token })
+        }
         enableRowSelection={isRowSelectable}
         rowSelection={rowSelection}
         onRowSelectionChange={onRowSelectionChange}

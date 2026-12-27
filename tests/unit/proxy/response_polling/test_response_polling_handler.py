@@ -17,21 +17,39 @@ following the OpenAI Response API format.
 import asyncio
 import json
 import logging
+import socket
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Dict, Final, NoReturn, Optional
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from fakeredis import FakeServer
+from fakeredis.aioredis import FakeRedis
 from fastapi import HTTPException, Request
 from pydantic import ValidationError
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoPermissionError, ResponseError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.base_cache import BaseCache
+from litellm.caching.redis_cache import RedisCache
+from litellm.constants import REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD
+from litellm.exceptions import MalformedRequestFieldError, RateLimitError
 from litellm.proxy.response_polling.polling_handler import ResponsePollingHandler
+from litellm.responses.litellm_completion_transformation.missing_role import missing_message_role
+from litellm.responses.litellm_completion_transformation.transformation import (
+    _redacted_history_error,
+    previous_response_not_found,
+)
 
 from tests.unit.proxy.router_entry_point_stubs import route_entry_points_to_stubs
+
+
+def _unused_local_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 class _RedisStandIn(BaseCache):
@@ -62,6 +80,9 @@ class _RedisStandIn(BaseCache):
 
     async def async_getrange(self, key: str, start: int, end: int) -> str:
         return self.stored.get(key, "")[start : end + 1]
+
+    async def async_getrange_without_tripping_breaker(self, key: str, start: int, end: int) -> str:
+        return await self.async_getrange(key, start, end)
 
     async def async_set_existing_returning_previous(self, key: str, value: str, ttl: Optional[int]) -> Optional[str]:
         previous: Final = self.stored.get(key)
@@ -667,6 +688,31 @@ class TestResponsePollingHandler:
         assert await handler.is_cancelled_or_gone("litellm_poll_never_created") is True
 
     @pytest.mark.asyncio
+    async def test_cancel_checks_through_a_redis_outage_do_not_block_the_next_state_write(self) -> None:
+        server: Final = FakeServer()
+        cache: Final = await asyncio.to_thread(RedisCache, host="127.0.0.1", port=_unused_local_port())
+        handler: Final = ResponsePollingHandler(redis_cache=cache)
+        cache_key: Final = handler.get_cache_key("litellm_poll_test")
+
+        with patch.object(cache, "init_async_client", return_value=FakeRedis(server=server)):
+            await cache.async_set_cache(
+                cache_key, json.dumps({"status": "in_progress", "id": "litellm_poll_test", "output": []})
+            )
+            server.connected = False
+            for _ in range(REDIS_CIRCUIT_BREAKER_FAILURE_THRESHOLD + 1):
+                with pytest.raises(RedisConnectionError):
+                    await handler.is_cancelled_or_gone("litellm_poll_test")
+            server.connected = True
+
+            await handler.update_state(polling_id="litellm_poll_test", status="completed", output=[{"id": "item_1"}])
+
+            assert await handler.get_state("litellm_poll_test") == {
+                "status": "completed",
+                "id": "litellm_poll_test",
+                "output": [{"id": "item_1"}],
+            }
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("redis_type", (_RedisStandIn, _ScriptRefusingRedisStandIn))
     async def test_a_cancel_sticks_whether_or_not_redis_runs_scripts(self, redis_type: type[_RedisStandIn]) -> None:
         redis_cache: Final = redis_type.holding(
@@ -865,51 +911,6 @@ class TestResponsePollingHandler:
         assert cache.ttls == {key: cache.default_ttl}
 
 
-class TestStreamingEventProcessing:
-    """
-    Test cases for streaming event processing logic.
-
-    These tests verify the expected behavior when processing different
-    OpenAI streaming event types.
-    """
-
-    def test_accumulated_text_structure(self):
-        """Test the structure used for accumulating text deltas"""
-        accumulated_text = {}
-
-        # Simulate accumulating deltas for (item_id, content_index)
-        key = ("item_123", 0)
-        accumulated_text[key] = ""
-        accumulated_text[key] += "Hello "
-        accumulated_text[key] += "World"
-
-        assert accumulated_text[key] == "Hello World"
-        assert ("item_123", 0) in accumulated_text
-        assert ("item_123", 1) not in accumulated_text
-
-    def test_output_items_tracking_structure(self):
-        """Test the structure used for tracking output items by ID"""
-        output_items = {}
-
-        # Simulate adding output items
-        item1 = {"id": "item_1", "type": "message", "content": []}
-        item2 = {"id": "item_2", "type": "function_call", "name": "get_weather"}
-
-        output_items[item1["id"]] = item1
-        output_items[item2["id"]] = item2
-
-        assert len(output_items) == 2
-        assert output_items["item_1"]["type"] == "message"
-        assert output_items["item_2"]["type"] == "function_call"
-
-    def test_150ms_batch_interval_constant(self):
-        """Test that the batch interval is 150ms"""
-        UPDATE_INTERVAL = 0.150  # 150ms
-
-        assert UPDATE_INTERVAL == 0.150
-        assert UPDATE_INTERVAL * 1000 == 150  # 150 milliseconds
-
-
 @pytest.mark.xdist_group("heavy_imports")
 class TestBackgroundStreamingModule:
     """Test cases for background_streaming module imports and structure"""
@@ -941,213 +942,6 @@ class TestBackgroundStreamingModule:
         )
 
         assert inspect.iscoroutinefunction(background_streaming_task)
-
-
-class TestProviderResolutionForPolling:
-    """
-    Test cases for provider resolution logic used to determine
-    if polling_via_cache should be enabled for a given model.
-
-    This tests the logic in endpoints.py that resolves model names
-    to their providers using the router's deployment configuration.
-    """
-
-    def test_provider_from_model_string_with_slash(self):
-        """Test extracting provider from 'provider/model' format"""
-        model = "openai/gpt-4o"
-
-        # Direct extraction when model has slash
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider == "openai"
-
-    def test_provider_from_model_string_without_slash(self):
-        """Test that model without slash doesn't extract provider directly"""
-        model = "gpt-5"
-
-        # No slash means we can't extract provider directly
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider is None
-
-    def test_provider_resolution_from_router_single_deployment(self):
-        """Test resolving provider from router with single deployment"""
-        # Simulate router's model_name_to_deployment_indices
-        model_name_to_deployment_indices = {
-            "gpt-5": [0],  # Single deployment at index 0
-        }
-        model_list = [
-            {
-                "model_name": "gpt-5",
-                "litellm_params": {
-                    "model": "openai/gpt-5",
-                    "api_key": "sk-test",
-                },
-            }
-        ]
-
-        model = "gpt-5"
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        # Simulate the resolution logic
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is True
-
-    def test_provider_resolution_from_router_multiple_deployments_match(self):
-        """Test resolving provider when multiple deployments exist and one matches"""
-        model_name_to_deployment_indices = {
-            "gpt-4o": [0, 1],  # Two deployments
-        }
-        model_list = [
-            {
-                "model_name": "gpt-4o",
-                "litellm_params": {
-                    "model": "openai/gpt-4o",
-                },
-            },
-            {
-                "model_name": "gpt-4o",
-                "litellm_params": {
-                    "model": "azure/gpt-4o-deployment",
-                },
-            },
-        ]
-
-        model = "gpt-4o"
-        polling_via_cache_enabled = ["openai"]  # Only openai in list
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        # Should be True because first deployment is openai
-        assert should_use_polling is True
-
-    def test_provider_resolution_from_router_no_match(self):
-        """Test that polling is disabled when no deployment provider matches"""
-        model_name_to_deployment_indices = {
-            "claude-3": [0],
-        }
-        model_list = [
-            {
-                "model_name": "claude-3",
-                "litellm_params": {
-                    "model": "anthropic/claude-3-sonnet",
-                },
-            }
-        ]
-
-        model = "claude-3"
-        polling_via_cache_enabled = ["openai", "bedrock"]  # anthropic not in list
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is False
-
-    def test_provider_resolution_with_custom_llm_provider(self):
-        """Test that custom_llm_provider takes precedence over model string"""
-        model_name_to_deployment_indices = {
-            "my-model": [0],
-        }
-        model_list = [
-            {
-                "model_name": "my-model",
-                "litellm_params": {
-                    "model": "some-custom-model",
-                    "custom_llm_provider": "openai",  # Explicit provider
-                },
-            }
-        ]
-
-        model = "my-model"
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])
-        for idx in indices:
-            deployment_dict = model_list[idx]
-            litellm_params = deployment_dict.get("litellm_params", {})
-
-            # custom_llm_provider should be checked first
-            dep_provider = litellm_params.get("custom_llm_provider")
-            if not dep_provider:
-                dep_model = litellm_params.get("model", "")
-                if "/" in dep_model:
-                    dep_provider = dep_model.split("/")[0]
-
-            if dep_provider and dep_provider in polling_via_cache_enabled:
-                should_use_polling = True
-                break
-
-        assert should_use_polling is True
-
-    def test_provider_resolution_model_not_in_router(self):
-        """Test that unknown model doesn't enable polling"""
-        model_name_to_deployment_indices = {
-            "gpt-5": [0],
-        }
-        model_list = [
-            {"model_name": "gpt-5", "litellm_params": {"model": "openai/gpt-5"}}
-        ]
-
-        model = "unknown-model"  # Not in router
-        polling_via_cache_enabled = ["openai"]
-        should_use_polling = False
-
-        indices = model_name_to_deployment_indices.get(model, [])  # Empty list
-        for idx in indices:
-            # This loop won't execute
-            pass
-
-        assert should_use_polling is False
-        assert len(indices) == 0
 
 
 class TestPollingConditionChecks:
@@ -1452,196 +1246,6 @@ class TestPollingConditionChecks:
         )
 
         assert result is False
-
-
-class TestStreamingEventParsing:
-    """
-    Test cases for parsing OpenAI streaming events in the background task.
-    Tests the event handling logic in background_streaming.py.
-    """
-
-    def test_parse_response_output_item_added_event(self):
-        """Test parsing response.output_item.added event"""
-        event = {
-            "type": "response.output_item.added",
-            "item": {
-                "id": "item_123",
-                "type": "message",
-                "role": "assistant",
-                "content": [],
-            },
-        }
-
-        output_items = {}
-        event_type = event.get("type", "")
-
-        if event_type == "response.output_item.added":
-            item = event.get("item", {})
-            item_id = item.get("id")
-            if item_id:
-                output_items[item_id] = item
-
-        assert "item_123" in output_items
-        assert output_items["item_123"]["type"] == "message"
-
-    def test_parse_response_output_text_delta_event(self):
-        """Test parsing response.output_text.delta event and accumulating text"""
-        output_items = {
-            "item_123": {
-                "id": "item_123",
-                "type": "message",
-                "content": [{"type": "text", "text": ""}],
-            }
-        }
-        accumulated_text = {}
-
-        # Simulate receiving multiple delta events
-        delta_events = [
-            {
-                "type": "response.output_text.delta",
-                "item_id": "item_123",
-                "content_index": 0,
-                "delta": "Hello ",
-            },
-            {
-                "type": "response.output_text.delta",
-                "item_id": "item_123",
-                "content_index": 0,
-                "delta": "World!",
-            },
-        ]
-
-        for event in delta_events:
-            event_type = event.get("type", "")
-            if event_type == "response.output_text.delta":
-                item_id = event.get("item_id")
-                content_index = event.get("content_index", 0)
-                delta = event.get("delta", "")
-
-                if item_id and item_id in output_items:
-                    key = (item_id, content_index)
-                    if key not in accumulated_text:
-                        accumulated_text[key] = ""
-                    accumulated_text[key] += delta
-
-                    # Update content
-                    if "content" in output_items[item_id]:
-                        content_list = output_items[item_id]["content"]
-                        if content_index < len(content_list):
-                            if isinstance(content_list[content_index], dict):
-                                content_list[content_index]["text"] = accumulated_text[
-                                    key
-                                ]
-
-        assert accumulated_text[("item_123", 0)] == "Hello World!"
-        assert output_items["item_123"]["content"][0]["text"] == "Hello World!"
-
-    def test_parse_response_completed_event(self):
-        """Test parsing response.completed event extracts all fields"""
-        event = {
-            "type": "response.completed",
-            "response": {
-                "id": "resp_123",
-                "status": "completed",
-                "usage": {"input_tokens": 10, "output_tokens": 50},
-                "reasoning": {"effort": "medium"},
-                "tool_choice": {"type": "auto"},
-                "tools": [{"type": "function", "function": {"name": "test"}}],
-                "model": "gpt-4o",
-                "output": [{"id": "item_1", "type": "message"}],
-            },
-        }
-
-        event_type = event.get("type", "")
-        usage_data = None
-        reasoning_data = None
-        tool_choice_data = None
-        tools_data = None
-        model_data = None
-
-        if event_type == "response.completed":
-            response_data = event.get("response", {})
-            usage_data = response_data.get("usage")
-            reasoning_data = response_data.get("reasoning")
-            tool_choice_data = response_data.get("tool_choice")
-            tools_data = response_data.get("tools")
-            model_data = response_data.get("model")
-
-        assert usage_data == {"input_tokens": 10, "output_tokens": 50}
-        assert reasoning_data == {"effort": "medium"}
-        assert tool_choice_data == {"type": "auto"}
-        assert tools_data == [{"type": "function", "function": {"name": "test"}}]
-        assert model_data == "gpt-4o"
-
-    def test_parse_done_marker(self):
-        """Test that [DONE] marker is detected correctly"""
-        chunks = [
-            'data: {"type": "response.in_progress"}',
-            'data: {"type": "response.completed"}',
-            "data: [DONE]",
-        ]
-
-        done_received = False
-        for chunk in chunks:
-            if chunk.startswith("data: "):
-                chunk_data = chunk[6:].strip()
-                if chunk_data == "[DONE]":
-                    done_received = True
-                    break
-
-        assert done_received is True
-
-    def test_parse_sse_format(self):
-        """Test parsing Server-Sent Events format"""
-        raw_chunk = (
-            b'data: {"type": "response.output_item.added", "item": {"id": "123"}}'
-        )
-
-        # Decode bytes to string
-        if isinstance(raw_chunk, bytes):
-            chunk = raw_chunk.decode("utf-8")
-        else:
-            chunk = raw_chunk
-
-        # Extract JSON from SSE format
-        if isinstance(chunk, str) and chunk.startswith("data: "):
-            chunk_data = chunk[6:].strip()
-
-            import json
-
-            event = json.loads(chunk_data)
-
-            assert event["type"] == "response.output_item.added"
-            assert event["item"]["id"] == "123"
-
-    def test_content_part_added_event(self):
-        """Test parsing response.content_part.added event"""
-        output_items = {
-            "item_123": {
-                "id": "item_123",
-                "type": "message",
-            }
-        }
-
-        event = {
-            "type": "response.content_part.added",
-            "item_id": "item_123",
-            "part": {"type": "text", "text": ""},
-        }
-
-        event_type = event.get("type", "")
-        if event_type == "response.content_part.added":
-            item_id = event.get("item_id")
-            content_part = event.get("part", {})
-
-            if item_id and item_id in output_items:
-                if "content" not in output_items[item_id]:
-                    output_items[item_id]["content"] = []
-                output_items[item_id]["content"].append(content_part)
-
-        assert "content" in output_items["item_123"]
-        assert len(output_items["item_123"]["content"]) == 1
-        assert output_items["item_123"]["content"][0]["type"] == "text"
 
 
 def _make_sse_stream(events: list) -> Mock:
@@ -2143,6 +1747,91 @@ class TestBackgroundStreamingTerminalEvents:
         final_call: Final = handler.update_state.call_args_list[-1]
         assert final_call.kwargs["status"] == "failed"
         assert final_call.kwargs["error"] == expected_error
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "refusal, code, reason",
+        [
+            pytest.param(
+                previous_response_not_found(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' not found.",
+                id="unknown_id",
+            ),
+            pytest.param(
+                _redacted_history_error(("resp_unknown",), "claude-sonnet-4-6", "anthropic"),
+                "previous_response_not_found",
+                "Previous response with id 'resp_unknown' cannot be replayed.",
+                id="turns_stored_redacted",
+            ),
+            pytest.param(
+                missing_message_role([{"content": "hello"}], "claude-sonnet-4-6", "anthropic"),
+                "invalid_value",
+                "Missing required parameter: 'input[0].role'.",
+                id="message_without_role",
+            ),
+        ],
+    )
+    async def test_a_request_refused_before_streaming_polls_failed_with_its_reason(
+        self, refusal: Exception, code: str, reason: str
+    ):
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_refused", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=refusal)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"]["code"] == code
+        assert final_call.kwargs["error"]["message"].startswith(reason)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            pytest.param(
+                RateLimitError(message="slow down", llm_provider="openai", model="gpt-5.4-mini"),
+                id="rate_limited",
+            ),
+            pytest.param(
+                MalformedRequestFieldError(
+                    message="tools.0.parameters: Input should be a valid dictionary",
+                    llm_provider="anthropic",
+                    model="claude-sonnet-4-6",
+                ),
+                id="malformed_tool",
+            ),
+        ],
+    )
+    async def test_any_other_failure_before_streaming_keeps_its_background_error_shape(self, failure: Exception):
+        from litellm.proxy.response_polling.background_streaming import (
+            background_streaming_task,
+        )
+
+        handler: Final = AsyncMock(spec=ResponsePollingHandler)
+        kwargs: Final = _make_background_streaming_kwargs("poll_rate_limited", handler)
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = AsyncMock(side_effect=failure)
+            await background_streaming_task(**kwargs)
+
+        final_call: Final = handler.update_state.call_args_list[-1]
+        assert final_call.kwargs["status"] == "failed"
+        assert final_call.kwargs["error"] == {
+            "type": "internal_error",
+            "message": str(failure),
+            "code": "background_streaming_error",
+        }
 
     @pytest.mark.asyncio
     async def test_a_non_streamed_success_response_still_polls_completed(self):
@@ -2655,6 +2344,44 @@ class TestStreamUntilCancelled:
         assert reported["dispatched_call_type"] == "aresponses"
 
     @pytest.mark.asyncio
+    async def test_a_cancel_whose_stream_teardown_already_billed_the_call_reports_no_second_disconnect(self) -> None:
+        from litellm.litellm_core_utils.litellm_logging import Logging
+        from litellm.proxy.response_polling.background_streaming import background_streaming_task
+
+        logging_obj: Final = Logging(
+            model="claude-haiku-5-5",
+            messages=[],
+            stream=True,
+            call_type="aresponses",
+            start_time=datetime.now(timezone.utc),
+            litellm_call_id="bg-cancel-billed",
+            function_id="bg-cancel-billed",
+        )
+
+        upstream_cancelled: Final = asyncio.Event()
+
+        async def upstream_whose_teardown_bills_the_partial(**_: object) -> None:
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                logging_obj.model_call_details["has_dispatched_final_stream_success"] = True
+                upstream_cancelled.set()
+                raise
+
+        handler: Final = _streaming_polling_handler(status="cancelled")
+        kwargs: Final = _make_background_streaming_kwargs("poll_cancelled_after_teardown_billed", handler)
+        kwargs["data"]["litellm_logging_obj"] = logging_obj
+
+        with patch(  # test-quality-ok: the processor is built inside the task, same idiom as the sibling tests
+            "litellm.proxy.response_polling.background_streaming.ProxyBaseLLMRequestProcessing"
+        ) as MockProcessor:
+            MockProcessor.return_value.base_process_llm_request = upstream_whose_teardown_bills_the_partial
+            await asyncio.wait_for(background_streaming_task(**kwargs), timeout=5)
+
+        assert upstream_cancelled.is_set()
+        kwargs["proxy_logging_obj"].post_call_failure_hook.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_a_cancel_during_a_blocked_state_write_closes_the_upstream_stream(self) -> None:
         from starlette.responses import StreamingResponse
 
@@ -2761,33 +2488,6 @@ async def test_a_background_stream_writes_the_message_its_events_build(
 
 class TestEdgeCases:
     """Test edge cases and error scenarios"""
-
-    def test_empty_model_string(self):
-        """Test handling of empty model string"""
-        model = ""
-        polling_via_cache_enabled = ["openai"]
-
-        should_use_polling = False
-        if "/" in model:
-            provider = model.split("/")[0]
-            if provider in polling_via_cache_enabled:
-                should_use_polling = True
-
-        assert should_use_polling is False
-
-    def test_model_with_multiple_slashes(self):
-        """Test handling model with multiple slashes (e.g., bedrock ARN)"""
-        model = "bedrock/arn:aws:bedrock:us-east-1:123456:model/my-model"
-        polling_via_cache_enabled = ["bedrock"]
-
-        # Only split on first slash
-        if "/" in model:
-            provider = model.split("/")[0]
-        else:
-            provider = None
-
-        assert provider == "bedrock"
-        assert provider in polling_via_cache_enabled
 
     def test_polling_id_detection_edge_cases(self):
         """Test polling ID detection with edge cases"""

@@ -57,12 +57,18 @@ PER_MODEL_RATE_LIMIT_DESCRIPTOR_KEYS: Final = frozenset(
         "model_per_project",
         "model_per_project_itpm",
         "model_per_project_otpm",
+        "model_per_key_itpm",
+        "model_per_key_otpm",
+        "model_per_team_itpm",
+        "model_per_team_otpm",
         "model_per_customer_org",
         "model_per_customer_team",
         "model_per_customer_member",
         "model_per_app",
         "model_per_app_customer_org",
         "model_per_app_customer_member",
+        "model_per_app_group",
+        "model_per_app_group_customer_org",
     }
 )
 DISABLE_FALLBACKS_ON_PER_MODEL_RATE_LIMITS_SETTING: Final = "disable_fallbacks_on_per_model_rate_limits"

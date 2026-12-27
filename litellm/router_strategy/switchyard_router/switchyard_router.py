@@ -6,11 +6,14 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
 
 from litellm.constants import INTERNAL_CALL_ORIGIN_METADATA_KEY
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
+from litellm.litellm_core_utils.hidden_params import get_hidden_params
 from litellm.litellm_core_utils.internal_call_metadata import (
     effective_turn_off_message_logging,
     forwarded_internal_call_metadata,
+    inherits_parent_session,
     parent_session_kwargs,
 )
+from litellm.router_strategy.savings_baseline import Baseline
 from litellm.router_strategy.switchyard_router.config import (
     DecisionClassifierConfig,
     LlmClassifierConfig,
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
 
 JudgeCompletion: TypeAlias = Callable[[Mapping[str, object]], Awaitable[ModelResponse]]
 DecisionCompletion: TypeAlias = Callable[[Mapping[str, object]], Awaitable[OpenAIDecisionResponse]]
+BaselineResolver: TypeAlias = Callable[[str], Baseline | None]
 FallbackReason: TypeAlias = Literal[
     "unsupported_request_type",
     "unsupported_content",
@@ -53,6 +57,20 @@ _FORWARDED_HEADERS: Final = frozenset(
 
 async def _resolved(value: _T) -> _T:
     return value
+
+
+def _response_cost(response: ModelResponse | OpenAIDecisionResponse) -> float | None:
+    hidden_params: Final = get_hidden_params(response)
+    cost: Final = hidden_params.get("response_cost") if hidden_params is not None else None
+    return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
+
+
+def _unresolved_baseline(model: str) -> None:
+    return None
+
+
+def _unversioned() -> object:
+    return 0
 
 
 _SESSION_ALIASES: Final = frozenset(
@@ -76,7 +94,7 @@ def _caller_key_hash(request_kwargs: Mapping[str, object]) -> str:
 
 def _scoped_session(request_kwargs: Mapping[str, object]) -> str | None:
     session: Final = parent_session_kwargs(request_kwargs).get("litellm_session_id")
-    if not session:
+    if not session or inherits_parent_session(request_kwargs):
         return None
     return hashlib.sha256(f"{_caller_key_hash(request_kwargs)}\0{session}".encode()).hexdigest()
 
@@ -101,15 +119,42 @@ class SwitchyardRouter:
         algorithm: Algorithm,
         completion: JudgeCompletion,
         decide: DecisionCompletion,
+        resolve_baseline: BaselineResolver = _unresolved_baseline,
+        baseline_version: Callable[[], object] = _unversioned,
     ) -> None:
         self.model_name = model_name
         self.config = config
         self.algorithm = algorithm
         self.completion = completion
         self.decide = decide
+        self._resolve_baseline = resolve_baseline
+        self._baseline_version = baseline_version
+        self._savings_baseline: tuple[object, Baseline | None] | None = None
+
+    @property
+    def savings_baseline(self) -> Baseline | None:
+        version: Final = self._baseline_version()
+        if self._savings_baseline is None or self._savings_baseline[0] != version:
+            self._savings_baseline = (version, self._resolve_baseline(self.config.models.capable))
+        return self._savings_baseline[1]
+
+    def _savings_fields(self, judge_costs: Sequence[float | None]) -> StandardLoggingRoutingDecision:
+        baseline: Final = self.savings_baseline
+        priced: Final = [cost for cost in judge_costs if cost is not None]
+        fields: Final[StandardLoggingRoutingDecision] = {}
+        if baseline is not None:
+            fields["savings_baseline_model"] = baseline.model
+            if baseline.deployment_id is not None:
+                fields["savings_baseline_deployment_id"] = baseline.deployment_id
+        if priced and len(priced) == len(judge_costs):
+            fields["classifier_cost"] = sum(priced)
+        return fields
 
     def _fallback(
-        self, reason: FallbackReason, messages: Sequence[Mapping[str, object]] | None
+        self,
+        reason: FallbackReason,
+        messages: Sequence[Mapping[str, object]] | None,
+        judge_costs: Sequence[float | None] = (),
     ) -> PreRoutingHookResponse:
         return PreRoutingHookResponse(
             model=self.config.models.capable,
@@ -120,6 +165,7 @@ class SwitchyardRouter:
                 "routed_model": self.config.models.capable,
                 "switchyard_algorithm": self.config.algorithm,
                 "switchyard_fallback_reason": reason,
+                **self._savings_fields(judge_costs),
             },
         )
 
@@ -143,7 +189,11 @@ class SwitchyardRouter:
         }
 
     def _decision(
-        self, pick: str, evidence: object, messages: Sequence[Mapping[str, object]] | None
+        self,
+        pick: str,
+        evidence: object,
+        messages: Sequence[Mapping[str, object]] | None,
+        judge_costs: Sequence[float | None],
     ) -> PreRoutingHookResponse:
         decision: Final[StandardLoggingRoutingDecision] = {
             "router_type": "switchyard",
@@ -151,6 +201,7 @@ class SwitchyardRouter:
             "routed_model": pick,
             "switchyard_algorithm": self.config.algorithm,
             "switchyard_evidence": evidence,
+            **self._savings_fields(judge_costs),
         }
         return PreRoutingHookResponse(
             model=pick,
@@ -158,40 +209,50 @@ class SwitchyardRouter:
             routing_decision=decision,
         )
 
-    async def _answer_judge(self, call: ModelCall, caller: Mapping[str, object]) -> None:
+    async def _answer_judge(self, call: ModelCall, caller: Mapping[str, object]) -> float | None:
         try:
-            converted: Final = judge_response(
-                await self.completion(
-                    self._internal_call(judge_request(call.request, call.models[0]), caller, "metadata")
-                )
+            response: Final = await self.completion(
+                self._internal_call(judge_request(call.request, call.models[0]), caller, "metadata")
             )
         except Exception as error:  # noqa: BLE001  # judge/provider failures are inputs to Switchyard's fall-open decision
             await call.fail(error)
+            return None
+        try:
+            converted: Final = judge_response(response)
+        except Exception as error:  # noqa: BLE001  # an unusable verdict is an input to Switchyard's fall-open decision
+            await call.fail(error)
         else:
             await call.respond(_resolved(converted))
+        return _response_cost(response)
 
-    async def _answer_decision(self, call: DecisionCall, caller: Mapping[str, object]) -> None:
+    async def _answer_decision(self, call: DecisionCall, caller: Mapping[str, object]) -> float | None:
         try:
-            answer: Final = decision_response(
-                await self.decide(
-                    self._internal_call(decision_request(call.request, call.model), caller, "litellm_metadata")
-                ),
-                call.request,
+            response: Final = await self.decide(
+                self._internal_call(decision_request(call.request, call.model), caller, "litellm_metadata")
             )
         except Exception as error:  # noqa: BLE001  # decision/provider failures are inputs to Switchyard's fall-open decision
             await call.fail(error)
+            return None
+        try:
+            answer: Final = decision_response(response, call.request)
+        except Exception as error:  # noqa: BLE001  # an unusable answer is an input to Switchyard's fall-open decision
+            await call.fail(error)
         else:
             await call.respond(_resolved(answer))
+        return _response_cost(response)
 
     def _outcome(
-        self, outcome: RoutingOutcome, messages: Sequence[Mapping[str, object]] | None
+        self,
+        outcome: RoutingOutcome,
+        messages: Sequence[Mapping[str, object]] | None,
+        judge_costs: Sequence[float | None],
     ) -> PreRoutingHookResponse:
         pick: Final = outcome.selected_model_ids[0]
         if pick not in (self.config.models.capable, self.config.models.efficient):
-            return self._fallback("target_outside_config", messages)
+            return self._fallback("target_outside_config", messages, judge_costs)
         metadata: Final = outcome.metadata
         evidence: Final[object] = metadata.evidence if metadata is not None else None
-        return self._decision(pick, evidence, messages)
+        return self._decision(pick, evidence, messages, judge_costs)
 
     async def async_pre_routing_hook(
         self,
@@ -214,6 +275,7 @@ class SwitchyardRouter:
         if request is None:
             return self._fallback("unsupported_request_type", messages)
         judge: Final = self.config.models.judge
+        judge_costs: Final[list[float | None]] = []  # mutable-ok: collects each judge call's cost as the stream runs
         try:
             async for step in self.algorithm.run_stream(
                 request, self.config.runtime_models(), headers=switchyard_headers(request_kwargs)
@@ -222,17 +284,17 @@ class SwitchyardRouter:
                     case Step.CallModel(call) if isinstance(
                         self.config.classifier, LlmClassifierConfig
                     ) and call.models[:1] == [judge]:
-                        await self._answer_judge(call, request_kwargs)
+                        judge_costs.append(await self._answer_judge(call, request_kwargs))
                     case Step.CallDecision(call) if (
                         isinstance(self.config.classifier, DecisionClassifierConfig) and call.model == judge
                     ):
-                        await self._answer_decision(call, request_kwargs)
+                        judge_costs.append(await self._answer_decision(call, request_kwargs))
                     case Step.CallModel():
-                        return self._fallback("unexpected_judge_call", messages)
+                        return self._fallback("unexpected_judge_call", messages, judge_costs)
                     case Step.CallDecision():
-                        return self._fallback("unexpected_decision_call", messages)
+                        return self._fallback("unexpected_decision_call", messages, judge_costs)
                     case Step.Done(outcome):
-                        return self._outcome(outcome, messages)
+                        return self._outcome(outcome, messages, judge_costs)
         except LibsyError:
-            return self._fallback("libsy_error", messages)
-        return self._fallback("no_decision", messages)
+            return self._fallback("libsy_error", messages, judge_costs)
+        return self._fallback("no_decision", messages, judge_costs)
