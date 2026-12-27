@@ -21,3 +21,8 @@ class AdaptiveRouterStateRowsRepository:
             router_name, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_AdaptiveRouterState.model_validate_json(row) for row in rows]
+
+    async def add_signals(
+        self, router: str, request_type: str, model: str, alpha: float, beta: float, samples: int
+    ) -> int:
+        return await self._repository.add_signals((router, request_type, model), (alpha, beta, samples))

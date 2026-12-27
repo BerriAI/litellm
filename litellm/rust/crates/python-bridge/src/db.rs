@@ -257,6 +257,7 @@ impl RustDatabase {
         use litellm_repositories::TransactionMode;
         let mode = match mode {
             "write" => TransactionMode::Write,
+            "read_committed" => TransactionMode::ReadCommitted,
             "read" => TransactionMode::Read,
             "snapshot" => TransactionMode::Snapshot,
             _ => return Err(PyValueError::new_err("unknown database transaction mode")),

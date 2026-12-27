@@ -15,7 +15,7 @@ def is_connected() -> bool:
 async def transaction(
     client: object,
     *,
-    mode: Literal["write", "read", "snapshot"] = "write",
+    mode: Literal["write", "read_committed", "read", "snapshot"] = "write",
     max_wait_ms: int = 2000,
     timeout_ms: int = 5000,
     statement_timeout_ms: int | None = None,

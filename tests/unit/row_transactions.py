@@ -104,7 +104,7 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
     )
     with _translate_failure():
         converted: Final = {
-            **{key: value for key, value in options.items() if not key.endswith("_ms")},
+            **{key: value for key, value in options.items() if not key.endswith("_ms") and key != "mode"},
             **{
                 key[:-3]: timedelta(milliseconds=value)
                 for key, value in options.items()
@@ -112,6 +112,8 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
             },
         }
         async with owner.tx(**converted) as db:
+            if options.get("mode") == "read_committed":
+                await db.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
             for key in ("statement_timeout", "lock_timeout"):
                 if limit := options.get(f"{key}_ms"):
                     await db.execute_raw(
@@ -212,6 +214,12 @@ _CHANGES: Final = MappingProxyType(
 
 _STATEMENTS: Final = MappingProxyType(
     {
+        "shadowing_placeholders": ("user", "client", False),
+        "lock_free_sso_seats": ("user", "client", False),
+        "referenced_turns": ("spend_log", "routed", False),
+        "owned_session_turns": ("spend_log", "routed", False),
+        "owned_turns_on_path": ("spend_log", "routed", False),
+        "earlier_owned_turns": ("spend_log", "routed", False),
         "user_alert_totals": ("daily_user_spend", "routed", False),
         "member_addresses": ("user", "routed", False),
         "cloudzero_usage": ("daily_user_spend", "routed", False),
@@ -782,6 +790,58 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
                 "updated_by": args[3],
             },
         )
+    if name == "visible_resources":
+        admin, owner_id, team_id, after, more, take = args
+        owners: Final = tuple({k: v} for k, v in (("created_by", owner_id), ("team_id", team_id)) if v is not None)
+        visible: Final = {} if admin else owners[0] if len(owners) == 1 else {"OR": list(owners)}
+        query_filters: Final = {
+            **visible,
+            **({"id": {"gt": after}} if after else {}),
+            **(json.loads(more) if more else {}),
+        }
+        return await client.db.litellm_managedvectorstoretable.find_many(
+            where=query_filters, take=take, order={"created_at": "desc"}
+        )
+    if name == "store_resource":
+        return await client.db.litellm_managedvectorstoretable.create(data=args[0])
+    if name == "delete_by_unified_resource_id":
+        return await client.db.litellm_managedvectorstoretable.delete(where={"unified_resource_id": args[0]})
+    if name == "billable_users":
+        from prisma import Json
+
+        people: Final = _target(client, "routed", use_writer).litellm_usertable
+        return max(
+            0,
+            await people.count()
+            - await people.count(where={"metadata": {"path": ["scim_active"], "equals": Json(False)}}),
+        )
+    if name == "records_by_emails":
+        return await _target(client, "routed", use_writer).litellm_usertable.find_many(
+            where={"user_email": {"in": args[0], "mode": "insensitive"}}
+        )
+    if name == "create_user_record":
+        return await client.db.litellm_usertable.create(data=dict(args[0]))
+    if name == "insert_user_if_new":
+        return await client.db.litellm_usertable.upsert(
+            where={"user_id": args[0]["user_id"]}, data={"create": dict(args[0]), "update": {}}
+        )
+    if name == "record_session_counters":
+        return await client.db.litellm_adaptiveroutersession.upsert(
+            where={
+                "session_id_router_name_model_name": {
+                    k: args[0][k] for k in ("session_id", "router_name", "model_name")
+                }
+            },
+            data={"create": args[0], "update": args[1]},
+        )
+    if name == "add_signals":
+        location: Final = dict(zip(("router_name", "request_type", "model_name"), args[:3], strict=True))
+        amounts: Final = dict(zip(("alpha", "beta", "total_samples"), args[3:], strict=True))
+        await client.db.litellm_adaptiverouterstate.upsert(
+            where={"router_name_request_type_model_name": location},
+            data={"create": {**location, **amounts}, "update": {k: {"increment": v} for k, v in amounts.items()}},
+        )
+        return 1
     if name in row_resets.METHODS:
         return await row_resets.answer(client, table, name, args, use_writer)
     if table.startswith("litellm_background") or name == "interaction_billed":

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_ManagedVectorStoreTable\" AS r (\"id\", \"unified_resource_id\", \"resource_object\", \"model_mappings\", \"flat_model_resource_ids\", \"storage_backend\", \"storage_url\", \"created_at\", \"created_by\", \"team_id\", \"updated_at\", \"updated_by\")\nSELECT CASE WHEN $1::jsonb ? 'id' THEN v.\"id\" ELSE gen_random_uuid()::text END,\n        v.\"unified_resource_id\",\n        ($1::jsonb ->> 'resource_object')::jsonb,\n        ($1::jsonb ->> 'model_mappings')::jsonb,\n        CASE WHEN $1::jsonb ? 'flat_model_resource_ids' THEN v.\"flat_model_resource_ids\" ELSE '{}' END,\n        v.\"storage_backend\",\n        v.\"storage_url\",\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"created_by\",\n        v.\"team_id\",\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        v.\"updated_by\"\nFROM jsonb_populate_record(NULL::\"LiteLLM_ManagedVectorStoreTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'resource_object', r.\"resource_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_resource_ids', COALESCE(to_jsonb(r.\"flat_model_resource_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "1a71e144e3ad72e225c95c2c81d8fc35a0b0fd762b01a9285387efdcb3ba4b49"
+}

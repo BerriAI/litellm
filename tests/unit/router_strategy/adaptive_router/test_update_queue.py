@@ -7,6 +7,8 @@ from litellm.router_strategy.adaptive_router.update_queue import (
     AdaptiveRouterUpdateQueue,
 )
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.fixture
 def queue():

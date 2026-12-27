@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'resource_object', r.\"resource_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_resource_ids', COALESCE(to_jsonb(r.\"flat_model_resource_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ManagedVectorStoreTable\" AS r\nWHERE ($1::bool OR r.created_by = $2 OR r.team_id = $3)\n    AND ($4::text IS NULL OR r.id > $4)\n    AND ($5::jsonb IS NULL OR to_jsonb(r) @> $5)\nORDER BY r.created_at DESC\nLIMIT $6\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "07c66cf5dd1de9d8edc429d7e90c8d8099a79db5433142bfb065cfb7855da41d"
+}

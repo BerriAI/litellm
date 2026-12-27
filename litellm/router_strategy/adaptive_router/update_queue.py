@@ -23,10 +23,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from litellm._logging import verbose_router_logger
-from litellm.repositories.table_repositories import (
-    AdaptiveRouterSessionRepository,
-    AdaptiveRouterStateRepository,
-)
+from litellm.repositories import rows as database_rows
 
 StateKey = tuple[str, str, str]  # (router_name, request_type, model_name)
 SessionKey = tuple[str, str, str]  # (session_id, router_name, model_name)
@@ -110,34 +107,8 @@ class AdaptiveRouterUpdateQueue:
             router, rt, model = key
             payload = batch[key]
             try:
-                # Atomic increment: push the delta directly into the DB so
-                # concurrent flushers from multiple pods don't overwrite each
-                # other. The upsert creates the row with the delta as the
-                # initial value on first write, then increments on subsequent
-                # writes — no read-modify-write race.
-                await AdaptiveRouterStateRepository(prisma_client).table.upsert(
-                    where={
-                        "router_name_request_type_model_name": {
-                            "router_name": router,
-                            "request_type": rt,
-                            "model_name": model,
-                        }
-                    },
-                    data={
-                        "create": {
-                            "router_name": router,
-                            "request_type": rt,
-                            "model_name": model,
-                            "alpha": payload["delta_alpha"],
-                            "beta": payload["delta_beta"],
-                            "total_samples": int(payload["samples_added"]),
-                        },
-                        "update": {
-                            "alpha": {"increment": payload["delta_alpha"]},
-                            "beta": {"increment": payload["delta_beta"]},
-                            "total_samples": {"increment": int(payload["samples_added"])},
-                        },
-                    },
+                await database_rows.AdaptiveRouterStateRowsRepository(prisma_client).add_signals(
+                    router, rt, model, payload["delta_alpha"], payload["delta_beta"], int(payload["samples_added"])
                 )
             except Exception as e:
                 verbose_router_logger.exception(
@@ -164,32 +135,12 @@ class AdaptiveRouterUpdateQueue:
             session_id, router, model = key
             payload = batch[key]
             try:
-                # NOTE: Prisma client lower-cases model names, so
-                # `LiteLLM_AdaptiveRouterSession` -> `litellm_adaptiveroutersession`
-                # (single 's', not 'litellm_adaptiverouterssession').
-                # Strip PK fields from the update payload — Prisma rejects
-                # writes to fields that are part of the @@id. asdict(state)
-                # always carries them, so build a separate update dict.
                 update_payload = {
                     k: v for k, v in payload.items() if k not in ("session_id", "router_name", "model_name")
                 }
-                await AdaptiveRouterSessionRepository(prisma_client).table.upsert(
-                    where={
-                        "session_id_router_name_model_name": {
-                            "session_id": session_id,
-                            "router_name": router,
-                            "model_name": model,
-                        }
-                    },
-                    data={
-                        "create": {
-                            "session_id": session_id,
-                            "router_name": router,
-                            "model_name": model,
-                            **update_payload,
-                        },
-                        "update": update_payload,
-                    },
+                await database_rows.AdaptiveRouterSessionRowsRepository(prisma_client).record_session_counters(
+                    {"session_id": session_id, "router_name": router, "model_name": model, **update_payload},
+                    update_payload,
                 )
             except Exception as e:
                 verbose_router_logger.exception(

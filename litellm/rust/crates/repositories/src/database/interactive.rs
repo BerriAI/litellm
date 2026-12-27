@@ -12,6 +12,7 @@ use super::{Database, DefaultSchema, Transaction, search_path_statement, set_loc
 #[derive(Clone, Copy)]
 pub enum TransactionMode {
     Write,
+    ReadCommitted,
     Read,
     Snapshot,
 }
@@ -69,7 +70,9 @@ impl Database {
         self.run(lifecycle("begin"), || async {
             let checkout = timeout(max_wait, async {
                 match mode {
-                    TransactionMode::Write => self.pools.writer_only().await,
+                    TransactionMode::Write | TransactionMode::ReadCommitted => {
+                        self.pools.writer_only().await
+                    }
                     TransactionMode::Read | TransactionMode::Snapshot => self.pools.read().await,
                 }
             })
@@ -79,6 +82,9 @@ impl Database {
             let (connection, lease) = checkout.into_leased_connection();
             let statement = match mode {
                 TransactionMode::Write => None,
+                TransactionMode::ReadCommitted => Some(sqlx::SqlStr::from_static(
+                    "BEGIN ISOLATION LEVEL READ COMMITTED",
+                )),
                 TransactionMode::Read => Some(sqlx::SqlStr::from_static("BEGIN READ ONLY")),
                 TransactionMode::Snapshot => Some(sqlx::SqlStr::from_static(
                     "BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY",

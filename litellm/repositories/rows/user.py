@@ -234,3 +234,118 @@ class UserRowsRepository:
 
         stored: Final = await self._repository.set_onboarding_password(user_id, hashed)
         return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def billable_users(self, *, use_writer: bool = False) -> int:
+        return await self._repository.billable_users(use_writer=rust_database.read_from_writer(use_writer))
+
+    async def records_by_emails(
+        self, emails: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_emails(
+            list(emails), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def record_by_sso_user_id(self, sso_user_id: str, *, use_writer: bool = False) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.record_by_sso_user_id(
+            sso_user_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def shadowing_placeholders(self) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.shadowing_placeholders()
+        return rust_database.raw_rows(stored)
+
+    async def create_user_record(self, values: Mapping[str, object]) -> "LiteLLM_UserTable":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.create_user_record(
+            encode_fields(
+                values,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_id",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+            )
+        )
+        return LiteLLM_UserTable.model_validate_json(stored)
+
+    async def insert_user_if_new(self, values: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.insert_user_if_new(
+            encode_fields(
+                values,
+                (
+                    "rollover_max_budget",
+                    "rollover_credit",
+                    "budget_limits",
+                    "user_id",
+                    "user_alias",
+                    "team_id",
+                    "sso_user_id",
+                    "organization_id",
+                    "object_permission_id",
+                    "password",
+                    "password_reset_required",
+                    "last_breach_check_at",
+                    "teams",
+                    "user_role",
+                    "max_budget",
+                    "spend",
+                    "user_email",
+                    "models",
+                    "metadata",
+                    "max_parallel_requests",
+                    "tpm_limit",
+                    "rpm_limit",
+                    "budget_duration",
+                    "budget_reset_at",
+                    "allowed_cache_controls",
+                    "policies",
+                    "model_spend",
+                    "model_max_budget",
+                    "created_at",
+                    "updated_at",
+                ),
+                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+            )
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def lock_free_sso_seats(self) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.lock_free_sso_seats()
+        return rust_database.raw_rows(stored)

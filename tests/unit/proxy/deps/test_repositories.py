@@ -1,3 +1,4 @@
+import pytest
 from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
@@ -18,6 +19,8 @@ from litellm.proxy.deps.repositories import (
 )
 from litellm.repositories import database as database_runtime
 from tests._support.native_database import native_database
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 NATIVE: Final = native_database()
 

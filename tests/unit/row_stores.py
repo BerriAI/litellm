@@ -111,6 +111,15 @@ class _Table:
 
 _STORES: Final = MappingProxyType(
     {
+        "AdaptiveRouterSessionRowsRepository": ("litellm_adaptiveroutersession", MappingProxyType({})),
+        "ManagedVectorStoreRowsRepository": (
+            "litellm_managedvectorstoretable",
+            MappingProxyType(
+                {
+                    "first_record_by_unified_resource_id": _Read("find_first", ("unified_resource_id",)),
+                }
+            ),
+        ),
         "ErrorLogsRowsRepository": ("litellm_errorlogs", MappingProxyType({})),
         "ArtifactCommentRowsRepository": ("litellm_artifactcommenttable", MappingProxyType({})),
         "DailyModelUsageRowsRepository": ("litellm_dailymodelusage", MappingProxyType({})),
@@ -1151,6 +1160,7 @@ _STORES: Final = MappingProxyType(
             "litellm_usertable",
             MappingProxyType(
                 {
+                    "record_by_sso_user_id": _Read("find_unique", ("sso_user_id",)),
                     "count_scim_users": _Read("count", (), scim=True),
                     "scim_users": _Read(
                         "find_many",

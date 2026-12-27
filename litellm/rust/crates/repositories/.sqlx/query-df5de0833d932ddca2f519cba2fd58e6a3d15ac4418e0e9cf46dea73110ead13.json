@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM \"LiteLLM_ManagedVectorStoreTable\" AS r WHERE unified_resource_id = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'resource_object', r.\"resource_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_resource_ids', COALESCE(to_jsonb(r.\"flat_model_resource_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "df5de0833d932ddca2f519cba2fd58e6a3d15ac4418e0e9cf46dea73110ead13"
+}

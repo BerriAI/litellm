@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT p.user_id AS placeholder_user_id,\n       array_agg(r.user_id ORDER BY r.user_id) AS resolved_user_ids,\n       p.teams AS team_ids\nFROM \"LiteLLM_UserTable\" p\nJOIN \"LiteLLM_UserTable\" r\n  ON r.user_id <> p.user_id\n AND (r.sso_user_id = p.user_id OR LOWER(r.user_email) = LOWER(p.user_id))\nWHERE p.sso_user_id IS NULL\n  AND NOT EXISTS (SELECT 1 FROM \"LiteLLM_VerificationToken\" k WHERE k.user_id = p.user_id)\nGROUP BY p.user_id, p.teams\nORDER BY p.user_id\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "afa529b01eb7dc482cb5a6d383d653ebcb993bc204da27bffaa6218f034de034"
+}

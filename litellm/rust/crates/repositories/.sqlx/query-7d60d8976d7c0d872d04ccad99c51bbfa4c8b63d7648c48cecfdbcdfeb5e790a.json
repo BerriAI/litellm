@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_UserTable\"\nWHERE metadata -> 'scim_active' IS DISTINCT FROM 'false'::jsonb\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7d60d8976d7c0d872d04ccad99c51bbfa4c8b63d7648c48cecfdbcdfeb5e790a"
+}

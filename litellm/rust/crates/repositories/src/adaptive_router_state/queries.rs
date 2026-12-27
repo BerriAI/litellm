@@ -10,6 +10,32 @@ pub(super) async fn records_by_router_name(
     .await?)
 }
 
+pub(super) async fn add_signals(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::AddSignalsParams<'_>,
+) -> Result<u64, litellm_db::Error> {
+    let super::AddSignalsParams {
+        router,
+        request_type,
+        model,
+        alpha,
+        beta,
+        samples,
+    } = input;
+    Ok(sqlx::query_file!(
+        "src/adaptive_router_state/queries/add_signals.sql",
+        router,
+        request_type,
+        model,
+        alpha,
+        beta,
+        samples
+    )
+    .execute(executor)
+    .await?
+    .rows_affected())
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

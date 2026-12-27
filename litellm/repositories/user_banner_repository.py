@@ -39,8 +39,6 @@ class UserBannerRepository(PrismaTableRepository["prisma_models.LiteLLM_UISettin
         return db_record.ui_settings if db_record is not None else None
 
     async def upsert_settings(self, payload: str) -> None:
-        row: Final = {"id": USER_BANNER_ROW_ID, "ui_settings": payload}
-        await self.table.upsert(
-            where={"id": USER_BANNER_ROW_ID},
-            data={"create": row, "update": {"ui_settings": payload}},
+        await database_rows.UiSettingsRowsRepository(self.prisma_client).upsert_id_and_ui_settings_with_replacement(
+            USER_BANNER_ROW_ID, payload, payload
         )

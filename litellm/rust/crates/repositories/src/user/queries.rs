@@ -767,6 +767,82 @@ pub(super) async fn set_onboarding_password(
     .await?)
 }
 
+pub(super) async fn billable_users(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/billable_users.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_emails(
+    executor: impl sqlx::PgExecutor<'_>,
+    emails: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/records_by_emails.sql", emails)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_by_sso_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    sso_user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/record_by_sso_user_id.sql", sso_user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn shadowing_placeholders(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/shadowing_placeholders.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn create_user_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/create_user_record.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn insert_user_if_new(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/insert_user_if_new.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn lock_free_sso_seats(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/lock_free_sso_seats.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

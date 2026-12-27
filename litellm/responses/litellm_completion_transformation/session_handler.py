@@ -2,7 +2,7 @@ import asyncio
 import json
 import sys
 from bisect import bisect_left
-from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
 from itertools import accumulate, chain, repeat
@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_tool_calls_named_as_declared,
 )
 from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
+from litellm.repositories import rows as database_rows
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -715,88 +716,26 @@ def _is_redacted_request(proxy_server_request: Mapping[str, object] | None) -> b
 _STORED_METADATA_ADAPTER: Final = TypeAdapter(dict[str, object])
 _REQUEST_IDS_ADAPTER: Final = TypeAdapter(list[str])
 
-_REFERENCED_ROWS_QUERY: Final = """
-    SELECT *
-    FROM "LiteLLM_SpendLogs"
-    WHERE request_id = ANY($1::text[]);
-"""
-
-_SAME_OWNER_AS_REFERENCED: Final = """
-    EXISTS (
-        SELECT 1
-        FROM matching_session
-        WHERE {same_conversation}
-          AND (
-              matching_session."user" = logs."user"
-              OR (matching_session."user" IS NULL AND logs."user" IS NULL)
-          )
-          AND (
-              matching_session.team_id = logs.team_id
-              OR (matching_session.team_id IS NULL AND logs.team_id IS NULL)
-          )
-          AND (
-              COALESCE(matching_session."user", '') <> ''
-              OR COALESCE(matching_session.team_id, '') <> ''
-              OR (
-                  COALESCE(matching_session.api_key, '') <> ''
-                  AND matching_session.api_key = logs.api_key
-              )
-          )
-    )
-"""
-
-_OWNER_SCOPED_QUERY: Final = """
-    WITH matching_session AS (
-        SELECT session_id, api_key, "user", team_id, "endTime"
-        FROM "LiteLLM_SpendLogs"
-        WHERE request_id = ANY($1::text[])
-    )
-    SELECT *
-    FROM "LiteLLM_SpendLogs" AS logs
-    WHERE {same_owner}
-    ORDER BY "endTime" ASC;
-"""
-
-
-class _ReadSpendLogs(Protocol):
-    def __call__(self, query: str, *args: object) -> Awaitable[Sequence[Mapping[str, object]]]: ...
-
-
-_SESSION_ID_INDEX_LOOKUP: Final = "logs.session_id IN (SELECT session_id FROM matching_session) AND"
-
-_SESSION_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SESSION_ID_INDEX_LOOKUP
-    + _SAME_OWNER_AS_REFERENCED.format(same_conversation="matching_session.session_id = logs.session_id")
-)
-
-_PATH_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SAME_OWNER_AS_REFERENCED.format(same_conversation="logs.request_id = ANY($2::text[])")
-)
-
-_SESSION_BEFORE_QUERY: Final = _OWNER_SCOPED_QUERY.format(
-    same_owner=_SESSION_ID_INDEX_LOOKUP
-    + _SAME_OWNER_AS_REFERENCED.format(
-        same_conversation='matching_session.session_id = logs.session_id AND logs."endTime" < matching_session."endTime"'
-    )
-)
-
 
 async def _spend_logs_along(
-    read_spend_logs: _ReadSpendLogs, request_ids: Sequence[str], path: tuple[str, ...]
+    logs: database_rows.SpendLogRowsRepository, request_ids: Sequence[str], path: tuple[str, ...]
 ) -> Sequence[Mapping[str, object]]:
-    return _in_path_order(await read_spend_logs(_PATH_QUERY, list(request_ids), list(path)), path)
+    return _in_path_order(await logs.owned_turns_on_path(list(request_ids), list(path)), path)
 
 
 async def _with_session_turns_before(
-    read_spend_logs: _ReadSpendLogs, spend_logs: Sequence[Mapping[str, object]]
+    logs: database_rows.SpendLogRowsRepository, spend_logs: Sequence[Mapping[str, object]]
 ) -> Sequence[Mapping[str, object]]:
     in_hand: Final = frozenset(spend_log.get("request_id") for spend_log in spend_logs)
-    session_turns_before: Final = await read_spend_logs(_SESSION_BEFORE_QUERY, [spend_logs[0].get("request_id")])
+    first: Final = spend_logs[0].get("request_id")
+    if not isinstance(first, str):
+        return spend_logs
+    session_turns_before: Final = await logs.earlier_owned_turns([first])
     return (*(turn for turn in session_turns_before if turn.get("request_id") not in in_hand), *spend_logs)
 
 
 async def _with_turns_before_missed_lookups(
-    read_spend_logs: _ReadSpendLogs,
+    logs: database_rows.SpendLogRowsRepository,
     request_ids: Sequence[str],
     path: tuple[str, ...],
     spend_logs: Sequence[Mapping[str, object]],
@@ -811,15 +750,15 @@ async def _with_turns_before_missed_lookups(
     unread_path: Final = tuple(request_id for request_id in first_turns_path or () if request_id not in read_ids)
     if unread_path and depth < DEFAULT_MAX_RECURSE_DEPTH:
         return await _with_turns_before_missed_lookups(
-            read_spend_logs,
+            logs,
             request_ids,
             (*unread_path, *path),
-            (*await _spend_logs_along(read_spend_logs, request_ids, unread_path), *spend_logs),
+            (*await _spend_logs_along(logs, request_ids, unread_path), *spend_logs),
             depth + 1,
         )
     if first_turns_path is not None:
         return spend_logs
-    return await _with_session_turns_before(read_spend_logs, spend_logs)
+    return await _with_session_turns_before(logs, spend_logs)
 
 
 class ResponsesSessionHandler:
@@ -1263,7 +1202,6 @@ class ResponsesSessionHandler:
         if "litellm.proxy.proxy_server" not in sys.modules:
             return []
         from litellm.proxy.proxy_server import disable_spend_logs, prisma_client
-        from litellm.proxy.utils import query_raw_rows
 
         verbose_proxy_logger.debug("decoding response id=%s", previous_response_id)
 
@@ -1272,21 +1210,21 @@ class ResponsesSessionHandler:
         if prisma_client is None:
             return []
 
+        logs: Final = database_rows.SpendLogRowsRepository(prisma_client)
         max_attempts: Final = 1 if disable_spend_logs else RESPONSES_SESSION_LOOKUP_MAX_ATTEMPTS
         for attempt in range(max_attempts):
             if attempt:
                 await asyncio.sleep(RESPONSES_SESSION_LOOKUP_RETRY_INTERVAL)
-            read_spend_logs = partial(query_raw_rows, prisma_client.db)
-            referenced_rows = await read_spend_logs(_REFERENCED_ROWS_QUERY, request_ids)
+            referenced_rows = await logs.referenced_turns(request_ids)
             if not referenced_rows:
                 continue
             path = _path_through_referenced_rows(referenced_rows, request_ids)
             spend_logs = (
                 await _with_turns_before_missed_lookups(
-                    read_spend_logs, request_ids, path, await _spend_logs_along(read_spend_logs, request_ids, path)
+                    logs, request_ids, path, await _spend_logs_along(logs, request_ids, path)
                 )
                 if path is not None
-                else await read_spend_logs(_SESSION_QUERY, request_ids)
+                else await logs.owned_session_turns(request_ids)
             )
             verbose_proxy_logger.debug(
                 "Found the following spend logs for previous response id %s: %s",

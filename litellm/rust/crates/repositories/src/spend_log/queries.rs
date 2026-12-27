@@ -1167,6 +1167,51 @@ pub(super) async fn count_session_logs(
     .await?)
 }
 
+pub(super) async fn referenced_turns(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/referenced_turns.sql", ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn owned_session_turns(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/owned_session_turns.sql", ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn owned_turns_on_path(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+    path: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/owned_turns_on_path.sql", ids, path)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn earlier_owned_turns(
+    executor: impl sqlx::PgExecutor<'_>,
+    ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/earlier_owned_turns.sql", ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

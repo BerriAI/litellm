@@ -1641,6 +1641,90 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn referenced_turns(
+        &self,
+        ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::referenced_turns(db, ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn owned_session_turns(
+        &self,
+        ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::owned_session_turns(db, ids).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn owned_turns_on_path(
+        &self,
+        ids: &[String],
+        path: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::owned_turns_on_path(db, ids, path).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn earlier_owned_turns(
+        &self,
+        ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::earlier_owned_turns(db, ids).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

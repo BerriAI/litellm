@@ -5,19 +5,19 @@ User repository for database operations on LiteLLM_UserTable.
 import asyncio
 import json
 from collections.abc import Generator, Iterable, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
 from itertools import chain
-from typing import TYPE_CHECKING, Final, NamedTuple, Protocol, TypedDict
+from typing import TYPE_CHECKING, Final, NamedTuple, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Json, JsonValue, TypeAdapter
 from typing_extensions import ReadOnly
 
-from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.models.user import LiteLLM_UserTable, SCIMPlaceholder
 from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.base_repository import BaseRepository, DbRecord, record_to_dict
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, fetch_in_chunks
 from litellm.repositories.prisma_protocols import TableActions
@@ -25,7 +25,6 @@ from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
-    from prisma import Prisma
     from prisma import models as prisma_models
 
 _JSON_ENCODED_COLUMNS: Final = frozenset({"metadata", "model_spend", "model_max_budget", "budget_limits"})
@@ -43,20 +42,6 @@ class LensUserPrivacy(BaseModel):
 
 
 _USER_METADATA: Final = TypeAdapter(dict[str, JsonValue])
-_SHADOWING_PLACEHOLDERS_SQL: Final = """
-SELECT p.user_id AS placeholder_user_id,
-       array_agg(r.user_id ORDER BY r.user_id) AS resolved_user_ids,
-       p.teams AS team_ids
-FROM "LiteLLM_UserTable" p
-JOIN "LiteLLM_UserTable" r
-  ON r.user_id <> p.user_id
- AND (r.sso_user_id = p.user_id OR LOWER(r.user_email) = LOWER(p.user_id))
-WHERE p.sso_user_id IS NULL
-  AND NOT EXISTS (SELECT 1 FROM "LiteLLM_VerificationToken" k WHERE k.user_id = p.user_id)
-GROUP BY p.user_id, p.teams
-ORDER BY p.user_id
-"""
-
 _PLACEHOLDER_ROWS_ADAPTER: Final = TypeAdapter(tuple[SCIMPlaceholder, ...])
 _FREE_SSO_CREATION: Final[ContextVar[tuple[str | None, object] | None]] = ContextVar("free_sso_creation", default=None)
 
@@ -112,31 +97,20 @@ class InsertedUser(NamedTuple):
     created: bool
 
 
-class _UserDb(Protocol):
-    @property
-    def litellm_usertable(self) -> TableActions["prisma_models.LiteLLM_UserTable"]: ...
-
-
-class _UserTransaction(_UserDb, Protocol):
-    async def execute_raw(self, query: str) -> int: ...
-
-    async def query_raw(self, query: str, *args: object) -> object: ...
-
-
-class _PrismaClientView(Protocol):
-    def tx(self) -> AbstractAsyncContextManager[_UserTransaction]: ...
-
-
 class _UserTable(PrismaTableRepository["prisma_models.LiteLLM_UserTable"]):
     table_name = "litellm_usertable"
 
 
-async def _count_billable_users(table: TableActions["prisma_models.LiteLLM_UserTable"]) -> int:
-    from prisma import Json
-
-    total: Final = await table.count()
-    deactivated: Final = await table.count(where={"metadata": {"path": ["scim_active"], "equals": Json(False)}})
-    return max(0, total - deactivated)
+async def _insert_or_read(
+    users: database_rows.UserRowsRepository, user_id: str, data: Mapping[str, object]
+) -> "prisma_models.LiteLLM_UserTable":
+    inserted: Final = await users.insert_user_if_new(data)
+    if inserted is not None:
+        return inserted
+    existing: Final = await users.record_by_user_id(user_id, use_writer=True)
+    if existing is None:
+        raise RuntimeError("User removed during creation")
+    return existing
 
 
 class UserRepository(BaseRepository[LiteLLM_UserTable]):
@@ -173,7 +147,12 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         )
 
     async def find_by_id(self, id_value: str, id_field: str = "user_id") -> LiteLLM_UserTable | None:
-        return await super().find_by_id(id_value, id_field)
+        users: Final = database_rows.UserRowsRepository(self.prisma_client)
+        if id_field == "user_id":
+            return self._to_model(await users.record_by_user_id(id_value, use_writer=self._use_writer))
+        if id_field == "sso_user_id":
+            return self._to_model(await users.record_by_sso_user_id(id_value, use_writer=self._use_writer))
+        raise ValueError(f"Unknown unique field {id_field!r}")
 
     async def list_lens_exclusions(self, cursor: str | None, limit: int) -> tuple[str, ...]:
         return tuple(await rust_database.required_repository(RustUserRepository).lens_exclusions(cursor, limit))
@@ -286,27 +265,18 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
     async def find_by_emails(self, user_emails: Sequence[str]) -> Sequence[LiteLLM_UserTable]:
         """Every user whose email matches one of ``user_emails``, ignoring case.
 
-        A roster entry stored by email can differ in case from its user row (member_add
-        resolves emails case-insensitively), so an exact match would miss it. The list goes
-        out in slices of ``IN_LIST_CHUNK_SIZE`` so one statement stays under Postgres's
-        bind-parameter cap; ``chunked_in.find_many_in`` cannot carry the insensitive mode.
+        Keys are compared as values, including addresses containing percent and underscore.
         """
         unique: Final = sorted(frozenset(user_emails))
         pages: Final = tuple(
             [
-                await self.find_many(
-                    where={
-                        "user_email": {
-                            # bounded-ok: sliced to IN_LIST_CHUNK_SIZE values per statement
-                            "in": unique[start : start + IN_LIST_CHUNK_SIZE],
-                            "mode": "insensitive",
-                        }
-                    }
+                await database_rows.UserRowsRepository(self.prisma_client).records_by_emails(
+                    unique[start : start + IN_LIST_CHUNK_SIZE], use_writer=self._use_writer
                 )
                 for start in range(0, len(unique), IN_LIST_CHUNK_SIZE)
             ]
         )
-        return tuple(chain.from_iterable(pages))
+        return tuple(self._to_model_list(chain.from_iterable(pages)))
 
     async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in an organization."""
@@ -316,9 +286,11 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         """Find all users in a team."""
         return await self.find_many(where={"teams": {"has": team_id}})
 
-    async def find_shadowing_placeholders(self, tx: "Prisma") -> tuple[SCIMPlaceholder, ...]:
+    async def find_shadowing_placeholders(
+        self, tx: database_transactions.QueryTransaction
+    ) -> tuple[SCIMPlaceholder, ...]:
         """Users with no SSO id and no virtual keys whose id is another user's SSO id or email."""
-        rows: Final = await tx.query_raw(_SHADOWING_PLACEHOLDERS_SQL)
+        rows: Final = await database_rows.UserRowsRepository(tx).shadowing_placeholders()
         return _PLACEHOLDER_ROWS_ADAPTER.validate_python(rows)
 
     async def count_billable_users(self) -> int:
@@ -329,36 +301,32 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         null, or true all count, so seats are counted as total users minus
         the deactivated ones.
         """
-        return await _count_billable_users(self.table)
+        return await database_rows.UserRowsRepository(self.prisma_client).billable_users(use_writer=self._use_writer)
 
     async def upsert_user(
         self, data: Mapping[str, object], *, allow_existing: bool = True
     ) -> "prisma_models.LiteLLM_UserTable | None":
         """Return the user row, or None when a new free SSO user would exceed capacity."""
+        users: Final = database_rows.UserRowsRepository(self.prisma_client)
         scope: Final = _FREE_SSO_CREATION.get()
-        if (
-            scope is None
-            or (scope[0] is not None and scope[0] != data["user_id"])
-            or scope[1] is not asyncio.current_task()
-        ):
+        user_id: Final = data["user_id"]
+        if not isinstance(user_id, str):
+            raise TypeError("Expected a user id")
+        scoped: Final = scope is not None and scope[0] in (None, user_id) and scope[1] is asyncio.current_task()
+        if not scoped:
             if not allow_existing:
-                return await self.table.create(data=dict(data))
-            return await self.table.upsert(
-                where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
-            )
+                return await users.create_user_record(data)
+            return await _insert_or_read(users, user_id, data)
 
-        client: Final = require_attributes(self._connected_client(), _PrismaClientView, "tx")
-        async with client.tx() as transaction:
-            await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
-            await transaction.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock(468530001)")
-            existing: Final = await transaction.litellm_usertable.find_unique(where={"user_id": data["user_id"]})
+        async with database_transactions.transaction(self.prisma_client, mode="read_committed") as transaction:
+            locked: Final = database_rows.UserRowsRepository(transaction)
+            await locked.lock_free_sso_seats()
+            existing: Final = await locked.record_by_user_id(user_id)
             if existing is not None:
                 return existing
-            if await _count_billable_users(transaction.litellm_usertable) >= 5:
+            if await locked.billable_users() >= 5:
                 return None
-            return await transaction.litellm_usertable.upsert(
-                where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}
-            )
+            return await _insert_or_read(locked, user_id, data)
 
     async def create_user(
         self,

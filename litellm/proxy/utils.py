@@ -7549,12 +7549,29 @@ _LOCK_TEAMS_BY_ID_SQL: Final = (
 )
 
 
+def _unknown_organization(organization_id: object) -> HTTPException:
+    return HTTPException(
+        status_code=400,
+        detail={
+            "error": f"Foreign Key Constraint failed. Organization ID={organization_id} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."
+        },
+    )
+
+
 class _UniqueConflictMetadata(Protocol):
     @property
     def meta(self) -> object: ...
 
 
-def _user_unique_conflict_message(error: _UniqueConflictMetadata, user_id: object) -> str:
+def _user_unique_conflict_message(
+    error: _UniqueConflictMetadata | database_transactions.QueryFailure, user_id: object
+) -> str:
+    if isinstance(error, database_transactions.QueryFailure):
+        if error.constraint == "LiteLLM_UserTable_pkey":
+            return f"User with id {user_id} already exists"
+        if error.constraint == "LiteLLM_UserTable_sso_user_id_key":
+            return "User with this sso_user_id already exists"
+        return "User conflicts with an existing unique value"
     match error.meta:
         case {"target": ["user_id"]}:
             return f"User with id {user_id} already exists"
@@ -7564,7 +7581,9 @@ def _user_unique_conflict_message(error: _UniqueConflictMetadata, user_id: objec
             return "User conflicts with an existing unique value"
 
 
-def _raise_user_unique_conflict(error: "UniqueViolationError", user_id: object, *, allow_existing: bool) -> NoReturn:
+def _raise_user_unique_conflict(
+    error: "UniqueViolationError | database_transactions.QueryFailure", user_id: object, *, allow_existing: bool
+) -> NoReturn:
     if allow_existing:
         raise error
     raise HTTPException(
@@ -8366,6 +8385,37 @@ class PrismaClient:
         return db_data
 
     # Define a retrying strategy with exponential backoff
+    async def _insert_user_row(
+        self, data: Mapping[str, object], allow_existing_user: bool
+    ) -> "prisma_models.LiteLLM_UserTable":
+        from prisma.errors import UniqueViolationError
+
+        db_data: Final = self.jsonify_object(data=data)
+        try:
+            new_user_row: Final = await UserRepository(self).upsert_user(db_data, allow_existing=allow_existing_user)
+            if new_user_row is None:
+                raise HTTPException(
+                    status_code=403,
+                    detail=(
+                        "SSO for more than 5 users requires a LiteLLM Enterprise license. "
+                        "Existing users can still sign in."
+                    ),
+                )
+        except database_transactions.QueryFailure as failure:
+            if failure.sqlstate == "23505":
+                _raise_user_unique_conflict(failure, db_data["user_id"], allow_existing=allow_existing_user)
+            if failure.sqlstate == "23503" and failure.constraint == "LiteLLM_UserTable_organization_id_fkey":
+                raise _unknown_organization(db_data["organization_id"]) from failure
+            raise
+        except UniqueViolationError as e:
+            _raise_user_unique_conflict(e, db_data["user_id"], allow_existing=allow_existing_user)
+        except Exception as e:
+            if "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`" in str(e):
+                raise _unknown_organization(db_data["organization_id"]) from e
+            raise
+        verbose_proxy_logger.info("Data Inserted into User Table")
+        return new_user_row
+
     @backoff.on_exception(
         backoff.expo,
         Exception,  # base exception to catch for the backoff
@@ -8421,34 +8471,7 @@ class PrismaClient:
                 verbose_proxy_logger.info("Data Inserted into Keys Table")
                 return new_verification_token
             elif table_name == "user":
-                from prisma.errors import UniqueViolationError
-
-                db_data = self.jsonify_object(data=data)
-                try:
-                    new_user_row: Final = await UserRepository(self).upsert_user(
-                        db_data, allow_existing=allow_existing_user
-                    )
-                    if new_user_row is None:
-                        raise HTTPException(
-                            status_code=403,
-                            detail="SSO for more than 5 users requires a LiteLLM Enterprise license. Existing users can still sign in.",
-                        )
-                except UniqueViolationError as e:
-                    _raise_user_unique_conflict(e, db_data["user_id"], allow_existing=allow_existing_user)
-                except Exception as e:
-                    if (
-                        "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`"
-                        in str(e)
-                    ):
-                        raise HTTPException(
-                            status_code=400,
-                            detail={
-                                "error": f"Foreign Key Constraint failed. Organization ID={db_data['organization_id']} does not exist in LiteLLM_OrganizationTable. Create via `/organization/new`."
-                            },
-                        )
-                    raise e
-                verbose_proxy_logger.info("Data Inserted into User Table")
-                return new_user_row
+                return await self._insert_user_row(data, allow_existing_user)
             elif table_name == "team":
                 db_data = self.jsonify_team_object(db_data=data)
                 new_team_row: Final = await TeamRepository(self).table.upsert(

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_UserTable\" AS r (\"rollover_max_budget\", \"rollover_credit\", \"budget_limits\", \"user_id\", \"user_alias\", \"team_id\", \"sso_user_id\", \"organization_id\", \"object_permission_id\", \"password\", \"password_reset_required\", \"last_breach_check_at\", \"teams\", \"user_role\", \"max_budget\", \"spend\", \"user_email\", \"models\", \"metadata\", \"max_parallel_requests\", \"tpm_limit\", \"rpm_limit\", \"budget_duration\", \"budget_reset_at\", \"allowed_cache_controls\", \"policies\", \"model_spend\", \"model_max_budget\", \"created_at\", \"updated_at\")\nSELECT v.\"rollover_max_budget\",\n        v.\"rollover_credit\",\n        ($1::jsonb ->> 'budget_limits')::jsonb,\n        v.\"user_id\",\n        v.\"user_alias\",\n        v.\"team_id\",\n        v.\"sso_user_id\",\n        v.\"organization_id\",\n        v.\"object_permission_id\",\n        v.\"password\",\n        v.\"password_reset_required\",\n        v.\"last_breach_check_at\",\n        CASE WHEN $1::jsonb ? 'teams' THEN v.\"teams\" ELSE '{}' END,\n        v.\"user_role\",\n        v.\"max_budget\",\n        CASE WHEN $1::jsonb ? 'spend' THEN v.\"spend\" ELSE 0.0 END,\n        v.\"user_email\",\n        v.\"models\",\n        CASE WHEN $1::jsonb ? 'metadata' THEN ($1::jsonb ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"max_parallel_requests\",\n        v.\"tpm_limit\",\n        v.\"rpm_limit\",\n        v.\"budget_duration\",\n        v.\"budget_reset_at\",\n        CASE WHEN $1::jsonb ? 'allowed_cache_controls' THEN v.\"allowed_cache_controls\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'policies' THEN v.\"policies\" ELSE '{}' END,\n        CASE WHEN $1::jsonb ? 'model_spend' THEN ($1::jsonb ->> 'model_spend')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'model_max_budget' THEN ($1::jsonb ->> 'model_max_budget')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'created_at' THEN v.\"created_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END,\n        CASE WHEN $1::jsonb ? 'updated_at' THEN v.\"updated_at\" ELSE (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC') END\nFROM jsonb_populate_record(NULL::\"LiteLLM_UserTable\", $1::jsonb) AS v\nON CONFLICT (\"user_id\") DO NOTHING\nRETURNING (to_jsonb(r) - 'lens_self_opted_out' - 'lens_admin_excluded') || jsonb_build_object(\n    'budget_limits', r.\"budget_limits\"::text,\n    'last_breach_check_at', to_char(r.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'teams', COALESCE(to_jsonb(r.\"teams\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_cache_controls', COALESCE(to_jsonb(r.\"allowed_cache_controls\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "0746a144b0e95e7465f11f5e80665ca439786964e0fd45ad0c43f8b5dd1d4863"
+}

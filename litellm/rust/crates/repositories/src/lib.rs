@@ -14,6 +14,7 @@ macro_rules_attribute::attribute_alias! {
 }
 
 mod access_group;
+mod adaptive_router_session;
 mod adaptive_router_state;
 mod agent;
 mod agent_identity;
@@ -81,6 +82,7 @@ mod key_owners;
 mod managed_file;
 mod managed_file_content;
 mod managed_object;
+mod managed_vector_store;
 mod managed_vector_store_index;
 mod managed_vector_stores;
 mod mcp_server;
@@ -139,7 +141,9 @@ mod verified_subject;
 mod workflow;
 
 pub use access_group::{AccessGroup, AccessGroupRepository};
+pub use adaptive_router_session::AdaptiveRouterSessionRepository;
 pub use adaptive_router_state::AdaptiveRouterStateRepository;
+pub use adaptive_router_state::AddSignalsParams;
 pub use agent::AgentRepository;
 pub use agent_identity::AgentIdentityRepository;
 pub use agent_revision::AgentRevisionRepository;
@@ -224,6 +228,8 @@ pub use managed_object::LegacyPollingBatchesParams;
 pub use managed_object::ManagedObjectRepository;
 pub use managed_object::PollingBatchesParams;
 pub use managed_object::VisibleBatchPageParams;
+pub use managed_vector_store::ManagedVectorStoreRepository;
+pub use managed_vector_store::VisibleResourcesParams;
 pub use managed_vector_store_index::ManagedVectorStoreIndexRepository;
 pub use managed_vector_stores::ManagedVectorStoresRepository;
 pub use mcp_server::McpServerRepository;

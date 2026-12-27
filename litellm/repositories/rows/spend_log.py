@@ -723,3 +723,49 @@ class SpendLogRowsRepository:
         return await self._repository.count_session_logs(
             session_id, (unrestricted, owner, list(teams)), use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def referenced_turns(self, ids: Sequence[str], *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.referenced_turns(
+            list(ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored,
+            timestamp_columns=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
+            float_columns=("spend",),
+        )
+
+    async def owned_session_turns(
+        self, ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owned_session_turns(
+            list(ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored,
+            timestamp_columns=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
+            float_columns=("spend",),
+        )
+
+    async def owned_turns_on_path(
+        self, ids: Sequence[str], path: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.owned_turns_on_path(
+            list(ids), list(path), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored,
+            timestamp_columns=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
+            float_columns=("spend",),
+        )
+
+    async def earlier_owned_turns(
+        self, ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.earlier_owned_turns(
+            list(ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(
+            stored,
+            timestamp_columns=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
+            float_columns=("spend",),
+        )

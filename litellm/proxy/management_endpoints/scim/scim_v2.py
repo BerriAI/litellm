@@ -108,6 +108,7 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     premium_user_check,
 )
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 from litellm.repositories.chunked_in import fetch_in_chunks, find_many_in
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -2124,7 +2125,7 @@ async def list_placeholders() -> tuple[SCIMPlaceholder, ...]:
     """
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
-        async with prisma_client.tx() as tx:
+        async with database_transactions.transaction(prisma_client) as tx:
             return await UserRepository(prisma_client).find_shadowing_placeholders(tx)
     except Exception as e:
         raise handle_exception_on_proxy(e)

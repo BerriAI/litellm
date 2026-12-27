@@ -37,4 +37,33 @@ impl RustAdaptiveRouterStateRepository {
             })?,
         )
     }
+
+    fn add_signals<'py>(
+        &self,
+        py: Python<'py>,
+        cell: (String, String, String),
+        signals: (f64, f64, i32),
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (router, request_type, model) = cell;
+        let (alpha, beta, samples) = signals;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .add_signals(litellm_repositories::AddSignalsParams {
+                        router: &router,
+                        request_type: &request_type,
+                        model: &model,
+                        alpha,
+                        beta,
+                        samples,
+                    })
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
 }

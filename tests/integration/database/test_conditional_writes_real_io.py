@@ -978,3 +978,142 @@ async def test_file_replacements_and_batch_state_changes_reject_stale_snapshots(
             and final.updated_by == file_id
             and final.file_object == {"done": True}
         )
+
+
+@pytest.mark.asyncio
+async def test_only_one_sso_claim_takes_the_last_seat_and_existing_users_can_sign_in() -> None:
+    from litellm.repositories.user_repository import UserRepository, free_sso_user_creation
+
+    with migrated_database() as isolated:
+        async with connected_proxy_database(isolated) as client:
+            users: Final = UserRepository(client, use_writer=True)
+            for flag in (None, True, "false", False):
+                await users.upsert_user({"user_id": uuid.uuid4().hex, "metadata": {"scim_active": flag}})
+            active: Final = uuid.uuid4().hex
+            await users.upsert_user({"user_id": active, "user_alias": "first"})
+            assert await users.count_billable_users() == 4
+
+            async def admit(identity: str) -> str | None:
+                with free_sso_user_creation(identity):
+                    row: Final = await users.upsert_user({"user_id": identity, "user_alias": "replacement"})
+                    return row.user_id if row else None
+
+            attempts: Final = await asyncio.gather(*(admit(uuid.uuid4().hex) for _ in range(4)))
+            assert attempts.count(None) == 3
+            assert await admit(active) == active
+            unchanged: Final = await users.find_by_id(active)
+            assert unchanged is not None and unchanged.user_alias == "first"
+            assert await users.count_billable_users() == 5
+
+
+@pytest.mark.asyncio
+async def test_user_conflicts_keep_the_id_and_sso_messages_distinct_and_do_not_mutate_the_winner(writer: str) -> None:
+    from litellm.repositories.user_repository import UserRepository
+
+    owner, external, other = (uuid.uuid4().hex for _ in range(3))
+    async with connected_proxy_database(writer) as client:
+        request: Final = {"user_id": owner, "sso_user_id": external, "user_email": owner + "_A@example.invalid"}
+        await client.insert_data(request, "user", allow_existing_user=False)
+        await client.insert_data({"user_id": owner, "user_email": "different@example.invalid"}, "user")
+        with pytest.raises(HTTPException) as repeated:
+            await client.insert_data(request, "user", allow_existing_user=False)
+        with pytest.raises(HTTPException) as conflict:
+            await client.insert_data({**request, "user_id": other}, "user", allow_existing_user=False)
+        assert repeated.value.status_code == conflict.value.status_code == 409
+        assert repeated.value.detail == {"error": f"User with id {owner} already exists"}
+        assert conflict.value.detail == {"error": "User with this sso_user_id already exists"}
+        users: Final = UserRepository(client, use_writer=True)
+        assert await users.find_by_id(other) is None
+        (found,) = await users.find_by_emails([request["user_email"].lower()])
+        assert found.user_id == owner
+        assert await users.find_by_id(external, "sso_user_id") == found
+        assert not await users.find_by_emails([owner + "%a@example.invalid"])
+
+
+@pytest.mark.asyncio
+async def test_a_response_branch_excludes_siblings_and_other_owners_even_when_named_in_the_path(
+    writer: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.responses.litellm_completion_transformation.session_handler import (
+        PREVIOUS_RESPONSE_IDS_METADATA_KEY,
+        ResponsesSessionHandler,
+    )
+
+    session, owner, other, root, branch, sibling, foreign = (uuid.uuid4().hex for _ in range(7))
+    for position, (request, actor, history) in enumerate(
+        ((root, owner, []), (sibling, owner, []), (foreign, other, []), (branch, owner, [root, foreign]))
+    ):
+        write_rows(
+            """INSERT INTO "LiteLLM_SpendLogs" (request_id, session_id, "user", metadata, call_type,"startTime","endTime")
+            VALUES (%s,%s,%s,%s::jsonb,'responses', now(), now() + %s::int*interval '1 second')""",
+            (request, session, actor, json.dumps({PREVIOUS_RESPONSE_IDS_METADATA_KEY: history}), str(position)),
+            database_url=writer,
+        )
+    async with connected_proxy_database(writer) as client:
+        monkeypatch.setattr(proxy_server, "prisma_client", client)
+        turns: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(branch)
+        assert [turn["request_id"] for turn in turns] == [root, branch]
+        write_rows(
+            "UPDATE \"LiteLLM_SpendLogs\" SET metadata='{}'::jsonb WHERE request_id=%s", (branch,), database_url=writer
+        )
+        legacy: Final = await ResponsesSessionHandler.get_all_spend_logs_for_previous_response_id(branch)
+        assert [turn["request_id"] for turn in legacy] == [root, sibling, branch]
+
+
+@pytest.mark.asyncio
+async def test_adaptive_router_sums_worker_deltas_and_keeps_only_the_latest_session_snapshot(writer: str) -> None:
+    from litellm.router_strategy.adaptive_router.update_queue import AdaptiveRouterUpdateQueue
+
+    router, session, model = (uuid.uuid4().hex for _ in range(3))
+    async with connected_proxy_database(writer) as client:
+
+        async def flush(weight: float) -> None:
+            queue: Final = AdaptiveRouterUpdateQueue()
+            await queue.add_state_delta(router, "request", model, weight, 0.5)
+            await queue.add_state_delta(router, "request", model, weight, 0.25)
+            await queue.flush_state_to_db(client)
+
+        await asyncio.gather(flush(1), flush(2))
+        sessions: Final = AdaptiveRouterUpdateQueue()
+        for count in (3, 1):
+            await sessions.add_session_state(
+                session, router, model, {"classified_type": "request", "failure_count": count}
+            )
+            await sessions.flush_session_to_db(client)
+    assert read_rows(
+        'SELECT alpha, beta, total_samples FROM "LiteLLM_AdaptiveRouterState" WHERE router_name=%s',
+        (router,),
+        database_url=writer,
+    ) == [{"alpha": 6.0, "beta": 1.5, "total_samples": 4}]
+    assert read_rows(
+        'SELECT failure_count FROM "LiteLLM_AdaptiveRouterSession" WHERE session_id=%s', (session,), database_url=writer
+    ) == [{"failure_count": 1}]
+
+
+@pytest.mark.asyncio
+async def test_shared_managed_resources_combine_user_and_team_scope_without_widening_access(writer: str) -> None:
+    from litellm.repositories.rows import ManagedVectorStoreRowsRepository
+
+    owner, other, team = (uuid.uuid4().hex for _ in range(3))
+    async with connected_proxy_database(writer) as client:
+        stores: Final = ManagedVectorStoreRowsRepository(client)
+        for identifier, creator, group in (("mine", owner, None), ("shared", other, team), ("hidden", other, None)):
+            await stores.store_resource(
+                {
+                    "unified_resource_id": owner + identifier,
+                    "model_mappings": {"deployment": identifier},
+                    "created_by": creator,
+                    "team_id": group,
+                    "resource_object": {"name": identifier},
+                }
+            )
+        visible: Final = await stores.visible_resources(False, owner, team, None, None, 20)
+        assert {store.unified_resource_id for store in visible} == {owner + "mine", owner + "shared"}
+        assert not await stores.visible_resources(False, None, None, None, None, 20)
+        assert not await stores.visible_resources(
+            False, owner, team, None, json.dumps({"unified_resource_id": owner + "hidden"}), 20
+        )
+        assert await stores.delete_by_unified_resource_id(owner + "shared")
+        assert await stores.first_record_by_unified_resource_id(owner + "shared", use_writer=True) is None

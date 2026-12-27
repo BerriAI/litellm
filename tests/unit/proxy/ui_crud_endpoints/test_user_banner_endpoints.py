@@ -18,6 +18,8 @@ from litellm.repositories.user_banner_repository import UserBannerRepository
 from tests._master_key import MASTER_KEY
 from tests._support.native_database import native_database
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 client = TestClient(app)
 
 PUBLISHED_BANNER = {

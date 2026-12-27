@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH matching_session AS (\n    SELECT session_id, api_key, \"user\", team_id, \"endTime\"\n    FROM \"LiteLLM_SpendLogs\"\n    WHERE request_id = ANY($1::text[])\n)\nSELECT *\nFROM \"LiteLLM_SpendLogs\" AS logs\nWHERE logs.session_id IN (SELECT session_id FROM matching_session) AND\nEXISTS (\n    SELECT 1\n    FROM matching_session\n    WHERE matching_session.session_id = logs.session_id AND logs.\"endTime\" < matching_session.\"endTime\"\n      AND (\n          matching_session.\"user\" = logs.\"user\"\n          OR (matching_session.\"user\" IS NULL AND logs.\"user\" IS NULL)\n      )\n      AND (\n          matching_session.team_id = logs.team_id\n          OR (matching_session.team_id IS NULL AND logs.team_id IS NULL)\n      )\n      AND (\n          COALESCE(matching_session.\"user\", '') <> ''\n          OR COALESCE(matching_session.team_id, '') <> ''\n          OR (\n              COALESCE(matching_session.api_key, '') <> ''\n              AND matching_session.api_key = logs.api_key\n          )\n      )\n)\n\nORDER BY \"endTime\" ASC\n)\nSELECT to_jsonb(result) || jsonb_build_object('startTime', to_char(result.\"startTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'endTime', to_char(result.\"endTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'completionStartTime', to_char(result.\"completionStartTime\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'created_at', to_char(result.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'), 'updated_at', to_char(result.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a636cdd99d5531b1e17e2d04b1adfed8671f45d3e8e38ad8a167d9dd3d144396"
+}

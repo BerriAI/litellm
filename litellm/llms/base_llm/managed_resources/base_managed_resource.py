@@ -6,19 +6,17 @@ import base64
 import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final, Generic, Literal, Protocol, TypeVar, cast, runtime_checkable
-
-from pydantic import TypeAdapter
+from typing import TYPE_CHECKING, Any, Final, Generic, Protocol, TypeVar, cast, runtime_checkable
 
 from litellm import verbose_logger
 from litellm._internal_context import with_service_target
-from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_list_page,
     build_owner_filter,
     can_access_resource,
     resolve_resource_owner_id,
 )
+from litellm.repositories import rows as database_rows
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 MANAGED_RESOURCES_TARGET: Final = "managed_resources"
@@ -43,31 +41,10 @@ else:
 # Generic type for resource objects
 ResourceObjectType = TypeVar("ResourceObjectType")
 
-_UNTYPED_VALUE: Final = TypeAdapter(object)
-
 
 @runtime_checkable
 class _HasIdentifier(Protocol):
     id: str
-
-
-class _ManagedResourceRecord(Protocol[ResourceObjectType]):
-    unified_resource_id: str
-    resource_object: ResourceObjectType
-
-    def model_dump(self) -> dict[str, object]: ...
-
-
-class _ManagedResourceTable(Protocol[ResourceObjectType]):
-    async def create(self, *, data: Mapping[str, object]) -> object: ...
-
-    async def find_first(self, *, where: Mapping[str, object]) -> _ManagedResourceRecord[ResourceObjectType] | None: ...
-
-    async def find_many(
-        self, *, where: Mapping[str, object], take: int, order: Mapping[str, str]
-    ) -> list[_ManagedResourceRecord[ResourceObjectType]]: ...
-
-    async def delete(self, *, where: Mapping[str, object]) -> object: ...
 
 
 class BaseManagedResource(ABC, Generic[ResourceObjectType]):
@@ -96,14 +73,10 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         self.internal_usage_cache = internal_usage_cache
         self.prisma_client = prisma_client
 
-    def _resource_table(
-        self, method: Literal["create", "find_first", "find_many"]
-    ) -> _ManagedResourceTable[ResourceObjectType]:
-        return require_attributes(
-            _UNTYPED_VALUE.validate_python(getattr(self.prisma_client.db, self.table_name)),
-            _ManagedResourceTable[ResourceObjectType],
-            method,
-        )
+    def _resources(self) -> database_rows.ManagedVectorStoreRowsRepository:
+        if self.table_name != "litellm_managedvectorstoretable":
+            raise ValueError(f"Unsupported managed resource table {self.table_name!r}")
+        return database_rows.ManagedVectorStoreRowsRepository(self.prisma_client)
 
     # ============================================================================
     #                          ABSTRACT METHODS
@@ -247,12 +220,8 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             db_data.update(additional_db_fields)
 
         # Store in database
-        table: Final = self._resource_table("create")
-        result: Final = await table.create(data=db_data)
-
-        verbose_logger.debug(
-            "LiteLLM Managed %s with id=%s stored in db: %s", self.resource_type, unified_resource_id, result
-        )
+        await self._resources().store_resource(db_data)
+        verbose_logger.debug("Stored managed %s with id=%s", self.resource_type, unified_resource_id)
 
     @with_service_target(MANAGED_RESOURCES_TARGET)
     async def get_unified_resource_id(
@@ -283,8 +252,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             return result
 
         # Check database
-        table: Final = self._resource_table("find_first")
-        db_object: Final = await table.find_first(where={"unified_resource_id": unified_resource_id})
+        db_object: Final = await self._resources().first_record_by_unified_resource_id(unified_resource_id)
 
         if db_object:
             return db_object.model_dump()
@@ -308,8 +276,7 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
             The deleted resource object or None if not found
         """
         # Get old value from database
-        table: Final = self._resource_table("find_first")
-        initial_value: Final = await table.find_first(where={"unified_resource_id": unified_resource_id})
+        initial_value: Final = await self._resources().first_record_by_unified_resource_id(unified_resource_id)
 
         if initial_value is None:
             raise Exception(f"LiteLLM Managed {self.resource_type} with id={unified_resource_id} not found")
@@ -322,9 +289,9 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         )
 
         # Delete from database
-        await table.delete(where={"unified_resource_id": unified_resource_id})
+        await self._resources().delete_by_unified_resource_id(unified_resource_id)
 
-        return initial_value.resource_object
+        return cast(ResourceObjectType | None, initial_value.resource_object)
 
     async def can_user_access_unified_resource_id(
         self,
@@ -503,22 +470,13 @@ class BaseManagedResource(ABC, Generic[ResourceObjectType]):
         if owner_filter is None:
             return build_list_page([])
 
-        where_clause: Final[dict[str, object]] = {**owner_filter}
-
-        if after:
-            where_clause["id"] = {"gt": after}
-
-        # Add additional filters
-        if additional_filters:
-            where_clause.update(additional_filters)
-
-        # Fetch resources
-        fetch_limit: Final = limit or 20
-        table: Final = self._resource_table("find_many")
-        resources: Final = await table.find_many(
-            where=where_clause,
-            take=fetch_limit,
-            order={"created_at": "desc"},
+        resources: Final = await self._resources().visible_resources(
+            not owner_filter,
+            resolve_resource_owner_id(user_api_key_dict),
+            user_api_key_dict.team_id,
+            after or None,
+            json.dumps(dict(additional_filters)) if additional_filters else None,
+            limit or 20,
         )
 
         resource_objects: Final[list[object]] = []

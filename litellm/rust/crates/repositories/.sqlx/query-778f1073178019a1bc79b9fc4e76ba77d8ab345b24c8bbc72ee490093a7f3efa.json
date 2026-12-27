@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_AdaptiveRouterState\" AS r (router_name, request_type, model_name, alpha, beta, total_samples)\nVALUES ($1, $2, $3, $4, $5, $6)\nON CONFLICT (router_name, request_type, model_name) DO UPDATE SET\n    alpha = r.alpha + EXCLUDED.alpha,\n    beta = r.beta + EXCLUDED.beta,\n    total_samples = r.total_samples + EXCLUDED.total_samples,\n    last_updated_at = date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Float8",
+        "Float8",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "778f1073178019a1bc79b9fc4e76ba77d8ab345b24c8bbc72ee490093a7f3efa"
+}

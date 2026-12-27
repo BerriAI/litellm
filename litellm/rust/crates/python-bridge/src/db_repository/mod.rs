@@ -2,6 +2,7 @@
 //! hands its answers to Python as plain values or JSON text for `model_validate_json`.
 
 mod access_group;
+mod adaptive_router_session;
 mod adaptive_router_state;
 mod agent;
 mod agent_identity;
@@ -66,6 +67,7 @@ mod key_owners;
 mod managed_file;
 mod managed_file_content;
 mod managed_object;
+mod managed_vector_store;
 mod managed_vector_store_index;
 mod managed_vector_stores;
 mod mcp_server;
@@ -119,6 +121,7 @@ mod verified_subject;
 mod workflow;
 
 pub(crate) use access_group::RustAccessGroupRepository;
+pub(crate) use adaptive_router_session::RustAdaptiveRouterSessionRepository;
 pub(crate) use adaptive_router_state::RustAdaptiveRouterStateRepository;
 pub(crate) use agent::RustAgentRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
@@ -183,6 +186,7 @@ pub(crate) use key_owners::RustKeyOwnersRepository;
 pub(crate) use managed_file::RustManagedFileRepository;
 pub(crate) use managed_file_content::RustManagedFileContentRepository;
 pub(crate) use managed_object::RustManagedObjectRepository;
+pub(crate) use managed_vector_store::RustManagedVectorStoreRepository;
 pub(crate) use managed_vector_store_index::RustManagedVectorStoreIndexRepository;
 pub(crate) use managed_vector_stores::RustManagedVectorStoresRepository;
 pub(crate) use mcp_server::RustMcpServerRepository;

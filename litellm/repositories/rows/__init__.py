@@ -1,4 +1,5 @@
 from .access_group import AccessGroupRowsRepository as AccessGroupRowsRepository
+from .adaptive_router_session import AdaptiveRouterSessionRowsRepository as AdaptiveRouterSessionRowsRepository
 from .adaptive_router_state import AdaptiveRouterStateRowsRepository as AdaptiveRouterStateRowsRepository
 from .agent import AgentRowsRepository as AgentRowsRepository
 from .agent_identity import AgentIdentityRowsRepository as AgentIdentityRowsRepository
@@ -79,6 +80,7 @@ from .key_lookup import KeyLookupRowsRepository as KeyLookupRowsRepository
 from .managed_file import ManagedFileRowsRepository as ManagedFileRowsRepository
 from .managed_file_content import ManagedFileContentRowsRepository as ManagedFileContentRowsRepository
 from .managed_object import ManagedObjectRowsRepository as ManagedObjectRowsRepository
+from .managed_vector_store import ManagedVectorStoreRowsRepository as ManagedVectorStoreRowsRepository
 from .managed_vector_store_index import ManagedVectorStoreIndexRowsRepository as ManagedVectorStoreIndexRowsRepository
 from .managed_vector_stores import ManagedVectorStoresRowsRepository as ManagedVectorStoresRowsRepository
 from .mcp_server import McpServerRowsRepository as McpServerRowsRepository
