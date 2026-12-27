@@ -2295,6 +2295,11 @@ async def get_user_info_from_db(
             )
             if user_info is not None:
                 break
+        found_by_mapped_id_only: Final = (
+            user_info is not None
+            and user_info.user_id == mapped_user_id
+            and mapped_user_id not in (alternate_user_id, provider_id)
+        )
 
         verbose_proxy_logger.debug(
             "user_info: %s; litellm.default_internal_user_params: %s", user_info, litellm.default_internal_user_params
@@ -2318,6 +2323,7 @@ async def get_user_info_from_db(
             user_defined_values=new_user_values,
             prisma_client=prisma_client,
             raise_database_outage=resolved_by_database_only,
+            role_from_handler=found_by_mapped_id_only,
         )
         if user_info is not None and user_info.user_id is not None:
             # auth serves the cached user, so a role this sign-in just changed must not outlive the update
@@ -2415,6 +2421,15 @@ def _build_sso_user_update_data(
             verbose_proxy_logger.info("Updating user %s role from SSO: %s", user_id, sso_role_str)
 
     return update_data
+
+
+def _with_handler_role(update_data: Mapping[str, object], handler_role: str | None) -> Mapping[str, object]:
+    """The update for an account a custom SSO handler mapped: its role is the handler's, never the provider's"""
+    role: Final = handler_role.value if isinstance(handler_role, LitellmUserRoles) else handler_role
+    return {
+        **{field: value for field, value in update_data.items() if field != "user_role"},
+        **({"user_role": role} if _should_use_role_from_sso_response(role) else {}),
+    }
 
 
 async def _sync_admitted_cli_sso_user(
@@ -4212,6 +4227,7 @@ class SSOAuthenticationHandler:
         user_defined_values: SSOUserDefinedValues | None,
         prisma_client: PrismaClient,
         raise_database_outage: bool = False,
+        role_from_handler: bool = False,
     ):
         """
         Connects the SSO Users to the User Table in LiteLLM DB
@@ -4222,11 +4238,16 @@ class SSOAuthenticationHandler:
         try:
             if user_info is not None:
                 user_id: Final = user_info.user_id
-                update_data: Final = _build_sso_user_update_data(
+                sso_update_data: Final = _build_sso_user_update_data(
                     result=result,
                     user_email=user_email,
                     user_id=user_id,
                     existing_user_alias=user_info.user_alias if isinstance(user_info, LiteLLM_UserTable) else None,
+                )
+                update_data: Final = (
+                    _with_handler_role(sso_update_data, user_defined_values.get("user_role"))
+                    if role_from_handler and user_defined_values is not None
+                    else sso_update_data
                 )
 
                 await _user_meta_db(UserRepository(prisma_client)).update_many(
