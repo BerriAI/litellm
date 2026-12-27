@@ -23046,10 +23046,10 @@ async def test_upstream_preparation_preserves_windows_command_and_caller_environ
 
 @pytest.mark.asyncio
 async def test_upstream_preparation_honors_case_sensitive_extra_command(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.proxy.mcp_server import upstream
+    from litellm.proxy.mcp_server import stdio_gate
 
     monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
-    monkeypatch.setattr(upstream, "MCP_STDIO_ALLOWED_COMMANDS", frozenset({"CustomRunner"}))
+    monkeypatch.setattr(stdio_gate, "MCP_STDIO_ALLOWED_COMMANDS", frozenset({"CustomRunner"}))
     server: Final = MCPServer(
         server_id="custom-stdio",
         name="custom-stdio",

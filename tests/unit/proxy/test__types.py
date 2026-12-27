@@ -1,9 +1,11 @@
 import json
+import sys
 from collections.abc import Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
 import pytest
+from fastapi import HTTPException
 from pydantic import BaseModel, ValidationError
 
 from litellm.proxy._types import (
@@ -40,6 +42,8 @@ from litellm.proxy._types import (
     UpdateUserRequestNoUserIDorEmail,
     UserAPIKeyAuth,
 )
+from litellm.proxy.mcp_server.upstream import _stdio_config
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 SERVER_ONLY_MARKERS = (
     "requires_fresh_policy",
@@ -787,6 +791,55 @@ def test_a_stdio_command_outside_the_allowlist_is_refused_even_when_stdio_is_ena
 
     with pytest.raises(ValidationError, match="not in the allowed commands list"):
         request_model(**{**STDIO_SERVER_FIELDS, "command": "/bin/sh"})
+
+
+WINDOWS_ONLY: Final = pytest.mark.skipif(sys.platform != "win32", reason="backslash paths only split on Windows")
+STDIO_COMMANDS_THE_RUNTIME_ACCEPTS: Final = (
+    "npx.cmd",
+    "node.exe",
+    "Python.EXE",
+    "uvx.bat",
+    "deno.com",
+    "NPX",
+    "/opt/nodejs/node.exe",
+    "../../usr/bin/python3.exe",
+    pytest.param(r"C:\Program Files\nodejs\node.exe", marks=WINDOWS_ONLY),
+)
+STDIO_COMMANDS_THE_RUNTIME_REFUSES: Final = (
+    "evil.exe",
+    "python.sh",
+    "pythonx",
+    "npx.cmd.sh",
+    "npx.cmd.exe",
+    "node.exe.bat",
+    "/usr/bin/python/../sh",
+    pytest.param(r"C:\Program Files\nodejs\evil.exe", marks=WINDOWS_ONLY),
+)
+
+
+@pytest.mark.parametrize("request_model", MCP_SERVER_REQUESTS)
+@pytest.mark.parametrize("command", STDIO_COMMANDS_THE_RUNTIME_ACCEPTS)
+def test_a_windows_style_stdio_command_the_runtime_would_start_is_accepted(monkeypatch, request_model, command):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+
+    assert request_model(**{**STDIO_SERVER_FIELDS, "command": command}).command == command
+    runtime_config: Final = _stdio_config(
+        MCPServer(server_id="stdio-1", name="stdio-1", transport="stdio", command=command, args=["server.py"]), None
+    )
+    assert runtime_config is not None and runtime_config["command"] == command
+
+
+@pytest.mark.parametrize("request_model", MCP_SERVER_REQUESTS)
+@pytest.mark.parametrize("command", STDIO_COMMANDS_THE_RUNTIME_REFUSES)
+def test_a_stdio_command_the_runtime_would_refuse_is_still_refused(monkeypatch, request_model, command):
+    monkeypatch.setenv("LITELLM_ENABLE_MCP_STDIO", "true")
+
+    with pytest.raises(ValidationError, match="not in the allowed commands list"):
+        request_model(**{**STDIO_SERVER_FIELDS, "command": command})
+    with pytest.raises(HTTPException, match="not in the allowlist"):
+        _stdio_config(
+            MCPServer(server_id="stdio-1", name="stdio-1", transport="stdio", command=command, args=["server.py"]), None
+        )
 
 
 @pytest.mark.parametrize("request_model", MCP_SERVER_REQUESTS)
