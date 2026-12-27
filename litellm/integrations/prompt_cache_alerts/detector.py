@@ -315,6 +315,8 @@ class PromptCacheAlertLogger(CustomLogger):
     async def _observe(self, kwargs: Mapping[str, object], succeeded: bool) -> None:
         from prisma.errors import PrismaError
 
+        from litellm.repositories.transactions import QueryFailure
+
         update: Final = await offload_token_count(observe)(kwargs, self._key, succeeded)
         run: Final = self._script()
         if update is None:
@@ -329,7 +331,7 @@ class PromptCacheAlertLogger(CustomLogger):
         try:
             await self._alerts.record(detection(update, triggered))
             await quiet(run, update, now_ms)
-        except (PrismaError, *_STORE_FAILURES) as error:
+        except (PrismaError, QueryFailure, *_STORE_FAILURES) as error:
             verbose_proxy_logger.warning("prompt cache alert not saved (%s)", type(error).__name__)
 
     async def async_log_success_event(

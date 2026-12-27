@@ -24,6 +24,7 @@ from litellm.integrations.prompt_cache_alerts.detector import (
 from litellm.integrations.prompt_cache_alerts.evidence import fingerprint_key
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.models.alert import Alert, AlertDetection, PromptCacheEvidence
+from litellm.repositories.transactions import QueryFailure
 from litellm.responses.streaming_iterator import drain_logging_tasks
 
 pytestmark = pytest.mark.usefixtures("row_stores")
@@ -216,9 +217,10 @@ async def test_a_triggered_streak_saves_one_incident_then_quiets_its_configurati
     assert script.events() == ["miss", "quiet"]
 
 
-async def test_an_unsaved_incident_leaves_its_configuration_free_to_trigger_again() -> None:
+@pytest.mark.parametrize("error", (OSError, QueryFailure))
+async def test_an_unsaved_incident_leaves_its_configuration_free_to_trigger_again(error: type[Exception]) -> None:
     script: Final = _Script(replies={0: _TRIGGER})
-    await _log(_logger(script, _Alerts(failure=OSError("database unreachable"))), _kwargs())
+    await _log(_logger(script, _Alerts(failure=error("database unreachable"))), _kwargs())
     assert script.events() == ["miss"]
 
 
