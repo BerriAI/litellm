@@ -1018,6 +1018,19 @@ def _custom_handler_edit_params(
     return {key: value for key, value in {**kwargs, **requested}.items() if key not in dropped}
 
 
+def _custom_edit_logging_kwargs(kwargs: Mapping[str, object]) -> Mapping[str, object]:
+    """Fold the router's ``litellm_metadata`` into the proxy's ``metadata`` for a custom handler edit.
+
+    Spend tracking reads ``litellm_metadata`` when both buckets are logged and carries over only the
+    ``user_api_key`` keys, which drops the caller IP, user agent and customer budget held in ``metadata``.
+    """
+    metadata: Final = kwargs.get("metadata")
+    litellm_metadata: Final = kwargs.get("litellm_metadata")
+    if not isinstance(metadata, dict) or not isinstance(litellm_metadata, dict):
+        return kwargs
+    return {"metadata": {**litellm_metadata, **metadata}}
+
+
 @client
 def image_edit(
     image: FileTypes | list[FileTypes] | None = None,
@@ -1113,7 +1126,7 @@ def image_edit(
                 {"markup": markup, "mask": mask, **openai_edit_params},
             )
             litellm_logging_obj.update_from_kwargs(
-                kwargs=kwargs,
+                kwargs=_custom_edit_logging_kwargs(kwargs),
                 model=model,
                 user=user,
                 optional_params={
