@@ -419,3 +419,69 @@ def test_raw_key_in_assigned_key_ids_grants_the_same_access_as_the_hashed_key(ga
         text: Final = f"granted {uuid.uuid4().hex}"
         _assert_served(_chat(gateway, model, key, text))
         assert _observed(upstream) == [_observation(text)]
+
+
+def _v2_model_info_names(response: httpx.Response) -> tuple[str, ...]:
+    entries: Final = response.json()["data"]
+    assert isinstance(entries, list), response.text
+    return tuple(string_value(object_value(entry)["model_name"]) for entry in entries)
+
+
+def test_v1_models_omits_model_dropped_from_team(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        model_a: Final = scenario.model()
+        model_b: Final = scenario.model()
+        team_id: Final = scenario.team(models=[model_a, model_b])
+        key_only_a: Final = scenario.key(team_id=team_id, models=[model_a])
+        key_a_and_b: Final = scenario.key(team_id=team_id, models=[model_a, model_b])
+
+        before_list: Final = gateway.request("GET", "/v1/models", key=key_only_a)
+        assert before_list.status_code == 200, before_list.text
+        assert _listed_model_ids(before_list) == (model_a,), before_list.text
+        _assert_served(_chat(gateway, model_a, key_only_a, "before team drop"))
+
+        updated: Final = gateway.request("POST", "/team/update", {"team_id": team_id, "models": [model_b]})
+        assert updated.status_code == 200, updated.text
+
+        denied: Final = eventually(
+            lambda: _chat(gateway, model_a, key_only_a, "after team drop"),
+            lambda response: response.status_code == 403,
+            return_last_on_timeout=True,
+        )
+        _assert_denied(denied, model_a, "team_model_access_denied")
+
+        after_only_a: Final = eventually(
+            lambda: gateway.request("GET", "/v1/models", key=key_only_a),
+            lambda response: response.status_code == 200 and _listed_model_ids(response) == (),
+            seconds=10,
+            return_last_on_timeout=True,
+        )
+        assert after_only_a.status_code == 200, after_only_a.text
+        assert _listed_model_ids(after_only_a) == (), after_only_a.text
+
+        after_a_and_b: Final = gateway.request("GET", "/v1/models", key=key_a_and_b)
+        assert after_a_and_b.status_code == 200, after_a_and_b.text
+        assert _listed_model_ids(after_a_and_b) == (model_b,), after_a_and_b.text
+
+
+def test_v2_model_info_team_id_includes_unified_access_group_models_without_include_team_models(
+    gateway: Gateway,
+) -> None:
+    with gateway.scenario() as scenario:
+        model_b: Final = scenario.model()
+        other_model: Final = scenario.model()
+        team_id: Final = scenario.team(models=["no-default-models"])
+        with _team_access_group(gateway, team_id, model_b):
+            with_flag: Final = gateway.request(
+                "GET",
+                "/v2/model/info",
+                params={"teamId": team_id, "include_team_models": "true"},
+            )
+            assert with_flag.status_code == 200, with_flag.text
+            assert _v2_model_info_names(with_flag) == (model_b,), with_flag.text
+
+            without_flag: Final = gateway.request("GET", "/v2/model/info", params={"teamId": team_id})
+            assert without_flag.status_code == 200, without_flag.text
+            names: Final = _v2_model_info_names(without_flag)
+            assert names == (model_b,), without_flag.text
+            assert other_model not in names, without_flag.text

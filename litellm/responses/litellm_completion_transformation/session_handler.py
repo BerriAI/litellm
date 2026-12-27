@@ -5,7 +5,7 @@ from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Container, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial, reduce
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Protocol, cast
 
@@ -27,6 +27,8 @@ from litellm.litellm_core_utils.core_helpers import (
     attribute_or_none,
     require_attributes,
 )
+from litellm.litellm_core_utils.prompt_templates.factory import text_split_at_thinking_blocks
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import parts_of
 from litellm.litellm_core_utils.tool_fields import (
     SentToolNames,
     chat_member_name,
@@ -35,6 +37,7 @@ from litellm.litellm_core_utils.tool_fields import (
     with_renamed_tool_calls,
     with_tool_calls_named_as_declared,
 )
+from litellm.llms.anthropic.common_utils import carries_anthropic_server_state
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.client_tool_search import (
     bridge_client_tool_search,
@@ -48,6 +51,7 @@ from litellm.responses.litellm_completion_transformation.compaction_items import
     instruction_items,
     response_holds_compaction_block,
 )
+from litellm.responses.litellm_completion_transformation.custom_tools import extract_custom_tool_names
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import (
     ALL_RESPONSES_API_TOOL_PARAMS,
@@ -78,23 +82,122 @@ class _CarriesArguments(Protocol):
     arguments: object
 
 
-def _normalize_redacted_function_arguments(tool_call: object) -> None:
+def _replayable_arguments(arguments: object, name: object, custom_tool_names: frozenset[str]) -> object:
+    if arguments in ("", None) and name in custom_tool_names:
+        return json.dumps({"content": ""})
+    if arguments in (REDACTED_BY_LITELLM, "", None):
+        return REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    return arguments
+
+
+def _normalize_redacted_function_arguments(tool_call: object, custom_tool_names: frozenset[str]) -> None:
     function: Final = attribute_or_none(tool_call, "function")
     if function is None:
         return
     carrier: Final = require_attributes(function, _CarriesArguments, "arguments")
-    if carrier.arguments == REDACTED_BY_LITELLM:
-        carrier.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+    carrier.arguments = _replayable_arguments(carrier.arguments, attribute_or_none(function, "name"), custom_tool_names)
 
 
-def _normalize_redacted_tool_call_arguments(message: Message) -> None:
-    """Redaction stores the bare sentinel (invalid JSON) in tool-call arguments;
-    normalize replayed history to "{}" so provider converters can parse it."""
+def _without_unplaceable_thinking(message: Message) -> Message:
+    """
+    A stored answer with plain text, no tool calls or Claude server tool state,
+    and more than one signed thinking block with no recorded text offsets
+    replays without them, since its text parts were joined and
+    Claude rejects a block put back after text it was not written after.
+    """
+    if attribute_or_none(message, "tool_calls") or carries_anthropic_server_state(message):
+        return message
+    thinking_blocks: Final = parts_of(attribute_or_none(message, "thinking_blocks"))
+    if not isinstance(message.content, str) or len(thinking_blocks) < 2:
+        return message
+    if text_split_at_thinking_blocks(message.content, thinking_blocks) is not None:
+        return message
+    provider_fields: Final = as_str_mapping(attribute_or_none(message, "provider_specific_fields"))
+    return message.model_copy(
+        update={
+            "thinking_blocks": None,
+            **(
+                {"provider_specific_fields": {k: v for k, v in provider_fields.items() if k != "thinking_blocks"}}
+                if provider_fields is not None and "thinking_blocks" in provider_fields
+                else {}
+            ),
+        }
+    )
+
+
+def _normalize_redacted_tool_call_arguments(message: Message, custom_tool_names: frozenset[str] = frozenset()) -> None:
+    """Redaction stores the bare sentinel in tool-call arguments, and a call without arguments is stored with an
+    empty string. Neither is JSON, so normalize replayed history to "{}" for providers that parse it, or to an empty
+    content wrapper for a custom tool, whose bridged schema requires ``content``."""
     for tool_call in message.tool_calls or []:
-        _normalize_redacted_function_arguments(tool_call)
+        _normalize_redacted_function_arguments(tool_call, custom_tool_names)
     function_call: Final = message.function_call
-    if function_call is not None and function_call.arguments == REDACTED_BY_LITELLM:
+    if function_call is not None and function_call.arguments in (REDACTED_BY_LITELLM, "", None):
         function_call.arguments = REDACTED_TOOL_CALL_ARGUMENTS_PLACEHOLDER
+
+
+def _custom_tool_names_loaded_in(proxy_server_request: Mapping[str, object] | None) -> frozenset[str]:
+    if proxy_server_request is None:
+        return frozenset()
+    return frozenset(extract_custom_tool_names(client_tool_search_loaded_tools(proxy_server_request.get("input"))))
+
+
+def _custom_tool_names_declared_in(proxy_server_request: Mapping[str, object] | None) -> frozenset[str]:
+    """A custom tool reaches a turn in its tools, in an additional_tools input item, or as a client tool search load."""
+    if proxy_server_request is None:
+        return frozenset()
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    return frozenset(extract_custom_tool_names(as_object_list(hoisted.get("tools")))) | _custom_tool_names_loaded_in(
+        proxy_server_request
+    )
+
+
+def _offers_remote_mcp(proxy_server_request: Mapping[str, object] | None) -> bool:
+    if proxy_server_request is None:
+        return False
+    hoisted: Final = with_additional_tools_hoisted(proxy_server_request, drop_params=False)
+    tools: Final = as_object_list(hoisted.get("tools")) or ()
+    return any((as_str_mapping(tool) or {}).get("type") == "mcp" for tool in tools)
+
+
+def _ran_on_a_model_that_binds_thinking_blocks(spend_log: Mapping[str, object]) -> bool:
+    from litellm.responses.litellm_completion_transformation.transformation import target_binds_thinking_blocks
+
+    fields: Final = as_str_mapping(spend_log) or {}
+    model: Final = fields.get("model")
+    provider: Final = fields.get("custom_llm_provider")
+    return target_binds_thinking_blocks(
+        model if isinstance(model, str) else "", provider if isinstance(provider, str) else None
+    )
+
+
+def _with_only_the_newest_thinking_block(message: Message) -> Message:
+    """Claude rejects thinking blocks resent side by side once the remote MCP step between them is gone."""
+    blocks: Final = as_object_list(getattr(message, "thinking_blocks", None)) or ()
+    if len(blocks) < 2 or not message.tool_calls:
+        return message
+    provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
+    return message.model_copy(
+        update={
+            "thinking_blocks": list(blocks[-1:]),
+            **(
+                {"provider_specific_fields": {**provider_fields, "thinking_blocks": list(blocks[-1:])}}
+                if provider_fields is not None and provider_fields.get("thinking_blocks")
+                else {}
+            ),
+        }
+    )
+
+
+def _custom_tool_names_by_turn(
+    proxy_server_requests: Sequence[Mapping[str, object] | None],
+) -> tuple[frozenset[str], ...]:
+    """Tools loaded by client tool search stay available to the turns after the one that loaded them."""
+    loaded_so_far: Final = accumulate(map(_custom_tool_names_loaded_in, proxy_server_requests), frozenset[str].union)
+    return tuple(
+        _custom_tool_names_declared_in(request) | loaded
+        for request, loaded in zip(proxy_server_requests, loaded_so_far, strict=True)
+    )
 
 
 _MCP_TOOL_CALL_TYPES: Final = frozenset((CallTypes.list_mcp_tools.value, CallTypes.call_mcp_tool.value))
@@ -107,8 +210,26 @@ def _is_a_failed_turn(spend_log: Mapping[str, object]) -> bool:
     return "status" in spend_log and spend_log["status"] == _FAILED_TURN_STATUS
 
 
+def _is_a_silent_model_copy(spend_log: Mapping[str, object]) -> bool:
+    """A silent_model copy is logged under the caller's session, but the caller never saw its answer."""
+    metadata: Final = spend_log.get("metadata")
+    try:
+        parsed: Final[object] = json.loads(metadata) if isinstance(metadata, str) and metadata else metadata
+    except json.JSONDecodeError:
+        return False
+    match parsed:
+        case {"is_silent_experiment": True}:
+            return True
+        case _:
+            return False
+
+
 def _is_a_conversation_turn(spend_log: Mapping[str, object]) -> bool:
-    return spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES and not _is_a_failed_turn(spend_log)
+    return (
+        spend_log.get("call_type") not in _MCP_TOOL_CALL_TYPES
+        and not _is_a_failed_turn(spend_log)
+        and not _is_a_silent_model_copy(spend_log)
+    )
 
 
 _RESPONSE_READ_CALL_TYPES: Final = frozenset(("aget_responses", "acancel_responses"))
@@ -745,6 +866,7 @@ class ResponsesSessionHandler:
         )
         earlier_instructions: Final = _instruction_items_before(proxy_server_requests, start)
         names_by_turn: Final = _tool_names_by_turn(proxy_server_requests)
+        custom_names_by_turn: Final = _custom_tool_names_by_turn(proxy_server_requests)
         replayed_history: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[start.index : replayed_turns],
             [
@@ -756,6 +878,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            custom_tool_names=custom_names_by_turn[start.index : replayed_turns],
         )
         history_before_replay: Final = ResponsesSessionHandler._history_of_turns(
             all_spend_logs[: start.index],
@@ -765,6 +888,7 @@ class ResponsesSessionHandler:
             tool_call_provider_fields,
             empty_user_turn_text,
             keep_tool_references,
+            custom_tool_names=custom_names_by_turn[: start.index],
         )
         chat_completion_message_history: Final = (
             list(with_stored_calls_the_input_answers(replayed_history, history_before_replay))
@@ -839,6 +963,8 @@ class ResponsesSessionHandler:
         tool_call_provider_fields: bool,
         empty_user_turn_text: str | None = None,
         keep_tool_references: bool = False,
+        *,
+        custom_tool_names: Sequence[frozenset[str]],
     ) -> list["SessionMessage"]:
         return reduce(
             lambda history, turn: ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
@@ -850,8 +976,9 @@ class ResponsesSessionHandler:
                 empty_user_turn_text=empty_user_turn_text,
                 tool_names=turn[2],
                 keep_tool_references=keep_tool_references,
+                custom_tool_names=turn[3],
             ),
-            zip(spend_logs, proxy_server_requests, sent_tool_names, strict=True),
+            zip(spend_logs, proxy_server_requests, sent_tool_names, custom_tool_names, strict=True),
             [],
         )
 
@@ -872,6 +999,7 @@ class ResponsesSessionHandler:
         keep_tool_references: bool = False,
         *,
         tool_names: SentToolNames = _NO_TOOL_NAMES,
+        custom_tool_names: frozenset[str] | None = None,
     ):
         """
         Extend the chat completion message history with the spend log payload
@@ -900,12 +1028,20 @@ class ResponsesSessionHandler:
                     [_response_input_param],
                 )
 
+        offered_remote_mcp: Final = _offers_remote_mcp(proxy_server_request_dict)
+        ran_on_a_model_that_binds_thinking_blocks: Final = (
+            offered_remote_mcp and _ran_on_a_model_that_binds_thinking_blocks(spend_log)
+        )
         output_messages: Final = ResponsesSessionHandler._stored_output_messages(
             _stored_response(spend_log),
             tool_names,
             declared_tool_names,
             item_cache_control,
             tool_call_provider_fields,
+            _custom_tool_names_declared_in(proxy_server_request_dict)
+            if custom_tool_names is None
+            else custom_tool_names,
+            offered_remote_mcp and not ran_on_a_model_that_binds_thinking_blocks,
         )
         if response_input_param is not None:
             stored_input: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
@@ -918,6 +1054,8 @@ class ResponsesSessionHandler:
                 replay_tool_search=True,
                 tool_names=tool_names,
                 keep_tool_references=keep_tool_references,
+                request_has_remote_mcp=offered_remote_mcp,
+                target_binds_thinking_blocks=ran_on_a_model_that_binds_thinking_blocks,
             )
             input_before_blank_tail: Final = without_blank_user_tail(stored_input)
             inference_continues_the_blank_tail: Final = empty_user_turn_text == "" and len(
@@ -947,6 +1085,8 @@ class ResponsesSessionHandler:
         declared_tool_names: frozenset[str],
         item_cache_control: bool,
         tool_call_provider_fields: bool,
+        custom_tool_names: frozenset[str] = frozenset(),
+        request_has_remote_mcp: bool = False,
     ) -> Sequence[
         AllMessageValues
         | GenericChatCompletionMessage
@@ -968,6 +1108,7 @@ class ResponsesSessionHandler:
                 only_since_compaction=True,
                 replay_tool_search=True,
                 tool_names=tool_names,
+                request_has_remote_mcp=request_has_remote_mcp,
             )
         if not isinstance(stored_response, dict) or not stored_response:
             return ()
@@ -979,8 +1120,9 @@ class ResponsesSessionHandler:
             choice.message for choice in model_response.choices if hasattr(choice, "message")
         )
         for message in chat_completion_messages:
-            _normalize_redacted_tool_call_arguments(message)
-        return chat_completion_messages
+            _normalize_redacted_tool_call_arguments(message, custom_tool_names)
+        stored: Final = tuple(map(_without_unplaceable_thinking, chat_completion_messages))
+        return tuple(map(_with_only_the_newest_thinking_block, stored)) if request_has_remote_mcp else stored
 
     @staticmethod
     async def get_proxy_server_request_from_spend_log(
