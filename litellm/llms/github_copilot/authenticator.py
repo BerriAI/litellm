@@ -1,9 +1,17 @@
+import asyncio
 import hashlib
 import json
 import os
 import time
-from collections.abc import Mapping
-from typing import Final, Protocol, cast  # noqa: TID251  # pins untyped clients and caches to local Protocols
+from collections.abc import AsyncGenerator, Mapping
+from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from typing import (
+    TYPE_CHECKING,
+    Final,
+    Protocol,
+    cast,  # noqa: TID251  # pins untyped clients and caches to local Protocols
+)
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter, with_config
@@ -11,17 +19,20 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
-from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.constants import GITHUB_COPILOT_DEFAULT_HOST, GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
+    DEFAULT_GITHUB_CLIENT_ID,
     GetAccessTokenError,
     GetDeviceCodeError,
 )
 
+if TYPE_CHECKING:
+    from .github_host import GithubHostEndpoints
+
 # Constants (default values — overridable via environment variables at call time)
-DEFAULT_GITHUB_CLIENT_ID: Final = "Iv1.b507a08c87ecfe98"
 DEFAULT_GITHUB_DEVICE_CODE_URL: Final = "https://github.com/login/device/code"
 DEFAULT_GITHUB_ACCESS_TOKEN_URL: Final = "https://github.com/login/oauth/access_token"
 DEFAULT_GITHUB_COPILOT_USER_URL: Final = "https://api.github.com/copilot_internal/user"
@@ -72,31 +83,63 @@ _COPILOT_API_BASE_CACHE: Final[_CopilotAPIBaseCache] = cast(  # cast-ok: [LIT006
 )
 
 
-def _copilot_api_base_for_token(access_token: str) -> str | None:
-    cache_key: Final = hashlib.sha256(access_token.encode()).hexdigest()
+_REQUEST_API_BASE_LOOKUP: Final[ContextVar[tuple[str, str | None] | None]] = ContextVar(
+    "github_copilot_request_api_base_lookup", default=None
+)
+
+
+_UNFINISHED_API_BASE_LOOKUPS: Final[  # mutable-ok: lookups in flight, added and removed as they start and finish
+    dict[tuple[int, str], "asyncio.Future[str | None]"]
+] = {}
+
+
+def _api_base_cache_key(access_token: str, endpoints: "GithubHostEndpoints") -> str:
+    return hashlib.sha256(f"{endpoints.host}\n{access_token}".encode()).hexdigest()
+
+
+async def _alookup_api_base(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
+    """Run the lookup in a worker thread, sharing one unfinished lookup between the calls waiting on the same login."""
+    cache_key: Final = _api_base_cache_key(access_token, endpoints)
     cached_api_base: Final[object] = _COPILOT_API_BASE_CACHE.get_cache(cache_key)
     if isinstance(cached_api_base, str):
         return cached_api_base
+    lookup_key: Final = (id(asyncio.get_running_loop()), cache_key)
+    unfinished: Final = _UNFINISHED_API_BASE_LOOKUPS.get(lookup_key)
+    if unfinished is not None:
+        return await asyncio.shield(unfinished)
+    lookup: Final = asyncio.ensure_future(asyncio.to_thread(_copilot_api_base_for_token, access_token, endpoints))
+    _UNFINISHED_API_BASE_LOOKUPS[lookup_key] = lookup
+    lookup.add_done_callback(lambda _finished: _UNFINISHED_API_BASE_LOOKUPS.pop(lookup_key, None))
+    return await asyncio.shield(lookup)
+
+
+def _copilot_api_base_for_token(access_token: str, endpoints: "GithubHostEndpoints") -> str | None:
+    cache_key: Final = _api_base_cache_key(access_token, endpoints)
+    cached_api_base: Final[object] = _COPILOT_API_BASE_CACHE.get_cache(cache_key)
+    if isinstance(cached_api_base, str):
+        return cached_api_base
+    request_lookup: Final = _REQUEST_API_BASE_LOOKUP.get()
+    if request_lookup is not None and request_lookup[0] == cache_key:
+        return request_lookup[1]
 
     try:
         response: Final = cast(  # cast-ok: [LIT006] HTTPHandler.get has no return annotation
             _SyncGetClient,
             get_httpx_client(),
         ).get(
-            DEFAULT_GITHUB_COPILOT_USER_URL,
+            endpoints.copilot_user_url,
             headers=github_api_headers(access_token),
         )
         if not response.is_success:
             return None
         payload: Final[Mapping[str, object]] = _JSON_OBJECT.validate_python(response.json())
-        endpoints: Final[Mapping[str, object]] = _JSON_OBJECT.validate_python(payload.get("endpoints"))
-        api_base: Final[object] = endpoints.get("api")
+        advertised: Final[Mapping[str, object]] = _JSON_OBJECT.validate_python(payload.get("endpoints"))
+        api_base: Final[object] = advertised.get("api")
         if not isinstance(api_base, str):
             return None
-        from .github_host import github_host_endpoints
         from .per_user_auth import validated_copilot_api_base
 
-        validated: Final = validated_copilot_api_base(api_base, github_host_endpoints("github.com"))
+        validated: Final = validated_copilot_api_base(api_base, endpoints)
         if validated != api_base.rstrip("/"):
             return None
         _COPILOT_API_BASE_CACHE.set_cache(cache_key, validated)
@@ -156,13 +199,20 @@ class Authenticator:
             verbose_logger.warning("Ignoring %s, not a text access token: %s", self.access_token_file, e)
 
         if not can_block_current_thread():
+            from .github_host import SHARED_LOGIN_URL_ENV_VARS
+
             raise GetAccessTokenError(
                 message=(
                     "GitHub Copilot device-code login needs a human and cannot run inside a running event loop "
                     "or a worker thread (for example the LiteLLM proxy). Log in once outside the proxy with "
                     '`python -c "from litellm.llms.github_copilot.authenticator import Authenticator; '
                     'Authenticator().get_access_token()"` and mount the resulting access-token file into '
-                    "the proxy, or set GITHUB_COPILOT_TOKEN_DIR to a directory that already holds it."
+                    "the proxy, or set GITHUB_COPILOT_TOKEN_DIR to a directory that already holds it. The file "
+                    "does not record where the login happened. For a GHE.com login, run that command with "
+                    "GITHUB_COPILOT_DEVICE_CODE_URL=https://<tenant>.ghe.com/login/device/code and "
+                    "GITHUB_COPILOT_ACCESS_TOKEN_URL=https://<tenant>.ghe.com/login/oauth/access_token, and keep "
+                    f"{' or '.join(SHARED_LOGIN_URL_ENV_VARS)} set to that tenant on the proxy. Without them the "
+                    "login and the proxy both use github.com."
                 ),
                 status_code=401,
             )
@@ -170,7 +220,7 @@ class Authenticator:
         for attempt in range(3):
             verbose_logger.debug("Access token acquisition attempt %s/3", attempt + 1)
             try:
-                access_token = self._login()
+                access_token = wait_for_a_human(self._login)
                 try:
                     with open(self.access_token_file, "w") as f:
                         f.write(access_token)
@@ -192,10 +242,32 @@ class Authenticator:
 
     def get_api_base(self) -> str | None:
         """Return the Copilot API endpoint for a stored token without starting device flow."""
+        from .github_host import github_host_endpoints, shared_login_github_host
+
+        endpoints: Final = github_host_endpoints(shared_login_github_host())
+        access_token: Final = self._stored_access_token()
+        looked_up: Final = None if access_token is None else _copilot_api_base_for_token(access_token, endpoints)
+        if looked_up is not None or endpoints.host == GITHUB_COPILOT_DEFAULT_HOST:
+            return looked_up
+        return os.getenv("GITHUB_COPILOT_API_BASE") or endpoints.default_copilot_api_base
+
+    @asynccontextmanager
+    async def apinned_api_base(self) -> AsyncGenerator[None, None]:
+        """Look up the Copilot endpoint in a worker thread and pin the outcome to the enclosed call, so the sync provider resolution inside it never does the lookup on the event loop."""
+        from .github_host import github_host_endpoints, shared_login_github_host
+
+        endpoints: Final = github_host_endpoints(shared_login_github_host())
         access_token: Final = self._stored_access_token()
         if access_token is None:
-            return None
-        return _copilot_api_base_for_token(access_token)
+            yield
+            return
+        outer_lookup: Final = _REQUEST_API_BASE_LOOKUP.set(None)
+        try:
+            looked_up: Final = await _alookup_api_base(access_token, endpoints)
+            _ = _REQUEST_API_BASE_LOOKUP.set((_api_base_cache_key(access_token, endpoints), looked_up))
+            yield
+        finally:
+            _REQUEST_API_BASE_LOOKUP.reset(outer_lookup)
 
     def _stored_access_token(self) -> str | None:
         try:

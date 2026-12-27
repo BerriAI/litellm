@@ -171,7 +171,8 @@ class FileTokenStore:
 def default_shared_token_store() -> SharedTokenStore | None:
     """``LITELLM_TOKEN_EXCHANGE_CACHE_DIR`` relocates the store; setting it empty disables it. Without
     it the store lives under the temp directory, keyed by uid, so the workers of one proxy share it and
-    other users on the host cannot read it. Windows has no ``flock``, so it caches per process there."""
+    other users on the host cannot read it. Windows has no ``flock``, so it caches per process there.
+    If no temp directory is usable, the store is disabled instead of raising."""
     if sys.platform == "win32":
         return None
     configured: Final = os.environ.get(CACHE_DIR_ENV)
@@ -179,4 +180,8 @@ def default_shared_token_store() -> SharedTokenStore | None:
         return None
     if configured is not None:
         return FileTokenStore(Path(configured))
-    return FileTokenStore(Path(tempfile.gettempdir()) / f"litellm-token-exchange-{os.getuid()}")
+    try:
+        temp_dir: Final = Path(tempfile.gettempdir())
+    except FileNotFoundError:
+        return None
+    return FileTokenStore(temp_dir / f"litellm-token-exchange-{os.getuid()}")

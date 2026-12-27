@@ -16,6 +16,8 @@ from openai.types.responses import CompactedResponse
 from pydantic import JsonValue, TypeAdapter
 
 _MODEL: Final = "gpt-5"
+# gpt-5 bills 1.25e-06 per input token and 1e-05 per output token
+_COMPACT_COST: Final = 7 * 1.25e-06 + 3 * 1e-05
 _API_KEY: Final = "synthetic-responses-key"
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 _PROXY_WORKERS: Final = max(1, int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1")))
@@ -209,7 +211,7 @@ def test_responses_compact_routes_forward_complete_request_and_typed_items(gatew
                             "text_tokens": None,
                         },
                         "total_tokens": 10,
-                        "cost": None,
+                        "cost": _COMPACT_COST,
                     },
                     "user": None,
                     "store": None,
@@ -286,6 +288,7 @@ def test_sdk_compact_reaches_the_compact_endpoint_with_its_full_body(gateway: Ga
                 "output_tokens": 3,
                 "output_tokens_details": {"reasoning_tokens": 0},
                 "total_tokens": 10,
+                "cost": _COMPACT_COST,
             },
         }, compacted.model_dump_json()
         assert [(request.method, request.target) for request in drain_contract_requests(wire)] == [

@@ -118,21 +118,6 @@ class PolicyMatcher:
         return registry.get_attached_policies(context, PolicyMatcher.policy_applies(context))
 
     @staticmethod
-    def get_matching_policies_from_registry(
-        context: PolicyMatchContext,
-    ) -> list[str]:
-        """
-        Get list of policy names that match the given context from the global registry.
-
-        Args:
-            context: The request context to match against
-
-        Returns:
-            List of policy names that match the context
-        """
-        return PolicyMatcher.get_matching_policies(context=context)
-
-    @staticmethod
     def policy_applies(
         context: PolicyMatchContext,
         policies: dict[str, Policy] | None = None,

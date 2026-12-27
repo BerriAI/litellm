@@ -727,6 +727,39 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     tags: ["Security", "Prompt Injection", "PII", "Policy", "Monitoring"],
     providerKey: "Collieai",
   },
+  {
+    id: "reco",
+    name: "Reco",
+    description:
+      "Reco AI agent security. Checks every prompt against your Reco policies before the model call, blocking prompt injection and sensitive data leaks.",
+    descriptionKey: "guardrails.gardenCatalog.partner.reco.description",
+    category: "partner",
+    logo: guardrailLogoMap["Reco"],
+    tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
+    providerKey: "Reco",
+  },
+  {
+    id: "crowdstrike_aidr",
+    name: "CrowdStrike AIDR",
+    description:
+      "CrowdStrike AIDR scans prompts and responses for AI security risks and applies the policies configured in CrowdStrike.",
+    descriptionKey: "guardrails.gardenCatalog.partner.crowdstrikeAidr.description",
+    category: "partner",
+    logo: guardrailLogoMap["CrowdStrike AIDR Guardrail"],
+    tags: ["Security", "Prompt Injection", "Data Protection", "Policy"],
+    providerKey: "CrowdstrikeAidr",
+  },
+  {
+    id: "realmlabs",
+    name: "Realm Labs",
+    description:
+      "RealmGuard checks every prompt and reply against your Realm Labs policies, and blocks or redacts what they don't allow.",
+    descriptionKey: "guardrails.gardenCatalog.partner.realmlabs.description",
+    category: "partner",
+    logo: guardrailLogoMap["Realm Labs"],
+    tags: ["Security", "Policy"],
+    providerKey: "Realmlabs",
+  },
 ];
 
 export const ALL_CARDS = [...LITELLM_CONTENT_FILTER_CARDS, ...DECISION_MODEL_CARDS, ...PARTNER_GUARDRAIL_CARDS];

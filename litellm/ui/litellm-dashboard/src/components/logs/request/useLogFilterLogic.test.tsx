@@ -90,7 +90,8 @@ describe("useLogFilterLogic", () => {
       { id: LOG_FILTER_IDS.SPAN_TYPE, value: "batch", param: "span_type" },
       { id: LOG_FILTER_IDS.SPAN_TYPE, value: "mcp", param: "span_type" },
       { id: LOG_FILTER_IDS.MODEL_ID, value: "model-uuid-1", param: "model_id" },
-      { id: LOG_FILTER_IDS.PUBLIC_MODEL_OR_SEARCH_TOOL, value: "gpt-4o", param: "model" },
+      { id: LOG_FILTER_IDS.PUBLIC_MODEL_OR_SEARCH_TOOL, value: "acme-public-model", param: "model_group" },
+      { id: LOG_FILTER_IDS.PUBLIC_MODEL_OR_SEARCH_TOOL, value: "acme-search-tool", param: "model_group" },
       { id: LOG_FILTER_IDS.KEY_ALIAS, value: "alias-1", param: "key_alias" },
       { id: LOG_FILTER_IDS.ERROR_CODE, value: "429", param: "error_code" },
       { id: LOG_FILTER_IDS.ERROR_MESSAGE, value: "rate limited", param: "error_message" },
@@ -170,6 +171,35 @@ describe("useLogFilterLogic", () => {
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(1));
       rerender(nextProps);
       await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(2));
+    });
+
+    it("aborts the request still in flight when the sort changes", async () => {
+      vi.mocked(uiSpendLogsCall).mockReturnValue(new Promise(() => {}));
+      const { rerender } = renderHook((props: HookOverrides) => useLogFilterLogic({ ...defaultProps, ...props }), {
+        wrapper,
+        initialProps: {},
+      });
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(1));
+      const firstRequest = vi.mocked(uiSpendLogsCall).mock.calls[0][0];
+      expect(firstRequest.signal?.aborted).toBe(false);
+
+      rerender({ sorting: [{ id: "spend", desc: true }] as SortingState });
+
+      await waitFor(() => expect(firstRequest.signal?.aborted).toBe(true));
+    });
+
+    it("aborts the request still in flight when the user leaves the Request Logs tab", async () => {
+      vi.mocked(uiSpendLogsCall).mockReturnValue(new Promise(() => {}));
+      const { rerender } = renderHook((props: HookOverrides) => useLogFilterLogic({ ...defaultProps, ...props }), {
+        wrapper,
+        initialProps: {},
+      });
+      await waitFor(() => expect(uiSpendLogsCall).toHaveBeenCalledTimes(1));
+      const firstRequest = vi.mocked(uiSpendLogsCall).mock.calls[0][0];
+
+      rerender({ activeTab: "audit logs" });
+
+      await waitFor(() => expect(firstRequest.signal?.aborted).toBe(true));
     });
   });
 

@@ -15,6 +15,7 @@ pub enum RouteGroup {
 }
 
 pub(crate) const METRICS: &str = "/metrics";
+pub(crate) const USER_AUTH: &str = "/user/auth";
 
 pub(crate) fn is_lens_route(route: &str) -> bool {
     route == "/lens" || route.starts_with("/lens/")
@@ -58,6 +59,7 @@ pub(crate) const MANAGED_MODEL_EXTRA_ROUTES: &[&str] = &[
     "/claude_code_gateway/v1/messages",
     "/claude_code_gateway/v1/messages/count_tokens",
     "/cursor/chat/completions",
+    "/v1beta/decisions",
 ];
 pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
     "/engines/{model:path}/chat/completions",
@@ -71,9 +73,21 @@ pub(crate) static MANAGED_MODEL_PATHS: RouteSet = RouteSet::new(&[
     "/v1beta/models/{model_name:path}:countTokens",
     "/v1beta/models/{model_name:path}:generateContent",
     "/v1beta/models/{model_name:path}:streamGenerateContent",
+    "/v1/models/{model_name:path}:countTokens",
+    "/v1/models/{model_name:path}:generateContent",
+    "/v1/models/{model_name:path}:streamGenerateContent",
     "/models/{model_name:path}:countTokens",
     "/models/{model_name:path}:generateContent",
     "/models/{model_name:path}:streamGenerateContent",
 ]);
 /// MCP inference routes a managed agent may call; the OAuth token endpoints are not among them.
 pub(crate) const MANAGED_MCP_EXCLUDED: &[&str] = &["/token", "/introspect"];
+
+/// `RouteChecks.is_raw_provider_fine_tuning_job_route`: the routes that read one fine-tuning job.
+pub(crate) static FINE_TUNING_JOB_ROUTES: RouteSet = RouteSet::new(&[
+    "/fine_tuning/jobs/{fine_tuning_job_id}",
+    "/v1/fine_tuning/jobs/{fine_tuning_job_id}",
+]);
+
+/// `SpecialEnums.LITELM_MANAGED_FILE_ID_PREFIX`
+pub(crate) const MANAGED_ID_PREFIX: &str = "litellm_proxy";

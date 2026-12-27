@@ -285,9 +285,9 @@ class TestTransformationCustomTools:
                 {"content": "*** Begin Patch\n+hello\n*** End Patch"}
             )
 
-    def test_function_call_input_item_with_empty_arguments_keeps_them_empty(self):
+    def test_function_call_input_item_with_empty_arguments_sends_an_empty_object(self):
         """A plain function_call input item with empty or missing `arguments`
-        must produce an empty arguments string, never a `{"content": ...}`
+        must produce an empty JSON object, never a `{"content": ...}`
         envelope (that recovery is reserved for custom_tool_call items) and
         never the literal string "None"."""
         for item in (
@@ -310,7 +310,7 @@ class TestTransformationCustomTools:
                 )
             )
             tool_call = messages[0]["tool_calls"][0]
-            assert tool_call["function"]["arguments"] == ""
+            assert tool_call["function"]["arguments"] == "{}"
 
     def test_transform_regular_function_call_unchanged(self):
         """Test that regular function calls remain as ResponseFunctionToolCall."""

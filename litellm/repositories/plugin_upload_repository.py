@@ -1,6 +1,8 @@
+import json
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
 _MANIFEST: Final = TypeAdapter(dict[str, object])
 _SOURCE: Final = TypeAdapter(dict[str, str])
 PAGE_SIZE: Final = 100
+DOWNLOAD_EXPORT_BATCH_SIZE: Final = 1000
 _INCREMENT_ANONYMOUS_DOWNLOADS: Final = """
 UPDATE "LiteLLM_ClaudeCodePluginTable"
 SET "anonymous_download_count" = "anonymous_download_count" + 1
@@ -115,6 +118,17 @@ class PluginUploadRepository:
         except UniqueViolationError:
             return PluginPublicationError("conflict", "A skill with this name or version already exists")
 
+    async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
+        """False when the skill was published again after the snapshot was read"""
+        updated: Final = await self._plugins.update_many(
+            where={"id": snapshot.id, "updated_at": snapshot.updated_at},
+            data={
+                "manifest_json": json.dumps({name: value for name, value in snapshot.manifest.items() if name != key}),
+                "updated_at": datetime.now(timezone.utc),
+            },
+        )
+        return updated == 1
+
     async def versions(self, metadata: PluginArchiveMetadata, limit: int, offset: int) -> tuple[PluginVersion, ...]:
         rows: Final = await self._db.query_raw(
             _VERSION_QUERY + " ORDER BY v.published_at DESC NULLS LAST, v.id DESC LIMIT $3 OFFSET $4",
@@ -173,11 +187,17 @@ class PluginUploadRepository:
             return None
         return _archive_metadata(plugin)
 
-    async def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+    def public_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({"enabled": True})
+
+    def all_metadata(self) -> AsyncIterator[PluginArchiveMetadata]:
+        return self._metadata({})
+
+    async def _metadata(self, visibility: Mapping[str, bool]) -> AsyncIterator[PluginArchiveMetadata]:
         after: str | None = None  # rebind-ok: bounded keyset traversal advances after each raw page
         while True:
             plugins: Sequence[prisma_models.LiteLLM_ClaudeCodePluginTable] = await self._plugins.find_many(
-                where={"enabled": True} if after is None else {"enabled": True, "name": {"gt": after}},
+                where={**visibility} if after is None else {**visibility, "name": {"gt": after}},
                 take=PAGE_SIZE,
                 order={"name": "asc"},
             )
@@ -250,29 +270,44 @@ class PluginUploadRepository:
         return PluginDownloadsResponse(
             total_downloads=total + plugin.anonymous_download_count,
             anonymous_downloads=plugin.anonymous_download_count,
-            downloads=tuple(
-                PluginDownloadEvent(
-                    id=str(row.id),
-                    downloaded_at=row.downloaded_at,
-                    version=row.version,
-                    digest=row.digest,
-                    authenticated=row.authenticated,
-                    user_id=row.user_id,
-                    user_email=row.user_email,
-                    key_alias=row.key_alias,
-                    team_id=row.team_id,
-                    team_alias=row.team_alias,
-                )
-                for row in rows[:limit]
-            ),
+            downloads=tuple(_download_event(row) for row in rows[:limit]),
             next_cursor=str(rows[limit - 1].id) if len(rows) > limit else None,
         )
+
+    async def export_downloads(self, plugin_id: str) -> AsyncIterator[PluginDownloadEvent]:
+        cursor: int | None = None  # rebind-ok: bounded keyset traversal advances after each export batch
+        while True:
+            rows: Sequence[prisma_models.LiteLLM_ClaudeCodePluginDownload] = await self._downloads.find_many(
+                where={"plugin_id": plugin_id, **({"id": {"lt": cursor}} if cursor is not None else {})},
+                order={"id": "desc"},
+                take=DOWNLOAD_EXPORT_BATCH_SIZE,
+            )
+            for row in rows:
+                yield _download_event(row)
+            if len(rows) < DOWNLOAD_EXPORT_BATCH_SIZE:
+                return
+            cursor = rows[-1].id
 
     async def download_counts(self, plugin_ids: tuple[str, ...]) -> Mapping[str, int]:
         if not plugin_ids:
             return MappingProxyType({})
         rows: Final = _DOWNLOAD_COUNTS.validate_python(await self._db.query_raw(_DOWNLOAD_COUNTS_QUERY, plugin_ids))
         return MappingProxyType({row.id: row.download_count for row in rows})
+
+
+def _download_event(row: "prisma_models.LiteLLM_ClaudeCodePluginDownload") -> PluginDownloadEvent:
+    return PluginDownloadEvent(
+        id=str(row.id),
+        downloaded_at=row.downloaded_at,
+        version=row.version,
+        digest=row.digest,
+        authenticated=row.authenticated,
+        user_id=row.user_id,
+        user_email=row.user_email,
+        key_alias=row.key_alias,
+        team_id=row.team_id,
+        team_alias=row.team_alias,
+    )
 
 
 def _archive_metadata(plugin: "prisma_models.LiteLLM_ClaudeCodePluginTable") -> PluginArchiveMetadata:

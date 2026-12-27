@@ -22,6 +22,7 @@ import httpx
 import yaml
 from pydantic import JsonValue, TypeAdapter
 
+from litellm.constants import PROXY_CONFIG_RELOAD_INTERVAL_SECONDS
 from tests.integration._support.client import Gateway, eventually, object_value, string_value
 from tests.integration._support.database import write_rows
 from tests.integration._support.process import OwnedState, owned_proxy, owned_proxy_process
@@ -398,7 +399,10 @@ def test_repeated_hub_reads_return_the_same_rows(gateway: Gateway) -> None:
         reads: Final = tuple(hub_rows(gateway) for _ in range(3))
         assert reads[0] == reads[1] == reads[2], reads
         assert names_of(reads[0]).count(display_name) == 1, reads[0]
-        assert len(legacy_hub_rows(gateway)) == len(reads[0]), "legacy and v1 disagree on the row count"
+        legacy_pass_through_rows: Final = tuple(
+            row for row in legacy_hub_rows(gateway) if row["mode"] == PASS_THROUGH_MODE
+        )
+        assert sorted(names_of(legacy_pass_through_rows)) == sorted(names_of(reads[0]))
 
 
 def test_hub_reads_stay_200_while_an_endpoint_is_created_and_deleted_under_load(
@@ -418,7 +422,11 @@ def test_hub_reads_stay_200_while_an_endpoint_is_created_and_deleted_under_load(
     assert all(status == 200 for status, _count in results), results
     assert all(count in (0, 1) for _status, count in results), results
     gateway_rows: Final = eventually(lambda: hub_rows(gateway), lambda rows: display_name not in names_of(rows))
-    peer_rows: Final = eventually(lambda: hub_rows(peer), lambda rows: display_name not in names_of(rows))
+    peer_rows: Final = eventually(
+        lambda: hub_rows(peer),
+        lambda rows: display_name not in names_of(rows),
+        seconds=2 * PROXY_CONFIG_RELOAD_INTERVAL_SECONDS,
+    )
     assert display_name not in names_of(gateway_rows), gateway_rows
     assert display_name not in names_of(peer_rows), peer_rows
 

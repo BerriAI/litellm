@@ -5,7 +5,7 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use litellm_python_compat::{json::from_json, pydantic::lax_bool};
+use litellm_python_compat::{json::from_json, pydantic::validate_bool};
 use serde_json::{Map, Value};
 
 use crate::{error::Error, registry::Deployment, resolve::Caller};
@@ -39,7 +39,7 @@ fn endpoint_path(endpoint: &str) -> String {
 fn enforce_flag(value: Option<&Value>) -> Option<bool> {
     match value {
         None | Some(Value::Null) => Some(false),
-        Some(value) => lax_bool(&from_json(value.clone())),
+        Some(value) => validate_bool(&from_json(value.clone())),
     }
 }
 

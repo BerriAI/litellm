@@ -6,7 +6,9 @@ use litellm_coroutine::Co;
 use super::coroutine::MachineFault;
 use crate::{
     interceptors::{RawResponse, RequestContext, RetriedRequest, WireRequest},
-    protocol::{HostRequest, InterceptRequest, Protocol, Reply, StreamDelivery},
+    protocol::{
+        ChunkStream, HostRequest, InterceptRequest, Offered, Protocol, Reply, StreamDelivery,
+    },
 };
 
 pub struct CallContext<P: Protocol> {
@@ -135,6 +137,16 @@ impl<P: Protocol> StreamSender<P>
 where
     P::Error: From<MachineFault>,
 {
+    pub async fn offer(
+        &self,
+        head: P::StreamHead,
+        chunks: ChunkStream<P>,
+    ) -> Result<Offered<P>, P::Error> {
+        self.0
+            .request_reply(|reply| HostRequest::Stream(StreamDelivery::Offer(head, chunks, reply)))
+            .await
+    }
+
     pub async fn open_stream(&self, head: P::StreamHead) -> Result<ControlFlow<()>, P::Error> {
         self.0
             .request_reply(|reply| HostRequest::Stream(StreamDelivery::Open(head, reply)))

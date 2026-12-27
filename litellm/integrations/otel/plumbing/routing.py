@@ -36,7 +36,7 @@ from litellm.integrations.otel.presets import (
     dynamic_otlp_headers,
     project_routing_headers,
 )
-from litellm.types.utils import StandardCallbackDynamicParams
+from litellm.integrations.otel.presets.utils import UnhashableDynamicParamError
 
 # Exporter kinds that ignore headers — never rewritten with dynamic credentials.
 _NON_OTLP_KINDS: Final = ("console", "in_memory", "inmemory", "memory")
@@ -106,6 +106,13 @@ def _shutdown_provider(provider: TracerProvider) -> None:
         provider.shutdown()
     except Exception as e:  # pragma: no cover - defensive
         verbose_logger.debug("OTel V2: error shutting down evicted provider: %s", e)
+
+
+def _requests_credentials(callback_name: str | None, dynamic_params: Mapping[str, object] | None) -> bool:
+    try:
+        return dynamic_otlp_headers(callback_name, dynamic_params) is not None
+    except UnhashableDynamicParamError:
+        return True
 
 
 def _plain_header_string(headers: Mapping[str, str]) -> str:
@@ -216,7 +223,7 @@ class TenantTracerCache:
     def route_for(
         self,
         default: Tracer,
-        dynamic_params: StandardCallbackDynamicParams | None,
+        dynamic_params: Mapping[str, object] | None,
         auth_metadata: Mapping[str, str] | None = None,
     ) -> TenantRoute:
         """Return the tracer (and trace-detachment flag) for this request.
@@ -313,7 +320,7 @@ class TenantTracerCache:
         self._open_span_counts.pop(overflowed, None)
         return overflowed
 
-    def _credential_headers(self, dynamic_params: StandardCallbackDynamicParams | None) -> Mapping[str, str]:
+    def _credential_headers(self, dynamic_params: Mapping[str, object] | None) -> Mapping[str, str]:
         """The per-request dynamic OTLP credentials, if this cache can apply them.
 
         A callback owning only a console/in_memory exporter has nowhere to stamp
@@ -321,10 +328,9 @@ class TenantTracerCache:
         unchanged; routing there and detaching would orphan it on the very
         backend that holds its parent. Warn once and keep the default tracer.
         """
-        requested: Final = dynamic_otlp_headers(self._callback_name, dynamic_params) or _NO_HEADERS
-        if not requested or self._credential_routable:
-            return requested
-        if not self._warned_credential_unroutable:
+        if self._credential_routable:
+            return dynamic_otlp_headers(self._callback_name, dynamic_params) or _NO_HEADERS
+        if _requests_credentials(self._callback_name, dynamic_params) and not self._warned_credential_unroutable:
             self._warned_credential_unroutable = True
             verbose_logger.warning(
                 "OTel V2: %s request carries dynamic credentials, but the callback owns no "

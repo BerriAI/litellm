@@ -2,6 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use crate::base_llm::messages::context::MessagesModelCapabilities;
+use crate::base_llm::messages::final_turn::{
+    is_raw_thinking_block, is_raw_unsigned_thinking_block, is_unsigned_thinking_block,
+    raw_final_turn_opens_with,
+};
 use fancy_regex::Regex;
 use litellm_auth::CredentialPlacement;
 use litellm_secret_value::SecretValue;
@@ -18,12 +22,14 @@ use litellm_llms_types::{
         API_BASE, API_KEY_HEADER, AnthropicBeta, BETA_HEADER, BetaSet,
         DIRECT_BROWSER_ACCESS_HEADER, MESSAGES_PATH,
     },
-    recognized::{Recognized, map_known_runs, python_truthy},
+    recognized::{Recognized, map_known_runs},
 };
+use litellm_python_compat::truthy::json_truthy;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
+    Error, ErrorDetail,
     anthropic::ANTHROPIC_OAUTH_TOKEN_PREFIX,
     base_llm::auth::{AuthScheme, Headers, ValidatedEnvironment},
 };
@@ -119,7 +125,7 @@ fn nonempty_secret(value: Option<String>) -> Option<String> {
     value
         .map(|value| {
             value
-                .trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+                .trim_matches(litellm_python_compat::unicode::isspace)
                 .to_owned()
         })
         .filter(|value| !value.is_empty())
@@ -355,22 +361,43 @@ fn is_blank(text: Option<&str>) -> bool {
     text.is_none_or(|text| text.trim().is_empty())
 }
 
-fn is_empty_text_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Text) && is_blank(block.text.as_deref())
+/// A wide number reaches Rust as a marked string, which Python reads as the number it was.
+fn is_python_str_text(text: &str) -> bool {
+    litellm_host::raw_json::decode(text).is_none_or(|raw| raw.starts_with('"'))
+}
+
+fn is_python_str(value: &Value) -> bool {
+    value.as_str().is_some_and(is_python_str_text)
+}
+
+/// A user's text that is not a string is left for `drop_params` to drop. Any other turn's goes with
+/// the blank ones.
+fn is_empty_text_block(block: &ContentBlock, from_user: bool) -> bool {
+    block.is_type(ContentBlockType::Text)
+        && match block.text.as_deref() {
+            Some(text) if !is_python_str_text(text) => !from_user,
+            text => is_blank(text),
+        }
 }
 
 pub fn is_empty_thinking_block(block: &ContentBlock) -> bool {
     block.is_type(ContentBlockType::Thinking) && is_blank(block.thinking.as_deref())
 }
 
-fn retain_blocks(messages: Vec<Message>, keep: impl Fn(&ContentBlock) -> bool) -> Vec<Message> {
+fn retain_blocks(
+    messages: Vec<Message>,
+    keep: impl Fn(&str, &ContentBlock) -> bool,
+) -> Vec<Message> {
     messages
         .into_iter()
         .filter_map(|message| match message.content {
             MessageContent::Text(_) => Some(message),
             MessageContent::Blocks(ref blocks) => {
-                let kept: Vec<ContentBlock> =
-                    blocks.iter().filter(|block| keep(block)).cloned().collect();
+                let kept: Vec<ContentBlock> = blocks
+                    .iter()
+                    .filter(|block| keep(&message.role, block))
+                    .cloned()
+                    .collect();
                 if kept.len() == blocks.len() {
                     return Some(message);
                 }
@@ -388,9 +415,119 @@ fn is_empty_unsigned_thinking_block(block: &ContentBlock) -> bool {
 }
 
 pub fn strip_empty_content_blocks(messages: Vec<Message>) -> Vec<Message> {
-    retain_blocks(messages, |block| {
-        !is_empty_text_block(block) && !is_empty_unsigned_thinking_block(block)
+    retain_blocks(messages, |role, block| {
+        !is_empty_text_block(block, role == USER) && !is_empty_unsigned_thinking_block(block)
     })
+}
+
+fn is_non_string_text_block(block: &ContentBlock) -> bool {
+    block.is_type(ContentBlockType::Text)
+        && block
+            .text
+            .as_deref()
+            .is_some_and(|text| !is_python_str_text(text))
+}
+
+/// Python's `non_string_user_text_error`: the first user text block that is not a string, as the
+/// field path its 400 names, counted over the blocks the caller sent.
+pub fn non_string_user_text_path(messages: &[Recognized<Message>]) -> Option<String> {
+    messages
+        .iter()
+        .enumerate()
+        .find_map(|(message_index, message)| {
+            let block_index = match message {
+                Recognized::Known(message) if message.role == USER => match &message.content {
+                    MessageContent::Blocks(blocks) => {
+                        blocks.iter().position(is_non_string_text_block)
+                    }
+                    MessageContent::Text(_) => None,
+                },
+                Recognized::Unrecognized(message) if is_raw_user_message(message) => message
+                    .get(CONTENT)
+                    .and_then(Value::as_array)?
+                    .iter()
+                    .position(is_non_string_raw_text),
+                Recognized::Known(_) | Recognized::Unrecognized(_) => None,
+            }?;
+            Some(format!(
+                "messages.{message_index}.content.{block_index}.text"
+            ))
+        })
+}
+
+/// Python's `non_string_system_text_error`: the first system text block that is not a string, as
+/// the field path its 400 names.
+pub fn non_string_system_text_path(system: Option<&Recognized<SystemPrompt>>) -> Option<String> {
+    let block_index = match system? {
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
+            blocks.iter().position(is_non_string_text_block)
+        }
+        Recognized::Unrecognized(Value::Array(blocks)) => {
+            blocks.iter().position(is_non_string_raw_text)
+        }
+        Recognized::Known(SystemPrompt::Text(_)) | Recognized::Unrecognized(_) => None,
+    }?;
+    Some(format!("system.{block_index}.text"))
+}
+
+/// Python's `drop_non_string_system_texts` under `drop_params`: a system text block whose `text`
+/// is not a string goes, and a system prompt left with no blocks is dropped.
+pub fn drop_non_string_system_texts(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    if non_string_system_text_path(Some(&system)).is_none() {
+        return Some(system);
+    }
+    match system {
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
+            let kept: Vec<ContentBlock> = blocks
+                .into_iter()
+                .filter(|block| !is_non_string_text_block(block))
+                .collect();
+            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
+        }
+        Recognized::Unrecognized(Value::Array(blocks)) => {
+            let kept: Vec<Value> = blocks
+                .into_iter()
+                .filter(|block| !is_non_string_raw_text(block))
+                .collect();
+            (!kept.is_empty()).then(|| reparsed(Value::Array(kept)))
+        }
+        system => Some(system),
+    }
+}
+
+fn without_non_string_tool_result_texts(block: ContentBlock) -> ContentBlock {
+    if !block.is_type(ContentBlockType::ToolResult) {
+        return block;
+    }
+    ContentBlock {
+        content: block.content.map(without_non_string_text_parts),
+        ..block
+    }
+}
+
+/// Python's `drop_non_string_texts` under `drop_params`: a user turn's text block whose `text` is
+/// not a string goes, so does such a part of a `tool_result`'s content list, and a turn left with
+/// no blocks is dropped.
+pub fn drop_non_string_user_texts(messages: Vec<Message>) -> Vec<Message> {
+    messages
+        .into_iter()
+        .filter_map(|message| match message.content {
+            MessageContent::Blocks(blocks) if message.role == USER && !blocks.is_empty() => {
+                let kept: Vec<ContentBlock> = blocks
+                    .into_iter()
+                    .filter(|block| !is_non_string_text_block(block))
+                    .map(without_non_string_tool_result_texts)
+                    .collect();
+                (!kept.is_empty()).then(|| Message {
+                    content: MessageContent::Blocks(kept),
+                    ..message
+                })
+            }
+            content => Some(Message { content, ..message }),
+        })
+        .collect()
 }
 
 pub fn normalize_anthropic_tool_use_id(raw_id: &str) -> String {
@@ -407,23 +544,27 @@ pub fn normalize_anthropic_tool_use_id(raw_id: &str) -> String {
             }
         })
         .collect();
-    if sanitized.is_empty() {
+    fill_empty_tool_use_id(&sanitized)
+}
+
+pub fn fill_empty_tool_use_id(raw_id: &str) -> String {
+    if raw_id.is_empty() {
         "tool_use_id".to_string()
     } else {
-        sanitized
+        raw_id.to_string()
     }
 }
 
-fn normalized_if_changed(raw_id: Option<&str>) -> Option<String> {
+fn renamed_if_changed(raw_id: Option<&str>, rename: fn(&str) -> String) -> Option<String> {
     let raw_id = raw_id?;
-    let normalized = normalize_anthropic_tool_use_id(raw_id);
-    (normalized != raw_id).then_some(normalized)
+    let renamed = rename(raw_id);
+    (renamed != raw_id).then_some(renamed)
 }
 
-fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
+fn rename_tool_use_id_block(block: ContentBlock, rename: fn(&str) -> String) -> ContentBlock {
     match block.known_type() {
         Some(ContentBlockType::ToolUse | ContentBlockType::ServerToolUse) => {
-            match normalized_if_changed(block.id.as_deref()) {
+            match renamed_if_changed(block.id.as_deref(), rename) {
                 Some(id) => ContentBlock {
                     id: Some(id),
                     ..block
@@ -432,7 +573,7 @@ fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
             }
         }
         Some(ContentBlockType::ToolResult) => {
-            match normalized_if_changed(block.tool_use_id.as_deref()) {
+            match renamed_if_changed(block.tool_use_id.as_deref(), rename) {
                 Some(tool_use_id) => ContentBlock {
                     tool_use_id: Some(tool_use_id),
                     ..block
@@ -444,19 +585,30 @@ fn sanitize_tool_use_id_block(block: ContentBlock) -> ContentBlock {
     }
 }
 
-pub fn sanitize_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+fn rename_tool_use_ids(messages: Vec<Message>, rename: fn(&str) -> String) -> Vec<Message> {
     messages
         .into_iter()
         .map(|message| match message.content {
             MessageContent::Blocks(blocks) => Message {
                 content: MessageContent::Blocks(
-                    blocks.into_iter().map(sanitize_tool_use_id_block).collect(),
+                    blocks
+                        .into_iter()
+                        .map(|block| rename_tool_use_id_block(block, rename))
+                        .collect(),
                 ),
                 ..message
             },
             MessageContent::Text(_) => message,
         })
         .collect()
+}
+
+pub fn sanitize_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+    rename_tool_use_ids(messages, normalize_anthropic_tool_use_id)
+}
+
+pub fn fill_empty_tool_use_ids(messages: Vec<Message>) -> Vec<Message> {
+    rename_tool_use_ids(messages, fill_empty_tool_use_id)
 }
 
 pub fn strip_provider_specific_fields(messages: Vec<Message>) -> Vec<Message> {
@@ -491,20 +643,86 @@ pub fn is_encrypted_reasoning_block(block: &ContentBlock) -> bool {
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 
-fn is_billing_header_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Text)
-        && block
-            .text
-            .as_deref()
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+/// Whether a Claude host reads `text` as Claude Code's attribution: its first line holds only
+/// `key=value` fields, `cc_version` and `cc_entrypoint` among them. Vertex AI and Bedrock answer
+/// 400 to a system prompt that leads with the prefix and lacks them.
+fn is_claude_code_billing_header(text: &str) -> bool {
+    let fields: Option<Vec<(&str, &str)>> = text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().strip_prefix(BILLING_HEADER_PREFIX))
+        .map(|fields| fields.split(';').map(str::trim))
+        .and_then(|fields| {
+            fields
+                .filter(|field| !field.is_empty())
+                .map(|field| {
+                    field
+                        .split_once('=')
+                        .map(|(key, value)| (key.trim(), value.trim()))
+                        .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+                })
+                .collect()
+        });
+    fields.is_some_and(|fields| {
+        ["cc_version", "cc_entrypoint"]
+            .iter()
+            .all(|required| fields.iter().any(|(key, _)| key == required))
+    })
 }
 
-fn is_raw_billing_header_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("text")
-        && block
-            .get("text")
-            .and_then(Value::as_str)
-            .is_some_and(|text| text.starts_with(BILLING_HEADER_PREFIX))
+fn is_billing_header(text: &str) -> bool {
+    text.starts_with(BILLING_HEADER_PREFIX)
+}
+
+fn is_malformed_billing_header(text: &str) -> bool {
+    is_billing_header(text) && !is_claude_code_billing_header(text)
+}
+
+/// Claude Code's own billing block, whose `cch` differs per conversation.
+fn is_claude_code_attribution_block(text: &str) -> bool {
+    is_billing_header(text) && is_claude_code_billing_header(text)
+}
+
+/// Which system blocks a billing strip looks at.
+#[derive(Clone, Copy)]
+enum BillingStrip {
+    /// Every block, for hosts that reject the prefix wherever it sits.
+    AnyBlock,
+    /// Only the blocks ahead of the first kept one. Vertex AI and Bedrock only mind the prefix
+    /// at the start of the system prompt, so a later block that starts with it is the caller's
+    /// own text and stays.
+    LeadingBlocks,
+}
+
+fn without_dropped<T>(blocks: Vec<T>, strip: BillingStrip, drops: impl Fn(&T) -> bool) -> Vec<T> {
+    match strip {
+        BillingStrip::AnyBlock => blocks.into_iter().filter(|block| !drops(block)).collect(),
+        BillingStrip::LeadingBlocks => blocks.into_iter().skip_while(drops).collect(),
+    }
+}
+
+fn without_system_text(
+    system: Recognized<SystemPrompt>,
+    strip: BillingStrip,
+    drops: fn(&str) -> bool,
+) -> Option<Recognized<SystemPrompt>> {
+    match system {
+        Recognized::Known(SystemPrompt::Text(text)) if drops(&text) => None,
+        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
+            let kept = without_dropped(blocks, strip, |block: &ContentBlock| {
+                block.is_type(ContentBlockType::Text) && block.text.as_deref().is_some_and(drops)
+            });
+            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
+        }
+        Recognized::Unrecognized(Value::Array(blocks)) => {
+            let kept = without_dropped(blocks, strip, |block: &Value| {
+                raw_block_type(block) == Some("text")
+                    && block.get("text").and_then(Value::as_str).is_some_and(drops)
+            });
+            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
+        }
+        system => Some(system),
+    }
 }
 
 /// Python's `AnthropicMessagesConfig._filter_billing_headers_from_system`: the Claude Code
@@ -514,26 +732,7 @@ fn is_raw_billing_header_block(block: &Value) -> bool {
 pub fn filter_billing_headers_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    match system {
-        Recognized::Known(SystemPrompt::Text(text)) if text.starts_with(BILLING_HEADER_PREFIX) => {
-            None
-        }
-        Recognized::Known(SystemPrompt::Blocks(blocks)) => {
-            let kept: Vec<ContentBlock> = blocks
-                .into_iter()
-                .filter(|block| !is_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Known(SystemPrompt::Blocks(kept)))
-        }
-        Recognized::Unrecognized(Value::Array(blocks)) => {
-            let kept: Vec<Value> = blocks
-                .into_iter()
-                .filter(|block| !is_raw_billing_header_block(block))
-                .collect();
-            (!kept.is_empty()).then_some(Recognized::Unrecognized(Value::Array(kept)))
-        }
-        system => Some(system),
-    }
+    without_system_text(system, BillingStrip::AnyBlock, is_billing_header)
 }
 
 /// The billing strip of Python's `AnthropicMessagesConfig.transform_anthropic_messages_request`,
@@ -541,28 +740,60 @@ pub fn filter_billing_headers_from_system(
 pub fn strip_billing_metadata_from_system(
     system: Recognized<SystemPrompt>,
 ) -> Option<Recognized<SystemPrompt>> {
-    filter_billing_headers_from_system(system).filter(|kept| match kept {
-        Recognized::Known(SystemPrompt::Text(text)) => !text.is_empty(),
-        Recognized::Unrecognized(Value::Object(fields)) => !fields.is_empty(),
-        _ => true,
-    })
+    filter_billing_headers_from_system(system).and_then(non_empty_system)
+}
+
+/// The billing strip for Vertex AI, which only minds the prefix at the start of the system prompt
+/// and hashes every block into the cached prompt prefix: the billing blocks that lead it are
+/// dropped, and so is Claude Code's own block wherever it sits. Any other later block that
+/// starts with the prefix is the caller's own text and stays.
+pub fn strip_leading_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(system, BillingStrip::LeadingBlocks, is_billing_header)
+        .and_then(|system| {
+            without_system_text(
+                system,
+                BillingStrip::AnyBlock,
+                is_claude_code_attribution_block,
+            )
+        })
+        .and_then(non_empty_system)
+}
+
+/// For a host that keeps Claude Code's attribution block: text with the billing prefix that
+/// leads the system prompt and is not that attribution is dropped, since the host would refuse
+/// the request over it.
+pub fn strip_malformed_billing_metadata_from_system(
+    system: Recognized<SystemPrompt>,
+) -> Option<Recognized<SystemPrompt>> {
+    without_system_text(
+        system,
+        BillingStrip::LeadingBlocks,
+        is_malformed_billing_header,
+    )
+    .and_then(non_empty_system)
+}
+
+/// The system prompt Python pops instead of sending: an empty string or an empty object.
+pub fn non_empty_system(system: Recognized<SystemPrompt>) -> Option<Recognized<SystemPrompt>> {
+    match &system {
+        Recognized::Known(SystemPrompt::Text(text)) if text.is_empty() => None,
+        Recognized::Unrecognized(Value::Object(fields)) if fields.is_empty() => None,
+        _ => Some(system),
+    }
 }
 
 /// Blocks carrying another provider's encrypted reasoning go, and a message left with no blocks
-/// goes with them, as main's native route strips them.
+/// goes with them, as Python's native route strips them.
 pub fn strip_encrypted_reasoning_blocks(messages: Vec<Message>) -> Vec<Message> {
-    retain_blocks(messages, |block| !is_encrypted_reasoning_block(block))
-}
-
-fn is_unsigned_thinking_block(block: &ContentBlock) -> bool {
-    block.is_type(ContentBlockType::Thinking)
-        && block.signature.as_deref().is_none_or(str::is_empty)
+    retain_blocks(messages, |_, block| !is_encrypted_reasoning_block(block))
 }
 
 /// Python's `strip_unsignable_thinking_blocks_for_claude` once the encrypted strip has run: Claude
 /// answers 400 to a thinking block with no signature, so an open model's reasoning goes.
 pub fn strip_unsigned_thinking_blocks(messages: Vec<Message>) -> Vec<Message> {
-    retain_blocks(messages, |block| !is_unsigned_thinking_block(block))
+    retain_blocks(messages, |_, block| !is_unsigned_thinking_block(block))
 }
 
 /// Python's `strip_encrypted_reasoning_blocks_from_anthropic_messages`: the same strip, and a
@@ -655,6 +886,76 @@ pub fn strip_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
                             .is_some_and(|id| advisor_ids.contains(id));
                     !is_advisor_use(block) && !is_result
                 })
+                .cloned()
+                .collect();
+            message.with_blocks(kept)
+        })
+        .collect()
+}
+
+fn is_advisor_block(block: &ContentBlock) -> bool {
+    (block.is_type(ContentBlockType::ServerToolUse) && block.name.as_deref() == Some("advisor"))
+        || block.is_type(ContentBlockType::AdvisorToolResult)
+}
+
+pub fn drop_unpaired_advisor_blocks(
+    messages: Vec<Recognized<Message>>,
+    model: &str,
+) -> Vec<Recognized<Message>> {
+    let stripped = map_messages(messages, strip_advisor_blocks, strip_raw_advisor_blocks);
+    let unpaired = count_advisor_blocks(&stripped);
+    if unpaired == 0 {
+        return stripped;
+    }
+    tracing::warn!(
+        "Dropping {unpaired} advisor block(s) from the message history for model={model} (drop_params=True): their id is not a non-empty string or matches no other advisor block, so the provider would reject them."
+    );
+    map_messages(stripped, drop_advisor_blocks, drop_raw_advisor_blocks)
+}
+
+fn count_advisor_blocks(messages: &[Recognized<Message>]) -> usize {
+    messages
+        .iter()
+        .map(|message| match message {
+            Recognized::Known(Message {
+                role,
+                content: MessageContent::Blocks(blocks),
+                ..
+            }) if role == "assistant" => blocks
+                .iter()
+                .filter(|block| is_advisor_block(block))
+                .count(),
+            Recognized::Unrecognized(message)
+                if message.get("role").and_then(Value::as_str) == Some("assistant") =>
+            {
+                message
+                    .get(CONTENT)
+                    .and_then(Value::as_array)
+                    .map_or(0, |blocks| {
+                        blocks
+                            .iter()
+                            .filter(|block| is_raw_advisor_block(block))
+                            .count()
+                    })
+            }
+            _ => 0,
+        })
+        .sum()
+}
+
+fn drop_advisor_blocks(messages: Vec<Message>) -> Vec<Message> {
+    messages
+        .into_iter()
+        .map(|message| {
+            if message.role != "assistant" {
+                return message;
+            }
+            let MessageContent::Blocks(blocks) = &message.content else {
+                return message;
+            };
+            let kept: Vec<ContentBlock> = blocks
+                .iter()
+                .filter(|block| !is_advisor_block(block))
                 .cloned()
                 .collect();
             message.with_blocks(kept)
@@ -830,6 +1131,7 @@ pub fn flatten_unencrypted_web_search_results(messages: Vec<Message>) -> Vec<Mes
 }
 
 const CONTENT: &str = "content";
+const USER: &str = "user";
 
 /// Python's message rewrites read any mapping, so a message Rust could not parse gets the same
 /// rewrite on its raw JSON: `known` rewrites each run of parsed messages and `raw` each unparsed
@@ -849,10 +1151,26 @@ pub fn map_messages(
         .collect()
 }
 
-fn reparsed(message: Value) -> Recognized<Message> {
-    match Message::deserialize(&message) {
+/// [`map_messages`] where a rewrite that leaves none of the caller's messages is a request
+/// error, as Python's `reject_emptied_messages` raises, never an empty list sent upstream.
+pub fn map_messages_rejecting_emptied(
+    messages: Vec<Recognized<Message>>,
+    known: impl FnMut(Vec<Message>) -> Vec<Message>,
+    raw: impl Fn(Value) -> Option<Value>,
+) -> Result<Vec<Recognized<Message>>, Error> {
+    let sent = !messages.is_empty();
+    let kept = map_messages(messages, known, raw);
+    if sent && kept.is_empty() {
+        return Err(Error::InvalidRequest(ErrorDetail::EmptiedMessages));
+    }
+    Ok(kept)
+}
+
+/// A value a raw rewrite cleaned, typed again when it now parses.
+fn reparsed<T: serde::de::DeserializeOwned>(value: Value) -> Recognized<T> {
+    match T::deserialize(&value) {
         Ok(parsed) => Recognized::Known(parsed),
-        Err(_) => Recognized::Unrecognized(message),
+        Err(_) => Recognized::Unrecognized(value),
     }
 }
 
@@ -881,33 +1199,97 @@ fn is_raw_blank(text: Option<&Value>) -> bool {
     is_blank(text.and_then(Value::as_str))
 }
 
-fn is_empty_raw_text_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("text") && is_raw_blank(block.get("text"))
+fn is_empty_raw_text_block(block: &Value, from_user: bool) -> bool {
+    raw_block_type(block) == Some("text")
+        && match block.get("text") {
+            Some(text) if !is_python_str(text) => !from_user,
+            text => is_raw_blank(text),
+        }
+}
+
+fn is_raw_user_message(message: &Value) -> bool {
+    message.get("role").and_then(Value::as_str) == Some(USER)
 }
 
 fn is_empty_unsigned_raw_thinking_block(block: &Value) -> bool {
     raw_block_type(block) == Some("thinking")
         && is_raw_blank(block.get("thinking"))
-        && !block.get("signature").is_some_and(python_truthy)
+        && !block.get("signature").is_some_and(json_truthy)
 }
 
-/// [`strip_empty_content_blocks`] on a raw message: a text block whose `text` is not a
-/// non-blank string goes, so does an empty thinking block with no signature, and a message
-/// left with no blocks is dropped.
+/// [`strip_empty_content_blocks`] on a raw message: a text block with no `text`, a blank one, or
+/// outside a user turn one that is not a string goes, so does an empty thinking block with no
+/// signature, and a message left with no blocks is dropped.
 pub fn strip_empty_raw_content_blocks(message: Value) -> Option<Value> {
+    let from_user = is_raw_user_message(&message);
     with_raw_blocks(message, |blocks| {
         let sent = blocks.len();
         let kept: Vec<Value> = blocks
             .into_iter()
             .filter(|block| {
-                !is_empty_raw_text_block(block) && !is_empty_unsigned_raw_thinking_block(block)
+                !is_empty_raw_text_block(block, from_user)
+                    && !is_empty_unsigned_raw_thinking_block(block)
             })
             .collect();
         (kept.len() == sent || !kept.is_empty()).then_some(kept)
     })
 }
 
-fn sanitize_raw_tool_use_id_block(block: Value) -> Value {
+fn is_non_string_raw_text(part: &Value) -> bool {
+    raw_block_type(part) == Some("text")
+        && part.get("text").is_some_and(|text| !is_python_str(text))
+}
+
+fn without_non_string_text_parts(content: Value) -> Value {
+    match content {
+        Value::Array(parts) => Value::Array(
+            parts
+                .into_iter()
+                .filter(|part| !is_non_string_raw_text(part))
+                .collect(),
+        ),
+        content => content,
+    }
+}
+
+fn without_non_string_raw_tool_result_texts(block: Value) -> Value {
+    match block {
+        Value::Object(fields)
+            if fields.get("type").and_then(Value::as_str) == Some("tool_result") =>
+        {
+            Value::Object(
+                fields
+                    .into_iter()
+                    .map(|(key, value)| match key.as_str() {
+                        CONTENT => (key, without_non_string_text_parts(value)),
+                        _ => (key, value),
+                    })
+                    .collect(),
+            )
+        }
+        block => block,
+    }
+}
+
+/// [`drop_non_string_user_texts`] on a raw message.
+pub fn drop_raw_non_string_user_texts(message: Value) -> Option<Value> {
+    if !is_raw_user_message(&message) {
+        return Some(message);
+    }
+    with_raw_blocks(message, |blocks| {
+        if blocks.is_empty() {
+            return Some(blocks);
+        }
+        let kept: Vec<Value> = blocks
+            .into_iter()
+            .filter(|block| !is_non_string_raw_text(block))
+            .map(without_non_string_raw_tool_result_texts)
+            .collect();
+        (!kept.is_empty()).then_some(kept)
+    })
+}
+
+fn rename_raw_tool_use_id_block(block: Value, rename: fn(&str) -> String) -> Value {
     let key = match raw_block_type(&block) {
         Some("tool_use" | "server_tool_use") => "id",
         Some("tool_result") => "tool_use_id",
@@ -916,22 +1298,31 @@ fn sanitize_raw_tool_use_id_block(block: Value) -> Value {
     let Value::Object(mut fields) = block else {
         return block;
     };
-    if let Some(normalized) = normalized_if_changed(fields.get(key).and_then(Value::as_str)) {
-        fields.insert(key.into(), Value::String(normalized));
+    if let Some(renamed) = renamed_if_changed(fields.get(key).and_then(Value::as_str), rename) {
+        fields.insert(key.into(), Value::String(renamed));
     }
     Value::Object(fields)
 }
 
-/// [`sanitize_tool_use_ids`] on a raw message.
-pub fn sanitize_raw_tool_use_ids(message: Value) -> Option<Value> {
+fn rename_raw_tool_use_ids(message: Value, rename: fn(&str) -> String) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         Some(
             blocks
                 .into_iter()
-                .map(sanitize_raw_tool_use_id_block)
+                .map(|block| rename_raw_tool_use_id_block(block, rename))
                 .collect(),
         )
     })
+}
+
+/// [`sanitize_tool_use_ids`] on a raw message.
+pub fn sanitize_raw_tool_use_ids(message: Value) -> Option<Value> {
+    rename_raw_tool_use_ids(message, normalize_anthropic_tool_use_id)
+}
+
+/// [`fill_empty_tool_use_ids`] on a raw message.
+pub fn fill_empty_raw_tool_use_ids(message: Value) -> Option<Value> {
+    rename_raw_tool_use_ids(message, fill_empty_tool_use_id)
 }
 
 fn raw_flattenable_web_search_results(block: &Value) -> Option<(&str, WebSearchResults)> {
@@ -1020,55 +1411,29 @@ fn is_raw_advisor_use(block: &Value) -> bool {
         && block.get("name").and_then(Value::as_str) == Some("advisor")
 }
 
-/// A JSON value as a Python dict key: `True`, `1` and `1.0` are one key. Python cannot hash a
-/// list or dict at all, so those keep JSON equality.
-#[derive(PartialEq, Eq, Hash)]
-enum PythonKey<'a> {
-    Integer(i128),
-    Float(u64),
-    Json(&'a Value),
-}
-
-impl<'a> PythonKey<'a> {
-    fn of(value: &'a Value) -> Self {
-        const I128_RANGE: f64 = 170_141_183_460_469_231_731_687_303_715_884_105_728.0;
-        match value {
-            Value::Bool(flag) => Self::Integer(i128::from(*flag)),
-            Value::Number(number) => match (number.as_i128(), number.as_f64()) {
-                (Some(integer), _) => Self::Integer(integer),
-                (None, Some(float)) if float.fract() == 0.0 && float.abs() < I128_RANGE => {
-                    Self::Integer(float as i128)
-                }
-                (None, Some(float)) => Self::Float(float.to_bits()),
-                (None, None) => Self::Json(value),
-            },
-            _ => Self::Json(value),
-        }
-    }
-}
-
 /// Python's `strip_advisor_blocks_from_messages` on a raw assistant message: every advisor
-/// `server_tool_use` with a truthy id goes, with the `advisor_tool_result` answering it.
+/// `server_tool_use` with a non-empty string id goes, with the `advisor_tool_result` answering it.
 pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
     if message.get("role").and_then(Value::as_str) != Some("assistant") {
         return Some(message);
     }
     with_raw_blocks(message, |blocks| {
-        let advisor_ids: HashSet<PythonKey> = blocks
+        let advisor_ids: HashSet<&str> = blocks
             .iter()
             .filter(|block| is_raw_advisor_use(block))
-            .filter_map(|block| block.get("id"))
-            .filter(|id| python_truthy(id))
-            .map(PythonKey::of)
+            .filter_map(|block| block.get("id").and_then(Value::as_str))
+            .filter(|id| !id.is_empty())
             .collect();
-        let answers_advisor =
-            |id: Option<&Value>| id.is_some_and(|id| advisor_ids.contains(&PythonKey::of(id)));
+        let matches_advisor = |id: Option<&Value>| {
+            id.and_then(Value::as_str)
+                .is_some_and(|id| advisor_ids.contains(id))
+        };
         let kept = blocks
             .iter()
             .filter(|block| {
-                let advisor_use = is_raw_advisor_use(block) && answers_advisor(block.get("id"));
+                let advisor_use = is_raw_advisor_use(block) && matches_advisor(block.get("id"));
                 let advisor_result = raw_block_type(block) == Some("advisor_tool_result")
-                    && answers_advisor(block.get("tool_use_id"));
+                    && matches_advisor(block.get("tool_use_id"));
                 !advisor_use && !advisor_result
             })
             .cloned()
@@ -1077,7 +1442,34 @@ pub fn strip_raw_advisor_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
+fn is_raw_advisor_block(block: &Value) -> bool {
+    is_raw_advisor_use(block) || raw_block_type(block) == Some("advisor_tool_result")
+}
+
+fn drop_raw_advisor_blocks(message: Value) -> Option<Value> {
+    if message.get("role").and_then(Value::as_str) != Some("assistant") {
+        return Some(message);
+    }
+    with_raw_blocks(message, |blocks| {
+        Some(
+            blocks
+                .into_iter()
+                .filter(|block| !is_raw_advisor_block(block))
+                .collect(),
+        )
+    })
+}
+
+fn opens_with_raw_claude_thinking(block: &Value) -> bool {
+    is_raw_thinking_block(block) && !is_raw_encrypted_reasoning_block(block)
+}
+
+pub fn raw_final_turn_opens_with_claude_thinking(messages: Option<&Value>) -> bool {
+    raw_final_turn_opens_with(messages, opens_with_raw_claude_thinking)
+}
+
+/// Whether [`strip_raw_encrypted_reasoning_blocks`] takes `block` out.
+pub fn is_raw_encrypted_reasoning_block(block: &Value) -> bool {
     let field = match raw_block_type(block) {
         Some("thinking") => block.get("signature"),
         Some("redacted_thinking") => block.get("data"),
@@ -1118,14 +1510,6 @@ pub fn strip_raw_encrypted_reasoning_blocks(message: Value) -> Option<Value> {
     })
 }
 
-fn is_raw_unsigned_thinking_block(block: &Value) -> bool {
-    raw_block_type(block) == Some("thinking")
-        && block
-            .get("signature")
-            .and_then(Value::as_str)
-            .is_none_or(str::is_empty)
-}
-
 pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     with_raw_blocks(message, |blocks| {
         let kept: Vec<Value> = blocks
@@ -1137,6 +1521,10 @@ pub fn strip_raw_unsigned_thinking_blocks(message: Value) -> Option<Value> {
     })
 }
 
+pub fn is_anthropic_missing_leading_thinking_error(error_text: &str) -> bool {
+    error_text.contains("must start with a thinking block")
+}
+
 pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     let lower = error_text.to_lowercase();
     if !lower.contains("thinking") {
@@ -1144,6 +1532,30 @@ pub fn is_anthropic_invalid_thinking_block_error(error_text: &str) -> bool {
     }
     (lower.contains("signature") && (lower.contains("invalid") || lower.contains("valid string")))
         || lower.contains("must contain thinking")
+        || lower.contains("invalid `data` in `redacted_thinking`")
+}
+
+static ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:tool_use\.id|tool_result\.tool_use_id): String should match pattern")
+        .expect("valid regex")
+});
+
+pub fn is_anthropic_tool_use_id_pattern_error(error_text: &str) -> bool {
+    ANTHROPIC_TOOL_USE_ID_PATTERN_ERROR
+        .is_match(error_text)
+        .unwrap_or(false)
+}
+
+/// The request's messages with their tool use ids renamed to Anthropic's pattern, or `None`
+/// when no id changes.
+pub fn messages_with_renamed_tool_use_ids(request_body: &Value) -> Option<Vec<Value>> {
+    let messages = request_body.get("messages")?.as_array()?;
+    let renamed = messages
+        .iter()
+        .cloned()
+        .map(sanitize_raw_tool_use_ids)
+        .collect::<Option<Vec<Value>>>()?;
+    (renamed != *messages).then_some(renamed)
 }
 
 pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
@@ -1152,11 +1564,9 @@ pub fn is_anthropic_thinking_binding_mismatch_error(error_text: &str) -> bool {
         .contains("bound to a different conversation")
 }
 
-pub fn anthropic_request_errors_on_thinking_binding_mismatch(request_body: &Value) -> bool {
-    request_body
-        .pointer("/thinking/block_binding/prefix_mismatch_behavior")
-        .and_then(Value::as_str)
-        == Some("error")
+pub fn is_anthropic_thinking_strip_error(error_text: &str) -> bool {
+    is_anthropic_invalid_thinking_block_error(error_text)
+        && !is_anthropic_thinking_binding_mismatch_error(error_text)
 }
 
 fn is_thinking_value_block(block: &Value) -> bool {
@@ -1189,7 +1599,132 @@ pub fn strip_thinking_blocks_from_anthropic_messages_request(request_body: Value
             .filter_map(without_thinking_value_blocks)
             .collect();
     }
-    body.shift_remove("thinking");
+    if !has_clear_thinking_edit(&body) {
+        body.shift_remove("thinking");
+    }
+    Value::Object(body)
+}
+
+fn named_thinking_block_locations(error_text: &str) -> HashSet<(usize, usize)> {
+    error_text
+        .match_indices("messages.")
+        .filter_map(|(start, _)| {
+            let rest = &error_text[start + "messages.".len()..];
+            let (message_index, rest) = rest.split_once(".content.")?;
+            let block_digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            Some((message_index.parse().ok()?, block_digits.parse().ok()?))
+        })
+        .collect()
+}
+
+fn holds_thinking_block(messages: &[Value], (message_index, block_index): (usize, usize)) -> bool {
+    messages
+        .get(message_index)
+        .and_then(|message| message.get("content"))
+        .and_then(Value::as_array)
+        .and_then(|content| content.get(block_index))
+        .is_some_and(is_thinking_value_block)
+}
+
+fn without_thinking_value_blocks_through(
+    message_index: usize,
+    message: Value,
+    cutoff: (usize, usize),
+) -> Option<Value> {
+    let Value::Object(mut message) = message else {
+        return Some(message);
+    };
+    if let Some(Value::Array(content)) = message.get_mut("content") {
+        let before = content.len();
+        let mut block_index = 0;
+        content.retain(|block| {
+            let removed = (message_index, block_index) <= cutoff && is_thinking_value_block(block);
+            block_index += 1;
+            !removed
+        });
+        if content.is_empty() && before > 0 {
+            return None;
+        }
+    }
+    Some(Value::Object(message))
+}
+
+/// Removes the thinking block the error names and every thinking block before it, since Anthropic only
+/// accepts an unbroken run of a conversation's thinking blocks, and keeps `thinking`. An error naming no
+/// block, or `every_block`, removes every thinking block, and one naming a block the request does not hold
+/// changes nothing.
+pub fn strip_invalid_thinking_blocks_from_anthropic_messages_request(
+    request_body: Value,
+    error_text: &str,
+    every_block: bool,
+) -> Value {
+    let locations = if every_block {
+        HashSet::new()
+    } else {
+        named_thinking_block_locations(error_text)
+    };
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if let Some(Value::Array(messages)) = body.get_mut("messages") {
+        if locations.is_empty() {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .filter_map(without_thinking_value_blocks)
+                .collect();
+        } else if let Some(cutoff) = locations
+            .into_iter()
+            .filter(|&location| holds_thinking_block(messages, location))
+            .max()
+        {
+            *messages = std::mem::take(messages)
+                .into_iter()
+                .enumerate()
+                .filter_map(|(message_index, message)| {
+                    without_thinking_value_blocks_through(message_index, message, cutoff)
+                })
+                .collect();
+        }
+    }
+    Value::Object(body)
+}
+
+fn is_clear_thinking_edit(edit: &Value) -> bool {
+    edit.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|edit_type| edit_type.starts_with("clear_thinking_"))
+}
+
+fn has_clear_thinking_edit(body: &serde_json::Map<String, Value>) -> bool {
+    body.get("context_management")
+        .and_then(|context_management| context_management.get("edits"))
+        .and_then(Value::as_array)
+        .is_some_and(|edits| edits.iter().any(is_clear_thinking_edit))
+}
+
+pub fn without_clear_thinking_edits(request_body: Value) -> Value {
+    let Value::Object(mut body) = request_body else {
+        return request_body;
+    };
+    if !has_clear_thinking_edit(&body) {
+        return Value::Object(body);
+    }
+    let left_nothing_to_manage = match body.get_mut("context_management") {
+        Some(Value::Object(context_management)) => {
+            if let Some(Value::Array(edits)) = context_management.get_mut("edits") {
+                edits.retain(|edit| !is_clear_thinking_edit(edit));
+            }
+            context_management.len() == 1
+                && context_management
+                    .get("edits")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+        }
+        _ => false,
+    };
+    if left_nothing_to_manage {
+        body.shift_remove("context_management");
+    }
     Value::Object(body)
 }
 
@@ -1252,6 +1787,29 @@ mod tests {
     use strum::VariantArray;
 
     use super::*;
+
+    #[rstest]
+    #[case::one_left(
+        json!([{"type": "text", "text": null}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::none_left(json!([{"type": "text", "text": 5}]), None)]
+    #[case::only_strings(
+        json!([{"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::empty_list(json!([]), Some(json!([])))]
+    #[case::text(json!("be terse"), Some(json!("be terse")))]
+    fn drop_params_drops_a_non_string_system_text_and_a_system_prompt_it_empties(
+        #[case] system: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        let system: Recognized<SystemPrompt> = serde_json::from_value(system).unwrap();
+        assert_eq!(
+            drop_non_string_system_texts(system).map(|kept| serde_json::to_value(kept).unwrap()),
+            expected
+        );
+    }
 
     fn apply(sanitizer: fn(Vec<Message>) -> Vec<Message>, messages: Value) -> Value {
         let parsed: Vec<Message> = serde_json::from_value(messages).unwrap();
@@ -1437,12 +1995,23 @@ mod tests {
         ]}]),
         json!([{"role": "assistant", "content": [{"type": "tool_use", "id": "x", "name": "Bash", "input": {}}]}])
     )]
-    #[case::null_text(
+    #[case::blank_user_text(
         json!([{"role": "user", "content": [
-            {"type": "text", "text": null},
+            {"type": "text", "text": " \n"},
             {"type": "tool_result", "tool_use_id": "x", "content": "y"}
         ]}]),
         json!([{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "x", "content": "y"}]}])
+    )]
+    #[case::blank_system_role_text(
+        json!([{"role": "system", "content": [{"type": "text", "text": ""}, {"type": "text", "text": "ok"}]}]),
+        json!([{"role": "system", "content": [{"type": "text", "text": "ok"}]}])
+    )]
+    #[case::wide_number_assistant_text(
+        json!([{"role": "assistant", "content": [
+            {"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")},
+            {"type": "text", "text": "ok"}
+        ]}]),
+        json!([{"role": "assistant", "content": [{"type": "text", "text": "ok"}]}])
     )]
     #[case::missing_text(
         json!([{"role": "user", "content": [
@@ -1507,6 +2076,9 @@ mod tests {
     #[case::non_empty_text(json!([{"role": "assistant", "content": [{"type": "text", "text": "hi"}]}]))]
     #[case::padded_text(json!([{"role": "assistant", "content": [{"type": "text", "text": "  hi  "}]}]))]
     #[case::empty_string_content(json!([{"role": "user", "content": ""}]))]
+    #[case::wide_number_user_text(json!([{"role": "user", "content": [
+        {"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")}
+    ]}]))]
     #[case::textless_non_text_block(json!([{"role": "user", "content": [
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
     ]}]))]
@@ -1742,6 +2314,10 @@ mod tests {
         json!({"role": "assistant", "content": blocks})
     }
 
+    fn user_turn(blocks: Value) -> Value {
+        json!({"role": "user", "content": blocks})
+    }
+
     #[rstest]
     #[case::non_string_text(
         json!([{"type": "text", "text": 5}, unparsed_block()]),
@@ -1759,6 +2335,10 @@ mod tests {
         json!([{"type": "thinking", "thinking": "", "signature": "sig"}, unparsed_block()]),
         Some(json!([{"type": "thinking", "thinking": "", "signature": "sig"}, unparsed_block()]))
     )]
+    #[case::null_text(
+        json!([{"type": "text", "text": null}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
     #[case::every_block_empty(json!([{"type": "text", "text": 5}, {"type": "text"}]), None)]
     #[case::no_blocks(json!([]), Some(json!([])))]
     fn strip_empty_raw_content_blocks_drops_what_python_drops(
@@ -1769,6 +2349,162 @@ mod tests {
             strip_empty_raw_content_blocks(turn(blocks)),
             expected.map(turn)
         );
+    }
+
+    #[rstest]
+    #[case::null_text_kept(
+        json!([{"type": "text", "text": null}]),
+        Some(json!([{"type": "text", "text": null}]))
+    )]
+    #[case::numeric_text_kept(
+        json!([{"type": "text", "text": 5}, unparsed_block()]),
+        Some(json!([{"type": "text", "text": 5}, unparsed_block()]))
+    )]
+    #[case::blank_text_stripped(
+        json!([{"type": "text", "text": " \n"}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::missing_text_stripped(
+        json!([{"type": "text"}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::only_blank_text(json!([{"type": "text", "text": ""}]), None)]
+    fn strip_empty_raw_content_blocks_leaves_a_user_s_non_string_text_to_the_provider(
+        #[case] blocks: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_empty_raw_content_blocks(user_turn(blocks)),
+            expected.map(user_turn)
+        );
+    }
+
+    fn tool_result(content: Value) -> Value {
+        json!({"type": "tool_result", "tool_use_id": "toolu_1", "content": content})
+    }
+
+    #[rstest]
+    #[case::null_text(
+        json!([{"type": "text", "text": null}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::numeric_text(
+        json!([{"type": "text", "text": 5}, {"type": "text", "text": {"a": 1}}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::wide_number_text(
+        json!([{"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::tool_result_part(
+        json!([tool_result(json!([{"type": "text", "text": null}, {"type": "text", "text": "ok"}])), unparsed_block()]),
+        Some(json!([tool_result(json!([{"type": "text", "text": "ok"}])), unparsed_block()]))
+    )]
+    #[case::tool_result_string_content(
+        json!([tool_result(json!("ok")), {"type": "text", "text": 5}]),
+        Some(json!([tool_result(json!("ok"))]))
+    )]
+    #[case::string_and_missing_text_kept(
+        json!([{"type": "text", "text": ""}, {"type": "text"}, unparsed_block()]),
+        Some(json!([{"type": "text", "text": ""}, {"type": "text"}, unparsed_block()]))
+    )]
+    #[case::emptied_turn(json!([{"type": "text", "text": null}, {"type": "text", "text": 5}]), None)]
+    #[case::no_blocks(json!([]), Some(json!([])))]
+    fn drop_raw_non_string_user_texts_drops_what_python_drops(
+        #[case] blocks: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            drop_raw_non_string_user_texts(user_turn(blocks)),
+            expected.map(user_turn)
+        );
+    }
+
+    #[rstest]
+    #[case::assistant(turn(json!([{"type": "text", "text": null}])))]
+    #[case::string_content(json!({"role": "user", "content": "hi"}))]
+    #[case::not_an_object(json!("hi"))]
+    fn drop_raw_non_string_user_texts_leaves_other_messages(#[case] message: Value) {
+        assert_eq!(
+            drop_raw_non_string_user_texts(message.clone()),
+            Some(message)
+        );
+    }
+
+    #[rstest]
+    #[case::tool_result_part(
+        json!([{"role": "user", "content": [
+            tool_result(json!([{"type": "text", "text": null}, {"type": "text", "text": "ok"}]))
+        ]}]),
+        json!([{"role": "user", "content": [tool_result(json!([{"type": "text", "text": "ok"}]))]}])
+    )]
+    #[case::wide_number_text(
+        json!([{"role": "user", "content": [
+            {"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")},
+            {"type": "text", "text": "ok"}
+        ]}]),
+        json!([{"role": "user", "content": [{"type": "text", "text": "ok"}]}])
+    )]
+    #[case::emptied_turn(
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")}]},
+            {"role": "user", "content": "hi"}
+        ]),
+        json!([{"role": "user", "content": "hi"}])
+    )]
+    #[case::assistant_left_alone(
+        json!([{"role": "assistant", "content": [
+            {"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")},
+            tool_result(json!([{"type": "text", "text": 5}]))
+        ]}]),
+        json!([{"role": "assistant", "content": [
+            {"type": "text", "text": litellm_host::raw_json::encode("18446744073709551616")},
+            tool_result(json!([{"type": "text", "text": 5}]))
+        ]}])
+    )]
+    #[case::no_blocks(
+        json!([{"role": "user", "content": []}]),
+        json!([{"role": "user", "content": []}])
+    )]
+    fn drop_non_string_user_texts_drops_what_python_drops(
+        #[case] messages: Value,
+        #[case] expected: Value,
+    ) {
+        assert_eq!(apply(drop_non_string_user_texts, messages), expected);
+    }
+
+    fn stripped_rejecting_emptied(messages: Value) -> Result<Vec<Recognized<Message>>, Error> {
+        map_messages_rejecting_emptied(
+            history(messages),
+            strip_empty_content_blocks,
+            strip_empty_raw_content_blocks,
+        )
+    }
+
+    #[rstest]
+    #[case::left_one(
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": " "}]},
+            {"role": "user", "content": "hi"}
+        ]),
+        json!([{"role": "user", "content": "hi"}])
+    )]
+    #[case::sent_none(json!([]), json!([]))]
+    fn a_rewrite_that_leaves_a_message_keeps_it(#[case] messages: Value, #[case] expected: Value) {
+        assert_eq!(
+            stripped_rejecting_emptied(messages).unwrap(),
+            history(expected)
+        );
+    }
+
+    #[rstest]
+    #[case::known(json!([{"role": "user", "content": [{"type": "text", "text": " "}]}]))]
+    #[case::raw(json!([{"role": "assistant", "content": [{"type": "text", "text": null}]}]))]
+    fn a_rewrite_that_leaves_no_message_is_a_request_error(#[case] messages: Value) {
+        assert!(matches!(
+            stripped_rejecting_emptied(messages),
+            Err(Error::InvalidRequest(ErrorDetail::EmptiedMessages))
+        ));
     }
 
     #[rstest]
@@ -1908,7 +2644,6 @@ mod tests {
 
     #[rstest]
     #[case::string_id(json!("srvtoolu_1"))]
-    #[case::numeric_id(json!(7))]
     fn strip_raw_advisor_blocks_drops_the_exchange_from_an_assistant_turn(#[case] id: Value) {
         assert_eq!(
             strip_raw_advisor_blocks(turn(advisor_exchange(id))),
@@ -1921,6 +2656,9 @@ mod tests {
     #[rstest]
     #[case::user_turn(json!({"role": "user", "content": advisor_exchange(json!("srvtoolu_1"))}))]
     #[case::empty_id(turn(advisor_exchange(json!(""))))]
+    #[case::numeric_id(turn(advisor_exchange(json!(7))))]
+    #[case::list_id(turn(advisor_exchange(json!(["srvtoolu_1"]))))]
+    #[case::object_id(turn(advisor_exchange(json!({"id": "srvtoolu_1"}))))]
     fn strip_raw_advisor_blocks_leaves_other_turns(#[case] message: Value) {
         assert_eq!(strip_raw_advisor_blocks(message.clone()), Some(message));
     }
@@ -1934,29 +2672,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::int_answered_by_float(
-        json!([advisor_use(json!(1)), advisor_result(json!(1.0)), unparsed_block()]),
-        json!([unparsed_block()])
-    )]
-    #[case::float_answered_by_int(
-        json!([advisor_use(json!(2.0)), advisor_result(json!(2)), unparsed_block()]),
-        json!([unparsed_block()])
-    )]
-    #[case::true_answered_by_one(
-        json!([advisor_use(json!(true)), advisor_result(json!(1)), unparsed_block()]),
-        json!([unparsed_block()])
-    )]
-    #[case::one_answered_by_true(
-        json!([advisor_use(json!(1)), advisor_result(json!(true)), unparsed_block()]),
-        json!([unparsed_block()])
+    #[case::list_answering_a_string_id(
+        json!([advisor_use(json!("srvtoolu_1")), advisor_result(json!(["srvtoolu_1"])), unparsed_block()]),
+        json!([advisor_result(json!(["srvtoolu_1"])), unparsed_block()])
     )]
     #[case::string_not_answered_by_int(
         json!([advisor_use(json!("1")), advisor_result(json!(1)), unparsed_block()]),
         json!([advisor_result(json!(1)), unparsed_block()])
-    )]
-    #[case::int_beyond_float_precision(
-        json!([advisor_use(json!(9_007_199_254_740_993_u64)), advisor_result(json!(9_007_199_254_740_992.0)), unparsed_block()]),
-        json!([advisor_result(json!(9_007_199_254_740_992.0)), unparsed_block()])
     )]
     #[case::falsy_ids_are_kept(
         json!([
@@ -1995,19 +2717,47 @@ mod tests {
             {"type": "tool_result", "tool_use_id": "a", "content": "ok"}
         ])
     )]
-    #[case::object_ids_compare_regardless_of_key_order(
-        json!([advisor_use(json!({"a": 1, "b": 2})), advisor_result(json!({"b": 2, "a": 1})), unparsed_block()]),
-        json!([unparsed_block()])
-    )]
-    #[case::nested_numbers_compare_as_json(
-        json!([advisor_use(json!([1])), advisor_result(json!([1.0])), unparsed_block()]),
-        json!([advisor_result(json!([1.0])), unparsed_block()])
-    )]
     fn strip_raw_advisor_blocks_matches_ids_as_python_does(
         #[case] blocks: Value,
         #[case] expected: Value,
     ) {
         assert_eq!(strip_raw_advisor_blocks(turn(blocks)), Some(turn(expected)));
+    }
+
+    #[rstest]
+    #[case::string_ids(json!([advisor_use(json!("srvtoolu_1")), advisor_result(json!("srvtoolu_1"))]))]
+    #[case::non_string_ids(json!([
+        advisor_use(json!(["srvtoolu_1"])), advisor_result(json!(["srvtoolu_1"])),
+        advisor_use(json!({"id": "srvtoolu_2"})), advisor_result(json!({"id": "srvtoolu_2"})),
+        advisor_use(json!(7)), advisor_result(json!(7))
+    ]))]
+    #[case::list_use_id_beside_a_string_result_id(json!([
+        advisor_use(json!(["srvtoolu_1"])), advisor_result(json!("srvtoolu_1"))
+    ]))]
+    #[case::null_empty_and_missing_ids(json!([
+        advisor_use(Value::Null), advisor_result(Value::Null),
+        advisor_use(json!("")), advisor_result(json!("")),
+        {"type": "server_tool_use", "name": "advisor", "input": {}},
+        {"type": "advisor_tool_result", "content": {}}
+    ]))]
+    fn drop_raw_advisor_blocks_drops_every_advisor_block(#[case] advisor_blocks: Value) {
+        let web_search =
+            json!({"type": "server_tool_use", "id": 7, "name": "web_search", "input": {}});
+        let blocks = [
+            advisor_blocks.as_array().unwrap().clone(),
+            vec![web_search.clone(), unparsed_block()],
+        ]
+        .concat();
+        assert_eq!(
+            drop_raw_advisor_blocks(turn(json!(blocks))),
+            Some(turn(json!([web_search, unparsed_block()])))
+        );
+    }
+
+    #[rstest]
+    fn drop_raw_advisor_blocks_leaves_a_user_turn() {
+        let message = json!({"role": "user", "content": advisor_exchange(json!(7))});
+        assert_eq!(drop_raw_advisor_blocks(message.clone()), Some(message));
     }
 
     const MANY_BLOCKS: usize = 20_000;
@@ -2139,7 +2889,8 @@ mod tests {
             rewritten,
             history(json!([
                 {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}
+                {"role": "assistant", "content": [{"type": "text", "text": "ok"}]},
+                {"role": "user", "content": [{"type": "text", "text": 5}]}
             ]))
         );
     }
@@ -2167,6 +2918,80 @@ mod tests {
     ) {
         assert_eq!(
             strip_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
+    #[case::leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::every_leading_block(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}, {"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: reply in French"}]))
+    )]
+    #[case::later_claude_code_block_drops(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "real system prompt"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "real system prompt"}]))
+    )]
+    #[case::only_billing_blocks(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=1"}]), None)]
+    #[case::billing_text(json!("x-anthropic-billing-header: cc_version=1"), None)]
+    fn strip_leading_billing_metadata_keeps_a_later_block(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_leading_billing_metadata_from_system(system(sent)),
+            expected.map(system)
+        );
+    }
+
+    #[rstest]
+    #[case::claude_code_block_stays(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cc_entrypoint=cli; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]))
+    )]
+    #[case::claude_code_text_stays(
+        json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"),
+        Some(json!("x-anthropic-billing-header: cc_version=2.1.350; cc_entrypoint=cli\nbe terse"))
+    )]
+    #[case::block_without_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: private"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_with_other_fields(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: team=qa"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::block_missing_the_entrypoint(
+        json!([{"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1.350.a1b; cch=1a2b3;"}, {"type": "text", "text": "be terse"}]),
+        Some(json!([{"type": "text", "text": "be terse"}]))
+    )]
+    #[case::unparsed_list(
+        json!([{"type": "text", "text": "x-anthropic-billing-header:"}, unparsed_block()]),
+        Some(json!([unparsed_block()]))
+    )]
+    #[case::later_block_stays(
+        json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([{"type": "text", "text": "be terse"}, {"type": "text", "text": "x-anthropic-billing-header: private"}]))
+    )]
+    #[case::later_block_stays_in_an_unparsed_list(
+        json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]),
+        Some(json!([unparsed_block(), {"type": "text", "text": "x-anthropic-billing-header: private"}]))
+    )]
+    #[case::only_a_malformed_block(json!([{"type": "text", "text": "x-anthropic-billing-header: private"}]), None)]
+    #[case::malformed_text(json!("x-anthropic-billing-header: private\nbe terse"), None)]
+    fn strip_malformed_billing_metadata_keeps_only_claude_code_attribution(
+        #[case] sent: Value,
+        #[case] expected: Option<Value>,
+    ) {
+        assert_eq!(
+            strip_malformed_billing_metadata_from_system(system(sent)),
             expected.map(system)
         );
     }
@@ -3016,14 +3841,17 @@ mod tests {
             unmapped,
             MessagesModelCapabilities {
                 supports_reasoning: false,
+                known_non_reasoning: false,
                 supports_adaptive_thinking: false,
                 thinking_always_on: false,
+                supports_between_tools_thinking: false,
                 thinking_on_by_default: false,
                 supports_legacy_thinking: false,
                 supports_output_config: false,
                 supports_sampling_params: true,
                 supports_speed: false,
                 supports_mid_conversation_system: false,
+                supports_per_turn_effort: false,
                 effort_tiers: tiers(false, false, false, false, false, false),
                 bedrock: Default::default(),
             }
@@ -3110,6 +3938,10 @@ mod tests {
         "thinking_binding_mismatch_error",
         is_anthropic_thinking_binding_mismatch_error
     )]
+    #[case::missing_leading_thinking(
+        "missing_leading_thinking_error",
+        is_anthropic_missing_leading_thinking_error
+    )]
     fn error_texts_match_the_cases_shared_with_python(
         #[case] table: &str,
         #[case] recognizes: fn(&str) -> bool,
@@ -3122,22 +3954,6 @@ mod tests {
             .map(|(name, _, _)| name)
             .collect();
         assert_eq!(mismatched, Vec::<&String>::new());
-    }
-
-    #[rstest]
-    #[case::pinned(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "error"}}}), true)]
-    #[case::other_behavior(json!({"thinking": {"block_binding": {"prefix_mismatch_behavior": "drop"}}}), false)]
-    #[case::string_binding(json!({"thinking": {"block_binding": "strict"}}), false)]
-    #[case::no_thinking(json!({"messages": []}), false)]
-    #[case::not_an_object(json!(["thinking"]), false)]
-    fn a_pinned_binding_is_the_caller_asking_for_the_error(
-        #[case] body: Value,
-        #[case] expected: bool,
-    ) {
-        assert_eq!(
-            anthropic_request_errors_on_thinking_binding_mismatch(&body),
-            expected
-        );
     }
 
     #[rstest]

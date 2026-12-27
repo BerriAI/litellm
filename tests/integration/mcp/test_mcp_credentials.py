@@ -1,16 +1,25 @@
 import base64
+import queue
 import re
 import textwrap
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, Scenario, eventually, gateway_from_environment
+from integration._support.client import (
+    JSON_OBJECT,
+    Gateway,
+    Scenario,
+    eventually,
+    gateway_from_environment,
+    object_value,
+)
 from integration._support.database import read_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
+    INITIALIZE,
     EntryPoint,
     McpCaller,
     McpPeer,
@@ -18,6 +27,7 @@ from integration._support.mcp import (
     ScriptedTool,
     call_tool,
     forget_mcp,
+    jsonrpc_reply,
     mcp_peer,
     openapi_peer,
     register_mcp,
@@ -28,6 +38,7 @@ from integration._support.mcp import (
 )
 from integration._support.oauth_server import oauth_server
 from integration._support.process import owned_proxy
+from integration._support.wire import Reply, Request, wire_server
 from pydantic import TypeAdapter
 
 ADD: Final = {"a": 2, "b": 3}
@@ -76,6 +87,44 @@ def test_static_credential_reaches_the_peer_in_its_mode_shape_and_is_encrypted_a
         assert response.status_code == 200, response.text
         assert _header(_one_call(peer), header) == shape.format(secret=secret, basic=basic).encode()
         assert _plaintext_rows(identity, secret) == [], "credential stored in plaintext"
+
+
+@pytest.mark.parametrize("entry", ("rest", "server_mcp"))
+def test_an_ordinary_server_permission_lists_and_calls_with_the_servers_default_credential(
+    gateway: Gateway, entry: EntryPoint
+) -> None:
+    tool: Final = ScriptedTool("ping", lambda _: text_result("pong"))
+    with scripted_peer(tool) as peer, gateway.scenario() as scenario:
+        alias: Final = "ordinary" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(
+            scenario, peer, alias, auth_type="bearer_token", credentials={"auth_value": "default-bearer"}
+        )
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        server_info: Final = gateway.request("GET", f"/v1/mcp/server/{identity}", key=key)
+        key_info: Final = gateway.request("GET", "/key/info", key=key)
+        assert server_info.status_code == 200, server_info.text
+        server: Final = JSON_OBJECT.validate_json(server_info.content)
+        assert server["server_id"] == identity and "additional_auth" not in server
+        assert key_info.status_code == 200
+        info: Final = object_value(JSON_OBJECT.validate_json(key_info.content)["info"])
+        permission: Final = object_value(info["object_permission"])
+        assert permission["mcp_servers"] == [identity] and "mcp_auth_profiles" not in permission
+
+        caller: Final = McpCaller(gateway, key, entry, alias)
+        listed: Final = caller.list_tools(identity)
+        tool_name: Final = "ping" if entry == "rest" else f"{alias}-ping"
+        assert listed.ok and listed.tools == (tool_name,), listed.raw
+        discovery_headers: Final = tuple(
+            TypeAdapter(dict[str, str]).validate_python(request["headers"])
+            for request in peer.drain()
+            if JSON_OBJECT.validate_python(request["body"]).get("method") == "tools/list"
+        )
+        assert discovery_headers
+        assert all(headers.get("authorization") == "Bearer default-bearer" for headers in discovery_headers)
+        called: Final = caller.call(tool_name, {}, identity)
+        assert called.ok and called.text == "pong", called.raw
+        headers: Final = TypeAdapter(dict[str, str]).validate_python(_one_call(peer)["headers"])
+        assert headers["authorization"] == "Bearer default-bearer"
 
 
 def test_create_response_does_not_echo_the_stored_credential(gateway: Gateway) -> None:
@@ -709,3 +758,53 @@ def test_oauth_passthrough_probe_uses_server_token_without_admission_key(
         assert all(all(key.encode() not in value for value in headers.values()) for headers in header_sets), (
             "upstream authentication probe exposed the gateway admission key"
         )
+
+
+def test_true_passthrough_serves_a_caller_whose_only_credential_is_a_listed_extra_header(gateway: Gateway) -> None:
+    upstream_key: Final = "upstream-" + uuid.uuid4().hex
+    challenge: Final = 'Bearer resource_metadata="https://upstream.example/.well-known/oauth-protected-resource"'
+
+    def api_key_or_oauth(request: Request) -> Reply:
+        if request.method != "POST":
+            return Reply(status=405)
+        if request.headers.get("x-api-key") != upstream_key:
+            return Reply(status=401, headers={"WWW-Authenticate": challenge})
+        body: Final = JSON_OBJECT.validate_json(request.body)
+        if "id" not in body:
+            return Reply(status=202)
+        results: Final = {
+            "initialize": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "api-key-or-oauth", "version": "1"},
+            },
+            "tools/list": {"tools": [{"name": "get_company", "inputSchema": {"type": "object"}}]},
+            "tools/call": text_result("Acme"),
+        }
+        return jsonrpc_reply(body["id"], results[str(body["method"])])
+
+    with wire_server(api_key_or_oauth) as upstream, gateway.scenario() as scenario:
+        alias: Final = "cred" + uuid.uuid4().hex[:8]
+        register_mcp(
+            scenario,
+            McpPeer(upstream.url + "/mcp", queue.Queue()),
+            alias,
+            auth_type="true_passthrough",
+            extra_headers=["X-API-KEY"],
+        )
+
+        def connect(headers: Mapping[str, str]) -> McpCaller:
+            return McpCaller(gateway, None, "server_mcp", alias, headers=headers)
+
+        caller: Final = connect({"X-API-KEY": upstream_key})
+        connected: Final = caller.initialize()
+        assert connected.ok, connected.raw
+        listed: Final = caller.list_tools()
+        assert listed.tools == (f"{alias}-get_company",), listed.raw
+        called: Final = caller.call(f"{alias}-get_company", {})
+        assert called.text == "Acme", called.raw
+
+        anonymous: Final = connect({}).rpc("initialize", INITIALIZE)
+        assert (anonymous.status_code, anonymous.headers.get("www-authenticate")) == (401, challenge), anonymous.text
+        revoked: Final = connect({"X-API-KEY": "revoked"}).rpc("initialize", INITIALIZE)
+        assert (revoked.status_code, revoked.headers.get("www-authenticate")) == (401, challenge), revoked.text

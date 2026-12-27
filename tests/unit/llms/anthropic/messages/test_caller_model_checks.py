@@ -1,4 +1,5 @@
-from collections.abc import Mapping, Sequence
+import functools
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Final
 
 import pytest
@@ -9,6 +10,7 @@ import litellm
 from litellm.caching.dual_cache import DualCache
 from litellm.llms.anthropic.messages.caller_model_checks import (
     _caller_within_team_member_model_budget,
+    caller_can_call_model,
     caller_model_verdict,
     rate_limit_verdict,
 )
@@ -24,15 +26,16 @@ from litellm.proxy._types import (
 )
 from litellm.proxy.auth.user_api_key_auth import run_centralized_common_checks
 from litellm.proxy.hooks.parallel_request_limiter_v3 import (
-    PROXY_MaxParallelRequestsHandler_v3,
-    RateLimitDescriptor,
     RateLimitResponse,
     RateLimitUnverifiableError,
+    caller_model_rate_limit_response,
 )
 from litellm.proxy.utils import InternalUsageCache, hash_token
 from litellm.router import Router
 from litellm.types.agents import AgentResponse
+from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
 from tests.unit.llms.anthropic.messages.conftest import ProxyAuthState
+from tests.unit.proxy.rust_auth_stores import FakeTeamMembershipStore, RustAuthStores, install_rust_auth_stores
 
 CLASSIFIER: Final = "classifier"
 CLASSIFIER_BUDGET: Final = {CLASSIFIER: {"max_budget": 0.1, "budget_duration": "1d"}}
@@ -137,38 +140,12 @@ class _RecordingRateLimiter:
     def __init__(self, overall_code: str = "OK", failure: Exception | None = None) -> None:
         self.overall_code = overall_code
         self.failure = failure
-        self.read_only: bool | None = None
+        self.checked: tuple[str, ...] = ()
 
-    def create_rate_limit_descriptors(
-        self,
-        *,
-        user_api_key_dict: UserAPIKeyAuth,
-        data: Mapping[str, str],
-        rpm_limit_type: object,
-        tpm_limit_type: object,
-        model_has_failures: bool,
-    ) -> list[RateLimitDescriptor]:
-        return [{"key": "api_key", "value": "k", "rate_limit": {"requests_per_unit": 1, "window_size": 60}}]
-
-    def _add_team_model_rate_limit_descriptor_from_metadata(
-        self, *, user_api_key_dict: UserAPIKeyAuth, requested_model: str, descriptors: Sequence[RateLimitDescriptor]
-    ) -> None:
-        return None
-
-    def _add_project_model_rate_limit_descriptor_from_metadata(
-        self, *, user_api_key_dict: UserAPIKeyAuth, requested_model: str, descriptors: Sequence[RateLimitDescriptor]
-    ) -> None:
-        return None
-
-    def create_organization_rate_limit_descriptor(
-        self, user_api_key_dict: UserAPIKeyAuth, requested_model: str | None = None
-    ) -> list[RateLimitDescriptor]:
-        return []
-
-    async def should_rate_limit(
-        self, *, descriptors: Sequence[RateLimitDescriptor], parent_otel_span: object, read_only: bool
+    async def caller_model_rate_limit_response(
+        self, user_api_key_dict: UserAPIKeyAuth, model: str
     ) -> RateLimitResponse:
-        self.read_only = read_only
+        self.checked = (*self.checked, model)
         if self.failure is not None:
             raise self.failure
         return {"overall_code": self.overall_code, "statuses": []}
@@ -189,12 +166,12 @@ async def test_a_full_rate_limit_window_denies_for_now(limiter: _RecordingRateLi
     result: Final = await rate_limit_verdict(
         user_api_key_auth=UserAPIKeyAuth(api_key="k"),
         model=CLASSIFIER,
-        limiter=limiter,
+        check=limiter.caller_model_rate_limit_response,
         unverifiable=RateLimitUnverifiableError,
     )
 
     assert result == verdict
-    assert limiter.read_only is True
+    assert limiter.checked == (CLASSIFIER,)
 
 
 _ProxyRow = (
@@ -268,8 +245,16 @@ _ProxyRow = (
     ],
 )
 async def test_the_proxys_own_access_checks_decide_the_classifier_for_every_scope(
-    proxy_auth_state: ProxyAuthState, caller: UserAPIKeyAuth, rows: Sequence[_ProxyRow], verdict: str
+    proxy_auth_state: ProxyAuthState,
+    monkeypatch: pytest.MonkeyPatch,
+    caller: UserAPIKeyAuth,
+    rows: Sequence[_ProxyRow],
+    verdict: str,
 ) -> None:
+    install_rust_auth_stores(
+        monkeypatch,
+        RustAuthStores(team_membership=FakeTeamMembershipStore(rows={("u-1", "t-1"): ConnectionError("db down")})),
+    )
     proxy_auth_state.seed(*rows)
 
     assert await caller_model_verdict(caller, CLASSIFIER, llm_router=None) == verdict
@@ -298,15 +283,19 @@ async def test_a_managed_agent_reaches_the_classifier_only_through_a_grant_for_i
     assert await caller_model_verdict(_managed_agent(object_permission), CLASSIFIER, llm_router=None) == verdict
 
 
-def _limiter() -> PROXY_MaxParallelRequestsHandler_v3:
-    return PROXY_MaxParallelRequestsHandler_v3(
+def _limiter() -> RustParallelRequestLimiter:
+    return RustParallelRequestLimiter(
         internal_usage_cache=InternalUsageCache(dual_cache=DualCache()),
         model_group_resolver=lambda model: None,
         fail_closed_resolver=lambda: False,
     )
 
 
-async def _admit(limiter: PROXY_MaxParallelRequestsHandler_v3, caller: UserAPIKeyAuth, model: str) -> None:
+def _check(limiter: RustParallelRequestLimiter) -> Callable[[UserAPIKeyAuth, str], Awaitable[RateLimitResponse]]:
+    return functools.partial(caller_model_rate_limit_response, limiter)
+
+
+async def _admit(limiter: RustParallelRequestLimiter, caller: UserAPIKeyAuth, model: str) -> None:
     await limiter.async_pre_call_hook(
         user_api_key_dict=caller, cache=DualCache(), data={"model": model}, call_type="acompletion"
     )
@@ -321,7 +310,7 @@ async def test_the_parent_turn_holding_the_keys_only_rpm_slot_leaves_the_classif
         await _admit(limiter, caller, "kimi-k3")
 
     verdict: Final = await rate_limit_verdict(
-        user_api_key_auth=caller, model=CLASSIFIER, limiter=limiter, unverifiable=RateLimitUnverifiableError
+        user_api_key_auth=caller, model=CLASSIFIER, check=_check(limiter), unverifiable=RateLimitUnverifiableError
     )
 
     assert verdict == "allowed"
@@ -332,12 +321,12 @@ async def test_a_full_per_model_rpm_limit_on_the_classifier_still_denies_for_now
     limiter: Final = _limiter()
     caller: Final = UserAPIKeyAuth(api_key=hash_token("sk-model-rpm"), metadata={"model_rpm_limit": {CLASSIFIER: 1}})
     before: Final = await rate_limit_verdict(
-        user_api_key_auth=caller, model=CLASSIFIER, limiter=limiter, unverifiable=RateLimitUnverifiableError
+        user_api_key_auth=caller, model=CLASSIFIER, check=_check(limiter), unverifiable=RateLimitUnverifiableError
     )
     await _admit(limiter, caller, CLASSIFIER)
 
     after: Final = await rate_limit_verdict(
-        user_api_key_auth=caller, model=CLASSIFIER, limiter=limiter, unverifiable=RateLimitUnverifiableError
+        user_api_key_auth=caller, model=CLASSIFIER, check=_check(limiter), unverifiable=RateLimitUnverifiableError
     )
 
     assert (before, after) == ("allowed", "denied_for_now")
@@ -371,14 +360,18 @@ def _classifier_router(cost_per_token: float) -> Router:
     ],
     ids=["key-budget-spent", "team-budget-spent"],
 )
+@pytest.mark.parametrize("parent_route", [None, "/mcp-rest/tools/call", "/mcp"])
 async def test_a_spent_budget_denies_a_paid_classifier_even_when_the_parent_model_is_free(
-    proxy_auth_state: ProxyAuthState, caller: UserAPIKeyAuth, rows: Sequence[_ProxyRow]
+    proxy_auth_state: ProxyAuthState, caller: UserAPIKeyAuth, rows: Sequence[_ProxyRow], parent_route: str | None
 ) -> None:
     router: Final = _classifier_router(cost_per_token=0.001)
     proxy_auth_state.serve(router)
     proxy_auth_state.seed(*rows)
 
-    assert await caller_model_verdict(caller, CLASSIFIER, llm_router=router) == "denied"
+    assert (
+        await caller_model_verdict(caller.model_copy(update={"request_route": parent_route}), CLASSIFIER, router)
+        == "denied"
+    )
 
 
 @pytest.mark.asyncio
@@ -388,6 +381,17 @@ async def test_a_spent_budget_leaves_a_free_classifier_allowed(proxy_auth_state:
     caller: Final = UserAPIKeyAuth(api_key="sk-spent", spend=2.0, max_budget=1.0)
 
     assert await caller_model_verdict(caller, CLASSIFIER, llm_router=router) == "allowed"
+
+
+@pytest.mark.asyncio
+async def test_internal_model_call_does_not_recheck_the_parent_keys_ip_allowlist(
+    proxy_auth_state: ProxyAuthState,
+) -> None:
+    router: Final = _classifier_router(cost_per_token=0.0)
+    proxy_auth_state.serve(router)
+    caller: Final = UserAPIKeyAuth(models=[CLASSIFIER], allowed_ips=["192.0.2.0/24"])
+
+    assert await caller_can_call_model(caller, CLASSIFIER, router) == "allowed"
 
 
 @pytest.mark.asyncio
