@@ -166,11 +166,23 @@ impl Database {
         .await
     }
 
+    fn active_scope(&self) -> Result<&Scope, Error> {
+        self.scope
+            .as_deref()
+            .ok_or_else(|| invalid_state("no active transaction"))
+    }
+
+    pub(crate) async fn apply_settings(
+        &self,
+        steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<(), Error>,
+    ) -> Result<(), Error> {
+        self.active_scope()?
+            .with(DefaultSchema::SearchPath, steps)
+            .await
+    }
+
     pub async fn finish_interactive(&self, commit: bool) -> Result<(), Error> {
-        let scope = self
-            .scope
-            .as_ref()
-            .ok_or_else(|| invalid_state("no active transaction"))?;
+        let scope = self.active_scope()?;
         self.run(
             lifecycle(if commit { "commit" } else { "rollback" }),
             || async {

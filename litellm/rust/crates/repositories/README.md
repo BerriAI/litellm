@@ -57,6 +57,8 @@ crates/repositories/
 - A helper used by more than one repository lives at the crate root as `pub(crate)`. Anything used by one repository stays in its folder
 - When two repositories need the same row, prefer each owning the query it needs. Raise a row type to `pub(crate)` only when both really run the same query
 
+Apply transaction settings to the open scope with `Database::apply_settings`. A separate transaction would lose the setting before the first read or write. Use checked SET LOCAL files for fixed limits. For a variable lock timeout, pass integer milliseconds to `Database::set_lock_timeout`. PostgreSQL cannot bind the value of SET and set_config risks pinning connections behind RDS Proxy.
+
 Snapshot transactions are read-only and use repeatable read. A required statement failure ends the scope. For an optional report query that may fail without invalidating earlier reads, use `Database::recoverable_query`. It rolls the statement back to a savepoint inside the scope before returning the error for logging. Catch only at the caller that owns the fallback. Exercise the failure with a concurrent commit and show that a later read still sees the original snapshot.
 
 For a multi-statement writer that used raw SQL, use `Database::transaction_in(DefaultSchema::SearchPath, ...)`. An explicit URL schema still wins. The retention repository passes its partition arguments to a checked DO block through a transaction-local setting because the block has no bind parameters. Only hex-encoded JSON enters the setting. PostgreSQL quotes the identifiers and bounds, locks the parent, and rechecks the child before dropping it.

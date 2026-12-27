@@ -390,19 +390,16 @@ impl PerformanceAlertStateRepository {
             .await
     }
 
-    pub async fn limit_scan_resources(&self) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    pub async fn limit_scan_resources(&self) -> Result<(), litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "query_raw",
+            call_type: "execute_raw",
             table: None,
             operation: None,
         };
         self.database
             .run(CALL, || {
-                self.database.query(
-                    crate::Side::Writer,
-                    crate::database::DefaultSchema::SearchPath,
-                    async |db| queries::limit_scan_resources(db).await,
-                )
+                self.database
+                    .apply_settings(async |tx| queries::limit_scan_resources(tx).await)
             })
             .await
     }

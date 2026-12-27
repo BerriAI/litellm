@@ -22,6 +22,6 @@ async def apply_rollup_lock_timeout(
     transaction: database_transactions.QueryTransaction, timeout_ms: int | None = None
 ) -> None:
     """Bound the row-lock waits of the open ``transaction`` for the rest of its life."""
-    _ = await database_rows.SpendLogDeliveryRowsRepository(transaction).limit_rollup_lock_wait(
+    await database_rows.SpendLogDeliveryRowsRepository(transaction).limit_rollup_lock_wait(
         SPEND_ROLLUP_LOCK_TIMEOUT_MS if timeout_ms is None else timeout_ms
     )

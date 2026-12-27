@@ -78,6 +78,13 @@ impl Database {
         .await
     }
 
+    pub(crate) async fn set_lock_timeout(&self, timeout_ms: i32) -> Result<(), litellm_db::Error> {
+        self.apply_settings(async |tx| {
+            set_local(tx, format!("SET LOCAL lock_timeout = {timeout_ms}")).await
+        })
+        .await
+    }
+
     pub(crate) async fn query<T>(
         &self,
         side: Side,
@@ -304,6 +311,76 @@ mod tests {
 
     use super::{Connections, Side, in_transaction};
     use crate::test_support::database_pool;
+
+    async fn session_limits(
+        db: &super::Database,
+    ) -> Result<(i32, i32, i32, i32), litellm_db::Error> {
+        use sqlx::{Executor, Row};
+        db.transaction_in(super::DefaultSchema::SearchPath, async |tx| {
+            let row = tx.inner.fetch_one(
+                "SELECT pg_backend_pid(), (SELECT setting::int FROM pg_settings WHERE name = 'lock_timeout'),
+                 (SELECT setting::int FROM pg_settings WHERE name = 'work_mem'),
+                 (SELECT setting::int FROM pg_settings WHERE name = 'max_parallel_workers_per_gather')"
+            ).await?;
+            Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?))
+        }).await
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn rollup_and_alert_limits_work_without_set_config_and_expire_at_commit()
+    -> Result<(), Box<dyn StdError>> {
+        use crate::{PerformanceAlertStateRepository, SpendLogDeliveryRepository, TransactionMode};
+        use sqlx::Executor;
+        use std::time::Duration;
+
+        let postgres = litellm_db_testing::MigratedPostgres::start().await?;
+        postgres
+            .pool()
+            .execute(
+                "REVOKE EXECUTE ON FUNCTION pg_catalog.set_config(text, text, boolean) FROM PUBLIC",
+            )
+            .await?;
+        let db = crate::test_support::connected_database(postgres.url(), 1).await?;
+        let initial = session_limits(&db).await?;
+        let active = db
+            .begin_interactive(
+                TransactionMode::Write,
+                Duration::from_secs(5),
+                Duration::from_secs(10),
+                None,
+                None,
+            )
+            .await?;
+        active
+            .transaction_in(super::DefaultSchema::SearchPath, async |tx| {
+                tx.inner.execute("SET LOCAL ROLE pg_monitor").await?;
+                Ok(())
+            })
+            .await?;
+        SpendLogDeliveryRepository::new(active.clone())
+            .limit_rollup_lock_wait(37)
+            .await?;
+        PerformanceAlertStateRepository::new(active.clone())
+            .limit_scan_resources()
+            .await?;
+        assert_eq!(session_limits(&active).await?, (initial.0, 37, 1024, 0));
+        active.finish_interactive(true).await?;
+        assert_eq!(session_limits(&db).await?, initial);
+        assert!(
+            SpendLogDeliveryRepository::new(db.clone())
+                .limit_rollup_lock_wait(37)
+                .await
+                .is_err()
+        );
+        assert!(
+            PerformanceAlertStateRepository::new(db)
+                .limit_scan_resources()
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[rstest]
     #[tokio::test]

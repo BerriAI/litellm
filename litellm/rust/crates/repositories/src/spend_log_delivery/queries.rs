@@ -136,15 +136,3 @@ pub(super) async fn mark_applied(
     .await?
     .rows_affected())
 }
-
-pub(super) async fn limit_rollup_lock_wait(
-    executor: impl sqlx::PgExecutor<'_>,
-    timeout_ms: i32,
-) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-    Ok(sqlx::query_file_scalar!(
-        "src/spend_log_delivery/queries/limit_rollup_lock_wait.sql",
-        timeout_ms
-    )
-    .fetch_all(executor)
-    .await?)
-}

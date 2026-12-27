@@ -100,3 +100,38 @@ pub(crate) fn projected_record(
     }
     Err(format!("missing seeded {field} in selected rows").into())
 }
+
+struct NoEvents;
+
+impl litellm_db::Observer for NoEvents {
+    fn record(&self, _: litellm_db::QueryEvent) {}
+}
+
+pub(crate) async fn connected_database(
+    url: &str,
+    max_connections: u32,
+) -> Result<crate::Database, Box<dyn StdError>> {
+    let (endpoint, _) = litellm_db_resolve::interpret(
+        litellm_db_resolve::WRITER_URL,
+        url,
+        &litellm_db_resolve::Overlay {
+            limits: litellm_db_resolve::Limits {
+                max_connections: litellm_db_resolve::Rule::OverUrl(max_connections),
+                acquire_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
+                connect_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
+                idle_timeout: litellm_db_resolve::Rule::UnderUrl(None),
+                socket_timeout: litellm_db_resolve::Rule::UnderUrl(None),
+            },
+            unnamed_statements: false,
+            session_timeouts: Vec::new(),
+            client_identity: None,
+        },
+    )
+    .await?;
+    Ok(crate::Database::new(
+        litellm_db::Pools::new(&endpoint, None)?,
+        std::sync::Arc::new(NoEvents),
+        None,
+        endpoint.names_statements(),
+    ))
+}

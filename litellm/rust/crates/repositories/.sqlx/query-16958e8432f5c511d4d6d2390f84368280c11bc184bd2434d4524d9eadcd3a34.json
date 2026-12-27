@@ -1,0 +1,12 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SET LOCAL max_parallel_workers_per_gather = 0\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": []
+  },
+  "hash": "16958e8432f5c511d4d6d2390f84368280c11bc184bd2434d4524d9eadcd3a34"
+}

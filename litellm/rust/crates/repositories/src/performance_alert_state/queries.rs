@@ -309,11 +309,13 @@ pub(super) async fn user_next(
 }
 
 pub(super) async fn limit_scan_resources(
-    executor: impl sqlx::PgExecutor<'_>,
-) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
-    Ok(
-        sqlx::query_file_scalar!("src/performance_alert_state/queries/limit_scan_resources.sql")
-            .fetch_all(executor)
-            .await?,
-    )
+    transaction: &mut crate::database::Transaction<'_>,
+) -> Result<(), litellm_db::Error> {
+    sqlx::query_file!("src/performance_alert_state/queries/limit_scan_resources.sql")
+        .execute(transaction.executor())
+        .await?;
+    sqlx::query_file!("src/performance_alert_state/queries/disable_scan_workers.sql")
+        .execute(transaction.executor())
+        .await?;
+    Ok(())
 }

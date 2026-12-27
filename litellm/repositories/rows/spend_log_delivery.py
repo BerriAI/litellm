@@ -51,6 +51,5 @@ class SpendLogDeliveryRowsRepository:
     async def mark_applied(self, delivery_ids: Sequence[str]) -> int:
         return await self._repository.mark_applied(list(delivery_ids))
 
-    async def limit_rollup_lock_wait(self, timeout_ms: int) -> Sequence[Mapping[str, object]]:
-        stored: Final = await self._repository.limit_rollup_lock_wait(timeout_ms)
-        return rust_database.raw_rows(stored)
+    async def limit_rollup_lock_wait(self, timeout_ms: int) -> None:
+        await self._repository.limit_rollup_lock_wait(timeout_ms)

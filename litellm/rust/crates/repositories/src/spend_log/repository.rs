@@ -2216,12 +2216,6 @@ mod tests {
         ]
     }
 
-    struct NoEvents;
-
-    impl litellm_db::Observer for NoEvents {
-        fn record(&self, _: litellm_db::QueryEvent) {}
-    }
-
     #[rstest]
     #[tokio::test]
     async fn spend_logs_are_written_and_summed_in_the_schema_the_role_selects()
@@ -2237,29 +2231,8 @@ mod tests {
                 ALTER ROLE postgres IN DATABASE postgres SET search_path = accounting, public"#,
             )
             .await?;
-        let (endpoint, _) = litellm_db_resolve::interpret(
-            litellm_db_resolve::WRITER_URL,
-            postgres.url(),
-            &litellm_db_resolve::Overlay {
-                limits: litellm_db_resolve::Limits {
-                    max_connections: litellm_db_resolve::Rule::OverUrl(2),
-                    acquire_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
-                    connect_timeout: litellm_db_resolve::Rule::UnderUrl(Some(10.0)),
-                    idle_timeout: litellm_db_resolve::Rule::UnderUrl(None),
-                    socket_timeout: litellm_db_resolve::Rule::UnderUrl(None),
-                },
-                unnamed_statements: false,
-                session_timeouts: Vec::new(),
-                client_identity: None,
-            },
-        )
-        .await?;
-        let repository = super::SpendLogRepository::new(crate::Database::new(
-            litellm_db::Pools::new(&endpoint, None)?,
-            std::sync::Arc::new(NoEvents),
-            None,
-            endpoint.names_statements(),
-        ));
+        let database = crate::test_support::connected_database(postgres.url(), 2).await?;
+        let repository = super::SpendLogRepository::new(database);
 
         let written = repository
             .insert_with_deliveries(

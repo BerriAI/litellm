@@ -218,11 +218,10 @@ impl RustSpendLogDeliveryRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let row = repository
+                repository
                     .limit_rollup_lock_wait(timeout_ms)
                     .await
-                    .map_err(map_error)?;
-                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+                    .map_err(map_error)
             })?,
         )
     }

@@ -106,6 +106,5 @@ class PerformanceAlertStateRowsRepository:
         stored: Final = await self._repository.user_next(day, start, limit, cursor, through)
         return rust_database.raw_rows(stored)
 
-    async def limit_scan_resources(self) -> Sequence[Mapping[str, object]]:
-        stored: Final = await self._repository.limit_scan_resources()
-        return rust_database.raw_rows(stored)
+    async def limit_scan_resources(self) -> None:
+        await self._repository.limit_scan_resources()

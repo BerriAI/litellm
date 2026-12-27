@@ -225,23 +225,14 @@ impl SpendLogDeliveryRepository {
             .await
     }
 
-    pub async fn limit_rollup_lock_wait(
-        &self,
-        timeout_ms: i32,
-    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    pub async fn limit_rollup_lock_wait(&self, timeout_ms: i32) -> Result<(), litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
-            call_type: "query_raw",
+            call_type: "execute_raw",
             table: None,
             operation: None,
         };
         self.database
-            .run(CALL, || {
-                self.database.query(
-                    crate::Side::Writer,
-                    crate::database::DefaultSchema::SearchPath,
-                    async |db| queries::limit_rollup_lock_wait(db, timeout_ms).await,
-                )
-            })
+            .run(CALL, || self.database.set_lock_timeout(timeout_ms))
             .await
     }
 }
