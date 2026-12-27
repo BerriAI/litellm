@@ -1439,6 +1439,25 @@ impl UserRepository {
             })
             .await
     }
+    pub async fn records_by_sso_user_id_in(
+        &self,
+        identities: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_sso_user_id_in(db, identities).await
+                    })
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

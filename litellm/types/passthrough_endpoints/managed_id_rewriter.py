@@ -1,14 +1,7 @@
-"""
-Typed surfaces for the passthrough managed-ID rewriter.
-
-Prisma's generated client is untyped at the ``litellm`` boundary, so the row
-shapes, table actions, and query fragments the rewriter touches are declared
-here as protocols instead of leaking ``Any`` through every call site.
-"""
+"""Typed surfaces for the passthrough managed-ID rewriter."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import (
     TYPE_CHECKING,
@@ -16,7 +9,6 @@ from typing import (
     Protocol,
     TypeAlias,
     TypedDict,
-    TypeVar,
     runtime_checkable,
 )
 
@@ -27,15 +19,7 @@ if TYPE_CHECKING:
     from litellm.types.llms.openai import OpenAIFileObject
     from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
-SortOrder: TypeAlias = Literal["asc", "desc"]
 ResourceKind: TypeAlias = Literal["files", "batches"]
-
-PrismaWhereValue: TypeAlias = (
-    "str | int | bool | datetime | None | Mapping[str, PrismaWhereValue] | Sequence[PrismaWhereValue]"
-)
-PrismaWhere: TypeAlias = "Mapping[str, PrismaWhereValue]"
-PrismaOrder: TypeAlias = "Mapping[str, SortOrder]"
-ManagedRowData: TypeAlias = "Mapping[str, str | None]"
 
 
 class ManagedResourceRow(Protocol):
@@ -59,32 +43,6 @@ class ManagedFileRow(ManagedResourceRow, Protocol):
 class ManagedObjectRow(ManagedResourceRow, Protocol):
     @property
     def unified_object_id(self) -> str: ...
-
-
-RowT = TypeVar("RowT", bound=ManagedResourceRow)
-
-
-class ManagedTable(Protocol[RowT]):
-    """The Prisma table actions the rewriter reads rows through."""
-
-    async def find_first(self, *, where: PrismaWhere) -> RowT | None: ...
-
-    async def find_many(
-        self,
-        *,
-        where: PrismaWhere,
-        order: PrismaOrder | Sequence[PrismaOrder] | None = None,
-        take: int | None = None,
-    ) -> list[RowT]: ...
-
-
-class ManagedFileTable(ManagedTable[ManagedFileRow], Protocol): ...
-
-
-class ManagedObjectTable(ManagedTable[ManagedObjectRow], Protocol):
-    async def update(self, *, where: PrismaWhere, data: ManagedRowData) -> ManagedObjectRow | None: ...
-
-    async def upsert(self, *, where: PrismaWhere, data: Mapping[str, ManagedRowData]) -> ManagedObjectRow: ...
 
 
 @runtime_checkable

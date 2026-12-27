@@ -214,6 +214,35 @@ pub(super) async fn repoint_file_owner(
     .rows_affected())
 }
 
+pub(super) async fn passthrough_page(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: crate::PassthroughPageParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let crate::PassthroughPageParams {
+        all_owners,
+        creator,
+        team,
+        provider_marker,
+        cursor_time,
+        cursor_id,
+        ascending,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/managed_file/queries/passthrough_page.sql",
+        all_owners,
+        creator,
+        team,
+        provider_marker,
+        cursor_time,
+        cursor_id,
+        ascending,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

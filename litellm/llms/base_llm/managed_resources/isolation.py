@@ -131,3 +131,15 @@ def can_access_resource(
         return True
 
     return False
+
+
+def owner_scope(owner_filter: Mapping[str, object]) -> tuple[bool, str | None, str | None]:
+    match owner_filter:
+        case {"OR": [{"created_by": str() as user_id}, {"team_id": str() as team_id}]}:
+            return False, user_id, team_id
+        case {"created_by": str() as user_id}:
+            return False, user_id, None
+        case {"team_id": str() as team_id}:
+            return False, None, team_id
+        case _:
+            return not owner_filter, None, None

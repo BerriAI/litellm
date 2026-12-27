@@ -367,3 +367,37 @@ class ManagedObjectRowsRepository:
 
     async def repoint_object_owner(self, previous_owner: str, new_owner: str) -> int:
         return await self._repository.repoint_object_owner(previous_owner, new_owner)
+
+    async def object_cursor(
+        self, all_owners: bool, creator: str | None, team: str | None, cursor: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ManagedObjectTable | None":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.object_cursor(
+            all_owners, creator, team, cursor, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ManagedObjectTable, stored)
+
+    async def passthrough_page(
+        self,
+        all_owners: bool,
+        creator: str | None,
+        team: str | None,
+        provider_marker: str,
+        cursor_time: datetime | None,
+        cursor_id: str | None,
+        ascending: bool,
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ManagedObjectTable]":
+        from prisma.models import LiteLLM_ManagedObjectTable
+
+        stored: Final = await self._repository.passthrough_page(
+            (all_owners, creator, team),
+            provider_marker,
+            (rust_database.utc(cursor_time) if cursor_time is not None else None, cursor_id, ascending),
+            take,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_ManagedObjectTable.model_validate_json(row) for row in stored]

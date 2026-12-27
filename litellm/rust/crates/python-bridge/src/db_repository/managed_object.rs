@@ -885,4 +885,71 @@ impl RustManagedObjectRepository {
             })?,
         )
     }
+    #[pyo3(signature = (all_owners, creator, team, cursor, *, use_writer=false))]
+    fn object_cursor<'py>(
+        &self,
+        py: Python<'py>,
+        all_owners: bool,
+        creator: Option<String>,
+        team: Option<String>,
+        cursor: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .object_cursor(
+                        all_owners,
+                        creator.as_deref(),
+                        team.as_deref(),
+                        &cursor,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (owner, provider_marker, cursor, take, *, use_writer=false))]
+    fn passthrough_page<'py>(
+        &self,
+        py: Python<'py>,
+        owner: (bool, Option<String>, Option<String>),
+        provider_marker: String,
+        cursor: (Option<chrono::DateTime<chrono::Utc>>, Option<String>, bool),
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (all_owners, creator, team) = owner;
+        let (cursor_time, cursor_id, ascending) = cursor;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .passthrough_page(
+                        litellm_repositories::PassthroughPageParams {
+                            all_owners,
+                            creator: creator.as_deref(),
+                            team: team.as_deref(),
+                            provider_marker: &provider_marker,
+                            cursor_time,
+                            cursor_id: cursor_id.as_deref(),
+                            ascending,
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

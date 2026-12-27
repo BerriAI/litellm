@@ -999,6 +999,17 @@ pub(super) async fn refresh_if_subject_matches(
     .rows_affected())
 }
 
+pub(super) async fn records_by_sso_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    identities: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/records_by_sso_user_id_in.sql", identities)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

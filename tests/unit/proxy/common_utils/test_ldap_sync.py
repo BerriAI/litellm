@@ -23,7 +23,6 @@ from litellm.proxy.db.db_transaction_queue.pod_lock_manager import PodLockManage
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.proxy.ldap_sync import CronScheduleTrigger, LDAPSyncSettings, ldap_cron_trigger
 from tests.unit.proxy.common_utils.test_ldap_directory import ALICE, DISABLED_FILTER, Connection, entry, group, user
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from tests.unit.proxy.management_helpers.test_team_roster_sync import (
     TEAM,
     _FakePrisma,  # pyright: ignore[reportPrivateUsage]  # reuse the transactional database fake
@@ -31,6 +30,9 @@ from tests.unit.proxy.management_helpers.test_team_roster_sync import (
     _team,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
     _user,  # pyright: ignore[reportPrivateUsage]  # shared roster fixtures
 )
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 FIXED_NOW: Final = datetime(2026, 12, 17, 1, 0, 0, tzinfo=timezone.utc)
 

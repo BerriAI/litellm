@@ -1,24 +1,26 @@
 import asyncio
 from collections.abc import Iterable, Mapping, Sequence
 from itertools import chain
-from typing import Final, Protocol, runtime_checkable
+from typing import Final, Literal
+
+from pydantic import BaseModel
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.proxy.common_utils.latest_alias_model_group import latest_alias_config_models
+from litellm.repositories import rows as database_rows
 from litellm.router_api import RegistryReader
 
 _ROWS_NAMED_PER_TABLE: Final = 100
 _DEPLOYMENT_LIMITS: Final = ("rpm", "tpm", "itpm", "otpm", "max_budget")
 
 
-class _HasModels(Protocol):
-    models: Sequence[str]
-
-
-@runtime_checkable
-class _ModelsTable(Protocol):
-    async def find_many(self, *, where: Mapping[str, object], take: int) -> Sequence[_HasModels]: ...
+class _AliasRow(BaseModel, frozen=True):
+    models: tuple[str, ...]
+    key_alias: str | None = None
+    key_name: str | None = None
+    team_alias: str | None = None
+    team_id: str | None = None
 
 
 def _deployment_limits(deployment: Mapping[str, object]) -> tuple[str, ...]:
@@ -42,12 +44,12 @@ def _config_warnings(llm_router: RegistryReader, served_as: Mapping[str, Sequenc
     )
 
 
-def _row_name(row: _HasModels, id_fields: Sequence[str]) -> str:
+def _row_name(row: _AliasRow, id_fields: Sequence[str]) -> str:
     return next((str(value) for field in id_fields if (value := attribute_or_none(row, field))), "unnamed")
 
 
 def _row_warnings(
-    row: _HasModels, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
+    row: _AliasRow, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
 ) -> Iterable[str]:
     return (
         f"{label} {_row_name(row, id_fields)} lists {name} in its models, which no longer grants access. Requests "
@@ -58,19 +60,21 @@ def _row_warnings(
 
 
 async def _table_warnings(
-    db: object, table_name: str, label: str, id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
+    db: object, label: Literal["Key", "Team"], id_fields: Sequence[str], served_as: Mapping[str, Sequence[str]]
 ) -> tuple[str, ...]:
-    table: Final = attribute_or_none(db, table_name)
-    if not isinstance(table, _ModelsTable):
-        return ()
-    rows: Final = await table.find_many(where={"models": {"hasSome": list(served_as)}}, take=_ROWS_NAMED_PER_TABLE)
+    matches: Final = (
+        await database_rows.KeyLookupRowsRepository(db).model_alias_warnings(tuple(served_as), _ROWS_NAMED_PER_TABLE)
+        if label == "Key"
+        else await database_rows.TeamRowsRepository(db).model_alias_warnings(tuple(served_as), _ROWS_NAMED_PER_TABLE)
+    )
+    rows: Final = (_AliasRow.model_validate(match) for match in matches)
     return tuple(chain.from_iterable(_row_warnings(row, label, id_fields, served_as) for row in rows))
 
 
 async def _stored_warnings(db: object, served_as: Mapping[str, Sequence[str]]) -> tuple[str, ...]:
     read: Final = await asyncio.gather(
-        _table_warnings(db, "litellm_verificationtoken", "Key", ("key_alias", "key_name"), served_as),
-        _table_warnings(db, "litellm_teamtable", "Team", ("team_alias", "team_id"), served_as),
+        _table_warnings(db, "Key", ("key_alias", "key_name"), served_as),
+        _table_warnings(db, "Team", ("team_alias", "team_id"), served_as),
         return_exceptions=True,
     )
     return tuple(

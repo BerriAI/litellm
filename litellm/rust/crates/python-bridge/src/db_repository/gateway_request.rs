@@ -17,7 +17,7 @@ impl RustGatewayRequestRepository {
         ))))
     }
 
-    fn increment<'py>(&self, py: Python<'py>, rows: String) -> PyResult<Bound<'py, PyAny>> {
+    fn record_counts<'py>(&self, py: Python<'py>, rows: String) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         let rows: Vec<litellm_repositories::GatewayRequestCount> = serde_json::from_str(&rows)
             .map_err(|_| {

@@ -2122,12 +2122,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
 
         await resources.enter_async_context(database_runtime.background_task(_run_agent_grant_id_migration()))
         await resources.enter_async_context(
-            database_runtime.background_task(
-                warn_about_legacy_empty_models(
-                    keys=VerificationTokenRepository(prisma_client),
-                    teams=TeamRepository(prisma_client),
-                )
-            )
+            database_runtime.background_task(warn_about_legacy_empty_models(prisma_client))
         )
 
     ## A coordination_redis block saved from the admin UI lives in the database,
@@ -2249,7 +2244,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
     await register_prompt_cache_alerts(general_settings_view(), prisma_client, resources)
     from litellm.proxy.common_utils.latest_alias_startup_warning import warn_of_settings_on_latest_aliases
 
-    await warn_of_settings_on_latest_aliases(llm_router, attribute_or_none(prisma_client, "db"))
+    await warn_of_settings_on_latest_aliases(llm_router, prisma_client)
 
     from litellm.proxy.common_utils.ldap_sync import ldap_sync_settings
 
@@ -16332,8 +16327,6 @@ from litellm.llms.openai.responses.count_tokens.token_counter import OpenAIToken
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
-from litellm.repositories.team_repository import TeamRepository
-from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
     ChatCountBridgeError,

@@ -32,12 +32,12 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
 from typing import (
     TYPE_CHECKING,
     Final,
     TypeVar,
-    cast,  # noqa: TID251  # prisma stubs type Json columns as fields.Json but de-serialize them on read
     overload,
 )
 from urllib.parse import quote, unquote
@@ -49,6 +49,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.llms.base_llm.managed_resources.isolation import (
     build_owner_filter,
     can_access_resource,
+    owner_scope,
     resolve_resource_owner_id,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
@@ -56,23 +57,15 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.repositories import rows as database_rows
-from litellm.repositories.managed_file_repository import ManagedFileRepository
-from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.types.llms.openai import BATCH_GUARDRAIL_RESPONSE_FIELD, OpenAIFileObject
 from litellm.types.passthrough_endpoints.managed_id_rewriter import (
     ManagedFileIdReader,
     ManagedFileIdWriter,
     ManagedFileRow,
-    ManagedFileTable,
     ManagedListResponse,
     ManagedObjectRow,
-    ManagedObjectTable,
     ManagedResourceRow,
-    ManagedTable,
-    PrismaWhere,
-    PrismaWhereValue,
     ResourceKind,
-    SortOrder,
 )
 
 from .managed_id_codec import ManagedIdPayload, decode, is_managed, new_managed_id
@@ -294,18 +287,6 @@ def _canonical_path(route: str) -> str:
 # ---------------------------------------------------------------------------
 # Shared resolver — used by all INPUT path extractors
 # ---------------------------------------------------------------------------
-
-
-def _file_table(prisma_client: PrismaClient) -> ManagedFileTable:
-    return cast(  # cast-ok: stub-only mismatch, prisma returns real lists and de-serialized Json
-        ManagedFileTable, ManagedFileRepository(prisma_client).table
-    )
-
-
-def _object_table(prisma_client: PrismaClient) -> ManagedObjectTable:
-    return cast(  # cast-ok: stub-only mismatch, prisma returns real lists and de-serialized Json
-        ManagedObjectTable, ManagedObjectRepository(prisma_client).table
-    )
 
 
 async def _resolve_one(
@@ -683,22 +664,17 @@ async def _mint_or_reuse_object(
         raw_id.split("_", 1)[0],
     )
     try:
-        await _object_table(prisma_client).upsert(
-            where={"unified_object_id": managed_id},
-            data={
-                "create": {
-                    "unified_object_id": managed_id,
-                    "file_object": json.dumps(body_snapshot),
-                    "model_object_id": namespaced_model_object_id,
-                    "file_purpose": file_purpose,
-                    "created_by": resolve_resource_owner_id(user_api_key_dict),
-                    "team_id": user_api_key_dict.team_id,
-                    "updated_by": user_api_key_dict.user_id,
-                },
-                "update": {
-                    "updated_by": user_api_key_dict.user_id,
-                },
+        await database_rows.ManagedObjectRowsRepository(prisma_client).store_object(
+            {
+                "unified_object_id": managed_id,
+                "file_object": json.dumps(body_snapshot),
+                "model_object_id": namespaced_model_object_id,
+                "file_purpose": file_purpose,
+                "created_by": resolve_resource_owner_id(user_api_key_dict),
+                "team_id": user_api_key_dict.team_id,
+                "updated_by": user_api_key_dict.user_id,
             },
+            {"updated_by": user_api_key_dict.user_id},
         )
     except Exception:
         # A concurrent caller may have inserted the same namespaced row between
@@ -993,113 +969,44 @@ def _parse_list_limit(query_params: Mapping[str, str] | None) -> tuple[int, int]
     return raw_limit, min(raw_limit, 100) + 1
 
 
-async def _build_list_where_with_cursor(
+async def _list_cursor(
     prisma_client: PrismaClient,
     resource_kind: ResourceKind,
     provider: str,
-    owner_filter: Mapping[str, PrismaWhereValue],
+    scope: tuple[bool, str | None, str | None],
     query_params: Mapping[str, str] | None,
-) -> tuple[PrismaWhere, SortOrder]:
-    """Return a Prisma ``where`` clause and fetch order for a list query."""
+) -> tuple[datetime | None, str | None, bool]:
     params: Final = query_params or {}
-    after_id: Final[str | None] = params.get("after")
-    before_id: Final[str | None] = params.get("before")
-    where: PrismaWhere = dict(owner_filter)
-    fetch_order: SortOrder = "desc"  # rebind-ok: flipped to asc when paging backwards from a before cursor
-
-    cursor_id: Final = after_id or before_id
-    # A cursor minted for a different provider would resolve to that provider's
-    # created_at boundary and silently skip/repeat this provider's rows, so
-    # ignore it and serve the unscoped first page instead.
+    after: Final = params.get("after")
+    cursor_id: Final = after or params.get("before")
     if not cursor_id or not _managed_id_matches_provider(cursor_id, provider):
-        return where, fetch_order
-
-    cursor_table: Final[ManagedFileTable | ManagedObjectTable] = (
-        _file_table(prisma_client) if resource_kind == "files" else _object_table(prisma_client)
-    )
-    cursor_field: Final = "unified_file_id" if resource_kind == "files" else "unified_object_id"
+        return None, None, False
     try:
-        cursor_row: Final = await cursor_table.find_first(where={**owner_filter, cursor_field: cursor_id})
-        if cursor_row is not None:
-            if after_id:
-                op = "lt"
-            else:
-                op = "gt"
-                fetch_order = "asc"
-            # created_at is not unique, so the boundary must also compare the
-            # unique id (the secondary sort key) to avoid skipping or repeating
-            # rows that share the cursor row's timestamp across a page boundary.
-            boundary: Final[PrismaWhere] = {
-                "OR": [
-                    {"created_at": {op: cursor_row.created_at}},
-                    {
-                        "AND": [
-                            {"created_at": cursor_row.created_at},
-                            {cursor_field: {op: cursor_id}},
-                        ]
-                    },
-                ]
-            }
-            where = {"AND": [where, boundary]} if where else boundary
-    except Exception:
-        pass
-    return where, fetch_order
-
-
-async def _fetch_list_rows(
-    open_table: Callable[[], ManagedTable[_RowT]],
-    where: PrismaWhere,
-    id_field: str,
-    fetch_order: SortOrder,
-    fetch_limit: int,
-) -> list[_RowT] | None:
-    # created_at is not unique, so a second sort on the unique id column gives a
-    # total order, keeping the limit+1 page boundary and cursor deterministic
-    # across rows that share a created_at timestamp.
-    try:
-        return await open_table().find_many(
-            where=where,
-            order=[{"created_at": fetch_order}, {id_field: fetch_order}],
-            take=fetch_limit,
+        row: Final = (
+            await database_rows.ManagedFileRowsRepository(prisma_client).file_cursor(*scope, cursor_id)
+            if resource_kind == "files"
+            else await database_rows.ManagedObjectRowsRepository(prisma_client).object_cursor(*scope, cursor_id)
         )
+        if row is not None:
+            return row.created_at, cursor_id, not after
     except Exception:
-        verbose_proxy_logger.warning("managed_id_rewriter: list DB query failed", exc_info=True)
-        return None
+        verbose_proxy_logger.debug("managed_id_rewriter: could not read list cursor", exc_info=True)
+    return None, None, False
 
 
-async def _fetch_provider_scoped_list_rows(
-    open_table: Callable[[], ManagedTable[_RowT]],
-    where: PrismaWhere,
-    provider_scope: PrismaWhere,
-    id_field: str,
-    fetch_order: SortOrder,
-    raw_limit: int,
-    fetch_limit: int,
-) -> tuple[list[_RowT], bool]:
-    """Fetch one page of list rows scoped to a provider at the DB level.
-
-    Both resource kinds carry a provider-distinguishing value that the query
-    filters on directly: object rows namespace ``model_object_id`` as
-    ``passthrough:{provider}:{raw}`` (see ``_mint_or_reuse_object``) and file
-    rows carry ``_passthrough_provider:{provider}`` in ``flat_model_file_ids``
-    (see ``_mint_or_reuse_file``), since the file table has no provider column.
-    Pushing the scope into the query means a single DB round-trip serves the
-    page, with no application-layer scanning that could truncate large pools.
-
-    A DB failure returns an empty page (fail closed) so the caller never falls
-    through to the upstream provider.  ``open_table`` is opened inside that
-    guarded region so a client missing the managed tables fails closed too.
-    """
-    rows: Final = await _fetch_list_rows(open_table, {**where, **provider_scope}, id_field, fetch_order, fetch_limit)
-    if rows is None:
-        return [], False
-
+async def _provider_page(
+    fetch: Callable[[], Awaitable[Sequence[_RowT]]], ascending: bool, raw_limit: int
+) -> tuple[Sequence[_RowT], bool]:
+    try:
+        rows: Final = await fetch()
+    except Exception as error:
+        verbose_proxy_logger.warning(
+            "managed_id_rewriter: list DB query failed (%s)", type(error).__name__, exc_info=True
+        )
+        return (), False
     effective_limit: Final = min(raw_limit, 100)
-    has_more: Final = len(rows) > effective_limit
-    page = rows[:effective_limit]
-    if fetch_order == "asc":
-        page = list(reversed(page))
-    return page, has_more
+    page: Final = rows[:effective_limit]
+    return (tuple(reversed(page)) if ascending else page), len(rows) > effective_limit
 
 
 def _serialize_file_list_item(row: ManagedFileRow) -> dict[str, JsonValue]:
@@ -1172,33 +1079,25 @@ async def list_passthrough_ids_from_db(
     if owner_filter is None:
         verbose_proxy_logger.warning("managed_id_rewriter: list denied — caller has no user_id or team_id")
         return _empty_list_response()
-    where, fetch_order = await _build_list_where_with_cursor(
-        prisma_client, resource_kind, provider, owner_filter, query_params
-    )
-    data: list[dict[str, JsonValue]]
-    first_id: str | None
-    last_id: str | None
+    scope: Final = owner_scope(owner_filter)
+    cursor: Final = await _list_cursor(prisma_client, resource_kind, provider, scope, query_params)
     if resource_kind == "files":
-        file_page, has_more = await _fetch_provider_scoped_list_rows(
-            lambda: _file_table(prisma_client),
-            where,
-            {"flat_model_file_ids": {"has": _passthrough_provider_marker(provider)}},
-            "unified_file_id",
-            fetch_order,
+        file_page, has_more = await _provider_page(
+            lambda: database_rows.ManagedFileRowsRepository(prisma_client).passthrough_page(
+                *scope, _passthrough_provider_marker(provider), *cursor, fetch_limit
+            ),
+            cursor[2],
             raw_limit,
-            fetch_limit,
         )
         data = [_serialize_file_list_item(row) for row in file_page]
         first_id, last_id = _list_boundary_ids(file_page, lambda row: row.unified_file_id)
     else:
-        object_page, has_more = await _fetch_provider_scoped_list_rows(
-            lambda: _object_table(prisma_client),
-            where,
-            {"model_object_id": {"startswith": f"passthrough:{provider}:"}, "file_purpose": "batch"},
-            "unified_object_id",
-            fetch_order,
+        object_page, has_more = await _provider_page(
+            lambda: database_rows.ManagedObjectRowsRepository(prisma_client).passthrough_page(
+                *scope, f"passthrough:{provider}:", *cursor, fetch_limit
+            ),
+            cursor[2],
             raw_limit,
-            fetch_limit,
         )
         data = [_serialize_batch_list_item(row) for row in object_page]
         first_id, last_id = _list_boundary_ids(object_page, lambda row: row.unified_object_id)

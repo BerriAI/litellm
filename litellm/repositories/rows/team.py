@@ -500,3 +500,11 @@ class TeamRowsRepository:
             team_id, encode_fields(changes, ("access_group_ids",))
         )
         return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def model_alias_warnings(
+        self, aliases: Sequence[str], take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.model_alias_warnings(
+            list(aliases), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

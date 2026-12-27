@@ -23,6 +23,8 @@ from litellm.router_api import ChangeSet
 from litellm.types.agents import AgentResponse
 from litellm.types.router import RouterModelGroupAliasItem
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ALIAS = "anthropic/claude-opus-latest"
 VERSIONED = expand_model_latest_alias(ALIAS)[1]
 
@@ -344,6 +346,10 @@ class _Table:
 
 
 class _Db:
+    @property
+    def db(self) -> "_Db":
+        return self
+
     litellm_verificationtoken = _Table(
         _Row(key_alias="ops", models=["flash-latest"]), _Row(key_alias="fine", models=["flash-pinned"])
     )
@@ -373,6 +379,10 @@ class _UnreadableTable:
 
 
 class _DbWithUnreadableKeys:
+    @property
+    def db(self) -> "_DbWithUnreadableKeys":
+        return self
+
     litellm_verificationtoken = _UnreadableTable()
     litellm_teamtable = _Db.litellm_teamtable
 

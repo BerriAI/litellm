@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'file_object', r.\"file_object\"::text,\n    'model_mappings', r.\"model_mappings\"::text,\n    'flat_model_file_ids', COALESCE(to_jsonb(r.\"flat_model_file_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ManagedFileTable\" AS r\nWHERE ($1::boolean OR r.created_by = $2::text OR r.team_id = $3::text)\n  AND $4::text = ANY(r.flat_model_file_ids)\n  AND ($5::timestamptz IS NULL OR CASE WHEN $7::boolean THEN\n      (r.created_at, r.unified_file_id) > ($5 AT TIME ZONE 'UTC', $6::text)\n    ELSE (r.created_at, r.unified_file_id) < ($5 AT TIME ZONE 'UTC', $6::text) END)\nORDER BY CASE WHEN $7 THEN r.created_at END ASC, CASE WHEN $7 THEN r.unified_file_id END ASC,\n         r.created_at DESC, r.unified_file_id DESC LIMIT $8\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Text",
+        "Bool",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "da0f8c2fa8ea0930de0c275d8c9921a7e67db5d1739fee5fd554ccff9e901646"
+}

@@ -127,7 +127,19 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
 
     async def find_by_ids(self, ids: Iterable[str]) -> list[LiteLLM_UserTable]:
         rows: Final = await fetch_in_chunks(
-            ids, lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(chunk)
+            ids,
+            lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_user_id_in(
+                chunk, use_writer=self._use_writer
+            ),
+        )
+        return self._to_model_list(rows)
+
+    async def find_by_sso_ids(self, ids: Iterable[str]) -> list[LiteLLM_UserTable]:
+        rows: Final = await fetch_in_chunks(
+            ids,
+            lambda chunk: database_rows.UserRowsRepository(self.prisma_client).records_by_sso_user_id_in(
+                chunk, use_writer=self._use_writer
+            ),
         )
         return self._to_model_list(rows)
 

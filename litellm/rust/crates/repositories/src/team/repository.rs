@@ -1259,6 +1259,26 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn model_alias_warnings(
+        &self,
+        aliases: &[String],
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::model_alias_warnings(db, aliases, take).await
+                    })
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

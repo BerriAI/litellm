@@ -1037,6 +1037,38 @@ pub(super) async fn matching_aliases(
     .await?)
 }
 
+pub(super) async fn legacy_access_counts(
+    executor: impl sqlx::PgExecutor<'_>,
+    management_route: &str,
+    info_route: &str,
+    all_team_models: &str,
+    ui_team: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/legacy_access_counts.sql",
+        management_route,
+        info_route,
+        all_team_models,
+        ui_team
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn model_alias_warnings(
+    executor: impl sqlx::PgExecutor<'_>,
+    aliases: &[String],
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/model_alias_warnings.sql",
+        aliases,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

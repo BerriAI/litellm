@@ -1,18 +1,14 @@
-from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Final
+
+from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
 from litellm.proxy._types import LiteLLMRoutes, SpecialModelNames
-from litellm.repositories.prisma_protocols import CountTable
+from litellm.repositories import rows as database_rows
 
 DEPRECATION_DISCUSSION_URL: Final = "https://github.com/BerriAI/litellm/discussions/32090"
-
-
-class CountTableRepository(Protocol):
-    @property
-    def table(self) -> CountTable: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,72 +21,17 @@ class LegacyEmptyModelsCounts:
     teams_with_access_groups_and_empty_models: int
 
 
-def _model_calling_keys(where: Mapping[str, object]) -> Mapping[str, object]:
-    return {
-        "AND": [
-            where,
-            {
-                "NOT": [
-                    {"allowed_routes": {"equals": [LiteLLMRoutes.management_routes.name]}},
-                    {"allowed_routes": {"equals": [LiteLLMRoutes.info_routes.name]}},
-                ]
-            },
-        ]
-    }
+_COUNTS: Final = TypeAdapter(LegacyEmptyModelsCounts)
 
 
-async def count_legacy_empty_models_rows(keys: CountTable, teams: CountTable) -> LegacyEmptyModelsCounts:
-    (
-        teamless_empty,
-        teamless_all_team,
-        team_keys_empty,
-        teams_empty,
-        keys_with_groups_empty,
-        teams_with_groups_empty,
-    ) = (
-        await keys.count(
-            where=_model_calling_keys(
-                {"team_id": None, "models": {"isEmpty": True}, "access_group_ids": {"isEmpty": True}}
-            )
-        ),
-        await keys.count(
-            where=_model_calling_keys(
-                {
-                    "team_id": None,
-                    "models": {"has": SpecialModelNames.all_team_models.value},
-                    "access_group_ids": {"isEmpty": True},
-                }
-            )
-        ),
-        await keys.count(
-            where=_model_calling_keys(
-                {
-                    "AND": [{"team_id": {"not": None}}, {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}}],
-                    "models": {"isEmpty": True},
-                    "access_group_ids": {"isEmpty": True},
-                }
-            )
-        ),
-        await teams.count(where={"models": {"isEmpty": True}, "access_group_ids": {"isEmpty": True}}),
-        await keys.count(
-            where=_model_calling_keys(
-                {
-                    "OR": [{"team_id": None}, {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}}],
-                    "models": {"isEmpty": True},
-                    "NOT": {"access_group_ids": {"isEmpty": True}},
-                }
-            )
-        ),
-        await teams.count(where={"models": {"isEmpty": True}, "NOT": {"access_group_ids": {"isEmpty": True}}}),
+async def count_legacy_empty_models_rows(prisma_client: object) -> LegacyEmptyModelsCounts:
+    (result,) = await database_rows.KeyLookupRowsRepository(prisma_client).legacy_access_counts(
+        LiteLLMRoutes.management_routes.name,
+        LiteLLMRoutes.info_routes.name,
+        SpecialModelNames.all_team_models.value,
+        UI_SESSION_TOKEN_TEAM_ID,
     )
-    return LegacyEmptyModelsCounts(
-        teamless_keys_with_empty_models=teamless_empty,
-        teamless_keys_with_all_team_models=teamless_all_team,
-        team_keys_with_empty_models=team_keys_empty,
-        teams_with_empty_models=teams_empty,
-        keys_with_access_groups_and_empty_models=keys_with_groups_empty,
-        teams_with_access_groups_and_empty_models=teams_with_groups_empty,
-    )
+    return _COUNTS.validate_python(result)
 
 
 def _counted(count: int, singular: str, plural: str) -> str:
@@ -186,9 +127,9 @@ def legacy_empty_models_warning(counts: LegacyEmptyModelsCounts) -> str | None:
     )
 
 
-async def warn_about_legacy_empty_models(keys: CountTableRepository, teams: CountTableRepository) -> None:
+async def warn_about_legacy_empty_models(prisma_client: object) -> None:
     try:
-        counts: Final = await count_legacy_empty_models_rows(keys=keys.table, teams=teams.table)
+        counts: Final = await count_legacy_empty_models_rows(prisma_client)
     except Exception as e:  # noqa: BLE001  # a startup check must never take the proxy down on a DB error
         verbose_proxy_logger.warning("Skipped the deprecated model access defaults check: %s", e)
         return

@@ -1638,4 +1638,54 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn legacy_access_counts(
+        &self,
+        management_route: &str,
+        info_route: &str,
+        all_team_models: &str,
+        ui_team: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::legacy_access_counts(
+                            db,
+                            management_route,
+                            info_route,
+                            all_team_models,
+                            ui_team,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn model_alias_warnings(
+        &self,
+        aliases: &[String],
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::model_alias_warnings(db, aliases, take).await
+                    })
+            })
+            .await
+    }
 }

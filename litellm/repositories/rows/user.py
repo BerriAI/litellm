@@ -595,3 +595,13 @@ class UserRowsRepository:
         return await self._repository.refresh_if_subject_matches(
             user_id, encode_fields(changes, ("user_email", "user_alias", "user_role", "sso_user_id")), subject
         )
+
+    async def records_by_sso_user_id_in(
+        self, identities: Sequence[str], *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_sso_user_id_in(
+            list(identities), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]

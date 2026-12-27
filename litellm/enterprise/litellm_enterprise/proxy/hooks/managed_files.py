@@ -69,6 +69,7 @@ from litellm.llms.base_llm.managed_resources.isolation import (
     build_list_page,
     build_owner_filter,
     can_access_resource,
+    owner_scope,
     resolve_resource_owner_id,
 )
 from litellm.llms.openai.common_utils import CreatedButNotRecorded
@@ -983,18 +984,6 @@ def _file_in_scope(row: _ListedFileRow, scope: FileListModelScope | None) -> boo
         return False
     model: Final = decode_model_from_file_id(row.unified_file_id)
     return model is not None and scope.routes_uploaded_model_name(model)
-
-
-def _owner_scope(owner_filter: Mapping[str, object]) -> tuple[bool, str | None, str | None]:
-    match owner_filter:
-        case {"OR": [{"created_by": str() as user_id}, {"team_id": str() as team_id}]}:
-            return False, user_id, team_id
-        case {"created_by": str() as user_id}:
-            return False, user_id, None
-        case {"team_id": str() as team_id}:
-            return False, None, team_id
-        case _:
-            return not owner_filter, None, None
 
 
 def _iter_canonical_provider_file_ids(rows: Sequence[_ManagedFileRow]) -> Iterator[tuple[str, str]]:
@@ -1960,7 +1949,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
 
         if after:
             cursor_row = await database_rows.ManagedObjectRowsRepository(self.prisma_client).batch_cursor(
-                *_owner_scope(owner_filter), after
+                *owner_scope(owner_filter), after
             )
             if cursor_row is None:
                 raise HTTPException(
@@ -1996,7 +1985,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         chunk_size: int = wanted  # rebind-ok: widens once a scan has to continue past the first chunk
         while len(matches) < wanted:
             chunk = await database_rows.ManagedObjectRowsRepository(self.prisma_client).visible_batch_page(
-                *_owner_scope(owner_filter), cursor_id, chunk_size
+                *owner_scope(owner_filter), cursor_id, chunk_size
             )
             matches = matches + await self._resolve_listed_rows(
                 rows=chunk, wanted=wanted - len(matches), user_api_key_dict=user_api_key_dict
@@ -2080,7 +2069,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             *dict.fromkeys(_iter_requested_provider_file_id_spellings(unique_provider_file_ids))
         ]
         rows: Final = await database_rows.ManagedFileRowsRepository(self.prisma_client).owned_provider_files(
-            *_owner_scope(owner_filter), provider_file_ids_list
+            *owner_scope(owner_filter), provider_file_ids_list
         )
         return MappingProxyType(dict(_iter_provider_file_id_pairs(rows, unique_provider_file_ids)))
 
@@ -2100,7 +2089,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
             return []
 
         file_ids = await database_rows.ManagedFileRowsRepository(self.prisma_client).owned_provider_files(
-            *_owner_scope(owner_filter), model_object_ids
+            *owner_scope(owner_filter), model_object_ids
         )
         return [
             _public_file_object(parsed_file_object, row.unified_file_id)
@@ -3140,7 +3129,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         cursor: Final = before or after
         if cursor:
             cursor_row = await database_rows.ManagedFileRowsRepository(self.prisma_client).file_cursor(
-                *_owner_scope(owner_filter), cursor
+                *owner_scope(owner_filter), cursor
             )
             if cursor_row is None:
                 raise ProxyException(
@@ -3166,7 +3155,7 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
         )
         while len(matches) <= page_size:
             chunk: Final = await database_rows.ManagedFileRowsRepository(self.prisma_client).visible_file_page(
-                *_owner_scope(owner_filter), model_keys, cursor_id, bool(before), chunk_size
+                *owner_scope(owner_filter), model_keys, cursor_id, bool(before), chunk_size
             )
             matches.extend(
                 _public_file_object(parsed_file_object, row.unified_file_id)

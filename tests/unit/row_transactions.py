@@ -732,6 +732,16 @@ async def _background(rows: object, name: str, args: Sequence[object]) -> object
 async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
     from tests.unit import row_managed, row_resets
 
+    if name == "legacy_access_counts":
+        return await _statement(client.db, "key_lookup", name, args, False)
+    if name == "model_alias_warnings":
+        alias_table: Final = getattr(client.db, table)
+        found: Final = await alias_table.find_many(where={"models": {"hasSome": list(args[0])}}, take=args[1])
+        return [vars(row) for row in found]
+    if name == "records_by_sso_user_id_in":
+        return await _target(client, "routed", use_writer).litellm_usertable.find_many(
+            where={"sso_user_id": {"in": list(args[0])}}
+        )
     if table == "litellm_auditlog" and name in ("search_page", "count_search"):
         audit: Final = _target(client, "routed", use_writer).litellm_auditlog
         filters: Final = {k: v for k, v in args[0].items() if v is not None}
@@ -1213,6 +1223,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             if method == "create":
                 return await rows.create(data=data, **extras)
             return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data, **extras)
+    if name in ("passthrough_page", "object_cursor"):
+        return await row_managed.passthrough(rows, table, name, args)
     if name in ("file_cursor", "batch_cursor", "visible_file_page", "visible_batch_page", "owned_provider_files"):
         return await row_managed.listing(rows, name, args)
     if name.removeprefix("legacy_") in (

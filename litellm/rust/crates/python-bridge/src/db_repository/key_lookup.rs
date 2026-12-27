@@ -1622,4 +1622,55 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (management_route, info_route, all_team_models, ui_team, *, use_writer=false))]
+    fn legacy_access_counts<'py>(
+        &self,
+        py: Python<'py>,
+        management_route: String,
+        info_route: String,
+        all_team_models: String,
+        ui_team: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .legacy_access_counts(
+                        &management_route,
+                        &info_route,
+                        &all_team_models,
+                        &ui_team,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (aliases, take, *, use_writer=false))]
+    fn model_alias_warnings<'py>(
+        &self,
+        py: Python<'py>,
+        aliases: Vec<String>,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .model_alias_warnings(&aliases, take, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

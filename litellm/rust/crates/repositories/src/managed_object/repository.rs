@@ -842,6 +842,48 @@ impl ManagedObjectRepository {
             })
             .await
     }
+    pub async fn object_cursor(
+        &self,
+        all_owners: bool,
+        creator: Option<&str>,
+        team: Option<&str>,
+        cursor: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::object_cursor(db, all_owners, creator, team, cursor).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn passthrough_page(
+        &self,
+        input: crate::PassthroughPageParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ManagedObjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::passthrough_page(db, input).await
+                    })
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]

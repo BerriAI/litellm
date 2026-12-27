@@ -29,19 +29,15 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 from litellm.repositories import rows as database_rows
+from litellm.repositories.chunked_in import fetch_in_chunks
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-    from prisma.types import (
-        LiteLLM_ProxyModelTableWhereInput,
-    )
 
     from litellm.integrations.custom_guardrail import CustomGuardrail
-    from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.agents import AgentResponse
     from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_ManagedVectorStoreIndex
 
-    _ModelTable: TypeAlias = TableActions[prisma_models.LiteLLM_ProxyModelTable]
     _ModelRows: TypeAlias = Sequence[prisma_models.LiteLLM_ProxyModelTable]
 
 ModelLoadOutcome: TypeAlias = Literal["loaded", "missing", "no_router", "auto_router"]
@@ -183,13 +179,13 @@ def _db_backed_registries_enabled(object_type: str) -> bool:
 
 async def _resync_model_deployments(model_name: str) -> bool:
     from litellm.proxy import proxy_server
-    from litellm.repositories.model_repository import ModelRepository
 
     if not _db_backed_registries_enabled("models"):
         return False
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+    models: Final = database_rows.ProxyModelRowsRepository(prisma_client)
+    rows: Final = await models.records_by_model_name(model_name) or await models.records_by_model_id_in((model_name,))
     if not rows:
         return False
     async with proxy_server.DB_RECONCILE_LOCK:
@@ -201,29 +197,19 @@ async def _resync_model_deployments(model_name: str) -> bool:
 
 async def resync_model_deployments_by_ids(model_ids: tuple[str, ...]) -> None:
     from litellm.proxy import proxy_server
-    from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
-    from litellm.repositories.model_repository import ModelRepository
 
     if not _db_backed_registries_enabled("models"):
         return
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    writer_table: Final = ModelRepository(WriterPinnedClient(prisma_client.db)).table
     async with proxy_server.DB_RECONCILE_LOCK:
-        rows: Final = await _find_rows_by_ids(model_ids, writer_table)
+        rows: Final = await fetch_in_chunks(
+            model_ids,
+            lambda chunk: database_rows.ProxyModelRowsRepository(prisma_client).records_by_model_id_in(
+                chunk, prefer_writer=True
+            ),
+        )
         _ = await _install_model_rows(_without_auto_routers(rows), _names_an_unloaded_credential)
-
-
-async def _find_rows_by_name_or_id(model_name: str, table: "_ModelTable") -> "_ModelRows":
-    name_filter: Final[LiteLLM_ProxyModelTableWhereInput] = {"model_name": model_name}
-    id_filter: Final[LiteLLM_ProxyModelTableWhereInput] = {"model_id": model_name}
-    return await table.find_many(where=name_filter) or await table.find_many(where=id_filter)
-
-
-async def _find_rows_by_ids(model_ids: tuple[str, ...], table: "_ModelTable") -> "_ModelRows":
-    from litellm.repositories.chunked_in import find_many_in
-
-    return list(await find_many_in(table, "model_id", model_ids))
 
 
 async def _install_model_rows(

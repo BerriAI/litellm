@@ -876,3 +876,23 @@ class KeyLookupRowsRepository:
             list(exact), list(prefixes), max_rows, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in stored]
+
+    async def legacy_access_counts(
+        self, management_route: str, info_route: str, all_team_models: str, ui_team: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.legacy_access_counts(
+            management_route,
+            info_route,
+            all_team_models,
+            ui_team,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)
+
+    async def model_alias_warnings(
+        self, aliases: Sequence[str], take: int, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.model_alias_warnings(
+            list(aliases), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

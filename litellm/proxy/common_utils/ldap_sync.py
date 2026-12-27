@@ -99,7 +99,9 @@ async def _matched_users(
     rows: Final = (
         await users.find_by_emails(identities)
         if settings.litellm_match_field == "user_email"
-        else await users.find_many_in(settings.litellm_match_field, identities)
+        else await users.find_by_ids(identities)
+        if settings.litellm_match_field == "user_id"
+        else await users.find_by_sso_ids(identities)
     )
     identified: Final = (
         (

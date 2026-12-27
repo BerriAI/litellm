@@ -328,3 +328,15 @@ pub use user_notifications::UserNotificationsRepository;
 pub use user_provider_credentials::UserProviderCredentialsRepository;
 pub use verified_subject::VerifiedSubjectRepository;
 pub use workflow::{WorkflowEvent, WorkflowMessage, WorkflowRepository, WorkflowRun};
+
+#[derive(Clone, Copy)]
+pub struct PassthroughPageParams<'a> {
+    pub all_owners: bool,
+    pub creator: Option<&'a str>,
+    pub team: Option<&'a str>,
+    pub provider_marker: &'a str,
+    pub cursor_time: Option<chrono::DateTime<chrono::Utc>>,
+    pub cursor_id: Option<&'a str>,
+    pub ascending: bool,
+    pub take: i64,
+}

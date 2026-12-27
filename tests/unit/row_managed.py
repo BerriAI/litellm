@@ -13,6 +13,27 @@ def _owner(values: Sequence[object]) -> Mapping[str, object]:
     return {"created_by": creator}
 
 
+async def passthrough(rows: object, table: str, name: str, args: Sequence[object]) -> object:
+    owner: Final = _owner(args[:3])
+    if name == "object_cursor":
+        return await rows.find_first(where={**owner, "unified_object_id": args[3]})
+    marker, when, identifier, ascending, take = args[3:]
+    files: Final = table == "litellm_managedfiletable"
+    key: Final = "unified_file_id" if files else "unified_object_id"
+    provider: Final = (
+        {"flat_model_file_ids": {"has": marker}}
+        if files
+        else {"model_object_id": {"startswith": marker}, "file_purpose": "batch"}
+    )
+    direction: Final = "asc" if ascending else "desc"
+    op: Final = "gt" if ascending else "lt"
+    boundary: Final = {"OR": [{"created_at": {op: when}}, {"AND": [{"created_at": when}, {key: {op: identifier}}]}]}
+    where: Final = ({"AND": [owner, boundary]} if owner else boundary) if when else owner
+    return await rows.find_many(
+        where={**where, **provider}, order=[{"created_at": direction}, {key: direction}], take=take
+    )
+
+
 async def listing(rows: object, name: str, args: Sequence[object]) -> object:
     owner: Final = _owner(args[:3])
     batch: Final = name in ("batch_cursor", "visible_batch_page")

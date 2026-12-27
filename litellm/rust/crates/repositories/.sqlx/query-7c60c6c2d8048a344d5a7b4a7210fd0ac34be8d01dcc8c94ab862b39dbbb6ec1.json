@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    WITH caller_keys AS (\n        SELECT team_id, models, access_group_ids\n        FROM \"LiteLLM_VerificationToken\"\n        WHERE allowed_routes <> ARRAY[$1::text] AND allowed_routes <> ARRAY[$2::text]\n    ), keys AS (\n        SELECT COUNT(*) FILTER (WHERE team_id IS NULL AND models = '{}' AND access_group_ids = '{}') AS teamless_keys_with_empty_models,\n            COUNT(*) FILTER (WHERE team_id IS NULL AND $3::text = ANY(models) AND access_group_ids = '{}') AS teamless_keys_with_all_team_models,\n            COUNT(*) FILTER (WHERE team_id IS NOT NULL AND team_id <> $4 AND models = '{}' AND access_group_ids = '{}') AS team_keys_with_empty_models,\n            COUNT(*) FILTER (WHERE team_id IS DISTINCT FROM $4 AND models = '{}' AND access_group_ids <> '{}') AS keys_with_access_groups_and_empty_models\n        FROM caller_keys\n    ), teams AS (\n        SELECT COUNT(*) FILTER (WHERE access_group_ids = '{}') AS teams_with_empty_models,\n            COUNT(*) FILTER (WHERE access_group_ids <> '{}') AS teams_with_access_groups_and_empty_models\n        FROM \"LiteLLM_TeamTable\" WHERE models = '{}'\n    )\n    SELECT keys.*, teams.* FROM keys CROSS JOIN teams\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "7c60c6c2d8048a344d5a7b4a7210fd0ac34be8d01dcc8c94ab862b39dbbb6ec1"
+}

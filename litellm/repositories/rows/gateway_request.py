@@ -11,6 +11,6 @@ class GatewayRequestRowsRepository:
         self._repository: Final = rust_database.connected_repository(RustGatewayRequestRepository, client)
 
     async def increment(self, rows: Sequence[Mapping[str, object]]) -> None:
-        await self._repository.increment(
+        await self._repository.record_counts(
             encode_records(rows, ("date", "category", "route", "status_code", "successful_requests", "failed_requests"))
         )

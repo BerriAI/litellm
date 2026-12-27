@@ -874,6 +874,18 @@ pub(super) async fn replace_team_groups(
     .await?)
 }
 
+pub(super) async fn model_alias_warnings(
+    executor: impl sqlx::PgExecutor<'_>,
+    aliases: &[String],
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/model_alias_warnings.sql", aliases, take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
