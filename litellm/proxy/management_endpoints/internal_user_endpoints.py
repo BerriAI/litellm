@@ -563,6 +563,26 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
     validate_semantic_cache_metadata(requested, stored)
 
 
+def keep_stored_scim_marker(caller: object, requested: object, stored: object) -> object:
+    """The metadata a user write may save: sign-in trusts `scim_metadata` as proof the directory manages an
+    account, so only SCIM and proxy admins set it, and anyone else's write keeps the stored value"""
+    if attribute_or_none(caller, "user_role") == LitellmUserRoles.PROXY_ADMIN:
+        return requested
+    requested_mapping: Final = as_str_mapping(requested)
+    if requested is not None and not isinstance(requested_mapping, Mapping):
+        return requested
+    stored_mapping: Final = as_str_mapping(stored)
+    stored_marker: Final = stored_mapping.get("scim_metadata") if isinstance(stored_mapping, Mapping) else None
+    kept: Final = {
+        name: value
+        for name, value in (requested_mapping.items() if isinstance(requested_mapping, Mapping) else ())
+        if name != "scim_metadata"
+    }
+    if stored_marker is not None:
+        return {**kept, "scim_metadata": stored_marker}
+    return None if requested is None else kept
+
+
 async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
     if license_check.user_seat_limit() is None:
         return False
@@ -708,6 +728,7 @@ async def new_user(
 
         data_json = data.json()
         data_json = _update_internal_new_user_params(data_json, data)
+        data_json["metadata"] = keep_stored_scim_marker(user_api_key_dict, data_json.get("metadata"), None)
         _validate_new_user_rollover(data_json, data.rollover_max_budget)
         allowed_ips: Final = GenerateKeyRequest.validate_allowed_ips(data_json.get("allowed_ips"))
         effective_allowed_ips: Final = (
@@ -1912,6 +1933,11 @@ async def _update_single_user_helper(
             user_api_key_dict,
             attribute_or_none(user_request, "metadata"),
             attribute_or_none(existing_user_row, "metadata"),
+        )
+
+    if "metadata" in non_default_values:
+        non_default_values["metadata"] = keep_stored_scim_marker(
+            user_api_key_dict, non_default_values["metadata"], existing_metadata
         )
 
     non_default_values = prepare_metadata_fields(

@@ -2854,6 +2854,111 @@ async def test_user_status_update_refreshes_cached_user(
     broadcast.assert_awaited_once_with(cache_key=saved_user.user_id)
 
 
+_DIRECTORY_MARKER: Final = {"givenName": "Pat", "familyName": "Spruce"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_role", "stored_metadata", "sent_metadata", "saved_metadata"),
+    [
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"note": "old"},
+            {"note": "new", "scim_metadata": {"givenName": "forged"}},
+            {"note": "new"},
+            id="self-write-cannot-create-the-marker",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"note": "old", "scim_metadata": _DIRECTORY_MARKER},
+            {"note": "new", "scim_metadata": {"givenName": "forged"}},
+            {"note": "new", "scim_metadata": _DIRECTORY_MARKER},
+            id="self-write-cannot-change-the-marker",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"note": "old", "scim_metadata": _DIRECTORY_MARKER},
+            {"note": "new"},
+            {"note": "new", "scim_metadata": _DIRECTORY_MARKER},
+            id="self-write-cannot-remove-the-marker",
+        ),
+        pytest.param(
+            LitellmUserRoles.ORG_ADMIN,
+            {"note": "old"},
+            {"note": "new", "scim_metadata": {"givenName": "forged"}},
+            {"note": "new"},
+            id="org-admin-cannot-create-the-marker",
+        ),
+        pytest.param(
+            LitellmUserRoles.PROXY_ADMIN,
+            {"note": "old", "scim_metadata": _DIRECTORY_MARKER},
+            {"note": "new", "scim_metadata": {"givenName": "Patricia"}},
+            {"note": "new", "scim_metadata": {"givenName": "Patricia"}},
+            id="proxy-admin-still-changes-the-marker",
+        ),
+        pytest.param(
+            LitellmUserRoles.PROXY_ADMIN,
+            {"note": "old", "scim_metadata": _DIRECTORY_MARKER},
+            {"note": "new"},
+            {"note": "new"},
+            id="proxy-admin-still-removes-the-marker",
+        ),
+    ],
+)
+async def test_user_update_saves_the_scim_marker_only_for_proxy_admins(
+    mocker: MockerFixture,
+    caller_role: LitellmUserRoles,
+    stored_metadata: Mapping[str, object],
+    sent_metadata: Mapping[str, object],
+    saved_metadata: Mapping[str, object],
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    saved_user: Final = LiteLLM_UserTable(
+        user_id="user-spruce", user_email="spruce@example.test", metadata=dict(stored_metadata)
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
+    prisma_client.get_data = mocker.AsyncMock(return_value=[saved_user])
+    prisma_client.update_data = mocker.AsyncMock(return_value={"user_id": saved_user.user_id, "data": saved_user})
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest(user_id=saved_user.user_id, metadata=dict(sent_metadata)),
+        user_api_key_dict=UserAPIKeyAuth(user_id=saved_user.user_id, user_role=caller_role),
+    )
+
+    assert prisma_client.update_data.call_args.kwargs["data"]["metadata"] == saved_metadata
+
+
+@pytest.mark.parametrize(
+    ("caller", "sent_metadata", "saved_metadata"),
+    [
+        pytest.param(
+            UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER),
+            {"note": "new", "scim_metadata": {"givenName": "forged"}},
+            {"note": "new"},
+            id="non-admin-create-drops-the-marker",
+        ),
+        pytest.param(UserAPIKeyAuth(user_role=LitellmUserRoles.INTERNAL_USER), None, None, id="no-metadata-stays-none"),
+        pytest.param(
+            UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            {"scim_metadata": _DIRECTORY_MARKER},
+            {"scim_metadata": _DIRECTORY_MARKER},
+            id="scim-and-sso-create-as-proxy-admin-keep-the-marker",
+        ),
+    ],
+)
+def test_new_user_metadata_carries_the_scim_marker_only_for_proxy_admins(
+    caller: UserAPIKeyAuth, sent_metadata: Mapping[str, object] | None, saved_metadata: Mapping[str, object] | None
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import keep_stored_scim_marker
+
+    assert keep_stored_scim_marker(caller, sent_metadata, None) == saved_metadata
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("request_fields", "role_default_duration", "stored_reset_at", "moves_reset"),
