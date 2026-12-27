@@ -35,6 +35,37 @@ def test_popnow_api_base_environment_override(monkeypatch: pytest.MonkeyPatch) -
     assert get_llm_provider(model=MODEL)[3] == "https://proxy.example/v1"
 
 
+@pytest.mark.parametrize("provider_key", [None, ""])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.asyncio
+async def test_missing_popnow_key_never_sends_openai_credentials(
+    monkeypatch: pytest.MonkeyPatch, provider_key: str | None, asynchronous: bool
+) -> None:
+    monkeypatch.delenv("POPNOW_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "fake-openai-environment-key")
+    monkeypatch.setattr(litellm, "openai_key", "fake-openai-global-key")
+    monkeypatch.setattr(litellm, "api_key", None)
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.post("https://api.popnow.ai/v1/chat/completions").respond(401)
+        if asynchronous:
+            with pytest.raises(litellm.AuthenticationError, match="POPNOW_API_KEY"):
+                await litellm.acompletion(
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "Hello"}],
+                    api_key=provider_key,
+                    num_retries=0,
+                )
+        else:
+            with pytest.raises(litellm.AuthenticationError, match="POPNOW_API_KEY"):
+                litellm.completion(
+                    model=MODEL,
+                    messages=[{"role": "user", "content": "Hello"}],
+                    api_key=provider_key,
+                    num_retries=0,
+                )
+        assert len(upstream.calls) == 0
+
+
 def test_popnow_chat_keeps_nested_model_id_and_accounts_for_cache(local_model_cost_map: None) -> None:
     with respx.mock() as upstream:
         route: Final = upstream.post("https://api.popnow.ai/v1/chat/completions").respond(
@@ -115,7 +146,7 @@ def test_popnow_models_trim_to_their_input_budget(local_model_cost_map: None) ->
     messages: Final = [{"role": "user", "content": "hello " * 500}]
     budget: Final = 100
     for model in model_names:
-        trimmed: Final = trim_messages(
+        trimmed = trim_messages(
             messages,
             model=model,
             trim_ratio=budget / litellm.model_cost[model]["max_input_tokens"],
