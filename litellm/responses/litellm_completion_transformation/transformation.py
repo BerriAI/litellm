@@ -533,6 +533,11 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+def _responses_audio_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
+    audio_format: Final = as_str_mapping(item.get("format"))
+    return _responses_file_part(item if audio_format is None else {**item, "format": audio_format.get("type")})
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -541,6 +546,8 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
         return _responses_audio_part(item)
+    if kind == "input_audio" and item.get("file_id"):
+        return _responses_audio_file_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
