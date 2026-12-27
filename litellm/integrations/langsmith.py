@@ -171,6 +171,7 @@ class LangsmithLogger(CustomBatchLogger):
         self._exiting = threading.Event()
         self._exit_deadline: float | None = None
         self._flush_task: asyncio.Task[None] | None = self._start_periodic_flush_task()
+        self._follow_up_flush: asyncio.Task[None] | None = None
 
     def _start_periodic_flush_task(self) -> asyncio.Task[None] | None:
         """Start the periodic flush task only when an event loop is already running."""
@@ -740,9 +741,11 @@ class LangsmithLogger(CustomBatchLogger):
             del self.log_queue[: max(0, len(self.log_queue) - self.max_queue_size)]
 
     async def _flush_when_due(self) -> None:
-        # An upload takes its runs out of the queue first, so a run logged during it follows it instead of the timer
-        if len(self.log_queue) >= self.batch_size or self.flush_lock.locked():
+        if len(self.log_queue) >= self.batch_size:
             await self.flush_queue()
+        elif self.flush_lock.locked() and (self._follow_up_flush is None or self._follow_up_flush.done()):
+            # An upload takes its runs out of the queue first, so a run logged during it is sent right after it
+            self._follow_up_flush = asyncio.create_task(self.flush_queue())
 
     async def flush_queue(self) -> None:
         async with self.flush_lock:

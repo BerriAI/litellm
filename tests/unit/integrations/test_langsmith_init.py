@@ -1152,17 +1152,25 @@ async def test_runs_logged_during_an_upload_are_sent_right_after_it(
     def log(name: str) -> asyncio.Task[None]:
         return asyncio.create_task(getattr(logger, log_event)(_sync_event(name), None, datetime.now(), datetime.now()))
 
-    try:
-        full_batch: Final = [log("a"), log("b")]
+    full_batch: Final = [log("a"), log("b")]
+    late: Final = log("late")
+
+    async def late_run_returns_before_the_upload_ends_and_is_sent_after_it() -> None:
         await first_upload_started.wait()
-        late: Final = log("late")
-        await asyncio.sleep(0)
+        await late
         first_upload_may_finish.set()
-        await asyncio.gather(*full_batch, late)
+        await asyncio.gather(*full_batch)
+        assert logger._follow_up_flush is not None
+        await logger._follow_up_flush
+
+    try:
+        await asyncio.wait_for(late_run_returns_before_the_upload_ends_and_is_sent_after_it(), timeout=5)
 
         assert _sent_names(route) == [["a", "b"], ["late"]]
         assert logger.log_queue == []
     finally:
-        if logger._flush_task is not None:
-            logger._flush_task.cancel()
-            await asyncio.gather(logger._flush_task, return_exceptions=True)
+        pending: Final = [*full_batch, late, logger._flush_task, logger._follow_up_flush]
+        for task in pending:
+            if task is not None:
+                task.cancel()
+        await asyncio.gather(*(task for task in pending if task is not None), return_exceptions=True)
