@@ -33,6 +33,7 @@ from litellm.llms.bedrock.common_utils import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from tests.unit.conftest import write_cost_map_field
 
@@ -1686,7 +1687,6 @@ def test_bedrock_invoke_adds_no_interleaved_beta_to_the_thinking_clear_thinking_
 def test_bedrock_mantle_still_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
     local_beta_headers_config: None, model: str
 ) -> None:
-    from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
     from litellm.types.router import GenericLiteLLMParams
 
     sent_headers: Final[dict[str, str]] = {}  # mutable-ok: Mantle moves the betas into the headers it is handed
@@ -2166,6 +2166,72 @@ def test_bedrock_invoke_forwards_the_thinking_token_count_beta_only_where_the_mo
     )
 
     assert (THINKING_TOKEN_COUNT_BETA in result.get("anthropic_beta", [])) is forwarded
+
+
+FALLBACK_CREDIT_BETAS: Final = ("fallback-credit-2026-06-01", "fallback-credit-2026-07-01")
+
+
+@pytest.mark.parametrize("config_class", [AmazonAnthropicClaudeMessagesConfig, AmazonMantleMessagesConfig])
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "forwarded"),
+    [
+        pytest.param(BEDROCK_HAIKU_4_5, {}, True, id="haiku_4_5"),
+        pytest.param("us.anthropic.claude-opus-4-8", {}, True, id="opus_4_8"),
+        pytest.param("global.anthropic.claude-opus-5-6", {}, True, id="opus_5_6"),
+        pytest.param(BEDROCK_OPUS_4_1, {}, False, id="opus_4_1"),
+        pytest.param(
+            "us.anthropic.claude-opus-4-8",
+            {"model_info": {"supports_server_side_fallback": False}},
+            False,
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            BEDROCK_OPUS_4_1,
+            {"model_info": {"supports_server_side_fallback": True}},
+            True,
+            id="deployment_turns_it_on",
+        ),
+        pytest.param(
+            BEDROCK_PROFILE_ARN,
+            {"base_model": f"bedrock/{BEDROCK_HAIKU_4_5}"},
+            True,
+            id="profile_arn_with_a_supporting_base_model",
+        ),
+        pytest.param(
+            BEDROCK_PROFILE_ARN,
+            {"base_model": BEDROCK_OPUS_4_1},
+            False,
+            id="profile_arn_with_an_opus_4_1_base_model",
+        ),
+    ],
+)
+def test_bedrock_forwards_the_fallback_credit_betas_only_where_the_model_takes_them(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    config_class: type[AmazonAnthropicClaudeMessagesConfig],
+    model: str,
+    litellm_params: Mapping[str, object],
+    forwarded: bool,
+) -> None:
+    """On 2026-12-27 Bedrock Invoke answered 200 to both fallback-credit betas on Claude 4.5 and newer and 400
+    invalid beta flag on Opus 4.1. Bedrock Mantle answered 200 on every Claude it serves."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    headers: Final = {"anthropic-beta": ",".join(FALLBACK_CREDIT_BETAS)}
+    result: Final = config_class().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 256},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers=headers,
+    )
+
+    sent: Final = (
+        tuple(filter(None, headers.get("anthropic-beta", "").split(",")))
+        if config_class is AmazonMantleMessagesConfig
+        else tuple(result.get("anthropic_beta", ()))
+    )
+    assert sent == (FALLBACK_CREDIT_BETAS if forwarded else ())
 
 
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):

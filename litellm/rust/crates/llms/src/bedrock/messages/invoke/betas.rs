@@ -18,6 +18,8 @@ use super::request::{Body, InvokeRequestSettings};
 const PER_TURN_CONTROL: &str = "per-turn-control-2026-07-01";
 const THINKING_TOKEN_COUNT: &str = "thinking-token-count-2026-05-13";
 const SERVER_SIDE_FALLBACK: &str = "server-side-fallback-2026-06-01";
+const FALLBACK_CREDIT_2026_06_01: &str = "fallback-credit-2026-06-01";
+const FALLBACK_CREDIT_2026_07_01: &str = "fallback-credit-2026-07-01";
 const DANGEROUS_TOOL_USE: &str = "dangerous-tool-use-2026-09-03";
 const TOOL_SEARCH_TOOL: &str = "tool-search-tool-2025-10-19";
 const ADVANCED_TOOL_USE: &str = "advanced-tool-use-2025-11-20";
@@ -61,6 +63,14 @@ fn model_specific_anthropic_betas(
     [
         (PER_TURN_CONTROL, bedrock.supports_per_turn_control),
         (THINKING_TOKEN_COUNT, bedrock.supports_thinking_token_count),
+        (
+            FALLBACK_CREDIT_2026_06_01,
+            bedrock.supports_server_side_fallback,
+        ),
+        (
+            FALLBACK_CREDIT_2026_07_01,
+            bedrock.supports_server_side_fallback,
+        ),
     ]
     .into_iter()
     .filter_map(|(beta, supported)| supported.then_some(beta))
@@ -614,6 +624,40 @@ mod tests {
                 ..BedrockCapabilities::default()
             }),
             Some("thinking-token-count-2026-05-13"),
+            false,
+        );
+        assert_eq!(
+            body.get("anthropic_beta").cloned().unwrap_or(Value::Null),
+            expected
+        );
+        assert_eq!(
+            headers
+                .iter()
+                .find(|(name, _)| name == "anthropic-beta")
+                .map(|(_, value)| value.as_str()),
+            header
+        );
+    }
+
+    #[rstest]
+    #[case::supported(
+        true,
+        json!(["fallback-credit-2026-06-01", "fallback-credit-2026-07-01"]),
+        Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01")
+    )]
+    #[case::unsupported(false, Value::Null, None)]
+    fn fallback_credit_betas_are_kept_only_where_the_model_takes_fallback_betas(
+        #[case] supports_server_side_fallback: bool,
+        #[case] expected: Value,
+        #[case] header: Option<&str>,
+    ) {
+        let (body, headers) = sent(
+            json!({}),
+            bedrock(BedrockCapabilities {
+                supports_server_side_fallback,
+                ..BedrockCapabilities::default()
+            }),
+            Some("fallback-credit-2026-06-01,fallback-credit-2026-07-01"),
             false,
         );
         assert_eq!(
