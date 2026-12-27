@@ -98577,20 +98577,6 @@
         "cache_read_input_token_cost": 1e-07,
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
-    "perplexity/anthropic/claude-sonnet-5-6": {
-        "supports_reasoning": true,
-        "supports_adaptive_thinking": true,
-        "thinking_always_on": true,
-        "supports_web_search": true,
-        "supports_function_calling": true,
-        "litellm_provider": "perplexity",
-        "mode": "responses",
-        "input_cost_per_token": 2e-06,
-        "output_cost_per_token": 1e-05,
-        "cache_read_input_token_cost": 1e-07,
-        "cache_creation_input_token_cost": 2.5e-06,
-        "source": "https://docs.perplexity.ai/docs/agent-api/models"
-    },
     "perplexity/anthropic/claude-fable-5-2": {
         "supports_web_search": true,
         "cache_creation_input_token_cost": 1e-05,
@@ -98624,7 +98610,6 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/anthropic/claude-opus-5-6": {
-        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
@@ -98666,7 +98651,6 @@
         "source": "https://docs.perplexity.ai/docs/agent-api/models"
     },
     "perplexity/openai/gpt-6.3-astra": {
-        "supports_reasoning": true,
         "supports_web_search": true,
         "litellm_provider": "perplexity",
         "mode": "responses",
@@ -98781,7 +98765,6 @@
         ]
     },
     "perplexity/google/gemini-helium": {
-        "supports_reasoning": true,
         "supports_web_search": true,
         "supports_function_calling": true,
         "litellm_provider": "perplexity",
