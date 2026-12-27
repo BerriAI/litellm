@@ -11,6 +11,9 @@ WITH scoped AS NOT MATERIALIZED (
       AND (($6 ->> 'app_group') IS NULL OR app_group_id = ($6 ->> 'app_group'))
 )
 , activity AS NOT MATERIALIZED (SELECT * FROM scoped)
-SELECT (to_jsonb(activity) - 'scope_entity') AS "row!: crate::RawJson"
+SELECT (to_jsonb(activity) - 'scope_entity') || jsonb_build_object(
+    'created_at', to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"'),
+    'updated_at', to_char(updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+) AS "row!: crate::RawJson"
 FROM activity ORDER BY date DESC, id ASC
 LIMIT $7 OFFSET $8

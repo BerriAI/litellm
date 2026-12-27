@@ -1268,3 +1268,18 @@ async def test_member_activity_requires_both_the_requested_hierarchy_level_and_a
             assert page.total_count == len(allowed)
             assert {row.id for row in page.rows} == allowed
             assert {row.api_key for row in (await repository.key_page(scope, offset=0, limit=10)).rows} == allowed
+
+
+@pytest.mark.asyncio
+async def test_daily_rows_preserve_the_model_timestamp_instants() -> None:
+    from prisma.models import LiteLLM_DailyUserSpend
+
+    async with _daily_activity_database() as database:
+        rows: Final = await _repository(database).daily_rows(
+            _scope(DailyActivityTable.USER, "user_id", "user-1"), page=1, page_size=1
+        )
+        (row,) = rows.rows
+        original: Final = await database.litellm_dailyuserspend.find_unique(where={"id": row.id})
+        assert original is not None
+        assert isinstance(row, LiteLLM_DailyUserSpend)
+        assert (row.created_at, row.updated_at) == (original.created_at, original.updated_at)

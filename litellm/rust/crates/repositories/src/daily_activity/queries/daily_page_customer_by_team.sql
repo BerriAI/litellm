@@ -53,6 +53,9 @@ WITH scoped AS NOT MATERIALIZED (
         WHERE team_id IN (SELECT jsonb_array_elements_text($6 -> 'team_ids'))
     )
 )
-SELECT (to_jsonb(activity) - 'scope_entity') AS "row!: crate::RawJson"
+SELECT (to_jsonb(activity) - 'scope_entity') || jsonb_build_object(
+    'created_at', to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"'),
+    'updated_at', to_char(updated_at, 'YYYY-MM-DD"T"HH24:MI:SS.US"+00:00"')
+) AS "row!: crate::RawJson"
 FROM activity ORDER BY date DESC, id ASC
 LIMIT $7 OFFSET $8

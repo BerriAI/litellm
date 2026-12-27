@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, tag AS scope_entity\n    FROM \"LiteLLM_DailyTagSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR tag = ANY($3))\n      AND (tag IS NULL OR tag <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, activity AS NOT MATERIALIZED (SELECT * FROM scoped)\nSELECT (to_jsonb(activity) - 'scope_entity') || jsonb_build_object(\n    'created_at', to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'),\n    'updated_at', to_char(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM activity ORDER BY date DESC, id ASC\nLIMIT $7 OFFSET $8\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f6eb09e60e7527c0379fa223f2db4b3784f21c194490bda94b2921f12525a694"
+}

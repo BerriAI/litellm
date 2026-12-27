@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH scoped AS NOT MATERIALIZED (\n    SELECT r.*, end_user_id AS scope_entity\n    FROM \"LiteLLM_DailyEndUserSpend\" r\n    WHERE date >= $1::text AND date <= $2::text\n      AND ($3::text[] IS NULL OR end_user_id = ANY($3))\n      AND (end_user_id IS NULL OR end_user_id <> ALL($4::text[]))\n      AND ($5::text[] IS NULL OR api_key = ANY($5))\n      AND (($6::jsonb ->> 'model') IS NULL OR model = ($6 ->> 'model')\n           OR (($6 ->> 'model') = ($6 ->> 'unknown_model') AND NULLIF(model, '') IS NULL))\n)\n, scoped_keys AS MATERIALIZED (\n    SELECT DISTINCT api_key FROM scoped\n), direct AS MATERIALIZED (\n    SELECT s.api_key, k.token, k.team_id\n    FROM scoped_keys s\n    LEFT JOIN LATERAL (\n        SELECT v.token, v.team_id FROM (\n            SELECT token, team_id, 0 AS priority, NULL::timestamp AS deleted_at\n            FROM \"LiteLLM_VerificationToken\"\n            UNION ALL\n            SELECT token, team_id, 1 AS priority, deleted_at\n            FROM \"LiteLLM_DeletedVerificationToken\"\n        ) v\n        WHERE v.token = s.api_key ORDER BY priority, deleted_at DESC LIMIT 1\n    ) k ON TRUE\n), missing AS MATERIALIZED (\n    SELECT api_key FROM direct WHERE token IS NULL AND api_key ~ '^[0-9a-f]{64}$'\n), active_recovered AS MATERIALIZED (\n    SELECT encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM missing))\n), still_missing AS MATERIALIZED (\n    SELECT api_key FROM missing WHERE NOT EXISTS (\n        SELECT 1 FROM active_recovered WHERE digest = missing.api_key\n    )\n), deleted_recovered AS MATERIALIZED (\n    SELECT DISTINCT ON (token) encode(sha256(convert_to(token, 'UTF8')), 'hex') AS digest, team_id\n    FROM \"LiteLLM_DeletedVerificationToken\"\n    WHERE EXISTS (SELECT 1 FROM still_missing)\n      AND encode(sha256(convert_to(token, 'UTF8')), 'hex') = ANY(ARRAY(SELECT api_key FROM still_missing))\n    ORDER BY token, deleted_at DESC\n), customer_keys AS MATERIALIZED (\n    SELECT d.api_key, COALESCE(NULLIF(\n        CASE WHEN d.token IS NOT NULL THEN d.team_id ELSE COALESCE(a.team_id, h.team_id) END,\n        ''), 'Unassigned') AS team_id\n    FROM direct d LEFT JOIN active_recovered a ON d.api_key = a.digest\n    LEFT JOIN deleted_recovered h ON d.api_key = h.digest\n), activity AS NOT MATERIALIZED (\n    SELECT scoped.* FROM scoped\n    WHERE ($6 -> 'team_ids') IS NULL OR api_key IN (\n        SELECT api_key FROM customer_keys\n        WHERE team_id IN (SELECT jsonb_array_elements_text($6 -> 'team_ids'))\n    )\n)\nSELECT (to_jsonb(activity) - 'scope_entity') || jsonb_build_object(\n    'created_at', to_char(created_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"'),\n    'updated_at', to_char(updated_at, 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM activity ORDER BY date DESC, id ASC\nLIMIT $7 OFFSET $8\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Jsonb",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ca12c92c4eda1d3430ba60d99d0f3894cd79459b41c971cdc93bd029ca13f1a4"
+}
