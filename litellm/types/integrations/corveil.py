@@ -54,7 +54,8 @@ class Conversation:
     ``times`` holds one timestamp per entry of ``messages``. ``final`` is the latest answer, which no
     request has replayed yet, so it is not in ``messages``. ``cost`` stays ``None`` until some request
     reports a cost LiteLLM actually knows. ``size`` is about how many bytes it and its id hold, which the
-    logger counts against ``CORVEIL_MAX_BUFFERED_BYTES``.
+    logger counts against ``CORVEIL_MAX_BUFFERED_BYTES``. ``continues`` is set when an earlier part of the
+    same session was still uploading as this one started.
     """
 
     messages: tuple[object, ...]
@@ -73,9 +74,24 @@ class Conversation:
     total_tokens: int
     cost: float | None
     last_seen: float
+    size: int = 0
+    continues: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PendingUpload:
+    """
+    A conversation whose upload has started, held until Corveil answers it.
+
+    ``conversation`` never changes from here on, so every attempt sends the same turns under the same
+    ``upload_id``. A 409 can then only mean that an earlier attempt already delivered these turns.
+    """
+
+    upload_id: str
+    conversation_id: str
+    conversation: Conversation
     attempts: int = 0
     retry_at: float = 0.0
-    size: int = 0
 
 
 @dataclass(frozen=True, slots=True)

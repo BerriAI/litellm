@@ -147,13 +147,27 @@ def _fitted_body(usage_line: str, lines: Sequence[str], max_bytes: int) -> tuple
         truncated = True
 
 
-def build_upload(conversation_id: str, conversation: Conversation, settings: CorveilSettings) -> CorveilUpload | None:
+def _upload_key(conversation: Conversation, settings: CorveilSettings) -> str:
+    return settings.keys_by_email.get(conversation.email, settings.api_key)
+
+
+def worth_sending(conversation: Conversation, settings: CorveilSettings) -> bool:
+    """
+    Whether there is a key to send this conversation with, and it is long enough to send.
+
+    A part that continues one already being sent is long enough at any length. A client that sends only its
+    new message leaves a single turn in it, which would otherwise be lost.
+    """
+    if not _upload_key(conversation, settings) and not settings.dry_run:
+        return False
+    return conversation.continues or user_turns(conversation.messages) >= settings.min_user_turns
+
+
+def build_upload(upload_id: str, conversation: Conversation, settings: CorveilSettings) -> CorveilUpload | None:
     """The upload for one conversation, or ``None`` when it is too short or has no key to send it with."""
-    key: Final = settings.keys_by_email.get(conversation.email, settings.api_key)
-    if not key and not settings.dry_run:
+    if not worth_sending(conversation, settings):
         return None
-    if user_turns(conversation.messages) < settings.min_user_turns:
-        return None
+    key: Final = _upload_key(conversation, settings)
     lines: Final = _transcript_lines(conversation)
     body, turns, truncated = _fitted_body(_usage_line(conversation), lines, settings.max_upload_bytes)
     is_claude: Final = conversation.call_type == "anthropic_messages" or conversation.provider == "anthropic"
@@ -167,7 +181,7 @@ def build_upload(conversation_id: str, conversation: Conversation, settings: Cor
         "name": f"LiteLLM · {who}{team}",
     }
     return CorveilUpload(
-        url=f"{settings.url}/api/crow-sessions/{quote('litellm-' + conversation_id, safe='')}/artifacts",
+        url=f"{settings.url}/api/crow-sessions/{quote('litellm-' + upload_id, safe='')}/artifacts",
         params=MappingProxyType({**params, "truncated": "true"} if truncated else params),
         body=body,
         headers=MappingProxyType(
@@ -181,29 +195,29 @@ def build_upload(conversation_id: str, conversation: Conversation, settings: Cor
     )
 
 
-def upload_finished(conversation_id: str, status: int, text: str, turns: int) -> bool:
+def upload_finished(upload_id: str, status: int, text: str, turns: int) -> bool:
     """Whether Corveil's answer ends this conversation's upload, so it should not be retried."""
     if status in _FINISHED_STATUSES:
-        verbose_logger.info("corveil: sent conversation %s (%d turns)", conversation_id, turns)
+        verbose_logger.info("corveil: sent conversation %s (%d turns)", upload_id, turns)
         return True
     if status == 409:
-        verbose_logger.info("corveil: conversation %s was already sent", conversation_id)
+        verbose_logger.info("corveil: conversation %s was already sent", upload_id)
         return True
     if status in _REFUSED_STATUSES:
-        verbose_logger.warning("corveil: Corveil refused conversation %s (%s): %s", conversation_id, status, text[:200])
+        verbose_logger.warning("corveil: Corveil refused conversation %s (%s): %s", upload_id, status, text[:200])
         return True
-    verbose_logger.warning("corveil: Corveil answered %s for %s, will retry", status, conversation_id)
+    verbose_logger.warning("corveil: Corveil answered %s for %s, will retry", status, upload_id)
     return False
 
 
-def log_dry_run(conversation_id: str, conversation: Conversation, upload: CorveilUpload) -> None:
+def log_dry_run(upload_id: str, conversation: Conversation, upload: CorveilUpload) -> None:
     cost: Final = (
         "unknown" if conversation.cost is None else "$" + (f"{conversation.cost:.6f}".rstrip("0").rstrip(".") or "0")
     )
     verbose_logger.info(
         "corveil: dry run, would send conversation %s (LiteLLM user %s): %d turns, %d tokens, "
         "cost %s as LiteLLM reports it, %d bytes gzipped, %s",
-        conversation_id,
+        upload_id,
         conversation.email or "unknown",
         upload.turns,
         conversation.total_tokens,

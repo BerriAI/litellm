@@ -267,7 +267,7 @@ def logged_request(
     )
 
 
-def _started_conversation(request: LoggedRequest, now: float) -> Conversation:
+def _started_conversation(request: LoggedRequest, now: float, continues: bool) -> Conversation:
     return Conversation(
         messages=(),
         times=(),
@@ -286,6 +286,7 @@ def _started_conversation(request: LoggedRequest, now: float) -> Conversation:
         cost=None,
         last_seen=now,
         size=len(request.conversation_id),
+        continues=continues,
     )
 
 
@@ -336,9 +337,15 @@ def _size_after(conversation: Conversation, messages: tuple[object, ...], final:
     return conversation.size - len(conversation.final) + len(json.dumps(added, default=str)) + len(final)
 
 
-def conversation_after(previous: Conversation | None, request: LoggedRequest, now: float) -> Conversation:
-    """The conversation once this request is added, with its tokens and cost as LiteLLM computed them."""
-    conversation: Final = previous if previous is not None else _started_conversation(request, now)
+def conversation_after(
+    previous: Conversation | None, request: LoggedRequest, now: float, continues: bool = False
+) -> Conversation:
+    """
+    The conversation once this request is added, with its tokens and cost as LiteLLM computed them.
+
+    ``continues`` marks a conversation this request starts as the next part of one that is still uploading.
+    """
+    conversation: Final = previous if previous is not None else _started_conversation(request, now, continues)
     messages, times = _merged_turns(conversation, request)
     return Conversation(
         messages=messages,
@@ -357,9 +364,8 @@ def conversation_after(previous: Conversation | None, request: LoggedRequest, no
         total_tokens=conversation.total_tokens + request.total_tokens,
         cost=conversation.cost if request.cost is None else (conversation.cost or 0.0) + request.cost,
         last_seen=now,
-        attempts=conversation.attempts,
-        retry_at=conversation.retry_at,
         size=_size_after(conversation, messages, request.response_text),
+        continues=conversation.continues,
     )
 
 

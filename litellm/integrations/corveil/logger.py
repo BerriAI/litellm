@@ -2,15 +2,17 @@
 Corveil logging integration.
 
 Groups the requests of each conversation by the session id the caller gave, scoped to the key that sent them,
-and uploads every conversation once to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``.
-A request that names no session is not sent. Requests still go straight to the providers, this only reads
-a copy of each log after the response is sent.
+and uploads every conversation to Corveil after it has been quiet for ``CORVEIL_SESSION_IDLE_SECONDS``. A
+session that continues after that is uploaded again as a new part, under an id of its own, because Corveil
+keeps one transcript per id. A request that names no session is not sent. Requests still go straight to the
+providers, this only reads a copy of each log after the response is sent.
 """
 
 import asyncio
 import atexit
 import random
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from datetime import datetime
@@ -32,6 +34,7 @@ from litellm.integrations.corveil.upload import (
     log_dry_run,
     upload_finished,
     user_agent,
+    worth_sending,
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import (
@@ -47,6 +50,7 @@ from litellm.types.integrations.corveil import (
     CorveilSettings,
     CorveilUpload,
     LoggedRequest,
+    PendingUpload,
 )
 
 _UPLOAD_TIMEOUT_SECONDS: Final = 30
@@ -61,6 +65,16 @@ def _shutdown_client() -> httpx.Client:
 
 def _retry_delay(attempts: int) -> float:
     return min(600, 15 << attempts) + random.random() * 5
+
+
+def _new_upload_id(conversation_id: str) -> str:
+    """
+    An id for one part of a session, different for every part.
+
+    It is random rather than taken from the part's start time, because two workers can start their parts of
+    one session at the same moment.
+    """
+    return f"{conversation_id}-{uuid.uuid4().hex[:12]}"
 
 
 def _unhealthy(message: str) -> IntegrationHealthCheckStatus:
@@ -84,6 +98,7 @@ class CorveilLogger(CustomLogger):
         self.shutdown_client: Final = shutdown_client
         self.clock: Final = clock
         self.conversations: dict[str, Conversation] = {}  # mutable-ok: copying up to 5000 entries per request
+        self.pending: dict[str, PendingUpload] = {}  # mutable-ok: uploads in flight or waiting to retry, by upload id
         self.buffered_bytes: int = 0
         self._warned_unnamed: bool = False
         self._warned_full: bool = False
@@ -140,10 +155,13 @@ class CorveilLogger(CustomLogger):
         if request is None or not self._team_included(request):
             return
         previous: Final = self.conversations.get(conversation_id)
-        if previous is None and len(self.conversations) >= MAX_BUFFERED_CONVERSATIONS:
+        if previous is None and self._buffered_conversations() >= MAX_BUFFERED_CONVERSATIONS:
             self._warn_full_once()
             return
-        conversation: Final = conversation_after(previous, request, now)
+        continues: Final = previous is None and any(
+            pending.conversation_id == conversation_id for pending in self.pending.values()
+        )
+        conversation: Final = conversation_after(previous, request, now, continues)
         grown: Final = conversation.size - (previous.size if previous is not None else 0)
         if self.buffered_bytes + grown > self.settings.max_buffered_bytes:
             self._warn_full_once()
@@ -169,11 +187,14 @@ class CorveilLogger(CustomLogger):
         verbose_logger.warning(
             "corveil: buffer is full (%d conversations, %d bytes, limits %d and CORVEIL_MAX_BUFFERED_BYTES=%d), "
             "requests are not recorded until buffered conversations are sent",
-            len(self.conversations),
+            self._buffered_conversations(),
             self.buffered_bytes,
             MAX_BUFFERED_CONVERSATIONS,
             self.settings.max_buffered_bytes,
         )
+
+    def _buffered_conversations(self) -> int:
+        return len(self.conversations) + len(self.pending)
 
     def _team_included(self, request: LoggedRequest) -> bool:
         teams: Final = self.settings.teams
@@ -198,65 +219,74 @@ class CorveilLogger(CustomLogger):
                 verbose_logger.exception("corveil: flushing idle conversations failed")
 
     async def flush_idle(self) -> None:
-        """Upload every conversation that has been quiet for the idle period and is not waiting to retry."""
+        """Retry the uploads that are due, then upload every conversation that has been quiet for the idle period."""
         settings: Final = self.refreshed_settings()
         now: Final = self.clock()
-        cutoff: Final = now - settings.idle_seconds
-        due: Final = tuple(
+        retries: Final = tuple(upload_id for upload_id, pending in self.pending.items() if pending.retry_at <= now)
+        quiet: Final = tuple(
             conversation_id
             for conversation_id, conversation in self.conversations.items()
-            if conversation.last_seen < cutoff and conversation.retry_at <= now
+            if self._is_quiet(conversation, settings)
         )
-        for conversation_id in due:
-            sent = self.conversations[conversation_id]
-            retry = await self._send(conversation_id, sent, settings)
-            self._settle(conversation_id, sent, retry)
+        for upload_id in retries:
+            await self._send(upload_id, settings)
+        for conversation_id in quiet:
+            # The uploads before this one took time, so the conversation may have become active again.
+            if not self._is_quiet(self.conversations[conversation_id], settings):
+                continue
+            new_upload = self._sealed(conversation_id, settings)
+            if new_upload is not None:
+                await self._send(new_upload, settings)
         if self._warned_full and self._has_room(settings):
             self._warned_full = False
 
-    def _settle(self, conversation_id: str, sent: Conversation, retry: Conversation | None) -> None:
-        """
-        Keep or drop a conversation once its upload is answered.
+    def _is_quiet(self, conversation: Conversation, settings: CorveilSettings) -> bool:
+        return conversation.last_seen < self.clock() - settings.idle_seconds
 
-        The conversation stays buffered while it uploads, so a request for the same session that arrives meanwhile
-        joins it instead of starting a conversation of its own. A conversation that grew that way is kept with
-        everything it holds: retried on the schedule of the failed upload, or sent again once it goes quiet.
+    def _sealed(self, conversation_id: str, settings: CorveilSettings) -> str | None:
         """
-        current: Final = self.conversations.get(conversation_id)
-        if current is None:
-            return
-        if current is not sent:
-            if retry is not None:
-                self.conversations[conversation_id] = replace(current, attempts=retry.attempts, retry_at=retry.retry_at)
-            return
-        if retry is not None:
-            self.conversations[conversation_id] = retry
-            return
-        del self.conversations[conversation_id]
-        self.buffered_bytes -= sent.size
+        Close a conversation for upload and return its upload id, or drop it when it is not worth sending.
+
+        What an upload holds is fixed here, along with its id. A request for the same session that arrives while
+        it is sent or waits to retry starts the session's next part. No turn is then lost to a 409, and no
+        request's tokens and cost are sent under two ids.
+        """
+        conversation: Final = self.conversations.pop(conversation_id)
+        if not worth_sending(conversation, settings):
+            self.buffered_bytes -= conversation.size
+            return None
+        upload_id: Final = _new_upload_id(conversation_id)
+        self.pending[upload_id] = PendingUpload(upload_id, conversation_id, conversation)
+        return upload_id
 
     def _has_room(self, settings: CorveilSettings) -> bool:
         return (
-            len(self.conversations) < MAX_BUFFERED_CONVERSATIONS and self.buffered_bytes < settings.max_buffered_bytes
+            self._buffered_conversations() < MAX_BUFFERED_CONVERSATIONS
+            and self.buffered_bytes < settings.max_buffered_bytes
         )
 
-    async def _send(
-        self, conversation_id: str, conversation: Conversation, settings: CorveilSettings
-    ) -> Conversation | None:
-        """Upload one conversation. Returns the conversation to retry later, or ``None`` when it is done."""
-        # Serializing and gzipping a long transcript takes a while, so it runs off the event loop.
-        upload: Final = await asyncio.to_thread(build_upload, conversation_id, conversation, settings)
-        if upload is None:
-            return None
-        attempted: Final = replace(conversation, attempts=conversation.attempts + 1)
-        if settings.dry_run:
-            log_dry_run(conversation_id, attempted, upload)
-            return None
-        if await self._post(conversation_id, upload) or attempted.attempts >= MAX_UPLOAD_ATTEMPTS:
-            return None
-        return replace(attempted, retry_at=self.clock() + _retry_delay(attempted.attempts))
+    async def _send(self, upload_id: str, settings: CorveilSettings) -> None:
+        """Make one attempt at an upload, then forget it when it is done or keep it to retry later."""
+        pending: Final = self.pending[upload_id]
+        attempts: Final = pending.attempts + 1
+        if await self._attempted(pending, settings) or attempts >= MAX_UPLOAD_ATTEMPTS:
+            del self.pending[upload_id]
+            self.buffered_bytes -= pending.conversation.size
+            return
+        self.pending[upload_id] = replace(pending, attempts=attempts, retry_at=self.clock() + _retry_delay(attempts))
 
-    async def _post(self, conversation_id: str, upload: CorveilUpload) -> bool:
+    async def _attempted(self, pending: PendingUpload, settings: CorveilSettings) -> bool:
+        """Try one upload. Returns whether it is done, so it should not be retried."""
+        # Serializing and gzipping a long transcript takes a while, so it runs off the event loop.
+        upload: Final = await asyncio.to_thread(build_upload, pending.upload_id, pending.conversation, settings)
+        if upload is None:
+            return True
+        if settings.dry_run:
+            log_dry_run(pending.upload_id, pending.conversation, upload)
+            return True
+        return await self._post(pending.upload_id, upload)
+
+    async def _post(self, upload_id: str, upload: CorveilUpload) -> bool:
         try:
             response: Final = await self.http_client.post(
                 upload.url,
@@ -266,11 +296,11 @@ class CorveilLogger(CustomLogger):
                 timeout=_UPLOAD_TIMEOUT_SECONDS,
             )
         except httpx.HTTPStatusError as answered:
-            return upload_finished(conversation_id, answered.response.status_code, answered.response.text, upload.turns)
+            return upload_finished(upload_id, answered.response.status_code, answered.response.text, upload.turns)
         except Exception as error:  # noqa: BLE001  # a transport fault or timeout is worth another attempt
-            verbose_logger.warning("corveil: upload of %s failed, %s", conversation_id, error)
+            verbose_logger.warning("corveil: upload of %s failed, %s", upload_id, error)
             return False
-        return upload_finished(conversation_id, response.status_code, response.text, upload.turns)
+        return upload_finished(upload_id, response.status_code, response.text, upload.turns)
 
     async def async_health_check(self) -> IntegrationHealthCheckStatus:
         """Answer the admin ui's test button by asking Corveil whether it accepts the configured key."""
@@ -292,27 +322,29 @@ class CorveilLogger(CustomLogger):
         return _unhealthy(f"Corveil at {settings.url} answered {response.status_code}")
 
     def flush_all_sync(self) -> None:
-        """On shutdown, send what is still buffered instead of dropping it."""
-        if not self.conversations:
+        """On shutdown, send what is still buffered instead of dropping it, retries under the id they already have."""
+        if not self.conversations and not self.pending:
             return
         settings: Final = self.refreshed_settings()
+        for conversation_id in tuple(self.conversations):
+            _ = self._sealed(conversation_id, settings)
         uploads: Final = tuple(
-            (conversation_id, conversation, build_upload(conversation_id, conversation, settings))
-            for conversation_id, conversation in self.conversations.items()
+            (pending, build_upload(pending.upload_id, pending.conversation, settings))
+            for pending in self.pending.values()
         )
-        ready: Final = tuple((cid, conv, upload) for cid, conv, upload in uploads if upload is not None)
+        ready: Final = tuple((pending, upload) for pending, upload in uploads if upload is not None)
         if not ready:
             return
         if settings.dry_run:
-            for conversation_id, conversation, upload in ready:
-                log_dry_run(conversation_id, conversation, upload)
+            for pending, upload in ready:
+                log_dry_run(pending.upload_id, pending.conversation, upload)
             return
         try:
             with self.shutdown_client() as client:
-                for conversation_id, _conversation, upload in ready:
+                for pending, upload in ready:
                     response = client.post(
                         upload.url, params=dict(upload.params), content=upload.body, headers=dict(upload.headers)
                     )
-                    _ = upload_finished(conversation_id, response.status_code, response.text, upload.turns)
+                    _ = upload_finished(pending.upload_id, response.status_code, response.text, upload.turns)
         except Exception as error:  # noqa: BLE001  # the process is exiting, so report and stop
             verbose_logger.warning("corveil: could not send buffered conversations at shutdown, %s", error)

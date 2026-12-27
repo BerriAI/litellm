@@ -1,6 +1,7 @@
 import asyncio
 import gzip
 import json
+import re
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
@@ -48,6 +49,17 @@ NAMED: Final = MappingProxyType({"litellm_session_id": "named-by-the-caller"})
 def _id(session_id: str, metadata: Mapping[str, object] = METADATA) -> str:
     """The id a session sent with ``metadata``'s key is buffered and uploaded under."""
     return owned_conversation_id(session_id, {"metadata": dict(metadata)})
+
+
+def _sent_to(request: httpx.Request) -> str:
+    """The conversation an upload belongs to: its id without the suffix every upload gets of its own."""
+    prefix, suffix = "/api/crow-sessions/litellm-", "/artifacts"
+    path: Final = request.url.path
+    assert path.startswith(prefix)
+    assert path.endswith(suffix)
+    conversation_id, upload_suffix = path[len(prefix) : -len(suffix)].split("-")
+    assert len(upload_suffix) == 12
+    return conversation_id
 
 
 def _settings(**overrides: object) -> CorveilSettings:
@@ -176,7 +188,7 @@ def test_a_quiet_conversation_is_uploaded_once_in_the_transcript_shape_corveil_r
     assert len(corveil.requests) == 1
     request: Final = corveil.requests[0]
     assert request.url.host == "corveil.test"
-    assert request.url.path == f"/api/crow-sessions/litellm-{_id('conv-1')}/artifacts"
+    assert _sent_to(request) == _id("conv-1")
     assert request.headers["Authorization"] == f"Bearer {FAKE_KEY}"
     assert request.headers["Content-Type"] == "application/x-ndjson"
     assert dict(request.url.params) == {
@@ -448,9 +460,7 @@ def test_the_buffer_stops_at_its_byte_limit_and_warns_once_until_uploads_make_ro
     finally:
         verbose_logger.removeHandler(caplog.handler)
 
-    assert [request.url.path for request in corveil.requests] == [
-        f"/api/crow-sessions/litellm-{_id('conv-a')}/artifacts"
-    ]
+    assert [_sent_to(request) for request in corveil.requests] == [_id("conv-a")]
     assert tuple(logger.conversations) == (_id("conv-c"),)
     assert logger.buffered_bytes == logger.conversations[_id("conv-c")].size
     assert _warnings(caplog, "buffer is full") == 2
@@ -520,9 +530,9 @@ def test_only_an_answer_that_could_change_is_retried(status: int, retried: bool)
     asyncio.run(_recorded_then_flushed(logger, clock, "conv-retry"))
 
     assert len(corveil.requests) == 1
-    assert (_id("conv-retry") in logger.conversations) is retried
-    if retried:
-        kept: Final = logger.conversations[_id("conv-retry")]
+    assert logger.conversations == {}
+    assert [pending.conversation_id for pending in logger.pending.values()] == ([_id("conv-retry")] if retried else [])
+    for kept in logger.pending.values():
         assert kept.attempts == 1
         assert kept.retry_at > clock.now
 
@@ -541,7 +551,7 @@ def test_a_failing_conversation_is_given_up_after_five_attempts() -> None:
     asyncio.run(run())
 
     assert len(corveil.requests) == 5
-    assert logger.conversations == {}
+    assert (logger.conversations, logger.pending, logger.buffered_bytes) == ({}, {}, 0)
 
 
 def test_shutdown_sends_what_is_still_buffered() -> None:
@@ -551,9 +561,7 @@ def test_shutdown_sends_what_is_still_buffered() -> None:
     _in_event_loop(lambda: _two_turns(logger, "conv-shutdown"))
     logger.flush_all_sync()
 
-    assert [request.url.path for request in corveil.requests] == [
-        f"/api/crow-sessions/litellm-{_id('conv-shutdown')}/artifacts"
-    ]
+    assert [_sent_to(request) for request in corveil.requests] == [_id("conv-shutdown")]
 
 
 def test_a_dry_run_logs_the_conversation_and_sends_nothing(caplog: pytest.LogCaptureFixture) -> None:
@@ -569,9 +577,10 @@ def test_a_dry_run_logs_the_conversation_and_sends_nothing(caplog: pytest.LogCap
         verbose_logger.removeHandler(caplog.handler)
 
     assert corveil.requests == []
-    assert (
-        f"dry run, would send conversation {_id('conv-dry')} (LiteLLM user dana@example.com): 4 turns, 56 tokens"
-        in caplog.text
+    assert re.search(
+        rf"dry run, would send conversation {_id('conv-dry')}-[0-9a-f]{{12}} "
+        r"\(LiteLLM user dana@example\.com\): 4 turns, 56 tokens",
+        caplog.text,
     )
     assert "cost $0.0024 as LiteLLM reports it" in caplog.text
 
@@ -630,9 +639,7 @@ def test_a_session_id_someone_else_used_first_does_not_send_your_requests_with_t
 
     asyncio.run(run())
 
-    assert [request.url.path for request in corveil.requests] == [
-        f"/api/crow-sessions/litellm-{_id('shared', mallory)}/artifacts"
-    ]
+    assert [_sent_to(request) for request in corveil.requests] == [_id("shared", mallory)]
     assert secret not in gzip.decompress(corveil.requests[0].content).decode()
 
 
@@ -668,7 +675,8 @@ def test_a_transport_failure_is_retried_later() -> None:
 
     asyncio.run(_recorded_then_flushed(logger, clock, "conv-offline"))
 
-    kept: Final = logger.conversations[_id("conv-offline")]
+    (kept,) = logger.pending.values()
+    assert kept.conversation_id == _id("conv-offline")
     assert kept.attempts == 1
     assert kept.retry_at > clock.now
 
@@ -676,26 +684,61 @@ def test_a_transport_failure_is_retried_later() -> None:
 THIRD_QUESTION: Final = "Add that the dashboards move to the new cluster on Monday."
 
 
-class HeldCorveil:
-    """A Corveil that holds every upload open until the test lets it answer, then answers with one status."""
+class StoringCorveil:
+    """
+    A Corveil that keeps the first transcript sent under each id and answers any other under that id with 409.
 
-    def __init__(self, status: int) -> None:
-        self.status = status
-        self.released = asyncio.Event()
-        self.uploads = 0
+    ``losing_answers`` uploads are stored but answered with a timeout, and ``held`` keeps every upload open until the
+    test sets it.
+    """
+
+    def __init__(self, failures: int = 0, losing_answers: int = 0) -> None:
+        self.failures = failures
+        self.losing_answers = losing_answers
+        self.held = asyncio.Event()
+        self.held.set()
+        self.attempts: list[str] = []
+        self.stored: dict[str, list[dict[str, object]]] = {}
+
+    def _answer(self, request: httpx.Request) -> httpx.Response:
+        if self.failures:
+            self.failures -= 1
+            return httpx.Response(503)
+        if request.url.path in self.stored:
+            return httpx.Response(409)
+        self.stored[request.url.path] = [
+            json.loads(line) for line in gzip.decompress(request.content).decode().splitlines()
+        ]
+        if self.losing_answers:
+            self.losing_answers -= 1
+            raise httpx.ReadTimeout("no answer", request=request)
+        return httpx.Response(201)
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
-        self.uploads += 1
-        await self.released.wait()
-        return httpx.Response(self.status, json={"id": "artifact"})
+        self.attempts.append(request.url.path)
+        await self.held.wait()
+        return self._answer(request)
 
-    def logger(self, clock: Clock) -> CorveilLogger:
+    def handle_sync(self, request: httpx.Request) -> httpx.Response:
+        self.attempts.append(request.url.path)
+        return self._answer(request)
+
+    def logger(self, clock: Clock, settings: CorveilSettings | None = None) -> CorveilLogger:
         return CorveilLogger(
-            settings=_settings(),
+            settings=settings or _settings(),
             http_client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=httpx.MockTransport(self.handle))),
-            shutdown_client=lambda: httpx.Client(transport=httpx.MockTransport(lambda _: httpx.Response(self.status))),
+            shutdown_client=lambda: httpx.Client(transport=httpx.MockTransport(self.handle_sync)),
             clock=clock,
         )
+
+    def questions(self) -> list[list[object]]:
+        """The user turns of each stored transcript, in the order they arrived."""
+        return [
+            [line["message"]["content"] for line in lines if line["type"] == "user"] for lines in self.stored.values()
+        ]
+
+    def usage(self, field: str) -> list[object]:
+        return [lines[0][field] for lines in self.stored.values()]
 
 
 def _third_request(replays_history: bool) -> list[dict[str, str]]:
@@ -711,63 +754,183 @@ def _third_request(replays_history: bool) -> list[dict[str, str]]:
     ]
 
 
-async def _a_request_arrives_during_the_upload(
-    logger: CorveilLogger, corveil: HeldCorveil, clock: Clock, conversation_id: str, replays_history: bool
-) -> None:
-    """Flush a quiet conversation, and record one more request for its session while the upload is in flight."""
-    clock.now = SECOND_ANSWERED
-    _two_turns(logger, conversation_id)
-    clock.now = SECOND_ANSWERED + 61
-    flush: Final = asyncio.create_task(logger.flush_idle())
+def _record_third(logger: CorveilLogger, clock: Clock, conversation_id: str, replays_history: bool) -> None:
+    messages: Final = _third_request(replays_history)
+    logger.record(_payload(conversation_id, messages, "answer 3", clock.now, clock.now + 2), NAMED)
+
+
+async def _until_uploading(corveil: StoringCorveil, attempts: int = 1) -> None:
     for _ in range(500):
-        if corveil.uploads:
-            break
+        if len(corveil.attempts) >= attempts:
+            return
         await asyncio.sleep(0.01)
-    assert corveil.uploads == 1
-    third: Final = _payload(conversation_id, _third_request(replays_history), "answer 3", clock.now, clock.now + 2)
-    logger.record(third, NAMED)
-    corveil.released.set()
-    await flush
+    raise AssertionError("no upload started")
+
+
+async def _flush_until_empty(logger: CorveilLogger, clock: Clock) -> None:
+    for _ in range(6):
+        clock.now += 3600
+        await logger.flush_idle()
+    assert (logger.conversations, logger.pending, logger.buffered_bytes) == ({}, {}, 0)
+
+
+def _parts(replays_history: bool) -> list[list[object]]:
+    """The user turns Corveil should hold when a third question came after the first two were sent."""
+    second: Final = [*QUESTIONS, THIRD_QUESTION] if replays_history else [THIRD_QUESTION]
+    return [list(QUESTIONS), second]
+
+
+def test_a_session_resumed_after_its_upload_is_sent_again_under_an_id_of_its_own() -> None:
+    """Corveil keeps one transcript per id, so a second upload under the first one's id would be lost to a 409."""
+    clock: Final = Clock(SECOND_ANSWERED)
+
+    async def run() -> StoringCorveil:
+        corveil: Final = StoringCorveil()
+        logger: Final = corveil.logger(clock)
+        await _recorded_then_flushed(logger, clock, "conv-resumed")
+        assert (logger.conversations, logger.pending) == ({}, {})
+        clock.now += 3600
+        _record_third(logger, clock, "conv-resumed", replays_history=True)
+        await _flush_until_empty(logger, clock)
+        return corveil
+
+    corveil: Final = asyncio.run(run())
+
+    first, second = corveil.attempts
+    assert first != second
+    assert first.rsplit("-", 1)[0] == second.rsplit("-", 1)[0]
+    assert corveil.questions() == _parts(replays_history=True)
+    assert corveil.usage("total_tokens") == [56, 28]
+    assert corveil.usage("requests") == [2, 1]
+    assert corveil.usage("cost") == [0.0024, 0.0012]
+
+
+def test_two_workers_that_start_a_session_at_the_same_moment_send_their_parts_under_different_ids() -> None:
+    corveil: Final = Corveil()
+
+    async def run() -> None:
+        for _worker in range(2):
+            clock = Clock(SECOND_ANSWERED)
+            await _recorded_then_flushed(_logger(corveil, clock), clock, "conv-split")
+
+    asyncio.run(run())
+
+    assert [_sent_to(request) for request in corveil.requests] == [_id("conv-split")] * 2
+    assert len({request.url.path for request in corveil.requests}) == 2
+
+
+@pytest.mark.parametrize("session_id", ["s", "s" * 1_000_000])
+def test_the_uploaded_id_fits_corveils_limit(session_id: str) -> None:
+    corveil: Final = Corveil()
+    clock: Final = Clock(SECOND_ANSWERED)
+
+    asyncio.run(_recorded_then_flushed(_logger(corveil, clock), clock, session_id))
+
+    assert len(corveil.requests[0].url.path.split("/")[3]) <= 200
 
 
 @pytest.mark.parametrize("replays_history", [True, False])
-def test_a_request_that_arrives_during_a_failed_upload_is_retried_with_the_earlier_turns(
-    replays_history: bool,
+@pytest.mark.parametrize(
+    ("failures", "losing_answers"),
+    [(0, 0), (2, 0), (0, 1)],
+    ids=["accepted", "refused twice", "stored but the answer is lost"],
+)
+def test_a_request_that_arrives_during_an_upload_is_neither_lost_nor_counted_twice(
+    replays_history: bool, failures: int, losing_answers: int
 ) -> None:
-    corveil: Final = HeldCorveil(503)
+    """However the upload in flight ends, the earlier turns arrive once and the new request arrives in the next part."""
     clock: Final = Clock(SECOND_ANSWERED)
-    logger: Final = corveil.logger(clock)
 
-    asyncio.run(_a_request_arrives_during_the_upload(logger, corveil, clock, "conv-busy", replays_history))
+    async def run() -> StoringCorveil:
+        corveil: Final = StoringCorveil(failures, losing_answers)
+        logger: Final = corveil.logger(clock)
+        _two_turns(logger, "conv-busy")
+        clock.now += 61
+        corveil.held.clear()
+        flush: Final = asyncio.create_task(logger.flush_idle())
+        await _until_uploading(corveil)
+        _record_third(logger, clock, "conv-busy", replays_history)
+        held: Final = (*logger.conversations.values(), *(pending.conversation for pending in logger.pending.values()))
+        assert logger.buffered_bytes == sum(conversation.size for conversation in held)
+        corveil.held.set()
+        await flush
+        await _flush_until_empty(logger, clock)
+        return corveil
 
-    kept: Final = logger.conversations[_id("conv-busy")]
-    assert [message["content"] for message in kept.messages if message["role"] == "user"] == [
-        *QUESTIONS,
-        THIRD_QUESTION,
-    ]
-    assert kept.calls == 3
-    assert kept.total_tokens == 3 * 28
-    assert kept.attempts == 1
-    assert kept.retry_at > clock.now
-    assert logger.buffered_bytes == kept.size
+    corveil: Final = asyncio.run(run())
+
+    assert sorted(corveil.questions(), key=len) == sorted(_parts(replays_history), key=len)
+    assert sum(corveil.usage("total_tokens")) == 3 * 28
+    assert sum(corveil.usage("requests")) == 3
+    assert len(corveil.attempts) == 2 + failures + losing_answers
+    assert len(set(corveil.attempts)) == 2
 
 
-def test_a_request_that_arrives_during_a_successful_upload_is_sent_with_the_next_upload() -> None:
-    corveil: Final = HeldCorveil(201)
+def test_a_request_that_arrives_while_an_upload_waits_to_retry_leaves_that_upload_as_it_was() -> None:
     clock: Final = Clock(SECOND_ANSWERED)
-    logger: Final = corveil.logger(clock)
 
-    async def run() -> int:
-        await _a_request_arrives_during_the_upload(logger, corveil, clock, "conv-busy", replays_history=True)
-        calls: Final = logger.conversations[_id("conv-busy")].calls
+    async def run() -> StoringCorveil:
+        corveil: Final = StoringCorveil(losing_answers=1)
+        logger: Final = corveil.logger(clock)
+        await _recorded_then_flushed(logger, clock, "conv-waiting")
+        assert [pending.attempts for pending in logger.pending.values()] == [1]
+        _record_third(logger, clock, "conv-waiting", replays_history=False)
+        await _flush_until_empty(logger, clock)
+        return corveil
+
+    corveil: Final = asyncio.run(run())
+
+    first, retry, second = corveil.attempts
+    assert first == retry != second
+    assert corveil.questions() == _parts(replays_history=False)
+    assert corveil.usage("total_tokens") == [56, 28]
+
+
+def test_shutdown_sends_an_unanswered_upload_under_the_id_it_already_has() -> None:
+    clock: Final = Clock(SECOND_ANSWERED)
+
+    async def run() -> tuple[StoringCorveil, CorveilLogger]:
+        corveil: Final = StoringCorveil(losing_answers=1)
+        logger: Final = corveil.logger(clock)
+        await _recorded_then_flushed(logger, clock, "conv-exit")
+        _record_third(logger, clock, "conv-exit", replays_history=False)
+        return corveil, logger
+
+    corveil, logger = asyncio.run(run())
+    logger.flush_all_sync()
+
+    first, retry, second = corveil.attempts
+    assert first == retry != second
+    assert corveil.questions() == _parts(replays_history=False)
+    assert corveil.usage("total_tokens") == [56, 28]
+
+
+def test_a_conversation_that_becomes_active_while_it_waits_its_turn_is_not_sent_yet() -> None:
+    clock: Final = Clock(SECOND_ANSWERED)
+
+    async def run() -> None:
+        corveil: Final = StoringCorveil()
+        logger: Final = corveil.logger(clock)
+        _two_turns(logger, "conv-first")
+        _two_turns(logger, "conv-second")
+        clock.now += 61
+        corveil.held.clear()
+        flush: Final = asyncio.create_task(logger.flush_idle())
+        await _until_uploading(corveil)
+        _record_third(logger, clock, "conv-second", replays_history=True)
+        corveil.held.set()
+        await flush
+
+        assert corveil.questions() == [list(QUESTIONS)]
+        assert tuple(logger.conversations) == (_id("conv-second"),)
+        assert logger.conversations[_id("conv-second")].calls == 3
+
         clock.now += 61
         await logger.flush_idle()
-        return calls
+        assert corveil.questions() == [list(QUESTIONS), [*QUESTIONS, THIRD_QUESTION]]
+        assert corveil.usage("requests") == [2, 3]
 
-    assert asyncio.run(run()) == 3
-    assert corveil.uploads == 2
-    assert logger.conversations == {}
-    assert logger.buffered_bytes == 0
+    asyncio.run(run())
 
 
 def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -787,8 +950,8 @@ def test_a_key_saved_after_the_logger_started_is_used_without_a_restart(monkeypa
 
     asyncio.run(run())
 
-    assert [str(request.url.copy_with(query=None)) for request in corveil.requests] == [
-        f"https://corveil.test/api/crow-sessions/litellm-{_id('conv-late-key')}/artifacts"
+    assert [(request.url.host, _sent_to(request)) for request in corveil.requests] == [
+        ("corveil.test", _id("conv-late-key"))
     ]
     assert corveil.requests[0].headers["Authorization"] == f"Bearer {FAKE_KEY}"
 
