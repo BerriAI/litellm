@@ -3901,9 +3901,8 @@ class RustCore(
             return self._pre_call_facts(step, request, messages, input).answer()
         if step.get("stage") == "routing_plugins":
             return candidate_models(request)
-        if step.get("stage") == "callback_filters":
-            # Only the async candidate lists run the callback filters.
-            return step["candidates"]
+        if step.get("stage") == "tags":
+            return _finished(self._answer_tags(step, request))
         if step.get("stage") == "text_only":
             return self._text_only(step)
         if step.get("stage") == "route_incapable":

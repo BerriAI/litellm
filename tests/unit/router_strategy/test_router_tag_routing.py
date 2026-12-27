@@ -278,6 +278,65 @@ async def test_error_from_tag_routing():
         )
 
 
+def _sync_tag_router(default_tag: str) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "mock_response": mock_response, "tags": [tag]},
+                "model_info": {"id": f"{model_name}-{tag}"},
+            }
+            for model_name, model, mock_response, tag in (
+                ("chat", "gpt-4o", "hi", default_tag),
+                ("chat", "gpt-4o", "hi", "paid"),
+                ("embed", "text-embedding-3-small", [0.1], default_tag),
+                ("embed", "text-embedding-3-small", [0.1], "paid"),
+            )
+        ],
+        enable_tag_filtering=True,
+    )
+
+
+def _sync_routed_id(router: litellm.Router, call: str, metadata: dict[str, list[str]]) -> str:
+    match call:
+        case "completion":
+            return router.completion("chat", [{"role": "user", "content": "hi"}], metadata=metadata)._hidden_params[
+                "model_id"
+            ]
+        case "completion_stream":
+            stream: Final = router.completion("chat", [{"role": "user", "content": "hi"}], metadata=metadata, stream=True)
+            return next(iter(stream))._hidden_params["model_id"]
+        case "text_completion":
+            return router.text_completion("chat", "hi", metadata=metadata)._hidden_params["model_id"]
+        case _:
+            return router.embedding("embed", ["hi"], metadata=metadata)._hidden_params["model_id"]
+
+
+SYNC_CALLS: Final = ("completion", "completion_stream", "text_completion", "embedding")
+
+
+@pytest.mark.parametrize("call", SYNC_CALLS)
+@pytest.mark.parametrize(
+    ("metadata", "expected_tag"),
+    [({"tags": ["paid"]}, "paid"), ({}, "default")],
+)
+def test_sync_calls_route_by_tag(call: str, metadata: dict[str, list[str]], expected_tag: str) -> None:
+    router: Final = _sync_tag_router(default_tag="default")
+    group: Final = "embed" if call == "embedding" else "chat"
+
+    routed: Final = frozenset(_sync_routed_id(router, call, metadata) for _ in range(20))
+
+    assert routed == {f"{group}-{expected_tag}"}
+
+
+@pytest.mark.parametrize("call", SYNC_CALLS)
+def test_sync_calls_refuse_a_tag_no_deployment_serves(call: str) -> None:
+    router: Final = _sync_tag_router(default_tag="free")
+
+    with pytest.raises(Exception, match=RouterErrors.no_deployments_with_tag_routing.value):
+        _sync_routed_id(router, call, {"tags": ["nope"]})
+
+
 def test_tag_routing_with_list_of_tags():
     """
     Test that the router can handle a list of tags with match_any behavior
