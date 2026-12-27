@@ -1824,6 +1824,92 @@ impl SpendLogRepository {
             })
             .await
     }
+    pub async fn latency_per_token(
+        &self,
+        input: LatencyPerTokenParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::latency_per_token(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn slow_model_responses(
+        &self,
+        input: SlowModelResponsesParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::slow_model_responses(db, input).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn request_first_token_time(
+        &self,
+        model_group: Option<&str>,
+        start: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::request_first_token_time(db, model_group, start).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn daily_first_token_time(
+        &self,
+        model_group: Option<&str>,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::daily_first_token_time(db, model_group, start, end).await,
+                )
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(
@@ -2501,4 +2587,23 @@ pub struct RecentIdentitiesParams<'a> {
     pub scan_limit: i64,
     pub take: i64,
     pub skip: i64,
+}
+
+#[derive(Clone, Copy)]
+pub struct LatencyPerTokenParams<'a> {
+    pub model_group: Option<&'a str>,
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub api_key: &'a str,
+    pub customer: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct SlowModelResponsesParams<'a> {
+    pub threshold_seconds: i32,
+    pub model_group: Option<&'a str>,
+    pub start: chrono::DateTime<chrono::Utc>,
+    pub end: chrono::DateTime<chrono::Utc>,
+    pub api_key: &'a str,
+    pub customer: &'a str,
 }

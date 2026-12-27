@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_ProxyModelTable\" AS r\nWHERE CASE WHEN $2::text IS NULL\n           THEN r.model_name ILIKE '%' || $1::text || '%'\n           ELSE r.model_name = $2 END\n  AND ($3::boolean IS NULL OR r.blocked = $3)\n  AND r.model_id <> ALL($4::text[])\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8ec28e92b03921d561e45909e06a4f56f6941440a39a6e10387e2ff8553e8ab8"
+}

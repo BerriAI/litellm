@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        api_base,\n        COUNT(*) AS total_count,\n        SUM(CASE\n            WHEN (\"endTime\" - \"startTime\") >= (INTERVAL '1 SECOND' * CAST($1 AS INTEGER)) THEN 1\n            ELSE 0\n        END) AS slow_count\n    FROM\n        \"LiteLLM_SpendLogs\"\n    WHERE\n        \"model_group\" = $2\n        AND \"cache_hit\" != 'True'\n        AND \"startTime\" >= ($3::timestamptz AT TIME ZONE 'UTC')\n        AND \"startTime\" <= ($4::timestamptz AT TIME ZONE 'UTC')\n        AND (\n            CASE\n                WHEN $5 != 'null' THEN \"api_key\" = $5\n                ELSE TRUE\n            END\n        )\n        AND (\n            CASE\n                WHEN $6 != 'null' THEN \"end_user\" = $6\n                ELSE TRUE\n            END\n        )\n    GROUP BY\n        api_base\n    ORDER BY\n        slow_count DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int4",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "90caf82a06b53883f4b13a31dabb60c24baf61eab6a27364305081c1425c1ef3"
+}

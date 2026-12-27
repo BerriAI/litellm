@@ -385,6 +385,47 @@ pub(super) async fn delete_team_deployments(
     .rows_affected())
 }
 
+pub(super) async fn count_searched_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    search: &str,
+    model_name: Option<&str>,
+    blocked: Option<bool>,
+    router_ids: &[String],
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/count_searched_models.sql",
+        search,
+        model_name,
+        blocked,
+        router_ids
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn searched_models(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SearchedModelsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SearchedModelsParams {
+        search,
+        model_name,
+        blocked,
+        router_ids,
+        take,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/searched_models.sql",
+        search,
+        model_name,
+        blocked,
+        router_ids,
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

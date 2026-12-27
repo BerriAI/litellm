@@ -2069,4 +2069,133 @@ impl RustSpendLogRepository {
             })?,
         )
     }
+    #[pyo3(signature = (window, filters, *, use_writer=false))]
+    fn latency_per_token<'py>(
+        &self,
+        py: Python<'py>,
+        window: (
+            Option<String>,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        filters: (String, String),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (model_group, start, end) = window;
+        let (api_key, customer) = filters;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .latency_per_token(
+                        litellm_repositories::LatencyPerTokenParams {
+                            model_group: model_group.as_deref(),
+                            start,
+                            end,
+                            api_key: &api_key,
+                            customer: &customer,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (threshold_seconds, window, filters, *, use_writer=false))]
+    fn slow_model_responses<'py>(
+        &self,
+        py: Python<'py>,
+        threshold_seconds: i32,
+        window: (
+            Option<String>,
+            chrono::DateTime<chrono::Utc>,
+            chrono::DateTime<chrono::Utc>,
+        ),
+        filters: (String, String),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (model_group, start, end) = window;
+        let (api_key, customer) = filters;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .slow_model_responses(
+                        litellm_repositories::SlowModelResponsesParams {
+                            threshold_seconds,
+                            model_group: model_group.as_deref(),
+                            start,
+                            end,
+                            api_key: &api_key,
+                            customer: &customer,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (model_group, start, *, use_writer=false))]
+    fn request_first_token_time<'py>(
+        &self,
+        py: Python<'py>,
+        model_group: Option<String>,
+        start: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .request_first_token_time(
+                        model_group.as_deref(),
+                        start,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (model_group, start, end, *, use_writer=false))]
+    fn daily_first_token_time<'py>(
+        &self,
+        py: Python<'py>,
+        model_group: Option<String>,
+        start: chrono::DateTime<chrono::Utc>,
+        end: chrono::DateTime<chrono::Utc>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .daily_first_token_time(
+                        model_group.as_deref(),
+                        start,
+                        end,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

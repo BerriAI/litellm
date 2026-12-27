@@ -717,3 +717,47 @@ async def test_alias_queries_deny_missing_identity_and_do_not_leak_session_token
         assert (
             await keys.visible_aliases(UI_SESSION_TOKEN_TEAM_ID, False, "Alice", ["member"], None, "former", 5, 0) == []
         )
+
+
+@pytest.mark.asyncio
+async def test_model_search_filters_before_paging_and_limits_byok_decryption_to_member_teams(writer: str) -> None:
+    from litellm.proxy.proxy_server import ProxyConfig, _byok_row_outside_caller_teams, _fetch_db_models_for_search
+
+    prefix: Final = uuid.uuid4().hex
+    write_rows(
+        """INSERT INTO "LiteLLM_ProxyModelTable" (model_id,model_name,litellm_params,model_info,blocked,created_by,updated_by)
+           SELECT prefix || id, prefix || name, jsonb_build_object('model', 'openai/search-fixture'),
+                  jsonb_build_object('team_id', team), blocked, prefix, prefix
+             FROM (SELECT %s::text AS prefix) AS seed CROSS JOIN (VALUES
+                  ('1','Paused', NULL, true), ('2','Loaded', NULL, false), ('3','Mine', 'member', false),
+                  ('4','Theirs', 'outside', false), ('5','Shared', NULL, false)) AS v(id, name, team, blocked)""",
+        (prefix,),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+
+        async def search(
+            *, blocked: bool | None = None, size: int = 10, name: str | None = None, sort: str | None = None
+        ) -> tuple[list[str], int]:
+            found, count = await _fetch_db_models_for_search(
+                client,
+                ProxyConfig(),
+                prefix.upper(),
+                {prefix + "2"},
+                1,
+                1,
+                size,
+                sort,
+                lambda info: _byok_row_outside_caller_teams(info, {"member"}),
+                model_name=name,
+                blocked=blocked,
+            )
+            return [str(model["model_name"]) for model in found], count
+
+        assert await search(blocked=False, size=2) == ([prefix + "Mine"], 3)
+        assert await search(blocked=False, size=1) == ([], 3)
+        assert await search(blocked=False, size=1, sort="model_name") == ([prefix + "Mine", prefix + "Shared"], 3)
+        assert await search(blocked=True) == ([prefix + "Paused"], 1)
+        assert await search(name=prefix + "Mine") == ([prefix + "Mine"], 1)
+        assert await search(name=prefix + "mine") == ([], 0)
+        assert await search(name=prefix + "Theirs") == ([], 1)

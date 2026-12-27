@@ -576,6 +576,49 @@ impl ProxyModelRepository {
             })
             .await
     }
+    pub async fn count_searched_models(
+        &self,
+        search: &str,
+        model_name: Option<&str>,
+        blocked: Option<bool>,
+        router_ids: &[String],
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_searched_models(db, search, model_name, blocked, router_ids)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn searched_models(
+        &self,
+        input: SearchedModelsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ProxyModelTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::searched_models(db, input).await
+                    })
+            })
+            .await
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -586,4 +629,13 @@ pub struct RoutersClaimingCapabilityParams<'a> {
     pub llm_types: &'a [String],
     pub operator_fields: &'a [String],
     pub default_instructions: &'a str,
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchedModelsParams<'a> {
+    pub search: &'a str,
+    pub model_name: Option<&'a str>,
+    pub blocked: Option<bool>,
+    pub router_ids: &'a [String],
+    pub take: i64,
 }

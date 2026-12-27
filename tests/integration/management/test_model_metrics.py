@@ -1,0 +1,99 @@
+import uuid
+from collections.abc import Iterator
+from typing import Final
+
+import pytest
+from integration._support.client import Gateway, object_value
+from integration._support.database import write_rows
+from pydantic import JsonValue
+
+
+@pytest.fixture(scope="module")
+def metric_group() -> Iterator[str]:
+    group: Final = uuid.uuid4().hex
+    try:
+        write_rows(
+            """INSERT INTO "LiteLLM_SpendLogs"
+                 (request_id, call_type, "startTime", "endTime", "completionStartTime", api_base,
+                  model_group, model, cache_hit, api_key, end_user, completion_tokens)
+               SELECT name || id, 'completion', ts, ts + elapsed * interval '1 second',
+                      ts + first_token * interval '1 second', 'https://metric.invalid/openai/deployments',
+                      name, 'local', hit, actor, customer, tokens
+               FROM (SELECT %s::text AS name) AS seed CROSS JOIN (VALUES
+                 ('1','2025-04-10 09:30'::timestamp,1,0.25,'False','a','u',2),
+                 ('2','2025-04-10 12:05'::timestamp,90,0.75,'False','b','u',5),
+                 ('3','2025-04-11 01:05'::timestamp,30,0.5,'False','a','v',3),
+                 ('4','2025-04-10 07:05'::timestamp,300,0.1,'True','a','u',1),
+                 ('5','2025-04-10 08:00'::timestamp,7200,7200,'False','b','v',0),
+                 ('6','2025-04-12 00:01'::timestamp,10,0.5,'False','a','u',10)
+               ) AS v(id,ts,elapsed,first_token,hit,actor,customer,tokens)""",
+            (group,),
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_ErrorLogs"
+                   (request_id, "startTime", "endTime", model_group, litellm_model_name, exception_type)
+               SELECT name || id, '2025-04-10 10:10'::timestamp, finished, name, 'local', kind
+               FROM (SELECT %s::text AS name) AS seed CROSS JOIN (VALUES
+                   ('a','Timeout','2025-04-10 10:11'::timestamp), ('b','Timeout','2025-04-10 10:12'::timestamp),
+                   ('c','Limited','2025-04-10 10:13'::timestamp), ('d','Outside','2025-04-13'::timestamp)
+               ) AS v(id,kind,finished)""",
+            (group,),
+        )
+        yield group
+    finally:
+        write_rows('DELETE FROM "LiteLLM_ErrorLogs" WHERE model_group = %s', (group,))
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
+
+
+def _metrics(gateway: Gateway, group: str, path: str, **options: str) -> JsonValue:
+    response: Final = gateway.request(
+        "GET",
+        "/model/" + path,
+        params={
+            "_selected_model_group": group,
+            "startTime": "2025-04-10T00:00:00Z",
+            "endTime": "2025-04-12T00:00:00Z",
+            **options,
+        },
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+def test_model_latency_averages_per_request_and_filters_before_aggregation(gateway: Gateway, metric_group: str) -> None:
+    base: Final = "https://metric.invalid"
+    assert _metrics(gateway, metric_group, "metrics") == {
+        "all_api_bases": [base],
+        "data": [{"date": "2025-04-10", base: 9.25}, {"date": "2025-04-11", base: 10.0}],
+    }
+    assert _metrics(gateway, metric_group, "metrics", api_key="a", customer="u") == {
+        "all_api_bases": [base],
+        "data": [{"date": "2025-04-10", base: 0.5}],
+    }
+    assert _metrics(gateway, metric_group, "metrics", customer="other") == {"all_api_bases": [], "data": []}
+    assert _metrics(gateway, metric_group, "metrics/slow_responses") == [
+        {"api_base": base, "total_count": 4, "slow_count": 1}
+    ]
+    assert _metrics(gateway, metric_group, "metrics/slow_responses", api_key="a", customer="v") == [
+        {"api_base": base, "total_count": 1, "slow_count": 0}
+    ]
+
+
+def test_first_token_metrics_use_request_ids_for_one_day_and_daily_means_for_a_range(
+    gateway: Gateway, metric_group: str
+) -> None:
+    base: Final = "https://metric.invalid"
+    assert _metrics(gateway, metric_group, "streaming_metrics", endTime="2025-04-10T00:01:00Z") == {
+        "all_api_bases": [base],
+        "data": [{"date": metric_group + "1", base: 0.25}, {"date": metric_group + "2", base: 0.75}],
+    }
+    assert _metrics(gateway, metric_group, "streaming_metrics") == {
+        "all_api_bases": [base],
+        "data": [{"date": "2025-04-10", base: 0.5}, {"date": "2025-04-11", base: 0.5}],
+    }
+
+
+def test_error_totals_count_types_and_keep_occurrences_within_each_type(gateway: Gateway, metric_group: str) -> None:
+    data: Final = object_value(_metrics(gateway, metric_group, "metrics/exceptions", api_key="b", customer="u"))
+    assert data["data"] == [{"model": "local", "total_exceptions": 2, "Timeout": 2, "Limited": 1}]
+    assert data["exception_types"] in (["Timeout", "Limited"], ["Limited", "Timeout"])

@@ -1210,7 +1210,6 @@ from litellm.proxy.utils import (  # noqa: F401, RUF100  # legacy module exports
     migrate_passwords_to_scrypt_async,
     model_dump_with_preserved_fields,
     prefetch_config_params,
-    query_raw_rows,
     run_off_loop_if_fips,
     update_spend,
 )
@@ -2925,12 +2924,6 @@ class _UserTeamsRow(Protocol):
 
 
 _ProxyModelRow: TypeAlias = "prisma_models.LiteLLM_ProxyModelTable"
-
-
-async def _query_raw_rows(
-    prisma_client: PrismaClient, sql_query: str, *args: object
-) -> Sequence[Mapping[str, object]] | None:
-    return await query_raw_rows(prisma_client.db, sql_query, *args)
 
 
 class _KeysAndGetItem(Protocol):
@@ -16318,7 +16311,6 @@ from litellm.llms.base_llm.base_utils import BaseTokenCounter
 from litellm.llms.mistral.count_tokens.token_counter import MistralTokenCounter
 from litellm.llms.openai.responses.count_tokens.token_counter import OpenAITokenCounter, chat_ends_in_responses
 from litellm.repositories.config_repository import ConfigRepository
-from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from litellm.responses.litellm_completion_transformation.count_request import (
     COUNTED_CHAT_PARAMS,
@@ -19179,20 +19171,6 @@ def _byok_row_outside_caller_teams(model_info_dict: object, allowed_team_ids: Ab
 _SORTED_SEARCH_DB_FETCH_CAP: Final = 500
 
 
-def _insensitive_contains(value: str) -> Mapping[str, object]:
-    """Case-insensitive Prisma substring filter for the model search."""
-    return {"contains": value, "mode": "insensitive"}
-
-
-def _blocked_equals(blocked: bool) -> Mapping[str, object]:
-    return {"blocked": blocked}
-
-
-def _not_in_router_ids(ids: AbstractSet[str]) -> Mapping[str, object]:
-    """Prisma filter excluding models already materialized in the router."""
-    return {"model_id": {"not": {"in": list(ids)}}}
-
-
 async def _fetch_db_models_for_search(
     prisma_client: PrismaClient,
     proxy_config: ProxyConfig,
@@ -19222,32 +19200,15 @@ async def _fetch_db_models_for_search(
     bounded by `search`. The upstream model name is encrypted in the DB,
     so provider/upstream search is limited to router-loaded deployments.
     """
-    model_name_condition: Final[Mapping[str, object]] = (
-        {"model_name": _insensitive_contains(search_lower)} if model_name is None else {"model_name": model_name}
+    take_limit: Final = _SORTED_SEARCH_DB_FETCH_CAP if sort_by else max(0, page * size - router_models_count)
+    repository: Final = database_rows.ProxyModelRowsRepository(prisma_client)
+    router_ids: Final = tuple(db_model_ids_in_router)
+    db_models_total_count: Final = await repository.count_searched_models(search_lower, model_name, blocked, router_ids)
+    db_models_raw: Final[Sequence[_ProxyModelRow]] = (
+        await repository.searched_models(search_lower, model_name, blocked, router_ids, take_limit)
+        if take_limit > 0
+        else ()
     )
-    status_conditions: Final = (_blocked_equals(blocked),) if blocked is not None else ()
-    router_conditions: Final = (_not_in_router_ids(db_model_ids_in_router),) if db_model_ids_in_router else ()
-    match_conditions: Final = (model_name_condition, *status_conditions, *router_conditions)
-    db_where_condition: Final[Mapping[str, object]] = (
-        match_conditions[0] if len(match_conditions) == 1 else {"AND": list(match_conditions)}
-    )
-
-    # Unsorted searches only need enough DB rows to fill the current
-    # page after counting router-side matches. Sorted searches need
-    # ordering across the full match set, so fall back to a hard cap.
-    if sort_by:
-        take_limit = _SORTED_SEARCH_DB_FETCH_CAP
-    else:
-        take_limit = max(0, page * size - router_models_count)
-
-    db_models_total_count: Final = await ModelRepository(prisma_client).table.count(where=db_where_condition)
-
-    db_models_raw: Sequence[_ProxyModelRow] = []
-    if take_limit > 0:
-        db_models_raw = await ModelRepository(prisma_client).table.find_many(
-            where=db_where_condition,
-            take=take_limit,
-        )
 
     # Scope BYOK rows to the caller's allowed teams so non-admin callers
     # can't enumerate other teams' BYOK metadata via `?search=...`.
@@ -20252,108 +20213,64 @@ async def model_streaming_metrics(
     endTime = endTime or datetime.now()
 
     is_same_day: Final = startTime.date() == endTime.date()
-    if is_same_day:
-        sql_query = """
-            SELECT
-                api_base,
-                model_group,
-                model,
-                "startTime",
-                request_id,
-                EXTRACT(epoch FROM ("completionStartTime" - "startTime")) AS time_to_first_token
-            FROM
-                "LiteLLM_SpendLogs"
-            WHERE
-                "model_group" = $1 AND "cache_hit" != 'True'
-                AND "completionStartTime" IS NOT NULL
-                AND "completionStartTime" != "endTime"
-                AND DATE("startTime") = DATE($2::timestamp)
-            GROUP BY
-                api_base,
-                model_group,
-                model,
-                request_id
-            ORDER BY
-                time_to_first_token DESC;
-        """
-    else:
-        sql_query = """
-            SELECT
-                api_base,
-                model_group,
-                model,
-                DATE_TRUNC('day', "startTime")::DATE AS day,
-                AVG(EXTRACT(epoch FROM ("completionStartTime" - "startTime"))) AS time_to_first_token
-            FROM
-                "LiteLLM_SpendLogs"
-            WHERE
-                "startTime" BETWEEN $2::timestamp AND $3::timestamp
-                AND "model_group" = $1 AND "cache_hit" != 'True'
-                AND "completionStartTime" IS NOT NULL
-                AND "completionStartTime" != "endTime"
-            GROUP BY
-                api_base,
-                model_group,
-                model,
-                day
-            ORDER BY
-                time_to_first_token DESC;
-        """
-
+    metrics: Final = database_rows.SpendLogRowsRepository(prisma_client)
+    db_response: Final = (
+        await metrics.request_first_token_time(_selected_model_group, startTime)
+        if is_same_day
+        else await metrics.daily_first_token_time(_selected_model_group, startTime, endTime)
+    )
     _all_api_bases: Final = set()
-    db_response: Final = await _query_raw_rows(prisma_client, sql_query, _selected_model_group, startTime, endTime)
     _daily_entries: dict = {}  # {"Jun 23": {"model1": 0.002, "model2": 0.003}}
-    if db_response is not None:
-        for model_data in db_response:
-            _api_base = model_data["api_base"]
-            _model = model_data["model"]
+    for model_data in db_response:
+        _api_base = model_data["api_base"]
+        _model = model_data["model"]
+        time_to_first_token = model_data["time_to_first_token"]
+        unique_key = ""
+        if is_same_day:
+            _request_id = model_data["request_id"]
+            unique_key = _request_id
+            if _request_id not in _daily_entries:
+                _daily_entries[_request_id] = {}
+        else:
+            _day = model_data["day"]
+            unique_key = _day
             time_to_first_token = model_data["time_to_first_token"]
-            unique_key = ""
-            if is_same_day:
-                _request_id = model_data["request_id"]
-                unique_key = _request_id
-                if _request_id not in _daily_entries:
-                    _daily_entries[_request_id] = {}
-            else:
-                _day = model_data["day"]
-                unique_key = _day
-                time_to_first_token = model_data["time_to_first_token"]
-                if _day not in _daily_entries:
-                    _daily_entries[_day] = {}
-            _combined_model_name = str(_model)
-            if json_contains(_api_base, "https://"):
-                _combined_model_name = str(_api_base)
-            if "/openai/" in _combined_model_name:
-                _combined_model_name = _combined_model_name.split("/openai/")[0]
+            if _day not in _daily_entries:
+                _daily_entries[_day] = {}
+        _combined_model_name = str(_model)
+        if json_contains(_api_base, "https://"):
+            _combined_model_name = str(_api_base)
+        if "/openai/" in _combined_model_name:
+            _combined_model_name = _combined_model_name.split("/openai/")[0]
 
-            _all_api_bases.add(_combined_model_name)
+        _all_api_bases.add(_combined_model_name)
 
-            _daily_entries[unique_key][_combined_model_name] = time_to_first_token
+        _daily_entries[unique_key][_combined_model_name] = time_to_first_token
 
-        """
-        each entry needs to be like this:
-        {
-            date: 'Jun 23',
-            'gpt-4-https://api.openai.com/v1/': 0.002,
-            'gpt-43-https://api.openai.com-12/v1/': 0.002,
-        }
-        """
-        # convert daily entries to list of dicts
+    """
+    each entry needs to be like this:
+    {
+        date: 'Jun 23',
+        'gpt-4-https://api.openai.com/v1/': 0.002,
+        'gpt-43-https://api.openai.com-12/v1/': 0.002,
+    }
+    """
+    # convert daily entries to list of dicts
 
-        response: Final[list[dict]] = []
+    response: Final[list[dict]] = []
 
-        # sort daily entries by date
-        _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
-        for day in _daily_entries:
-            entry = {"date": str(day)}
-            for model_key, latency in _daily_entries[day].items():
-                entry[model_key] = latency
-            response.append(entry)
+    # sort daily entries by date
+    _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
+    for day in _daily_entries:
+        entry = {"date": str(day)}
+        for model_key, latency in _daily_entries[day].items():
+            entry[model_key] = latency
+        response.append(entry)
 
-        return {
-            "data": response,
-            "all_api_bases": list(_all_api_bases),
-        }
+    return {
+        "data": response,
+        "all_api_bases": list(_all_api_bases),
+    }
 
 
 @router.get(
@@ -20389,87 +20306,52 @@ async def model_metrics(
     if customer is None or customer == "undefined":
         customer = "null"
 
-    sql_query: Final = """
-        SELECT
-            api_base,
-            model_group,
-            model,
-            DATE_TRUNC('day', "startTime")::DATE AS day,
-            AVG(EXTRACT(epoch FROM ("endTime" - "startTime")) / NULLIF("completion_tokens", 0)) AS avg_latency_per_token
-        FROM
-            "LiteLLM_SpendLogs"
-        WHERE
-            "startTime" >= $2::timestamp AND "startTime" <= $3::timestamp
-            AND "model_group" = $1 AND "cache_hit" != 'True'
-            AND (
-                CASE
-                    WHEN $4 != 'null' THEN "api_key" = $4
-                    ELSE TRUE
-                END
-            )
-            AND (
-                CASE
-                    WHEN $5 != 'null' THEN "end_user" = $5
-                    ELSE TRUE
-                END
-            )
-        GROUP BY
-            api_base,
-            model_group,
-            model,
-            day
-        HAVING
-            SUM(completion_tokens) > 0
-        ORDER BY
-            avg_latency_per_token DESC;
-    """
     _all_api_bases: Final = set()
-    db_response: Final = await _query_raw_rows(
-        prisma_client, sql_query, _selected_model_group, startTime, endTime, api_key, customer
+    db_response: Final = await database_rows.SpendLogRowsRepository(prisma_client).latency_per_token(
+        _selected_model_group, startTime, endTime, api_key, customer
     )
     _daily_entries: dict = {}  # {"Jun 23": {"model1": 0.002, "model2": 0.003}}
 
-    if db_response is not None:
-        for model_data in db_response:
-            _api_base = model_data["api_base"]
-            _model = model_data["model"]
-            _day = model_data["day"]
-            _avg_latency_per_token = model_data["avg_latency_per_token"]
-            if _day not in _daily_entries:
-                _daily_entries[_day] = {}
-            _combined_model_name = str(_model)
-            if _api_base is not None and json_contains(_api_base, "https://"):
-                _combined_model_name = str(_api_base)
-            if _combined_model_name is not None and "/openai/" in _combined_model_name:
-                _combined_model_name = _combined_model_name.split("/openai/")[0]
+    for model_data in db_response:
+        _api_base = model_data["api_base"]
+        _model = model_data["model"]
+        _day = model_data["day"]
+        _avg_latency_per_token = model_data["avg_latency_per_token"]
+        if _day not in _daily_entries:
+            _daily_entries[_day] = {}
+        _combined_model_name = str(_model)
+        if _api_base is not None and json_contains(_api_base, "https://"):
+            _combined_model_name = str(_api_base)
+        if _combined_model_name is not None and "/openai/" in _combined_model_name:
+            _combined_model_name = _combined_model_name.split("/openai/")[0]
 
-            _all_api_bases.add(_combined_model_name)
-            _daily_entries[_day][_combined_model_name] = _avg_latency_per_token
+        _all_api_bases.add(_combined_model_name)
+        _daily_entries[_day][_combined_model_name] = _avg_latency_per_token
 
-        """
-        each entry needs to be like this:
-        {
-            date: 'Jun 23',
-            'gpt-4-https://api.openai.com/v1/': 0.002,
-            'gpt-43-https://api.openai.com-12/v1/': 0.002,
-        }
-        """
-        # convert daily entries to list of dicts
+    """
+    each entry needs to be like this:
+    {
+        date: 'Jun 23',
+        'gpt-4-https://api.openai.com/v1/': 0.002,
+        'gpt-43-https://api.openai.com-12/v1/': 0.002,
+    }
+    """
+    # convert daily entries to list of dicts
 
-        response: Final[list[dict]] = []
+    response: Final[list[dict]] = []
 
-        # sort daily entries by date
-        _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
-        for day in _daily_entries:
-            entry = {"date": str(day)}
-            for model_key, latency in _daily_entries[day].items():
-                entry[model_key] = latency
-            response.append(entry)
+    # sort daily entries by date
+    _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
+    for day in _daily_entries:
+        entry = {"date": str(day)}
+        for model_key, latency in _daily_entries[day].items():
+            entry[model_key] = latency
+        response.append(entry)
 
-        return {
-            "data": response,
-            "all_api_bases": list(_all_api_bases),
-        }
+    return {
+        "data": response,
+        "all_api_bases": list(_all_api_bases),
+    }
 
 
 @router.get(
@@ -20510,52 +20392,9 @@ async def model_metrics_slow_responses(
     )
     alerting_threshold = int(alerting_threshold)
 
-    sql_query: Final = """
-SELECT
-    api_base,
-    COUNT(*) AS total_count,
-    SUM(CASE
-        WHEN ("endTime" - "startTime") >= (INTERVAL '1 SECOND' * CAST($1 AS INTEGER)) THEN 1
-        ELSE 0
-    END) AS slow_count
-FROM
-    "LiteLLM_SpendLogs"
-WHERE
-    "model_group" = $2
-    AND "cache_hit" != 'True'
-    AND "startTime" >= $3::timestamp
-    AND "startTime" <= $4::timestamp
-    AND (
-        CASE
-            WHEN $5 != 'null' THEN "api_key" = $5
-            ELSE TRUE
-        END
+    db_response: Final = await database_rows.SpendLogRowsRepository(prisma_client).slow_model_responses(
+        alerting_threshold, _selected_model_group, startTime, endTime, api_key, customer
     )
-    AND (
-        CASE
-            WHEN $6 != 'null' THEN "end_user" = $6
-            ELSE TRUE
-        END
-    )
-GROUP BY
-    api_base
-ORDER BY
-    slow_count DESC;
-    """
-
-    db_response: Final[Sequence[Mapping[str, object]] | None] = await _query_raw_rows(
-        prisma_client,
-        sql_query,
-        alerting_threshold,
-        _selected_model_group,
-        startTime,
-        endTime,
-        api_key,
-        customer,
-    )
-
-    if db_response is None:
-        return None
     return [{**row, "api_base": _without_openai_path(row.get("api_base") or "")} for row in db_response]
 
 
@@ -20587,35 +20426,8 @@ async def model_metrics_exceptions(
     startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
     endTime = endTime or datetime.now()
 
-    if api_key is None or api_key == "undefined":
-        api_key = "null"
-
-    """
-    """
-    sql_query: Final = """
-        WITH cte AS (
-            SELECT
-                CASE WHEN api_base = '' THEN litellm_model_name ELSE CONCAT(litellm_model_name, '-', api_base) END AS combined_model_api_base,
-                exception_type,
-                COUNT(*) AS num_rate_limit_exceptions
-            FROM "LiteLLM_ErrorLogs"
-            WHERE
-                "startTime" >= $1::timestamp
-                AND "endTime" <= $2::timestamp
-                AND model_group = $3
-            GROUP BY combined_model_api_base, exception_type
-        )
-        SELECT
-            combined_model_api_base,
-            COUNT(*) AS total_exceptions,
-            json_object_agg(exception_type, num_rate_limit_exceptions) AS exception_counts
-        FROM cte
-        GROUP BY combined_model_api_base
-        ORDER BY total_exceptions DESC
-        LIMIT 200;
-    """
-    db_response: Final = await _query_raw_rows(
-        prisma_client, sql_query, startTime, endTime, _selected_model_group, api_key
+    db_response: Final = await database_rows.ErrorLogsRowsRepository(prisma_client).model_exception_counts(
+        startTime, endTime, _selected_model_group
     )
     response: Final[list[dict]] = []
     exception_types: Final = set()
@@ -20630,20 +20442,19 @@ async def model_metrics_exceptions(
     }
     """
 
-    if db_response is not None:
-        # loop through all models
-        for model_data in db_response:
-            model = model_data.get("combined_model_api_base", "")
-            total_exceptions = model_data.get("total_exceptions", 0)
-            exception_counts = model_data.get("exception_counts", {})
-            curr_row = {
-                "model": model,
-                "total_exceptions": total_exceptions,
-                **dict(_dict_update_source(exception_counts)),
-            }
-            response.append(curr_row)
-            for k, v in require_attributes(exception_counts, _SupportsItems, "items").items():
-                exception_types.add(k)
+    # loop through all models
+    for model_data in db_response:
+        model = model_data.get("combined_model_api_base", "")
+        total_exceptions = model_data.get("total_exceptions", 0)
+        exception_counts = model_data.get("exception_counts", {})
+        curr_row = {
+            "model": model,
+            "total_exceptions": total_exceptions,
+            **dict(_dict_update_source(exception_counts)),
+        }
+        response.append(curr_row)
+        for k, v in require_attributes(exception_counts, _SupportsItems, "items").items():
+            exception_types.add(k)
 
     return {"data": response, "exception_types": list(exception_types)}
 

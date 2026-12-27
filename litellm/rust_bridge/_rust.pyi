@@ -4471,6 +4471,9 @@ class RustErrorLogsRepository:
     def deployment_exceptions(
         self, start: datetime, end: datetime, model_group: str, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
+    def model_exception_counts(
+        self, start: datetime, end: datetime, model_group: str | None, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
 
 @final
 class RustManagedVectorStoreRepository:
@@ -5028,6 +5031,23 @@ class RustProxyModelRepository:
     def team_deployments(self, prefix: str, *, use_writer: bool = False) -> Future[list[str]]: ...
     def strategy_router_identities(self, model_name: str | None, model_id: str) -> Future[list[str]]: ...
     def delete_team_deployments(self, model_ids: list[str]) -> Future[int]: ...
+    def count_searched_models(
+        self,
+        search: str,
+        model_name: str | None,
+        blocked: bool | None,
+        router_ids: list[str],
+        *,
+        use_writer: bool = False,
+    ) -> Future[int]: ...
+    def searched_models(
+        self,
+        filters: tuple[str, str | None, bool | None],
+        router_ids: list[str],
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
 
 @final
 class RustSpendLogRepository:
@@ -5282,6 +5302,23 @@ class RustSpendLogRepository:
         page: tuple[int, int, int],
         *,
         use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def latency_per_token(
+        self, window: tuple[str | None, datetime, datetime], filters: tuple[str, str], *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def slow_model_responses(
+        self,
+        threshold_seconds: int,
+        window: tuple[str | None, datetime, datetime],
+        filters: tuple[str, str],
+        *,
+        use_writer: bool = False,
+    ) -> Future[list[str]]: ...
+    def request_first_token_time(
+        self, model_group: str | None, start: datetime, *, use_writer: bool = False
+    ) -> Future[list[str]]: ...
+    def daily_first_token_time(
+        self, model_group: str | None, start: datetime, end: datetime, *, use_writer: bool = False
     ) -> Future[list[str]]: ...
 
 @final

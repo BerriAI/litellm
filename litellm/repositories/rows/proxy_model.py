@@ -194,3 +194,33 @@ class ProxyModelRowsRepository:
 
     async def delete_team_deployments(self, model_ids: Sequence[str]) -> int:
         return await self._repository.delete_team_deployments(list(model_ids))
+
+    async def count_searched_models(
+        self,
+        search: str,
+        model_name: str | None,
+        blocked: bool | None,
+        router_ids: Sequence[str],
+        *,
+        use_writer: bool = False,
+    ) -> int:
+        return await self._repository.count_searched_models(
+            search, model_name, blocked, list(router_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def searched_models(
+        self,
+        search: str,
+        model_name: str | None,
+        blocked: bool | None,
+        router_ids: Sequence[str],
+        take: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_ProxyModelTable]":
+        from prisma.models import LiteLLM_ProxyModelTable
+
+        stored: Final = await self._repository.searched_models(
+            (search, model_name, blocked), list(router_ids), take, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_ProxyModelTable.model_validate_json(row) for row in stored]

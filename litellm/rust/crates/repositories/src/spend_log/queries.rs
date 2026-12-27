@@ -1318,6 +1318,84 @@ pub(super) async fn recent_identities(
     .await?)
 }
 
+pub(super) async fn latency_per_token(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::LatencyPerTokenParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::LatencyPerTokenParams {
+        model_group,
+        start,
+        end,
+        api_key,
+        customer,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/latency_per_token.sql",
+        model_group,
+        start,
+        end,
+        api_key,
+        customer
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn slow_model_responses(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SlowModelResponsesParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SlowModelResponsesParams {
+        threshold_seconds,
+        model_group,
+        start,
+        end,
+        api_key,
+        customer,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/slow_model_responses.sql",
+        threshold_seconds,
+        model_group,
+        start,
+        end,
+        api_key,
+        customer
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn request_first_token_time(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_group: Option<&str>,
+    start: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/request_first_token_time.sql",
+        model_group,
+        start
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn daily_first_token_time(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_group: Option<&str>,
+    start: chrono::DateTime<chrono::Utc>,
+    end: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/daily_first_token_time.sql",
+        model_group,
+        start,
+        end
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

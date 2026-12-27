@@ -27,13 +27,15 @@ from fastapi.testclient import TestClient
 
 import litellm
 from litellm.caching.llm_caching_handler import LLMClientCache
+from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 from litellm.llms.bedrock.common_utils import bedrock_chat_uses_native_structured_output
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LiteLLM_ProxyModelTable, LitellmUserRoles, UserAPIKeyAuth
-from litellm.litellm_core_utils.model_cost_table import changed_in_place, publish
 
 from .conftest import normalize, route_entry_points_to_stubs  # type: ignore[import-not-found]
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 @pytest.mark.parametrize(
@@ -313,39 +315,57 @@ def test_deleted_model_params_stay_absent_after_reload_and_another_save(
     from litellm.types.router import Deployment, LiteLLM_Params, ModelInfo, updateDeployment, updateLiteLLMParams
 
     configured: Final = {
-        "model": "openai/test-model", "api_key": "synthetic-runtime-secret",
-        "use_litellm_proxy": True, "use_in_pass_through": True, "use_chat_completions_api": False,
-        "litellm_image_enabled": True, "timeout": 30, "input_cost_per_token": 0.003,
-        "team_id": "param-only-team", "temperature": 0, "metadata": {},
+        "model": "openai/test-model",
+        "api_key": "synthetic-runtime-secret",
+        "use_litellm_proxy": True,
+        "use_in_pass_through": True,
+        "use_chat_completions_api": False,
+        "litellm_image_enabled": True,
+        "timeout": 30,
+        "input_cost_per_token": 0.003,
+        "team_id": "param-only-team",
+        "temperature": 0,
+        "metadata": {},
     }
     original: Final = Deployment(
-        model_name="editor-model", litellm_params=LiteLLM_Params.model_validate(configured),
+        model_name="editor-model",
+        litellm_params=LiteLLM_Params.model_validate(configured),
         model_info=ModelInfo(id="editor-model", team_id="owner-team", access_groups=["retained-group"]),
     )
     removals: Final = ("litellm_image_enabled", "use_litellm_proxy", "input_cost_per_token", "team_id")
     deleted: Final = update_db_model(
         db_model=original,
         updated_patch=PatchModelRequest(
-            litellm_params=updateLiteLLMParams(max_retries=0), litellm_params_to_remove=removals,
+            litellm_params=updateLiteLLMParams(max_retries=0),
+            litellm_params_to_remove=removals,
             model_info=ModelInfo(id="editor-model", input_cost_per_token=0.003),
         ),
     )
     saved_params: Final = json.loads(deleted["litellm_params"])
     saved_info: Final = json.loads(deleted["model_info"])
-    assert saved_params == {**{key: value for key, value in configured.items() if key not in removals}, "max_retries": 0}
+    assert saved_params == {
+        **{key: value for key, value in configured.items() if key not in removals},
+        "max_retries": 0,
+    }
     assert "input_cost_per_token" not in saved_info
     assert saved_info["team_id"] == "owner-team"
     assert saved_info["access_groups"] == ["retained-group"]
     reloaded: Final = Deployment.model_validate(
         {"model_name": original.model_name, "litellm_params": saved_params, "model_info": saved_info}
     )
-    router: Final = litellm.Router(model_list=[{
-        "model_name": "editor-model", "litellm_params": saved_params,
-        "model_info": {"id": "editor-model", "db_model": True},
-    }])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "editor-model",
+                "litellm_params": saved_params,
+                "model_info": {"id": "editor-model", "db_model": True},
+            }
+        ]
+    )
     stored_params: Final = {**saved_params, "api_key": "synthetic-stored-secret"}
     mock_prisma.db.litellm_proxymodeltable.find_unique.return_value = LiteLLM_ProxyModelTable(
-        model_id="editor-model", model_name="editor-model",
+        model_id="editor-model",
+        model_name="editor-model",
         litellm_params=json.dumps(stored_params) if encoded else stored_params,
         model_info={"id": "editor-model"},
     )
@@ -766,7 +786,9 @@ async def test_v1_model_info_star_wildcard_filter_keeps_provider_expansion(monke
         allowed_model_names=allowed_model_names,
     )
 
-    assert [(model["model_name"], model["litellm_params"]["model"]) for model in result] == [("gpt-4o", "openai/gpt-4o")]
+    assert [(model["model_name"], model["litellm_params"]["model"]) for model in result] == [
+        ("gpt-4o", "openai/gpt-4o")
+    ]
     assert router.registry().names("gpt-4o", kind="wildcard") == frozenset({"openai/gpt-4o"})
 
 
@@ -1619,9 +1641,7 @@ def test_saving_a_replayed_model_info_wildcard_row_stores_none_of_its_shown_meta
         rows: Final = _expanded_wildcard_rows(client)
 
     assert sorted(rows) == ["gpt-5.6-acme", "my-fw/acme-max", "my-fw/acme-mini", "my-fw/acme-pro"]
-    sources: Final = {
-        deployment["model_info"]["id"]: deployment for deployment in router.get_model_list() or []
-    }
+    sources: Final = {deployment["model_info"]["id"]: deployment for deployment in router.get_model_list() or []}
     stored: Final = {
         name: json.loads(
             update_db_model(
@@ -2556,47 +2576,6 @@ def test_v2_model_info_search_and_blocked_filter_combine(client, auth_as, routin
     payload = response.json()
     assert _model_names(payload) == ["paused-model"]
     assert payload["total_count"] == 1
-
-
-def test_fetch_db_models_for_search_pushes_blocked_into_the_where(monkeypatch):
-    """The bounded DB fetch must filter by routing status itself, or rows of
-    the other status consume the page budget before status filtering runs."""
-    captured: dict = {}
-
-    class FakeTable:
-        async def count(self, where=None):
-            captured["count_where"] = where
-            return 0
-
-        async def find_many(self, where=None, take=None):
-            captured["find_where"] = where
-            return []
-
-    class FakeRepository:
-        def __init__(self, client):
-            self.table = FakeTable()
-
-    monkeypatch.setattr(proxy_server, "ModelRepository", FakeRepository)
-
-    async def run():
-        await proxy_server._fetch_db_models_for_search(
-            prisma_client=MagicMock(),
-            proxy_config=MagicMock(),
-            search_lower="openai",
-            db_model_ids_in_router=set(),
-            router_models_count=0,
-            page=1,
-            size=50,
-            sort_by=None,
-            is_byok_outside_caller_teams=lambda info: False,
-            blocked=True,
-        )
-
-    asyncio.run(run())
-
-    where = captured["count_where"]
-    assert {"blocked": True} in where["AND"]
-    assert {"blocked": False} not in where["AND"]
 
 
 def test_v2_model_info_search_matches_litellm_model_name(client, auth_as, monkeypatch):

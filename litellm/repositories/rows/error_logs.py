@@ -31,3 +31,14 @@ class ErrorLogsRowsRepository:
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.raw_rows(stored)
+
+    async def model_exception_counts(
+        self, start: datetime, end: datetime, model_group: str | None, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.model_exception_counts(
+            rust_database.utc(start),
+            rust_database.utc(end),
+            model_group,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)

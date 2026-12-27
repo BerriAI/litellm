@@ -566,4 +566,66 @@ impl RustProxyModelRepository {
             })?,
         )
     }
+    #[pyo3(signature = (search, model_name, blocked, router_ids, *, use_writer=false))]
+    fn count_searched_models<'py>(
+        &self,
+        py: Python<'py>,
+        search: String,
+        model_name: Option<String>,
+        blocked: Option<bool>,
+        router_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_searched_models(
+                        &search,
+                        model_name.as_deref(),
+                        blocked,
+                        &router_ids,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (filters, router_ids, take, *, use_writer=false))]
+    fn searched_models<'py>(
+        &self,
+        py: Python<'py>,
+        filters: (String, Option<String>, Option<bool>),
+        router_ids: Vec<String>,
+        take: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let (search, model_name, blocked) = filters;
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .searched_models(
+                        litellm_repositories::SearchedModelsParams {
+                            search: &search,
+                            model_name: model_name.as_deref(),
+                            blocked,
+                            router_ids: &router_ids,
+                            take,
+                        },
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

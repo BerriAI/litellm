@@ -104,7 +104,6 @@ async def test_deletes_across_chunks_keep_all_unlisted_rows(writer: str) -> None
         ]
 
 
-@pytest.mark.covers("other.database.chunked_in.update_many_in_updates_every_row_in_a_transaction")
 async def test_late_failure_rolls_back_earlier_budget_chunks(writer: str) -> None:
     _seed_budgets(writer)
     async with connected_proxy_database(writer, writer_connections=1) as client:
