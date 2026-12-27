@@ -399,7 +399,7 @@ def test_azure_image_rejection_with_another_code_stays_a_bad_request(provider_up
         ),
         pytest.param(_azure_image_generation, 401, litellm.AuthenticationError, id="image_401"),
         pytest.param(_azure_image_generation, 429, litellm.RateLimitError, id="image_429"),
-        pytest.param(_azure_image_generation, 500, litellm.APIError, id="image_500"),
+        pytest.param(_azure_image_generation, 500, litellm.InternalServerError, id="image_500"),
     ],
 )
 def test_azure_moderation_blocked_outside_a_400_image_call_keeps_its_mapping(
