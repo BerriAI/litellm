@@ -91,8 +91,9 @@ from litellm.proxy.spend_tracking.spend_tracking_utils import (
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token_if_needed, query_raw_within_statement_timeout
 from litellm.redis.stores.spend_counters import SPEND_COUNTERS_TARGET, key_counter, team_counter
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.organization_membership import OrganizationMembershipRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.repositories.spend_logs_repository import SpendLogsRepository
-from litellm.repositories.table_repositories import OrganizationMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.types.proxy.spend_capture_rate import (
     CaptureRateReport,
@@ -359,9 +360,7 @@ async def _org_admin_organization_ids(
         return None
     if user_api_key_dict.user_id is None:
         return ()
-    memberships: Final = await OrganizationMembershipRepository(prisma_client).table.find_many(
-        where={"user_id": user_api_key_dict.user_id}
-    )
+    memberships: Final = await OrganizationMembershipRowsRepository().records_by_user_id(user_api_key_dict.user_id)
     return tuple(
         membership.organization_id
         for membership in memberships
@@ -511,7 +510,7 @@ async def _count_spend_logs(prisma_client: PrismaClient, where: Mapping[str, obj
 
 async def _find_team_row(prisma_client: PrismaClient, team_id: str) -> _SupportsModelDump | None:
     """Read a single team row as a Prisma model instance."""
-    return await _team_table(prisma_client).find_unique(where={"team_id": team_id})
+    return await TeamRowsRepository().record_by_team_id(team_id)
 
 
 @router.get(

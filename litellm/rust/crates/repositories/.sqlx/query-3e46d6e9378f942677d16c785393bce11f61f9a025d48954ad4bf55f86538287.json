@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'access_model_names', COALESCE(to_jsonb(r.\"access_model_names\"), '[]'::jsonb),\n    'access_mcp_server_ids', COALESCE(to_jsonb(r.\"access_mcp_server_ids\"), '[]'::jsonb),\n    'mcp_tool_permissions', r.\"mcp_tool_permissions\"::text,\n    'access_agent_ids', COALESCE(to_jsonb(r.\"access_agent_ids\"), '[]'::jsonb),\n    'access_skill_names', COALESCE(to_jsonb(r.\"access_skill_names\"), '[]'::jsonb),\n    'access_vector_store_ids', COALESCE(to_jsonb(r.\"access_vector_store_ids\"), '[]'::jsonb),\n    'assigned_team_ids', COALESCE(to_jsonb(r.\"assigned_team_ids\"), '[]'::jsonb),\n    'assigned_key_ids', COALESCE(to_jsonb(r.\"assigned_key_ids\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AccessGroupTable\" AS r\nWHERE r.\"access_group_id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3e46d6e9378f942677d16c785393bce11f61f9a025d48954ad4bf55f86538287"
+}

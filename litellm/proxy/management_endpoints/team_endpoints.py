@@ -271,6 +271,14 @@ from litellm.repositories.chunked_in import delete_many_in, find_many_in, update
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, TableActions, TransactionDatabase
+from litellm.repositories.rows.access_group import AccessGroupRowsRepository
+from litellm.repositories.rows.budget import BudgetRowsRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.organization import OrganizationRowsRepository
+from litellm.repositories.rows.organization_membership import OrganizationMembershipRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.team_membership import TeamMembershipRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import (
     DeletedTeamRepository,
     ModelTableRepository,
@@ -1030,14 +1038,13 @@ class TeamMemberBudgetHandler:
     ) -> tuple["prisma_models.LiteLLM_BudgetTable | None", tuple[str, ...]]:
         """The team default's reset window, and the budgets of members who take their cap from it and reset on a copy."""
         team_default: Final = (
-            await _budget_db(prisma_client).find_unique(where={"budget_id": team_member_budget_id})
+            await BudgetRowsRepository().record_by_budget_id(team_member_budget_id)
             if team_member_budget_id is not None
             else None
         )
         team_window: Final = team_default.budget_duration if team_default is not None else None
-        memberships: Final = await _team_membership_db(prisma_client).find_many(
-            where={"team_id": team_id, "budget_id": {"not": team_member_budget_id}},
-            include={"litellm_budget_table": True},
+        memberships: Final = await TeamMembershipRowsRepository().records_by_team_id_and_budget_id_not_with_budget(
+            team_id, team_member_budget_id
         )
         return team_default, tuple(
             m.litellm_budget_table.budget_id
@@ -1106,7 +1113,7 @@ class TeamMemberBudgetHandler:
             return
 
         # Batch-fetch existing memberships for this team (avoids N+1 queries)
-        existing_memberships: Final = await _team_membership_db(prisma_client).find_many(where={"team_id": team_id})
+        existing_memberships: Final = await TeamMembershipRowsRepository().records_by_team_id(team_id)
         existing_user_ids: Final = {m.user_id for m in existing_memberships}
 
         # Identify members with no existing membership row.
@@ -1915,7 +1922,7 @@ def _should_auto_add_team_creator(
 async def _license_blocks_new_team(license_check: LicenseCheck, prisma_client: PrismaClient) -> bool:
     if license_check.team_limit() is None:
         return False
-    total_teams: Final = await _team_db(prisma_client).count()
+    total_teams: Final = await TeamRowsRepository().count_records()
     return total_teams > 0 and license_check.is_team_count_over_limit(team_count=total_teams)
 
 
@@ -2617,9 +2624,8 @@ async def fetch_and_validate_organization(
     if llm_router is None:
         raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
 
-    organization_row: Final = await _org_db(prisma_client).find_unique(
-        where={"organization_id": organization_id},
-        include={"litellm_budget_table": True, "members": True, "teams": True},
+    organization_row: Final = (
+        await OrganizationRowsRepository().record_by_organization_id_with_budget_and_members_and_teams(organization_id)
     )
 
     if organization_row is None:
@@ -2924,9 +2930,7 @@ async def update_team(
             premium_user=premium_user,
         )
 
-        existing_team_row = await _raw_team_db(TeamRepository(prisma_client)).find_unique(
-            where={"team_id": data.team_id}
-        )
+        existing_team_row = await TeamRowsRepository().record_by_team_id(data.team_id)
 
         if existing_team_row is None:
             # Non-proxy-admins get the same 403 as an access denial so /team/update
@@ -3095,12 +3099,8 @@ async def update_team(
             ):
                 # Is the caller org_admin of the destination org?
                 caller_memberships: Final = (
-                    await _org_membership_db(prisma_client).find_many(
-                        where={
-                            "user_id": user_api_key_dict.user_id,
-                            "organization_id": data.organization_id,
-                            "user_role": LitellmUserRoles.ORG_ADMIN.value,
-                        }
+                    await OrganizationMembershipRowsRepository().records_by_user_id_and_organization_id_and_user_role(
+                        user_api_key_dict.user_id, data.organization_id, LitellmUserRoles.ORG_ADMIN.value
                     )
                     if user_api_key_dict.user_id
                     else []
@@ -3465,7 +3465,7 @@ async def patch_team(
         patch_fields: Final = data.model_dump(exclude_unset=True, exclude={"team_id"})
 
         if "metadata" in patch_fields:
-            existing_team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+            existing_team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
             if existing_team_row is None:
                 raise HTTPException(
                     status_code=404,
@@ -3952,9 +3952,7 @@ async def _resolve_existing_member_user_ids(
     if not requested_user_ids:
         return frozenset()
 
-    found: Final = await _user_id_rows_db(UserRepository(prisma_client)).find_many(
-        where={"user_id": {"in": sorted(requested_user_ids)}}
-    )
+    found: Final = await UserRowsRepository().records_by_user_id_in(sorted(requested_user_ids))
     return frozenset(user.user_id for user in found or () if user.user_id is not None)
 
 
@@ -4199,7 +4197,7 @@ async def _validate_and_populate_member_user_info(
 
     # Case 3: Only user_id provided - populate user_email from DB if user exists
     if member.user_id is not None and member.user_email is None:
-        user_by_id: Final = await _user_db(prisma_client).find_unique(where={"user_id": member.user_id})
+        user_by_id: Final = await UserRowsRepository().record_by_user_id(member.user_id)
 
         if user_by_id is None:
             # User doesn't exist yet - allow it to pass with user_email as None
@@ -4659,9 +4657,7 @@ async def _email_names_another_member(
     if any(m.user_email == user_email for m in own_entries):
         return False
     if any(not m.user_email for m in own_entries):
-        own_user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(
-            where={"user_id": user_id}
-        )
+        own_user: Final = await UserRowsRepository().record_by_user_id(user_id, use_writer=True)
         if own_user is not None and own_user.user_email == user_email:
             return False
     return bool(await _roster_user_ids_for_email(prisma_client, roster, user_email))
@@ -4979,9 +4975,7 @@ async def existing_team_default_budget_id(team: LiteLLM_TeamTable, prisma_client
     budget_id: Final = _team_default_budget_id(team)
     if budget_id is None:
         return None
-    row: Final = await _budget_db(prisma_client).find_unique(
-        where={"budget_id": budget_id},
-    )
+    row: Final = await BudgetRowsRepository().record_by_budget_id(budget_id)
     return budget_id if row is not None else None
 
 
@@ -5172,7 +5166,7 @@ async def bulk_team_member_add(
                 },
             )
         # get all users from the database
-        all_users_in_db: Final = await _user_db(prisma_client).find_many(order={"created_at": "desc"})
+        all_users_in_db: Final = await UserRowsRepository().records_by_created_at_desc()
         data.members = [
             Member(
                 user_id=user.user_id,
@@ -5281,7 +5275,7 @@ async def delete_team(
     team_rows: Final[list[LiteLLM_TeamTable]] = []
     for team_id in data.team_ids:
         try:
-            team_row_base: BaseModel | None = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+            team_row_base: BaseModel | None = await TeamRowsRepository().record_by_team_id(team_id)
             if team_row_base is None:
                 raise Exception
         except Exception:
@@ -5332,7 +5326,7 @@ async def delete_validated_teams(
         persist_deleted_verification_tokens,
     )
 
-    keys_to_delete: Final = await _tokens_db(prisma_client).find_many(where={"team_id": {"in": team_ids}})
+    keys_to_delete: Final = await KeyLookupRowsRepository().records_by_team_id_in(team_ids)
     jwt_mapping_cache_keys: Final = await get_jwt_key_mapping_cache_keys_for_tokens(
         hashed_tokens=tuple(key.token for key in keys_to_delete),
         prisma_client=prisma_client,
@@ -5849,7 +5843,7 @@ async def _add_team_member_budget_table(
     team_info_response_object: TeamInfoResponseObjectTeamTable,
 ) -> TeamInfoResponseObjectTeamTable:
     try:
-        team_budget: Final = await _budget_db(prisma_client).find_unique(where={"budget_id": team_member_budget_id})
+        team_budget: Final = await BudgetRowsRepository().record_by_budget_id(team_member_budget_id)
         return team_info_response_object.model_copy(update={"team_member_budget_table": team_budget})
     except Exception:
         verbose_proxy_logger.info(
@@ -5866,7 +5860,7 @@ async def _hydrate_member_user_details(
     """Attach ``user_alias`` and fill in a missing ``user_email`` from ``LiteLLM_UserTable`` in one query."""
     user_ids: Final = frozenset(m.user_id for m in members if m.user_id is not None)
     user_rows: Final[Sequence[prisma_models.LiteLLM_UserTable]] = (
-        await _user_db(prisma_client).find_many(where={"user_id": {"in": sorted(user_ids)}}) if user_ids else ()
+        await UserRowsRepository().records_by_user_id_in(sorted(user_ids)) if user_ids else ()
     )
     user_by_id: Final = MappingProxyType({u.user_id: u for u in user_rows})
 
@@ -5990,14 +5984,9 @@ async def team_info(
             )
 
         try:
-            team_info: BaseModel | None = await _team_db(prisma_client).find_unique(
-                where={"team_id": team_id},
-                include={
-                    "litellm_model_table": True,
-                    "object_permission": True,
-                    "litellm_organization_table": True,
-                },
-            )
+            team_info: (
+                BaseModel | None
+            ) = await TeamRowsRepository().record_by_team_id_with_model_and_object_permission_and_organization(team_id)
             if team_info is None:
                 raise Exception
         except Exception:
@@ -6254,7 +6243,7 @@ async def _set_team_blocked(
     if prisma_client is None:
         raise Exception("No DB Connected.")
 
-    existing_team: Final = await _team_db(prisma_client).find_unique(where={"team_id": team_id})
+    existing_team: Final = await TeamRowsRepository().record_by_team_id(team_id)
     if existing_team is None:
         raise HTTPException(
             status_code=404,
@@ -6388,7 +6377,7 @@ async def list_available_teams(
         return []
 
     # filter out teams that the user is already a member of
-    user_info: Final = await _user_db(prisma_client).find_unique(where={"user_id": user_api_key_dict.user_id})
+    user_info: Final = await UserRowsRepository().record_by_user_id(user_api_key_dict.user_id)
     if user_info is None:
         raise HTTPException(
             status_code=404,
@@ -6398,7 +6387,7 @@ async def list_available_teams(
 
     available_teams = [team for team in available_teams if team not in user_info_correct_type.teams]
 
-    available_teams_db: Final = await _team_db(prisma_client).find_many(where={"team_id": {"in": available_teams}})
+    available_teams_db: Final = await TeamRowsRepository().records_by_team_id_in(available_teams)
 
     available_teams_correct_type = [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in available_teams_db]
 
@@ -6566,9 +6555,7 @@ async def _batch_resolve_access_group_resources(
         return {}
 
     unique_ids: Final = tuple(frozenset(all_access_group_ids))
-    rows: Final = await _access_group_db(_prisma_client).find_many(
-        where={"access_group_id": {"in": unique_ids}},
-    )
+    rows: Final = await AccessGroupRowsRepository().records_by_access_group_id_in(unique_ids)
     return {row.access_group_id: row for row in rows}
 
 
@@ -6739,10 +6726,10 @@ async def _enrich_team_list_with_caller_membership(
         return ()
 
     page_team_ids: Final = tuple(team.team_id for team in teams)
-    membership_rows: Final[Sequence[_TeamListMembershipRow]] = await _team_membership_db(prisma_client).find_many(
-        # bounded-ok: page_team_ids is capped at 100 teams by list_team_v2
-        where={"team_id": {"in": page_team_ids}, "user_id": caller_user_id},
-        include={"litellm_budget_table": True},
+    membership_rows: Final[
+        Sequence[_TeamListMembershipRow]
+    ] = await TeamMembershipRowsRepository().records_by_team_id_in_and_user_id_with_budget(
+        page_team_ids, caller_user_id
     )
     memberships_by_team: Final = {row.team_id: row for row in membership_rows}
     default_budget_id_by_team: Final = MappingProxyType(
@@ -6752,12 +6739,7 @@ async def _enrich_team_list_with_caller_membership(
         dict.fromkeys(budget_id for budget_id in default_budget_id_by_team.values() if budget_id is not None)
     )
     default_budget_rows: Final[Sequence[_TeamListBudgetRow]] = (
-        await _budget_db(prisma_client).find_many(
-            # bounded-ok: default_budget_ids is derived from this page of at most 100 teams
-            where={"budget_id": {"in": default_budget_ids}},
-        )
-        if default_budget_ids
-        else ()
+        await BudgetRowsRepository().records_by_budget_id_in(default_budget_ids) if default_budget_ids else ()
     )
     budgets_by_id: Final = {row.budget_id: row for row in default_budget_rows}
     return tuple(
@@ -7172,10 +7154,7 @@ async def _authorize_and_filter_teams(
             )
 
     if allowed_org_ids is not None and not is_own_query:
-        org_teams: Final = await _raw_team_db(TeamRepository(prisma_client)).find_many(
-            where={"organization_id": {"in": allowed_org_ids}},
-            include={"litellm_model_table": True},
-        )
+        org_teams: Final = await TeamRowsRepository().records_by_organization_id_in_with_model(allowed_org_ids)
         if not user_id:
             return list(org_teams)
         return [
@@ -7186,7 +7165,7 @@ async def _authorize_and_filter_teams(
 
     if not user_id:
         # Proxy admin: all teams
-        return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
+        return list(await TeamRowsRepository().records_with_model())
 
     member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
@@ -7256,7 +7235,7 @@ async def list_team(
                 _team_memberships.append(tm)
 
         # add all keys that belong to the team
-        keys = _as_list(await _tokens_db(prisma_client).find_many(where={"team_id": team.team_id}))
+        keys = _as_list(await KeyLookupRowsRepository().records_by_team_id(team.team_id))
 
         try:
             returned_responses.append(
@@ -7304,14 +7283,10 @@ async def get_paginated_teams(
         # Calculate skip for pagination
         skip: Final = (page - 1) * page_size
         # Get total count
-        total_count: Final = await _team_db(prisma_client).count()
+        total_count: Final = await TeamRowsRepository().count_records()
 
         # Get paginated teams
-        teams: Final = await _team_db(prisma_client).find_many(
-            skip=skip,
-            take=page_size,
-            order={"team_alias": "asc"},  # Sort by team_alias
-        )
+        teams: Final = await TeamRowsRepository().records_by_team_alias_asc_take_skip(page_size, skip)
         return teams, total_count
     except Exception as e:
         verbose_proxy_logger.exception("[Non-Blocking] Error getting paginated teams: %s", e)
@@ -7427,7 +7402,7 @@ async def team_model_add(
         raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
     # Get existing team
-    team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": data.team_id})
+    team_row: Final = await TeamRowsRepository().record_by_team_id(data.team_id)
 
     if team_row is None:
         raise HTTPException(
@@ -7543,7 +7518,7 @@ async def team_model_delete(
         raise HTTPException(status_code=500, detail={"error": "No db connected"})
 
     # Get existing team
-    team_row: Final = await _team_db(prisma_client).find_unique(where={"team_id": data.team_id})
+    team_row: Final = await TeamRowsRepository().record_by_team_id(data.team_id)
 
     if team_row is None:
         raise HTTPException(
@@ -7806,9 +7781,7 @@ async def _append_permissions_to_specific_teams(
     prisma_client: PrismaClient, team_ids: list[str], permissions_to_add: AbstractSet[str]
 ) -> int:
     """Fetch specific teams by ID and append permissions."""
-    teams: Final = await _team_db(prisma_client).find_many(
-        where={"team_id": {"in": team_ids}},
-    )
+    teams: Final = await TeamRowsRepository().records_by_team_id_in(team_ids)
 
     found_ids: Final = {team.team_id for team in teams}
     missing_ids: Final = set(team_ids) - found_ids
@@ -7883,9 +7856,7 @@ async def _teams_named(
     prisma_client: PrismaClient, team_ids: Sequence[str] | None, *, tolerate_database_outage: bool
 ) -> Sequence["prisma_models.LiteLLM_TeamTable"]:
     lookup: Final = (
-        find_many_in(_team_db(prisma_client), "team_id", team_ids)
-        if team_ids
-        else _team_db(prisma_client).find_many(where={})
+        find_many_in(_team_db(prisma_client), "team_id", team_ids) if team_ids else TeamRowsRepository().records()
     )
     return await unless_database_fails(lookup, [], "its team aliases") if tolerate_database_outage else await lookup
 
@@ -7974,7 +7945,7 @@ async def resolve_team_daily_activity_scope(
         # If user does not have full team view, filter by their API keys
         if not has_full_team_view:
             # Get all API keys for this user
-            user_keys: Final = await _tokens_db(prisma_client).find_many(where={"user_id": user_api_key_dict.user_id})
+            user_keys: Final = await KeyLookupRowsRepository().records_by_user_id(user_api_key_dict.user_id)
             user_api_keys = [key.token for key in user_keys if key.token]
             # If user has no API keys, return empty result
             if not user_api_keys:

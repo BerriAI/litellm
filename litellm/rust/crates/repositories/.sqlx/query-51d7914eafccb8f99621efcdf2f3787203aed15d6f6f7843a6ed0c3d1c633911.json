@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'published_at', to_char(r.\"published_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'production_at', to_char(r.\"production_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'guardrails_add', COALESCE(to_jsonb(r.\"guardrails_add\"), '[]'::jsonb),\n    'guardrails_remove', COALESCE(to_jsonb(r.\"guardrails_remove\"), '[]'::jsonb),\n    'condition', r.\"condition\"::text,\n    'pipeline', r.\"pipeline\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_PolicyTable\" AS r\nWHERE r.\"policy_name\" = $1\n  AND r.\"version_status\" = $2\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "51d7914eafccb8f99621efcdf2f3787203aed15d6f6f7843a6ed0c3d1c633911"
+}

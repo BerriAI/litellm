@@ -120,6 +120,65 @@ impl SpendLogRepository {
         }
         Ok(logged + commit_ledger(&mut session, &ledger, transaction_timeout).await?)
     }
+
+    pub async fn record_by_request_id(
+        &self,
+        request_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_request_id(db, request_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_request_id_in(
+        &self,
+        request_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_request_id_in(db, request_id_in).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_start_time_desc(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_SpendLogs"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_start_time_desc(db).await
+                    })
+            })
+            .await
+    }
 }
 
 async fn commit_ledger(

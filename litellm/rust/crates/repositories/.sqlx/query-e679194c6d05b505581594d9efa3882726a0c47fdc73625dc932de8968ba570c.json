@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'teams', COALESCE(to_jsonb(r.\"teams\"), '[]'::jsonb),\n    'keys', COALESCE(to_jsonb(r.\"keys\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'tags', COALESCE(to_jsonb(r.\"tags\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_PolicyAttachmentTable\" AS r\nWHERE r.\"attachment_id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e679194c6d05b505581594d9efa3882726a0c47fdc73625dc932de8968ba570c"
+}

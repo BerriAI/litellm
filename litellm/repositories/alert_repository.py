@@ -32,6 +32,7 @@ from litellm.models.alert import (
     AlertView,
 )
 from litellm.repositories.prisma_protocols import PrismaRecord, TableActions
+from litellm.repositories.rows.alert import AlertRowsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -233,7 +234,7 @@ class AlertRepository:
             )
             return _alert(row)
         except UniqueViolationError:
-            existing: Final = await self._table.find_unique(where={"detection_key": key})
+            existing: Final = await AlertRowsRepository().record_by_detection_key(key, use_writer=True)
             if existing is None:
                 raise
             return _alert(existing)
@@ -259,7 +260,7 @@ class AlertRepository:
         )
 
     async def get(self, alert_id: int) -> Alert | None:
-        row: Final = await self._table.find_unique(where={"id": alert_id})
+        row: Final = await AlertRowsRepository().record_by_id(alert_id, use_writer=True)
         return None if row is None else _alert(row)
 
     async def set_status(self, alert_id: int, status: AlertStatus, actor: str) -> Alert | None:

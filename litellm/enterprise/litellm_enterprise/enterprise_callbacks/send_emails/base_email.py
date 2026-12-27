@@ -62,11 +62,13 @@ from litellm.proxy.common_utils.budget_alerts import (
     organization_email_key,
     organization_reached_threshold,
     organization_threshold_ttl,
-    parse_budget_alert_recipients as _parse_email_list,
     recipient_digest,
 )
-from litellm.repositories.table_repositories import InvitationLinkRepository
-from litellm.repositories.user_repository import UserRepository
+from litellm.proxy.common_utils.budget_alerts import (
+    parse_budget_alert_recipients as _parse_email_list,
+)
+from litellm.repositories.rows.invitation_link import InvitationLinkRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.secret_managers.main import get_secret_bool
 from litellm.types.integrations.slack_alerting import LITELLM_LOGO_URL
 
@@ -177,9 +179,7 @@ class BaseEmailLogger(CustomLogger):
             event_message=event.event_message,
         )
 
-        verbose_proxy_logger.debug(
-            f"send_user_invitation_email_event: {json.dumps(event, indent=4, default=str)}"
-        )
+        verbose_proxy_logger.debug(f"send_user_invitation_email_event: {json.dumps(event, indent=4, default=str)}")
 
         email_html_content = _render_email_body(
             USER_INVITATION_EMAIL_TEMPLATE,
@@ -219,9 +219,7 @@ class BaseEmailLogger(CustomLogger):
         )
 
         # Check if API key should be included in email
-        include_api_key = get_secret_bool(
-            secret_name="EMAIL_INCLUDE_API_KEY", default_value=True
-        )
+        include_api_key = get_secret_bool(secret_name="EMAIL_INCLUDE_API_KEY", default_value=True)
         if include_api_key is None:
             include_api_key = True  # Default to True if not set
         key_token_display = (
@@ -281,9 +279,7 @@ class BaseEmailLogger(CustomLogger):
             html_body=body,
         )
 
-    async def send_key_rotated_email(
-        self, send_key_rotated_email_event: SendKeyRotatedEmailEvent
-    ):
+    async def send_key_rotated_email(self, send_key_rotated_email_event: SendKeyRotatedEmailEvent):
         """
         Send email to user after rotating key for the user
         """
@@ -299,9 +295,7 @@ class BaseEmailLogger(CustomLogger):
         )
 
         # Check if API key should be included in email
-        include_api_key = get_secret_bool(
-            secret_name="EMAIL_INCLUDE_API_KEY", default_value=True
-        )
+        include_api_key = get_secret_bool(secret_name="EMAIL_INCLUDE_API_KEY", default_value=True)
         if include_api_key is None:
             include_api_key = True  # Default to True if not set
         key_token_display = (
@@ -343,9 +337,7 @@ class BaseEmailLogger(CustomLogger):
         )
 
         # Format budget values
-        soft_budget_str = (
-            f"${event.soft_budget}" if event.soft_budget is not None else "N/A"
-        )
+        soft_budget_str = f"${event.soft_budget}" if event.soft_budget is not None else "N/A"
         spend_str = f"${event.spend}" if event.spend is not None else "$0.00"
         max_budget_info = ""
         if event.max_budget is not None:
@@ -414,9 +406,7 @@ class BaseEmailLogger(CustomLogger):
         )
 
         # Format budget values
-        soft_budget_str = (
-            f"${event.soft_budget}" if event.soft_budget is not None else "N/A"
-        )
+        soft_budget_str = f"${event.soft_budget}" if event.soft_budget is not None else "N/A"
         spend_str = f"${event.spend}" if event.spend is not None else "$0.00"
         max_budget_info = ""
         if event.max_budget is not None:
@@ -467,20 +457,14 @@ class BaseEmailLogger(CustomLogger):
 
         # Format budget values
         spend_str = f"${event.spend}" if event.spend is not None else "$0.00"
-        max_budget_str = (
-            f"${event.max_budget}" if event.max_budget is not None else "N/A"
-        )
+        max_budget_str = f"${event.max_budget}" if event.max_budget is not None else "N/A"
 
         # Calculate percentage and alert threshold
-        percentage = threshold_pct if threshold_pct is not None else int(
-            EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE * 100
+        percentage = (
+            threshold_pct if threshold_pct is not None else int(EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE * 100)
         )
         threshold_fraction = percentage / 100.0
-        alert_threshold_str = (
-            f"${event.max_budget * threshold_fraction:.2f}"
-            if event.max_budget is not None
-            else "N/A"
-        )
+        alert_threshold_str = f"${event.max_budget * threshold_fraction:.2f}" if event.max_budget is not None else "N/A"
         if event.event_group == Litellm_EntityType.ORGANIZATION and event.max_budget is not None:
             spend_str = _organization_email_amount(event.spend or 0.0)
             max_budget_str = _organization_email_amount(event.max_budget)
@@ -520,7 +504,11 @@ class BaseEmailLogger(CustomLogger):
                     group=group,
                     group_title=group.title(),
                     alias=html.escape(alias or ""),
-                    period=(f" (period ending {event.budget_reset_at:%Y-%m-%d %H:%M %Z})" if organization and event.budget_reset_at else ""),
+                    period=(
+                        f" (period ending {event.budget_reset_at:%Y-%m-%d %H:%M %Z})"
+                        if organization and event.budget_reset_at
+                        else ""
+                    ),
                     spend_label="Spend at crossing" if organization else "Current Spend",
                     percentage=percentage,
                     spend=spend_str,
@@ -630,10 +618,7 @@ class BaseEmailLogger(CustomLogger):
                 # For non-team alerts, require either max_budget or soft_budget
                 if user_info.max_budget is None and user_info.soft_budget is None:
                     return
-            if (
-                user_info.soft_budget is not None
-                and user_info.spend >= user_info.soft_budget
-            ):
+            if user_info.soft_budget is not None and user_info.spend >= user_info.soft_budget:
                 soft_budget_id: Final = _soft_budget_alert_id(user_info)
                 _cache_key = f"email_budget_alerts:soft_budget_crossed:{soft_budget_id}"
 
@@ -690,15 +675,10 @@ class BaseEmailLogger(CustomLogger):
                     )
                     return delivered if user_info.event_group == Litellm_EntityType.ORGANIZATION else None
 
-                alert_threshold = (
-                    user_info.max_budget * EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE
-                )
+                alert_threshold = user_info.max_budget * EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE
 
                 # Only alert if we've crossed the threshold but haven't exceeded max_budget yet
-                if (
-                    user_info.spend >= alert_threshold
-                    and user_info.spend < user_info.max_budget
-                ):
+                if user_info.spend >= alert_threshold and user_info.spend < user_info.max_budget:
                     # Generate cache key based on event type and identifier
                     _id = user_info.token or user_info.user_id or "default_id"
                     _cache_key = f"email_budget_alerts:max_budget_alert:{_id}"
@@ -710,9 +690,7 @@ class BaseEmailLogger(CustomLogger):
                     )
                     if send_count is None or send_count <= 1:
                         # Calculate percentage
-                        percentage = int(
-                            EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE * 100
-                        )
+                        percentage = int(EMAIL_BUDGET_ALERT_MAX_SPEND_ALERT_PERCENTAGE * 100)
 
                         # Create WebhookEvent for max budget alert
                         event_message = f"Max Budget Alert - {percentage}% of Maximum Budget Reached"
@@ -770,7 +748,8 @@ class BaseEmailLogger(CustomLogger):
             threshold_amount = user_info.max_budget * (threshold_pct / 100.0)
             if not (
                 organization_reached_threshold(user_info.spend, threshold_amount)
-                if user_info.event_group == Litellm_EntityType.ORGANIZATION else user_info.spend >= threshold_amount
+                if user_info.event_group == Litellm_EntityType.ORGANIZATION
+                else user_info.spend >= threshold_amount
             ):
                 continue
 
@@ -897,12 +876,8 @@ class BaseEmailLogger(CustomLogger):
         unused_custom_fields: list[str] = []
 
         # Function to safely get custom value or default
-        def get_custom_or_default(
-            custom_value: Optional[str], default_value: str, field_name: str
-        ) -> str:
-            if (
-                custom_value is not None
-            ):  # Only check premium if trying to use custom value
+        def get_custom_or_default(custom_value: Optional[str], default_value: str, field_name: str) -> str:
+            if custom_value is not None:  # Only check premium if trying to use custom value
                 from litellm.proxy.proxy_server import premium_user
 
                 if premium_user is not True:
@@ -913,15 +888,9 @@ class BaseEmailLogger(CustomLogger):
 
         # Get parameters, falling back to defaults if custom values aren't allowed
         logo_url = get_custom_or_default(custom_logo, LITELLM_LOGO_URL, "logo URL")
-        support_contact = get_custom_or_default(
-            custom_support, self.DEFAULT_SUPPORT_EMAIL, "support contact"
-        )
-        base_url = os.getenv(
-            "PROXY_BASE_URL", "http://0.0.0.0:4000"
-        )  # Not a premium feature
-        signature = get_custom_or_default(
-            custom_signature, EMAIL_FOOTER, "email signature"
-        )
+        support_contact = get_custom_or_default(custom_support, self.DEFAULT_SUPPORT_EMAIL, "support contact")
+        base_url = os.getenv("PROXY_BASE_URL", "http://0.0.0.0:4000")  # Not a premium feature
+        signature = get_custom_or_default(custom_signature, EMAIL_FOOTER, "email signature")
 
         # Get custom subject template based on email event type
         if email_event == EmailEvent.new_user_invitation:
@@ -946,19 +915,11 @@ class BaseEmailLogger(CustomLogger):
         else:
             subject_template = self.DEFAULT_SUBJECT_TEMPLATES.get(email_event, "LiteLLM: {event_message}")
 
-        subject = (
-            subject_template.format(event_message=event_message)
-            if event_message
-            else "LiteLLM Notification"
-        )
+        subject = subject_template.format(event_message=event_message) if event_message else "LiteLLM Notification"
 
-        recipient_email: Optional[str] = (
-            user_email or await self._lookup_user_email_from_db(user_id=user_id)
-        )
+        recipient_email: Optional[str] = user_email or await self._lookup_user_email_from_db(user_id=user_id)
         if recipient_email is None:
-            raise ValueError(
-                f"User email not found for user_id: {user_id}. User email is required to send email."
-            )
+            raise ValueError(f"User email not found for user_id: {user_id}. User email is required to send email.")
 
         # if user invited event then send invitation link
         if email_event == EmailEvent.new_user_invitation:
@@ -1022,14 +983,10 @@ class BaseEmailLogger(CustomLogger):
         from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
-            verbose_proxy_logger.debug(
-                f"Prisma client not found. Unable to lookup user email for user_id: {user_id}"
-            )
+            verbose_proxy_logger.debug(f"Prisma client not found. Unable to lookup user email for user_id: {user_id}")
             return None
 
-        user_row = await UserRepository(prisma_client).table.find_unique(
-            where={"user_id": user_id}
-        )
+        user_row = await UserRowsRepository().record_by_user_id(user_id)
 
         if user_row is not None:
             return user_row.user_email
@@ -1066,9 +1023,7 @@ class BaseEmailLogger(CustomLogger):
             return base_url
 
         invitation_link = self._construct_invitation_link(invitation.id, base_url)
-        verbose_proxy_logger.info(
-            f"Successfully created invitation link for user_id: {user_id}"
-        )
+        verbose_proxy_logger.info(f"Successfully created invitation link for user_id: {user_id}")
         return invitation_link
 
     async def _is_prisma_client_available(self) -> bool:
@@ -1076,9 +1031,7 @@ class BaseEmailLogger(CustomLogger):
         from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
-            verbose_proxy_logger.debug(
-                "Prisma client not found. Unable to lookup invitation"
-            )
+            verbose_proxy_logger.debug("Prisma client not found. Unable to lookup invitation")
             return False
         return True
 
@@ -1093,9 +1046,7 @@ class BaseEmailLogger(CustomLogger):
 
         await asyncio.sleep(10)
 
-    async def _get_or_create_invitation(
-        self, user_id: str, invited_by_proxy_admin: str | None = None
-    ):
+    async def _get_or_create_invitation(self, user_id: str, invited_by_proxy_admin: str | None = None):
         """
         Get existing invitation or create a new one for the user
 
@@ -1108,19 +1059,12 @@ class BaseEmailLogger(CustomLogger):
         from litellm.proxy.proxy_server import prisma_client
 
         if prisma_client is None:
-            verbose_proxy_logger.error(
-                "Prisma client is None in _get_or_create_invitation"
-            )
+            verbose_proxy_logger.error("Prisma client is None in _get_or_create_invitation")
             return None
 
         try:
             # Try to get existing invitation
-            existing_invitations = (
-                await InvitationLinkRepository(prisma_client).table.find_many(
-                    where={"user_id": user_id},
-                    order={"created_at": "desc"},
-                )
-            )
+            existing_invitations = await InvitationLinkRowsRepository().records_by_user_id_by_created_at_desc(user_id)
 
             return await welcome_mail_invitation(
                 invitee=user_id,
@@ -1129,9 +1073,7 @@ class BaseEmailLogger(CustomLogger):
             )
 
         except Exception as e:
-            verbose_proxy_logger.error(
-                f"Error getting/creating invitation for user_id {user_id}: {e}"
-            )
+            verbose_proxy_logger.error(f"Error getting/creating invitation for user_id {user_id}: {e}")
             return None
 
     def _construct_invitation_link(self, invitation_id: str, base_url: str) -> str:

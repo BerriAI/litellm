@@ -58,4 +58,83 @@ impl RustBudgetRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (budget_id, *, use_writer=false))]
+    fn first_record_by_budget_id<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .first_record_by_budget_id(&budget_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_id_in, *, use_writer=false))]
+    fn records_by_budget_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id_in: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_budget_id_in(&budget_id_in, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (*, use_writer=false))]
+    fn records<'py>(&self, py: Python<'py>, use_writer: bool) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (budget_id, *, use_writer=false))]
+    fn record_by_budget_id<'py>(
+        &self,
+        py: Python<'py>,
+        budget_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_budget_id(&budget_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

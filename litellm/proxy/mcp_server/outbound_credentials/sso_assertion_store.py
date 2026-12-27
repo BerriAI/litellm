@@ -30,6 +30,8 @@ from pydantic import ConfigDict, SecretStr, TypeAdapter, ValidationError
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import MCP_OAUTH2_TOKEN_CACHE_MAX_SIZE, MCP_SSO_ASSERTION_CACHE_TTL_SECONDS
+from litellm.repositories.rows.mcp_server import McpServerRowsRepository
+from litellm.repositories.rows.sso_identity_assertion import SsoIdentityAssertionRowsRepository
 from litellm.repositories.table_repositories import MCPServerRepository, PrismaTableRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -310,7 +312,7 @@ async def ema_assertion_retention_enabled() -> bool:
         return True
     if prisma_client is None:
         return False
-    row: Final = await _mcp_server_table(prisma_client).find_first(where={"auth_type": MCPAuth.oauth2_id_jag.value})
+    row: Final = await McpServerRowsRepository().first_record_by_auth_type(MCPAuth.oauth2_id_jag.value)
     return row is not None
 
 
@@ -366,7 +368,7 @@ async def _read_assertion_from_db(user_id: str) -> SSOIdentityAssertion | None:
 
     if prisma_client is None:
         return None
-    row: Final = await _assertion_table(prisma_client).find_unique(where={"user_id": user_id})
+    row: Final = await SsoIdentityAssertionRowsRepository().record_by_user_id(user_id)
     if row is None:
         return None
     raw: Final = _MAYBE_STR_ADAPTER.validate_python(
@@ -496,7 +498,7 @@ async def rotate_sso_identity_assertions_master_key(prisma_client: PrismaClient,
         )
         return True
 
-    rows: Final = await _assertion_table(prisma_client).find_many()
+    rows: Final = await SsoIdentityAssertionRowsRepository().records()
     outcomes: Final = [await _rotate_row(row) for row in rows]
     verbose_proxy_logger.info(
         "rotate_sso_identity_assertions_master_key: rotated %d row(s), skipped %d",

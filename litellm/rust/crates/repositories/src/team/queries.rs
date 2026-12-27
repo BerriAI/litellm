@@ -207,6 +207,161 @@ pub(super) async fn detach_team_from_access_groups(
     Ok(())
 }
 
+pub(super) async fn record_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/record_by_team_id.sql", team_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/count_records.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_team_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/records_by_team_id_in.sql", team_id_in)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!("src/team/queries/records.sql")
+        .fetch_all(executor)
+        .await?)
+}
+
+pub(super) async fn records_by_organization_id_in_with_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/records_by_organization_id_in_with_model.sql",
+        organization_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_with_model(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/records_with_model.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_team_alias_asc_take_skip(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/records_by_team_alias_asc_take_skip.sql",
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_team_id_with_model_and_object_permission_and_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/record_by_team_id_with_model_and_object_permission_and_organization.sql",
+        team_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn first_record_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/first_record_by_team_id.sql", team_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_team_id_in_with_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/records_by_team_id_in_with_model.sql",
+        team_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_created_at_desc_take(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/records_by_created_at_desc_take.sql", take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_by_team_id_with_model(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/record_by_team_id_with_model.sql", team_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_take(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/records_take.sql", take)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_team_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_alias: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/records_by_team_alias.sql", team_alias)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'admins', COALESCE(to_jsonb(r.\"admins\"), '[]'::jsonb),\n    'members', COALESCE(to_jsonb(r.\"members\"), '[]'::jsonb),\n    'members_with_roles', r.\"members_with_roles\"::text,\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'team_member_permissions', COALESCE(to_jsonb(r.\"team_member_permissions\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'deleted_at', to_char(r.\"deleted_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_DeletedTeamTable\" AS r\nWHERE r.\"team_id\" = $1\nORDER BY r.\"deleted_at\" DESC\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6a839547a0f441bf18eef7f1585463f02143571c92f48114ea5c017b388799e4"
+}

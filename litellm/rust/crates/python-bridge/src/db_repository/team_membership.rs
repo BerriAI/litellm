@@ -103,4 +103,77 @@ impl RustTeamMembershipRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (team_id, *, use_writer=false))]
+    fn records_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_team_id(&team_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_id, budget_id_not, *, use_writer=false))]
+    fn records_by_team_id_and_budget_id_not_with_budget<'py>(
+        &self,
+        py: Python<'py>,
+        team_id: String,
+        budget_id_not: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_team_id_and_budget_id_not_with_budget(
+                        &team_id,
+                        &budget_id_not,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_id_in, user_id, *, use_writer=false))]
+    fn records_by_team_id_in_and_user_id_with_budget<'py>(
+        &self,
+        py: Python<'py>,
+        team_id_in: Vec<String>,
+        user_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_team_id_in_and_user_id_with_budget(
+                        &team_id_in,
+                        &user_id,
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

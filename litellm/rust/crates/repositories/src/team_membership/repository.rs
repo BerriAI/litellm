@@ -209,6 +209,76 @@ impl TeamMembershipRepository {
             })
             .await
     }
+
+    pub async fn records_by_team_id(
+        &self,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_team_id(db, team_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_team_id_and_budget_id_not_with_budget(
+        &self,
+        team_id: &str,
+        budget_id_not: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_team_id_and_budget_id_not_with_budget(
+                            db,
+                            team_id,
+                            budget_id_not,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_team_id_in_and_user_id_with_budget(
+        &self,
+        team_id_in: &[String],
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_TeamMembership"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_team_id_in_and_user_id_with_budget(
+                            db, team_id_in, user_id,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }
 
 /// The steps every member add starts with, in the lock order the management endpoints use: the team's advisory

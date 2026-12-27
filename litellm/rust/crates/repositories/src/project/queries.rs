@@ -51,6 +51,50 @@ pub(super) async fn find_project(
     )
 }
 
+pub(super) async fn record_by_project_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/record_by_project_id.sql", project_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_with_budget_and_object_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/records_with_budget_and_object_permission.sql"
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_project_id_with_budget_and_object_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/record_by_project_id_with_budget_and_object_permission.sql",
+        project_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/project/queries/records_by_team_id.sql", team_id)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ProjectTable\" AS r\nWHERE r.\"project_id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a706af1bbc99d9bcf4c072e057ea2262024ff1d8ae33fc32f2b378bf999503a2"
+}

@@ -63,4 +63,106 @@ impl OrganizationRepository {
             })
             .await
     }
+
+    pub async fn record_by_organization_id_with_budget(
+        &self,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_organization_id_with_budget(db, organization_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_with_budget_by_created_at_desc_take_skip(
+        &self,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_with_budget_by_created_at_desc_take_skip(db, take, skip)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_records(&self, side: crate::Side) -> Result<i64, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_records(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_organization_id(
+        &self,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_organization_id(db, organization_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_organization_id_with_budget_and_members_and_teams(
+        &self,
+        organization_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_organization_id_with_budget_and_members_and_teams(
+                            db,
+                            organization_id,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
 }

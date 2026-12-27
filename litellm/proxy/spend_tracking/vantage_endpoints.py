@@ -24,6 +24,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.config import ConfigRowsRepository
 from litellm.types.proxy.vantage_endpoints import (
     VantageDryRunRequest,
     VantageExportRequest,
@@ -107,9 +108,7 @@ async def _get_vantage_settings():
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    vantage_config: Final = await _config_table(prisma_client).find_first(
-        where={"param_name": VANTAGE_SETTINGS_PARAM_NAME}
-    )
+    vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
     if vantage_config is None or vantage_config.param_value is None:
         return {}
 
@@ -278,9 +277,7 @@ async def is_vantage_setup_in_db() -> bool:
         if prisma_client is None:
             return False
 
-        vantage_config: Final = await _config_table(prisma_client).find_first(
-            where={"param_name": VANTAGE_SETTINGS_PARAM_NAME}
-        )
+        vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
 
         return vantage_config is not None and vantage_config.param_value is not None
 
@@ -552,9 +549,7 @@ async def delete_vantage_settings(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
 
-        vantage_config: Final = await _config_table(prisma_client).find_first(
-            where={"param_name": VANTAGE_SETTINGS_PARAM_NAME}
-        )
+        vantage_config: Final = await ConfigRowsRepository().first_record_by_param_name(VANTAGE_SETTINGS_PARAM_NAME)
 
         if vantage_config is None:
             raise HTTPException(

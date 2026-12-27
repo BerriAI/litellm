@@ -14,6 +14,89 @@ pub(super) async fn any_server_forwards_headers(
     )
 }
 
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/records.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_by_server_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/mcp_server/queries/record_by_server_id.sql", server_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_server_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    server_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/records_by_server_id_in.sql",
+        server_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_submitted_at_set_by_submitted_at_desc_take(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/records_by_submitted_at_set_by_submitted_at_desc_take.sql",
+        take
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_auth_type_and_oauth2_flow_null(
+    executor: impl sqlx::PgExecutor<'_>,
+    auth_type: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/records_by_auth_type_and_oauth2_flow_null.sql",
+        auth_type
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_updated_by_and_auth_type_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    updated_by: &str,
+    auth_type_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/records_by_updated_by_and_auth_type_in.sql",
+        updated_by,
+        auth_type_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn first_record_by_auth_type(
+    executor: impl sqlx::PgExecutor<'_>,
+    auth_type: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/mcp_server/queries/first_record_by_auth_type.sql",
+        auth_type
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

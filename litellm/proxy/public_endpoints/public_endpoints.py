@@ -35,6 +35,7 @@ from litellm.proxy.public_endpoints.model_hub_rows import (
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import get_custom_url
 from litellm.repositories.plugin_publication import read_plugin_publisher, read_plugin_review
+from litellm.repositories.rows.claude_code_plugin import ClaudeCodePluginRowsRepository
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 from litellm.router_strategy.complexity_router.fuse_presets import FusePresetCatalog, get_fuse_presets
 from litellm.types.agents import AgentCard
@@ -403,7 +404,7 @@ async def public_skill_hub(uploads: PluginUploadRepositoryDep):
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
     try:
-        plugins: Final = await _plugin_table(prisma_client).find_many(where={"enabled": True})
+        plugins: Final = await ClaudeCodePluginRowsRepository().records_by_enabled(True)
         counts: Final[Mapping[str, int]] = (
             await uploads.download_counts(tuple(plugin.id for plugin in plugins)) if uploads else {}
         )

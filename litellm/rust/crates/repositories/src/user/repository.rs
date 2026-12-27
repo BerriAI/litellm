@@ -357,6 +357,201 @@ impl UserRepository {
             }
         });
     }
+
+    pub async fn record_by_user_id(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_user_id_with_organization_memberships(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_with_organization_memberships(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_records(&self, side: crate::Side) -> Result<i64, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_records(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_created_at_desc_take_skip(
+        &self,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_created_at_desc_take_skip(db, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_user_id_in(
+        &self,
+        user_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_user_id_in(db, user_id_in).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_user_id_with_object_permission(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_user_id_with_object_permission(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn first_record_by_user_id(
+        &self,
+        user_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_user_id(db, user_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn first_record_by_user_email(
+        &self,
+        user_email: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_user_email(db, user_email).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_created_at_desc(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_created_at_desc(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_password_set(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_password_set(db).await
+                    })
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a

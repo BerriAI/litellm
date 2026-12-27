@@ -100,6 +100,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, is_audit_logging_enabled
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.guardrail import GuardrailRowsRepository
 from litellm.repositories.table_repositories import GuardrailsRepository
 from litellm.types.guardrails import (
     PII_ENTITY_CATEGORIES_MAP,
@@ -361,9 +362,7 @@ async def _delete_guardrail_row(prisma_client: "PrismaClient", where: Mapping[st
 
 
 async def _is_still_saved_at(prisma_client: "PrismaClient", guardrail_id: str, saved_at: object) -> bool:
-    row: Final = await _guardrails_table(prisma_client, use_writer=True).find_unique(
-        where={"guardrail_id": guardrail_id}
-    )
+    row: Final = await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id, use_writer=True)
     return row is not None and row.updated_at == saved_at
 
 
@@ -1174,7 +1173,7 @@ async def register_guardrail(
         )
 
     try:
-        existing = await _guardrails_table(prisma_client).find_unique(where={"guardrail_name": request.guardrail_name})
+        existing = await GuardrailRowsRepository().record_by_guardrail_name(request.guardrail_name)
         if existing is not None:
             raise HTTPException(
                 status_code=400,
@@ -1425,7 +1424,7 @@ async def get_guardrail_submission(
     is_admin: Final = user_api_key_has_admin_view(user_api_key_dict)
 
     try:
-        row: Final = await _guardrails_table(prisma_client).find_unique(where={"guardrail_id": guardrail_id})
+        row: Final = await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Guardrail submission not found")
         if not is_admin:
@@ -1466,7 +1465,7 @@ async def approve_guardrail_submission(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        row: Final = await _guardrails_table(prisma_client).find_unique(where={"guardrail_id": guardrail_id})
+        row: Final = await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Guardrail submission not found")
         if row.status != "pending_review":
@@ -1564,7 +1563,7 @@ async def reject_guardrail_submission(
         raise HTTPException(status_code=500, detail="Prisma client not initialized")
 
     try:
-        row: Final = await _guardrails_table(prisma_client).find_unique(where={"guardrail_id": guardrail_id})
+        row: Final = await GuardrailRowsRepository().record_by_guardrail_id(guardrail_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Guardrail submission not found")
         if row.status != "pending_review":

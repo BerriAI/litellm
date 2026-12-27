@@ -236,6 +236,16 @@ from litellm.proxy.management_helpers.model_runtime_pricing import (
 )
 from litellm.proxy.management_helpers.utils import management_endpoint_span_wrapper
 from litellm.repositories import database as database_runtime
+from litellm.repositories.rows.access_group import AccessGroupRowsRepository
+from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories.rows.config_overrides import ConfigOverridesRowsRepository
+from litellm.repositories.rows.invitation_link import InvitationLinkRowsRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.prompt import PromptRowsRepository
+from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
+from litellm.repositories.rows.sso_config import SsoConfigRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
@@ -3993,11 +4003,11 @@ async def _stored_budget_limits(entity_type: Litellm_EntityType, entity_id: str)
     budget_windows_absent_cache.set_cache(key=absent_key, value=pending_read)
     try:
         row: Final[SupportsModelDump | None] = (
-            await VerificationTokenRepository(prisma_client).table.find_unique(where={"token": entity_id})
+            await KeyLookupRowsRepository().record_by_token(entity_id)
             if entity_type == Litellm_EntityType.KEY
-            else await UserRepository(prisma_client).table.find_unique(where={"user_id": entity_id})
+            else await UserRowsRepository().record_by_user_id(entity_id)
             if entity_type == Litellm_EntityType.USER
-            else await TeamRepository(prisma_client).table.find_unique(where={"team_id": entity_id})
+            else await TeamRowsRepository().record_by_team_id(entity_id)
         )
     except Exception as e:  # noqa: BLE001  # spend tracking must never fail the cost callback
         verbose_proxy_logger.warning(
@@ -6976,8 +6986,8 @@ class ProxyConfig:
         if prisma_client is None or not (general_settings.get("store_model_in_db", False) is True or store_model_in_db):
             return
 
-        row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
-            where={"param_name": "environment_variables"}
+        row: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+            "environment_variables", use_writer=True
         )
         existing: Final[dict] = dict(row.param_value) if row is not None and row.param_value is not None else {}
 
@@ -9127,8 +9137,8 @@ class ProxyConfig:
     ) -> None:
         if llm_router is None or prisma_client is None:
             return
-        db_router_settings: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_first(
-            where={"param_name": "router_settings"}
+        db_router_settings: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+            "router_settings"
         )
         db_values: Final = (
             _as_settings_mapping(db_router_settings.param_value)
@@ -9487,9 +9497,7 @@ class ProxyConfig:
         try:
             writer_row: Final = await call_with_db_reconnect_retry(
                 prisma_client,
-                lambda: ConfigRepository(prisma_client, use_writer=True).table.find_unique(
-                    where={"param_name": "environment_variables"}
-                ),
+                lambda: ConfigRowsRepository().record_by_param_name("environment_variables", use_writer=True),
                 reason="environment_variables_writer_read_failure",
             )
         except Exception as e:
@@ -10689,7 +10697,7 @@ class ProxyConfig:
                 "_SSOConfigRow | None",
                 await call_with_db_reconnect_retry(
                     prisma_client,
-                    lambda: SSOConfigRepository(prisma_client).table.find_unique(where={"id": "sso_config"}),
+                    lambda: SsoConfigRowsRepository().record_by_id("sso_config"),
                     reason="init_sso_settings_in_db_lookup_failure",
                 ),
             )
@@ -10728,9 +10736,7 @@ class ProxyConfig:
                 "_ConfigOverridesRow | None",
                 await call_with_db_reconnect_retry(
                     prisma_client,
-                    lambda: ConfigOverridesRepository(prisma_client).table.find_unique(
-                        where={"config_type": "hashicorp_vault"}
-                    ),
+                    lambda: ConfigOverridesRowsRepository().record_by_config_type("hashicorp_vault"),
                     reason="init_hashicorp_vault_config_override_lookup_failure",
                 ),
             )
@@ -10789,9 +10795,7 @@ class ProxyConfig:
                 "_ConfigOverridesRow | None",
                 await call_with_db_reconnect_retry(
                     prisma_client,
-                    lambda: ConfigOverridesRepository(prisma_client).table.find_unique(
-                        where={"config_type": "cyberark"}
-                    ),
+                    lambda: ConfigOverridesRowsRepository().record_by_config_type("cyberark"),
                     reason="init_cyberark_config_override_lookup_failure",
                 ),
             )
@@ -11025,7 +11029,7 @@ class ProxyConfig:
 
         try:
             registry_keys_loaded_before_db_read: Final = frozenset(IN_MEMORY_PROMPT_REGISTRY.IN_MEMORY_PROMPTS)
-            prompts_in_db: Final[Sequence[object]] = await PromptRepository(prisma_client).table.find_many()
+            prompts_in_db: Final[Sequence[object]] = await PromptRowsRepository().records()
             parsed_specs: Final[tuple[PromptSpec, ...]] = tuple(
                 spec for row in prompts_in_db if (spec := parse_row(row)) is not None
             )
@@ -13032,7 +13036,7 @@ class ProxyStartupEvent:
 
         try:
             config_table: Final[TableActions[_ConfigParamValueRow]] = _config_param_table(prisma_client)
-            row: Final = await config_table.find_unique(where={"param_name": TUNING_BASELINE_PARAM_NAME})
+            row: Final = await ConfigRowsRepository().record_by_param_name(TUNING_BASELINE_PARAM_NAME)
             if row is not None:
                 stored: Final = row.param_value
                 decoded: Final = as_str_mapping(
@@ -13055,7 +13059,7 @@ class ProxyStartupEvent:
                 verbose_proxy_logger.info("Recorded heuristic-v1 tuning baseline for %s auto-router(s)", len(snapshot))
                 return snapshot
             except UniqueViolationError:
-                competing_row: Final = await config_table.find_unique(where={"param_name": TUNING_BASELINE_PARAM_NAME})
+                competing_row: Final = await ConfigRowsRepository().record_by_param_name(TUNING_BASELINE_PARAM_NAME)
                 competing_value: Final = None if competing_row is None else competing_row.param_value
                 competing_decoded: Final = as_str_mapping(
                     _UNTYPED_VALUE.validate_python(json.loads(competing_value))
@@ -13278,8 +13282,8 @@ class ProxyStartupEvent:
         # but YAML config has False.
         if store_model_in_db is not True and prisma_client is not None:
             try:
-                _db_gs_record: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_first(
-                    where={"param_name": "general_settings"}
+                _db_gs_record: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+                    "general_settings"
                 )
                 if _db_gs_record is not None and isinstance(_db_gs_record.param_value, dict):
                     _db_val: Final = _db_gs_record.param_value.get("store_model_in_db")
@@ -18666,7 +18670,7 @@ async def _check_if_model_is_user_added(
         id = model.get("model_info", {}).get("id", None)
         if id is None:
             continue
-        db_model: _ProxyModelRow | None = await ModelRepository(prisma_client).table.find_unique(where={"model_id": id})
+        db_model: _ProxyModelRow | None = await ProxyModelRowsRepository().record_by_model_id(id)
         if db_model is not None:
             if db_model.created_by == user_api_key_dict.user_id:
                 filtered_models.append(model)
@@ -18721,9 +18725,7 @@ async def non_admin_all_models(
 
     if user_api_key_dict.user_id:
         try:
-            user_row: Final = await UserRepository(prisma_client).table.find_unique(
-                where={"user_id": user_api_key_dict.user_id}
-            )
+            user_row: Final = await UserRowsRepository().record_by_user_id(user_api_key_dict.user_id)
         except Exception:
             raise HTTPException(status_code=400, detail={"error": "User not found"})
 
@@ -18826,8 +18828,8 @@ async def _add_access_group_models_to_team_models(
         return team_models
 
     # Single batch fetch for all access groups
-    access_group_rows: Final = await AccessGroupRepository(prisma_client).table.find_many(
-        where={"access_group_id": {"in": list(all_access_group_ids)}}
+    access_group_rows: Final = await AccessGroupRowsRepository().records_by_access_group_id_in(
+        list(all_access_group_ids)
     )
     ag_model_map: Final[dict[str, list[str]]] = {
         row.access_group_id: row.access_model_names or [] for row in access_group_rows
@@ -18866,12 +18868,12 @@ async def get_all_team_models(
     team_db_objects_typed: list[LiteLLM_TeamTable] = []
 
     if user_teams == "*":
-        team_db_objects: Sequence[SupportsModelDump] = await TeamRepository(prisma_client).table.find_many()
+        team_db_objects: Sequence[SupportsModelDump] = await TeamRowsRepository().records()
         team_db_objects_typed = [
             LiteLLM_TeamTable.model_validate(team_db_object.model_dump()) for team_db_object in team_db_objects
         ]
     else:
-        team_db_objects = await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": user_teams}})
+        team_db_objects = await TeamRowsRepository().records_by_team_id_in(user_teams)
 
         team_db_objects_typed = [
             LiteLLM_TeamTable.model_validate(team_db_object.model_dump()) for team_db_object in team_db_objects
@@ -18975,8 +18977,8 @@ async def _populate_team_access_on_models(
             llm_router.registry().names(kind="ids", exclude_team_models=True)
         )  # access to all models
     elif user_api_key_dict.user_id is not None:
-        user_db_object: Final[SupportsModelDump | None] = await UserRepository(prisma_client).table.find_unique(
-            where={"user_id": user_api_key_dict.user_id}
+        user_db_object: Final[SupportsModelDump | None] = await UserRowsRepository().record_by_user_id(
+            user_api_key_dict.user_id
         )
         if user_db_object is not None:
             user_object: Final = LiteLLM_UserTable.model_validate(user_db_object.model_dump())
@@ -19206,7 +19208,7 @@ async def _get_caller_byok_team_scope(
     if user_id is None or prisma_client is None:
         return key_team_scope
     try:
-        user_row: Final = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
+        user_row: Final = await UserRowsRepository().record_by_user_id(user_id)
     except Exception:
         verbose_proxy_logger.exception(
             "Failed to look up caller teams while scoping BYOK search; defaulting to key team scope only."
@@ -19771,9 +19773,7 @@ def _team_models_resolve_to_names(team_models: Sequence[str], access_groups: Map
 async def _load_team_object_for_model_filter(team_id: str, prisma_client: PrismaClient) -> LiteLLM_TeamTable | None:
     """Load team row from DB; returns None if missing or on error."""
     try:
-        team_db_object: Final[SupportsModelDump | None] = await TeamRepository(prisma_client).table.find_unique(
-            where={"team_id": team_id}
-        )
+        team_db_object: Final[SupportsModelDump | None] = await TeamRowsRepository().record_by_team_id(team_id)
         if team_db_object is None:
             verbose_proxy_logger.warning("Team %s not found in database", team_id)
             return None
@@ -19893,7 +19893,7 @@ async def _authorize_team_id_query(
             detail={"error": "Not authorized to view this team's models"},
         )
     try:
-        user_row: Final = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
+        user_row: Final = await UserRowsRepository().record_by_user_id(user_id)
     except Exception:
         verbose_proxy_logger.exception("Failed to look up caller teams while authorizing teamId filter")
         raise HTTPException(
@@ -19994,7 +19994,7 @@ async def _find_model_by_id(
     # If not found in config, search in database
     if found_model is None:
         try:
-            db_model: Final = await ModelRepository(prisma_client).table.find_unique(where={"model_id": model_id})
+            db_model: Final = await ProxyModelRowsRepository().record_by_model_id(model_id)
             if db_model:
                 # Convert database model to router format
                 decrypted_models: Final = proxy_config.decrypt_model_list_from_db([db_model])
@@ -20026,9 +20026,7 @@ async def _models_with_stored_param_keys(
     )
     if visible_model is None:
         return models
-    stored: Final = await ModelRepository(WriterPinnedClient(prisma_client.db)).table.find_unique(
-        where={"model_id": model_id}
-    )
+    stored: Final = await ProxyModelRowsRepository().record_by_model_id(model_id, prefer_writer=True)
     if stored is None:
         return models
     raw_params: Final = _UNTYPED_VALUE.validate_python(stored.litellm_params)
@@ -21671,9 +21669,7 @@ async def alerting_settings(
         )
 
     ## get general settings from db
-    db_general_settings: Final = await _config_param_table(prisma_client).find_first(
-        where={"param_name": "general_settings"}
-    )
+    db_general_settings: Final = await ConfigRowsRepository().first_record_by_param_name("general_settings")
 
     db_general_settings_dict: Final[Mapping[str, JsonValue]] = MappingProxyType(
         dict(db_general_settings.param_value)
@@ -22337,9 +22333,7 @@ async def onboarding(invite_link: str, request: Request):
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    invite_obj: Final[_InvitationLinkRow | None] = await InvitationLinkRepository(prisma_client).table.find_unique(
-        where={"id": invite_link}
-    )
+    invite_obj: Final[_InvitationLinkRow | None] = await InvitationLinkRowsRepository().record_by_id(invite_link)
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
     #### CHECK IF EXPIRED
@@ -22354,9 +22348,7 @@ async def onboarding(invite_link: str, request: Request):
         )
 
     ### GET USER OBJECT ###
-    user_obj: Final[_UserTableRow | None] = await UserRepository(prisma_client).table.find_unique(
-        where={"user_id": invite_obj.user_id}
-    )
+    user_obj: Final[_UserTableRow | None] = await UserRowsRepository().record_by_user_id(invite_obj.user_id)
 
     if user_obj is None:
         raise HTTPException(status_code=401, detail={"error": "User does not exist in db."})
@@ -22531,8 +22523,8 @@ async def claim_onboarding_link(data: InvitationClaim, request: Request):
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    invite_obj: Final[_InvitationLinkRow | None] = await InvitationLinkRepository(prisma_client).table.find_unique(
-        where={"id": data.invitation_link}
+    invite_obj: Final[_InvitationLinkRow | None] = await InvitationLinkRowsRepository().record_by_id(
+        data.invitation_link
     )
     if invite_obj is None:
         raise HTTPException(status_code=401, detail={"error": "Invitation link does not exist in db."})
@@ -22924,9 +22916,7 @@ async def invitation_info(invitation_id: str, user_api_key_dict: UserAPIKeyAuth 
             detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
         )
 
-    response: Final[object] = await InvitationLinkRepository(prisma_client).table.find_unique(
-        where={"id": invitation_id}
-    )
+    response: Final[object] = await InvitationLinkRowsRepository().record_by_id(invitation_id)
 
     if response is None:
         raise HTTPException(
@@ -23042,8 +23032,8 @@ async def invitation_delete(
 
     # Org admins can only delete invitations they created
     if is_other_admin and not is_proxy_admin:
-        invitation: Final[_InvitationLinkRow | None] = await InvitationLinkRepository(prisma_client).table.find_unique(
-            where={"id": data.invitation_id}
+        invitation: Final[_InvitationLinkRow | None] = await InvitationLinkRowsRepository().record_by_id(
+            data.invitation_id
         )
         if invitation is None:
             raise HTTPException(
@@ -23170,8 +23160,8 @@ async def update_config(
         proxy_config.reject_config_owned_writes(section_name="router_settings", changed_keys=router_settings_updates)
 
         async def _read_section(param_name: str) -> dict:
-            row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client, use_writer=True).find_first(
-                where={"param_name": param_name}
+            row: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+                param_name, use_writer=True
             )
             if row is None or row.param_value is None:
                 return {}
@@ -23459,9 +23449,7 @@ async def update_config_general_settings(
             )
 
     ## get general settings from db
-    db_general_settings: Final = await _config_param_table(prisma_client).find_first(
-        where={"param_name": "general_settings"}
-    )
+    db_general_settings: Final = await ConfigRowsRepository().first_record_by_param_name("general_settings")
     ### update value
 
     if db_general_settings is None or db_general_settings.param_value is None:
@@ -23669,9 +23657,7 @@ async def _declared_general_setting(
     settings: SettingsStore, field_name: str, prisma_client: PrismaClient
 ) -> SettingValue:
     if is_resource_list("general_settings", field_name):
-        row: Final = await ConfigRepository(prisma_client, use_writer=True).table.find_first(
-            where={"param_name": "general_settings"}
-        )
+        row: Final = await ConfigRowsRepository().first_record_by_param_name("general_settings", use_writer=True)
         stored: Final = row.param_value if row is not None and isinstance(row.param_value, Mapping) else {}
         return stored.get(field_name, ABSENT) if stored.get(field_name) is not None else ABSENT
     if field_name not in settings:
@@ -23941,8 +23927,8 @@ async def get_config_list(
     is_full_admin: Final = user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN
 
     ## get general settings from db
-    db_general_settings: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_first(
-        where={"param_name": "general_settings"}
+    db_general_settings: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+        "general_settings"
     )
 
     if db_general_settings is not None and db_general_settings.param_value is not None:
@@ -24043,8 +24029,8 @@ async def get_config_list(
                 )
                 return_val.append(_response_obj)
 
-    db_litellm_settings_row: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_first(
-        where={"param_name": "litellm_settings"}
+    db_litellm_settings_row: Final[_ConfigParamRow | None] = await ConfigRowsRepository().first_record_by_param_name(
+        "litellm_settings"
     )
     db_litellm_settings: Final[dict] = (
         dict(db_litellm_settings_row.param_value)
@@ -24117,8 +24103,7 @@ async def delete_config_general_settings(
     if data.field_name in _GENERAL_SETTINGS_UI_LITELLM_FIELDS:
         return await _reset_general_settings_ui_litellm_field(data.field_name, user_api_key_dict)
 
-    config_table: Final[TableActions[_ConfigParamValueRow]] = _config_param_table(prisma_client)
-    stored_row: Final = await config_table.find_first(where={"param_name": "general_settings"})
+    stored_row: Final = await ConfigRowsRepository().first_record_by_param_name("general_settings")
     stored: Final = (
         _SETTINGS_MAPPING.validate_python(stored_row.param_value)
         if stored_row is not None and isinstance(stored_row.param_value, Mapping)
@@ -24887,8 +24872,8 @@ async def reload_anthropic_beta_headers(
 
         # Set force reload flag in database for other pods, preserving existing interval_hours
         try:
-            existing_beta_config: Final[_ConfigParamRow | None] = await _config_param_table(prisma_client).find_unique(
-                where={"param_name": "anthropic_beta_headers_reload_config"}
+            existing_beta_config: Final[_ConfigParamRow | None] = await ConfigRowsRepository().record_by_param_name(
+                "anthropic_beta_headers_reload_config"
             )
         except Exception as e:
             raise _logged_db_failure(
@@ -25085,9 +25070,7 @@ async def get_anthropic_beta_headers_reload_status(
             }
 
         # Get reload configuration from database
-        config_record: Final = await _config_param_table(prisma_client).find_unique(
-            where={"param_name": "anthropic_beta_headers_reload_config"}
-        )
+        config_record: Final = await ConfigRowsRepository().record_by_param_name("anthropic_beta_headers_reload_config")
 
         if config_record is None or config_record.param_value is None:
             verbose_proxy_logger.info("No anthropic beta headers reload configuration found")

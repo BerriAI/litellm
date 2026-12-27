@@ -98,6 +98,63 @@ impl JwtKeyMappingRepository {
             })
             .await
     }
+
+    pub async fn record_by_id(
+        &self,
+        id_value: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_id(db, id_value).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_created_at_desc_take_skip(
+        &self,
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_created_at_desc_take_skip(db, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn count_records(&self, side: crate::Side) -> Result<i64, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_JWTKeyMapping"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_records(db).await
+                    })
+            })
+            .await
+    }
 }
 
 /// The insert, then on a conflict a read of the mapping that won, in a statement of its own because the insert

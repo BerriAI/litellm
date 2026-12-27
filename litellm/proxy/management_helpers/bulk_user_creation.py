@@ -69,6 +69,8 @@ from litellm.proxy.management_helpers.utils import (
 )
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -319,7 +321,7 @@ async def _existing_user_conflicts(
 async def _load_teams(prisma_client: PrismaClient, team_ids: frozenset[str]) -> Mapping[str, LiteLLM_TeamTable]:
     if not team_ids:
         return MappingProxyType({})
-    rows: Final = await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": sorted(team_ids)}})
+    rows: Final = await TeamRowsRepository().records_by_team_id_in(sorted(team_ids))
     return MappingProxyType({row.team_id: LiteLLM_TeamTable.model_validate(row.model_dump()) for row in rows})
 
 
@@ -482,7 +484,7 @@ async def _insert_users(
         verbose_proxy_logger.warning("/user/bulk_new: create_many failed, retrying rows individually", exc_info=True)
         outcome_unknown: Final = PrismaDBExceptionHandler.is_database_infrastructure_error(exc)
     requested: Final = frozenset(payload["user_id"] for payload in payloads)
-    landed_rows: Final = await table.find_many(where={"user_id": {"in": list(requested)}})
+    landed_rows: Final = await UserRowsRepository().records_by_user_id_in(list(requested))
     landed: Final = frozenset(row.user_id for row in landed_rows)
     # create_many is one INSERT: after a lost response the full set is ours, any partial set belongs to another request
     if outcome_unknown and landed == requested:

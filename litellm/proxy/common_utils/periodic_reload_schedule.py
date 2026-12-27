@@ -32,6 +32,7 @@ from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.proxy.utils import PrismaClient, evict_config_param
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.rows.config import ConfigRowsRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
@@ -186,7 +187,7 @@ def shared_run_is_due(schedule: ReloadSchedule, current_time: datetime) -> bool:
 
 
 async def read_reload_schedule(prisma_client: PrismaClient, param_name: str) -> ReloadSchedule | None:
-    row = await _config_table(prisma_client).find_unique(where={"param_name": param_name})
+    row = await ConfigRowsRepository().record_by_param_name(param_name)
     if row is None:
         return None
     return parse_reload_schedule(row)

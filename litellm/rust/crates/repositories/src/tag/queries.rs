@@ -50,6 +50,18 @@ pub(super) async fn find_tag_names(
     )
 }
 
+pub(super) async fn records_by_tag_name_in_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    tag_name_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/tag/queries/records_by_tag_name_in_with_budget.sql",
+        tag_name_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

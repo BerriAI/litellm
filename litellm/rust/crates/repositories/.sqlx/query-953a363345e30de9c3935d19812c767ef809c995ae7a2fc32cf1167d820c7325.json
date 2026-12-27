@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'router_names', COALESCE(to_jsonb(r.\"router_names\"), '[]'::jsonb),\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'ends_at', to_char(r.\"ends_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'stopped_at', to_char(r.\"stopped_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ShadowEvalJob\" AS r\nWHERE r.\"stopped_at\" IS NULL\n  AND r.\"ends_at\" > ($1::timestamptz AT TIME ZONE 'UTC')\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "953a363345e30de9c3935d19812c767ef809c995ae7a2fc32cf1167d820c7325"
+}

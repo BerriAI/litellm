@@ -9,6 +9,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_proxy_logger
 from litellm._uuid import uuid
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.rows.mcp_toolset import McpToolsetRowsRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import MCPToolsetRepository
 from litellm.types.mcp_server.mcp_toolset import (
@@ -104,7 +105,7 @@ async def get_mcp_toolset(
     prisma_client: PrismaClient,
     toolset_id: str,
 ) -> MCPToolset | None:
-    row: Final = await _toolset_table(prisma_client).find_unique(where={"toolset_id": toolset_id})
+    row: Final = await McpToolsetRowsRepository().record_by_toolset_id(toolset_id)
     if row is None:
         return None
     return _toolset_from_row(row)
@@ -132,7 +133,7 @@ async def get_mcp_toolset_by_name(
     prisma_client: PrismaClient,
     toolset_name: str,
 ) -> MCPToolset | None:
-    row: Final = await _toolset_table(prisma_client).find_first(where={"toolset_name": toolset_name})
+    row: Final = await McpToolsetRowsRepository().first_record_by_toolset_name(toolset_name)
     if row is None:
         return None
     return _toolset_from_row(row)

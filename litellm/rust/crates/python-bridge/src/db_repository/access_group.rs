@@ -38,4 +38,87 @@ impl RustAccessGroupRepository {
             })?,
         )
     }
+
+    #[pyo3(signature = (access_group_id, *, use_writer=false))]
+    fn record_by_access_group_id<'py>(
+        &self,
+        py: Python<'py>,
+        access_group_id: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_access_group_id(&access_group_id, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (*, use_writer=false))]
+    fn records_by_created_at_desc<'py>(
+        &self,
+        py: Python<'py>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_created_at_desc(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (access_group_id_in, *, use_writer=false))]
+    fn records_by_access_group_id_in<'py>(
+        &self,
+        py: Python<'py>,
+        access_group_id_in: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .records_by_access_group_id_in(&access_group_id_in, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (access_group_name, *, use_writer=false))]
+    fn record_by_access_group_name<'py>(
+        &self,
+        py: Python<'py>,
+        access_group_name: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .record_by_access_group_name(&access_group_name, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.map(super::record_json))
+            })?,
+        )
+    }
 }

@@ -65,6 +65,66 @@ pub(super) async fn find_organizations_by_alias(
     .await?)
 }
 
+pub(super) async fn record_by_organization_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/record_by_organization_id_with_budget.sql",
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_with_budget_by_created_at_desc_take_skip(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/records_with_budget_by_created_at_desc_take_skip.sql",
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/organization/queries/count_records.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn record_by_organization_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/record_by_organization_id.sql",
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_organization_id_with_budget_and_members_and_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/record_by_organization_id_with_budget_and_members_and_teams.sql",
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -1,0 +1,29 @@
+from typing import TYPE_CHECKING, Final
+
+from litellm.repositories import rust_database
+from litellm.rust_bridge._rust import RustUserProviderCredentialsRepository
+
+if TYPE_CHECKING:
+    from prisma.models import LiteLLM_UserProviderCredentials
+
+
+class UserProviderCredentialsRowsRepository:
+    async def records_by_credential_name(
+        self, credential_name: str, *, use_writer: bool = False
+    ) -> list["LiteLLM_UserProviderCredentials"]:
+        from prisma.models import LiteLLM_UserProviderCredentials
+
+        rows: Final = await rust_database.required_repository(
+            RustUserProviderCredentialsRepository
+        ).records_by_credential_name(credential_name, use_writer=use_writer)
+        return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]
+
+    async def records_by_user_id(
+        self, user_id: str, *, use_writer: bool = False
+    ) -> list["LiteLLM_UserProviderCredentials"]:
+        from prisma.models import LiteLLM_UserProviderCredentials
+
+        rows: Final = await rust_database.required_repository(RustUserProviderCredentialsRepository).records_by_user_id(
+            user_id, use_writer=use_writer
+        )
+        return [LiteLLM_UserProviderCredentials.model_validate_json(row) for row in rows]

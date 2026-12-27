@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb)\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_EndUserTable\" AS r\nWHERE r.\"user_id\" = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "236bd4ddc74dd166511d993f010a8ec4fe99a165ba70a5f96e99dd4acc691330"
+}

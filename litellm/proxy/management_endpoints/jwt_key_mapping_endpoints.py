@@ -22,6 +22,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.jwt_key_mapping_repository import JWTKeyMappingRepository
+from litellm.repositories.rows.jwt_key_mapping import JwtKeyMappingRowsRepository
 
 router: Final = APIRouter()
 
@@ -242,7 +243,7 @@ async def update_jwt_key_mapping(
 
     try:
         # Get old mapping for cache invalidation
-        old_mapping: Final = await _mapping_table(prisma_client).find_unique(where={"id": data.id})
+        old_mapping: Final = await JwtKeyMappingRowsRepository().record_by_id(data.id)
 
         if old_mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
@@ -302,7 +303,7 @@ async def delete_jwt_key_mapping(
 
     try:
         # Get old mapping for cache invalidation
-        old_mapping: Final = await _mapping_table(prisma_client).find_unique(where={"id": data.id})
+        old_mapping: Final = await JwtKeyMappingRowsRepository().record_by_id(data.id)
 
         if old_mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
@@ -344,12 +345,8 @@ async def list_jwt_key_mappings(
 
     try:
         skip: Final = (page - 1) * size
-        mappings: Final = await _mapping_table(prisma_client).find_many(
-            skip=skip,
-            take=size,
-            order={"created_at": "desc"},
-        )
-        total_count: Final = await _mapping_table(prisma_client).count()
+        mappings: Final = await JwtKeyMappingRowsRepository().records_by_created_at_desc_take_skip(size, skip)
+        total_count: Final = await JwtKeyMappingRowsRepository().count_records()
         return {
             "mappings": [_to_response(m) for m in mappings],
             "total_count": total_count,
@@ -381,7 +378,7 @@ async def info_jwt_key_mapping(
         raise HTTPException(status_code=500, detail="Database not connected")
 
     try:
-        mapping: Final = await _mapping_table(prisma_client).find_unique(where={"id": id})
+        mapping: Final = await JwtKeyMappingRowsRepository().record_by_id(id)
         if mapping is None:
             raise HTTPException(status_code=404, detail="Mapping not found")
         return _to_response(mapping)

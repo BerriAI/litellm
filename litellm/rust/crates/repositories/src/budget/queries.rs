@@ -55,6 +55,49 @@ pub(super) async fn find_budget(
     )
 }
 
+pub(super) async fn first_record_by_budget_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/first_record_by_budget_id.sql",
+        budget_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_budget_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/budget/queries/records_by_budget_id_in.sql",
+        budget_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!("src/budget/queries/records.sql")
+        .fetch_all(executor)
+        .await?)
+}
+
+pub(super) async fn record_by_budget_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/budget/queries/record_by_budget_id.sql", budget_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

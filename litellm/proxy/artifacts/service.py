@@ -40,6 +40,7 @@ from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.repeatable_read_transaction import RepeatableReadConnection, repeatable_read_transaction
+from litellm.repositories.rows.artifact import ArtifactRowsRepository
 from litellm.repositories.table_repositories import ArtifactCommentRepository, ArtifactRepository
 from litellm.repositories.user_repository import UserRepository
 
@@ -965,7 +966,7 @@ async def upload_revision(
 ) -> datetime | Refused | None:
     if artifact_id is None:
         limit: Final = settings.max_artifacts_per_user
-        if await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+        if await ArtifactRowsRepository().count_records_by_user_id(viewer.user_id, use_writer=True) >= limit:
             return _at_limit(limit)
         return None
     existing: Final = await _found(prisma_client, artifact_id)
@@ -1002,7 +1003,10 @@ async def prepare_publish(
     if isinstance(invited, Refused):
         return invited
     limit: Final = settings.max_artifacts_per_user
-    if existing is None and await _table(prisma_client).count(where={"user_id": viewer.user_id}) >= limit:
+    if (
+        existing is None
+        and await ArtifactRowsRepository().count_records_by_user_id(viewer.user_id, use_writer=True) >= limit
+    ):
         return _at_limit(limit)
     artifact_id: Final = existing.artifact_id if existing is not None else str(uuid.uuid4())
     previous: Final = _as_artifact(existing, viewer) if existing is not None else None

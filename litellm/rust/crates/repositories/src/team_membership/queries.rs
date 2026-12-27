@@ -307,6 +307,46 @@ pub(super) async fn archive_and_delete_member_keys(
     .await?)
 }
 
+pub(super) async fn records_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/records_by_team_id.sql",
+        team_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_team_id_and_budget_id_not_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    budget_id_not: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/records_by_team_id_and_budget_id_not_with_budget.sql",
+        team_id,
+        budget_id_not
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_team_id_in_and_user_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id_in: &[String],
+    user_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team_membership/queries/records_by_team_id_in_and_user_id_with_budget.sql",
+        team_id_in,
+        user_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

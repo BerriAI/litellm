@@ -40,6 +40,8 @@ from litellm.proxy.db.destructive_migrations import destructive_migration_runner
 from litellm.proxy.spend_tracking.ptu_feature_flag import is_ptu_cost_attribution_enabled
 from litellm.repositories.model_repository import ModelRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.daily_team_spend import DailyTeamSpendRowsRepository
+from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.utils import get_utc_datetime
 
@@ -467,7 +469,7 @@ async def _load_ptu_models(prisma_client: "PrismaClient", *, router: "Router | N
     The router is handed in rather than read off the proxy module, so a run prices exactly
     the deployments its caller declares and nothing a co-resident process left behind.
     """
-    rows: Final = await _proxy_model_table(prisma_client).find_many()
+    rows: Final = await ProxyModelRowsRepository().records()
     db_ids: Final = frozenset(model_id for row in rows if (model_id := str(getattr(row, "model_id", "") or "")))
     config_records: Final = _config_deployments(router, owned_by_db=db_ids)
     models: Final = tuple(chain.from_iterable(_parse_ptu_models(row) for row in (*rows, *config_records)))
@@ -625,9 +627,7 @@ async def _existing_sentinel_keys(
     billed must not bill that day again to the team that holds the share now.
     """
     date_range: Final = {"gte": start.isoformat(), "lte": end.isoformat()}
-    rows: Final = await _daily_team_spend_table(prisma_client).find_many(
-        where={"api_key": PTU_SENTINEL_API_KEY, "date": date_range}
-    )
+    rows: Final = await DailyTeamSpendRowsRepository().records_by_api_key_and_date(PTU_SENTINEL_API_KEY, date_range)
     return frozenset(
         (
             str(getattr(row, "model", "") or ""),

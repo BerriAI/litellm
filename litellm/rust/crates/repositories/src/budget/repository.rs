@@ -64,4 +64,83 @@ impl BudgetRepository {
             })
             .await
     }
+
+    pub async fn first_record_by_budget_id(
+        &self,
+        budget_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_budget_id(db, budget_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_budget_id_in(
+        &self,
+        budget_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_budget_id_in(db, budget_id_in).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_budget_id(
+        &self,
+        budget_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_BudgetTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_budget_id(db, budget_id).await
+                    })
+            })
+            .await
+    }
 }

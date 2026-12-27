@@ -51,6 +51,7 @@ from litellm.constants import (
     TERMINAL_RESPONSE_STATUSES,
 )
 from litellm.proxy.hooks.responses_id_security import decrypted_response_id
+from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.openai import ResponsesAPIResponse
@@ -458,8 +459,8 @@ class CheckResponsesCost:
         return charge
 
     async def _job_for_provider_id(self, provider_response_id: str) -> ManagedObjectRow | None:
-        return await _managed_object_table(self.prisma_client).find_first(
-            where={"model_object_id": provider_response_id, "file_purpose": "response"}
+        return await ManagedObjectRowsRepository().first_record_by_model_object_id_and_file_purpose(
+            provider_response_id, "response"
         )
 
     async def _rekey_by_provider_id(self, job: ManagedObjectRow) -> None:
@@ -470,8 +471,10 @@ class CheckResponsesCost:
     async def _tracked_job(self, response_id: str) -> ManagedObjectRow | None:
         if tracked := await self._job_for_provider_id(decrypted_response_id(response_id)):
             return tracked
-        stored_by_issued_id: Final = await _managed_object_table(self.prisma_client).find_first(
-            where={"unified_object_id": response_id, "file_purpose": "response"}
+        stored_by_issued_id: Final = (
+            await ManagedObjectRowsRepository().first_record_by_unified_object_id_and_file_purpose(
+                response_id, "response"
+            )
         )
         if stored_by_issued_id is not None and _keyed_by_issued_id(stored_by_issued_id):
             await self._rekey_by_provider_id(stored_by_issued_id)
@@ -550,14 +553,8 @@ class CheckResponsesCost:
                 f"CheckResponsesCost: stale cleanup failed (poll will continue): {cleanup_err}"
             )
 
-        jobs = await _managed_object_table(self.prisma_client).find_many(
-            where={
-                # bounded-ok: PENDING_RESPONSE_STATUSES is a two-value constant tuple
-                "status": {"in": list(PENDING_RESPONSE_STATUSES)},
-                "file_purpose": "response",
-            },
-            take=MAX_OBJECTS_PER_POLL_CYCLE,
-            order={"created_at": "asc"},
+        jobs = await ManagedObjectRowsRepository().records_by_status_in_and_file_purpose_by_created_at_asc_take(
+            list(PENDING_RESPONSE_STATUSES), "response", MAX_OBJECTS_PER_POLL_CYCLE
         )
 
         verbose_proxy_logger.debug(f"Found {len(jobs)} response jobs to check")

@@ -122,6 +122,9 @@ from litellm.repositories.budget_limits_repository import (
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.organization_membership import OrganizationMembershipRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
 )
@@ -548,7 +551,7 @@ def _default_team_membership(team: str | NewUserRequestTeam) -> NewUserRequestTe
 
 
 async def _fetch_user_team_ids(user_id: str, prisma_client: "PrismaClient") -> tuple[str, ...]:
-    user_row: Final = await _user_table(prisma_client).find_unique(where={"user_id": user_id})
+    user_row: Final = await UserRowsRepository().record_by_user_id(user_id)
     return tuple(user_row.teams) if user_row is not None else ()
 
 
@@ -1232,9 +1235,7 @@ async def _check_user_info_v2_access(
     # Helper: fetch the target user row (reused across branches). object_permission is included so
     # callers can read the user's MCP/vector-store entitlements without a second round trip.
     async def _fetch_target_user():
-        return await _user_table(prisma_client).find_unique(
-            where={"user_id": target_user_id}, include={"object_permission": True}
-        )
+        return await UserRowsRepository().record_by_user_id_with_object_permission(target_user_id)
 
     # Rule 1: Proxy admins — fetch and return the target row directly
     if user_api_key_has_admin_view(user_api_key_dict):
@@ -1247,7 +1248,7 @@ async def _check_user_info_v2_access(
     # Rule 3: Team admins can look up users in their teams
     if user_api_key_dict.user_id is not None:
         # Get caller's teams
-        caller_user: Final = await _user_table(prisma_client).find_unique(where={"user_id": user_api_key_dict.user_id})
+        caller_user: Final = await UserRowsRepository().record_by_user_id(user_api_key_dict.user_id)
         if caller_user is not None and caller_user.teams:
             # Fetch the target user ONCE, before the loop
             target_user: Final = await _fetch_target_user()
@@ -1255,7 +1256,7 @@ async def _check_user_info_v2_access(
                 return None
 
             # Get all teams the caller belongs to
-            teams: Final = await _team_table(prisma_client).find_many(where={"team_id": {"in": caller_user.teams}})
+            teams: Final = await TeamRowsRepository().records_by_team_id_in(caller_user.teams)
             for team in teams:
                 team_obj = LiteLLM_TeamTable.model_validate(team.model_dump())
                 if is_team_admin(user_api_key_dict=user_api_key_dict, team_obj=team_obj):
@@ -1286,15 +1287,13 @@ async def _target_in_caller_admin_org(
     caller_user_id: str,
     target_user_id: str,
 ) -> bool:
-    admin_memberships: Final = await _organization_membership_table(prisma_client).find_many(
-        where={"user_id": caller_user_id, "user_role": LitellmUserRoles.ORG_ADMIN.value}
+    admin_memberships: Final = await OrganizationMembershipRowsRepository().records_by_user_id_and_user_role(
+        caller_user_id, LitellmUserRoles.ORG_ADMIN.value
     )
     if not admin_memberships:
         return False
     admin_org_ids: Final = {membership.organization_id for membership in admin_memberships}
-    target_memberships: Final = await _organization_membership_table(prisma_client).find_many(
-        where={"user_id": target_user_id}
-    )
+    target_memberships: Final = await OrganizationMembershipRowsRepository().records_by_user_id(target_user_id)
     return any(membership.organization_id in admin_org_ids for membership in target_memberships)
 
 
@@ -1656,7 +1655,7 @@ async def _schedule_user_update_audit_log(
     if prisma_client is None:
         return
     try:
-        updated_user_row: Final = await _user_table(prisma_client).find_first(where={"user_id": response["user_id"]})
+        updated_user_row: Final = await UserRowsRepository().first_record_by_user_id(response["user_id"])
         if updated_user_row:
             user_row_typed: Final = LiteLLM_UserTable.model_validate(updated_user_row.model_dump(exclude_none=True))
             asyncio.create_task(
@@ -1834,9 +1833,9 @@ async def _update_single_user_helper(
 
     existing_user_row: BaseModel | None = None
     if user_request.user_id:
-        existing_user_row = await _user_table(prisma_client).find_first(where={"user_id": user_request.user_id})
+        existing_user_row = await UserRowsRepository().first_record_by_user_id(user_request.user_id)
     elif user_request.user_email:
-        existing_user_row = await _user_table(prisma_client).find_first(where={"user_email": user_request.user_email})
+        existing_user_row = await UserRowsRepository().first_record_by_user_email(user_request.user_email)
 
     non_default_values = {
         **requested_values,
@@ -2385,7 +2384,7 @@ async def bulk_user_update(
             }
             raise HTTPException(status_code=400, detail=bulk_password_error)
         # Optimized path for updating all users directly in database
-        all_users_in_db: Final = await _user_table(prisma_client).find_many(order={"created_at": "desc"})
+        all_users_in_db: Final = await UserRowsRepository().records_by_created_at_desc()
 
         if not all_users_in_db:
             raise HTTPException(
@@ -3005,11 +3004,8 @@ async def delete_user(
     caller_admin_org_ids: set[str] = set()
     if not caller_is_proxy_admin:
         caller_memberships: Final[Sequence[prisma_models.LiteLLM_OrganizationMembership]] = (
-            await _organization_membership_table(prisma_client).find_many(
-                where={
-                    "user_id": user_api_key_dict.user_id,
-                    "user_role": LitellmUserRoles.ORG_ADMIN.value,
-                }
+            await OrganizationMembershipRowsRepository().records_by_user_id_and_user_role(
+                user_api_key_dict.user_id, LitellmUserRoles.ORG_ADMIN.value
             )
             if user_api_key_dict.user_id
             else []
@@ -3025,8 +3021,8 @@ async def delete_user(
     # an N+1 DB call when delete_user is called with a large user_ids list.
     target_org_ids_by_user: Final[dict[str, set[str]]] = {}
     if not caller_is_proxy_admin:
-        all_target_memberships: Final = await _organization_membership_table(prisma_client).find_many(
-            where={"user_id": {"in": data.user_ids}}
+        all_target_memberships: Final = await OrganizationMembershipRowsRepository().records_by_user_id_in(
+            data.user_ids
         )
         for m in all_target_memberships:
             if not m.organization_id:
@@ -3035,7 +3031,7 @@ async def delete_user(
 
     user_rows: Final[list[prisma_models.LiteLLM_UserTable]] = []  # mutable-ok: filled while validating each target
     for user_id in data.user_ids:
-        user_row = await UserRepository(prisma_client).table.find_unique(where={"user_id": user_id})
+        user_row = await UserRowsRepository().record_by_user_id(user_id)
 
         if user_row is None:
             raise HTTPException(
@@ -3335,7 +3331,7 @@ async def _resolve_user_email_metadata(
     }
     if not user_ids:
         return {}
-    users: Final = await _user_table(prisma_client).find_many(where={"user_id": {"in": list(user_ids)}})
+    users: Final = await UserRowsRepository().records_by_user_id_in(list(user_ids))
     return {user.user_id: {"user_email": user.user_email, "user_alias": user.user_alias} for user in users}
 
 

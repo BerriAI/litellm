@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from pydantic import BaseModel, BeforeValidator, ValidationError
 
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.proxy_model import ProxyModelRowsRepository
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.router_weights import RouterWeights
 
@@ -119,9 +120,7 @@ async def validate_router_settings_weights(
         return
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Database unavailable while validating router weights")
-    stored_models: Final = await prisma_client.db.litellm_proxymodeltable.find_many(
-        where={"model_id": {"in": list(deployment_ids)}}
-    )
+    stored_models: Final = await ProxyModelRowsRepository().records_by_model_id_in(list(deployment_ids))
     stored_by_id: Final = {
         row.model_id: _RouterWeightDeployment.model_validate(row, from_attributes=True) for row in stored_models
     }

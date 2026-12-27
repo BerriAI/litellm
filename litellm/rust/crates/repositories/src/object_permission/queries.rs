@@ -65,6 +65,35 @@ pub(super) async fn has_app_grants(
     .await?)
 }
 
+pub(super) async fn record_by_object_permission_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    object_permission_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/object_permission/queries/record_by_object_permission_id.sql",
+        object_permission_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/object_permission/queries/records.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_blocked_tools_has_with_verification_tokens_and_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    blocked_tools_has: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!("src/object_permission/queries/records_by_blocked_tools_has_with_verification_tokens_and_teams.sql", blocked_tools_has).fetch_all(executor).await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

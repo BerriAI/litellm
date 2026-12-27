@@ -7,6 +7,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.models.deployment_warning import AdminIgnore
+from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 
 if TYPE_CHECKING:
@@ -31,7 +32,9 @@ class DeploymentWarningIgnoreRepository(PrismaTableRepository["prisma_models.Lit
     table_name = "litellm_uisettings"
 
     async def get_ignores(self) -> Mapping[str, AdminIgnore]:
-        db_record: Final = await self.table.find_unique(where={"id": DEPLOYMENT_WARNING_IGNORES_ROW_ID})
+        db_record: Final = await UiSettingsRowsRepository().record_by_id(
+            DEPLOYMENT_WARNING_IGNORES_ROW_ID, use_writer=self._use_writer
+        )
         return parse_ignores(db_record.ui_settings if db_record is not None else None)
 
     async def save_ignores(self, ignores: Mapping[str, AdminIgnore]) -> None:

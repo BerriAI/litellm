@@ -49,6 +49,8 @@ from litellm.proxy.mcp_server.db import (  # noqa: F401  # legacy module exports
     decrypt_credentials,
 )
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.rows.mcp_server import McpServerRowsRepository
+from litellm.repositories.rows.mcp_user_credentials import McpUserCredentialsRowsRepository
 from litellm.repositories.table_repositories import MCPUserCredentialsRepository
 from litellm.types.mcp import MCPCredentials
 
@@ -152,16 +154,16 @@ def classify_null_flow_row(
 async def backfill_null_oauth2_flows(prisma_client: PrismaClient) -> dict[BackfillRule, int]:
     """Classify every ``auth_type=oauth2`` row whose ``oauth2_flow`` is null; stamp the provable
     ones, warn on the ambiguous ones, and return counts per rule."""
-    null_rows: Final[Sequence[_MCPServerRow]] = await _mcp_server_table(prisma_client).find_many(
-        where={"auth_type": "oauth2", "oauth2_flow": None},
-    )
+    null_rows: Final[
+        Sequence[_MCPServerRow]
+    ] = await McpServerRowsRepository().records_by_auth_type_and_oauth2_flow_null("oauth2")
     if not null_rows:
         return {}
 
     server_ids: Final = [row.server_id for row in null_rows]
-    token_rows: Final[Sequence[_MCPUserCredentialRow]] = await _mcp_user_credentials_table(prisma_client).find_many(
-        where={"server_id": {"in": server_ids}},
-    )
+    token_rows: Final[
+        Sequence[_MCPUserCredentialRow]
+    ] = await McpUserCredentialsRowsRepository().records_by_server_id_in(server_ids)
     server_ids_with_oauth_tokens: Final[set[str]] = {
         token_row.server_id for token_row in token_rows if decode_oauth_payload(token_row.credential_b64) is not None
     }

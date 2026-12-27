@@ -1,0 +1,52 @@
+use super::queries;
+use crate::Database;
+
+pub struct DeletedVerificationTokenRepository {
+    database: Database,
+}
+
+impl DeletedVerificationTokenRepository {
+    pub fn new(database: Database) -> Self {
+        Self { database }
+    }
+
+    pub async fn first_record_by_token_by_deleted_at_desc(
+        &self,
+        token: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_DeletedVerificationToken"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_token_by_deleted_at_desc(db, token).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn first_record_by_key_id_by_deleted_at_asc(
+        &self,
+        key_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_DeletedVerificationToken"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_key_id_by_deleted_at_asc(db, key_id).await
+                    })
+            })
+            .await
+    }
+}

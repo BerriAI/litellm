@@ -79,6 +79,9 @@ from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.config_repository import CONFIG_PARAM_LOCK_SQL, ConfigRepository
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories.rows.sso_config import SsoConfigRowsRepository
+from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
 from litellm.repositories.table_repositories import (
     SSOConfigRepository,
     UISettingsRepository,
@@ -1379,9 +1382,7 @@ async def get_sso_settings():
     # Resolve the effective SSO config: the stored row wins, else the process
     # environment, else each field's default. Unlike the legacy read path this
     # does not write os.environ; a GET has no business mutating the environment.
-    sso_db_record: Final = await _sso_settings_mapping_db(SSOConfigRepository(prisma_client)).find_unique(
-        where={"id": "sso_config"}
-    )
+    sso_db_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
     sso_db_settings: Final = dict(sso_db_record.sso_settings) if sso_db_record and sso_db_record.sso_settings else None
     resolved: Final = resolve_sso_config(sso_db_settings, os.environ)
 
@@ -1426,7 +1427,9 @@ async def _load_environment_variables_param(
     from prisma.errors import PrismaError
 
     try:
-        entry: Final = await _config_param_db(repo).find_unique(where={"param_name": "environment_variables"})
+        entry: Final = await ConfigRowsRepository().record_by_param_name(
+            "environment_variables", use_writer=repo.use_writer
+        )
         param_value: Final = None if entry is None else _parse_environment_variables_param(entry.param_value)
     except (PrismaError, ValueError) as e:
         return e
@@ -1495,9 +1498,7 @@ async def update_sso_settings(
     # before-snapshot has the same shape as after_value, and rely on
     # create_config_audit_log's secret-name redaction to mask the
     # *_client_secret fields before the audit row is written.
-    existing_sso_record: Final = await _stored_sso_settings_db(SSOConfigRepository(prisma_client)).find_unique(
-        where={"id": "sso_config"}
-    )
+    existing_sso_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
     before_sso_data: dict[str, JsonValue] | None = None
     if existing_sso_record and existing_sso_record.sso_settings:
         stored = existing_sso_record.sso_settings
@@ -1976,9 +1977,7 @@ async def ui_setting_from_primary(prisma_client: object, name: str) -> object:
 
 @with_service_target(CONFIG_PARAMS_TARGET)
 async def ui_settings_from_primary(prisma_client: object) -> Mapping[str, JsonValue]:
-    record: Final = await _ui_settings_db(UISettingsRepository(prisma_client, use_writer=True)).find_unique(
-        where={"id": "ui_settings"}
-    )
+    record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings", use_writer=True)
     stored: Final = record.ui_settings if record else None
     return _UI_SETTINGS_OBJECT.validate_json(stored) if isinstance(stored, str) else stored or {}
 
@@ -2028,9 +2027,7 @@ async def get_ui_settings_cached() -> dict[str, JsonValue]:
     if prisma_client is None:
         return {}
 
-    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
-        where={"id": "ui_settings"}
-    )
+    db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
     ui_settings: dict[str, JsonValue] = {}
     if db_record and db_record.ui_settings:
         raw: Final = db_record.ui_settings
@@ -2088,9 +2085,7 @@ async def sync_ui_settings_to_general_settings(
     and fail closed if the current settings cannot be read.
     """
     try:
-        db_record: Final = await _ui_settings_db(
-            UISettingsRepository(prisma_client, use_writer=require_fresh)
-        ).find_unique(where={"id": "ui_settings"})
+        db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings", use_writer=require_fresh)
         stored: Final = (db_record.ui_settings if db_record else None) or "{}"
         parsed: Final = (
             _UI_SETTINGS_OBJECT.validate_json(stored)
@@ -2188,9 +2183,7 @@ async def update_background_chat_settings(
 
 
 async def _refresh_stored_ui_settings(prisma_client: object) -> Mapping[str, JsonValue]:
-    db_record: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
-        where={"id": "ui_settings"}
-    )
+    db_record: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
 
     stored: Final = (db_record.ui_settings if db_record else None) or "{}"
     parsed: Final = json.loads(stored) if isinstance(stored, str) else stored

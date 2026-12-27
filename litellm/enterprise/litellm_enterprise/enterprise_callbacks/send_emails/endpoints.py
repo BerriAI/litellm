@@ -6,7 +6,6 @@ import json
 from typing import Dict, Final, cast
 
 from fastapi import APIRouter, Depends, HTTPException
-from pydantic import JsonValue
 from litellm_enterprise.types.enterprise_callbacks.send_emails import (
     DefaultEmailSettings,
     EmailEvent,
@@ -14,12 +13,14 @@ from litellm_enterprise.types.enterprise_callbacks.send_emails import (
     EmailEventSettingsResponse,
     EmailEventSettingsUpdateRequest,
 )
+from pydantic import JsonValue
 
 from litellm._logging import verbose_proxy_logger
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.utils import PrismaClient
+from litellm.repositories.rows.config import ConfigRowsRepository
 
 router = APIRouter()
 
@@ -32,17 +33,12 @@ async def _get_email_settings(prisma_client) -> Dict[str, bool]:
     """Helper function to get email settings from general_settings in db"""
     try:
         # Get general settings from db
-        general_settings_entry = await prisma_client.db.litellm_config.find_unique(
-            where={"param_name": "general_settings"}
-        )
+        general_settings_entry = await ConfigRowsRepository().record_by_param_name("general_settings")
 
         # Initialize with default email settings
         settings_dict = DefaultEmailSettings.get_defaults()
 
-        if (
-            general_settings_entry is not None
-            and general_settings_entry.param_value is not None
-        ):
+        if general_settings_entry is not None and general_settings_entry.param_value is not None:
             # Get general settings value
             general_settings: Final = (
                 cast(Dict[str, object], json.loads(general_settings_entry.param_value))
@@ -59,9 +55,7 @@ async def _get_email_settings(prisma_client) -> Dict[str, bool]:
 
         return settings_dict
     except Exception as e:
-        verbose_proxy_logger.error(
-            f"Error getting email settings from general_settings: {str(e)}"
-        )
+        verbose_proxy_logger.error(f"Error getting email settings from general_settings: {str(e)}")
         # Return default settings in case of error
         return DefaultEmailSettings.get_defaults()
 
@@ -74,14 +68,10 @@ async def _save_email_settings(prisma_client, settings: Dict[str, bool]):
         section_name="general_settings", changed_keys={"email_settings": cast(JsonValue, settings)}
     )
     try:
-        verbose_proxy_logger.debug(
-            f"Saving email settings to general_settings: {settings}"
-        )
+        verbose_proxy_logger.debug(f"Saving email settings to general_settings: {settings}")
 
         # Get current general settings
-        general_settings_entry = await prisma_client.db.litellm_config.find_unique(
-            where={"param_name": "general_settings"}
-        )
+        general_settings_entry = await ConfigRowsRepository().record_by_param_name("general_settings")
 
         # Initialize general settings dict
         general_settings: Final = (

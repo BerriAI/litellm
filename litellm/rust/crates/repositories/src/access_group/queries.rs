@@ -44,6 +44,52 @@ pub(super) async fn find_access_group(
     .await?)
 }
 
+pub(super) async fn record_by_access_group_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/record_by_access_group_id.sql",
+        access_group_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_created_at_desc(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/access_group/queries/records_by_created_at_desc.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_access_group_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/records_by_access_group_id_in.sql",
+        access_group_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn record_by_access_group_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    access_group_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/access_group/queries/record_by_access_group_name.sql",
+        access_group_name
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

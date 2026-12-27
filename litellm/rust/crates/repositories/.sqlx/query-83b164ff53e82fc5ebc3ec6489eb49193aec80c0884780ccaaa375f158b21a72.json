@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'budget_limits', r.\"budget_limits\"::text,\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_models', COALESCE(to_jsonb(r.\"allowed_models\"), '[]'::jsonb),\n    'temp_budget_expiry', to_char(r.\"temp_budget_expiry\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_BudgetTable\" AS r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "83b164ff53e82fc5ebc3ec6489eb49193aec80c0884780ccaaa375f158b21a72"
+}

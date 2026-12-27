@@ -37,4 +37,86 @@ impl ProjectRepository {
             })
             .await
     }
+
+    pub async fn record_by_project_id(
+        &self,
+        project_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_ProjectTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_project_id(db, project_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_with_budget_and_object_permission(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ProjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_with_budget_and_object_permission(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_project_id_with_budget_and_object_permission(
+        &self,
+        project_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_ProjectTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_project_id_with_budget_and_object_permission(
+                            db, project_id,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_team_id(
+        &self,
+        team_id: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_ProjectTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_team_id(db, team_id).await
+                    })
+            })
+            .await
+    }
 }

@@ -20,7 +20,9 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.guardrails.usage_tracking import guardrail_status_to_action, latency_columns_are_missing
 from litellm.repositories.prisma_protocols import TableActions
-from litellm.repositories.spend_logs_repository import SpendLogsRepository
+from litellm.repositories.rows.guardrail import GuardrailRowsRepository
+from litellm.repositories.rows.policy import PolicyRowsRepository
+from litellm.repositories.rows.spend_log import SpendLogRowsRepository
 from litellm.repositories.table_repositories import (
     DailyGuardrailMetricsRepository,
     DailyGuardrailUsageUnitsRepository,
@@ -651,7 +653,7 @@ async def guardrails_usage_overview(
     from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
 
     try:
-        db_guardrails: Final = await _guardrails_table(prisma_client).find_many()
+        db_guardrails: Final = await GuardrailRowsRepository().records()
         seen_ids: Final = {gid for g in db_guardrails if (gid := _get_guardrail_field(g, "guardrail_id")) is not None}
         config_guardrails: Final = [
             g for g in IN_MEMORY_GUARDRAIL_HANDLER.list_config_guardrails() if g.get("guardrail_id") not in seen_ids
@@ -1008,9 +1010,9 @@ async def guardrails_usage_logs(
         request_ids: Final = [r.request_id for r in index_rows[:page_size]]
         if not request_ids:
             return UsageLogsResponse(logs=[], total=total, page=page, page_size=page_size)
-        spend_logs: Final[Sequence[prisma_models.LiteLLM_SpendLogs]] = await SpendLogsRepository(
-            prisma_client
-        ).table.find_many(where={"request_id": {"in": request_ids}})
+        spend_logs: Final[
+            Sequence[prisma_models.LiteLLM_SpendLogs]
+        ] = await SpendLogRowsRepository().records_by_request_id_in(request_ids)
         log_by_id: Final = {s.request_id: s for s in spend_logs}
         logs_out: Final[list[UsageLogEntry]] = []
         for r in index_rows[:page_size]:
@@ -1050,7 +1052,7 @@ async def policies_usage_overview(
     start, end = _resolve_usage_window(start_date, end_date)
 
     try:
-        policies: Final = await _policies_table(prisma_client).find_many()
+        policies: Final = await PolicyRowsRepository().records()
         metrics: Final[Sequence[prisma_models.LiteLLM_DailyPolicyMetrics]] = await _find_daily_policy_metrics(
             prisma_client, where={"date": {"gte": start, "lte": end}}
         )

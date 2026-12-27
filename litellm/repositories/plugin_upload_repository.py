@@ -30,6 +30,8 @@ from litellm.models.plugin_upload import (
 )
 from litellm.repositories.plugin_publication import PluginPublicationTransaction, publish_plugin, verified_archive
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.claude_code_plugin import ClaudeCodePluginRowsRepository
+from litellm.repositories.rows.claude_code_plugin_download import ClaudeCodePluginDownloadRowsRepository
 from litellm.repositories.table_repositories import ClaudeCodePluginRepository
 
 if TYPE_CHECKING:
@@ -166,7 +168,7 @@ class PluginUploadRepository:
         return verified_archive(version.content.decode(), version.manifest_json)
 
     async def get_plugin(self, name: str) -> PluginSnapshot | None:
-        row: Final = await self._plugins.find_unique(where={"name": name})
+        row: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
         if row is None:
             return None
         return PluginSnapshot(
@@ -182,7 +184,7 @@ class PluginUploadRepository:
         )
 
     async def get_metadata(self, name: str) -> PluginArchiveMetadata | None:
-        plugin: Final = await self._plugins.find_unique(where={"name": name})
+        plugin: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
         if plugin is None:
             return None
         return _archive_metadata(plugin)
@@ -258,10 +260,12 @@ class PluginUploadRepository:
         return PluginDownloadResult.RECORDED
 
     async def downloads(self, name: str, limit: int, cursor: int | None) -> PluginDownloadsResponse | None:
-        plugin: Final = await self._plugins.find_unique(where={"name": name})
+        plugin: Final = await ClaudeCodePluginRowsRepository().record_by_name(name, use_writer=True)
         if plugin is None:
             return None
-        total: Final = await self._downloads.count(where={"plugin_id": plugin.id})
+        total: Final = await ClaudeCodePluginDownloadRowsRepository().count_records_by_plugin_id(
+            plugin.id, use_writer=True
+        )
         rows: Final = await self._downloads.find_many(
             where={"plugin_id": plugin.id, **({"id": {"lt": cursor}} if cursor is not None else {})},
             order={"id": "desc"},

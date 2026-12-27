@@ -75,6 +75,8 @@ from litellm.proxy.management_endpoints.common_daily_activity import get_daily_a
 from litellm.proxy.mcp_server.ui_session_utils import is_ui_session_credential
 from litellm.proxy.utils import PrismaClient, get_custom_url
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.rows.agent import AgentRowsRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
 from litellm.types.agents import (
     AgentCard,
     AgentConfig,
@@ -157,9 +159,7 @@ async def _attach_keys_to_agents(agents: Sequence[AgentResponse], prisma_client)
     )
     if not agent_ids:
         return
-    key_rows: Final = await prisma_client.db.litellm_verificationtoken.find_many(
-        where={"agent_id": {"in": agent_ids}},
-    )
+    key_rows: Final = await KeyLookupRowsRepository().records_by_agent_id_in(agent_ids)
     keys_by_agent: Final[dict[str, list[AgentKeySummary]]] = {}
     for row in key_rows:
         keys_by_agent.setdefault(row.agent_id, []).append(
@@ -351,7 +351,7 @@ class _AgentDailyActivityScope(NamedTuple):
 async def _owned_agent_ids(*, user_id: str | None, prisma_client: PrismaClient) -> frozenset[str]:
     if user_id is None:
         return frozenset()
-    owned_records: Final = await agents_table(prisma_client).find_many(where={"created_by": user_id})
+    owned_records: Final = await AgentRowsRepository().records_by_created_by(user_id)
     return frozenset(agent.agent_id for agent in owned_records)
 
 
@@ -400,7 +400,7 @@ async def resolve_agent_daily_activity_scope(
     )
 
     agent_records: Final = await unless_database_fails(
-        agents_table(prisma_client).find_many(where={})
+        AgentRowsRepository().records()
         if resolved_agent_ids is None
         else find_many_in(agents_table(prisma_client), "agent_id", resolved_agent_ids),
         (),
@@ -479,9 +479,7 @@ async def get_agents(
                 for alias_id in global_agent_registry.ids_for_agent(agent.agent_id)
             )
             if agent_ids:
-                db_agents: Final = await agents_table(prisma_client).find_many(
-                    where={"agent_id": {"in": agent_ids}},
-                )
+                db_agents: Final = await AgentRowsRepository().records_by_agent_id_in(agent_ids)
                 spend_map: Final = {a.agent_id: a.spend for a in db_agents}
                 for agent in returned_agents:
                     matched_spends = tuple(
@@ -852,9 +850,8 @@ async def get_agent_by_id(
     try:
         agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
         if agent is None:
-            agent_row: Final = await agents_table(prisma_client).find_unique(
-                where={"agent_id": agent_id},
-                include={"object_permission": True, "identity": True},
+            agent_row: Final = await AgentRowsRepository().record_by_agent_id_with_object_permission_and_identity(
+                agent_id
             )
             if agent_row is not None:
                 agent_dict: Final = agent_row.model_dump()
@@ -866,7 +863,7 @@ async def get_agent_by_id(
                 agent = AgentResponse(**agent_dict)
         else:
             # Agent found in memory — refresh spend from DB
-            db_row: Final = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
+            db_row: Final = await AgentRowsRepository().record_by_agent_id(agent_id)
             if db_row is not None:
                 agent.spend = db_row.spend
 
@@ -947,9 +944,7 @@ async def update_agent(
 
     try:
         # Check if agent exists
-        existing_agent = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
-        )
+        existing_agent = await AgentRowsRepository().record_by_agent_id_with_identity(agent_id)
         if existing_agent is not None:
             existing_agent = existing_agent.model_dump()
 
@@ -1067,9 +1062,7 @@ async def patch_agent(
 
     try:
         # Check if agent exists
-        existing_agent = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
-        )
+        existing_agent = await AgentRowsRepository().record_by_agent_id_with_identity(agent_id)
         if existing_agent is not None:
             existing_agent = existing_agent.model_dump()
 
@@ -1172,9 +1165,7 @@ async def delete_agent(
 
     try:
         # Check if agent exists
-        existing_agent = await agents_table(prisma_client).find_unique(
-            where={"agent_id": agent_id}, include={"identity": True}
-        )
+        existing_agent = await AgentRowsRepository().record_by_agent_id_with_identity(agent_id)
         if existing_agent is not None:
             existing_agent = dict[str, object](existing_agent)
 
@@ -1327,7 +1318,7 @@ async def make_agent_public(
         agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
         if agent is None:
             # check if agent exists in DB
-            agent = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
+            agent = await AgentRowsRepository().record_by_agent_id(agent_id)
             if agent is not None:
                 agent = AgentResponse(**agent.model_dump())
 
@@ -1439,7 +1430,7 @@ async def make_agents_public(
             agent = AGENT_REGISTRY.get_agent_by_id(agent_id=agent_id)
             if agent is None:
                 # check if agent exists in DB
-                agent = await agents_table(prisma_client).find_unique(where={"agent_id": agent_id})
+                agent = await AgentRowsRepository().record_by_agent_id(agent_id)
                 if agent is not None:
                     agent = AgentResponse(**agent.model_dump())
 

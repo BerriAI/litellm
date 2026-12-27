@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'vector_store_metadata', r.\"vector_store_metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'litellm_params', r.\"litellm_params\"::text\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ManagedVectorStoresTable\" AS r\nORDER BY r.\"created_at\" DESC\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "12b6f08a0963c489dc56b4b8a4ae6e35db7a8e53e1870dd76b6bfac27392ec4b"
+}

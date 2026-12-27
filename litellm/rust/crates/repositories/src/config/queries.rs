@@ -29,6 +29,49 @@ pub(super) async fn find_config_params(
     .await?)
 }
 
+pub(super) async fn record_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/config/queries/record_by_param_name.sql", param_name)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!("src/config/queries/records.sql")
+        .fetch_all(executor)
+        .await?)
+}
+
+pub(super) async fn first_record_by_param_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/first_record_by_param_name.sql",
+        param_name
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_param_name_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    param_name_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/config/queries/records_by_param_name_in.sql",
+        param_name_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

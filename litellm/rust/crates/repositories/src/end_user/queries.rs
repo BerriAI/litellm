@@ -59,6 +59,72 @@ pub(super) async fn find_restricted_end_user_ids(
     .await?)
 }
 
+pub(super) async fn record_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/end_user/queries/record_by_user_id.sql", user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_user_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/end_user/queries/records_by_user_id_in.sql", user_id_in)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn first_record_by_user_id_with_budget_and_object_permission(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/first_record_by_user_id_with_budget_and_object_permission.sql",
+        user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!("src/end_user/queries/records.sql")
+        .fetch_all(executor)
+        .await?)
+}
+
+pub(super) async fn first_record_by_user_id_with_budget(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/first_record_by_user_id_with_budget.sql",
+        user_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_budget_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    budget_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/end_user/queries/records_by_budget_id_in.sql",
+        budget_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

@@ -2,51 +2,147 @@
 //! hands its answers to Python as plain values or JSON text for `model_validate_json`.
 
 mod access_group;
+mod adaptive_router_state;
+mod agent;
 mod agent_identity;
+mod alert;
+mod app;
+mod app_group;
+mod artifact;
 mod audit_log;
+mod auto_router_session;
 mod budget;
 mod budget_window_spend;
+mod cache_config;
+mod claude_code_plugin;
+mod claude_code_plugin_download;
+mod config;
+mod config_overrides;
 mod credential;
+mod customer_budget_increase_request;
 mod customer_hierarchy;
+mod customer_member;
+mod customer_organization;
+mod customer_team;
+mod daily_team_spend;
+mod deleted_team;
+mod deleted_verification_token;
+mod deprecated_verification_token;
 mod end_user;
+mod guardrail;
+mod invitation_link;
 mod jwt_key_mapping;
 mod key;
 mod key_lookup;
 mod key_owners;
+mod managed_file;
+mod managed_file_content;
+mod managed_object;
+mod managed_vector_store_index;
+mod managed_vector_stores;
+mod mcp_server;
+mod mcp_server_oauth_client;
+mod mcp_toolset;
+mod mcp_user_credentials;
+mod model;
 mod model_access_group;
 mod object_permission;
 mod organization;
+mod organization_membership;
+mod policy;
+mod policy_attachment;
 mod project;
+mod prompt;
 mod proxy_model;
+mod search_tools;
+mod shadow_eval_attempt;
+mod shadow_eval_job;
+mod skills;
 mod spend_log;
+mod sso_config;
+mod sso_identity_assertion;
 mod tag;
 mod team;
 mod team_membership;
+mod tool;
+mod ui_settings;
 mod user;
+mod user_notifications;
+mod user_provider_credentials;
 mod workflow;
 
 pub(crate) use access_group::RustAccessGroupRepository;
+pub(crate) use adaptive_router_state::RustAdaptiveRouterStateRepository;
+pub(crate) use agent::RustAgentRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
+pub(crate) use alert::RustAlertRepository;
+pub(crate) use app::RustAppRepository;
+pub(crate) use app_group::RustAppGroupRepository;
+pub(crate) use artifact::RustArtifactRepository;
 pub(crate) use audit_log::RustAuditLogRepository;
+pub(crate) use auto_router_session::RustAutoRouterSessionRepository;
 pub(crate) use budget::RustBudgetRepository;
 pub(crate) use budget_window_spend::RustBudgetWindowSpendRepository;
+pub(crate) use cache_config::RustCacheConfigRepository;
+pub(crate) use claude_code_plugin::RustClaudeCodePluginRepository;
+pub(crate) use claude_code_plugin_download::RustClaudeCodePluginDownloadRepository;
+pub(crate) use config::RustConfigRepository;
+pub(crate) use config_overrides::RustConfigOverridesRepository;
 pub(crate) use credential::RustCredentialRepository;
+pub(crate) use customer_budget_increase_request::RustCustomerBudgetIncreaseRequestRepository;
 pub(crate) use customer_hierarchy::RustCustomerHierarchyRepository;
+pub(crate) use customer_member::RustCustomerMemberRepository;
+pub(crate) use customer_organization::RustCustomerOrganizationRepository;
+pub(crate) use customer_team::RustCustomerTeamRepository;
+pub(crate) use daily_team_spend::RustDailyTeamSpendRepository;
+pub(crate) use deleted_team::RustDeletedTeamRepository;
+pub(crate) use deleted_verification_token::RustDeletedVerificationTokenRepository;
+pub(crate) use deprecated_verification_token::RustDeprecatedVerificationTokenRepository;
 pub(crate) use end_user::RustEndUserRepository;
+pub(crate) use guardrail::RustGuardrailRepository;
+pub(crate) use invitation_link::RustInvitationLinkRepository;
 pub(crate) use jwt_key_mapping::RustJwtKeyMappingRepository;
 pub(crate) use key::RustKeyRepository;
 pub(crate) use key_lookup::RustKeyLookupRepository;
 pub(crate) use key_owners::RustKeyOwnersRepository;
+pub(crate) use managed_file::RustManagedFileRepository;
+pub(crate) use managed_file_content::RustManagedFileContentRepository;
+pub(crate) use managed_object::RustManagedObjectRepository;
+pub(crate) use managed_vector_store_index::RustManagedVectorStoreIndexRepository;
+pub(crate) use managed_vector_stores::RustManagedVectorStoresRepository;
+pub(crate) use mcp_server::RustMcpServerRepository;
+pub(crate) use mcp_server_oauth_client::RustMcpServerOauthClientRepository;
+pub(crate) use mcp_toolset::RustMcpToolsetRepository;
+pub(crate) use mcp_user_credentials::RustMcpUserCredentialsRepository;
+pub(crate) use model::RustModelRepository;
 pub(crate) use model_access_group::RustModelAccessGroupRepository;
 pub(crate) use object_permission::RustObjectPermissionRepository;
 pub(crate) use organization::RustOrganizationRepository;
+pub(crate) use organization_membership::RustOrganizationMembershipRepository;
+pub(crate) use policy::RustPolicyRepository;
+pub(crate) use policy_attachment::RustPolicyAttachmentRepository;
 pub(crate) use project::RustProjectRepository;
+pub(crate) use prompt::RustPromptRepository;
 pub(crate) use proxy_model::RustProxyModelRepository;
+pub(crate) use search_tools::RustSearchToolsRepository;
+pub(crate) use shadow_eval_attempt::RustShadowEvalAttemptRepository;
+pub(crate) use shadow_eval_job::RustShadowEvalJobRepository;
+pub(crate) use skills::RustSkillsRepository;
 pub(crate) use spend_log::RustSpendLogRepository;
+pub(crate) use sso_config::RustSsoConfigRepository;
+pub(crate) use sso_identity_assertion::RustSsoIdentityAssertionRepository;
 pub(crate) use tag::RustTagRepository;
 pub(crate) use team::RustTeamRepository;
 pub(crate) use team_membership::RustTeamMembershipRepository;
+pub(crate) use tool::RustToolRepository;
+pub(crate) use ui_settings::RustUiSettingsRepository;
 pub(crate) use user::RustUserRepository;
+pub(crate) use user_notifications::RustUserNotificationsRepository;
+pub(crate) use user_provider_credentials::RustUserProviderCredentialsRepository;
+fn record_json(row: litellm_repositories::RawJson) -> String {
+    Box::<str>::from(row.0).into_string()
+}
+
 pub(crate) use workflow::RustWorkflowRepository;
 
 fn json<T: serde::Serialize>(value: Option<&T>) -> pyo3::PyResult<Option<String>> {
@@ -73,6 +169,14 @@ fn json_document(column: &str, text: String) -> pyo3::PyResult<Box<serde_json::v
     serde_json::value::RawValue::from_string(text).map_err(|error| {
         pyo3::exceptions::PyValueError::new_err(format!("{column} is not JSON: {error}"))
     })
+}
+
+fn read_side(use_writer: bool, prefer_writer: bool) -> litellm_repositories::Side {
+    if prefer_writer && !use_writer {
+        litellm_repositories::Side::PreferWriter
+    } else {
+        side(use_writer)
+    }
 }
 
 fn side(use_writer: bool) -> litellm_repositories::Side {

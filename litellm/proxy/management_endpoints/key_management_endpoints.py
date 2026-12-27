@@ -258,10 +258,15 @@ from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.proxy_model_repository import ProxyModelRepository
+from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories.rows.deleted_verification_token import DeletedVerificationTokenRowsRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.project import ProjectRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import (
     DeletedVerificationTokenRepository,
 )
-from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
@@ -1577,9 +1582,7 @@ async def validate_team_id_used_in_service_account_request(
         )
 
     # check if team_id exists in the database
-    team: Final = await _prisma_table(TeamRepository(prisma_client)).find_unique(
-        where={"team_id": team_id},
-    )
+    team: Final = await TeamRowsRepository().record_by_team_id(team_id)
     if team is None:
         raise HTTPException(
             status_code=400,
@@ -1773,9 +1776,7 @@ def _member_key_request(data: GenerateKeyRequest, acting_as_team_admin: bool) ->
 async def _stored_user_role(prisma_client: PrismaClient | None, user_id: str | None) -> str | None:
     if prisma_client is None or user_id is None:
         return None
-    user_row: Final = await _prisma_table(UserRepository(prisma_client, use_writer=True)).find_unique(
-        where={"user_id": user_id}
-    )
+    user_row: Final = await UserRowsRepository().record_by_user_id(user_id, use_writer=True)
     return user_row.user_role if user_row is not None else None
 
 
@@ -2629,7 +2630,7 @@ async def _check_key_project_team(
     key_team_id: str | None,
     prisma_client: PrismaClient,
 ) -> str | None:
-    project_record: Final = await _writer_project_table(prisma_client).find_unique(where={"project_id": project_id})
+    project_record: Final = await ProjectRowsRepository().record_by_project_id(project_id, use_writer=True)
     if project_record is None:
         raise KeyProjectBindingError(
             status_code=404,
@@ -2778,9 +2779,8 @@ async def _validate_caller_can_assign_key_org(
             detail="Cannot assign a key to an organization without a user_id on the caller's token",
         )
 
-    user_row: Final = await _prisma_table(UserRepository(prisma_client)).find_unique(
-        where={"user_id": user_api_key_dict.user_id},
-        include={"organization_memberships": True},
+    user_row: Final = await UserRowsRepository().record_by_user_id_with_organization_memberships(
+        user_api_key_dict.user_id
     )
     memberships: Final = getattr(user_row, "organization_memberships", None) if user_row else None
     member_org_ids: Final = {
@@ -2816,9 +2816,7 @@ async def _check_org_key_limits(
     # get all organization keys
     # calculate allocated tpm/rpm limit
     # check if specified tpm/rpm limit is greater than allocated tpm/rpm limit
-    keys = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-        where={"organization_id": org_table.organization_id},
-    )
+    keys = await KeyLookupRowsRepository().records_by_organization_id(org_table.organization_id)
     # Exclude the key being updated to avoid double-counting its limits.
     # data.key may be a raw key (sk-...) or a pre-hashed token_id.
     if isinstance(data, UpdateKeyRequest) and data.key is not None:
@@ -3931,9 +3929,9 @@ async def _get_and_validate_existing_key(
     if token is not None:
         hashed_token: Final = hash_token_if_needed(token=token)
 
-        existing_key_row: Final[LiteLLM_VerificationToken | None] = await _prisma_table(
-            VerificationTokenRepository(prisma_client)
-        ).find_unique(where={"token": hashed_token}, include={"object_permission": True})
+        existing_key_row: Final[
+            LiteLLM_VerificationToken | None
+        ] = await KeyLookupRowsRepository().record_by_token_with_object_permission(hashed_token)
 
         if existing_key_row is None:
             raise ProxyException(
@@ -3953,9 +3951,7 @@ async def _get_and_validate_existing_key(
             code=status.HTTP_400_BAD_REQUEST,
         )
 
-    rows: Sequence[LiteLLM_VerificationToken] = await _prisma_table(
-        VerificationTokenRepository(prisma_client)
-    ).find_many(where={"key_alias": key_alias}, take=2)
+    rows: Sequence[LiteLLM_VerificationToken] = await KeyLookupRowsRepository().records_by_key_alias_take(key_alias, 2)
 
     if len(rows) == 0:
         raise ProxyException(
@@ -4767,7 +4763,7 @@ async def fleet_key_delete(
         raise HTTPException(status_code=403, detail="Only proxy admins can delete fleet keys.")
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    row: Final = await _writer_verification_token_table(prisma_client).find_unique(where={"key_id": data.key_id})
+    row: Final = await KeyLookupRowsRepository().record_by_key_id(data.key_id, use_writer=True)
     if row is None:
         return Response(status_code=204)
     deleted, keys_being_deleted = await delete_verification_tokens(
@@ -4798,9 +4794,7 @@ async def _select_fleet_key(
         raise HTTPException(status_code=400, detail="Only fleet-managed key limits may be updated.")
     if prisma_client is None:
         raise HTTPException(status_code=503, detail="Database not connected.")
-    row: Final = await _writer_verification_token_table(prisma_client).find_unique(
-        where={"key_id": key_id}, include={"object_permission": True}
-    )
+    row: Final = await KeyLookupRowsRepository().record_by_key_id_with_object_permission(key_id, use_writer=True)
     if row is None:
         raise HTTPException(status_code=404, detail="Regional key not found.")
     return LiteLLM_VerificationToken.model_validate(row, from_attributes=True)
@@ -5695,9 +5689,7 @@ async def bulk_update_team_keys(
             seen_hashes.add(h)
             requested_tokens.append(k)
             hashed_key_ids.append(h)
-        existing_keys = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-            where={"team_id": data.team_id, "token": {"in": hashed_key_ids}}
-        )
+        existing_keys = await KeyLookupRowsRepository().records_by_team_id_and_token_in(data.team_id, hashed_key_ids)
 
     # Anchor membership check on data.team_id (not existing_keys[0]); empty result must still gate non-admins.
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN.value:
@@ -6037,10 +6029,7 @@ async def info_key_fn_v2(
         # Resolve key_aliases to tokens so we never pass token=None (unbounded query)
         tokens_to_query: Final = list(data.keys) if data.keys else []
         if data.key_aliases:
-            alias_rows: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-                where={"key_alias": {"in": data.key_aliases}},
-                include={"litellm_budget_table": True},
-            )
+            alias_rows: Final = await KeyLookupRowsRepository().records_by_key_alias_in_with_budget(data.key_aliases)
             alias_tokens: Final = [row.token for row in alias_rows if row.token]
             tokens_to_query.extend(alias_tokens)
 
@@ -6178,10 +6167,7 @@ async def info_key_fn(
                 code=status.HTTP_400_BAD_REQUEST,
             )
         hashed_key: str | None = hash_token_if_needed(token=key)
-        live_key_info: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-            where={"token": hashed_key},
-            include={"litellm_budget_table": True},
-        )
+        live_key_info: Final = await KeyLookupRowsRepository().record_by_token_with_budget(hashed_key)
         key_info: Final = (
             live_key_info
             if live_key_info is not None
@@ -6247,9 +6233,8 @@ async def info_key_fn(
 async def _find_deleted_key_info(
     prisma_client: PrismaClient, hashed_key: str | None
 ) -> LiteLLM_DeletedVerificationToken | None:
-    archived_row: Final = await _deleted_verification_token_table(prisma_client).find_first(
-        where={"token": hashed_key},
-        order={"deleted_at": "desc"},
+    archived_row: Final = await DeletedVerificationTokenRowsRepository().first_record_by_token_by_deleted_at_desc(
+        hashed_key
     )
     if archived_row is None:
         return None
@@ -6766,9 +6751,7 @@ async def delete_verification_tokens(
             tokens = hashed_tokens
             _keys_being_deleted: Final[list[LiteLLM_VerificationToken]] = cast(  # cast-ok: find_many returns a list
                 "list[LiteLLM_VerificationToken]",
-                await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-                    where={"token": {"in": hashed_tokens}}
-                ),
+                await KeyLookupRowsRepository().records_by_token_in(hashed_tokens),
             )
 
             if len(_keys_being_deleted) == 0:
@@ -6972,9 +6955,7 @@ async def delete_key_aliases(
     user_api_key_dict: UserAPIKeyAuth,
     litellm_changed_by: str | None = None,
 ) -> tuple[dict[str, object] | None, list[LiteLLM_VerificationToken]]:
-    _keys_being_deleted: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_many(
-        where={"key_alias": {"in": key_aliases}}
-    )
+    _keys_being_deleted: Final = await KeyLookupRowsRepository().records_by_key_alias_in(key_aliases)
 
     tokens: Final = [key.token for key in _keys_being_deleted]
     return await delete_verification_tokens(
@@ -7043,7 +7024,7 @@ async def reencrypt_credentials_for_aes_migration(
         await publish_config_change(redis_cache=coordination_redis_cache(), object_type="litellm_proxymodeltable")
     # 3. process config table
     try:
-        config = await _config_table(prisma_client, use_writer=True).find_many()
+        config = await ConfigRowsRepository().records(use_writer=True)
     except Exception:
         config = None
 
@@ -7779,9 +7760,7 @@ async def regenerate_key_fn(
         else:
             hashed_api_key = hash_token(key)
 
-        _key_in_db: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-            where={"token": hashed_api_key},
-        )
+        _key_in_db: Final = await KeyLookupRowsRepository().record_by_token(hashed_api_key)
         if _key_in_db is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -8066,10 +8045,7 @@ async def reset_key_spend_fn(
         else:
             hashed_api_key = hash_token(key)
 
-        _key_in_db: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-            where={"token": hashed_api_key},
-            include={"litellm_budget_table": True},
-        )
+        _key_in_db: Final = await KeyLookupRowsRepository().record_by_token_with_budget(hashed_api_key)
         if _key_in_db is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -8157,10 +8133,9 @@ async def validate_key_list_check(
             param="user_id",
             code=status.HTTP_403_FORBIDDEN,
         )
-    complete_user_info_db_obj: Final[BaseModel | None] = await _prisma_table(UserRepository(prisma_client)).find_unique(
-        where={"user_id": user_api_key_dict.user_id},
-        include={"organization_memberships": True},
-    )
+    complete_user_info_db_obj: Final[
+        BaseModel | None
+    ] = await UserRowsRepository().record_by_user_id_with_organization_memberships(user_api_key_dict.user_id)
 
     if complete_user_info_db_obj is None:
         raise ProxyException(
@@ -8204,10 +8179,8 @@ async def validate_key_list_check(
 
     if key_hash:
         try:
-            key_info: Final[LiteLLM_VerificationToken | None] = await _prisma_table(
-                VerificationTokenRepository(prisma_client)
-            ).find_unique(
-                where={"token": key_hash},
+            key_info: Final[LiteLLM_VerificationToken | None] = await KeyLookupRowsRepository().record_by_token(
+                key_hash
             )
         except Exception:
             raise ProxyException(
@@ -8246,7 +8219,7 @@ async def _fetch_user_team_objects(
 
     teams: Final[Sequence[BaseModel] | None] = cast(  # cast-ok: the None guard below predates the non-optional seam
         "Sequence[BaseModel] | None",
-        await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": complete_user_info.teams}}),
+        await TeamRowsRepository().records_by_team_id_in(complete_user_info.teams),
     )
     if teams is None:
         return []
@@ -8523,9 +8496,7 @@ async def _apply_non_admin_alias_scope(
     # Look up the user's teams from the user table
     user_teams: list[str] = []
     if user_api_key_dict.user_id:
-        user_row: Final = await _prisma_table(UserRepository(prisma_client)).find_unique(
-            where={"user_id": user_api_key_dict.user_id}
-        )
+        user_row: Final = await UserRowsRepository().record_by_user_id(user_api_key_dict.user_id)
         if user_row is not None:
             user_teams = getattr(user_row, "teams", []) or []
 
@@ -9027,9 +8998,7 @@ async def list_key_helper(
         created_by_ids: Final = [key.created_by for key in keys if key.created_by]
         all_ids: Final = list(set(user_ids + created_by_ids))  # Remove duplicates
         if all_ids:
-            users: Final[Sequence[_UserRowLike]] = await _user_table(prisma_client).find_many(
-                where={"user_id": {"in": all_ids}}
-            )
+            users: Final[Sequence[_UserRowLike]] = await UserRowsRepository().records_by_user_id_in(all_ids)
             user_map = {user.user_id: user for user in users}
 
     # Prepare response
@@ -9117,9 +9086,7 @@ async def _check_key_admin_access(
         return
 
     # Look up the target key to find its team
-    target_key_row: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-        where={"token": hashed_token}
-    )
+    target_key_row: Final = await KeyLookupRowsRepository().record_by_token(hashed_token)
     if target_key_row is None:
         raise HTTPException(
             status_code=404,
@@ -9213,9 +9180,7 @@ async def block_key(
     )
 
     # Check if the key exists before trying to block it
-    existing_record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-        where={"token": hashed_token}
-    )
+    existing_record: Final = await KeyLookupRowsRepository().record_by_token(hashed_token)
     if existing_record is None:
         raise ProxyException(
             message="Key not found.",
@@ -9330,9 +9295,7 @@ async def unblock_key(
     )
 
     # Check if the key exists before trying to unblock it
-    existing_record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).find_unique(
-        where={"token": hashed_token}
-    )
+    existing_record: Final = await KeyLookupRowsRepository().record_by_token(hashed_token)
     if existing_record is None:
         raise ProxyException(
             message="Key not found.",

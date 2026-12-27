@@ -19,6 +19,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
@@ -175,7 +176,7 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def find_by_alias(self, team_alias: str) -> LiteLLM_TeamTable | None:
         """Find a team by alias."""
-        records: Final = await self.table.find_many(where={"team_alias": team_alias})
+        records: Final = await TeamRowsRepository().records_by_team_alias(team_alias, use_writer=self._use_writer)
         if records:
             return self._to_model(records[0])
         return None

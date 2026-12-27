@@ -84,7 +84,7 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.batch_attributio
 from litellm.proxy.route_llm_request import raise_if_required_body_param_missing
 from litellm.proxy.utils import PrismaClient, ProxyLogging, handle_exception_on_proxy, is_known_model
 from litellm.repositories.managed_batch_repository import ManagedBatchRepository
-from litellm.repositories.managed_file_repository import ManagedFileRepository
+from litellm.repositories.rows.managed_file import ManagedFileRowsRepository
 from litellm.router import Router
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest
 from litellm.types.utils import CallTypes, LiteLLMBatch, LLMResponseTypes
@@ -251,7 +251,7 @@ async def _resolve_managed_input_file_storage_url(input_file_id: str) -> "str | 
     if prisma_client is None:
         return None
     try:
-        db_file = await ManagedFileRepository(prisma_client).table.find_first(where={"unified_file_id": input_file_id})
+        db_file = await ManagedFileRowsRepository().first_record_by_unified_file_id(input_file_id)
     except Exception as e:
         verbose_proxy_logger.warning("create_batch: managed file lookup failed for %s: %s", input_file_id, e)
         return None

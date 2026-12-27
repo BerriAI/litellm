@@ -38,4 +38,150 @@ impl McpServerRepository {
             })
             .await
     }
+
+    pub async fn records(
+        &self,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records(db).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn record_by_server_id(
+        &self,
+        server_id: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_unique",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_unique"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::record_by_server_id(db, server_id).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_server_id_in(
+        &self,
+        server_id_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_server_id_in(db, server_id_in).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_submitted_at_set_by_submitted_at_desc_take(
+        &self,
+        take: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_submitted_at_set_by_submitted_at_desc_take(db, take)
+                            .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_auth_type_and_oauth2_flow_null(
+        &self,
+        auth_type: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_auth_type_and_oauth2_flow_null(db, auth_type).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn records_by_updated_by_and_auth_type_in(
+        &self,
+        updated_by: &str,
+        auth_type_in: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::records_by_updated_by_and_auth_type_in(
+                            db,
+                            updated_by,
+                            auth_type_in,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
+    pub async fn first_record_by_auth_type(
+        &self,
+        auth_type: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const READ: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_MCPServerTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(READ, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_auth_type(db, auth_type).await
+                    })
+            })
+            .await
+    }
 }

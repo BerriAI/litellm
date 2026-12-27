@@ -17,6 +17,17 @@ pub(super) async fn find_ui_settings(
     )
 }
 
+pub(super) async fn record_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/ui_settings/queries/record_by_id.sql", id_value)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

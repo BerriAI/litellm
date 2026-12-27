@@ -1,5 +1,7 @@
 import math
 
+from litellm.repositories.rows.organization import OrganizationRowsRepository
+
 """
 Endpoints for /organization operations
 
@@ -829,8 +831,8 @@ async def update_organization(
         prisma_client=prisma_client,
     )
 
-    existing_organization_row: Final = await OrganizationRepository(prisma_client).table.find_unique(
-        where={"organization_id": data.organization_id},
+    existing_organization_row: Final = await OrganizationRowsRepository().record_by_organization_id(
+        data.organization_id
     )
 
     if existing_organization_row is None:

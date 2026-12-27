@@ -214,7 +214,7 @@ from litellm.proxy.route_priority import (
     shadowed_by_builtin_claim,
 )
 from litellm.proxy.utils import normalize_route_for_root_path
-from litellm.repositories.team_repository import TeamRepository
+from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.secret_managers.main import get_secret_str
 from litellm.types import utils as types_utils
 from litellm.types.litellm_params import ProxyRequestState, wire_names
@@ -5633,9 +5633,7 @@ async def _filter_endpoints_by_team_allowed_routes(
         HTTPException: If team is not found
     """
     # retrieve team from db
-    team: Final = await TeamRepository(prisma_client).table.find_unique(
-        where={"team_id": team_id},
-    )
+    team: Final = await TeamRowsRepository().record_by_team_id(team_id)
     if team is None:
         raise HTTPException(
             status_code=404,

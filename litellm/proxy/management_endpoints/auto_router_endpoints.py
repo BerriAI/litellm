@@ -59,6 +59,11 @@ from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.repositories.autorouter_session_repository import AutoRouterSessionRepository
 from litellm.repositories.base_repository import SupportsModelDump
 from litellm.repositories.daily_activity_sql import build_where_clause
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.shadow_eval_attempt import ShadowEvalAttemptRowsRepository
+from litellm.repositories.rows.shadow_eval_job import ShadowEvalJobRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -278,9 +283,7 @@ async def _authorize_router_dry_run(user_api_key_dict: UserAPIKeyAuth, team_id: 
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    team_row: Final = await _team_table(prisma_client).find_unique(
-        where={"team_id": team_id},
-    )
+    team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
     if team_row is None:
         raise HTTPException(
             status_code=400,
@@ -1736,15 +1739,9 @@ async def _with_target_labels(
     tokens: Final = _target_ids_of(responses, "key")
     team_ids: Final = _target_ids_of(responses, "team")
     user_ids: Final = _target_ids_of(responses, "user")
-    key_rows: Final = (
-        await _verification_tokens(prisma_client).find_many(where={"token": {"in": list(tokens)}}) if tokens else ()
-    )
-    team_rows: Final = (
-        await _team_rows(prisma_client).find_many(where={"team_id": {"in": list(team_ids)}}) if team_ids else ()
-    )
-    user_rows: Final = (
-        await _user_rows(prisma_client).find_many(where={"user_id": {"in": list(user_ids)}}) if user_ids else ()
-    )
+    key_rows: Final = await KeyLookupRowsRepository().records_by_token_in(list(tokens)) if tokens else ()
+    team_rows: Final = await TeamRowsRepository().records_by_team_id_in(list(team_ids)) if team_ids else ()
+    user_rows: Final = await UserRowsRepository().records_by_user_id_in(list(user_ids)) if user_ids else ()
     labels: Final = _target_labels(key_rows or (), team_rows or (), user_rows or ())
     return tuple(
         response.model_copy(
@@ -1884,20 +1881,10 @@ async def _create_shadow_eval_job(
             status_code=400, detail=f"Not a configured auto-router: {', '.join(repr(n) for n in unconfigured)}"
         )
     token_rows: Final = (
-        await _verification_tokens(prisma_client).find_many(where={"token": {"in": list(data.api_key_ids)}})
-        if data.api_key_ids
-        else ()
+        await KeyLookupRowsRepository().records_by_token_in(list(data.api_key_ids)) if data.api_key_ids else ()
     )
-    team_rows: Final = (
-        await _team_rows(prisma_client).find_many(where={"team_id": {"in": list(data.team_ids)}})
-        if data.team_ids
-        else ()
-    )
-    user_rows: Final = (
-        await _user_rows(prisma_client).find_many(where={"user_id": {"in": list(data.user_ids)}})
-        if data.user_ids
-        else ()
-    )
+    team_rows: Final = await TeamRowsRepository().records_by_team_id_in(list(data.team_ids)) if data.team_ids else ()
+    user_rows: Final = await UserRowsRepository().records_by_user_id_in(list(data.user_ids)) if data.user_ids else ()
     unknown_keys: Final = sorted(frozenset(data.api_key_ids) - frozenset(row.token for row in token_rows or ()))
     unknown_teams: Final = sorted(frozenset(data.team_ids) - frozenset(row.team_id for row in team_rows or ()))
     unknown_users: Final = sorted(frozenset(data.user_ids) - frozenset(row.user_id for row in user_rows or ()))
@@ -2129,9 +2116,7 @@ async def get_shadow_eval_rubric_results(
     _require_admin_viewer(user_api_key_dict, "view shadow evals")
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
-    legs: Final = _LEG_ROWS.validate_python(
-        await _shadow_eval_jobs(prisma_client).find_many(where={"group_id": job_id}) or ()
-    )
+    legs: Final = _LEG_ROWS.validate_python(await ShadowEvalJobRowsRepository().records_by_group_id(job_id) or ())
     first: Final = legs[0] if legs else None
     if first is None or first.rubric is None or first.rubric_version is None:
         raise HTTPException(status_code=404, detail=f"No rubric shadow eval job {job_id}")
@@ -2211,18 +2196,17 @@ async def get_shadow_eval_job(
     _require_admin_viewer(user_api_key_dict, "view shadow evals")
     if prisma_client is None:
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
-    legs: Final = _LEG_ROWS.validate_python(
-        await _shadow_eval_jobs(prisma_client).find_many(where={"group_id": job_id}) or ()
-    )
+    legs: Final = _LEG_ROWS.validate_python(await ShadowEvalJobRowsRepository().records_by_group_id(job_id) or ())
     if not legs:
         raise HTTPException(status_code=404, detail=f"No shadow eval job {job_id}")
     leg_ids: Final = [leg.id for leg in legs]
     totals: Final = _ATTEMPT_TOTALS_ROWS.validate_python(
         await _query_raw(prisma_client, _ATTEMPT_TOTALS_SQL, leg_ids) or ()
     )
-    latest_error: Final = await _shadow_eval_attempts(prisma_client).find_first(
-        where={"job_id": {"in": leg_ids}, "outcome": "error"},
-        order={"created_at": "desc"},
+    latest_error: Final = (
+        await ShadowEvalAttemptRowsRepository().first_record_by_job_id_in_and_outcome_by_created_at_desc(
+            leg_ids, "error"
+        )
     )
     labeled: Final = await _with_target_labels(
         prisma_client, (_group_response(job_id, legs, await _leg_attempt_counts(prisma_client, legs)),)
@@ -2271,9 +2255,7 @@ async def stop_shadow_eval_job(
     claimed: Final = await _execute_raw(
         prisma_client, _STOP_JOB_SQL, job_id, operator, stamp.replace(tzinfo=None).isoformat()
     )
-    legs: Final = _LEG_ROWS.validate_python(
-        await _shadow_eval_jobs(prisma_client).find_many(where={"group_id": job_id}) or ()
-    )
+    legs: Final = _LEG_ROWS.validate_python(await ShadowEvalJobRowsRepository().records_by_group_id(job_id) or ())
     if not legs:
         raise HTTPException(status_code=404, detail=f"No shadow eval job {job_id}")
     counts: Final = await _leg_attempt_counts(prisma_client, legs)

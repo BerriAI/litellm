@@ -8,6 +8,7 @@ from fastapi import Depends
 
 from litellm.proxy._types import LiteLLM_TeamTable, UserAPIKeyAuth
 from litellm.proxy.auth.authorization import permitted_log_team_ids
+from litellm.repositories.rows.team import TeamRowsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -25,7 +26,6 @@ async def load_permitted_log_team_ids(
     proxy_logging_obj: ProxyLogging,
 ) -> tuple[str, ...]:
     from litellm.proxy.auth.auth_checks import get_user_object
-    from litellm.repositories.team_repository import TeamRepository
 
     if prisma_client is None:
         return ()
@@ -38,7 +38,7 @@ async def load_permitted_log_team_ids(
     )
     if user_obj is None or not user_obj.teams:
         return ()
-    team_rows: Final = await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": user_obj.teams}})
+    team_rows: Final = await TeamRowsRepository().records_by_team_id_in(user_obj.teams)
     return permitted_log_team_ids(auth, (LiteLLM_TeamTable.model_validate(row.model_dump()) for row in team_rows))
 
 

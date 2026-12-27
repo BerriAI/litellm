@@ -20,7 +20,8 @@ from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
-from litellm.repositories.team_repository import TeamRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
@@ -89,11 +90,7 @@ def _get_tags_from_metadata(metadata: object, json_metadata: object = None) -> l
 
 async def _fetch_all_teams(prisma_client: object) -> "Sequence[prisma_models.LiteLLM_TeamTable]":
     """Fetch teams from DB once. Reuse the result across tag and alias lookups."""
-    return await TeamRepository(prisma_client).table.find_many(
-        where={},
-        order={"created_at": "desc"},
-        take=MAX_POLICY_ESTIMATE_IMPACT_ROWS,
-    )
+    return await TeamRowsRepository().records_by_created_at_desc_take(MAX_POLICY_ESTIMATE_IMPACT_ROWS)
 
 
 def _filter_keys_by_tags(
@@ -173,10 +170,8 @@ async def _find_affected_by_team_patterns(
     new_keys: Final[list[str]] = []
     unnamed_keys_count = 0
     if matched_team_ids:
-        keys: Final = await VerificationTokenRepository(prisma_client).table.find_many(
-            where={"team_id": {"in": matched_team_ids}},
-            order={"created_at": "desc"},
-            take=MAX_POLICY_ESTIMATE_IMPACT_ROWS,
+        keys: Final = await KeyLookupRowsRepository().records_by_team_id_in_by_created_at_desc_take(
+            matched_team_ids, MAX_POLICY_ESTIMATE_IMPACT_ROWS
         )
         for key in keys:
             key_alias = key.key_alias or ""
@@ -380,10 +375,8 @@ async def estimate_attachment_impact(
 
         # Tag-based impact
         if tag_patterns:
-            keys: Final = await VerificationTokenRepository(prisma_client).table.find_many(
-                where={},
-                order={"created_at": "desc"},
-                take=MAX_POLICY_ESTIMATE_IMPACT_ROWS,
+            keys: Final = await KeyLookupRowsRepository().records_by_created_at_desc_take(
+                MAX_POLICY_ESTIMATE_IMPACT_ROWS
             )
             affected_keys, unnamed_keys = _filter_keys_by_tags(keys, tag_patterns)
             affected_teams, unnamed_teams = _filter_teams_by_tags(

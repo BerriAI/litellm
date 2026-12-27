@@ -93,8 +93,9 @@ from litellm.proxy.request_auth_context import REQUEST_AUTH
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.end_user_repository import EndUserRepository
-from litellm.repositories.organization_repository import OrganizationRepository
-from litellm.repositories.team_repository import TeamRepository
+from litellm.repositories.rows.organization import OrganizationRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.router_api import deployment_metadata
 from litellm.types.guardrails import GuardrailEventHooks
@@ -5061,12 +5062,8 @@ class PrometheusLogger(CustomLogger):
 
         async def fetch_users(page_size: int, page: int) -> tuple[list[LiteLLM_UserTable], int | None]:
             skip: Final = (page - 1) * page_size
-            users: Final = await _paginated_table(UserRepository(prisma_client)).find_many(
-                skip=skip,
-                take=page_size,
-                order={"created_at": "desc"},
-            )
-            total_count: Final = await _paginated_table(UserRepository(prisma_client)).count()
+            users: Final = await UserRowsRepository().records_by_created_at_desc_take_skip(page_size, skip)
+            total_count: Final = await UserRowsRepository().count_records()
             return users, total_count
 
         await self._initialize_budget_metrics(
@@ -5087,13 +5084,10 @@ class PrometheusLogger(CustomLogger):
 
         async def fetch_orgs(page_size: int, page: int) -> tuple[Sequence[LiteLLM_OrganizationTable], int | None]:
             skip: Final = (page - 1) * page_size
-            orgs: Final = await _paginated_table(OrganizationRepository(prisma_client)).find_many(
-                skip=skip,
-                take=page_size,
-                order={"created_at": "desc"},
-                include={"litellm_budget_table": True},
+            orgs: Final = await OrganizationRowsRepository().records_with_budget_by_created_at_desc_take_skip(
+                page_size, skip
             )
-            total_count: Final = await _paginated_table(OrganizationRepository(prisma_client)).count()
+            total_count: Final = await OrganizationRowsRepository().count_records()
             return orgs, total_count
 
         await self._initialize_budget_metrics(
@@ -5200,7 +5194,7 @@ class PrometheusLogger(CustomLogger):
 
         try:
             # Get total user count
-            total_users: Final = await _paginated_table(UserRepository(prisma_client)).count()
+            total_users: Final = await UserRowsRepository().count_records()
             self.litellm_total_users_metric.set(total_users)
             verbose_logger.debug("Prometheus: set litellm_total_users to %s", total_users)
 
@@ -5209,7 +5203,7 @@ class PrometheusLogger(CustomLogger):
             verbose_logger.debug("Prometheus: set litellm_active_users to %s", billable_users)
 
             # Get total team count
-            total_teams: Final = await _paginated_table(TeamRepository(prisma_client)).count()
+            total_teams: Final = await TeamRowsRepository().count_records()
             self.litellm_teams_count_metric.set(total_teams)
             verbose_logger.debug("Prometheus: set litellm_teams_count to %s", total_teams)
         except Exception as e:

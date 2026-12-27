@@ -66,6 +66,41 @@ pub(super) async fn insert_mapping(
     .await?)
 }
 
+pub(super) async fn record_by_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    id_value: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/jwt_key_mapping/queries/record_by_id.sql", id_value)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_created_at_desc_take_skip(
+    executor: impl sqlx::PgExecutor<'_>,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/jwt_key_mapping/queries/records_by_created_at_desc_take_skip.sql",
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn count_records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<i64, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/jwt_key_mapping/queries/count_records.sql")
+            .fetch_one(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

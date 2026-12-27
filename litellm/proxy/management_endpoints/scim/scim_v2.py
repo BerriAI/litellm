@@ -108,6 +108,8 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     premium_user_check,
 )
 from litellm.repositories.chunked_in import find_many_in
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
 from litellm.repositories.verification_token_repository import (
@@ -228,9 +230,7 @@ class UserProvisionerHelpers:
         if not new_user_request.user_email:
             return None
 
-        existing_user: Final = await _table(UserRepository(prisma_client)).find_first(
-            where={"user_email": new_user_request.user_email}
-        )
+        existing_user: Final = await UserRowsRepository().first_record_by_user_email(new_user_request.user_email)
 
         if not existing_user:
             return None
@@ -321,9 +321,9 @@ async def _get_prisma_client_or_raise_exception():
 
 async def _check_user_exists(user_id: str) -> LiteLLM_UserTable:
     """Check if user exists and return user, raise 404 if not found."""
-    prisma_client: Final = await _get_prisma_client_or_raise_exception()
+    _ = await _get_prisma_client_or_raise_exception()
 
-    user: Final = await _table(UserRepository(prisma_client)).find_unique(where={"user_id": user_id})
+    user: Final = await UserRowsRepository().record_by_user_id(user_id)
 
     if not user:
         raise HTTPException(status_code=404, detail={"error": f"User not found with ID: {user_id}"})
@@ -1905,7 +1905,7 @@ async def create_user(
 
         # Check if user already exists
         if user.userName:
-            existing_user = await _table(UserRepository(prisma_client)).find_unique(where={"user_id": user.userName})
+            existing_user = await UserRowsRepository().record_by_user_id(user.userName)
             if existing_user:
                 raise HTTPException(
                     status_code=409,
@@ -3420,7 +3420,7 @@ async def _apply_group_patch_updates(
         update_data["metadata"] = safe_dumps(update_data["metadata"])
 
     if not update_data:
-        return await TeamRepository(prisma_client).table.find_unique(where={"team_id": group_id})
+        return await TeamRowsRepository().record_by_team_id(group_id)
     updated: Final = await TeamRepository(prisma_client).table.update(where={"team_id": group_id}, data=update_data)
     await _evict_group_cache(group_id, team_alias)
     return updated

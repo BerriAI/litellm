@@ -16,6 +16,7 @@ from litellm.proxy.common_utils.resource_ownership import (
     is_proxy_admin,
     user_can_access_resource_owner,
 )
+from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.responses.utils import ResponsesAPIRequestUtils
 
@@ -222,7 +223,7 @@ async def record_container_owner(
         return response
 
     table: Final = ManagedObjectRepository(prisma_client).table
-    existing: Final = await table.find_unique(where={"model_object_id": model_object_id})
+    existing: Final = await ManagedObjectRowsRepository().record_by_model_object_id(model_object_id)
     if existing is not None:
         if getattr(existing, "file_purpose", None) != CONTAINER_OBJECT_PURPOSE:
             raise HTTPException(status_code=500, detail="Unable to track container")
@@ -273,12 +274,10 @@ async def _get_container_owner(original_container_id: str, custom_llm_provider: 
     if prisma_client is None:
         return None
 
-    table: Final = ManagedObjectRepository(prisma_client).table
-    row: Final[prisma_models.LiteLLM_ManagedObjectTable | None] = await table.find_first(
-        where={
-            "model_object_id": model_object_id,
-            "file_purpose": CONTAINER_OBJECT_PURPOSE,
-        }
+    row: Final[
+        prisma_models.LiteLLM_ManagedObjectTable | None
+    ] = await ManagedObjectRowsRepository().first_record_by_model_object_id_and_file_purpose(
+        model_object_id, CONTAINER_OBJECT_PURPOSE
     )
     owner: Final[str | None] = getattr(row, "created_by", None) if row is not None else None
     _CONTAINER_OWNER_CACHE.set_cache(model_object_id, owner if owner is not None else _NEGATIVE_OWNER_SENTINEL)
@@ -310,12 +309,10 @@ async def _get_stored_container_id(original_container_id: str, custom_llm_provid
     if prisma_client is None:
         return None
 
-    table: Final = ManagedObjectRepository(prisma_client).table
-    row: Final[prisma_models.LiteLLM_ManagedObjectTable | None] = await table.find_first(
-        where={
-            "model_object_id": model_object_id,
-            "file_purpose": CONTAINER_OBJECT_PURPOSE,
-        }
+    row: Final[
+        prisma_models.LiteLLM_ManagedObjectTable | None
+    ] = await ManagedObjectRowsRepository().first_record_by_model_object_id_and_file_purpose(
+        model_object_id, CONTAINER_OBJECT_PURPOSE
     )
     stored_id: Final[str | None] = getattr(row, "unified_object_id", None) if row is not None else None
     _CONTAINER_STORED_ID_CACHE.set_cache(
@@ -391,12 +388,10 @@ async def _get_allowed_container_ids(
     if prisma_client is None:
         return frozenset()
 
-    table: Final = ManagedObjectRepository(prisma_client).table
-    rows: Final[Sequence[prisma_models.LiteLLM_ManagedObjectTable]] = await table.find_many(
-        where={
-            "file_purpose": CONTAINER_OBJECT_PURPOSE,
-            "created_by": {"in": owner_scopes},
-        }
+    rows: Final[
+        Sequence[prisma_models.LiteLLM_ManagedObjectTable]
+    ] = await ManagedObjectRowsRepository().records_by_file_purpose_and_created_by_in(
+        CONTAINER_OBJECT_PURPOSE, owner_scopes
     )
     allowed_ids: Final = frozenset(
         row.model_object_id for row in rows if getattr(row, "model_object_id", None) is not None

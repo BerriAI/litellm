@@ -10,7 +10,7 @@ from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.users.exceptions import current_user_not_found
 from litellm.proxy.management.users.schemas import CurrentUserResponse
 from litellm.proxy.management_endpoints.management_v1.common import MANAGEMENT_V1_PREFIX
-from litellm.repositories.user_repository import UserRepository
+from litellm.repositories.rows.user import UserRowsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -21,7 +21,7 @@ router: Final = APIRouter(prefix=MANAGEMENT_V1_PREFIX)
 async def _lookup_user_alias(prisma_client: "PrismaClient", user_id: str) -> str | None:
     try:
         user: Final = await bounded_db_lookup(
-            UserRepository(prisma_client).table.find_unique(where={"user_id": user_id}),
+            UserRowsRepository().record_by_user_id(user_id),
             name="current user alias",
         )
     except Exception as exc:

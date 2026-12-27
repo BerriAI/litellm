@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'first_turn_at', to_char(r.\"first_turn_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'last_turn_at', to_char(r.\"last_turn_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'models', r.\"models\"::text,\n    'savings_estimated_baseline_models', r.\"savings_estimated_baseline_models\"::text,\n    'tier_turns', r.\"tier_turns\"::text,\n    'baseline_models', r.\"baseline_models\"::text\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_AutoRouterSession\" AS r\nWHERE r.\"api_key\" = $1\n  AND r.\"session_id\" = $2\nORDER BY r.\"last_turn_at\" DESC\nLIMIT 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d0fae8148427d3c645b4c07babac1be8bbb98c6ee81097f8c1c0845847666047"
+}

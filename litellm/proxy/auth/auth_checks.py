@@ -179,10 +179,8 @@ from litellm.repositories.object_permission_repository import ObjectPermissionRe
 from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import DatabaseClient, RowT_co
 from litellm.repositories.project_repository import ProjectRepository
+from litellm.repositories.rows.managed_vector_stores import ManagedVectorStoresRowsRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
-from litellm.repositories.table_repositories import (
-    ManagedVectorStoresRepository,
-)
 from litellm.repositories.tag_repository import TagRepository
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
@@ -4835,9 +4833,8 @@ async def get_managed_vector_store_rows_by_uuids(
     if not cache_misses:
         return result
 
-    rows: Final = await _vector_store_table(ManagedVectorStoresRepository(prisma_client)).find_many(
-        where={"vector_store_id": {"in": cache_misses}},
-        take=len(cache_misses),
+    rows: Final = await ManagedVectorStoresRowsRepository().records_by_vector_store_id_in_take(
+        cache_misses, len(cache_misses)
     )
 
     for row in rows:

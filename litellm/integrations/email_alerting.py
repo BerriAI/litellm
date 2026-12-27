@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
 from litellm._logging import verbose_logger
-from litellm.repositories.team_repository import TeamRepository
+from litellm.repositories.rows.team import TeamRowsRepository
 from litellm.types.integrations.slack_alerting import Litellm_EntityType, WebhookEvent
 
 if TYPE_CHECKING:
@@ -35,11 +35,7 @@ async def get_all_team_member_emails(team_id: str | None = None) -> tuple[str, .
     if prisma_client is None:
         raise Exception("Not connected to DB!")
 
-    team_row: Final = await TeamRepository(prisma_client).table.find_unique(
-        where={
-            "team_id": team_id,
-        }
-    )
+    team_row: Final = await TeamRowsRepository().record_by_team_id(team_id)
 
     if team_row is None:
         return ()

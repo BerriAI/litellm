@@ -34,6 +34,10 @@ from typing import (
 )
 from urllib.parse import parse_qs, urlencode, urlparse
 
+from litellm.repositories.rows.sso_config import SsoConfigRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
+
 if TYPE_CHECKING:
     import httpx
 
@@ -682,7 +686,7 @@ async def _persist_cli_sso_user_metadata(
         return
 
     try:
-        user_row: Final = await _user_meta_db(UserRepository(prisma_client)).find_unique(where={"user_id": user_id})
+        user_row: Final = await UserRowsRepository().record_by_user_id(user_id)
         existing_metadata: dict[str, object] = {}
         if user_row is not None:
             row_metadata: Final = user_row.metadata
@@ -1666,11 +1670,9 @@ async def _setup_team_mappings() -> Optional["TeamMappings"]:
     try:
         from litellm.proxy.utils import get_prisma_client_or_throw
 
-        prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
+        _ = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
 
-        sso_db_record: Final = await _sso_config_db(SSOConfigRepository(prisma_client)).find_unique(
-            where={"id": "sso_config"}
-        )
+        sso_db_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
 
         if sso_db_record and sso_db_record.sso_settings:
             sso_settings_dict: Final = dict(sso_db_record.sso_settings)
@@ -1700,11 +1702,9 @@ async def _setup_role_mappings() -> Optional["RoleMappings"]:
     try:
         from litellm.proxy.utils import get_prisma_client_or_throw
 
-        prisma_client: Final = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
+        _ = get_prisma_client_or_throw("Prisma client is None, connect a database to your proxy")
 
-        sso_db_record: Final = await _sso_config_db(SSOConfigRepository(prisma_client)).find_unique(
-            where={"id": "sso_config"}
-        )
+        sso_db_record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
 
         if sso_db_record and sso_db_record.sso_settings:
             sso_settings_dict: Final = dict(sso_db_record.sso_settings)
@@ -2893,10 +2893,7 @@ async def fetch_cli_sso_team_details(
     if not teams:
         return ()
     try:
-        prisma_teams: Final = await _team_detail_db(TeamRepository(prisma_client, use_writer=use_writer)).find_many(
-            where={"team_id": {"in": teams}},
-            include={"litellm_model_table": True},
-        )
+        prisma_teams: Final = await TeamRowsRepository().records_by_team_id_in_with_model(teams, use_writer=use_writer)
     except Exception as e:
         verbose_proxy_logger.error("Error fetching team details for CLI SSO session: %s", e)
         return None
@@ -2945,7 +2942,7 @@ async def resolve_claude_sso_team(
     from prisma.errors import PrismaError
 
     try:
-        user: Final = await UserRepository(prisma_client, use_writer=True).table.find_unique(where={"user_id": user_id})
+        user: Final = await UserRowsRepository().record_by_user_id(user_id, use_writer=True)
     except (OSError, PrismaError, *DB_CONNECTION_ERROR_TYPES) as exc:
         raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from exc
     if user is None or team_id not in user.teams:
@@ -3114,9 +3111,7 @@ async def _complete_cli_sso_from_browser_session(
             f"{urlencode({'redirect_to': cli_return_path})}",
             status_code=303,
         )
-    user_row: Final = await UserRepository(prisma_client).table.find_unique(
-        where={"user_id": _require_sso_user_id(session_key.user_id)}
-    )
+    user_row: Final = await UserRowsRepository().record_by_user_id(_require_sso_user_id(session_key.user_id))
     if user_row is None:
         raise HTTPException(status_code=401, detail="CLI login failed: the signed-in user no longer exists")
     team_details: Final = await _cli_sso_team_details_or_raise(prisma_client=prisma_client, teams=user_row.teams)
@@ -4325,9 +4320,7 @@ class SSOAuthenticationHandler:
                 code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             )
         try:
-            team_obj: Final = await _team_detail_db(TeamRepository(prisma_client)).find_first(
-                where={"team_id": litellm_team_id}
-            )
+            team_obj: Final = await TeamRowsRepository().first_record_by_team_id(litellm_team_id)
             verbose_proxy_logger.debug("Team object: %s", team_obj)
 
             # only create a new team if it doesn't exist

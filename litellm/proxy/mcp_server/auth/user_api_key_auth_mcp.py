@@ -94,9 +94,9 @@ from litellm.proxy.mcp_server.utils import (
     strip_known_server_prefix,
 )
 from litellm.redis.stores.auth_cache import AuthObject
+from litellm.repositories.rows.agent import AgentRowsRepository
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.repositories.table_repositories import (
-    AgentsRepository,
     MCPServerRepository,
 )
 from litellm.rust_bridge._rust import RustAuth, RustAuthSettings
@@ -4745,7 +4745,7 @@ class MCPRequestHandler:
                 return None
             if isinstance(cached, str) and cached:
                 return cached
-            agent_row: Final = await AgentsRepository(prisma_client).table.find_unique(where={"agent_id": agent_id})
+            agent_row: Final = await AgentRowsRepository().record_by_agent_id(agent_id)
             linked: Final[object] = getattr(agent_row, "object_permission_id", None) if agent_row is not None else None
             object_permission_id: Final = linked if isinstance(linked, str) and linked else None
             await user_api_key_cache.async_set_cache(
@@ -4774,7 +4774,7 @@ class MCPRequestHandler:
             if isinstance(cached, str) and cached:
                 return cached
         agent_row: Final = await bounded_db_lookup(
-            AgentsRepository(prisma_client, use_writer=fresh).table.find_unique(where={"agent_id": agent_id}),
+            AgentRowsRepository().record_by_agent_id(agent_id, use_writer=fresh),
             name="agent_link",
         )
         linked: Final[object] = getattr(agent_row, "object_permission_id", None) if agent_row is not None else None

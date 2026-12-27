@@ -117,6 +117,13 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories.rows.end_user import EndUserRowsRepository
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
+from litellm.repositories.rows.spend_log import SpendLogRowsRepository
+from litellm.repositories.rows.team import TeamRowsRepository
+from litellm.repositories.rows.user import UserRowsRepository
+from litellm.repositories.rows.user_notifications import UserNotificationsRowsRepository
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
 from litellm.responses.streaming_iterator import (
@@ -7442,10 +7449,7 @@ async def prefetch_config_params(prisma_client: "PrismaClient | None", param_nam
     if not param_names:
         return
     try:
-        config_table: Final = cast(  # cast-ok: ConfigRepository.table is prisma's litellm_config actions object
-            "TableActions[prisma_models.LiteLLM_Config]", ConfigRepository(prisma_client).table
-        )
-        rows: Final = await config_table.find_many(where={"param_name": {"in": param_names}})
+        rows: Final = await ConfigRowsRepository().records_by_param_name_in(param_names)
     except Exception as e:
         verbose_proxy_logger.debug(
             "prefetch_config_params failed, falling through to per-param queries: %s",
@@ -8115,10 +8119,7 @@ class PrismaClient:
                             status_code=400,
                             detail={"error": f"No token passed in. Token={token}"},
                         )
-                    token_row: Final = await VerificationTokenRepository(self).table.find_unique(
-                        where={"token": hashed_token},
-                        include={"litellm_budget_table": True},
-                    )
+                    token_row: Final = await KeyLookupRowsRepository().record_by_token_with_budget(hashed_token)
                     if token_row is None:
                         raise HTTPException(
                             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -8130,19 +8131,14 @@ class PrismaClient:
                         token_expiry.expires = token_expiry.expires.isoformat()
                     response = token_row
                 elif query_type == "find_all" and user_id is not None:
-                    user_tokens: Final = await VerificationTokenRepository(self).table.find_many(
-                        where={"user_id": user_id},
-                        include={"litellm_budget_table": True},
-                    )
+                    user_tokens: Final = await KeyLookupRowsRepository().records_by_user_id_with_budget(user_id)
                     for r in _expires_slots(user_tokens):
                         if isinstance(r.expires, datetime):
                             r.expires = r.expires.isoformat()
                     response = user_tokens
                 elif query_type == "find_all" and team_id is not None:
-                    team_tokens: Final = await VerificationTokenRepository(self).table.find_many(
-                        take=limit,
-                        where={"team_id": team_id},
-                        include={"litellm_budget_table": True},
+                    team_tokens: Final = await KeyLookupRowsRepository().records_by_team_id_with_budget_take(
+                        team_id, limit
                     )
                     for r in _expires_slots(team_tokens):
                         if isinstance(r.expires, datetime):
@@ -8227,7 +8223,7 @@ class PrismaClient:
                         },
                     )
                 elif query_type == "find_all" and user_id_list is not None:
-                    response = await UserRepository(self).table.find_many(where={"user_id": {"in": user_id_list}})
+                    response = await UserRowsRepository().records_by_user_id_in(user_id_list)
                 elif query_type == "find_all":
                     if expires is not None:
                         response = await UserRepository(self).table.find_many(
@@ -8273,9 +8269,7 @@ class PrismaClient:
                         )
                     return response
                 else:
-                    response = await SpendLogsRepository(self).table.find_many(
-                        order={"startTime": "desc"},
-                    )
+                    response = await SpendLogRowsRepository().records_by_start_time_desc()
                     return response
             elif table_name == "budget" and reset_at is not None:
                 if query_type == "find_all":
@@ -8293,16 +8287,11 @@ class PrismaClient:
 
             elif table_name == "enduser" and budget_id_list is not None:
                 if query_type == "find_all":
-                    response = await EndUserRepository(self).table.find_many(
-                        where={"budget_id": {"in": budget_id_list}}
-                    )
+                    response = await EndUserRowsRepository().records_by_budget_id_in(budget_id_list)
                     return response
             elif table_name == "team":
                 if query_type == "find_unique":
-                    response = await TeamRepository(self).table.find_unique(
-                        where={"team_id": team_id},
-                        include={"litellm_model_table": True},
-                    )
+                    response = await TeamRowsRepository().record_by_team_id_with_model(team_id)
                 elif query_type == "find_all" and reset_at is not None:
                     response = await TeamRepository(self).table.find_many(
                         take=limit,
@@ -8325,15 +8314,15 @@ class PrismaClient:
                         include={"litellm_budget_table": True},
                     )
                 elif query_type == "find_all" and team_id_list is not None:
-                    response = await TeamRepository(self).table.find_many(where={"team_id": {"in": team_id_list}})
+                    response = await TeamRowsRepository().records_by_team_id_in(team_id_list)
                 elif query_type == "find_all" and team_id_list is None:
-                    response = await TeamRepository(self).table.find_many(take=MAX_TEAM_LIST_LIMIT)
+                    response = await TeamRowsRepository().records_take(MAX_TEAM_LIST_LIMIT)
                 return response
             elif table_name == "user_notification":
                 if query_type == "find_unique":
                     response = await UserNotificationsRepository(self).table.find_unique(where={"user_id": user_id})
                 elif query_type == "find_all":
-                    response = await UserNotificationsRepository(self).table.find_many()
+                    response = await UserNotificationsRowsRepository().records()
                 return response
         except Exception as e:
             import traceback
@@ -10404,9 +10393,7 @@ async def migrate_passwords_to_scrypt_async(prisma_client: "PrismaClient") -> st
     """
     if fips_mode_active():
         return "Skipped, FIPS mode has no password migration"
-    all_with_pw: Final = await UserRepository(prisma_client).table.find_many(
-        where={"password": {"not": None}},
-    )
+    all_with_pw: Final = await UserRowsRepository().records_by_password_set()
 
     def _is_sha256_hex(s: str) -> bool:
         return len(s) == 64 and all(c in "0123456789abcdef" for c in s)

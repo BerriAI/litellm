@@ -57,11 +57,7 @@ impl RustCredentialRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                let side = if prefer_writer && !use_writer {
-                    litellm_repositories::Side::PreferWriter
-                } else {
-                    super::side(use_writer)
-                };
+                let side = super::read_side(use_writer, prefer_writer);
                 let credential = repository
                     .find_by_name(&credential_name, side)
                     .await

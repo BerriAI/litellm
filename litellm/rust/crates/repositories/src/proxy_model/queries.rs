@@ -92,6 +92,75 @@ pub(super) async fn set_proxy_model_info(
     Ok(written.rows_affected() > 0)
 }
 
+pub(super) async fn record_by_model_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/record_by_model_id.sql", model_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_model_name_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/records_by_model_name_in.sql",
+        model_name_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_model_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/records_by_model_id_in.sql",
+        model_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/proxy_model/queries/records.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_model_id_not(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_id_not: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/records_by_model_id_not.sql",
+        model_id_not
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_model_name(
+    executor: impl sqlx::PgExecutor<'_>,
+    model_name: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/proxy_model/queries/records_by_model_name.sql",
+        model_name
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

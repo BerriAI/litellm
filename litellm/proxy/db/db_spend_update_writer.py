@@ -118,6 +118,7 @@ from litellm.redis.stores.transaction_buffer import TransactionBufferStore
 from litellm.repositories.accounting_delivery_repository import GroupLockTimeout
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.prisma_protocols import BatchTable
+from litellm.repositories.rows.spend_log import SpendLogRowsRepository
 from litellm.responses.streaming_iterator import spawn_logging_task
 from litellm.types.proxy.auth.customer_hierarchy import (
     CustomerHierarchyIds,
@@ -1270,9 +1271,7 @@ class DBSpendUpdateWriter:
                 data=[prisma_client.jsonify_object(row)],
                 skip_duplicates=True,
             )
-            existing: Final = (
-                None if claimed == 1 else await repository.table.find_unique(where={"request_id": request_id})
-            )
+            existing: Final = None if claimed == 1 else await SpendLogRowsRepository().record_by_request_id(request_id)
         except Exception as e:  # noqa: BLE001  # prisma raises its own hierarchy; an unreachable DB queues the row like any other spend log
             verbose_proxy_logger.warning(
                 "Could not claim spend row %s for a job's cost, queueing it: %s", request_id, e

@@ -2,6 +2,7 @@ from typing import TYPE_CHECKING, Final
 
 from litellm.models.access_group import LiteLLM_AccessGroupTable
 from litellm.repositories import rust_database
+from litellm.repositories.rows.access_group import AccessGroupRowsRepository
 from litellm.repositories.table_repositories import PrismaTableRepository
 from litellm.rust_bridge._rust import RustAccessGroupRepository
 
@@ -13,7 +14,7 @@ class AccessGroupRepository(PrismaTableRepository["prisma_models.LiteLLM_AccessG
     table_name = "litellm_accessgrouptable"
 
     async def find_by_name(self, name: str) -> LiteLLM_AccessGroupTable | None:
-        row: Final = await self.table.find_unique(where={"access_group_name": name})
+        row: Final = await AccessGroupRowsRepository().record_by_access_group_name(name, use_writer=self._use_writer)
         return LiteLLM_AccessGroupTable.model_validate(row, from_attributes=True) if row is not None else None
 
     async def find_by_access_group_id(

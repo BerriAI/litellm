@@ -23,6 +23,7 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
 )
 from litellm.repositories.config_repository import ConfigRepository
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.config import ConfigRowsRepository
 from litellm.types.proxy.cloudzero_endpoints import (
     CloudZeroExportRequest,
     CloudZeroExportResponse,
@@ -107,7 +108,7 @@ async def _get_cloudzero_settings():
             detail={"error": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    cloudzero_config: Final = await _config_table(prisma_client).find_first(where={"param_name": "cloudzero_settings"})
+    cloudzero_config: Final = await ConfigRowsRepository().first_record_by_param_name("cloudzero_settings")
     if cloudzero_config is None or cloudzero_config.param_value is None:
         return dict[str, str]()
 
@@ -291,9 +292,7 @@ async def is_cloudzero_setup_in_db() -> bool:
             return False
 
         # Check for CloudZero settings in database
-        cloudzero_config: Final = await _config_table(prisma_client).find_first(
-            where={"param_name": "cloudzero_settings"}
-        )
+        cloudzero_config: Final = await ConfigRowsRepository().first_record_by_param_name("cloudzero_settings")
 
         # CloudZero is setup in the database if config exists and has non-None value
         return cloudzero_config is not None and cloudzero_config.param_value is not None
@@ -553,9 +552,7 @@ async def delete_cloudzero_settings(
             )
 
         # Check if CloudZero settings exist
-        cloudzero_config: Final = await _config_table(prisma_client).find_first(
-            where={"param_name": "cloudzero_settings"}
-        )
+        cloudzero_config: Final = await ConfigRowsRepository().first_record_by_param_name("cloudzero_settings")
 
         if cloudzero_config is None:
             raise HTTPException(

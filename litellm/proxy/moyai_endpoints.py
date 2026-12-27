@@ -34,6 +34,7 @@ from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET
 from litellm.repositories.config_repository import ConfigRepository
+from litellm.repositories.rows.ui_settings import UiSettingsRowsRepository
 from litellm.repositories.table_repositories import UISettingsRepository
 
 if TYPE_CHECKING:
@@ -219,9 +220,7 @@ async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str
 async def _persist_moyai_url(prisma_client: "PrismaClient", moyai_url: str) -> None:
     from litellm.proxy.proxy_server import ui_settings_cache
 
-    db_existing: Final = await _ui_settings_db(UISettingsRepository(prisma_client)).find_unique(
-        where={"id": "ui_settings"}
-    )
+    db_existing: Final = await UiSettingsRowsRepository().record_by_id("ui_settings")
     raw: Final = db_existing.ui_settings if db_existing else None
     existing: Final[Mapping[str, object]] = (json.loads(raw) if isinstance(raw, str) else dict(raw)) if raw else {}
 

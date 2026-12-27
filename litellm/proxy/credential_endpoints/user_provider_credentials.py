@@ -20,6 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_proxy_logger
+from litellm.repositories.rows.user_provider_credentials import UserProviderCredentialsRowsRepository
 
 if TYPE_CHECKING:
     from litellm.caching.redis_cache import RedisCache
@@ -171,7 +172,9 @@ async def delete_user_provider_credentials_for_credential(
 ) -> Sequence[str]:
     """Delete every user connection under ``credential_name``; returns the
     affected user_ids so callers can invalidate their cache entries."""
-    rows: Final = await _table(prisma_client).find_many(where={"credential_name": credential_name})
+    rows: Final = await UserProviderCredentialsRowsRepository().records_by_credential_name(
+        credential_name, use_writer=True
+    )
     user_ids: Final = tuple(dict.fromkeys(row.user_id for row in rows))
     await _table(prisma_client).delete_many(where={"credential_name": credential_name})
     return user_ids
@@ -181,14 +184,14 @@ async def list_user_provider_credentials(
     prisma_client: "PrismaClient",
     user_id: str,
 ) -> Sequence["prisma_models.LiteLLM_UserProviderCredentials"]:
-    return await _table(prisma_client).find_many(where={"user_id": user_id})
+    return await UserProviderCredentialsRowsRepository().records_by_user_id(user_id, use_writer=True)
 
 
 async def list_user_provider_credentials_for_credential(
     prisma_client: "PrismaClient",
     credential_name: str,
 ) -> Sequence["prisma_models.LiteLLM_UserProviderCredentials"]:
-    return await _table(prisma_client).find_many(where={"credential_name": credential_name})
+    return await UserProviderCredentialsRowsRepository().records_by_credential_name(credential_name, use_writer=True)
 
 
 class _StringKeyCache(Protocol):

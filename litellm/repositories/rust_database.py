@@ -7,6 +7,7 @@ installed database, so its own memory tier lives as long as the pool does.
 """
 
 from collections.abc import Callable
+from datetime import datetime, timezone
 from typing import Final, NoReturn, TypeVar
 
 from pydantic import BaseModel
@@ -79,3 +80,7 @@ def required_repository(kind: Callable[[RustDatabase], RepositoryT]) -> Reposito
 def decode(model_class: type[ModelT], payload: str | None) -> ModelT | None:
     """The domain model a Rust repository's JSON answer describes, or None when it found no row."""
     return None if payload is None else model_class.model_validate_json(payload)
+
+
+def utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)

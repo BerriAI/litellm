@@ -21,6 +21,7 @@ from litellm.repositories.base_repository import (
     record_to_dict,
 )
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.key_lookup import KeyLookupRowsRepository
 from litellm.rust_bridge._rust import RustKeyLookupRepository, RustKeyRepository
 
 if TYPE_CHECKING:
@@ -129,7 +130,9 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def find_by_alias(self, key_alias: str) -> LiteLLM_VerificationToken | None:
         """Find a token by key alias."""
-        records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(where={"key_alias": key_alias})
+        records: Final[Sequence[PrismaVerificationToken]] = await KeyLookupRowsRepository().records_by_key_alias(
+            key_alias
+        )
         if records:
             return self._to_model(records[0])
         return None
@@ -164,7 +167,7 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_VerificationToken]:
         """Find all tokens belonging to a team."""
-        records: Final[Sequence[PrismaVerificationToken]] = await self.table.find_many(where={"team_id": team_id})
+        records: Final[Sequence[PrismaVerificationToken]] = await KeyLookupRowsRepository().records_by_team_id(team_id)
         return self._to_model_list(records)
 
     def _build_archive_data(self, token: LiteLLM_VerificationToken) -> dict[str, object]:

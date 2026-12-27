@@ -32,6 +32,7 @@ from litellm.proxy.management.roles.authorize import may, role_route
 from litellm.proxy.management.roles.permissions import Permission
 from litellm.proxy.mcp_server.role_view import CONFIG, HIDDEN, name_for_role
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.rows.audit_log import AuditLogRowsRepository
 from litellm.repositories.table_repositories import AuditLogRepository
 
 if TYPE_CHECKING:
@@ -183,21 +184,11 @@ async def get_audit_logs(
     page: int = Query(1, ge=1),
     page_size: int = Query(10, ge=1, le=100),
     # Filter parameters
-    changed_by: str | None = Query(
-        None, description="Filter by user or system that performed the action"
-    ),
-    changed_by_api_key: str | None = Query(
-        None, description="Filter by API key hash that performed the action"
-    ),
-    action: str | None = Query(
-        None, description="Filter by action type (create, update, delete)"
-    ),
-    table_name: str | None = Query(
-        None, description="Filter by table name that was modified"
-    ),
-    object_id: str | None = Query(
-        None, description="Filter by ID of the object that was modified"
-    ),
+    changed_by: str | None = Query(None, description="Filter by user or system that performed the action"),
+    changed_by_api_key: str | None = Query(None, description="Filter by API key hash that performed the action"),
+    action: str | None = Query(None, description="Filter by action type (create, update, delete)"),
+    table_name: str | None = Query(None, description="Filter by table name that was modified"),
+    object_id: str | None = Query(None, description="Filter by ID of the object that was modified"),
     start_date: str | None = Query(None, description="Filter logs after this date"),
     end_date: str | None = Query(None, description="Filter logs before this date"),
     object_team_id: str | None = Query(
@@ -313,9 +304,7 @@ async def get_audit_logs(
     },
 )
 @role_route(Permission.MCP_AUDIT_READ)
-async def get_audit_log_by_id(
-    id: str, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)
-):
+async def get_audit_log_by_id(id: str, user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth)):
     """
     Get detailed information about a specific audit log entry by its ID.
 
@@ -337,15 +326,11 @@ async def get_audit_log_by_id(
             detail={"message": CommonProxyErrors.db_not_connected_error.value},
         )
 
-    audit_log_table: Final[TableActions[prisma_models.LiteLLM_AuditLog]] = AuditLogRepository(prisma_client).table
-
     # Get the audit log by ID
-    audit_log: Final = await audit_log_table.find_unique(where={"id": id})
+    audit_log: Final = await AuditLogRowsRepository().record_by_id(id)
 
     if audit_log is None or (hidden is not None and audit_log.table_name not in _MCP_TABLES):
-        raise HTTPException(
-            status_code=404, detail={"message": f"Audit log with ID {id} not found"}
-        )
+        raise HTTPException(status_code=404, detail={"message": f"Audit log with ID {id} not found"})
 
     # Convert to response model
     return _shown_without(_audit_log_response(audit_log), hidden)

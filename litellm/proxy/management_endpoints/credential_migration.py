@@ -40,6 +40,8 @@ from litellm._logging import verbose_proxy_logger
 from litellm.proxy.db.create_views import SupportsRawQueries
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.master_key_migration import stored_auth_profile_sets
+from litellm.repositories.rows.config import ConfigRowsRepository
+from litellm.repositories.rows.sso_config import SsoConfigRowsRepository
 from litellm.types.mcp_server.auth_profile import AUTH_PROFILE_SECRET_FIELDS
 
 if TYPE_CHECKING:
@@ -220,7 +222,7 @@ async def _migrate_config_settings_row(
     dict with selected sensitive fields (vantage_settings / cloudzero_settings).
     """
     report: Final = LocationReport(location=param_name)
-    record: Final = await prisma_client.db.litellm_config.find_unique(where={"param_name": param_name})
+    record: Final = await ConfigRowsRepository().record_by_param_name(param_name)
     if record is None or record.param_value is None:
         return report
 
@@ -273,7 +275,7 @@ async def _migrate_sso_config(prisma_client: object, dry_run: bool) -> LocationR
     every present string field.
     """
     report: Final = LocationReport(location="sso_config")
-    record: Final = await prisma_client.db.litellm_ssoconfig.find_unique(where={"id": "sso_config"})
+    record: Final = await SsoConfigRowsRepository().record_by_id("sso_config")
     if record is None or record.sso_settings is None:
         return report
 
@@ -546,7 +548,7 @@ async def _scan_config_env_vars(prisma_client: object) -> LocationReport:
     """Scan the ``environment_variables`` config row (``param_value`` dict)."""
     report: Final = LocationReport(location="config_environment_variables")
     try:
-        record: Final = await prisma_client.db.litellm_config.find_unique(where={"param_name": "environment_variables"})
+        record: Final = await ConfigRowsRepository().record_by_param_name("environment_variables")
     except Exception as e:  # pragma: no cover - defensive
         verbose_proxy_logger.debug("scan: config env vars unavailable: %s", str(e))
         return report

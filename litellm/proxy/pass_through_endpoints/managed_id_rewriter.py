@@ -56,6 +56,8 @@ from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.batches_endpoints.common_utils import validate_batch_list_limit
 from litellm.proxy.common_utils.sse_keepalive import split_complete_sse_frames
 from litellm.repositories.managed_file_repository import ManagedFileRepository
+from litellm.repositories.rows.managed_file import ManagedFileRowsRepository
+from litellm.repositories.rows.managed_object import ManagedObjectRowsRepository
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.types.llms.openai import BATCH_GUARDRAIL_RESPONSE_FIELD, OpenAIFileObject
 from litellm.types.passthrough_endpoints.managed_id_rewriter import (
@@ -370,7 +372,7 @@ async def _resolve_one(
                 )
         if not found and prisma_client is not None:
             try:
-                db_row: Final = await _file_table(prisma_client).find_first(where={"unified_file_id": managed_id})
+                db_row: Final = await ManagedFileRowsRepository().first_record_by_unified_file_id(managed_id)
                 if db_row is not None:
                     row_created_by = db_row.created_by
                     row_team_id = db_row.team_id
@@ -384,7 +386,7 @@ async def _resolve_one(
         # Object table (batches, responses)
         if prisma_client is not None:
             try:
-                obj_row: Final = await _object_table(prisma_client).find_first(where={"unified_object_id": managed_id})
+                obj_row: Final = await ManagedObjectRowsRepository().first_record_by_unified_object_id(managed_id)
                 if obj_row is not None:
                     row_created_by = obj_row.created_by
                     row_team_id = obj_row.team_id
@@ -442,9 +444,7 @@ async def _guard_raw_provider_id(
         # id and scope to the current provider in the application layer (same as
         # _mint_or_reuse_file's dedup).
         try:
-            candidates: Final = await _file_table(prisma_client).find_many(
-                where={"flat_model_file_ids": {"has": raw_id}},
-            )
+            candidates: Final = await ManagedFileRowsRepository().records_by_flat_model_file_ids_has(raw_id)
         except Exception:
             verbose_proxy_logger.debug("managed_id_rewriter: raw file-id guard lookup failed", exc_info=True)
             return
@@ -463,8 +463,8 @@ async def _guard_raw_provider_id(
         # Object rows store model_object_id as "passthrough:{provider}:{raw}", so
         # the lookup is exact and already provider-scoped.
         try:
-            existing: Final = await _object_table(prisma_client).find_first(
-                where={"model_object_id": f"passthrough:{provider}:{raw_id}"}
+            existing: Final = await ManagedObjectRowsRepository().first_record_by_model_object_id(
+                f"passthrough:{provider}:{raw_id}"
             )
         except Exception:
             verbose_proxy_logger.debug("managed_id_rewriter: raw object-id guard lookup failed", exc_info=True)
@@ -524,10 +524,7 @@ async def _mint_or_reuse_file(
     if prisma_client is not None:
         candidates: list[ManagedFileRow]
         try:
-            candidates = await _file_table(prisma_client).find_many(
-                where={"flat_model_file_ids": {"has": raw_id}},
-                order={"created_at": "asc"},
-            )
+            candidates = await ManagedFileRowsRepository().records_by_flat_model_file_ids_has_by_created_at_asc(raw_id)
         except Exception:
             candidates = []
             verbose_proxy_logger.debug("managed_id_rewriter: file dedup lookup failed", exc_info=True)
@@ -666,7 +663,7 @@ async def _mint_or_reuse_object(
     # Dedup: look up by the namespaced key — guaranteed unique per provider.
     existing: ManagedObjectRow | None
     try:
-        existing = await _object_table(prisma_client).find_first(where={"model_object_id": namespaced_model_object_id})
+        existing = await ManagedObjectRowsRepository().first_record_by_model_object_id(namespaced_model_object_id)
     except Exception:
         verbose_proxy_logger.debug("managed_id_rewriter: object dedup lookup failed", exc_info=True)
         existing = None
@@ -706,7 +703,7 @@ async def _mint_or_reuse_object(
         # the loser silently keeping the raw id.
         raced: ManagedObjectRow | None
         try:
-            raced = await _object_table(prisma_client).find_first(where={"model_object_id": namespaced_model_object_id})
+            raced = await ManagedObjectRowsRepository().first_record_by_model_object_id(namespaced_model_object_id)
         except Exception:
             raced = None
         if raced is not None:

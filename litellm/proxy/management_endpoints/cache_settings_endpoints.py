@@ -32,6 +32,7 @@ from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.db.exception_handler import call_with_db_reconnect_retry
 from litellm.proxy.management_helpers.audit_logs import with_audit_actor
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories.rows.cache_config import CacheConfigRowsRepository
 from litellm.repositories.table_repositories import CacheConfigRepository
 from litellm.types.caching import EXACT_CACHE_SCOPE_PARAM, ExactCacheScope
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -382,7 +383,7 @@ class CacheSettingsManager:
         try:
             cache_config: Final = await call_with_db_reconnect_retry(
                 prisma_client,
-                lambda: _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"}),
+                lambda: CacheConfigRowsRepository().record_by_id("cache_config"),
                 reason="init_cache_settings_in_db_lookup_failure",
             )
             if cache_config is not None and cache_config.cache_settings:
@@ -478,7 +479,7 @@ async def get_cache_settings(
         # Read the stored settings (decrypted); an env-only cache has none.
         stored: dict[str, object] = {}
         if prisma_client is not None:
-            cache_config = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+            cache_config = await CacheConfigRowsRepository().record_by_id("cache_config")
             if cache_config is not None and cache_config.cache_settings:
                 stored = proxy_config.decrypt_db_variables(  # rebind-ok: pre-existing rebinding on a rename-only line
                     variables_dict=_parse_stored_settings(cache_config.cache_settings)
@@ -546,7 +547,7 @@ async def test_cache_connection(
         saved_settings: dict[str, object] = {}
         if prisma_client is not None:
             try:
-                existing_row: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+                existing_row: Final = await CacheConfigRowsRepository().record_by_id("cache_config")
                 if existing_row is not None and existing_row.cache_settings:
                     saved_settings = (  # rebind-ok: pre-existing rebinding on a rename-only line
                         proxy_config.decrypt_db_variables(
@@ -626,7 +627,7 @@ async def update_cache_settings(
     try:
         # Read the stored row first: its decrypted values back any credential the
         # caller echoed back redacted, and its key set drives the audit diff.
-        existing_row: Final = await _cache_config_table(prisma_client).find_unique(where={"id": "cache_config"})
+        existing_row: Final = await CacheConfigRowsRepository().record_by_id("cache_config")
         before_settings: dict[str, object] | None = None
         saved_settings: dict[str, object] = {}
         if existing_row is not None and existing_row.cache_settings:

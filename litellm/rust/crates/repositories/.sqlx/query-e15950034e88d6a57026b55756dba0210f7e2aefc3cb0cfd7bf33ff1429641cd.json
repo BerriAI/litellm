@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT (to_jsonb(r) - 'aliases') || jsonb_build_object(\n    'model_aliases', r.\"aliases\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'team', (\n        SELECT to_jsonb(j0) || jsonb_build_object(\n            'admins', COALESCE(to_jsonb(j0.\"admins\"), '[]'::jsonb),\n            'members', COALESCE(to_jsonb(j0.\"members\"), '[]'::jsonb),\n            'members_with_roles', j0.\"members_with_roles\"::text,\n            'metadata', j0.\"metadata\"::text,\n            'models', COALESCE(to_jsonb(j0.\"models\"), '[]'::jsonb),\n            'budget_reset_at', to_char(j0.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'model_spend', j0.\"model_spend\"::text,\n            'model_max_budget', j0.\"model_max_budget\"::text,\n            'router_settings', j0.\"router_settings\"::text,\n            'team_member_permissions', COALESCE(to_jsonb(j0.\"team_member_permissions\"), '[]'::jsonb),\n            'access_group_ids', COALESCE(to_jsonb(j0.\"access_group_ids\"), '[]'::jsonb),\n            'policies', COALESCE(to_jsonb(j0.\"policies\"), '[]'::jsonb),\n            'default_team_member_models', COALESCE(to_jsonb(j0.\"default_team_member_models\"), '[]'::jsonb),\n            'budget_limits', j0.\"budget_limits\"::text\n        )\n        FROM \"LiteLLM_TeamTable\" AS j0\n        WHERE j0.\"model_id\" = r.\"id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_ModelTable\" AS r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e15950034e88d6a57026b55756dba0210f7e2aefc3cb0cfd7bf33ff1429641cd"
+}

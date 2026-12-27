@@ -11,6 +11,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, TypedDict
 
 from litellm._logging import verbose_proxy_logger
+from litellm.repositories.rows.policy_attachment import PolicyAttachmentRowsRepository
 from litellm.repositories.table_repositories import PolicyAttachmentRepository
 from litellm.types.proxy.policy_engine import (
     PolicyAttachment,
@@ -347,9 +348,9 @@ class AttachmentRegistry:
         """
         try:
             # Get attachment before deleting
-            attachment: Final[LiteLLM_PolicyAttachmentTable | None] = await PolicyAttachmentRepository(
-                prisma_client
-            ).table.find_unique(where={"attachment_id": attachment_id})
+            attachment: Final[
+                LiteLLM_PolicyAttachmentTable | None
+            ] = await PolicyAttachmentRowsRepository().record_by_attachment_id(attachment_id)
 
             if attachment is None:
                 raise Exception(f"Attachment with ID {attachment_id} not found")
@@ -382,9 +383,9 @@ class AttachmentRegistry:
             PolicyAttachmentDBResponse if found, None otherwise
         """
         try:
-            attachment: Final[LiteLLM_PolicyAttachmentTable | None] = await PolicyAttachmentRepository(
-                prisma_client
-            ).table.find_unique(where={"attachment_id": attachment_id})
+            attachment: Final[
+                LiteLLM_PolicyAttachmentTable | None
+            ] = await PolicyAttachmentRowsRepository().record_by_attachment_id(attachment_id)
 
             if attachment is None:
                 return None
@@ -422,11 +423,9 @@ class AttachmentRegistry:
             List of PolicyAttachmentDBResponse objects
         """
         try:
-            attachments: Final[Sequence[LiteLLM_PolicyAttachmentTable]] = await PolicyAttachmentRepository(
-                prisma_client
-            ).table.find_many(
-                order={"created_at": "desc"},
-            )
+            attachments: Final[
+                Sequence[LiteLLM_PolicyAttachmentTable]
+            ] = await PolicyAttachmentRowsRepository().records_by_created_at_desc()
 
             return [
                 PolicyAttachmentDBResponse(

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeVar, cast
 from pydantic import JsonValue, TypeAdapter, ValidationError
 
 from litellm.models.fallback import STORED_FALLBACKS, FallbackRulesEdit, FallbackRulesEditor, SavedFallbackRule
+from litellm.repositories.rows.config import ConfigRowsRepository
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -100,6 +101,10 @@ class ConfigRepository:
         self._use_writer: Final = use_writer
 
     @property
+    def use_writer(self) -> bool:
+        return self._use_writer
+
+    @property
     def prisma_client(self) -> PrismaClient:
         if self._prisma_client is None:
             raise RuntimeError("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -122,7 +127,7 @@ class ConfigRepository:
 
     async def get_param(self, param_name: str) -> ConfigParam | None:
         """Get a config parameter from the database."""
-        record: Final = await self._config_table.find_unique(where={"param_name": param_name})
+        record: Final = await ConfigRowsRepository().record_by_param_name(param_name, use_writer=self._use_writer)
         if record is None:
             return None
         param_value: object = record.param_value
@@ -175,7 +180,9 @@ class ConfigRepository:
         return bool(rows)
 
     async def saved_rules(self, fallback_key: str) -> Sequence[SavedFallbackRule] | None:
-        row: Final = await self._config_table.find_unique(where={"param_name": ROUTER_SETTINGS_PARAM})
+        row: Final = await ConfigRowsRepository().record_by_param_name(
+            ROUTER_SETTINGS_PARAM, use_writer=self._use_writer
+        )
         if row is None:
             return None
         rules: Final = _stored_router_settings(row.param_value).get(fallback_key)

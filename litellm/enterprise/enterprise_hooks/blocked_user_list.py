@@ -20,13 +20,14 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import LiteLLM_EndUserTable, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import AUTH_OBJECTS_TARGET
 from litellm.proxy.utils import PrismaClient
-from litellm.repositories.end_user_repository import EndUserRepository
+from litellm.repositories.rows.end_user import EndUserRowsRepository
 
 _REQUEST_BODY_VALUE: Final = TypeAdapter(object)
 
 
 class ENTERPRISE_BlockedUserList(CustomLogger):
     enforces_request_content: bool = True
+
     # Class variables or attributes
     def __init__(self, prisma_client: Optional[PrismaClient]):
         self.prisma_client = prisma_client
@@ -45,13 +46,9 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
                     data = file.read()
                     self.blocked_user_list = data.split("\n")
             except FileNotFoundError:
-                raise Exception(
-                    f"File not found. blocked_user_list={blocked_user_list}"
-                )
+                raise Exception(f"File not found. blocked_user_list={blocked_user_list}")
             except Exception as e:
-                raise Exception(
-                    f"An error occurred: {str(e)}, blocked_user_list={blocked_user_list}"
-                )
+                raise Exception(f"An error occurred: {str(e)}, blocked_user_list={blocked_user_list}")
 
     def print_verbose(self, print_statement: object, level: Literal["INFO", "DEBUG"] = "DEBUG"):
         if level == "INFO":
@@ -81,15 +78,10 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
             self.print_verbose("Inside Blocked User List Pre-Call Hook")
             if "user_id" in data or "user" in data:
                 user = data.get("user_id", data.get("user", ""))
-                if (
-                    self.blocked_user_list is not None
-                    and user in self.blocked_user_list
-                ):
+                if self.blocked_user_list is not None and user in self.blocked_user_list:
                     raise HTTPException(
                         status_code=400,
-                        detail={
-                            "error": f"User blocked from making LLM API Calls. User={user}"
-                        },
+                        detail={"error": f"User blocked from making LLM API Calls. User={user}"},
                     )
 
                 cache_key = f"litellm:end_user_id:{user}"
@@ -99,28 +91,19 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
                 if end_user_cache_obj is None and self.prisma_client is not None:
                     # check db
                     end_user_id: Final = _REQUEST_BODY_VALUE.validate_python(user)
-                    end_user_obj = await EndUserRepository(
-                        self.prisma_client
-                    ).table.find_unique(where={"user_id": end_user_id})
+                    end_user_obj = await EndUserRowsRepository().record_by_user_id(end_user_id)
                     if end_user_obj is None:  # user not in db - assume not blocked
                         end_user_obj = LiteLLM_EndUserTable(user_id=user, blocked=False)
                     cache.set_cache(key=cache_key, value=end_user_obj, ttl=60)
                     if end_user_obj.blocked is True:
                         raise HTTPException(
                             status_code=400,
-                            detail={
-                                "error": f"User blocked from making LLM API Calls. User={user}"
-                            },
+                            detail={"error": f"User blocked from making LLM API Calls. User={user}"},
                         )
-                elif (
-                    end_user_cache_obj is not None
-                    and end_user_cache_obj.blocked is True
-                ):
+                elif end_user_cache_obj is not None and end_user_cache_obj.blocked is True:
                     raise HTTPException(
                         status_code=400,
-                        detail={
-                            "error": f"User blocked from making LLM API Calls. User={user}"
-                        },
+                        detail={"error": f"User blocked from making LLM API Calls. User={user}"},
                     )
 
         except HTTPException as e:
@@ -131,4 +114,6 @@ class ENTERPRISE_BlockedUserList(CustomLogger):
                     str(e)
                 )
             )
+
+
 _ENTERPRISE_BlockedUserList = ENTERPRISE_BlockedUserList

@@ -95,6 +95,39 @@ pub(super) async fn delete_spend_log_deliveries(
     Ok(())
 }
 
+pub(super) async fn record_by_request_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    request_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/record_by_request_id.sql", request_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_request_id_in(
+    executor: impl sqlx::PgExecutor<'_>,
+    request_id_in: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/spend_log/queries/records_by_request_id_in.sql",
+        request_id_in
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn records_by_start_time_desc(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/spend_log/queries/records_by_start_time_desc.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;
