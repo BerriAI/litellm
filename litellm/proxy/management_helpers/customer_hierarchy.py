@@ -65,6 +65,34 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
 
+BUDGET_REFERENCE_FIELDS: Final = (
+    "app_groups",
+    "app_group_org_budgets",
+    "customer_organization_defaults",
+    "customer_organizations",
+    "customer_member_overrides",
+    "customer_teams",
+    "customer_team_overrides",
+    "customer_members",
+    "organization",
+    "projects",
+    "keys",
+    "end_users",
+    "tags",
+    "model_access_groups",
+    "team_membership",
+    "organization_membership",
+    "apps",
+    "app_default_tiers",
+    "app_default_members",
+    "app_org_tiers",
+    "app_org_budgets",
+    "app_member_budgets",
+    "app_org_overrides",
+    "app_org_members",
+    "app_member_overrides",
+)
+
 BudgetSort: TypeAlias = Literal["budget_asc", "budget_desc"]
 
 
