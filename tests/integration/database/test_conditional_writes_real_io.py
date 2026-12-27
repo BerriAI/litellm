@@ -1416,3 +1416,56 @@ async def test_batch_accounting_owner_controls_retirement_and_preserves_the_file
                     database_url=url,
                 )
                 assert stored == {"status": status, "snapshot": batch_id, "retired": None if legacy else not poller}
+
+
+@pytest.mark.asyncio
+async def test_authenticated_team_join_only_creates_a_budget_with_its_membership(writer: str) -> None:
+    from litellm.proxy.auth.host.steps.team_member_add import add_team_member
+    from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+    from litellm.proxy.utils import ProxyLogging
+
+    team, user, admin = (uuid.uuid4().hex for _ in range(3))
+    write_rows(
+        """INSERT INTO "LiteLLM_TeamTable" (team_id, members_with_roles, default_team_member_models)
+           VALUES (%s, '[]', ARRAY['restricted'])""",
+        (team,),
+        database_url=writer,
+    )
+    cache: Final = UserApiKeyCache()
+    logging: Final = ProxyLogging(user_api_key_cache=cache)
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(HTTPException) as missing:
+            await add_team_member(client, cache, logging, admin, user, team)
+        assert missing.value.status_code == 404
+        assert (
+            read_rows(
+                'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE created_by = %s', (admin,), database_url=writer
+            )
+            == []
+        )
+        write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (user,), database_url=writer)
+        await add_team_member(client, cache, logging, admin, user, team)
+        await add_team_member(client, cache, logging, admin, user, team)
+    assert read_rows(
+        """SELECT allowed_models, team_id, user_id FROM "LiteLLM_BudgetTable"
+           LEFT JOIN "LiteLLM_TeamMembership" USING (budget_id) WHERE created_by = %s""",
+        (admin,),
+        database_url=writer,
+    ) == [{"allowed_models": ["restricted"], "team_id": team, "user_id": user}]
+
+
+@pytest.mark.asyncio
+async def test_managed_file_delete_is_idempotent_and_keeps_neighboring_bytes(writer: str) -> None:
+    from litellm.llms.base_llm.files.litellm_db_storage_backend import LiteLLMDbStorageBackend
+
+    binary: Final = bytes(range(256)) + b"\x00\xff\n"
+    async with connected_proxy_database(writer) as client:
+        backend: Final = LiteLLMDbStorageBackend(client)
+        first: Final = await backend.upload_file(binary, "one.bin", "application/octet-stream")
+        second: Final = await backend.upload_file(binary[::-1], "two.bin", "application/octet-stream")
+        assert await backend.download_file(first) == binary
+        await backend.delete_file(first)
+        await backend.delete_file(first)
+        with pytest.raises(ValueError, match="No stored file content"):
+            await backend.download_file(first)
+        assert await backend.download_file(second) == binary[::-1]

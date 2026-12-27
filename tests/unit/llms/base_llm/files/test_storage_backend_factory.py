@@ -10,6 +10,8 @@ from litellm.llms.base_llm.files.litellm_db_storage_backend import (
 )
 from litellm.llms.base_llm.files.storage_backend_factory import get_storage_backend
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 @pytest.mark.asyncio
 async def test_litellm_db_backend_stores_through_the_given_prisma_client():

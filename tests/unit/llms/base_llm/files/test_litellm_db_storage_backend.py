@@ -3,13 +3,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from prisma import Base64
-from prisma.errors import RecordNotFoundError
 
 from litellm.llms.base_llm.files.litellm_db_storage_backend import (
     LITELLM_DB_STORAGE_URL_PREFIX,
     LiteLLMDbStorageBackend,
     storage_url_to_row_id,
 )
+
+pytestmark = pytest.mark.usefixtures("row_stores")
 
 
 def _backend_with_table():
@@ -76,7 +77,7 @@ async def test_delete_removes_the_parsed_row():
 @pytest.mark.asyncio
 async def test_delete_tolerates_a_row_that_is_already_gone():
     backend, table = _backend_with_table()
-    table.delete.side_effect = RecordNotFoundError({"user_facing_error": {"message": "gone"}})
+    table.delete.return_value = None
 
     await backend.delete_file(f"{LITELLM_DB_STORAGE_URL_PREFIX}row-1")
 

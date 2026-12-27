@@ -209,7 +209,7 @@ class Gateway:
 
 
 @pytest.fixture
-def gateway(monkeypatch: pytest.MonkeyPatch) -> Iterator[Gateway]:
+def gateway(monkeypatch: pytest.MonkeyPatch, row_stores: None) -> Iterator[Gateway]:
     auth_checks.last_db_access_time.clear()
     yield Gateway(monkeypatch, install_rust_auth_stores(monkeypatch))
     auth_checks.last_db_access_time.clear()

@@ -26,6 +26,8 @@ from litellm.proxy.utils import PrismaClient
 from litellm.types.agents import AgentResponse
 from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 Config = frozenset  # of (field, value) pairs, so that two saves of different fields can both be seen
 Version = tuple[int, Config]
 History = frozenset  # of (version, config or None for a deletion, kind)

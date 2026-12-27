@@ -11,6 +11,8 @@ from litellm.proxy.auth.customer_spend import customer_spend_counter, settle_cus
 from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 
 async def current_customer_spend(hierarchy, store, prisma=None):
     from litellm.proxy import proxy_server

@@ -45,6 +45,8 @@ from litellm.proxy.mcp_server.outbound_credentials.session_token import (
 )
 from litellm.proxy.middleware.prometheus_auth_middleware import PrometheusAuthMiddleware
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 _DEVICE_CODE_GRANT: Final = "urn:ietf:params:oauth:grant-type:device_code"
 _MASTER_KEY: Final = "sk-master-key"
 _TOKEN_URL: Final = "/claude_code_gateway/oauth/token"

@@ -22,6 +22,8 @@ from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams, Respons
 from litellm.types.router import GenericLiteLLMParams
 from litellm.utils import ProviderConfigManager
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 FOUNDRY_PROJECT_BASE = "https://res.services.ai.azure.com/api/projects/proj"
 FOUNDRY_RESPONSES_URL = f"{FOUNDRY_PROJECT_BASE}/openai/v1/responses"
 GATEWAY_PROJECT_BASE = "https://apim.example.com/foundry/api/projects/proj"
