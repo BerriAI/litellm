@@ -88,6 +88,7 @@ _SPEND_QUERY: Final = (
 _OWNED_PROXY_BUDGET: Final = int(2 * graceful_stop_seconds() + 120)
 _MEGABYTE_NAME: Final = "a" * 1_000_000 + "/"
 _TENTH_MEGABYTE_NAME: Final = "a" * 100_000 + "/"
+_TIMED_DECIDE_TIMEOUT_SECONDS: Final = 120
 
 
 def _number(value: JsonValue) -> float:
@@ -150,7 +151,12 @@ def _timed_decide_under_liveliness_probes(
     poller.start()
     try:
         started: Final = time.perf_counter()
-        response: Final = _decide(gateway, model)
+        response: Final = gateway.client.post(
+            "/v1/systemone",
+            json={"model": model, "state": _STATE, "questions": _QUESTIONS},
+            headers={"Authorization": f"Bearer {gateway.key}"},
+            timeout=_TIMED_DECIDE_TIMEOUT_SECONDS,
+        )
         elapsed: Final = time.perf_counter() - started
     finally:
         stop.set()
