@@ -10605,6 +10605,19 @@ async def test_nested_wrapper_exits_schedule_one_async_success_log(monkeypatch: 
     assert counting_logger.logged_results[0] is inner_result
 
 
+def test_trimming_counts_each_accepted_history_once() -> None:
+    model = "gpt-4"
+    messages = [{"role": "user", "content": f"Question {i}"} for i in range(6)]
+    budget = get_token_count(messages[-3:], model)
+    with patch("litellm.utils.get_token_count", wraps=get_token_count) as count:
+        trimmed = trim_messages(messages, model=model, max_tokens=budget)
+
+    assert trimmed == messages[-3:]
+    histories = [call.kwargs.get("messages", call.args[0] if call.args else []) for call in count.call_args_list]
+    for length in range(1, 4):
+        assert histories.count(messages[-length:]) == 1
+
+
 def test_basic_trimming():
     litellm.turn_on_debug()
     messages = [

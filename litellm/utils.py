@@ -10067,18 +10067,19 @@ def process_messages(messages, max_tokens: float, model: str | None):
     # Process messages from older to more recent
     messages = messages[::-1]
     final_messages = []
+    accepted_tokens: int | None = None
     verbose_logger.debug(
         "calling process_messages with messages: %s, max_tokens: %s, model: %s", messages, max_tokens, model
     )
     for message in messages:
         verbose_logger.debug("processing final_messages: %s", final_messages)
-        used_tokens = get_token_count(final_messages, model)
+        used_tokens = get_token_count(final_messages, model) if accepted_tokens is None else accepted_tokens
         available_tokens = max_tokens - used_tokens
         verbose_logger.debug("used_tokens: %s, available_tokens: %s", used_tokens, available_tokens)
         if available_tokens <= 3:
             break
 
-        final_messages = attempt_message_addition(
+        final_messages, accepted_tokens = _attempt_message_addition_with_count(
             final_messages=final_messages,
             message=message,
             available_tokens=available_tokens,
@@ -10093,11 +10094,21 @@ def process_messages(messages, max_tokens: float, model: str | None):
 def attempt_message_addition(
     final_messages, message: Mapping[str, object], available_tokens: float, max_tokens: float, model: str | None
 ):
+    return _attempt_message_addition_with_count(final_messages, message, available_tokens, max_tokens, model)[0]
+
+
+def _attempt_message_addition_with_count(
+    final_messages: list[Mapping[str, object]],
+    message: Mapping[str, object],
+    available_tokens: float,
+    max_tokens: float,
+    model: str | None,
+) -> tuple[list[Mapping[str, object]], int | None]:
     temp_messages: Final = [message] + final_messages
     temp_message_tokens: Final = get_token_count(messages=temp_messages, model=model)
     verbose_logger.debug("temp_message_tokens: %s, max_tokens: %s", temp_message_tokens, max_tokens)
     if temp_message_tokens <= max_tokens:
-        return temp_messages
+        return temp_messages, temp_message_tokens
 
     # if temp_message_tokens > max_tokens, try shortening temp_messages
     elif "function_call" not in message:
@@ -10108,10 +10119,10 @@ def attempt_message_addition(
             updated_message, final_messages, max_tokens, model
         ):
             verbose_logger.debug("can add message, returning [updated_message] + final_messages")
-            return [updated_message] + final_messages
+            return [updated_message] + final_messages, None
         else:
             verbose_logger.debug("cannot add message, returning final_messages")
-    return final_messages
+    return final_messages, None
 
 
 def can_add_message(message, messages, max_tokens: float, model: str | None):
