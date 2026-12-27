@@ -440,4 +440,83 @@ impl OrganizationRepository {
             })
             .await
     }
+    pub async fn first_record_by_organization_alias(
+        &self,
+        organization_alias: &str,
+        side: crate::Side,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_first",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("find_first"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::first_record_by_organization_alias(db, organization_alias).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn create_organization(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_organization(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn update_organization(
+        &self,
+        organization_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_organization(db, organization_id, changes).await,
+                )
+            })
+            .await
+    }
+    pub async fn delete_organization(
+        &self,
+        organization_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "delete",
+            table: Some("LiteLLM_OrganizationTable"),
+            operation: Some("delete"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::delete_organization(db, organization_id).await,
+                )
+            })
+            .await
+    }
 }

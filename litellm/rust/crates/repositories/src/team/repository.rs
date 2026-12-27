@@ -1782,6 +1782,66 @@ impl TeamRepository {
             })
             .await
     }
+    pub async fn update_team(
+        &self,
+        team_id: &str,
+        changes: &serde_json::value::RawValue,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::update_team(db, team_id, changes).await,
+                )
+            })
+            .await
+    }
+    pub async fn create_team_record(
+        &self,
+        values: &serde_json::value::RawValue,
+    ) -> Result<crate::RawJson, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "create",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("create"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::create_team_record(db, values).await,
+                )
+            })
+            .await
+    }
+
+    pub async fn remove_member(
+        &self,
+        team_id: &str,
+        user_id: &str,
+    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "update",
+            table: Some("LiteLLM_TeamTable"),
+            operation: Some("update"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    crate::Side::Writer,
+                    crate::database::DefaultSchema::Public,
+                    async |db| queries::remove_member(db, team_id, user_id).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The steps of a team insert, in the order `new_team` makes them.

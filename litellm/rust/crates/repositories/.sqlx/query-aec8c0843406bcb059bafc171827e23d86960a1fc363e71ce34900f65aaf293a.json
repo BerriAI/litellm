@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ProjectTable\" AS r\nSET (\"blocked\", \"budget_id\", \"description\", \"metadata\", \"model_rpm_limit\", \"model_tpm_limit\", \"models\", \"object_permission_id\", \"project_alias\", \"spend\", \"team_id\", \"updated_by\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'blocked' THEN v.\"blocked\" ELSE r.\"blocked\" END,\n        CASE WHEN $2::jsonb ? 'budget_id' THEN v.\"budget_id\" ELSE r.\"budget_id\" END,\n        CASE WHEN $2::jsonb ? 'description' THEN v.\"description\" ELSE r.\"description\" END,\n        CASE WHEN $2::jsonb ? 'metadata' THEN ($2::jsonb ->> 'metadata')::jsonb ELSE r.\"metadata\" END,\n        CASE WHEN $2::jsonb ? 'model_rpm_limit' THEN ($2::jsonb ->> 'model_rpm_limit')::jsonb ELSE r.\"model_rpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'model_tpm_limit' THEN ($2::jsonb ->> 'model_tpm_limit')::jsonb ELSE r.\"model_tpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'models' THEN v.\"models\" ELSE r.\"models\" END,\n        CASE WHEN $2::jsonb ? 'object_permission_id' THEN v.\"object_permission_id\" ELSE r.\"object_permission_id\" END,\n        CASE WHEN $2::jsonb ? 'project_alias' THEN v.\"project_alias\" ELSE r.\"project_alias\" END,\n        CASE WHEN $2::jsonb ? 'spend' THEN v.\"spend\" ELSE r.\"spend\" END,\n        CASE WHEN $2::jsonb ? 'team_id' THEN v.\"team_id\" ELSE r.\"team_id\" END,\n        CASE WHEN $2::jsonb ? 'updated_by' THEN v.\"updated_by\" ELSE r.\"updated_by\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_ProjectTable\", $2::jsonb) AS v\n)\nWHERE r.\"project_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_rpm_limit', r.\"model_rpm_limit\"::text,\n    'model_tpm_limit', r.\"model_tpm_limit\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "aec8c0843406bcb059bafc171827e23d86960a1fc363e71ce34900f65aaf293a"
+}

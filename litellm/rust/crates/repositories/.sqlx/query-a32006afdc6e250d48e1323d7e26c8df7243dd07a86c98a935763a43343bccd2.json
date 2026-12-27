@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_TeamTable\" AS r\nSET (\"admins\", \"blocked\", \"budget_duration\", \"max_budget\", \"max_parallel_requests\", \"members\", \"members_with_roles\", \"metadata\", \"models\", \"object_permission_id\", \"organization_id\", \"rpm_limit\", \"soft_budget\", \"spend\", \"team_alias\", \"tpm_limit\", \"updated_at\") = (\n    SELECT CASE WHEN $2::jsonb ? 'admins' THEN v.\"admins\" ELSE r.\"admins\" END,\n        CASE WHEN $2::jsonb ? 'blocked' THEN v.\"blocked\" ELSE r.\"blocked\" END,\n        CASE WHEN $2::jsonb ? 'budget_duration' THEN v.\"budget_duration\" ELSE r.\"budget_duration\" END,\n        CASE WHEN $2::jsonb ? 'max_budget' THEN v.\"max_budget\" ELSE r.\"max_budget\" END,\n        CASE WHEN $2::jsonb ? 'max_parallel_requests' THEN v.\"max_parallel_requests\" ELSE r.\"max_parallel_requests\" END,\n        CASE WHEN $2::jsonb ? 'members' THEN v.\"members\" ELSE r.\"members\" END,\n        CASE WHEN $2::jsonb ? 'members_with_roles' THEN ($2::jsonb ->> 'members_with_roles')::jsonb ELSE r.\"members_with_roles\" END,\n        CASE WHEN $2::jsonb ? 'metadata' THEN ($2::jsonb ->> 'metadata')::jsonb ELSE r.\"metadata\" END,\n        CASE WHEN $2::jsonb ? 'models' THEN v.\"models\" ELSE r.\"models\" END,\n        CASE WHEN $2::jsonb ? 'object_permission_id' THEN v.\"object_permission_id\" ELSE r.\"object_permission_id\" END,\n        CASE WHEN $2::jsonb ? 'organization_id' THEN v.\"organization_id\" ELSE r.\"organization_id\" END,\n        CASE WHEN $2::jsonb ? 'rpm_limit' THEN v.\"rpm_limit\" ELSE r.\"rpm_limit\" END,\n        CASE WHEN $2::jsonb ? 'soft_budget' THEN v.\"soft_budget\" ELSE r.\"soft_budget\" END,\n        CASE WHEN $2::jsonb ? 'spend' THEN v.\"spend\" ELSE r.\"spend\" END,\n        CASE WHEN $2::jsonb ? 'team_alias' THEN v.\"team_alias\" ELSE r.\"team_alias\" END,\n        CASE WHEN $2::jsonb ? 'tpm_limit' THEN v.\"tpm_limit\" ELSE r.\"tpm_limit\" END,\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\n    FROM jsonb_populate_record(NULL::\"LiteLLM_TeamTable\", $2::jsonb) AS v\n)\nWHERE r.\"team_id\" = $1\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'admins', COALESCE(to_jsonb(r.\"admins\"), '[]'::jsonb),\n    'members', COALESCE(to_jsonb(r.\"members\"), '[]'::jsonb),\n    'members_with_roles', r.\"members_with_roles\"::text,\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'team_member_permissions', COALESCE(to_jsonb(r.\"team_member_permissions\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'default_team_member_models', COALESCE(to_jsonb(r.\"default_team_member_models\"), '[]'::jsonb),\n    'budget_limits', r.\"budget_limits\"::text\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a32006afdc6e250d48e1323d7e26c8df7243dd07a86c98a935763a43343bccd2"
+}

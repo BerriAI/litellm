@@ -289,11 +289,19 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
 
     async def find_by_organization_id(self, organization_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in an organization."""
-        return await self.find_many(where={"organization_id": organization_id})
+        return self._to_model_list(
+            await database_rows.UserRowsRepository(self.prisma_client).records_by_organization_id(
+                organization_id, use_writer=self._use_writer
+            )
+        )
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_UserTable]:
         """Find all users in a team."""
-        return await self.find_many(where={"teams": {"has": team_id}})
+        return self._to_model_list(
+            await database_rows.UserRowsRepository(self.prisma_client).records_by_teams_has(
+                team_id, use_writer=self._use_writer
+            )
+        )
 
     async def find_shadowing_placeholders(
         self, tx: database_transactions.QueryTransaction
@@ -398,7 +406,10 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.create(data)
+        stored: Final = await database_rows.UserRowsRepository(self.prisma_client).create_user_record(data)
+        model: Final = self._to_model(stored)
+        assert model is not None
+        return model
 
     async def update_user(
         self,
@@ -461,12 +472,18 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.update(user_id, data, id_field="user_id")
+        if not data:
+            return self._to_model(
+                await database_rows.UserRowsRepository(self.prisma_client).record_by_user_id(user_id, use_writer=True)
+            )
+        return self._to_model(await database_rows.UserRowsRepository(self.prisma_client).update_user(user_id, data))
 
     async def delete_user(self, user_id: str) -> LiteLLM_UserTable | None:
         """Delete a user."""
-        return await self.delete(user_id, id_field="user_id")
+        return self._to_model(await database_rows.UserRowsRepository(self.prisma_client).delete_by_user_id(user_id))
 
     async def update_spend(self, user_id: str, spend: float) -> LiteLLM_UserTable | None:
         """Update user spend."""
-        return await self.update(user_id, {"spend": spend}, id_field="user_id")
+        return self._to_model(
+            await database_rows.UserRowsRepository(self.prisma_client).update_user(user_id, {"spend": spend})
+        )

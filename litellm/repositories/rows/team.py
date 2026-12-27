@@ -791,3 +791,67 @@ class TeamRowsRepository:
     async def lock_team_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_team_window_settings(row_id)
         return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))
+
+    async def update_team(self, team_id: str, changes: Mapping[str, object]) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.update_team(
+            team_id,
+            encode_fields(
+                changes,
+                (
+                    "admins",
+                    "blocked",
+                    "budget_duration",
+                    "max_budget",
+                    "max_parallel_requests",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "models",
+                    "object_permission_id",
+                    "organization_id",
+                    "rpm_limit",
+                    "soft_budget",
+                    "spend",
+                    "team_alias",
+                    "tpm_limit",
+                ),
+                ("members_with_roles", "metadata"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_TeamTable, stored)
+
+    async def create_team_record(self, values: Mapping[str, object]) -> "LiteLLM_TeamTable":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.create_team_record(
+            encode_fields(
+                values,
+                (
+                    "admins",
+                    "budget_duration",
+                    "max_budget",
+                    "max_parallel_requests",
+                    "members",
+                    "members_with_roles",
+                    "metadata",
+                    "models",
+                    "object_permission_id",
+                    "organization_id",
+                    "rpm_limit",
+                    "soft_budget",
+                    "team_alias",
+                    "team_id",
+                    "tpm_limit",
+                ),
+                ("members_with_roles", "metadata"),
+            )
+        )
+        return LiteLLM_TeamTable.model_validate_json(stored)
+
+    async def remove_member(self, team_id: str, user_id: str) -> "LiteLLM_TeamTable | None":
+        from prisma.models import LiteLLM_TeamTable
+
+        stored: Final = await self._repository.remove_member(team_id, user_id)
+        return rust_database.decode(LiteLLM_TeamTable, stored)

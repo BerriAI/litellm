@@ -1211,6 +1211,44 @@ pub(super) async fn lock_team_window_settings(
     )
 }
 
+pub(super) async fn update_team(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/update_team.sql",
+        team_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn create_team_record(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/create_team_record.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn remove_member(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_id: &str,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/remove_member.sql", team_id, user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

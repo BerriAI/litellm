@@ -3,6 +3,7 @@ Tests for gateway repository layer.
 """
 
 import json
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, Final, List, Optional
@@ -41,10 +42,10 @@ from litellm.repositories.subscription_account_repository import (
 )
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
-from litellm.rust_bridge._rust import RustTeamRepository
 from litellm.repositories.verification_token_repository import (
     VerificationTokenRepository,
 )
+from litellm.rust_bridge._rust import RustTeamRepository
 from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 pytestmark = pytest.mark.usefixtures("row_stores")
@@ -80,6 +81,12 @@ class MockTable:
         key_value = where[key_field]
         data = self._records.get(key_value)
         return MockRecord(data) if data else None
+
+    async def find_first(self, where: Mapping[str, object]) -> MockRecord | None:
+        for data in self._records.values():
+            if all(data.get(name) == value for name, value in where.items()):
+                return MockRecord(data)
+        return None
 
     async def find_many(
         self,

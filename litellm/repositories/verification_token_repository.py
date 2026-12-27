@@ -133,7 +133,12 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
         return LiteLLM_VerificationToken.model_validate(data)
 
     async def find_by_id(self, token: str, id_field: str = "token") -> LiteLLM_VerificationToken | None:
-        return await super().find_by_id(token, id_field)
+        repository: Final = database_rows.KeyLookupRowsRepository(self.prisma_client)
+        if id_field == "key_id":
+            return self._to_model(await repository.record_by_key_id(token))
+        if id_field != "token":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(await repository.record_by_token(token))
 
     async def find_by_alias(self, key_alias: str) -> LiteLLM_VerificationToken | None:
         """Find a token by key alias."""
@@ -210,4 +215,6 @@ class VerificationTokenRepository(BaseRepository[LiteLLM_VerificationToken]):
 
     async def update_spend(self, token: str, spend: float) -> LiteLLM_VerificationToken | None:
         """Update token spend."""
-        return await self.update(token, {"spend": spend}, id_field="token")
+        return self._to_model(
+            await database_rows.KeyLookupRowsRepository(self.prisma_client).update_spend_by_token(token, spend)
+        )

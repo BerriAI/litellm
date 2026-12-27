@@ -296,6 +296,56 @@ pub(super) async fn count_by_id(
     )
 }
 
+pub(super) async fn first_record_by_organization_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_alias: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/first_record_by_organization_alias.sql",
+        organization_alias
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn create_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    values: &serde_json::value::RawValue,
+) -> Result<crate::RawJson, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/create_organization.sql",
+        sqlx::types::Json(values) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn update_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/update_organization.sql",
+        organization_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn delete_organization(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/organization/queries/delete_organization.sql",
+        organization_id
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

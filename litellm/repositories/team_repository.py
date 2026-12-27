@@ -3,7 +3,7 @@ Team repository for database operations on LiteLLM_TeamTable.
 """
 
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -25,24 +25,6 @@ from litellm.rust_bridge._rust import RustTeamRepository
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
-
-
-class _TeamArrays(Protocol):
-    """The string array columns of a team row, which the domain model leaves untyped."""
-
-    @property
-    def members(self) -> Sequence[str]: ...
-
-    @property
-    def admins(self) -> Sequence[str]: ...
-
-    @property
-    def models(self) -> Sequence[str]: ...
-
-
-def _team_arrays(team: LiteLLM_TeamTable) -> _TeamArrays:
-    """View a team's untyped list columns as sequences of ids."""
-    return team
 
 
 class _TeamTables(Protocol):
@@ -234,7 +216,10 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.create(data)
+        stored: Final = await database_rows.TeamRowsRepository(self.prisma_client).create_team_record(data)
+        model: Final = self._to_model(stored)
+        assert model is not None
+        return model
 
     async def update_team(
         self,
@@ -288,7 +273,11 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.update(team_id, data, id_field="team_id")
+        if not data:
+            return self._to_model(
+                await database_rows.TeamRowsRepository(self.prisma_client).record_by_team_id(team_id, use_writer=True)
+            )
+        return self._to_model(await database_rows.TeamRowsRepository(self.prisma_client).update_team(team_id, data))
 
     async def delete_team(
         self,
@@ -360,7 +349,9 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
 
     async def update_spend(self, team_id: str, spend: float) -> LiteLLM_TeamTable | None:
         """Update team spend."""
-        return await self.update(team_id, {"spend": spend}, id_field="team_id")
+        return self._to_model(
+            await database_rows.TeamRowsRepository(self.prisma_client).update_team(team_id, {"spend": spend})
+        )
 
     async def add_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
         """Add a member to a team using atomic array push operation."""
@@ -369,15 +360,6 @@ class TeamRepository(BaseRepository[LiteLLM_TeamTable]):
         )
 
     async def remove_member(self, team_id: str, user_id: str) -> LiteLLM_TeamTable | None:
-        """Remove a member from a team.
-
-        Note: Prisma doesn't support atomic array removal, so we use a
-        read-modify-write pattern here. For high-concurrency scenarios,
-        consider using raw SQL with array_remove().
-        """
-        team: Final = await self.find_by_id(team_id)
-        if team is None:
-            return None
-
-        members: Final = [m for m in _team_arrays(team).members if m != user_id]
-        return await self.update(team_id, {"members": members}, id_field="team_id")
+        return self._to_model(
+            await database_rows.TeamRowsRepository(self.prisma_client).remove_member(team_id, user_id)
+        )

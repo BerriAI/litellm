@@ -179,3 +179,39 @@ class ProjectRowsRepository:
             field, owner_id, use_writer=rust_database.read_from_writer(use_writer)
         )
         return rust_database.raw_rows(stored)
+
+    async def first_record_by_project_alias(
+        self, project_alias: str, *, use_writer: bool = False
+    ) -> "LiteLLM_ProjectTable | None":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.first_record_by_project_alias(
+            project_alias, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_ProjectTable, stored)
+
+    async def update_project(self, project_id: str, changes: Mapping[str, object]) -> "LiteLLM_ProjectTable | None":
+        from prisma.models import LiteLLM_ProjectTable
+
+        stored: Final = await self._repository.update_project(
+            project_id,
+            encode_fields(
+                changes,
+                (
+                    "blocked",
+                    "budget_id",
+                    "description",
+                    "metadata",
+                    "model_rpm_limit",
+                    "model_tpm_limit",
+                    "models",
+                    "object_permission_id",
+                    "project_alias",
+                    "spend",
+                    "team_id",
+                    "updated_by",
+                ),
+                ("metadata", "model_rpm_limit", "model_tpm_limit"),
+            ),
+        )
+        return rust_database.decode(LiteLLM_ProjectTable, stored)

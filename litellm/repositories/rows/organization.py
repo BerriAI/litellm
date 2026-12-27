@@ -187,3 +187,63 @@ class OrganizationRowsRepository:
         return await self._repository.count_by_id(
             organization_id, use_writer=rust_database.read_from_writer(use_writer)
         )
+
+    async def first_record_by_organization_alias(
+        self, organization_alias: str, *, use_writer: bool = False
+    ) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.first_record_by_organization_alias(
+            organization_alias, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)
+
+    async def create_organization(self, values: Mapping[str, object]) -> "LiteLLM_OrganizationTable":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.create_organization(
+            encode_fields(
+                values,
+                (
+                    "budget_id",
+                    "created_by",
+                    "metadata",
+                    "models",
+                    "object_permission_id",
+                    "organization_alias",
+                    "organization_id",
+                    "updated_by",
+                ),
+                ("metadata",),
+            )
+        )
+        return LiteLLM_OrganizationTable.model_validate_json(stored)
+
+    async def update_organization(
+        self, organization_id: str, changes: Mapping[str, object]
+    ) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.update_organization(
+            organization_id,
+            encode_fields(
+                changes,
+                (
+                    "budget_id",
+                    "metadata",
+                    "models",
+                    "object_permission_id",
+                    "organization_alias",
+                    "spend",
+                    "updated_by",
+                ),
+                ("metadata",),
+            ),
+        )
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)
+
+    async def delete_organization(self, organization_id: str) -> "LiteLLM_OrganizationTable | None":
+        from prisma.models import LiteLLM_OrganizationTable
+
+        stored: Final = await self._repository.delete_organization(organization_id)
+        return rust_database.decode(LiteLLM_OrganizationTable, stored)

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_TeamTable\" AS r (\"admins\", \"budget_duration\", \"max_budget\", \"max_parallel_requests\", \"members\", \"members_with_roles\", \"metadata\", \"models\", \"object_permission_id\", \"organization_id\", \"rpm_limit\", \"soft_budget\", \"team_alias\", \"team_id\", \"tpm_limit\", \"updated_at\")\nSELECT v.\"admins\",\n        v.\"budget_duration\",\n        v.\"max_budget\",\n        v.\"max_parallel_requests\",\n        v.\"members\",\n        CASE WHEN $1::jsonb ? 'members_with_roles' THEN ($1::jsonb ->> 'members_with_roles')::jsonb ELSE '{}'::jsonb END,\n        CASE WHEN $1::jsonb ? 'metadata' THEN ($1::jsonb ->> 'metadata')::jsonb ELSE '{}'::jsonb END,\n        v.\"models\",\n        v.\"object_permission_id\",\n        v.\"organization_id\",\n        v.\"rpm_limit\",\n        v.\"soft_budget\",\n        v.\"team_alias\",\n        CASE WHEN $1::jsonb ? 'team_id' THEN v.\"team_id\" ELSE gen_random_uuid()::text END,\n        v.\"tpm_limit\",\n        (date_trunc('milliseconds', statement_timestamp()) AT TIME ZONE 'UTC')\nFROM jsonb_populate_record(NULL::\"LiteLLM_TeamTable\", $1::jsonb) AS v\nRETURNING to_jsonb(r) || jsonb_build_object(\n    'admins', COALESCE(to_jsonb(r.\"admins\"), '[]'::jsonb),\n    'members', COALESCE(to_jsonb(r.\"members\"), '[]'::jsonb),\n    'members_with_roles', r.\"members_with_roles\"::text,\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'team_member_permissions', COALESCE(to_jsonb(r.\"team_member_permissions\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'default_team_member_models', COALESCE(to_jsonb(r.\"default_team_member_models\"), '[]'::jsonb),\n    'budget_limits', r.\"budget_limits\"::text\n) AS \"row!: crate::RawJson\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "86d7c96518c5d1b78a8437d5a2e57be18452dbd201c2336757b5ac48e64a21d6"
+}

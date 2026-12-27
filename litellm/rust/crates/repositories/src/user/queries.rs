@@ -1346,6 +1346,54 @@ pub(super) async fn lock_user_window_settings(
     )
 }
 
+pub(super) async fn records_by_teams_has(
+    executor: impl sqlx::PgExecutor<'_>,
+    teams_has: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/records_by_teams_has.sql", teams_has)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn records_by_organization_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    organization_id: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/records_by_organization_id.sql",
+        organization_id
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn delete_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/user/queries/delete_by_user_id.sql", user_id)
+            .fetch_optional(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn update_user(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/update_user.sql",
+        user_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

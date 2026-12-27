@@ -62,8 +62,11 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
 
     async def find_by_alias(self, organization_alias: str) -> LiteLLM_OrganizationTable | None:
         """Find an organization by alias."""
-        organizations: Final = await self.find_many(where={"organization_alias": organization_alias})
-        return organizations[0] if organizations else None
+        return self._to_model(
+            await database_rows.OrganizationRowsRepository(self.prisma_client).first_record_by_organization_alias(
+                organization_alias
+            )
+        )
 
     async def for_email_delivery(self, organization_id: str) -> "prisma_models.LiteLLM_OrganizationTable | None":
         return await database_rows.OrganizationRowsRepository(self._prisma_client).record_by_organization_id(
@@ -96,7 +99,10 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.create(data)
+        stored: Final = await database_rows.OrganizationRowsRepository(self.prisma_client).create_organization(data)
+        model: Final = self._to_model(stored)
+        assert model is not None
+        return model
 
     async def update_organization(
         self,
@@ -121,12 +127,22 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.update(organization_id, data, id_field="organization_id")
+        return self._to_model(
+            await database_rows.OrganizationRowsRepository(self.prisma_client).update_organization(
+                organization_id, data
+            )
+        )
 
     async def delete_organization(self, organization_id: str) -> LiteLLM_OrganizationTable | None:
         """Delete an organization."""
-        return await self.delete(organization_id, id_field="organization_id")
+        return self._to_model(
+            await database_rows.OrganizationRowsRepository(self.prisma_client).delete_organization(organization_id)
+        )
 
     async def update_spend(self, organization_id: str, spend: float) -> LiteLLM_OrganizationTable | None:
         """Update organization spend."""
-        return await self.update(organization_id, {"spend": spend}, id_field="organization_id")
+        return self._to_model(
+            await database_rows.OrganizationRowsRepository(self.prisma_client).update_organization(
+                organization_id, {"spend": spend}
+            )
+        )

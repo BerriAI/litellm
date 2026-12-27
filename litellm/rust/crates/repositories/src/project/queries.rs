@@ -267,6 +267,32 @@ pub(super) async fn other_project_allocations(
     .await?)
 }
 
+pub(super) async fn first_record_by_project_alias(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_alias: &str,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/first_record_by_project_alias.sql",
+        project_alias
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
+pub(super) async fn update_project(
+    executor: impl sqlx::PgExecutor<'_>,
+    project_id: &str,
+    changes: &serde_json::value::RawValue,
+) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/project/queries/update_project.sql",
+        project_id,
+        sqlx::types::Json(changes) as _
+    )
+    .fetch_optional(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

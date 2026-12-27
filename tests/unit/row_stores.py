@@ -883,6 +883,7 @@ _STORES: Final = MappingProxyType(
             "litellm_organizationtable",
             MappingProxyType(
                 {
+                    "first_record_by_organization_alias": _Read("find_first", ("organization_alias",)),
                     "organizations_with_members_and_teams": _Read(
                         "find_many",
                         ("organization_id.in?", "organization_alias.icontains?"),
@@ -944,6 +945,7 @@ _STORES: Final = MappingProxyType(
             "litellm_projecttable",
             MappingProxyType(
                 {
+                    "first_record_by_project_alias": _Read("find_first", ("project_alias",)),
                     "app_resource_page": _Read("find_many", (), order=(("project_id", "asc"),), page=("skip", "take")),
                     "record_by_project_id": _Read("find_unique", ("project_id",)),
                     "record_by_project_id_with_budget_and_object_permission": _Read(
@@ -1174,6 +1176,8 @@ _STORES: Final = MappingProxyType(
             "litellm_usertable",
             MappingProxyType(
                 {
+                    "records_by_organization_id": _Read("find_many", ("organization_id",)),
+                    "records_by_teams_has": _Read("find_many", ("teams.has",)),
                     "records_by_user_email": _Read("find_many", ("user_email",)),
                     "record_by_sso_user_id_with_organization_memberships": _Read(
                         "find_unique", ("sso_user_id",), include=("organization_memberships",)

@@ -864,3 +864,60 @@ class UserRowsRepository:
     async def lock_user_window_settings(self, row_id: str) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.lock_user_window_settings(row_id)
         return rust_database.raw_rows(stored, timestamp_columns=("budget_reset_at",))
+
+    async def records_by_teams_has(self, teams_has: str, *, use_writer: bool = False) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_teams_has(
+            teams_has, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def records_by_organization_id(
+        self, organization_id: str, *, use_writer: bool = False
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.records_by_organization_id(
+            organization_id, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def delete_by_user_id(self, user_id: str) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.delete_by_user_id(user_id)
+        return rust_database.decode(LiteLLM_UserTable, stored)
+
+    async def update_user(self, user_id: str, changes: Mapping[str, object]) -> "LiteLLM_UserTable | None":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.update_user(
+            user_id,
+            encode_fields(
+                changes,
+                (
+                    "allowed_cache_controls",
+                    "budget_duration",
+                    "max_budget",
+                    "max_parallel_requests",
+                    "metadata",
+                    "models",
+                    "object_permission_id",
+                    "organization_id",
+                    "password",
+                    "policies",
+                    "rpm_limit",
+                    "spend",
+                    "sso_user_id",
+                    "team_id",
+                    "teams",
+                    "tpm_limit",
+                    "user_alias",
+                    "user_email",
+                    "user_role",
+                ),
+                ("metadata",),
+            ),
+        )
+        return rust_database.decode(LiteLLM_UserTable, stored)

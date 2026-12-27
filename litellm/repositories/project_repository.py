@@ -72,12 +72,15 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
 
     async def find_by_alias(self, project_alias: str) -> LiteLLM_ProjectTable | None:
         """Find a project by alias."""
-        projects: Final = await self.find_many(where={"project_alias": project_alias})
-        return projects[0] if projects else None
+        return self._to_model(
+            await database_rows.ProjectRowsRepository(self.prisma_client).first_record_by_project_alias(project_alias)
+        )
 
     async def find_by_team_id(self, team_id: str) -> list[LiteLLM_ProjectTable]:
         """Find all projects belonging to a team."""
-        return await self.find_many(where={"team_id": team_id})
+        return self._to_model_list(
+            await database_rows.ProjectRowsRepository(self.prisma_client).records_by_team_id(team_id)
+        )
 
     async def update_project(
         self,
@@ -117,12 +120,18 @@ class ProjectRepository(BaseRepository[LiteLLM_ProjectTable]):
         if object_permission_id is not None:
             data["object_permission_id"] = object_permission_id
 
-        return await self.update(project_id, data, id_field="project_id")
+        return self._to_model(
+            await database_rows.ProjectRowsRepository(self.prisma_client).update_project(project_id, data)
+        )
 
     async def delete_project(self, project_id: str) -> LiteLLM_ProjectTable | None:
         """Delete a project."""
-        return await self.delete(project_id, id_field="project_id")
+        return self._to_model(
+            await database_rows.ProjectRowsRepository(self.prisma_client).delete_by_project_id(project_id)
+        )
 
     async def update_spend(self, project_id: str, spend: float) -> LiteLLM_ProjectTable | None:
         """Update project spend."""
-        return await self.update(project_id, {"spend": spend}, id_field="project_id")
+        return self._to_model(
+            await database_rows.ProjectRowsRepository(self.prisma_client).update_project(project_id, {"spend": spend})
+        )

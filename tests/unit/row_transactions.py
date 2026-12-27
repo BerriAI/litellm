@@ -1200,6 +1200,23 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await _target(client, "routed", use_writer).litellm_usertable.find_many(
             where={"user_email": {"in": args[0], "mode": "insensitive"}}
         )
+    if name == "create_team_record":
+        return await client.db.litellm_teamtable.create(data=dict(args[0]))
+    if name == "remove_member":
+        team: Final = await client.db.litellm_teamtable.find_unique(where={"team_id": args[0]})
+        if team is None:
+            return None
+        members: Final = [member for member in team.members if member != args[1]]
+        return await client.db.litellm_teamtable.update(where={"team_id": args[0]}, data={"members": members})
+    if name == "delete_organization":
+        return await client.db.litellm_organizationtable.delete(where={"organization_id": args[0]})
+    if name == "create_organization":
+        return await client.db.litellm_organizationtable.create(data=dict(args[0]))
+    if name == "delete_by_user_id":
+        return await client.db.litellm_usertable.delete(where={"user_id": args[0]})
+    if name in ("update_organization", "update_user", "update_team", "update_project"):
+        field: Final = name.removeprefix("update_") + "_id"
+        return await getattr(client.db, table).update(where={field: args[0]}, data=args[1])
     if name == "create_user_record":
         return await client.db.litellm_usertable.create(data=dict(args[0]))
     if name == "insert_user_if_new":

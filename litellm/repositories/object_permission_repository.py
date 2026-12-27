@@ -5,6 +5,7 @@ ObjectPermission repository for database operations on LiteLLM_ObjectPermissionT
 from typing import TYPE_CHECKING
 
 from litellm.models.object_permission import LiteLLM_ObjectPermissionTable
+from litellm.repositories import rows as database_rows
 from litellm.repositories import rust_database
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.prisma_protocols import TableActions
@@ -49,4 +50,10 @@ class ObjectPermissionRepository(BaseRepository[LiteLLM_ObjectPermissionTable]):
     async def find_by_id(
         self, object_permission_id: str, id_field: str = "object_permission_id"
     ) -> LiteLLM_ObjectPermissionTable | None:
-        return await super().find_by_id(object_permission_id, id_field)
+        if id_field != "object_permission_id":
+            raise ValueError(f"Unknown unique field {id_field!r}")
+        return self._to_model(
+            await database_rows.ObjectPermissionRowsRepository(self.prisma_client).record_by_object_permission_id(
+                object_permission_id
+            )
+        )
