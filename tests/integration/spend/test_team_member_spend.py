@@ -13,7 +13,6 @@ from pydantic import BaseModel, JsonValue
 from redis import Redis
 
 from litellm.proxy.common_utils.reset_budget_job import ResetBudgetJob
-from litellm.redis.stores.spend_counters import team_member_counter
 from tests.integration._support.prisma_clients import connected_proxy_database
 
 
@@ -311,7 +310,7 @@ def test_member_over_budget_is_blocked_when_redis_counter_reads_stale_low(
             seconds=70,
         )
         assert float(charged[0]["spend"]) == pytest.approx(0.06)
-        counter_key: Final = team_member_counter(user, team)
+        counter_key: Final = f"spend:team_member:{user}:{team}"
         counted: Final = eventually(lambda: cache.get(counter_key), lambda value: value is not None, seconds=10)
         assert float(counted) == pytest.approx(0.06), counted
         if stale_counter is None:
