@@ -269,6 +269,7 @@ def _wire_team_delete_tx(
         return [key for key in team_keys if key.team_id in where["team_id"]["in"]]
 
     tx = SimpleNamespace(
+        litellm_proxymodeltable=SimpleNamespace(find_many=AsyncMock(return_value=[])),
         litellm_teamtable=SimpleNamespace(
             find_many=teams_still_there,
             delete_many=prisma_client.db.litellm_teamtable.delete_many,
@@ -9435,10 +9436,8 @@ async def test_delete_team_evicts_member_caches_with_one_transaction(
         litellm_changed_by="admin-user",
     )
 
-    assert mock_prisma_client.tx.call_count == 1, (
-        f"delete_team must run a single locked transaction for the whole delete, not one per member; "
-        f"prisma_client.tx() was entered {mock_prisma_client.tx.call_count} times for "
-        f"{len(member_user_ids)} members"
+    assert mock_prisma_client.tx.call_count == 2, (
+        f"Expected one model cleanup and one locked team sweep for {len(member_user_ids)} members"
     )
     for user_id in member_user_ids:
         assert fresh_cache.get_cache(key=AuthObject.user(user_id)) is None, (

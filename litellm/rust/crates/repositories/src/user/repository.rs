@@ -1458,6 +1458,69 @@ impl UserRepository {
             })
             .await
     }
+    pub async fn count_listed_users(
+        &self,
+        criteria: &serde_json::value::RawValue,
+        side: crate::Side,
+    ) -> Result<i64, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "count",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("count"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::count_listed_users(db, criteria).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn listed_users(
+        &self,
+        criteria: &serde_json::value::RawValue,
+        ordering: &[String],
+        take: i64,
+        skip: i64,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_UserTable"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::listed_users(db, criteria, ordering, take, skip).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn sorted_user_ids(
+        &self,
+        input: SortedUserIdsParams<'_>,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "query_raw",
+            table: None,
+            operation: None,
+        };
+        self.database
+            .run(CALL, || {
+                self.database.query(
+                    side,
+                    crate::database::DefaultSchema::SearchPath,
+                    async |db| queries::sorted_user_ids(db, input).await,
+                )
+            })
+            .await
+    }
 }
 
 /// The fill, then, when it filled nothing, the stored row in a statement of its own, since a fill that waited on a
@@ -1648,4 +1711,20 @@ async fn resolve_by_email(
         })
         .await
         .map(Resolved::from)
+}
+
+#[derive(Clone, Copy)]
+pub struct SortedUserIdsParams<'a> {
+    pub role: Option<&'a str>,
+    pub ids: Option<&'a [String]>,
+    pub user_email: Option<&'a str>,
+    pub team: Option<&'a str>,
+    pub all_subjects: bool,
+    pub sso_ids: &'a [String],
+    pub org_ids: &'a [String],
+    pub search: Option<&'a str>,
+    pub take: i64,
+    pub skip: i64,
+    pub excluded_team: &'a str,
+    pub sort_key: &'a str,
 }

@@ -22,6 +22,36 @@ pub(super) async fn archive_team(
     .await?)
 }
 
+pub(super) async fn count_listed_archives(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_team/queries/count_listed_archives.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn listed_archives(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+    ordering: &[String],
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/deleted_team/queries/listed_archives.sql",
+        sqlx::types::Json(criteria) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod record_reads {
     use crate::test_support::{database_pool, projected_record, seed_record};

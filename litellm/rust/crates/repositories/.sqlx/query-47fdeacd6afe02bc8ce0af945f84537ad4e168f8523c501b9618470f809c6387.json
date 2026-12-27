@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT (SELECT json_agg(t.*) FROM \"LiteLLM_TeamTable\" t) AS teams,\n           (SELECT json_agg(k.*) FROM \"LiteLLM_VerificationToken\" k\n            WHERE k.team_id IS DISTINCT FROM 'litellm-dashboard') AS keys\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "47fdeacd6afe02bc8ce0af945f84537ad4e168f8523c501b9618470f809c6387"
+}

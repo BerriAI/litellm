@@ -933,6 +933,92 @@ pub(super) async fn roster_page(
     .await?)
 }
 
+pub(super) async fn admin_teams_and_keys(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/admin_teams_and_keys.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn team_aliases(
+    executor: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/team/queries/team_aliases.sql")
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
+pub(super) async fn count_listed_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/count_listed_teams.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn listed_teams(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+    ordering: &[String],
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/listed_teams.sql",
+        sqlx::types::Json(criteria) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn team_suggestions(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+    ordering: &[String],
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/team_suggestions.sql",
+        sqlx::types::Json(criteria) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn sorted_team_ids(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+    sort_key: &str,
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/team/queries/sorted_team_ids.sql",
+        sqlx::types::Json(criteria) as _,
+        sort_key,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

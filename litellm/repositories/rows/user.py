@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import rust_database
+from litellm.repositories import directory_values, rust_database
 from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -605,3 +605,54 @@ class UserRowsRepository:
             list(identities), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def count_listed_users(self, criteria: Mapping[str, object], *, use_writer: bool = False) -> int:
+        return await self._repository.count_listed_users(
+            directory_values.filter_json(criteria, "user"), use_writer=rust_database.read_from_writer(use_writer)
+        )
+
+    async def listed_users(
+        self,
+        criteria: Mapping[str, object],
+        ordering: directory_values.Order,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> "Sequence[LiteLLM_UserTable]":
+        from prisma.models import LiteLLM_UserTable
+
+        stored: Final = await self._repository.listed_users(
+            directory_values.filter_json(criteria, "user"),
+            directory_values.order_values(ordering),
+            take,
+            skip,
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
+
+    async def sorted_user_ids(
+        self,
+        role: str | None,
+        ids: Sequence[str] | None,
+        user_email: str | None,
+        team: str | None,
+        all_subjects: bool,
+        sso_ids: Sequence[str],
+        org_ids: Sequence[str],
+        search: str | None,
+        take: int,
+        skip: int,
+        excluded_team: str,
+        sort_key: str,
+        *,
+        use_writer: bool = False,
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.sorted_user_ids(
+            (role, list(ids) if ids is not None else None, user_email),
+            (team, all_subjects, list(sso_ids), list(org_ids)),
+            (search, take, skip),
+            (excluded_team, sort_key),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+        return rust_database.raw_rows(stored)

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'admins', COALESCE(to_jsonb(r.\"admins\"), '[]'::jsonb),\n    'members', COALESCE(to_jsonb(r.\"members\"), '[]'::jsonb),\n    'members_with_roles', r.\"members_with_roles\"::text,\n    'metadata', r.\"metadata\"::text,\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'router_settings', r.\"router_settings\"::text,\n    'team_member_permissions', COALESCE(to_jsonb(r.\"team_member_permissions\"), '[]'::jsonb),\n    'access_group_ids', COALESCE(to_jsonb(r.\"access_group_ids\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'default_team_member_models', COALESCE(to_jsonb(r.\"default_team_member_models\"), '[]'::jsonb),\n    'budget_limits', r.\"budget_limits\"::text,\n    'litellm_model_table', (\n        SELECT (to_jsonb(j0) - 'aliases') || jsonb_build_object(\n            'model_aliases', j0.\"aliases\"::text,\n            'created_at', to_char(j0.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n            'updated_at', to_char(j0.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n        )\n        FROM \"LiteLLM_ModelTable\" AS j0\n        WHERE j0.\"id\" = r.\"model_id\"\n    )\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_TeamTable\" AS r\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_array_elements($1::jsonb) AS criteria(options)\n    WHERE NOT EXISTS (\n        SELECT 1 FROM jsonb_array_elements(options) AS terms(item)\n        WHERE CASE item->>0\n            WHEN 'team_id.eq' THEN r.team_id = item->>1\n            WHEN 'team_id.in' THEN r.team_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'team_id.contains' THEN r.team_id ILIKE (item->>1)\n            WHEN 'team_id.startsWith' THEN r.team_id LIKE (item->>1)\n            WHEN 'team_alias.eq' THEN r.team_alias = item->>1\n            WHEN 'team_alias.in' THEN r.team_alias IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'team_alias.contains' THEN r.team_alias ILIKE (item->>1)\n            WHEN 'team_alias.startsWith' THEN r.team_alias LIKE (item->>1)\n            WHEN 'organization_id.eq' THEN r.organization_id = item->>1\n            WHEN 'organization_id.in' THEN r.organization_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'organization_id.contains' THEN r.organization_id ILIKE (item->>1)\n            WHEN 'organization_id.startsWith' THEN r.organization_id LIKE (item->>1)\n        END\n    )\n)\nORDER BY\n    CASE ($2::text[])[1] WHEN 'team_id' THEN r.team_id WHEN 'team_alias' THEN r.team_alias END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-team_id' THEN r.team_id WHEN '-team_alias' THEN r.team_alias END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'max_budget' THEN r.max_budget WHEN 'spend' THEN r.spend END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-max_budget' THEN r.max_budget WHEN '-spend' THEN r.spend END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'tpm_limit' THEN r.tpm_limit WHEN 'rpm_limit' THEN r.rpm_limit END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-tpm_limit' THEN r.tpm_limit WHEN '-rpm_limit' THEN r.rpm_limit END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'created_at' THEN r.created_at WHEN 'updated_at' THEN r.updated_at END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-created_at' THEN r.created_at WHEN '-updated_at' THEN r.updated_at END DESC NULLS FIRST,\n    CASE WHEN ($2::text[])[2] = 'team_id' THEN r.team_id END ASC\nLIMIT $3 OFFSET $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "TextArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ef99d8905df49fb4727879b93132a7365ae349681dde6acc4f671a4c19394660"
+}

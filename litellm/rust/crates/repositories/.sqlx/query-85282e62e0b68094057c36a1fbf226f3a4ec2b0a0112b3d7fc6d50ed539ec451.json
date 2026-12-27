@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT jsonb_build_object(\n    'rollover_max_budget', r.\"rollover_max_budget\",\n    'rollover_credit', r.\"rollover_credit\",\n    'budget_limits', r.\"budget_limits\"::text,\n    'user_id', r.\"user_id\",\n    'user_alias', r.\"user_alias\",\n    'team_id', r.\"team_id\",\n    'sso_user_id', r.\"sso_user_id\",\n    'organization_id', r.\"organization_id\",\n    'object_permission_id', r.\"object_permission_id\",\n    'password', r.\"password\",\n    'password_reset_required', r.\"password_reset_required\",\n    'last_breach_check_at', to_char(r.\"last_breach_check_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'teams', COALESCE(to_jsonb(r.\"teams\"), '[]'::jsonb),\n    'user_role', r.\"user_role\",\n    'max_budget', r.\"max_budget\",\n    'spend', r.\"spend\",\n    'user_email', r.\"user_email\",\n    'models', COALESCE(to_jsonb(r.\"models\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'max_parallel_requests', r.\"max_parallel_requests\",\n    'tpm_limit', r.\"tpm_limit\",\n    'rpm_limit', r.\"rpm_limit\",\n    'budget_duration', r.\"budget_duration\",\n    'budget_reset_at', to_char(r.\"budget_reset_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'allowed_cache_controls', COALESCE(to_jsonb(r.\"allowed_cache_controls\"), '[]'::jsonb),\n    'policies', COALESCE(to_jsonb(r.\"policies\"), '[]'::jsonb),\n    'model_spend', r.\"model_spend\"::text,\n    'model_max_budget', r.\"model_max_budget\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_UserTable\" AS r\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_array_elements($1::jsonb) AS criteria(options)\n    WHERE NOT EXISTS (\n        SELECT 1 FROM jsonb_array_elements(options) AS terms(item)\n        WHERE CASE item->>0\n            WHEN 'user_role.eq' THEN r.user_role = item->>1\n            WHEN 'user_id.in' THEN r.user_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'sso_user_id.in' THEN r.sso_user_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'user_id.contains' THEN r.user_id ILIKE (item->>1)\n            WHEN 'user_email.contains' THEN r.user_email ILIKE (item->>1)\n            WHEN 'user_alias.contains' THEN r.user_alias ILIKE (item->>1)\n            WHEN 'teams.has' THEN (item->>1) = ANY(r.teams)\n            WHEN 'organization_memberships.some' THEN EXISTS (\n                SELECT 1 FROM \"LiteLLM_OrganizationMembership\" m\n                WHERE m.user_id = r.user_id\n                  AND m.organization_id IN (SELECT jsonb_array_elements_text(item->1))\n            )\n        END\n    )\n)\nORDER BY\n    CASE ($2::text[])[1] WHEN 'user_id' THEN r.user_id WHEN 'user_email' THEN r.user_email WHEN 'user_alias' THEN r.user_alias WHEN 'user_role' THEN r.user_role END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-user_id' THEN r.user_id WHEN '-user_email' THEN r.user_email WHEN '-user_alias' THEN r.user_alias WHEN '-user_role' THEN r.user_role END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'sso_user_id' THEN r.sso_user_id END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-sso_user_id' THEN r.sso_user_id END DESC NULLS LAST,\n    CASE ($2::text[])[1] WHEN 'spend' THEN r.spend END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-spend' THEN r.spend END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'max_budget' THEN r.max_budget END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-max_budget' THEN r.max_budget END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'created_at' THEN r.created_at END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-created_at' THEN r.created_at END DESC NULLS FIRST,\n    CASE ($2::text[])[1] WHEN 'updated_at' THEN r.updated_at END ASC NULLS LAST,\n    CASE ($2::text[])[1] WHEN '-updated_at' THEN r.updated_at END DESC NULLS LAST,\n    CASE WHEN ($2::text[])[2] = 'user_id' THEN r.user_id END ASC\nLIMIT $3 OFFSET $4\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "TextArray",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "85282e62e0b68094057c36a1fbf226f3a4ec2b0a0112b3d7fc6d50ed539ec451"
+}

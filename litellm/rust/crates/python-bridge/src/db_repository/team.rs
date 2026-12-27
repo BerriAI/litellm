@@ -1276,4 +1276,132 @@ impl RustTeamRepository {
             })?,
         )
     }
+    #[pyo3(signature = (*, use_writer=false))]
+    fn admin_teams_and_keys<'py>(
+        &self,
+        py: Python<'py>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .admin_teams_and_keys(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (*, use_writer=false))]
+    fn team_aliases<'py>(&self, py: Python<'py>, use_writer: bool) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_aliases(super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, *, use_writer=false))]
+    fn count_listed_teams<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .count_listed_teams(&criteria, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, ordering, take, skip, *, use_writer=false))]
+    fn listed_teams<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        ordering: Vec<String>,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .listed_teams(&criteria, &ordering, take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, ordering, take, skip, *, use_writer=false))]
+    fn team_suggestions<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        ordering: Vec<String>,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .team_suggestions(&criteria, &ordering, take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (criteria, sort_key, take, skip, *, use_writer=false))]
+    fn sorted_team_ids<'py>(
+        &self,
+        py: Python<'py>,
+        criteria: String,
+        sort_key: String,
+        take: i64,
+        skip: i64,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        let criteria = super::json_document("criteria", criteria)?;
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .sorted_team_ids(&criteria, &sort_key, take, skip, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }

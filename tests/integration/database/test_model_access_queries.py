@@ -5,6 +5,7 @@ from collections.abc import Iterator, Mapping
 from typing import Final
 
 import pytest
+from pydantic import JsonValue
 
 from litellm.proxy._types import LiteLLMRoutes, SpecialModelNames, UserAPIKeyAuth
 from litellm.repositories import rows
@@ -401,3 +402,127 @@ async def test_identity_pages_limit_recent_visible_matching_events_before_dedupl
         assert await values(end_user=False, scan=10) == ["me", "peer"]
         assert await values(all_rows=True, scan=10) == ["alpha", "hidden", "old", "z_50%"]
         assert await values(search=r"%Z\_50\%%", scan=1) == ["z_50%"]
+
+
+@pytest.fixture(scope="module")
+def sorted_teams_database() -> Iterator[str]:
+    with migrated_database() as url:
+        write_rows(
+            """INSERT INTO "LiteLLM_BudgetTable" (budget_id, created_by, updated_by)
+               VALUES ('scope-budget','owner','owner')""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_OrganizationTable" (organization_id, organization_alias,budget_id,created_by,updated_by,models)
+               SELECT id,id,'scope-budget','owner','owner','{}' FROM (VALUES ('org-1'),('org-2')) AS orgs(id)""",
+            (),
+            database_url=url,
+        )
+        write_rows(
+            """INSERT INTO "LiteLLM_TeamTable" (team_id,team_alias,organization_id)
+               VALUES ('a','Alpha','org-1'), ('b','Beta','org-1'), ('c','Alpha','org-2')""",
+            (),
+            database_url=url,
+        )
+        yield url
+
+
+@pytest.mark.parametrize(
+    ("where", "expected"),
+    (
+        ({}, ("a", "b", "c")),
+        ({"OR": []}, ()),
+        ({"AND": []}, ("a", "b", "c")),
+        ({"team_id": "a"}, ("a",)),
+        ({"team_alias": {"contains": "ALPHA", "mode": "insensitive"}}, ("a", "c")),
+        ({"team_id": {"startsWith": "b"}}, ("b",)),
+        ({"organization_id": {"in": ["org-1"]}}, ("a", "b")),
+        (
+            {
+                "OR": [{"team_id": "b"}, {"team_alias": {"contains": "alpha", "mode": "insensitive"}}],
+                "AND": [{"OR": [{"organization_id": "org-1"}, {"team_id": "c"}]}],
+                "team_id": {"in": ["a", "c"]},
+            },
+            ("a", "c"),
+        ),
+        ({"team_id": "a' OR 1=1 --"}, ()),
+    ),
+)
+@pytest.mark.asyncio
+async def test_team_filters_preserve_search_and_authorization_intersection(
+    sorted_teams_database: str, where: dict[str, JsonValue], expected: tuple[str, ...]
+) -> None:
+    from litellm.proxy.management_helpers.team_list_sorting import sorted_team_ids
+
+    async with connected_proxy_database(sorted_teams_database) as client:
+        ids: Final = await sorted_team_ids(client, where=where, sort_by="keys_count", descending=False, skip=0, take=5)
+        assert ids == expected
+        teams: Final = rows.TeamRowsRepository(client)
+        assert await teams.count_listed_teams(where) == len(expected)
+        page: Final = await teams.listed_teams(where, {"team_id": "asc"}, 5, 0)
+        assert tuple(row.team_id for row in page) == expected
+
+
+@pytest.mark.asyncio
+async def test_user_filters_intersect_organization_scope_selected_ids_and_nullable_search_fields(
+    sorted_teams_database: str,
+) -> None:
+    from litellm.constants import UI_SESSION_TOKEN_TEAM_ID
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _check_duplicate_user_email
+    from litellm.proxy.management_helpers.user_list_sorting import sorted_user_ids
+
+    db: Final = sorted_teams_database
+    write_rows(
+        """INSERT INTO "LiteLLM_UserTable" (user_id,user_alias,user_email,teams,sso_user_id)
+           VALUES ('u1','Alpha','test_1@example.invalid','{a}','s1'),
+                  ('u2','Alpha',NULL,'{b}','s2'),
+                  ('u3','Alpha',NULL,'{a}','s3')""",
+        (),
+        database_url=db,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_OrganizationMembership" (user_id,organization_id)
+           VALUES ('u1','org-1'),('u2','org-1'),('u3','org-2')""",
+        (),
+        database_url=db,
+    )
+    write_rows(
+        """INSERT INTO "LiteLLM_VerificationToken" (token,team_id,user_id)
+           VALUES (gen_random_uuid()::text,%s,'u1'),(gen_random_uuid()::text,NULL,'u2')""",
+        (UI_SESSION_TOKEN_TEAM_ID,),
+        database_url=db,
+    )
+    scope: Final = {"organization_memberships": {"some": {"organization_id": {"in": ["org-1"]}}}}
+    term: Final = {"contains": "ALP", "mode": "insensitive"}
+    query: Final = {**scope, "OR": ({"user_email": term}, {"user_alias": term})}
+    async with connected_proxy_database(db) as client:
+        users: Final = rows.UserRowsRepository(client)
+        assert await users.count_listed_users(query) == 2
+        assert await users.count_listed_users({**scope, "OR": ({"user_email": term}, {"user_id": term})}) == 0
+        assert await users.count_listed_users({**query, "sso_user_id": {"in": []}}) == 0
+        assert await users.count_listed_users({**query, "teams": {"has": "a"}}) == 1
+        selected: Final = {"AND": (query, {"user_id": {"in": ["u2", "u3"]}})}
+        page: Final = await users.listed_users(selected, {"user_id": "asc"}, 10, 0)
+        assert [item.user_id for item in page] == ["u2"]
+        ids: Final = await sorted_user_ids(
+            client,
+            sort_by="key_count",
+            descending=True,
+            skip=0,
+            take=2,
+            role=None,
+            user_ids=None,
+            user_email=None,
+            team=None,
+            sso_user_ids=None,
+            organization_ids="org-1",
+            search="alpha",
+        )
+        assert ids == ("u2", "u1")
+        await _check_duplicate_user_email("testX1@example.invalid", client)
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as conflict:
+            await _check_duplicate_user_email(" TEST_1@example.invalid ", client)
+        assert conflict.value.status_code == 409

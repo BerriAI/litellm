@@ -1706,4 +1706,44 @@ impl KeyLookupRepository {
             })
             .await
     }
+    pub async fn key_counts_by_user_id(
+        &self,
+        user_ids: &[String],
+        excluded_team: &str,
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::key_counts_by_user_id(db, user_ids, excluded_team).await
+                    })
+            })
+            .await
+    }
+
+    pub async fn key_counts_by_team_id(
+        &self,
+        team_ids: &[String],
+        side: crate::Side,
+    ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "group_by",
+            table: Some("LiteLLM_VerificationToken"),
+            operation: Some("group_by"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::key_counts_by_team_id(db, team_ids).await
+                    })
+            })
+            .await
+    }
 }

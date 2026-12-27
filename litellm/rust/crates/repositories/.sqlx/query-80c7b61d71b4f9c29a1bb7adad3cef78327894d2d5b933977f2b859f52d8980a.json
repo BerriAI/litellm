@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT u.user_id FROM \"LiteLLM_UserTable\" u\n    WHERE ($1::text IS NULL OR u.user_role = $1)\n      AND ($2::text[] IS NULL\n           OR CASE WHEN cardinality($2::text[]) = 1\n              THEN u.user_id ILIKE '%' || ($2::text[])[1] || '%'\n              ELSE u.user_id = ANY($2::text[]) END)\n      AND ($3::text IS NULL OR u.user_email ILIKE '%' || $3 || '%')\n      AND ($4::text IS NULL OR $4 = ANY(u.teams))\n      AND ($5::boolean OR u.sso_user_id = ANY($6::text[]))\n      AND (cardinality($7::text[]) = 0 OR EXISTS (\n           SELECT 1 FROM \"LiteLLM_OrganizationMembership\" m\n           WHERE m.user_id = u.user_id AND m.organization_id = ANY($7::text[])))\n      AND ($8::text IS NULL OR u.user_id ILIKE '%' || $8 || '%'\n           OR u.user_email ILIKE '%' || $8 || '%'\n           OR u.user_alias ILIKE '%' || $8 || '%')\n    ORDER BY\n        CASE $12::text\n            WHEN 'status' THEN CASE WHEN u.metadata->'scim_active' = 'false'::jsonb THEN 1 ELSE 0 END\n            WHEN 'key_count' THEN (SELECT COUNT(*) FROM \"LiteLLM_VerificationToken\" k\n                WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $11::text)\n        END ASC NULLS LAST,\n        CASE $12::text\n            WHEN '-status' THEN CASE WHEN u.metadata->'scim_active' = 'false'::jsonb THEN 1 ELSE 0 END\n            WHEN '-key_count' THEN (SELECT COUNT(*) FROM \"LiteLLM_VerificationToken\" k\n                WHERE k.user_id = u.user_id AND k.team_id IS DISTINCT FROM $11::text)\n        END DESC NULLS LAST,\n        u.user_id ASC\n    LIMIT $9 OFFSET $10\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "TextArray",
+        "Text",
+        "Text",
+        "Bool",
+        "TextArray",
+        "TextArray",
+        "Text",
+        "Int8",
+        "Int8",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "80c7b61d71b4f9c29a1bb7adad3cef78327894d2d5b933977f2b859f52d8980a"
+}

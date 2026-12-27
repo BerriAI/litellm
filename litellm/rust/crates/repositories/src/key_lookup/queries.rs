@@ -1079,6 +1079,31 @@ pub(super) async fn callback_metadata(
     )
 }
 
+pub(super) async fn key_counts_by_user_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    user_ids: &[String],
+    excluded_team: &str,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/key_lookup/queries/key_counts_by_user_id.sql",
+        user_ids,
+        excluded_team
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn key_counts_by_team_id(
+    executor: impl sqlx::PgExecutor<'_>,
+    team_ids: &[String],
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(
+        sqlx::query_file_scalar!("src/key_lookup/queries/key_counts_by_team_id.sql", team_ids)
+            .fetch_all(executor)
+            .await?,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

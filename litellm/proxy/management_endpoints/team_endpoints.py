@@ -271,15 +271,11 @@ from litellm.repositories.chunked_in import delete_many_in, fetch_in_chunks, fin
 from litellm.repositories.daily_activity_buckets import api_key_from_bucket
 from litellm.repositories.prisma_protocols import DatabaseClient, TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import (
-    DeletedTeamRepository,
     ModelTableRepository,
 )
 from litellm.repositories.team_membership_repository import TeamMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.router import Router
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.proxy.auth.auth_checks import UserNotFoundError
@@ -619,14 +615,6 @@ def _model_db(prisma_client: DatabaseClient | None) -> "TableActions[prisma_mode
 
 def _budget_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_BudgetTable]":
     return BudgetRepository(prisma_client).table
-
-
-def _deleted_team_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_DeletedTeamTable]":
-    return DeletedTeamRepository(prisma_client).table
-
-
-def _tokens_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    return VerificationTokenRepository(prisma_client).table
 
 
 def _sanitize_for_log(value: object) -> str:
@@ -6574,11 +6562,7 @@ async def _get_keys_count_by_team(
 
     grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
         "Sequence[_TeamIdGroupRow]",
-        await _tokens_db(prisma_client).group_by(
-            by=["team_id"],
-            where={"team_id": {"in": page_team_ids}},
-            count={"team_id": True},
-        ),
+        await database_rows.KeyLookupRowsRepository(prisma_client).key_counts_by_team_id(page_team_ids),
     )
     return {row["team_id"]: row.get("_count", {}).get("team_id", 0) for row in grouped if row.get("team_id")}
 
@@ -6969,25 +6953,22 @@ async def list_team_v2(
     # Get teams with pagination
     if use_deleted_table:
         # LiteLLM_DeletedTeamTable has no litellm_model_table relation, unlike below
-        teams = await _deleted_team_db(prisma_client).find_many(
-            where=where_conditions,
-            skip=skip,
-            take=page_size,
-            order=order_by,
+        teams = await database_rows.DeletedTeamRowsRepository(prisma_client).listed_archives(
+            where_conditions, order_by, page_size, skip
         )
         # Get total count for pagination
-        total_count = await _deleted_team_db(prisma_client).count(where=where_conditions)
+        total_count = await database_rows.DeletedTeamRowsRepository(prisma_client).count_listed_archives(
+            where_conditions
+        )
     else:
-        teams = await _team_db(prisma_client).find_many(
-            # bounded-ok: sorted_ids comes from LIMIT page_size, capped at 100 by the route
-            where={"AND": (where_conditions, {"team_id": {"in": sorted_ids}})} if computed_sort else where_conditions,
-            skip=0 if computed_sort else skip,
-            take=page_size,
-            order=order_by,
-            include=_INCLUDE_MODEL_TABLE,
+        teams = await database_rows.TeamRowsRepository(prisma_client).listed_teams(
+            {"AND": (where_conditions, {"team_id": {"in": sorted_ids}})} if computed_sort else where_conditions,
+            order_by,
+            page_size,
+            0 if computed_sort else skip,
         )
         # Get total count for pagination
-        total_count = await _team_db(prisma_client).count(where=where_conditions)
+        total_count = await database_rows.TeamRowsRepository(prisma_client).count_listed_teams(where_conditions)
 
     positions: Final = {team_id: index for index, team_id in enumerate(sorted_ids)}
     sorted_teams: Final = sorted(teams, key=lambda team: positions[team.team_id]) if computed_sort else teams
@@ -7301,11 +7282,11 @@ async def ui_view_teams(
             }
 
         # Query users with pagination and filters
-        teams: Final = await _team_db(prisma_client).find_many(
-            where=where_conditions,
-            skip=skip,
-            take=page_size,
-            order=({"created_at": "desc"}, {"team_id": "asc"}) if where_conditions else {"created_at": "desc"},
+        teams: Final = await database_rows.TeamRowsRepository(prisma_client).team_suggestions(
+            where_conditions,
+            ({"created_at": "desc"}, {"team_id": "asc"}) if where_conditions else {"created_at": "desc"},
+            page_size,
+            skip,
         )
 
         if not teams:
@@ -7784,7 +7765,7 @@ _TEAM_ALIAS_ROWS: Final = TypeAdapter(tuple[_TeamAliasRow, ...])
 async def _alias_metadata_of_every_team(
     prisma_client: PrismaClient,
 ) -> dict[str, dict[str, object]]:  # mutable-ok: entity_metadata_field shape
-    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await _team_db(prisma_client).group_by(by=["team_id", "team_alias"]))
+    rows: Final = _TEAM_ALIAS_ROWS.validate_python(await database_rows.TeamRowsRepository(prisma_client).team_aliases())
     return {row["team_id"]: {"team_alias": row["team_alias"]} for row in rows}
 
 

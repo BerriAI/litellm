@@ -1010,6 +1010,73 @@ pub(super) async fn records_by_sso_user_id_in(
     )
 }
 
+pub(super) async fn count_listed_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+) -> Result<i64, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/count_listed_users.sql",
+        sqlx::types::Json(criteria) as _
+    )
+    .fetch_one(executor)
+    .await?)
+}
+
+pub(super) async fn listed_users(
+    executor: impl sqlx::PgExecutor<'_>,
+    criteria: &serde_json::value::RawValue,
+    ordering: &[String],
+    take: i64,
+    skip: i64,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/listed_users.sql",
+        sqlx::types::Json(criteria) as _,
+        ordering,
+        take,
+        skip
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
+pub(super) async fn sorted_user_ids(
+    executor: impl sqlx::PgExecutor<'_>,
+    input: super::SortedUserIdsParams<'_>,
+) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
+    let super::SortedUserIdsParams {
+        role,
+        ids,
+        user_email,
+        team,
+        all_subjects,
+        sso_ids,
+        org_ids,
+        search,
+        take,
+        skip,
+        excluded_team,
+        sort_key,
+    } = input;
+    Ok(sqlx::query_file_scalar!(
+        "src/user/queries/sorted_user_ids.sql",
+        role,
+        ids,
+        user_email,
+        team,
+        all_subjects,
+        sso_ids,
+        org_ids,
+        search,
+        take,
+        skip,
+        excluded_team,
+        sort_key
+    )
+    .fetch_all(executor)
+    .await?)
+}
+
 #[cfg(test)]
 mod tests {
     use std::error::Error as StdError;

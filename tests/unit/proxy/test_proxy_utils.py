@@ -1682,6 +1682,7 @@ class MockPrismaClientDB:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("row_stores")
 async def test_get_user_info_for_proxy_admin(mock_team_data, mock_key_data):
     # Patch the prisma_client import
     from litellm.proxy._types import UserAPIKeyAuth, UserInfoResponse

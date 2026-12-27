@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) AS \"count!\"\nFROM \"LiteLLM_UserTable\" AS r\nWHERE NOT EXISTS (\n    SELECT 1 FROM jsonb_array_elements($1::jsonb) AS criteria(options)\n    WHERE NOT EXISTS (\n        SELECT 1 FROM jsonb_array_elements(options) AS terms(item)\n        WHERE CASE item->>0\n            WHEN 'user_role.eq' THEN r.user_role = item->>1\n            WHEN 'user_id.in' THEN r.user_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'sso_user_id.in' THEN r.sso_user_id IN (SELECT jsonb_array_elements_text(item->1))\n            WHEN 'user_id.contains' THEN r.user_id ILIKE (item->>1)\n            WHEN 'user_email.contains' THEN r.user_email ILIKE (item->>1)\n            WHEN 'user_alias.contains' THEN r.user_alias ILIKE (item->>1)\n            WHEN 'teams.has' THEN (item->>1) = ANY(r.teams)\n            WHEN 'organization_memberships.some' THEN EXISTS (\n                SELECT 1 FROM \"LiteLLM_OrganizationMembership\" m\n                WHERE m.user_id = r.user_id\n                  AND m.organization_id IN (SELECT jsonb_array_elements_text(item->1))\n            )\n        END\n    )\n)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "78cf09777c5df97d928fea0c6fd80f55d4de7a72b691f4e1a82b6810143d452a"
+}

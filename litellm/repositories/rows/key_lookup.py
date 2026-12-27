@@ -900,3 +900,19 @@ class KeyLookupRowsRepository:
     async def callback_metadata(self, *, use_writer: bool = False) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.callback_metadata(use_writer=rust_database.read_from_writer(use_writer))
         return rust_database.raw_rows(stored)
+
+    async def key_counts_by_user_id(
+        self, user_ids: Sequence[str], excluded_team: str, *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_counts_by_user_id(
+            list(user_ids), excluded_team, use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)
+
+    async def key_counts_by_team_id(
+        self, team_ids: Sequence[str], *, use_writer: bool = False
+    ) -> Sequence[Mapping[str, object]]:
+        stored: Final = await self._repository.key_counts_by_team_id(
+            list(team_ids), use_writer=rust_database.read_from_writer(use_writer)
+        )
+        return rust_database.raw_rows(stored)

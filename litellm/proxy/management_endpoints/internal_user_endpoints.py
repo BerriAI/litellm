@@ -110,7 +110,7 @@ from litellm.proxy.management_helpers.utils import (
     budget_windows_json,
     management_endpoint_wrapper,
 )
-from litellm.proxy.utils import handle_exception_on_proxy, hash_password, query_raw_rows, run_off_loop_if_fips
+from litellm.proxy.utils import handle_exception_on_proxy, hash_password, run_off_loop_if_fips
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.spend_counters import (
     user_counter,
@@ -124,9 +124,6 @@ from litellm.repositories.budget_limits_repository import (
 from litellm.repositories.chunked_in import fetch_in_chunks, update_many_in
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.user_repository import UserRepository
-from litellm.repositories.verification_token_repository import (
-    VerificationTokenRepository,
-)
 from litellm.types.proxy.management_endpoints.common_daily_activity import (
     SpendAnalyticsPaginatedResponse,
 )
@@ -191,15 +188,6 @@ def _user_table(
 ) -> "TableActions[prisma_models.LiteLLM_UserTable]":
     user_table: Final[TableActions[prisma_models.LiteLLM_UserTable]] = UserRepository(prisma_client).table
     return user_table
-
-
-def _verification_token_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_VerificationToken]":
-    token_table: Final[TableActions[prisma_models.LiteLLM_VerificationToken]] = VerificationTokenRepository(
-        prisma_client
-    ).table
-    return token_table
 
 
 async def _hash_password_in_dict(
@@ -292,45 +280,27 @@ def _update_internal_new_user_params(data_json: dict, data: NewUserRequest) -> d
 
 
 async def _check_duplicate_user_field(
-    field_name: str,
+    field_name: Literal["user_email", "user_id"],
     field_value: str | None,
     prisma_client: "PrismaClient | None",
-    *,
-    case_insensitive: bool = False,
-    label: str | None = None,
+    label: str,
 ) -> None:
-    """
-    Helper function to check if a field already exists in the user table.
-
-    Args:
-        field_name (str): Database field name to check.
-        field_value (Optional[str]): Value to check for duplicates.
-        prisma_client (Any): Database client instance.
-        case_insensitive (bool): Whether to use case-insensitive comparison.
-        label (Optional[str]): Human readable label for error messages.
-
-    Raises:
-        Exception: If database is not connected.
-        HTTPException: If a user with the given field value already exists.
-    """
     if field_value:
         if prisma_client is None:
             raise Exception("Database not connected")
 
         value: Final = field_value.strip()
-        condition: Final = (
-            {"equals": escape_ilike(value), "mode": "insensitive"} if case_insensitive else {"equals": value}
+        records: Final = database_rows.UserRowsRepository(prisma_client)
+        existing_user: Final = (
+            await records.login_by_email(escape_ilike(value))
+            if field_name == "user_email"
+            else await records.first_record_by_user_id(value)
         )
-        where_clause: Final = {field_name: condition}
-
-        existing_user: Final[object] = await UserRepository(prisma_client).table.find_first(where=where_clause)
-
         if existing_user is not None:
             existing_value: Final = getattr(existing_user, field_name, value)
-            error_label: Final = label or field_name
             raise HTTPException(
                 status_code=409,
-                detail={"error": f"User with {error_label} {existing_value} already exists"},
+                detail={"error": f"User with {label} {existing_value} already exists"},
             )
 
 
@@ -342,7 +312,6 @@ async def _check_duplicate_user_email(user_email: str | None, prisma_client: "Pr
         field_name="user_email",
         field_value=user_email,
         prisma_client=prisma_client,
-        case_insensitive=True,
         label="email",
     )
 
@@ -1412,10 +1381,10 @@ async def user_info_v2(
         raise handle_exception_on_proxy(e)
 
 
-async def _fetch_admin_teams_and_keys_rows(
-    prisma_client: "PrismaClient", sql_query: str
-) -> Sequence[_AdminTeamAndKeyRows]:
-    return _ADMIN_TEAM_AND_KEY_ROWS_ADAPTER.validate_python(await query_raw_rows(prisma_client.db, sql_query))
+async def _fetch_admin_teams_and_keys_rows(prisma_client: "PrismaClient") -> Sequence[_AdminTeamAndKeyRows]:
+    return _ADMIN_TEAM_AND_KEY_ROWS_ADAPTER.validate_python(
+        await database_rows.TeamRowsRepository(prisma_client).admin_teams_and_keys()
+    )
 
 
 async def _get_admin_user_row(
@@ -1448,19 +1417,12 @@ async def _get_user_info_for_proxy_admin(user_api_key_dict: UserAPIKeyAuth):
 
     from litellm.proxy.proxy_server import prisma_client
 
-    sql_query: Final = """
-        SELECT 
-            (SELECT json_agg(t.*) FROM "LiteLLM_TeamTable" t) as teams,
-            (SELECT json_agg(k.*) FROM "LiteLLM_VerificationToken" k WHERE k.team_id != 'litellm-dashboard' OR k.team_id IS NULL) as keys
-    """
     if prisma_client is None:
         raise Exception(
             "Database not connected. Connect a database to your proxy - https://docs.litellm.ai/docs/simple_proxy#managing-auth---virtual-keys"
         )
 
-    results: Final = await _fetch_admin_teams_and_keys_rows(prisma_client, sql_query)
-
-    verbose_proxy_logger.debug("results_keys: %s", results)
+    results: Final = await _fetch_admin_teams_and_keys_rows(prisma_client)
 
     _keys_in_db: Final[Sequence[object]] = results[0]["keys"] or []
     # cast all keys to LiteLLM_VerificationToken
@@ -2600,17 +2562,8 @@ async def get_user_key_counts(
 
     grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
         "Sequence[Mapping[str, Mapping[str, int]]]",
-        await _verification_token_table(prisma_client).group_by(
-            by=["user_id"],
-            where={
-                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
-                "user_id": {"in": user_ids},
-                "OR": [
-                    {"team_id": None},
-                    {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
-                ],
-            },
-            count={"user_id": True},
+        await database_rows.KeyLookupRowsRepository(prisma_client).key_counts_by_user_id(
+            user_ids, UI_SESSION_TOKEN_TEAM_ID
         ),
     )
     counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
@@ -2897,18 +2850,17 @@ async def get_users(
         if computed_sort
         else ()
     )
-    page_users: Final = await UserRepository(prisma_client).table.find_many(
-        # bounded-ok: sorted_ids comes from LIMIT page_size, capped at 100 by the route
-        where={"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
-        skip=0 if computed_sort else skip,
-        take=page_size,
-        order=order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
+    page_users: Final = await database_rows.UserRowsRepository(prisma_client).listed_users(
+        {"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
+        order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
+        page_size,
+        0 if computed_sort else skip,
     )
     positions: Final = {user_id: index for index, user_id in enumerate(sorted_ids)}
     users: Final = sorted(page_users, key=lambda user: positions[user.user_id]) if computed_sort else page_users
 
     # Get total count of user rows
-    total_count: Final[int] = await UserRepository(prisma_client).table.count(where=where)
+    total_count: Final[int] = await database_rows.UserRowsRepository(prisma_client).count_listed_users(where)
 
     # Get key count for each user
     user_key_counts: Final = await get_user_key_counts(prisma_client, [user.user_id for user in users])
@@ -3273,11 +3225,8 @@ async def ui_view_users(
         }
 
         # Query users with pagination and filters
-        users: Final = await _user_table(prisma_client).find_many(
-            where=where,
-            skip=skip,
-            take=page_size,
-            order=({"created_at": "desc"}, {"user_id": "asc"}),
+        users: Final = await database_rows.UserRowsRepository(prisma_client).listed_users(
+            where, ({"created_at": "desc"}, {"user_id": "asc"}), page_size, skip
         )
 
         if not users:

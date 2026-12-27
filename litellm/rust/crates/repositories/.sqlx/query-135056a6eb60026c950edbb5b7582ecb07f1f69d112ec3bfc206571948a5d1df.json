@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT user_id, jsonb_build_object('user_id', COUNT(*)) AS \"_count\"\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE user_id = ANY($1::text[])\n      AND team_id IS DISTINCT FROM $2\n    GROUP BY user_id\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "135056a6eb60026c950edbb5b7582ecb07f1f69d112ec3bfc206571948a5d1df"
+}

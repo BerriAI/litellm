@@ -2289,50 +2289,24 @@ async def test_check_duplicate_user_email_matches_the_whole_address_exactly(new_
 
 @pytest.mark.asyncio
 async def test_check_duplicate_user_id(mocker):
-    """
-    Test that _check_duplicate_user_id detects duplicates and does not use case insensitive matching.
-    """
     from fastapi import HTTPException
 
-    from litellm.proxy.management_endpoints.internal_user_endpoints import (
-        _check_duplicate_user_id,
-    )
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _check_duplicate_user_id
 
-    mock_prisma_client = mocker.MagicMock()
+    user: Final = SimpleNamespace(user_id="existing-user-id")
 
-    # Duplicate user_id should raise
-    mock_existing_user = mocker.MagicMock()
-    mock_existing_user.user_id = "existing-user-id"
+    async def find_user(*, where: Mapping[str, object]) -> SimpleNamespace | None:
+        return user if where["user_id"] == user.user_id else None
 
-    async def mock_find_first_duplicate(*args, **kwargs):
-        where_clause = kwargs.get("where", {})
-        user_id_clause = where_clause.get("user_id", {})
-        assert user_id_clause.get("equals") == "existing-user-id"
-        assert "mode" not in user_id_clause
-        return mock_existing_user
-
-    mock_prisma_client.db.litellm_usertable.find_first = mock_find_first_duplicate
-
+    client: Final = mocker.MagicMock()
+    client.db.litellm_usertable.find_first = find_user
     with pytest.raises(HTTPException) as exc_info:
-        await _check_duplicate_user_id("existing-user-id", mock_prisma_client)
+        await _check_duplicate_user_id(" existing-user-id ", client)
 
     assert exc_info.value.status_code == 409
     assert "User with id existing-user-id already exists" in str(exc_info.value.detail)
-
-    # No duplicate should pass
-    async def mock_find_first_no_duplicate(*args, **kwargs):
-        where_clause = kwargs.get("where", {})
-        user_id_clause = where_clause.get("user_id", {})
-        assert user_id_clause.get("equals") == "new-user-id"
-        assert "mode" not in user_id_clause
-        return None
-
-    mock_prisma_client.db.litellm_usertable.find_first = mock_find_first_no_duplicate
-
-    await _check_duplicate_user_id("new-user-id", mock_prisma_client)
-
-    # None user_id should no-op
-    await _check_duplicate_user_id(None, mock_prisma_client)
+    await _check_duplicate_user_id("EXISTING-USER-ID", client)
+    await _check_duplicate_user_id(None, client)
 
 
 def test_process_keys_for_user_info_filters_dashboard_keys(monkeypatch):
@@ -7237,7 +7211,7 @@ async def test_get_user_info_for_proxy_admin_strips_team_callback_config(
         },
     }
 
-    async def _fake_fetch_rows(_prisma_client: object, _sql: str) -> Sequence[Mapping[str, object]]:
+    async def _fake_fetch_rows(_prisma_client: object) -> Sequence[Mapping[str, object]]:
         return ({"teams": [raw_team_row], "keys": []},)
 
     async def _fake_admin_row(_prisma_client: object, _admin_user_id: str | None) -> dict[str, object]:

@@ -787,6 +787,8 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
             "search_tools_values": "litellm_searchtoolstable",
         }
         return [vars(item) for item in await getattr(client.db, delegates[name]).find_many()]
+    if name in ("sorted_user_ids", "sorted_team_ids", "admin_teams_and_keys"):
+        return await _statement(client.db, "user" if name == "sorted_user_ids" else "team", name, args, False)
     if name in ("count_listed_budgets", "listed_budgets", "count_roster", "roster_page", "recent_identities"):
         domain_name: Final = (
             "budget" if name.endswith("budgets") else "spend_log" if name == "recent_identities" else "team"
@@ -1270,6 +1272,21 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         return await rows.find_many(
             where={} if args[0] else {"OR": [public, {"name": {"in": list(args[1])}}]} if args[1] else public
         )
+    if name in ("listed_teams", "listed_archives", "listed_users", "team_suggestions"):
+        options: Final = {"include": {"litellm_model_table": True}} if name == "listed_teams" else {}
+        return await rows.find_many(where=args[0], order=args[1], take=args[2], skip=args[3], **options)
+    if name in ("count_listed_users", "count_listed_teams", "count_listed_archives"):
+        return await rows.count(where=args[0])
+    if name == "team_aliases":
+        return await rows.group_by(by=["team_id", "team_alias"])
+    if name == "key_counts_by_user_id":
+        return await rows.group_by(
+            by=["user_id"],
+            where={"user_id": {"in": args[0]}, "OR": [{"team_id": None}, {"team_id": {"not": args[1]}}]},
+            count={"user_id": True},
+        )
+    if name == "key_counts_by_team_id":
+        return await rows.group_by(by=["team_id"], where={"team_id": {"in": args[0]}}, count={"team_id": True})
     if name == "login_by_email":
         return await rows.find_first(where={"user_email": {"equals": args[0], "mode": "insensitive"}})
     if name == "refresh_sso_profile":

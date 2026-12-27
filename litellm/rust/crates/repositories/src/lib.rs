@@ -326,6 +326,7 @@ pub use team_membership::{
 pub use telemetry_report::TelemetryReportRepository;
 pub use tool::ToolRepository;
 pub use ui_settings::UiSettingsRepository;
+pub use user::SortedUserIdsParams;
 pub use user::{
     LensPrivacy, NewUserDefaults, OrganizationMembership, Resolution, SignIn, SsoLink, User,
     UserRepository,

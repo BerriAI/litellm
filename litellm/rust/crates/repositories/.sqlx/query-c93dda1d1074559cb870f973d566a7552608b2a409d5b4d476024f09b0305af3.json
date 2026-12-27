@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT r.team_id FROM \"LiteLLM_TeamTable\" r\n    WHERE NOT EXISTS (\n        SELECT 1 FROM jsonb_array_elements($1::jsonb) AS criteria(options)\n        WHERE NOT EXISTS (\n            SELECT 1 FROM jsonb_array_elements(options) AS terms(item)\n            WHERE CASE item->>0\n                WHEN 'team_id.eq' THEN r.team_id = item->>1\n                WHEN 'team_id.in' THEN r.team_id IN (SELECT jsonb_array_elements_text(item->1))\n                WHEN 'team_id.contains' THEN r.team_id ILIKE (item->>1)\n                WHEN 'team_id.startsWith' THEN r.team_id LIKE (item->>1)\n                WHEN 'team_alias.eq' THEN r.team_alias = item->>1\n                WHEN 'team_alias.in' THEN r.team_alias IN (SELECT jsonb_array_elements_text(item->1))\n                WHEN 'team_alias.contains' THEN r.team_alias ILIKE (item->>1)\n                WHEN 'team_alias.startsWith' THEN r.team_alias LIKE (item->>1)\n                WHEN 'organization_id.eq' THEN r.organization_id = item->>1\n                WHEN 'organization_id.in' THEN r.organization_id IN (SELECT jsonb_array_elements_text(item->1))\n                WHEN 'organization_id.contains' THEN r.organization_id ILIKE (item->>1)\n                WHEN 'organization_id.startsWith' THEN r.organization_id LIKE (item->>1)\n            END\n        )\n    )\n    ORDER BY\n        CASE $2::text\n            WHEN 'organization_alias' THEN COALESCE(\n                (SELECT NULLIF(o.organization_alias, '') FROM \"LiteLLM_OrganizationTable\" o\n                 WHERE o.organization_id = r.organization_id), NULLIF(r.organization_id, ''))\n        END ASC NULLS LAST,\n        CASE $2::text\n            WHEN '-organization_alias' THEN COALESCE(\n                (SELECT NULLIF(o.organization_alias, '') FROM \"LiteLLM_OrganizationTable\" o\n                 WHERE o.organization_id = r.organization_id), NULLIF(r.organization_id, ''))\n        END DESC NULLS LAST,\n        CASE $2::text\n            WHEN 'members' THEN CASE WHEN jsonb_typeof(r.members_with_roles) = 'array' THEN jsonb_array_length(r.members_with_roles) ELSE 0 END\n            WHEN 'models' THEN cardinality(r.models)\n            WHEN 'keys_count' THEN (SELECT COUNT(*) FROM \"LiteLLM_VerificationToken\" k WHERE k.team_id = r.team_id)\n        END ASC NULLS LAST,\n        CASE $2::text\n            WHEN '-members' THEN CASE WHEN jsonb_typeof(r.members_with_roles) = 'array' THEN jsonb_array_length(r.members_with_roles) ELSE 0 END\n            WHEN '-models' THEN cardinality(r.models)\n            WHEN '-keys_count' THEN (SELECT COUNT(*) FROM \"LiteLLM_VerificationToken\" k WHERE k.team_id = r.team_id)\n        END DESC NULLS LAST,\n        r.team_id ASC\n    LIMIT $3 OFFSET $4\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Jsonb",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c93dda1d1074559cb870f973d566a7552608b2a409d5b4d476024f09b0305af3"
+}

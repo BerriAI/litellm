@@ -54,6 +54,8 @@ from litellm.caching.caching import DualCache
 from litellm.proxy.proxy_server import hash_token
 from litellm.proxy.utils import ProxyLogging
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 VALID_BATCH_LINE = (
     b'{"custom_id": "req-1", "method": "POST", "url": "/v1/chat/completions",'
     b' "body": {"model": "gpt-3.5-turbo", "messages": [{"role": "user", "content": "hi"}]}}\n'
@@ -7464,12 +7466,8 @@ def _setup_managed_file_stored_in_an_unknown_storage_backend(
     managed_files = mocker.MagicMock(spec=BaseFileEndpoints)
     managed_files.prisma_client = mocker.MagicMock()
     proxy_logging_obj.proxy_hook_mapping["managed_files"] = managed_files
-    repository = mocker.MagicMock()
-    repository.table.find_first = mocker.AsyncMock(
+    managed_files.prisma_client.db.litellm_managedfiletable.find_first = mocker.AsyncMock(
         return_value=SimpleNamespace(storage_backend="ftp", storage_url="ftp://bucket/file")
-    )
-    monkeypatch.setattr(
-        "litellm.proxy.openai_files_endpoints.files_endpoints.ManagedFileRepository", lambda _prisma: repository
     )
     monkeypatch.setattr("litellm.proxy.proxy_server.llm_router", llm_router)
 

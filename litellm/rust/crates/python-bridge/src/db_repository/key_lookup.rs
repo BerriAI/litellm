@@ -1692,4 +1692,46 @@ impl RustKeyLookupRepository {
             })?,
         )
     }
+    #[pyo3(signature = (user_ids, excluded_team, *, use_writer=false))]
+    fn key_counts_by_user_id<'py>(
+        &self,
+        py: Python<'py>,
+        user_ids: Vec<String>,
+        excluded_team: String,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .key_counts_by_user_id(&user_ids, &excluded_team, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
+
+    #[pyo3(signature = (team_ids, *, use_writer=false))]
+    fn key_counts_by_team_id<'py>(
+        &self,
+        py: Python<'py>,
+        team_ids: Vec<String>,
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .key_counts_by_team_id(&team_ids, super::side(use_writer))
+                    .await
+                    .map_err(map_error)?;
+                Ok(row.into_iter().map(super::record_json).collect::<Vec<_>>())
+            })?,
+        )
+    }
 }
