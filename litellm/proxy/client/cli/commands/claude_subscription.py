@@ -2,6 +2,7 @@ import os
 import re
 import shutil
 import sys
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,8 @@ DEFAULT_MODEL: Final = "claude-haiku-4-5"
 SETUP_TOKEN_LIFETIME: Final = timedelta(days=365)
 _AUTH_TYPE: Final = "claude_subscription"
 _EXPIRES_AT: Final = "claude_subscription_expires_at"
+_MODEL_IDS: Final = "claude_subscription_model_ids"
+_SYNC_HINT: Final = "Every LiteLLM worker sees it within about a minute."
 _INSTALL_URL: Final = "https://code.claude.com/docs/en/setup"
 
 _RUN_AT_SIZE: Final = 'stty rows "$1" cols "$2"; shift 2; exec "$@"'
@@ -32,6 +35,8 @@ _PRINTED_TOKEN: Final = re.compile(
     rf"({re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w\-\s]+?)\s*Store\s*this\s*token", re.ASCII
 )
 _TOKEN: Final = re.compile(rf"{re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w-]{{20,}}", re.ASCII)
+
+_IDS: Final = TypeAdapter(frozenset[str])
 
 
 class _Credential(BaseModel):
@@ -44,6 +49,11 @@ class _Credential(BaseModel):
     @property
     def is_subscription(self) -> bool:
         return self.credential_values.get("anthropic_auth_type") == _AUTH_TYPE
+
+    @property
+    def model_ids(self) -> frozenset[str]:
+        """The models `connect` added, which a proxy worker can list later than the credential itself."""
+        return _IDS.validate_python(self.credential_info.get(_MODEL_IDS, ()))
 
 
 class _Credentials(BaseModel):
@@ -206,19 +216,22 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
         )
     chosen: Final = tuple(models) or (DEFAULT_MODEL,)
     token: Final = _new_token(setup, paste)
+    ids: Final = tuple(str(uuid.uuid4()) for _ in chosen)
     try:
-        gateway.credentials.create(name, _info(setup), _values(token))
+        gateway.credentials.create(name, {**_info(setup), _MODEL_IDS: ids}, _values(token))
     except _API_ERRORS as error:
         raise _failure(error) from None
     try:
-        for model in chosen:
-            gateway.models.new(model, {"model": f"anthropic/{model}", "litellm_credential_name": name})
+        for model, model_id in zip(chosen, ids):
+            gateway.models.new(
+                model, {"model": f"anthropic/{model}", "litellm_credential_name": name}, {"id": model_id}
+            )
     except _API_ERRORS as error:
         raise click.ClickException(
             f"{_failure(error).message} {name} is saved but not every model was added. "
             f"Run `lite claude disconnect {name}` and connect again."
         ) from None
-    click.echo(f"Connected {name}. Models: {', '.join(chosen)}")
+    click.echo(f"Connected {name}. Models: {', '.join(chosen)}. {_SYNC_HINT}")
     click.echo(
         "Anthropic decides which clients may use a subscription. It can answer 429 for a model outside Claude Code."
     )
@@ -235,24 +248,39 @@ def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, pa
 
 
 def disconnect_subscription(gateway: Gateway, name: str) -> None:
-    _require_subscription(gateway, name)
+    credential: Final = _require_subscription(gateway, name)
     try:
-        for deployment in gateway.deployments():
-            if deployment.litellm_params.litellm_credential_name == name and deployment.model_info.id:
-                gateway.models.delete(deployment.model_info.id)
+        listed: Final = frozenset(
+            deployment.model_info.id
+            for deployment in gateway.deployments()
+            if deployment.litellm_params.litellm_credential_name == name and deployment.model_info.id
+        )
+        for model_id in sorted(listed | credential.model_ids):
+            _delete_model(gateway, model_id)
         gateway.credentials.delete(name)
     except _API_ERRORS as error:
         raise _failure(error) from None
     click.echo(f"Disconnected {name}. The token stays valid at Anthropic until you revoke it in your Claude account.")
 
 
-def _require_subscription(gateway: Gateway, name: str) -> None:
+def _delete_model(gateway: Gateway, model_id: str) -> None:
     try:
-        known: Final = tuple(credential.credential_name for credential in gateway.subscriptions())
+        gateway.models.delete(model_id)
+    except NotFoundError:
+        return
+
+
+def _require_subscription(gateway: Gateway, name: str) -> _Credential:
+    try:
+        found: Final = next((item for item in gateway.subscriptions() if item.credential_name == name), None)
     except _API_ERRORS as error:
         raise _failure(error) from None
-    if name not in known:
-        raise click.ClickException(f"No Claude subscription called {name}. Run `lite claude status` to list them.")
+    if found is None:
+        raise click.ClickException(
+            f"No Claude subscription called {name}. Run `lite claude status` to list them. "
+            "If you connected it in the last minute, wait and try again."
+        )
+    return found
 
 
 def _expiry(credential: _Credential, now: datetime) -> str:

@@ -120,6 +120,8 @@ def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
     connect_subscription(_gateway(), setup, "work", (), paste=False)
 
     credential, *models = _writes()
+    ids: Final = [body["model_info"]["id"] for _, _, body in models if isinstance(body, dict)]
+    assert len(set(ids)) == 1
     assert credential == (
         "POST",
         "/credentials",
@@ -128,6 +130,7 @@ def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
             "credential_info": {
                 "custom_llm_provider": "anthropic",
                 "claude_subscription_expires_at": (NOW + timedelta(days=365)).isoformat(),
+                "claude_subscription_model_ids": ids,
             },
             "credential_values": {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
         },
@@ -267,6 +270,31 @@ def test_disconnect_removes_only_its_own_models_before_the_credential() -> None:
         ("DELETE", "/credentials/work"),
     ]
     assert _writes()[0][2] == {"id": "1"}
+
+
+@responses.activate
+def test_disconnect_removes_a_model_this_worker_does_not_list_yet_and_skips_one_already_gone() -> None:
+    credential: Final = {
+        **_credential("work"),
+        "credential_info": {"claude_subscription_model_ids": ["gone", "unlisted"]},
+    }
+    _proxy((credential,))
+    responses.post(
+        f"{PROXY}/model/delete",
+        status=400,
+        json={"error": "Model with id=gone not found in db"},
+        match=[responses.matchers.json_params_matcher({"id": "gone"})],
+    )
+    responses.post(f"{PROXY}/model/delete", json={}, match=[responses.matchers.json_params_matcher({"id": "unlisted"})])
+    responses.delete(f"{PROXY}/credentials/work", json={"success": True})
+
+    disconnect_subscription(_gateway(), "work")
+
+    assert [body or path for _, path, body in _writes()] == [
+        {"id": "gone"},
+        {"id": "unlisted"},
+        "/credentials/work",
+    ]
 
 
 @responses.activate
