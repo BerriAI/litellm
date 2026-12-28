@@ -84,7 +84,8 @@ const HeroCard: React.FC<{ view: BenchmarkView }> = ({ view }) => {
   const { t } = useTranslation();
   const stats = view.stats;
   const cheaper = stats.saved_pct != null && stats.saved_pct >= 0;
-  const classifierCost = stats.baseline_spend == null ? null : stats.savings_estimated_classifier_cost ?? null;
+  const classifierCost = stats.baseline_spend == null ? null : stats.compared_routers_classifier_cost;
+  const comparedAllSpend = stats.savings_estimated_turns === stats.compared_routers_turns;
   const comparedAll = stats.savings_estimated_turns === stats.turns;
   return (
     <Card className="overflow-hidden py-0" role="region" aria-label={t("costOptimization.autoRouter.hero.ariaLabel")}>
@@ -130,7 +131,7 @@ const HeroCard: React.FC<{ view: BenchmarkView }> = ({ view }) => {
             value={
               stats.baseline_spend == null
                 ? t("costOptimization.autoRouter.unavailable")
-                : usd(stats.savings_estimated_actual_spend)
+                : usd(stats.compared_routers_spend)
             }
             tooltip={t("costOptimization.autoRouter.hero.actualSpend.tooltip")}
           />
@@ -141,7 +142,7 @@ const HeroCard: React.FC<{ view: BenchmarkView }> = ({ view }) => {
               value={
                 classifierCost == null
                   ? t("costOptimization.autoRouter.unavailable")
-                  : usd(stats.savings_estimated_actual_spend - classifierCost)
+                  : usd(stats.compared_routers_spend - classifierCost)
               }
             />
             <SpendRow
@@ -151,7 +152,7 @@ const HeroCard: React.FC<{ view: BenchmarkView }> = ({ view }) => {
               hint={
                 classifierCost == null
                   ? undefined
-                  : classificationRatePer1kTurns(classifierCost, stats.savings_estimated_turns, t)
+                  : classificationRatePer1kTurns(classifierCost, stats.compared_routers_turns, t)
               }
             />
           </div>
@@ -161,6 +162,13 @@ const HeroCard: React.FC<{ view: BenchmarkView }> = ({ view }) => {
             </p>
           )}
           <Separator />
+          {stats.baseline_spend != null && !comparedAllSpend && (
+            <SpendRow
+              label={t("costOptimization.autoRouter.hero.comparedSpend.label")}
+              value={usd(stats.savings_estimated_actual_spend)}
+              tooltip={t("costOptimization.autoRouter.hero.comparedSpend.tooltip")}
+            />
+          )}
           <SpendRow
             label={t("costOptimization.autoRouter.hero.baselineSpend")}
             value={

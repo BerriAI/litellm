@@ -16,6 +16,7 @@ from openai.types.batch_request_counts import BatchRequestCounts
 
 import litellm
 from litellm.caching.caching import Cache
+from litellm.integrations.code_interpreter_interception.handler import _SANDBOX_KEY, CodeInterpreterInterceptionLogger
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.models.managed_files import LiteLLM_ManagedFileTable
 from litellm.proxy._types import LitellmUserRoles, ProxyException, UserAPIKeyAuth
@@ -45,7 +46,7 @@ from litellm.repositories.managed_batch_repository import ManagedBatchRepository
 from litellm.router import Router
 from litellm.types.caching import ExactCacheScope, LiteLLMCacheType
 from litellm.types.llms.openai import LiteLLMBatchCreateRequest, OpenAIFileObject, OpenAIFilesPurpose
-from litellm.types.utils import EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
+from litellm.types.utils import CallTypes, EmbeddingResponse, LiteLLMBatch, ModelResponse, SpecialEnums
 
 BATCH_MODEL: Final = "batch-model"
 DEPLOYMENT_ID: Final = "deployment-id-1"
@@ -1097,6 +1098,55 @@ async def test_each_endpoint_awaits_only_its_router_method(
     assert kwargs["model"] == BATCH_MODEL
     assert kwargs["disable_fallbacks"] is True
     assert all(kwargs[key] == value for key, value in body.items())
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "body", "method", "call_type"),
+    [
+        (
+            "/v1/chat/completions",
+            {"messages": [{"role": "user", "content": "run it"}]},
+            "acompletion",
+            CallTypes.acompletion,
+        ),
+        ("/v1/responses", {"input": "run it"}, "aresponses", CallTypes.aresponses),
+    ],
+)
+async def test_every_row_sending_one_session_id_gets_a_fresh_code_interpreter_sandbox(
+    endpoint: BatchEndpoint, body: Mapping[str, object], method: str, call_type: CallTypes
+) -> None:
+    row: Final = {
+        "custom_id": "a",
+        "method": "POST",
+        "url": endpoint,
+        "body": {
+            "model": "row-model",
+            "tools": [{"type": "code_interpreter", "container": {"type": "auto"}}],
+            "litellm_metadata": {"session_id": "notebook"},
+            **body,
+        },
+    }
+    interception: Final = CodeInterpreterInterceptionLogger()
+
+    async def sandbox_key(caller: UserAPIKeyAuth) -> object:
+        harness: Final = make_runner(content=jsonl(row), user=caller)
+        await harness.create_and_finish(endpoint)
+        row_kwargs: Final = dict(getattr(harness.router, method).await_args.kwargs)
+        hooked: Final = await interception.async_pre_call_deployment_hook(row_kwargs, call_type)
+        assert hooked is not None
+        return hooked[_SANDBOX_KEY]
+
+    def key(api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_id=api_key)
+
+    def keyless(user_id: str | None) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=None, user_id=user_id, team_id="one-team")
+
+    callers: Final = (key("batch-key-a"), key("batch-key-a"), key("batch-key-b"), keyless(None), keyless("same-person"))
+    sandbox_keys: Final = [await sandbox_key(caller) for caller in callers]
+
+    assert "notebook" not in sandbox_keys
+    assert len(set(sandbox_keys)) == len(callers)
 
 
 async def test_cancel_unknown_batch_is_404() -> None:

@@ -18,7 +18,7 @@ from cryptography.x509.oid import NameOID
 from litellm.proxy.agent_discovery.contracts import DiscoverySource
 
 _SOURCE: Final = DiscoverySource(
-    provider="aws_agentcore", name="prod", identity_ref="qa", account="123456789012", region="us-east-1"
+    provider="aws_agentcore", name="prod", credential_name="qa", account="123456789012", region="us-east-1"
 )
 
 

@@ -18,6 +18,7 @@ from litellm_proxy_extras.prisma_toolchain import (
 MIGRATION_LOCK_KEY: Final = int.from_bytes(b"llm_mig2", "big")
 PRISMA_ADVISORY_LOCK_KEY: Final = 72707369
 PRISMA_DISABLE_ADVISORY_LOCK_ENV_VAR: Final = "PRISMA_SCHEMA_DISABLE_ADVISORY_LOCK"
+MIGRATION_SESSION_PREFIX: Final = "litellm-migrate-"
 PSYCOPG_UNAVAILABLE_HINT: Final = (
     "The litellm[extra_proxy] extra provides psycopg, and PSYCOPG_IMPL=python also needs a system libpq."
 )
