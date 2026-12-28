@@ -2605,9 +2605,9 @@ def _anthropic_turn_in_written_order(
 ]:
     """
     Claude signs each thinking block over everything written before it, so a
-    turn whose thinking follows a hosted step goes back with its text, thinking,
+    turn that thinks and runs hosted steps goes back with its text, thinking,
     and steps where the response put them. Empty when the history does not say
-    where each step sat or no thinking follows one.
+    where each step sat or the turn has no thinking.
     """
     step_positions: Final = _server_step_positions(positions)
     placed_groups: Final = tuple(
@@ -2615,9 +2615,11 @@ def _anthropic_turn_in_written_order(
         for group in server_tool_groups
         if group and (position := step_positions.get(str(message_field(group[0], "id")))) is not None
     )
-    if len(raw_thinking_blocks) != len(thinking_blocks) or len(placed_groups) != len(server_tool_groups):
-        return ()
-    if not any(position[1] < len(thinking_blocks) for position, _ in placed_groups):
+    if (
+        not thinking_blocks
+        or len(raw_thinking_blocks) != len(thinking_blocks)
+        or len(placed_groups) != len(server_tool_groups)
+    ):
         return ()
     text: Final = text_element["text"] if text_element is not None else ""
     marks: Final = tuple(

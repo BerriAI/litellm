@@ -4604,11 +4604,26 @@ def _thinking(signature: str) -> dict[str, str]:
             _thinking("sig-2"),
             _CODE_EXECUTION_ANSWER,
         ),
+        (_thinking("sig-1"), _thinking("sig-2"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+        (
+            _thinking("sig-1"),
+            _thinking("sig-2"),
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-3"),
+            _CODE_EXECUTION_ANSWER,
+        ),
     ],
-    ids=["text_before_the_step", "step_between_thinking", "text_on_both_sides_of_the_step"],
+    ids=[
+        "text_before_the_step",
+        "step_between_thinking",
+        "text_on_both_sides_of_the_step",
+        "two_blocks_before_the_step",
+        "two_blocks_before_the_step_and_one_after",
+    ],
 )
 @pytest.mark.parametrize("stream", [False, True], ids=["non_streaming", "streaming"])
-def test_a_resent_reply_with_thinking_after_a_code_step_reaches_claude_in_the_order_it_was_written(
+def test_a_resent_reply_that_thinks_and_runs_code_reaches_claude_in_the_order_it_was_written(
     respx_mock: respx.MockRouter, written: tuple[Mapping[str, object], ...], stream: bool
 ) -> None:
     route: Final = respx_mock.post(_ANTHROPIC_MESSAGES_URL).mock(
@@ -4800,18 +4815,28 @@ def _stored_streamed_claude_turn(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("first_turn_streamed", [False, True], ids=["stored_reply", "stored_streamed_reply"])
-async def test_a_previous_response_id_turn_after_thinking_around_a_code_step_reaches_claude_in_written_order(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, first_turn_streamed: bool
+@pytest.mark.parametrize(
+    "written",
+    [
+        (
+            _thinking("sig-1"),
+            {"type": "text", "text": "Let me run it."},
+            _CODE_EXECUTION_USE,
+            _CODE_EXECUTION_RESULT,
+            _thinking("sig-2"),
+            _CODE_EXECUTION_ANSWER,
+        ),
+        (_thinking("sig-1"), _thinking("sig-2"), _CODE_EXECUTION_USE, _CODE_EXECUTION_RESULT, _CODE_EXECUTION_ANSWER),
+    ],
+    ids=["thinking_around_the_step", "two_blocks_before_the_step"],
+)
+async def test_a_previous_response_id_turn_after_a_reply_that_thinks_and_runs_code_reaches_claude_in_written_order(
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    first_turn_streamed: bool,
+    written: tuple[Mapping[str, object], ...],
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    written: Final = (
-        _thinking("sig-1"),
-        {"type": "text", "text": "Let me run it."},
-        _CODE_EXECUTION_USE,
-        _CODE_EXECUTION_RESULT,
-        _thinking("sig-2"),
-        _CODE_EXECUTION_ANSWER,
-    )
     stored_turn: Final = (
         _stored_streamed_claude_turn(respx_mock, [_CODE_INTERPRETER], written)
         if first_turn_streamed

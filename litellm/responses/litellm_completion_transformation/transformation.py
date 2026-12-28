@@ -3198,10 +3198,19 @@ class LiteLLMCompletionResponsesConfig:
         def _server_tool_steps(msg: object) -> int:
             if not isinstance(_content(msg), (str, type(None))):
                 return 0
-            return sum(
-                str(message_field(tool_call, "id") or "").startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
-                for tool_call in parts_of(_tool_calls(msg))
+            listed: Final = frozenset(
+                call_id
+                for call_id in map(
+                    str, (message_field(tool_call, "id") or "" for tool_call in parts_of(_tool_calls(msg)))
+                )
+                if call_id.startswith(ANTHROPIC_SERVER_TOOL_USE_ID_PREFIX)
             )
+            replayed_steps: Final = (
+                frozenset(call.id for call in anthropic_server_tool_calls(msg))
+                if _content(msg) is None
+                else frozenset()
+            )
+            return len(listed | replayed_steps)
 
         def _call_ids(msg: object) -> tuple[str, ...]:
             return tuple(str(message_field(tool_call, "id") or "") for tool_call in parts_of(_tool_calls(msg)))
@@ -3318,6 +3327,22 @@ class LiteLLMCompletionResponsesConfig:
                     cast(dict[str, object], msg)["thinking_blocks"] = replayed  # cast-ok: mutable reasoning carrier
                 else:
                     setattr(msg, "thinking_blocks", replayed)  # noqa: B010  # attribute name is fixed, not dynamic
+            if pending_blocks and not own_blocks and _content(msg) is None:
+                _place_server_steps_after(msg, len(kept_blocks))
+
+        def _place_server_steps_after(msg: object, thinking_before: int) -> None:
+            provider_fields: Final = as_str_mapping(message_field(msg, "provider_specific_fields")) or {}
+            steps: Final = anthropic_server_tool_calls(msg)
+            if not steps or "server_tool_use_positions" in provider_fields:
+                return
+            placed: Final = {
+                **provider_fields,
+                "server_tool_use_positions": {step.id: [0, thinking_before] for step in steps},
+            }
+            if isinstance(msg, dict):
+                cast(dict[str, object], msg)["provider_specific_fields"] = placed  # cast-ok: mutable reasoning carrier
+            else:
+                setattr(msg, "provider_specific_fields", placed)  # noqa: B010  # attribute name is fixed, not dynamic
 
         def _standalone(
             pending_items: Sequence[
