@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import type { AppliedBudget } from "@/components/shared/appliedBudgets";
+import { keyBudgetWindows, type AppliedBudget } from "@/components/shared/appliedBudgets";
 import { mapInternalToDisplayNames } from "@/components/callback_info_helpers";
 import {
   extractLoggingSettings,
@@ -122,7 +122,7 @@ export function KeyOverview(props: KeyOverviewProps) {
         budgetDuration={keyData.budget_duration || null}
         budgetResetAt={keyData.budget_reset_at || null}
         createdAt={keyData.created_at || null}
-        hasOwnBudget={keyData.max_budget != null}
+        hasOwnBudget={keyData.max_budget != null || keyBudgetWindows(keyData).length > 0}
         budgets={budgets}
         keyThrottlesOnBudget={keyThrottlesOnBudget}
         alerts={budgetAlertRowsFromMetadata(metadata, KEY_MAX_BUDGET_ALERT_EMAILS_KEY)}
@@ -186,7 +186,11 @@ function UsedUpAlert({
 }) {
   const { t, i18n } = useTranslation();
   const scope = SCOPE_KEYS[budget.scope];
-  const reset = resetSentence(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const reset = resetSentence(
+    budget,
+    formatBudgetResetTime(budgetResetAt, t, i18n.language),
+    budget.resetAt !== undefined ? formatBudgetResetTime(budget.resetAt, t, i18n.language) : undefined,
+  );
   const owner = ownerText(budget, true);
   return (
     <Alert variant="error">

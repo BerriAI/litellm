@@ -400,6 +400,67 @@ describe("KeyInfoView overview budget display (LIT-2845)", () => {
     expect(canStillSpend()).toHaveTextContent("$20.00");
     expect(canStillSpend()).toHaveTextContent("before the key budget blocks this key");
   });
+
+  it("shows budget_limits windows instead of claiming no budget limits the key when max_budget is null", async () => {
+    renderWithProviders(
+      <KeyInfoView
+        keyData={
+          {
+            ...MOCK_KEY_DATA,
+            max_budget: null,
+            budget_limits: [{ budget_duration: "30d", max_budget: 0.000001, reset_at: "2027-01-01T00:00:00Z" }],
+            budget_limits_usage: { "30d": { current_spend: 0.000002 } },
+          } as unknown as KeyResponse
+        }
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    const spendCard = await screen.findByTestId("key-spend-card");
+    expect(spendCard).not.toHaveTextContent("No budget on this key.");
+    expect(spendCard).not.toHaveTextContent("No budget limits this key, so nothing stops its spend.");
+    expect(spendCard).not.toHaveTextContent("No budget limits this key. Spend is tracked but never blocked.");
+    const rows = appliedBudgetRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("lit-2845-budget-display (30d)");
+    expect(rows[0]).toHaveTextContent("$0.000002 of $0.000001");
+    expect(rows[0]).toHaveTextContent("Resets Jan 1, 2027");
+    expect(within(screen.getByRole("alert")).getByText("The key budget is used up")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await waitFor(() => {
+      expect(screen.getByText("$0.000002 / $0.000001 (30d)")).toBeInTheDocument();
+    });
+  });
+
+  it("lists unmeasured budget_limits windows without saying no budget limits the key", async () => {
+    renderWithProviders(
+      <KeyInfoView
+        keyData={
+          {
+            ...MOCK_KEY_DATA,
+            max_budget: null,
+            budget_limits: [{ budget_duration: "1d", max_budget: 150 }],
+          } as unknown as KeyResponse
+        }
+        onClose={() => {}}
+        keyId={"test-key-id"}
+        onKeyDataUpdate={() => {}}
+        teams={[]}
+      />,
+    );
+    const spendCard = await screen.findByTestId("key-spend-card");
+    expect(spendCard).not.toHaveTextContent("No budget on this key.");
+    expect(spendCard).not.toHaveTextContent("No budget limits this key, so nothing stops its spend.");
+    expect(canStillSpend()).toHaveTextContent("don't report their spend");
+    const rows = appliedBudgetRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent("1d");
+    expect(rows[0]).toHaveTextContent("$150.00 limit");
+    expect(rows[0]).toHaveTextContent("Resets every 1d");
+  });
 });
 
 describe("KeyInfoView budget reset visibility", () => {

@@ -29,6 +29,7 @@ import { modelOrAccessGroupHref, orgDetailHref, teamDetailHref, userDetailHref }
 import { BadgeLink } from "@/components/shared/BadgeLink";
 import { KeyInfoHeader, type KeyStatus } from "./KeyInfoHeader";
 import { usedUpBudget } from "./key_detail/canStillSpend";
+import { formatMoney } from "./key_detail/formatters";
 import { KeyOverview } from "./key_detail/KeyOverview";
 import { KeyTabsList } from "./key_detail/KeyTabsList";
 import KeySavingsTab from "./KeySavingsTab";
@@ -72,7 +73,7 @@ import { useAccessGroups } from "@/app/(dashboard)/hooks/accessGroups/useAccessG
 import { mcpKeyOwnedAccessGroups } from "../mcp_server_management/effectiveMcpServers";
 import { RegenerateKeyModal } from "../organisms/RegenerateKeyModal";
 import { parseErrorMessage } from "../shared/errorUtils";
-import { appliedBudgets, type AppliedBudget } from "../shared/appliedBudgets";
+import { appliedBudgets, keyBudgetWindows, type AppliedBudget } from "../shared/appliedBudgets";
 import { inheritedBudgetGates, keyOwnerBudgetSource, teamMemberBudgetGate } from "../shared/InheritedBudgetHint";
 import { KeyEditView } from "./key_edit_view";
 import { keyOrganizationId } from "./keyEditFieldNormalizers";
@@ -612,6 +613,7 @@ export default function KeyInfoView({
   const parentOrg = orgId ? organizations?.find((org) => org.organization_id === orgId) : null;
 
   const hasOwnBudget = currentKeyData.max_budget !== null;
+  const ownBudgetWindows = keyBudgetWindows(currentKeyData);
   const ownerUser = keyOwnerBudgetSource(currentKeyData, applyUserBudgetToTeamKeys);
   const memberGate = teamMemberBudgetGate(
     teamMemberBudgets[currentKeyData.team_id ?? ""],
@@ -620,6 +622,22 @@ export default function KeyInfoView({
   );
   const budgetDisplay = (() => {
     if (hasOwnBudget) return `$${formatNumberWithCommas(currentKeyData.max_budget, 2)}`;
+    if (ownBudgetWindows.length > 0) {
+      return ownBudgetWindows
+        .map((window) =>
+          window.spend !== null
+            ? t("keyDetail.keyInfoView.budget.windowSpendOfLimit", {
+                spend: formatMoney(window.spend),
+                limit: formatMoney(window.maxBudget),
+                duration: window.budgetDuration,
+              })
+            : t("keyDetail.keyInfoView.budget.windowLimit", {
+                duration: window.budgetDuration,
+                limit: formatMoney(window.maxBudget),
+              }),
+        )
+        .join(", ");
+    }
     if (memberGate)
       return t("keyDetail.keyInfoView.budget.teamMemberBudget", {
         budget: formatNumberWithCommas(memberGate.maxBudget, 2),

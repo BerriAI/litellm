@@ -6,6 +6,7 @@ import { Info } from "lucide-react";
 import { ColumnDef } from "@tanstack/react-table";
 import type { ParseKeys, TFunction } from "i18next";
 
+import { keyBudgetWindows } from "@/components/shared/appliedBudgets";
 import { DataTableMultiSortHeader, DataTableSortHeader } from "@/components/shared/DataTable";
 import {
   inheritedBudgetGates,
@@ -336,24 +337,26 @@ export const getKeyTableColumns = (
     size: 240,
     enableSorting: true,
     cell: ({ row }) => {
+      const windows = keyBudgetWindows(row.original);
       const team = allTeams.find((t) => t.team_id === row.original.team_id);
       const orgId = row.original.organization_id || row.original.org_id || team?.organization_id;
       const organization = organizations.find((o) => o.organization_id === orgId);
-      const memberGate =
-        row.original.max_budget == null
-          ? teamMemberBudgetGate(
-              teamMemberBudgets[row.original.team_id ?? ""],
-              row.original.user_id,
-              row.original.user?.user_email,
-            )
-          : null;
+      const hasNoOwnBudget = row.original.max_budget == null && windows.length === 0;
+      const memberGate = hasNoOwnBudget
+        ? teamMemberBudgetGate(
+            teamMemberBudgets[row.original.team_id ?? ""],
+            row.original.user_id,
+            row.original.user?.user_email,
+          )
+        : null;
       return (
         <SpendBudgetCell
           spend={row.original.spend}
           maxBudget={row.original.max_budget}
+          budgetWindows={windows}
           teamMemberGate={memberGate}
           inheritedGates={
-            row.original.max_budget == null
+            hasNoOwnBudget
               ? inheritedBudgetGates(
                   team,
                   organization,
@@ -391,13 +394,27 @@ export const getKeyTableColumns = (
     size: 160,
     enableSorting: true,
     sortDescFirst: false,
-    cell: (info) => (
-      <DateCell
-        value={info.getValue() as string | null}
-        fallback={t("apiKeys.keyTableColumns.cells.never")}
-        timeZone="UTC"
-      />
-    ),
+    cell: (info) => {
+      const explicitReset = info.getValue() as string | null;
+      if (explicitReset) {
+        return <DateCell value={explicitReset} fallback={t("apiKeys.keyTableColumns.cells.never")} timeZone="UTC" />;
+      }
+      const windows = keyBudgetWindows(info.row.original);
+      const datedResets = windows
+        .map((window) => window.resetAt)
+        .filter((resetAt): resetAt is string => typeof resetAt === "string" && !Number.isNaN(Date.parse(resetAt)))
+        .sort((a, b) => Date.parse(a) - Date.parse(b));
+      if (datedResets.length > 0) {
+        return <DateCell value={datedResets[0]} fallback={t("apiKeys.keyTableColumns.cells.never")} timeZone="UTC" />;
+      }
+      const fallback =
+        windows.length > 0
+          ? t("shared.appliedBudgets.resetsEvery", {
+              duration: windows.map((window) => window.budgetDuration).join(", "),
+            })
+          : t("apiKeys.keyTableColumns.cells.never");
+      return <DateCell value={null} fallback={fallback} timeZone="UTC" />;
+    },
   },
   {
     id: "models",

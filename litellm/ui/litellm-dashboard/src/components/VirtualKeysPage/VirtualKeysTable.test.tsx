@@ -652,6 +652,53 @@ describe("Budget Reset column", () => {
 
     expect(await screen.findByText("Nov 1, 00:00:00 UTC")).toBeInTheDocument();
   });
+
+  it("shows budget_limits window spend and earliest window reset instead of Unlimited and Never", async () => {
+    process.env.TZ = "UTC";
+    mockUseKeys.mockReturnValue(
+      keysResult([
+        {
+          ...mockKey,
+          max_budget: null,
+          budget_duration: "",
+          budget_reset_at: null as unknown as string,
+          budget_limits: [
+            { budget_duration: "30d", max_budget: 500, reset_at: "2027-01-10T00:00:00Z" },
+            { budget_duration: "1d", max_budget: 150, reset_at: "2027-01-01T00:00:00Z" },
+          ],
+          budget_limits_usage: { "30d": { current_spend: 120 } },
+        },
+      ]),
+    );
+
+    renderWithProviders(<VirtualKeysTable />);
+
+    const row = (await screen.findByText("Test Key Alias")).closest("tr") as HTMLElement;
+    expect(within(row).queryByText(/Unlimited/)).not.toBeInTheDocument();
+    expect(within(row).getByText("$120.0000 of $500 (30d)")).toBeInTheDocument();
+    expect(within(row).getByText("· $150 / 1d")).toBeInTheDocument();
+    expect(within(row).getByText("Jan 1, 00:00:00 UTC")).toBeInTheDocument();
+  });
+
+  it("shows the window reset cadence when budget_limits has no reset_at timestamp", async () => {
+    mockUseKeys.mockReturnValue(
+      keysResult([
+        {
+          ...mockKey,
+          max_budget: null,
+          budget_duration: "",
+          budget_reset_at: null as unknown as string,
+          budget_limits: [{ budget_duration: "30d", max_budget: 500 }],
+        },
+      ]),
+    );
+
+    renderWithProviders(<VirtualKeysTable />);
+
+    const row = (await screen.findByText("Test Key Alias")).closest("tr") as HTMLElement;
+    expect(within(row).queryByText("Never")).not.toBeInTheDocument();
+    expect(within(row).getByText("Resets every 30d")).toBeInTheDocument();
+  });
 });
 
 describe("entity links out of the key rows", () => {

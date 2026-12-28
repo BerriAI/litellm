@@ -3266,6 +3266,8 @@
       "timestamp": "{{date}} at {{time}}",
       "budget": {
         "teamMemberBudget": "${{budget}} (team member budget)",
+        "windowLimit": "{{duration}}: {{limit}}",
+        "windowSpendOfLimit": "{{spend}} / {{limit}} ({{duration}})",
         "unlimited": "Unlimited"
       },
       "header": {
@@ -10646,7 +10648,10 @@
         "memberBudget": "· {{spend}} of ${{budget}} (team member)",
         "ofBudget": "of ${{budget}}",
         "meterValue": "{{spend}} of ${{budget}}",
-        "memberSpend": "team member spend {{spend}}"
+        "memberSpend": "team member spend {{spend}}",
+        "windowOfBudget": "{{spend}} of ${{budget}} ({{duration}})",
+        "windowLimit": "· ${{budget}} / {{duration}}",
+        "windowMeterValue": "{{spend}} of ${{budget}} ({{duration}})"
       },
       "userPopoverCell": {
         "userAlias": "User Alias",

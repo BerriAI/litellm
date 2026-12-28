@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { InheritedBudgetGate } from "./InheritedBudgetHint";
-import { appliedBudgets, budgetUsagePercent, closestToLimit, type AppliedBudget } from "./appliedBudgets";
+import {
+  appliedBudgets,
+  budgetUsagePercent,
+  closestToLimit,
+  keyBudgetWindows,
+  type AppliedBudget,
+} from "./appliedBudgets";
 
 const teamGate: InheritedBudgetGate = {
   scope: "Team",
@@ -38,6 +44,73 @@ describe("appliedBudgets", () => {
 
   it("keeps a zero key budget, since it blocks every request", () => {
     expect(appliedBudgets({ max_budget: 0, spend: 0 }, "ci-key", [])).toHaveLength(1);
+  });
+
+  it("includes key budget_limits windows with usage and reset_at when max_budget is null", () => {
+    const keySource = {
+      max_budget: null,
+      spend: 5,
+      budget_limits: [
+        { budget_duration: "1d", max_budget: 150, reset_at: "2027-01-02T00:00:00Z" },
+        { budget_duration: "30d", max_budget: 500 },
+      ],
+      budget_limits_usage: { "1d": { current_spend: 12.5 } },
+    };
+    expect(appliedBudgets(keySource, "windows-only", [orgGate])).toEqual([
+      {
+        scope: "Key",
+        name: "windows-only (1d)",
+        maxBudget: 150,
+        spend: 12.5,
+        budgetDuration: "1d",
+        resetAt: "2027-01-02T00:00:00Z",
+      },
+      {
+        scope: "Key",
+        name: "windows-only (30d)",
+        maxBudget: 500,
+        spend: null,
+        budgetDuration: "30d",
+        resetAt: null,
+      },
+      { scope: "Organization", name: "Acme", maxBudget: 5000, spend: null, budgetDuration: null },
+    ]);
+  });
+
+  it("keeps both the primary key budget and budget_limits windows when both are configured", () => {
+    const keySource = {
+      max_budget: 1000,
+      spend: 40,
+      budget_duration: "30d",
+      budget_limits: [{ budget_duration: "1d", max_budget: 50, reset_at: "2027-01-02T00:00:00Z" }],
+      budget_limits_usage: { "1d": { current_spend: 10 } },
+    };
+    const expectedPrimary = { scope: "Key", name: "ci-key", maxBudget: 1000, spend: 40, budgetDuration: "30d" };
+    const expectedWindow = {
+      scope: "Key",
+      name: "ci-key (1d)",
+      maxBudget: 50,
+      spend: 10,
+      budgetDuration: "1d",
+      resetAt: "2027-01-02T00:00:00Z",
+    };
+    const result = appliedBudgets(keySource, "ci-key", []);
+    expect(result).toHaveLength(2);
+    expect(result[0]).toEqual(expectedPrimary);
+    expect(result[1]).toEqual(expectedWindow);
+  });
+
+  it("ignores incomplete budget_limits entries", () => {
+    expect(
+      keyBudgetWindows({
+        budget_limits: [
+          { budget_duration: "", max_budget: 10 },
+          { budget_duration: "1d", max_budget: null },
+          { budget_duration: "7d", max_budget: Number.NaN },
+          { budget_duration: "30d", max_budget: 200 },
+        ],
+      }),
+    ).toEqual([{ budgetDuration: "30d", maxBudget: 200, spend: null, resetAt: null }]);
   });
 });
 

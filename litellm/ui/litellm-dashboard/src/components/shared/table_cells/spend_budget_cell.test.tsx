@@ -133,4 +133,53 @@ describe("SpendBudgetCell", () => {
     expect(screen.getByText(`of $${formatted}`)).toBeInTheDocument();
     expect(screen.getByRole("meter")).toHaveAttribute("aria-valuetext", `$0.0040 of $${formatted}`);
   });
+
+  it("renders budget_limits windows and an over-limit meter when maxBudget is null", () => {
+    const { container } = render(
+      <SpendBudgetCell
+        spend={0.000002}
+        maxBudget={null}
+        budgetWindows={[{ budgetDuration: "30d", maxBudget: 0.000001, spend: 0.000002, resetAt: null }]}
+      />,
+    );
+    expect(screen.queryByText(/Unlimited/)).not.toBeInTheDocument();
+    expect(screen.getByText("< $0.0001 of $0.000001 (30d)")).toBeInTheDocument();
+    expect(screen.getByRole("meter")).toBeInTheDocument();
+    expect(indicator(container)?.className).toContain("bg-destructive");
+  });
+
+  it("renders multiple budget_limits windows and meters the tightest measured window", () => {
+    const { container } = render(
+      <SpendBudgetCell
+        spend={12}
+        maxBudget={null}
+        budgetWindows={[
+          { budgetDuration: "1d", maxBudget: 150, spend: null, resetAt: null },
+          { budgetDuration: "30d", maxBudget: 500, spend: 450, resetAt: null },
+        ]}
+      />,
+    );
+    expect(screen.queryByText(/Unlimited/)).not.toBeInTheDocument();
+    expect(screen.getByText("· $150 / 1d")).toBeInTheDocument();
+    expect(screen.getByText("$450.0000 of $500 (30d)")).toBeInTheDocument();
+    const meter = screen.getByRole("meter");
+    expect(meter).toHaveAttribute("aria-valuenow", "450");
+    expect(meter).toHaveAttribute("aria-valuemax", "500");
+    expect(indicator(container)?.className).toContain("bg-warning");
+  });
+
+  it("omits Unlimited and meter for unmeasured budget_limits windows", () => {
+    const gates = [{ scope: "Team" as const, alias: "Team A", maxBudget: 200, budgetDuration: "30d" }];
+    render(
+      <SpendBudgetCell
+        spend={10}
+        maxBudget={null}
+        budgetWindows={[{ budgetDuration: "30d", maxBudget: 500, spend: null, resetAt: null }]}
+        inheritedGates={gates}
+      />,
+    );
+    expect(screen.queryByText(/Unlimited/)).not.toBeInTheDocument();
+    expect(screen.getByText("· $500 / 30d")).toBeInTheDocument();
+    expect(screen.queryByRole("meter")).not.toBeInTheDocument();
+  });
 });
