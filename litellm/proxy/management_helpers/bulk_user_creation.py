@@ -555,11 +555,11 @@ def _organization_memberships(
 
 
 async def _insert_batch(
-    prisma_client: PrismaClient, prepared: Sequence[_PreparedUser], organizations: Mapping[str, tuple[str, ...]]
+    prisma_client: PrismaClient,
+    payloads: Sequence[_UserCreateData],
+    memberships: Sequence[_OrganizationMembershipData],
 ) -> None:
     """Insert the users in one statement, together with their organization memberships when they have any."""
-    payloads: Final = tuple(_user_create_payload(user) for user in prepared)
-    memberships: Final = tuple(chain.from_iterable(_organization_memberships(user, organizations) for user in prepared))
     if not memberships:
         await _user_table(prisma_client).create_many(data=payloads)
         return
@@ -571,26 +571,33 @@ async def _insert_batch(
 async def _insert_row(
     prisma_client: PrismaClient, user: _PreparedUser, organizations: Mapping[str, tuple[str, ...]]
 ) -> None:
-    if organizations.get(user.row.user_id):
-        await _insert_batch(prisma_client, (user,), organizations)
+    memberships: Final = _organization_memberships(user, organizations)
+    if memberships:
+        await _insert_batch(prisma_client, (_user_create_payload(user),), memberships)
         return
     await _user_table(prisma_client).create(data=_user_create_payload(user))
 
 
 async def _insert_users(
-    prisma_client: PrismaClient, prepared: Sequence[_PreparedUser], organizations: Mapping[str, tuple[str, ...]]
+    prisma_client: PrismaClient,
+    prepared: Sequence[_PreparedUser],
+    organizations: Mapping[str, tuple[str, ...]],
+    use_writer: bool,
 ) -> tuple[tuple[_PreparedUser, ...], tuple[_RowFailure, ...]]:
     """Insert every row in one statement. If that fails, retry rows one at a time so the error lands on its row."""
     if not prepared:
         return (), ()
+    payloads: Final = tuple(_user_create_payload(user) for user in prepared)
+    memberships: Final = tuple(chain.from_iterable(_organization_memberships(user, organizations) for user in prepared))
     try:
-        await _insert_batch(prisma_client, prepared, organizations)
+        await _insert_batch(prisma_client, payloads, memberships)
         return tuple(prepared), ()
     except Exception as exc:  # noqa: BLE001  # fall back to per-row inserts so the failing row can be identified
         verbose_proxy_logger.warning("/user/bulk_new: create_many failed, retrying rows individually", exc_info=True)
         outcome_unknown: Final = PrismaDBExceptionHandler.is_database_infrastructure_error(exc)
-    requested: Final = frozenset(user.row.user_id for user in prepared)
-    landed_rows: Final = await _user_table(prisma_client).find_many(where={"user_id": {"in": list(requested)}})
+    requested: Final = frozenset(payload["user_id"] for payload in payloads)
+    user_table: Final = UserRepository(prisma_client, use_writer=use_writer).table
+    landed_rows: Final = await user_table.find_many(where={"user_id": {"in": list(requested)}})
     landed: Final = frozenset(row.user_id for row in landed_rows)
     # the batch commits as a whole: after a lost response the full set is ours, any partial set belongs to another request
     if outcome_unknown and landed == requested:
@@ -991,7 +998,10 @@ async def bulk_create_users(
     )
     prepare_failures: Final = tuple(o for o in prepared_outcomes if isinstance(o, _RowFailure))
     created, insert_failures = await _insert_users(
-        prisma_client, tuple(o for o in prepared_outcomes if isinstance(o, _PreparedUser)), organizations
+        prisma_client,
+        tuple(o for o in prepared_outcomes if isinstance(o, _PreparedUser)),
+        organizations,
+        use_writer=strict,
     )
 
     team_writes: Final = MappingProxyType(

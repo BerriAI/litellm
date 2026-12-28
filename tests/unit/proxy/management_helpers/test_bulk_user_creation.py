@@ -85,6 +85,7 @@ class _UserTable:
         if raced:
             for user_id in raced:
                 self.rows[user_id] = _UserRow(user_id=user_id, user_email=f"{user_id}@other-request.example")
+        if any(row.user_id in self.rows for row in rows):
             raise UniqueViolationError({}, message="Unique constraint failed on the fields: (`user_id`)")
         for row in rows:
             self.rows[row.user_id] = row
@@ -186,8 +187,18 @@ class _OrganizationMembershipRow(BaseModel):
 
 
 class _OrganizationMembershipTable:
-    def __init__(self, refused_user_ids: frozenset[str], events: list[str]) -> None:
+    """Refuses, as Postgres does, a repeated membership and one whose user or organization does not exist."""
+
+    def __init__(
+        self,
+        users: _UserTable,
+        organizations: _OrganizationTable,
+        refused_user_ids: frozenset[str],
+        events: list[str],
+    ) -> None:
         self.rows: list[_OrganizationMembershipRow] = []
+        self.users = users
+        self.organizations = organizations
         self.refused_user_ids = refused_user_ids
         self.events = events
 
@@ -205,6 +216,14 @@ class _OrganizationMembershipTable:
         added: Final = [_OrganizationMembershipRow.model_validate(row) for row in data]
         if any(row.user_id in self.refused_user_ids for row in added):
             raise RuntimeError("organization membership refused")
+        if any(
+            row.user_id not in self.users.rows or row.organization_id not in self.organizations.organization_ids
+            for row in added
+        ):
+            raise RuntimeError("Foreign key constraint failed")
+        pairs: Final = [(row.user_id, row.organization_id) for row in (*self.rows, *added)]
+        if len(set(pairs)) != len(pairs):
+            raise UniqueViolationError({}, message="Unique constraint failed on the fields: (`user_id`)")
         self.rows.extend(added)
         self.events.append("organization membership")
         return len(added)
@@ -242,11 +261,14 @@ class _Db:
         events: list[str] | None = None,
     ) -> None:
         self.litellm_organizationtable = _OrganizationTable(organization_ids)
+        self.litellm_usertable = _UserTable(fail_ids, commit_then_drop, raced_ids)
         self.litellm_organizationmembership = _OrganizationMembershipTable(
-            refused_membership_ids, events if events is not None else []
+            self.litellm_usertable,
+            self.litellm_organizationtable,
+            refused_membership_ids,
+            events if events is not None else [],
         )
         self.litellm_budgettable = _BudgetTable(budgets or [])
-        self.litellm_usertable = _UserTable(fail_ids, commit_then_drop, raced_ids)
         self.litellm_teamtable = _TeamTable(teams)
         self.litellm_teammembership = _MembershipTable()
         self.litellm_objectpermissiontable = _ObjectPermissionTable()
@@ -287,9 +309,9 @@ class _FakePrisma:
     @asynccontextmanager
     async def tx(self, *, timeout: timedelta = timedelta(seconds=5), max_wait: timedelta = timedelta(seconds=2)):
         self.tx_count += 1
-        tx = _Tx(self.db)
-        users = dict(self.db.litellm_usertable.rows)
-        organization_memberships = list(self.db.litellm_organizationmembership.rows)
+        tx = _Tx(self.writer_db)
+        users = dict(self.writer_db.litellm_usertable.rows)
+        organization_memberships = list(self.writer_db.litellm_organizationmembership.rows)
         try:
             if self.tx_duration > max_wait:
                 raise RuntimeError("no connection became free in time")
@@ -297,8 +319,8 @@ class _FakePrisma:
             if self.tx_duration > timeout:
                 raise RuntimeError("the transaction ran out of time")
         except BaseException:
-            self.db.litellm_usertable.rows = users
-            self.db.litellm_organizationmembership.rows = organization_memberships
+            self.writer_db.litellm_usertable.rows = users
+            self.writer_db.litellm_organizationmembership.rows = organization_memberships
             raise
         self.locks.extend(tx.locks)
         if self.lose_commit_response:
@@ -879,6 +901,7 @@ async def test_strict_bulk_create_refuses_only_the_row_whose_organization_cannot
     monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, refused_organization: str, expected_error: str
 ) -> None:
     prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a", "org-b"}))
+    await prisma.db.litellm_usertable.create({"user_id": "admin-of-org-a"})
     await prisma.db.litellm_organizationmembership.create(
         {"user_id": "admin-of-org-a", "organization_id": "org-a", "user_role": "org_admin"}
     )
@@ -896,7 +919,7 @@ async def test_strict_bulk_create_refuses_only_the_row_whose_organization_cannot
     )
 
     assert [(row.success, row.error) for row in response.data] == [(False, expected_error), (True, None)]
-    assert set(prisma.db.litellm_usertable.rows) == {"u2"}
+    assert set(prisma.db.litellm_usertable.rows) == {"admin-of-org-a", "u2"}
     assert prisma.db.litellm_organizationmembership.saved() == {
         ("admin-of-org-a", "org-a", "org_admin"),
         ("u2", "org-a", "internal_user"),
@@ -929,11 +952,20 @@ async def test_strict_bulk_create_row_refused_for_its_organization_uses_no_licen
     assert prisma.db.litellm_objectpermissiontable.rows == []
 
 
+class _NoRows:
+    async def find_many(self, where: object) -> list[object]:
+        return []
+
+    async def count(self, where: object = None) -> int:
+        return 0
+
+
 class _LaggingReplica:
-    """The same database, where the latest changes to organizations and teams have not arrived yet."""
+    """The same database, where the latest changes to users, organizations and teams have not arrived yet."""
 
     def __init__(self, writer: _Db, teams: list[LiteLLM_TeamTable] | None = None) -> None:
         self._writer = writer
+        self.litellm_usertable = _NoRows()
         self.litellm_organizationtable = _OrganizationTable(frozenset())
         self.litellm_teamtable = _TeamTable(teams or [])
 
@@ -982,22 +1014,23 @@ async def test_strict_bulk_create_waits_for_a_slow_database(monkeypatch: pytest.
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("default_organizations", "created", "memberships"),
+    ("defaults", "created", "memberships"),
     [
-        (["org-a"], True, {("u1", "org-a", "internal_user")}),
-        (["org-missing"], False, set()),
-        ("org-a", False, set()),
+        ({"organizations": ["org-a"]}, True, {("u1", "org-a", "internal_user")}),
+        ({"organizations": ["org-missing"]}, False, set()),
+        ({"organizations": "org-a"}, False, set()),
+        ({"teams": ["t-a"]}, True, {("u1", "org-a", "internal_user")}),
     ],
-    ids=["known", "unknown", "not_a_list"],
+    ids=["known_organization", "unknown_organization", "not_a_list", "team_of_an_organization"],
 )
-async def test_strict_bulk_create_applies_the_default_organizations(
+async def test_strict_bulk_create_applies_the_default_organizations_and_teams(
     monkeypatch: pytest.MonkeyPatch,
-    default_organizations: object,
+    defaults: dict[str, object],
     created: bool,
     memberships: set[tuple[str, str, str]],
 ) -> None:
-    prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a"}))
-    monkeypatch.setattr(litellm, "default_internal_user_params", {"organizations": default_organizations})
+    prisma: Final = _FakePrisma(teams=[_org_team()], organization_ids=frozenset({"org-a"}))
+    monkeypatch.setattr(litellm, "default_internal_user_params", defaults)
     monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
 
     response: Final = await _run(prisma, [{"user_id": "u1"}])
@@ -1022,7 +1055,13 @@ async def test_strict_bulk_create_saves_a_user_and_its_organization_memberships_
     response: Final = await _run(
         prisma,
         [
-            {"user_id": "u1", "auto_create_key": True, "team_id": "t-a", "organizations": ["org-b"]},
+            {
+                "user_id": "u1",
+                "user_role": "internal_user_viewer",
+                "auto_create_key": True,
+                "team_id": "t-a",
+                "organizations": ["org-a", "org-b"],
+            },
             {"user_id": "u2", "auto_create_key": True, "team_id": "t-a"},
             {"user_id": "u3", "auto_create_key": True},
         ],
@@ -1044,16 +1083,19 @@ async def test_strict_bulk_create_saves_a_user_and_its_organization_memberships_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("replica_lags", [False, True])
 async def test_strict_bulk_create_that_committed_but_lost_its_response_still_counts_as_created(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, replica_lags: bool
 ) -> None:
     prisma: Final = _FakePrisma(teams=[_org_team()], organization_ids=frozenset({"org-a"}), lose_commit_response=True)
+    if replica_lags:
+        prisma.db = _LaggingReplica(prisma.writer_db)
     monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
 
     response: Final = await _run(prisma, [{"user_id": "u1", "teams": ["t-a"]}, {"user_id": "u2", "teams": ["t-a"]}])
 
     assert [(row.success, row.teams, row.error) for row in response.data] == [(True, ("t-a",), None)] * 2
-    assert sorted(row.user_id for row in prisma.db.litellm_organizationmembership.rows) == ["u1", "u2"]
+    assert sorted(row.user_id for row in prisma.writer_db.litellm_organizationmembership.rows) == ["u1", "u2"]
 
 
 @pytest.mark.asyncio
