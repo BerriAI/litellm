@@ -165,6 +165,7 @@ attributes! {
     thinking_on_by_default: bool,
     token_count_framing: u64 as NumericCount,
     token_count_host_rendered_tool_framing: u64 as NumericCount,
+    token_count_host_tool_template: TokenCountHostToolTemplate,
     token_count_model: TokenCountModel,
     token_count_non_thinking_framing: u64 as NumericCount,
     token_count_responses_framing: u64 as NumericCount,
@@ -507,6 +508,14 @@ pub enum TokenCountToolTemplate {
     Grok41,
     #[serde(rename = "grok-4.3")]
     Grok43,
+}
+
+/// The chat template a host renders this entry's tools with, when it differs from the model's own.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash, strum::VariantArray)]
+pub enum TokenCountHostToolTemplate {
+    #[serde(rename = "grok-4.3-mantle")]
+    Grok43Mantle,
 }
 
 /// A Gemini `imageConfig.imageSize` tier.
@@ -935,6 +944,8 @@ mod tests {
     #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
+    #[case::host_tool_template("token_count_host_tool_template", json!("grok-4.3-mantle"), true)]
+    #[case::host_tool_template_as_a_model_template("token_count_host_tool_template", json!("grok-4.3"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
         #[case] value: Value,

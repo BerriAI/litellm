@@ -4651,6 +4651,7 @@ def _edit_file_copies(count: int) -> tuple[dict[str, object], ...]:
 
 _MAX_TOKENS_OVER_A_FLAT_HOST_BILL: Final = 4
 _MOST_OVER_A_NORMALIZING_HOST_BILL: Final = 1.03
+_MOST_OFF_A_HOST_RENDERED_BILL: Final = 0.05
 
 
 @pytest.fixture
@@ -4910,6 +4911,39 @@ async def test_azure_responses_estimate_stays_at_or_just_over_the_billed_prompt_
     assert billed_prompt_tokens <= counted <= billed_prompt_tokens * 1.025
 
 
+# usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3 for the input "What is the weather
+# in Paris?" with these tools, on 2026-11-17 for one to three tools and on 2026-12-28 for 10 and 30 copies of _EDIT_FILE.
+# Mantle bills each tool as its name and description over its parameters as indented JSON, so one host-rendered tool
+# framing keeps every tool count from one small tool to 30 nested ones within 5% of its bill
+@pytest.mark.usefixtures("checked_in_cost_map")
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "tools", "billed_prompt_tokens"),
+    [
+        (_MANTLE_GROK_4_3, (_GET_WEATHER,), 114),
+        (_MANTLE_GROK_4_3, _THREE_TOOLS, 256),
+        (_MANTLE_GROK_4_3, (_FILL_FORM,), 424),
+        (_MANTLE_GROK_4_3, _DEPLOYMENT_TOOLS, 789),
+        (_MANTLE_GROK_4_3, _edit_file_copies(10), 3481),
+        (_MANTLE_GROK_4_3, _edit_file_copies(30), 10341),
+        ("bedrock_mantle/us-gov-west-1/xai.grok-4.3", _edit_file_copies(30), 10341),
+    ],
+)
+async def test_mantle_grok_counts_tools_the_way_mantle_renders_them_within_five_percent_of_the_bill(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    tools: tuple[dict[str, object], ...],
+    billed_prompt_tokens: int,
+):
+    router: Final = _single_deployment_router({"model": model, "api_base": "https://unused.invalid"}, {})
+
+    counted: Final = await _count_with_router(monkeypatch, router, tools, responses=False)
+
+    assert (
+        abs(counted - billed_prompt_tokens) <= billed_prompt_tokens * _MOST_OFF_A_HOST_RENDERED_BILL
+    ), f"{model} counted {counted} for a request billed {billed_prompt_tokens}"
+
+
 # usage.input_tokens that POST /v1/responses billed through Perplexity xai/grok-4.3 and Azure AI Foundry
 # grok-4-1-fast-non-reasoning for the input "What is the weather in Paris?" with these tools, on 2026-11-17 for one to
 # three tools and on 2026-12-25 for 10 and 30 copies of _EDIT_FILE. Both hosts render each schema strict-normalized,
@@ -5055,20 +5089,15 @@ async def test_an_azure_responses_count_of_an_unset_strict_matches_strict_false_
     )
 
 
-# usage.input_tokens that POST /v1/messages billed through Bedrock Mantle xai.grok-4.3 on 2026-11-17 for the input "What
-# is the weather in Paris?" with these tools, and through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and
-# moonshotai.kimi-k2.5 on 2026-12-08, the /v1/messages bills adding cache_read_input_tokens and
-# cache_creation_input_tokens. Each host bills more hidden tokens per tool as the schema grows, so one flat tool framing
-# per host lands from 0 to 175 tokens over these bills on Mantle, 26 on Bedrock grok-4.6 and 56 on Bedrock Kimi K2.5
+# usage.input_tokens that POST /v1/messages billed through Bedrock us.xai.grok-4.6, global.xai.grok-4.6 and
+# moonshotai.kimi-k2.5 on 2026-12-08 for the input "What is the weather in Paris?" with these tools, the bills adding
+# cache_read_input_tokens and cache_creation_input_tokens. Each host bills more hidden tokens per tool as the schema
+# grows, so one flat tool framing per host lands from 0 to 26 tokens over these bills on grok-4.6 and 56 on Kimi K2.5
 @pytest.mark.usefixtures("checked_in_cost_map")
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "responses", "tools", "billed_prompt_tokens", "most_over"),
     [
-        (_MANTLE_GROK_4_3, False, (_GET_WEATHER,), 114, 180),
-        (_MANTLE_GROK_4_3, False, _THREE_TOOLS, 256, 180),
-        (_MANTLE_GROK_4_3, False, (_FILL_FORM,), 424, 180),
-        (_MANTLE_GROK_4_3, False, _DEPLOYMENT_TOOLS, 789, 180),
         (_BEDROCK_GROK_4_6, False, (_GET_WEATHER,), 124, 30),
         (_BEDROCK_GROK_4_6, False, _THREE_TOOLS, 246, 30),
         (_BEDROCK_GROK_4_6, False, (_FILL_FORM,), 371, 30),

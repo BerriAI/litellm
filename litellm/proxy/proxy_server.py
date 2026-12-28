@@ -124,6 +124,7 @@ from litellm.litellm_core_utils.prompt_templates.chat_template_tools import (
     ChatTemplateToolSection,
     chat_template_tool_choice_tokens,
     chat_template_tool_section,
+    has_host_tool_template,
     served_by_xai,
 )
 from litellm.litellm_core_utils.routing_common_utils import (
@@ -17549,6 +17550,11 @@ _RESPONSES_HOST_BILLED_TOOL: Final[Mapping[str, Callable[[Mapping[str, object]],
 )
 
 
+def _host_tool_template_model(provider: str | None, model: str) -> str | None:
+    qualified: Final = None if provider is None or model.startswith(f"{provider}/") else f"{provider}/{model}"
+    return qualified if qualified is not None and has_host_tool_template(qualified) else None
+
+
 def _host_billed_tool(
     tool_section: ChatTemplateToolSection | None,
     provider: str | None,
@@ -18194,7 +18200,11 @@ async def _count_request_tokens(
     provider_carries_tools: Final = sends_function_tools(count_tools if counted_chat is None else counted_chat.tools)
     openai_model: Final = deployment_openai_model(deployment_view)
     template_model: Final = openai_model or _deployment_base_model(deployment_view) or model_to_use
-    tool_section: Final = chat_template_tool_section(template_model)
+    tool_template_model: Final = (
+        _host_tool_template_model(_deployment_provider(deployment_view, request.model, responses_request), model_to_use)
+        or template_model
+    )
+    tool_section: Final = chat_template_tool_section(tool_template_model)
     host_tool_choice: Final = None if "tool_choice" in dropped_tools else request.tool_choice
     sent_tool_choice: Final = (
         host_tool_choice
@@ -18250,6 +18260,9 @@ async def _count_request_tokens(
         else list(map(host_billed_tool, count_tools))
     )
     host_renders_tools: Final = host_billed_tool is not None
+    host_template_renders_tools: Final = host_renders_tools or (
+        tool_section is not None and tool_section.rendered_by_host
+    )
     ladder: Final = (
         None
         if provider_counter is None
@@ -18404,7 +18417,7 @@ async def _count_request_tokens(
         else settings.hidden_prompt_tokens(
             carries_tools=sends_function_tools(counted_tools),
             responses_api=native_responses,
-            host_renders_tools=host_renders_tools,
+            host_renders_tools=host_template_renders_tools,
         )
     )
     kimi_k3_messages: Final = counted_messages if settings.tokenizer == "kimi_k3" else None
@@ -18432,7 +18445,7 @@ async def _count_request_tokens(
         )
     estimate: Final = await _local_token_estimate(
         model=openai_model or await _tokenizer_model(model_to_use, _tokenizer_base_model(deployment_view)),
-        template_model=template_model,
+        template_model=tool_template_model,
         prompt=prompt if counted_messages is None else None,
         messages=counted_messages,
         tools=counted_tools,

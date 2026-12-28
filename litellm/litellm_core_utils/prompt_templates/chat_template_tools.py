@@ -30,6 +30,7 @@ class ChatTemplateToolSection:
     xai_tool_choice_tokens: ToolChoiceTokens | None = None
     off_xai_renders_function_call_markup: bool = False
     off_xai_omits_tools_on_tool_choice_none: bool = False
+    rendered_by_host: bool = False
 
 
 def _json_line_tool_schemas(functions: Sequence[Mapping[str, object]]) -> str:
@@ -64,6 +65,31 @@ _GROK_4_3_TOOLS: Final = ChatTemplateToolSection(
 )
 _COST_MAP_TOOL_TEMPLATES: Final = MappingProxyType({"grok-4.1": _GROK_4_1_TOOLS, "grok-4.3": _GROK_4_3_TOOLS})
 
+
+def _labeled_indented_tool_schema(function: Mapping[str, object]) -> str:
+    description: Final = function.get("description")
+    header: Final = f"{function.get('name')}: {description}" if description else f"{function.get('name')}"
+    parameters: Final = json.dumps(function.get("parameters") or {}, ensure_ascii=False, indent=2)
+    return f"{header}\nParameters: {parameters}"
+
+
+def _labeled_indented_tool_schemas(functions: Sequence[Mapping[str, object]]) -> str:
+    return "\n".join(map(_labeled_indented_tool_schema, functions))
+
+
+_HOST_TOOL_TEMPLATES: Final = MappingProxyType(
+    {
+        "grok-4.3-mantle": ChatTemplateToolSection(
+            0,
+            0,
+            _labeled_indented_tool_schemas,
+            renders_strict_only_when_true=True,
+            xai_tool_choice_tokens=_XAI_GROK_TOOL_CHOICE_TOKENS,
+            rendered_by_host=True,
+        )
+    }
+)
+
 _TOOL_SECTIONS: Final = (
     (
         re.compile(r"deepseek-v4(?:[-._]|p)1(?!\d)", re.IGNORECASE),
@@ -90,8 +116,22 @@ def _cost_map_tool_template(entry: object) -> object:
     return None if row is None else row.get("token_count_tool_template")
 
 
+def _cost_map_host_tool_section(entry: object) -> ChatTemplateToolSection | None:
+    row: Final = as_str_mapping(entry)
+    template: Final = None if row is None else row.get("token_count_host_tool_template")
+    return _HOST_TOOL_TEMPLATES.get(template) if isinstance(template, str) else None
+
+
+def has_host_tool_template(model: str) -> bool:
+    cost_map: Final = as_str_mapping(_untyped_cost_map()) or {}
+    return _cost_map_host_tool_section(cost_map.get(model)) is not None
+
+
 def _cost_map_tool_section(model: str) -> ChatTemplateToolSection | None:
     cost_map: Final = as_str_mapping(_untyped_cost_map()) or {}
+    host_section: Final = _cost_map_host_tool_section(cost_map.get(model))
+    if host_section is not None:
+        return host_section
     template: Final = _cost_map_tool_template(cost_map.get(model)) or _cost_map_tool_template(
         cost_map.get(f"xai/{model}")
     )
