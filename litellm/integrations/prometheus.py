@@ -4880,15 +4880,18 @@ class PrometheusLogger(CustomLogger):
         model_id: object,
         api_base: object,
         api_provider: object,
-    ):
-        self._deployment_state_tracker.complete_outage(
+    ) -> int:
+        """Writes 2 on the cooled-down series and returns the report ``set_deployment_cooldown_time`` takes."""
+        return self._deployment_state_tracker.complete_outage(
             DeploymentStateSeries(litellm_model_name, model_id, api_base, api_provider)
         )
 
     def set_deployment_cooldown_time(
-        self, model_id: str | None, cooldown_time: float, *, replaces_earlier: bool = False
+        self, model_id: str | None, cooldown_time: float, *, replaces_earlier: bool = False, report: int | None = None
     ) -> None:
-        self._deployment_state_tracker.cooldown_lasts(model_id, cooldown_time, replaces_earlier=replaces_earlier)
+        self._deployment_state_tracker.cooldown_lasts(
+            model_id, cooldown_time, replaces_earlier=replaces_earlier, report=report
+        )
 
     def increment_deployment_cooled_down(
         self,

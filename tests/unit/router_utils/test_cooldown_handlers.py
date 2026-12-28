@@ -1770,6 +1770,104 @@ async def test_a_cooldown_written_again_while_it_runs_ends_the_deployment_state_
     assert deployment_state_values("dep-1") == [0.0]
 
 
+class LatestWrittenWins:
+    """The router's cooldown store as Redis keeps it: the latest cooldown written is the one that runs."""
+
+    has_redis: Final = True
+
+    def __init__(self, store: object) -> None:
+        self._store = store
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._store, name)
+
+
+class FirstReadAnsweredLate:
+    """Answers the first cooldown read with the store as it stood when asked, once ``answer`` is set."""
+
+    def __init__(self, cooldowns: CooldownCache) -> None:
+        self._read: Final = cooldowns.async_get_active_cooldowns
+        self.answer: Final = asyncio.Event()
+        self._answered_late = False
+
+    async def __call__(
+        self, model_ids: Sequence[str], parent_otel_span: object
+    ) -> list[tuple[str, CooldownCacheValue]]:
+        as_asked: Final = await self._read(model_ids, parent_otel_span)
+        if not self._answered_late:
+            self._answered_late = True
+            await self.answer.wait()
+        return as_asked
+
+
+@pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
+@pytest.mark.asyncio
+async def test_a_redis_cooldown_read_answered_after_a_later_cooldown_was_reported_keeps_the_later_end(
+    monkeypatch: pytest.MonkeyPatch, deployment_state_values: Callable[[str], list[float]]
+) -> None:
+    clock: Final = ManualClock()
+    monkeypatch.setattr(deployment_state_series, "monotonic_seconds", clock)
+    prometheus_logger: Final = PrometheusLogger()
+    monkeypatch.setattr(litellm, "callbacks", [prometheus_logger])
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": "prod-chat",
+                "litellm_params": {"model": "openai/gpt-5.4-mini", "api_key": "fake"},
+                "model_info": {"id": "dep-1"},
+            }
+        ]
+    )
+    started: Final = time.time()
+    monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
+    cooldowns: Final = RoutingContext(router).health().cooldowns
+    monkeypatch.setattr(cooldowns, "cooldown_store", LatestWrittenWins(cooldowns.cooldown_store))
+    first_read: Final = FirstReadAnsweredLate(cooldowns)
+    monkeypatch.setattr(cooldowns, "async_get_active_cooldowns", first_read)
+
+    def write_router_cooldown(cooldown_time: float) -> None:
+        cooldowns.cooldown_store.put(
+            "dep-1",
+            CooldownCacheValue(
+                exception_received="429",
+                status_code="429",
+                timestamp=started + clock.now,
+                cooldown_time=cooldown_time,
+            ),
+            cooldown_time,
+        )
+
+    write_router_cooldown(5.0)
+    earlier: Final = asyncio.create_task(
+        router_cooldown_event_callback(
+            ctx=RoutingContext(router), deployment_id="dep-1", exception_status=429, cooldown_time=5.0
+        )
+    )
+    await asyncio.sleep(0)
+    clock.now = 2.0
+    write_router_cooldown(60.0)
+    await router_cooldown_event_callback(
+        ctx=RoutingContext(router), deployment_id="dep-1", exception_status=429, cooldown_time=60.0
+    )
+    first_read.answer.set()
+    await earlier
+    group_line: Final = {
+        "litellm_model_name": "prod-chat",
+        "model_id": "dep-1",
+        "api_base": "",
+        "api_provider": "openai",
+    }
+
+    clock.now = 5.0
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **group_line)
+    at_the_earlier_end: Final = deployment_state_values("dep-1")
+    clock.now = 62.0
+    succeed_with_a_provider_call_sent_now(prometheus_logger, **group_line)
+
+    assert at_the_earlier_end == [2.0]
+    assert deployment_state_values("dep-1") == [0.0]
+
+
 @pytest.mark.parametrize(
     ("reports", "routed_at", "group_line"),
     [

@@ -364,6 +364,33 @@ def test_a_cooldown_whose_length_replaces_the_earlier_ones_ends_at_the_latest_le
     assert gauge == {chat: HEALTHY, group_series("dep-1"): HEALTHY}
 
 
+@pytest.mark.parametrize(
+    ("replaces_earlier", "known_end"),
+    [
+        pytest.param(True, 62.0, id="latest_written_wins_keeps_the_later_report"),
+        pytest.param(False, 5.0, id="first_deadline_wins_keeps_the_earlier_end"),
+    ],
+)
+def test_a_length_given_for_an_earlier_report_after_a_later_one(replaces_earlier: bool, known_end: float) -> None:
+    tracker, gauge, clock = tracker_on_a_clock()
+    chat: Final = request_series("dep-1")
+    earlier: Final = tracker.complete_outage(group_series("dep-1"))
+    clock.now = 2.0
+    later: Final = tracker.complete_outage(group_series("dep-1"))
+    tracker.cooldown_lasts("dep-1", 60.0, replaces_earlier=replaces_earlier, report=later)
+    tracker.cooldown_lasts("dep-1", 3.0, replaces_earlier=replaces_earlier, report=earlier)
+    clock.now = known_end - 0.1
+
+    tracker.healthy(chat, sent_at=clock.now)
+
+    assert gauge == {chat: HEALTHY, group_series("dep-1"): COMPLETE_OUTAGE}
+
+    clock.now = known_end
+    tracker.healthy(chat, sent_at=clock.now)
+
+    assert gauge == {chat: HEALTHY, group_series("dep-1"): HEALTHY}
+
+
 def test_a_cooldown_length_for_a_deployment_that_is_not_cooling_down_changes_nothing() -> None:
     tracker, gauge, clock = tracker_on_a_clock()
     chat: Final = request_series("dep-1")

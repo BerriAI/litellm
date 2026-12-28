@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import itertools
 import math
 import time
 from collections.abc import Callable, Hashable
@@ -34,6 +35,7 @@ class CoolingDeployment:
     lines: frozenset[Hashable]
     ends: tuple[float, ...]
     reported_at: float
+    report: int
 
     def running(self, now: float) -> bool:
         """Whether the cooldown has a known end that ``now`` has not reached."""
@@ -68,16 +70,18 @@ class DeploymentStateSeriesTracker:
     """
     A cooldown writes 2 on the series it is reported on, the deployment's model group line, and the deployment holds
     that line there until it recovers: its first success after the cooldown's known end whose provider call started
-    after the latest report of every deployment holding the line, which writes 0 on it. A success with no provider
-    call, as a cache hit, or sent before a report does not recover it. A cooldown with no known length ends at once. A
+    after the latest report of every deployment holding the line, which writes 0 on it. A success with no provider call,
+    as a cache hit, or sent before a report does not recover it. A cooldown with no known length ends at once. A
     deployment cooled down again under another line, as after its model group or api_base changed, holds both. A
-    cooldown reported again ends no later than the earlier ones still running, as the router's in-memory cooldown
-    keeps its first deadline, unless its length replaces the earlier ones, as the latest cooldown written to Redis
-    does. Requests write their own series, 0 on a success and 1 on a failure. A request whose series is a held line
-    writes nothing on it while a holder is inside its known cooldown, and after that writes as with no cooldown, a
-    success clearing the line whenever it was sent. Series are told apart by ``exported_line``, the line the metric
-    exports each one on: under a label filter several deployments can hold one line, and a recovered deployment keeps
-    holding it while another holder is inside its known cooldown.
+    cooldown reported again ends no later than the earlier ones still running, as the router's in-memory cooldown keeps
+    its first deadline, unless its length replaces the earlier ones, as the latest cooldown written to Redis does. Such a
+    length counts only while no later cooldown of the deployment has been reported, as Redis can answer for the earlier
+    cooldown after the later one was written. Requests write their own series, 0 on a
+    success and 1 on a failure. A request whose series is a held line writes nothing on it while a holder is inside its
+    known cooldown, and after that writes as with no cooldown, a success clearing the line whenever it was sent. Series
+    are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
+    deployments can hold one line, and a recovered deployment keeps holding it while another holder is inside its known
+    cooldown.
     """
 
     def __init__(
@@ -94,6 +98,7 @@ class DeploymentStateSeriesTracker:
         self._line: Final = exported_line
         self._cooling: dict[object, CoolingDeployment] = {}  # mutable-ok: emptied as each held line is cleared
         self._held: dict[Hashable, HeldLine] = {}  # mutable-ok: emptied as each held line is cleared
+        self._reports: Final = itertools.count(1)
         self._lock: AbstractContextManager[object] = Lock() if lock is None else lock
 
     def healthy(self, series: DeploymentStateSeries, sent_at: float | None = None) -> None:
@@ -107,7 +112,8 @@ class DeploymentStateSeriesTracker:
         with self._lock:
             self._write_request(DeploymentState.PARTIAL_OUTAGE, series)
 
-    def complete_outage(self, derived_from_config: DeploymentStateSeries) -> None:
+    def complete_outage(self, derived_from_config: DeploymentStateSeries) -> int:
+        """Reports a cooldown on the series and returns the report, which ``cooldown_lasts`` takes."""
         with self._lock:
             model_id: Final = derived_from_config.model_id
             line: Final = self._line(derived_from_config)
@@ -117,19 +123,26 @@ class DeploymentStateSeriesTracker:
                 lines=(frozenset[Hashable]() if earlier is None else earlier.lines) | {line},
                 ends=() if earlier is None else tuple(end for end in earlier.ends if end > now),
                 reported_at=self._wall_clock(),
+                report=next(self._reports),
             )
             held: Final = self._held.get(line)
             self._held[line] = HeldLine(
                 series=derived_from_config, holders=(frozenset[object]() if held is None else held.holders) | {model_id}
             )
             self._write_series(DeploymentState.COMPLETE_OUTAGE, derived_from_config)
+            return self._cooling[model_id].report
 
-    def cooldown_lasts(self, model_id: object, seconds: float, *, replaces_earlier: bool = False) -> None:
+    def cooldown_lasts(
+        self, model_id: object, seconds: float, *, replaces_earlier: bool = False, report: int | None = None
+    ) -> None:
+        """Gives the deployment's cooldown a length. A length that replaces the earlier ones changes nothing when
+        ``report`` names a cooldown reported before the deployment's latest."""
         with self._lock:
             cooling: Final = self._cooling.get(model_id)
-            if cooling is not None:
-                end: Final = self._clock() + seconds
-                self._cooling[model_id] = replace(cooling, ends=(end,) if replaces_earlier else (*cooling.ends, end))
+            if cooling is None or (replaces_earlier and report not in (None, cooling.report)):
+                return
+            end: Final = self._clock() + seconds
+            self._cooling[model_id] = replace(cooling, ends=(end,) if replaces_earlier else (*cooling.ends, end))
 
     def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
         return not cooling.running(self._clock()) and cooling.sent_after_report(sent_at)
