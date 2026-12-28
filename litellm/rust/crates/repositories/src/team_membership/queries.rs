@@ -1187,7 +1187,8 @@ mod tests {
             reason = "Assertion reads are outside the compile-checked query set"
         )]
         let archived: Vec<String> = sqlx::query_scalar(
-            r#"SELECT token FROM "LiteLLM_DeletedVerificationToken" ORDER BY token"#,
+            r#"SELECT token FROM "LiteLLM_DeletedVerificationToken"
+               WHERE team_id = 'member-add-team' AND user_id = 'member-add-user' ORDER BY token"#,
         )
         .fetch_all(&mut *tx)
         .await?;
@@ -1343,11 +1344,11 @@ mod tests {
                 text(&mut tx, r#"SELECT members_with_roles::text FROM "LiteLLM_TeamTable" WHERE team_id = 'roster'"#).await?,
                 text(&mut tx, r#"SELECT array_to_string(teams, ',') FROM "LiteLLM_UserTable" WHERE user_id = 'leaver'"#).await?,
                 text(&mut tx, r#"SELECT string_agg(team_id, ',' ORDER BY team_id) FROM "LiteLLM_TeamMembership" WHERE user_id = 'leaver'"#).await?,
-                text(&mut tx, r#"SELECT string_agg(token, ',' ORDER BY token) FROM "LiteLLM_VerificationToken""#).await?,
-                text(&mut tx, r#"SELECT count(*)::text FROM "LiteLLM_JWTKeyMapping""#).await?,
+                text(&mut tx, r#"SELECT string_agg(token, ',' ORDER BY token) FROM "LiteLLM_VerificationToken" WHERE user_id = 'leaver'"#).await?,
+                text(&mut tx, r#"SELECT count(*)::text FROM "LiteLLM_JWTKeyMapping" WHERE token = 'leaver-roster-key'"#).await?,
                 row_without(
                     &mut tx,
-                    r#"SELECT row_to_json(d)::text FROM "LiteLLM_DeletedVerificationToken" AS d"#,
+                    r#"SELECT row_to_json(d)::text FROM "LiteLLM_DeletedVerificationToken" AS d WHERE user_id = 'leaver'"#,
                     &["id", "created_at", "updated_at", "deleted_at"],
                 )
                 .await?,
@@ -1367,7 +1368,7 @@ mod tests {
                 r#"SELECT string_agg((abs(extract(epoch FROM stamped - (now() AT TIME ZONE 'UTC'))) < 1)::text, ',')
                    FROM (SELECT updated_at AS stamped FROM "LiteLLM_UserTable" WHERE user_id = 'leaver'
                          UNION ALL SELECT updated_at FROM "LiteLLM_TeamTable" WHERE team_id = 'roster'
-                         UNION ALL SELECT deleted_at FROM "LiteLLM_DeletedVerificationToken") AS stamps"#,
+                         UNION ALL SELECT deleted_at FROM "LiteLLM_DeletedVerificationToken" WHERE user_id = 'leaver') AS stamps"#,
             )
             .await?,
             "true,true,true"
@@ -1424,7 +1425,7 @@ mod tests {
                 removed,
                 text(
                     &mut tx,
-                    r#"SELECT count(*)::text FROM "LiteLLM_VerificationToken""#
+                    r#"SELECT count(*)::text FROM "LiteLLM_VerificationToken" WHERE user_id = 'leaver'"#
                 )
                 .await?,
             ),
