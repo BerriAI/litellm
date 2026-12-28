@@ -7,7 +7,7 @@ import { useZodForm } from "@/lib/forms/useZodForm";
 import { backgroundFetchClient } from "@/lib/http/api";
 import type { components } from "@/lib/http/schema";
 import { toast } from "@/lib/toast";
-import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { noop, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
@@ -59,10 +59,10 @@ export function LensExclusions({ adminId }: { adminId: string }) {
     },
     onError: (error) => toast.fromError(error),
   });
-  const submit = form.handleSubmit((values) => {
+  const submit = form.handleSubmit(async (values) => {
     if (save.isPending) return;
     setAddedUserId(null);
-    save.mutate(toExclusion(values));
+    await save.mutateAsync(toExclusion(values)).catch(noop);
   });
   const excludedIds = exclusions.data?.pages.flatMap((page) => page.user_ids) ?? [];
 
@@ -90,7 +90,7 @@ export function LensExclusions({ adminId }: { adminId: string }) {
               )}
             />
           </div>
-          <Button type="submit" disabled={!userId.trim() || save.isPending}>
+          <Button type="submit" disabled={!userId.trim() || form.formState.isSubmitting || save.isPending}>
             {t("lensPrivacy.addExclusion")}
           </Button>
         </form>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useMutation } from "@tanstack/react-query";
+import { noop, useMutation } from "@tanstack/react-query";
 import { Settings2 } from "lucide-react";
 import { useState } from "react";
 import { Controller, useWatch } from "react-hook-form";
@@ -115,9 +115,9 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
     },
   });
   const canSave = toChangedDomains({ links, images, data }, policy, managed) !== null;
-  const submit = form.handleSubmit((values) => {
+  const submit = form.handleSubmit(async (values) => {
     const changes = toChangedDomains(values, policy, managed);
-    if (changes) save.mutate(changes);
+    if (changes) await save.mutateAsync(changes).catch(noop);
   });
   return (
     <Dialog
@@ -150,7 +150,7 @@ function SettingsDialog({ policy, managed, onSaved, close }: Props & { close: ()
           <Button variant="outline" disabled={save.isPending} onClick={close}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button disabled={!canSave || save.isPending} onClick={() => void submit()}>
+          <Button disabled={!canSave || form.formState.isSubmitting || save.isPending} onClick={() => void submit()}>
             {t("artifacts.settings.save")}
           </Button>
         </DialogFooter>

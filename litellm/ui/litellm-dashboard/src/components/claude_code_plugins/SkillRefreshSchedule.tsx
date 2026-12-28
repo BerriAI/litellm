@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { noop, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import { apiClient } from "@/components/networking";
@@ -41,9 +41,9 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
     },
     onError: () => toast.error(t("skills.autoRefresh.toasts.failed")),
   });
-  const submit = form.handleSubmit((values) => {
+  const submit = form.handleSubmit(async (values) => {
     const interval = parseRefreshHours(toDisplayedHours(values.typedHours, schedule.data));
-    if (interval !== null) save.mutate(interval);
+    if (interval !== null) await save.mutateAsync(interval).catch(noop);
   });
   const current = schedule.data;
   const when = (value: string | null | undefined) =>
@@ -109,7 +109,10 @@ export function SkillRefreshSchedule({ accessToken }: { accessToken: string }) {
               )}
             />
           </div>
-          <Button disabled={parsedHours === null || save.isPending} onClick={() => void submit()}>
+          <Button
+            disabled={parsedHours === null || form.formState.isSubmitting || save.isPending}
+            onClick={() => void submit()}
+          >
             {t("skills.autoRefresh.schedule")}
           </Button>
           {current?.scheduled && (

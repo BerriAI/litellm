@@ -1,6 +1,6 @@
 "use client";
 
-import { useQuery } from "@tanstack/react-query";
+import { noop, useQuery } from "@tanstack/react-query";
 import React, { useMemo, useState } from "react";
 import { Controller, useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
@@ -33,7 +33,7 @@ interface ArtifactShareDialogProps {
   allowSharingWithEveryone: boolean;
   isSaving: boolean;
   onClose: () => void;
-  onSave: (visibility: ArtifactVisibility, shareWith: string[]) => void;
+  onSave: (visibility: ArtifactVisibility, shareWith: string[]) => Promise<unknown>;
 }
 
 const INVITABLE_USERS_KEY = "artifactInvitableUsers" as const;
@@ -85,7 +85,9 @@ export function ArtifactShareDialog({
   }, [users.data, recipients, invitesOpen, artifact]);
   const options = useMemo(() => Array.from(known.values(), toOption), [known]);
   const searchError = users.isError ? users.error.message : undefined;
-  const submit = form.handleSubmit((values) => onSave(values.visibility, toRecipientIds(values.recipients)));
+  const submit = form.handleSubmit((values) =>
+    onSave(values.visibility, toRecipientIds(values.recipients)).catch(noop),
+  );
 
   return (
     <Dialog
@@ -161,7 +163,7 @@ export function ArtifactShareDialog({
           <Button variant="outline" onClick={onClose} disabled={isSaving}>
             {t("artifacts.shareDialog.cancel")}
           </Button>
-          <Button onClick={() => void submit()} disabled={isSaving}>
+          <Button onClick={() => void submit()} disabled={form.formState.isSubmitting || isSaving}>
             {t("artifacts.shareDialog.save")}
           </Button>
         </DialogFooter>
