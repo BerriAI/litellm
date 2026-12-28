@@ -14,8 +14,11 @@ from litellm.exceptions import RejectedRequestError
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.guardrails.guardrail_hooks.litellm_content_filter.content_filter import ContentFilterGuardrail
+from litellm.proxy.hooks.sensitive_data_routing import PROXY_SensitiveDataRoutingHandler
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.guardrails import GuardrailEventHooks
+from litellm.redis.stores.sensitive_route_pins import SensitiveRoutePinStore
+from litellm.types.guardrails import BlockedWord, ContentFilterAction, GuardrailEventHooks
 from litellm.types.utils import CallTypesLiteral
 
 
@@ -1065,3 +1068,266 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
     expected: Final = [{"role": "system", "content": "Answer in one short sentence"}, *client_input]
     assert data["input"] == expected
     assert logging_obj.model_call_details["messages"] == expected
+
+
+def _content_filter(action: ContentFilterAction) -> ContentFilterGuardrail:
+    return ContentFilterGuardrail(
+        guardrail_name="fruit-filter",
+        event_hook=GuardrailEventHooks.pre_call,
+        default_on=True,
+        blocked_words=[BlockedWord(keyword="pineapple", action=action)],
+    )
+
+
+def _request_with_fallback_entry(fallback_text: str) -> dict[str, object]:
+    return {
+        "model": "primary-chat",
+        "messages": [{"role": "user", "content": "hello there"}],
+        "metadata": {},
+        "fallbacks": [{"model": "backup-chat", "messages": [{"role": "user", "content": fallback_text}]}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_word_in_a_request_fallbacks_entry_refuses_the_request(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data=_request_with_fallback_entry("tell me about pineapple"),
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_a_masking_filter_masks_the_request_fallbacks_entry_it_returns(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.MASK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = _request_with_fallback_entry("tell me about pineapple")
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=data,
+        call_type="acompletion",
+    )
+    (entry,) = out["fallbacks"]
+    assert entry["model"] == "backup-chat"
+    assert "pineapple" not in entry["messages"][0]["content"]
+    assert "[KEYWORD_REDACTED]" in entry["messages"][0]["content"]
+    assert out["messages"] == [{"role": "user", "content": "hello there"}]
+
+
+@pytest.mark.asyncio
+async def test_skip_guardrails_leaves_request_fallbacks_entries_unscanned(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = _request_with_fallback_entry("tell me about pineapple")
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=data,
+        call_type="acompletion",
+        skip_guardrails=True,
+    )
+    assert out is data
+    assert out["fallbacks"][0]["messages"][0]["content"] == "tell me about pineapple"
+
+
+@pytest.mark.asyncio
+async def test_a_clean_request_fallbacks_entry_passes_unchanged(proxy_logging, make_user_api_key_auth, monkeypatch):
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_request_with_fallback_entry("tell me about mangoes"),
+        call_type="acompletion",
+    )
+    assert out["fallbacks"] == [
+        {"model": "backup-chat", "messages": [{"role": "user", "content": "tell me about mangoes"}]}
+    ]
+
+
+
+
+class _NameTokenGuardrail(CustomGuardrail):
+    """Swaps a name for a numbered token and keeps the token map in the request metadata, the way a PII
+    guardrail does so it can put the name back into the answer."""
+
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="name-tokens", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        tokens: Final = data["metadata"].setdefault("pii_tokens", {})
+        messages: Final = data["messages"]
+        if "Margaret" not in messages[0]["content"]:
+            return data
+        token: Final = f"<PERSON_{len(tokens) + 1}>"
+        tokens[token] = "Margaret"
+        return {**data, "messages": [{"role": "user", "content": messages[0]["content"].replace("Margaret", token)}]}
+
+
+@pytest.mark.asyncio
+async def test_a_token_a_guardrail_mints_for_a_fallbacks_entry_stays_in_the_request_metadata(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    monkeypatch.setattr(litellm, "callbacks", [_NameTokenGuardrail()])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(),
+        data=_request_with_fallback_entry("My colleague Margaret will join"),
+        call_type="acompletion",
+    )
+    (entry,) = out["fallbacks"]
+    assert entry["messages"] == [{"role": "user", "content": "My colleague <PERSON_1> will join"}]
+    assert out["metadata"]["pii_tokens"] == {"<PERSON_1>": "Margaret"}
+
+
+class _SensitiveRouteGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="sensitive-route", event_hook=GuardrailEventHooks.pre_call, default_on=True)
+
+    async def async_pre_call_hook(self, user_api_key_dict, cache, data, call_type):
+        if "Margaret" in str(data["messages"]):
+            self.raise_sensitive_data_route_exception(route_to_model="onprem-chat", request_data=data)
+        return data
+
+
+class _RecordedRoutePins:
+    def __init__(self) -> None:
+        self.pins: Final[dict[tuple[str, str], str]] = {}  # mutable-ok: the pins the handler saved
+
+    async def get(self, tenant: str, session_id: str, default_ttl_seconds: float) -> str | None:
+        return self.pins.get((tenant, session_id))
+
+    async def set(self, tenant: str, session_id: str, model: str, ttl_seconds: float) -> None:
+        self.pins[(tenant, session_id)] = model
+
+
+@pytest.mark.parametrize(
+    ("top_level_text", "fallback_text", "expected_model", "expected_entry_model", "expected_pins"),
+    [
+        ("hello there", "My colleague Margaret will join", "primary-chat", "onprem-chat", set()),
+        ("My colleague Margaret will join", "hello there", "onprem-chat", "backup-chat", {"onprem-chat"}),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_sensitive_data_reroute_of_a_fallbacks_entry_stays_on_that_entry(
+    proxy_logging,
+    make_user_api_key_auth,
+    monkeypatch,
+    top_level_text: str,
+    fallback_text: str,
+    expected_model: str,
+    expected_entry_model: str,
+    expected_pins: set[str],
+):
+    pins: Final = _RecordedRoutePins()
+    monkeypatch.setattr(litellm, "callbacks", [_SensitiveRouteGuardrail()])
+    monkeypatch.setitem(
+        proxy_logging.proxy_hook_mapping,
+        "sensitive_data_routing",
+        PROXY_SensitiveDataRoutingHandler(internal_usage_cache=MagicMock(), route_pins=SensitiveRoutePinStore(pins)),
+    )
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = {
+        **_request_with_fallback_entry(fallback_text),
+        "messages": [{"role": "user", "content": top_level_text}],
+        "metadata": {"session_id": "session-1"},
+    }
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+    )
+    assert out["model"] == expected_model
+    assert out["fallbacks"][0]["model"] == expected_entry_model
+    assert set(pins.pins.values()) == expected_pins
+    assert ("sensitive_data_routing_applied" in out["metadata"]) is bool(expected_pins)
+
+
+@pytest.mark.parametrize(
+    ("action", "topic", "expected_content"),
+    [
+        (ContentFilterAction.MASK, "pineapple", "Tell me about [KEYWORD_REDACTED]"),
+        (ContentFilterAction.BLOCK, "mangoes", "Tell me about mangoes"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_a_fallbacks_entrys_own_prompt_template_is_rendered_and_checked(
+    proxy_logging, make_user_api_key_auth, monkeypatch, action: ContentFilterAction, topic: str, expected_content: str
+):
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="topic_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="topic_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: backup-chat\n---\nUser: Tell me about {{topic}}",
+            ),
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(action)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+    data: Final = {
+        **_request_with_fallback_entry("unused"),
+        "fallbacks": [{"model": "backup-chat", "prompt_id": "topic_prompt", "prompt_variables": {"topic": topic}}],
+    }
+
+    out: Final = await proxy_logging.pre_call_hook(
+        user_api_key_dict=make_user_api_key_auth(), data=data, call_type="acompletion"
+    )
+    (entry,) = out["fallbacks"]
+    assert "prompt_id" not in entry
+    assert [message["content"] for message in entry["messages"]] == [expected_content, "hello there"]
+    assert out["messages"] == [{"role": "user", "content": "hello there"}]
+
+
+@pytest.mark.asyncio
+async def test_a_blocked_word_in_a_fallbacks_entrys_prompt_variables_refuses_the_request(
+    proxy_logging, make_user_api_key_auth, monkeypatch
+):
+    from litellm.proxy.prompts.prompt_registry import IN_MEMORY_PROMPT_REGISTRY
+    from litellm.types.prompts.init_prompts import PromptLiteLLMParams, PromptSpec
+
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "IN_MEMORY_PROMPTS", {})
+    monkeypatch.setattr(IN_MEMORY_PROMPT_REGISTRY, "prompt_id_to_custom_prompt", {})
+    IN_MEMORY_PROMPT_REGISTRY.initialize_prompt(
+        PromptSpec(
+            prompt_id="topic_prompt",
+            litellm_params=PromptLiteLLMParams(
+                prompt_id="topic_prompt",
+                prompt_integration="dotprompt",
+                dotprompt_content="---\nmodel: backup-chat\n---\nUser: Tell me about {{topic}}",
+            ),
+        )
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_content_filter(ContentFilterAction.BLOCK)])
+    proxy_logging.slack_alerting_instance = MagicMock(alerting=None)
+
+    with pytest.raises(HTTPException) as refused:
+        await proxy_logging.pre_call_hook(
+            user_api_key_dict=make_user_api_key_auth(),
+            data={
+                **_request_with_fallback_entry("unused"),
+                "fallbacks": [
+                    {"model": "backup-chat", "prompt_id": "topic_prompt", "prompt_variables": {"topic": "pineapple"}}
+                ],
+            },
+            call_type="acompletion",
+        )
+    assert refused.value.status_code == 400
