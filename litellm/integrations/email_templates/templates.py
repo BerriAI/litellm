@@ -63,7 +63,7 @@ USER_INVITED_EMAIL_TEMPLATE: Final = """
                     The LiteLLM team <br />
 """
 
-SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
@@ -85,6 +85,9 @@ SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     {email_footer}
 """
+
+# litellm-enterprise 0.1.95 imports the original templates without passing key_identity.
+SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
 
 TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
@@ -109,7 +112,7 @@ TEAM_SOFT_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     {email_footer}
 """
 
-MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
+KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
                     <p> Hi {recipient_email}, <br/>
@@ -132,6 +135,8 @@ MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     {email_footer}
 """
 
+MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = KEY_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{key_identity}", "")
+
 GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />
 
@@ -153,6 +158,15 @@ GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
 
                     {email_footer}
 """
+
+# The published sender imports the team template and supplies only team_alias.
+TEAM_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = (
+    GROUP_MAX_BUDGET_ALERT_EMAIL_TEMPLATE.replace("{group_title}", "Team")
+    .replace("{group}", "team")
+    .replace("{alias}", "{team_alias}")
+    .replace("{period}", "")
+    .replace("{spend_label}", "Current Spend")
+)
 
 TEAM_MEMBER_MAX_BUDGET_ALERT_EMAIL_TEMPLATE: Final = """
                     <img src="{email_logo_url}" alt="LiteLLM Logo" width="150" height="50" />

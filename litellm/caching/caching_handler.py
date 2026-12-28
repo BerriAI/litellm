@@ -127,7 +127,7 @@ class CachingHandlerResponse(LiteLLMBaseModel):
     embedding_uncached_extra_body: SkipValidation[object] = None
 
 
-in_memory_cache_obj: Final = InMemoryCache()
+in_memory_cache_obj: Final = InMemoryCache.for_responses()
 _CACHE_READS: Final = TypeAdapter(tuple[object, ...])
 
 
@@ -309,7 +309,8 @@ def _caching_requested(kwargs: Mapping[str, object]) -> bool:
 
 
 def _cache_reads_disabled(kwargs: Mapping[str, object]) -> bool:
-    cache_controls: Final = require_attributes(kwargs.get("cache", {}), _CacheControls, "get")
+    requested: Final = kwargs.get("cache")
+    cache_controls: Final = require_attributes({} if requested is None else requested, _CacheControls, "get")
     return cache_controls.get("no-cache", False) is True
 
 
@@ -765,28 +766,10 @@ class LLMCachingHandler:
                     if per_input_entry and expanded_entry is None:
                         verbose_logger.debug("LiteLLM Cache: unusable per-input embedding entry, treating it as a miss")
                         return CachingHandlerResponse(cached_result=None)
-                    converted_result: Final = self._convert_cached_result_to_model_response(
-                        cached_result=_without_stored_entry_fields(cached_result)
-                        if expanded_entry is None
-                        else expanded_entry,
-                        call_type=call_type,
-                        kwargs=kwargs,
-                        logging_obj=logging_obj,
-                        model=model,
-                        custom_llm_provider=kwargs.get("custom_llm_provider", None),
-                        args=args,
-                        stored_model_prefix=_stored_model_prefix(cached_result),
+                    stored_response: Final = (
+                        _without_stored_entry_fields(cached_result) if expanded_entry is None else expanded_entry
                     )
-
-                    # LOG SUCCESS
-                    cache_hit: Final = True
-                    end_time: Final = datetime.datetime.now()
-                    (
-                        model,
-                        custom_llm_provider,
-                        dynamic_api_key,
-                        api_base,
-                    ) = litellm.get_llm_provider(
+                    provider_model, custom_llm_provider, _, _ = litellm.get_llm_provider(
                         model=model or "",
                         custom_llm_provider=kwargs.get("custom_llm_provider", None),
                         api_base=kwargs.get("api_base", None),
@@ -794,13 +777,36 @@ class LLMCachingHandler:
                     )
                     self._update_litellm_logging_obj_environment(
                         logging_obj=logging_obj,
-                        model=f"{custom_llm_provider}/{model}",
+                        model=f"{custom_llm_provider}/{provider_model}",
                         kwargs=kwargs,
-                        cached_result=converted_result,
+                        cached_result=stored_response,
+                        original_response="",
                         is_async=False,
                         custom_llm_provider=custom_llm_provider,
                         entry_prompt_follows_key=_entry_prompt_follows_key(cached_result),
                     )
+                    try:
+                        converted_result: Final = self._convert_cached_result_to_model_response(
+                            cached_result=stored_response,
+                            call_type=call_type,
+                            kwargs=kwargs,
+                            logging_obj=logging_obj,
+                            model=model,
+                            custom_llm_provider=kwargs.get("custom_llm_provider", None),
+                            args=args,
+                            stored_model_prefix=_stored_model_prefix(cached_result),
+                        )
+                    except Exception:
+                        logging_obj.model_call_details["original_response"] = str(  # rebind-ok: failure callbacks
+                            stored_response
+                        )
+                        raise
+                    logging_obj.model_call_details["original_response"] = str(  # rebind-ok: callbacks read it later
+                        converted_result
+                    )
+
+                    cache_hit: Final = True
+                    end_time: Final = datetime.datetime.now()
 
                     if not is_internal_call.get() and not _should_defer_streaming_cache_hit_callbacks(
                         cached_result=converted_result
@@ -1728,6 +1734,7 @@ class LLMCachingHandler:
         custom_llm_provider: str | None = None,
         cache_duration_ms: float | None = None,
         entry_prompt_follows_key: bool = False,
+        original_response: str | None = None,
     ):
         """
         Helper function to update the LiteLLMLoggingObj environment variables.
@@ -1777,7 +1784,7 @@ class LLMCachingHandler:
             litellm_params=litellm_params,
             input=(request_kwargs.get("messages", "") if not is_embedding else request_kwargs.get("input", "")),
             api_key=request_kwargs.get("api_key", None),
-            original_response=str(cached_result),
+            original_response=str(cached_result) if original_response is None else original_response,
             additional_args=None,
             stream=request_kwargs.get("stream", False),
             custom_llm_provider=custom_llm_provider,

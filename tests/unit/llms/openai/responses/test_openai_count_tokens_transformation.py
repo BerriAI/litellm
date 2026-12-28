@@ -10,6 +10,7 @@ from litellm.llms.openai.responses.count_tokens.transformation import (
     OpenAICountTokensConfig,
     native_count_request,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import gemini_web_search_calls
 from tests.unit.litellm_core_utils.attribute_forwarder import AttributeForwarder
 
 
@@ -888,6 +889,23 @@ def test_a_gemini_function_call_is_counted_without_its_thought_signature() -> No
         {**call_fields, "id": "fc_call_7", "call_id": "call_7"},
         {"type": "function_call_output", "call_id": "call_7", "output": "18C"},
     ]
+
+
+def test_resent_gemini_web_searches_are_left_out_of_the_counted_input() -> None:
+    question: Final = {"role": "user", "content": "Find a fruit tree"}
+    openai_search: Final = {
+        "id": "ws_08d3a89dbb92277a006abf04f4266087d0b4eedacd7848f306",
+        "type": "web_search_call",
+        "status": "completed",
+        "action": {"type": "search", "query": "fig tree"},
+    }
+    gemini_searches: Final = [search.model_dump() for search in gemini_web_search_calls("resp_1", ["persimmon"])]
+    request: Final = {"model": "gpt-5.6", "input": [question, *gemini_searches, openai_search]}
+    policy: Final = DropPolicy(drop_params=False, additional_drop_params=frozenset())
+
+    body: Final = native_count_request(request, "gpt-5.6", policy)
+
+    assert body["input"] == [question, openai_search]
 
 
 def test_a_text_input_is_counted_as_sent() -> None:

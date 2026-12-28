@@ -10,9 +10,10 @@ const TOP_USER_ROW_GRID = "grid w-full grid-cols-[minmax(0,1fr)_5.5rem_4.5rem] i
 
 interface TopUsersViewProps {
   fetchUserPage: FetchUserPage;
+  compact?: boolean;
 }
 
-const TopUsersView: React.FC<TopUsersViewProps> = ({ fetchUserPage }) => {
+const TopUsersView: React.FC<TopUsersViewProps> = ({ fetchUserPage, compact = false }) => {
   const { t } = useTranslation();
   const [state, setState] = useState<{
     scope: FetchUserPage;
@@ -69,23 +70,23 @@ const TopUsersView: React.FC<TopUsersViewProps> = ({ fetchUserPage }) => {
     return <p className="px-1 py-6 text-center text-sm text-muted-foreground">{t("usage.topUsers.empty")}</p>;
   }
   const maxSpend = Math.max(0, ...current.rows.map((row) => row.spend));
+  const rowGrid = compact ? "grid w-full grid-cols-[minmax(0,1fr)_auto] items-center gap-3" : TOP_USER_ROW_GRID;
   return (
     <ul>
-      <li
-        aria-hidden="true"
-        className={`${TOP_USER_ROW_GRID} border-b pb-1.5 text-xs font-medium text-muted-foreground`}
-      >
+      <li aria-hidden="true" className={`${rowGrid} border-b pb-1.5 text-xs font-medium text-muted-foreground`}>
         <span>{t("usage.topUsers.columns.user")}</span>
         <span className="text-right">{t("usage.topUsers.columns.spend")}</span>
-        <span className="text-right">{t("usage.topUsers.columns.requests")}</span>
+        {!compact && <span className="text-right">{t("usage.topUsers.columns.requests")}</span>}
       </li>
       {current.rows.map((row) => {
         const secondary = userSecondaryLabel(row);
         const share = maxSpend > 0 ? (row.spend / maxSpend) * 100 : 0;
         return (
-          <li key={userRowKey(row)} className={`${TOP_USER_ROW_GRID} border-b py-2.5 last:border-b-0`}>
+          <li key={userRowKey(row)} className={`${rowGrid} border-b py-2.5 last:border-b-0`}>
             <div className="min-w-0">
-              <div className="truncate text-sm text-foreground">{userPrimaryLabel(row)}</div>
+              <div className="truncate text-sm text-foreground" title={userPrimaryLabel(row)}>
+                {userPrimaryLabel(row)}
+              </div>
               {secondary && <div className="truncate text-xs text-muted-foreground">{secondary}</div>}
               <div aria-hidden="true" className="mt-1 h-1 w-full max-w-xs overflow-hidden rounded-full bg-muted">
                 <div
@@ -94,10 +95,22 @@ const TopUsersView: React.FC<TopUsersViewProps> = ({ fetchUserPage }) => {
                 />
               </div>
             </div>
-            <span className="text-right text-sm tabular-nums text-foreground">{formatUserSpend(row.spend)}</span>
-            <span className="text-right text-sm tabular-nums text-muted-foreground">
-              {row.api_requests.toLocaleString()}
+            <span className="text-right text-sm tabular-nums text-foreground">
+              {formatUserSpend(row.spend)}
+              {compact && (
+                <span className="block text-xs text-muted-foreground">
+                  {t("usage.overview.requestCount", {
+                    count: row.api_requests,
+                    total: t("format.number", { val: row.api_requests }),
+                  })}
+                </span>
+              )}
             </span>
+            {!compact && (
+              <span className="text-right text-sm tabular-nums text-muted-foreground">
+                {row.api_requests.toLocaleString()}
+              </span>
+            )}
           </li>
         );
       })}

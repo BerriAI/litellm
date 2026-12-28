@@ -8,7 +8,7 @@ import base64
 import contextlib
 import json
 from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
-from datetime import datetime
+from datetime import datetime, timezone
 from threading import Event
 from types import MappingProxyType
 from typing import Final, Literal
@@ -36,7 +36,7 @@ from litellm.proxy.common_request_processing import ProxyBaseLLMRequestProcessin
 from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.types.google_genai.main import GenerateContentResponse
 from litellm.types.llms.vertex_ai import VERTEX_CREDENTIALS_TYPES
-from litellm.types.router import GenericLiteLLMParams
+from litellm.types.router import GenericLiteLLMParams, RetryPolicy
 
 
 @pytest.mark.asyncio
@@ -613,6 +613,130 @@ async def test_native_call_keeps_its_tool_mode_and_drops_the_streamed_arguments_
             await agenerate_content(**request)
 
     assert json.loads(route.calls.last.request.content)["toolConfig"]["functionCallingConfig"] == sent_calling_config
+
+
+class _DroppedStream(httpx.AsyncByteStream):
+    def __init__(self, sent_before_the_drop: bytes = b"", error: httpx.TransportError | None = None) -> None:
+        self._sent_before_the_drop: Final = sent_before_the_drop
+        self._error: Final = error or httpx.ReadError("Connection closed.")
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._sent_before_the_drop:
+            yield self._sent_before_the_drop
+        raise self._error
+
+
+def _gemini_stream_router(retry_policy: RetryPolicy | None = None) -> litellm.Router:
+    return litellm.Router(
+        model_list=[
+            {
+                "model_name": "gemini-group",
+                "litellm_params": {"model": "gemini/gemini-2.0-flash", "api_key": "test-key"},
+            }
+        ],
+        num_retries=2,
+        retry_after=0,
+        retry_policy=retry_policy,
+    )
+
+
+def _gemini_stream_event() -> bytes:
+    return f"data: {json.dumps(_GEMINI_REPLY)}\n\n".encode()
+
+
+_GEMINI_STREAM_HEADERS: Final = MappingProxyType({"content-type": "text/event-stream"})
+
+
+@pytest.mark.asyncio
+async def test_router_retries_a_gemini_stream_dropped_before_its_first_event(_httpx_transport: None) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            side_effect=[
+                httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS)),
+                httpx.Response(200, content=_gemini_stream_event(), headers=dict(_GEMINI_STREAM_HEADERS)),
+            ]
+        )
+        stream: Final = await _gemini_stream_router().agenerate_content_stream(
+            model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+        )
+        frames: Final = [frame async for frame in stream]
+
+    assert (route.call_count, frames) == (2, [_gemini_stream_event()])
+
+
+@pytest.mark.asyncio
+async def test_router_reports_each_gemini_stream_dropped_before_its_first_event_to_failure_callbacks(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = ContentFailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    with respx.mock() as upstream:
+        _ = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS))
+        )
+        with pytest.raises(litellm.InternalServerError):
+            _ = await _gemini_stream_router().agenerate_content_stream(
+                model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+            )
+    await drain_logging_tasks()
+
+    assert recorder.asynchronous_calls == ("agenerate_content_stream",) * 3
+
+
+@pytest.mark.asyncio
+async def test_timeout_retry_policy_governs_a_gemini_stream_that_times_out_before_its_first_event(
+    _httpx_transport: None
+) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(
+                200,
+                stream=_DroppedStream(error=httpx.ReadTimeout("")),
+                headers=dict(_GEMINI_STREAM_HEADERS),
+            )
+        )
+        router: Final = _gemini_stream_router(RetryPolicy(TimeoutErrorRetries=0, InternalServerErrorRetries=2))
+        with pytest.raises(litellm.Timeout):
+            _ = await router.agenerate_content_stream(
+                model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+            )
+
+    assert route.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_direct_sdk_call_still_raises_the_transport_error_of_a_dropped_gemini_stream_during_iteration(
+    _httpx_transport: None
+) -> None:
+    with respx.mock() as upstream:
+        _ = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(200, stream=_DroppedStream(), headers=dict(_GEMINI_STREAM_HEADERS))
+        )
+        stream: Final = await agenerate_content_stream(
+            model="gemini/gemini-2.0-flash",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="test-key",
+        )
+        with pytest.raises(httpx.ReadError):
+            _ = await anext(stream)
+
+
+@pytest.mark.asyncio
+async def test_router_does_not_retry_a_gemini_stream_dropped_after_its_first_event(_httpx_transport: None) -> None:
+    with respx.mock() as upstream:
+        route: Final = upstream.post(url__startswith="https://generativelanguage.googleapis.com/").mock(
+            return_value=httpx.Response(
+                200, stream=_DroppedStream(_gemini_stream_event()), headers=dict(_GEMINI_STREAM_HEADERS)
+            )
+        )
+        stream: Final = await _gemini_stream_router().agenerate_content_stream(
+            model="gemini-group", contents=[{"role": "user", "parts": [{"text": "ping"}]}]
+        )
+        first_frame: Final = await anext(stream)
+        with pytest.raises(httpx.ReadError):
+            _ = await anext(stream)
+
+    assert (route.call_count, first_frame) == (1, _gemini_stream_event())
 
 
 class NativeContentLLM(CustomLLM):
@@ -2358,3 +2482,41 @@ def test_generate_content_with_a_call_id_that_is_not_a_string_still_returns_the_
         )
 
     assert response.candidates[0]["content"]["parts"][0]["text"] == "hi"
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+@pytest.mark.asyncio
+async def test_bridged_content_reports_the_cost_its_one_completion_log_billed(
+    _httpx_transport: None, monkeypatch: pytest.MonkeyPatch, is_async: bool
+) -> None:
+    recorder: Final = ContentSuccessRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "success_callback", [recorder])
+    monkeypatch.setattr(litellm, "_async_success_callback", [recorder])
+    outer_logging: Final = Logging(
+        model="hosted_vllm/grok", messages=[], stream=False,
+        call_type="agenerate_content" if is_async else "generate_content",
+        start_time=datetime(2026, 1, 1), litellm_call_id="bridged-accounting", function_id="bridged-accounting",
+    )
+    request: Final = dict(
+        model="hosted_vllm/grok", contents=[{"role": "user", "parts": [{"text": "hello"}]}],
+        api_base=_CHAT_UPSTREAM, api_key="k", input_cost_per_token=1e-06, output_cost_per_token=2e-06,
+        litellm_logging_obj=outer_logging,
+    )
+    with respx.mock() as upstream:
+        upstream.post(f"{_CHAT_UPSTREAM}/chat/completions").mock(side_effect=_chat_reply)
+        result: Final = await litellm.agenerate_content(**request) if is_async else litellm.generate_content(**request)
+    assert outer_logging.prepare_response_cost(result, datetime.now(timezone.utc)) is None
+    if is_async:
+        await asyncio.wait_for(recorder.async_logged.wait(), timeout=5)
+        await GLOBAL_LOGGING_WORKER.flush()
+        await outer_logging.async_success_handler(result=result)
+        assert recorder.async_calls == ("acompletion",)
+    else:
+        assert await asyncio.to_thread(recorder.sync_logged.wait, 5)
+        outer_logging.success_handler(result=result)
+        assert recorder.sync_calls == ("completion",)
+    usage: Final = _CHAT_BODY["usage"]
+    assert outer_logging.model_call_details["response_cost"] == pytest.approx(
+        usage["prompt_tokens"] * 1e-06 + usage["completion_tokens"] * 2e-06
+    )

@@ -13,7 +13,7 @@ import litellm
 from litellm.llms.volcengine.responses.transformation import (
     VolcEngineResponsesAPIConfig,
 )
-from litellm.types.llms.openai import ResponsesAPIOptionalRequestParams
+from litellm.types.llms.openai import ContentPartDonePartReasoningText, ResponsesAPIOptionalRequestParams
 from litellm.types.responses.main import DeleteResponseResult
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
@@ -267,6 +267,46 @@ class TestVolcengineResponsesAPITransformation:
         assert event.response.id == "resp_1"
         assert event.response.output == []
         assert event.response.created_at == 0
+
+    def test_transform_streaming_response_accepts_spec_reasoning_text_part(self):
+        config = VolcEngineResponsesAPIConfig()
+        part = {"type": "reasoning_text", "text": "Let me think about this."}
+
+        event = config.transform_streaming_response(
+            model="volcengine/demo-model",
+            parsed_chunk={
+                "type": "response.content_part.done",
+                "item_id": "rs_1",
+                "output_index": 0,
+                "content_index": 0,
+                "part": part,
+            },
+            logging_obj=None,
+        )
+
+        assert isinstance(event.part, ContentPartDonePartReasoningText)
+        assert event.part.text == "Let me think about this."
+        assert event.model_dump()["part"] == part
+
+    def test_transform_streaming_response_passes_an_unparseable_event_through_as_sent(self):
+        config = VolcEngineResponsesAPIConfig()
+        part = {"type": "future_part", "data": "x"}
+
+        event = config.transform_streaming_response(
+            model="volcengine/demo-model",
+            parsed_chunk={
+                "type": "response.content_part.done",
+                "item_id": "msg_1",
+                "output_index": 0,
+                "content_index": 0,
+                "part": part,
+            },
+            logging_obj=None,
+        )
+
+        assert event.type == "response.content_part.done"
+        assert event.item_id == "msg_1"
+        assert event.part == part
 
     def test_transform_response_api_response_falls_back_to_model_construct(self):
         config = VolcEngineResponsesAPIConfig()

@@ -452,7 +452,12 @@ def test_with_id_security_off_reads_and_cancels_count_but_add_no_rows_or_replaye
             tmp_path,
             {},
             config=_proxy_config(
-                tmp_path, {"store_prompts_in_spend_logs": True, "disable_responses_id_security": True}
+                tmp_path,
+                {
+                    "store_prompts_in_spend_logs": True,
+                    "disable_responses_id_security": True,
+                    "use_spend_logs_ledger": True,
+                },
             ),
         ) as insecure,
         insecure.scenario() as scenario,

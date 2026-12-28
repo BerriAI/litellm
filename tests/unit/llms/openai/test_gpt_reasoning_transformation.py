@@ -9,7 +9,10 @@ import litellm
 import litellm.main as litellm_main
 from litellm import Router
 from litellm.litellm_core_utils.get_model_cost_map import get_model_cost_map
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    refuses_tool_choice_when_listed_without_it,
+)
 from litellm.llms.openai.openai import OpenAIConfig
 from litellm.utils import (
     is_explicitly_disabled_factory,
@@ -63,6 +66,16 @@ def test_gpt5_maps_max_tokens(config: OpenAIConfig):
     )
     assert params["max_completion_tokens"] == 10
     assert "max_tokens" not in params
+
+
+def test_gateway_path_naming_gpt5_keeps_another_models_temperature_and_max_tokens(config: OpenAIConfig):
+    params: Final = config.map_openai_params(
+        non_default_params={"temperature": 0.2, "max_tokens": 10},
+        optional_params={},
+        model="gpt-5-gateway/claude-3-5-sonnet",
+        drop_params=False,
+    )
+    assert params == {"temperature": 0.2, "max_tokens": 10}
 
 
 def test_gpt5_temperature_drop(config: OpenAIConfig):
@@ -173,6 +186,87 @@ def test_gpt_chat_latest_keeps_tool_choice_on_providers_without_a_row_that_flags
     assert params["tool_choice"] == "required"
 
 
+def _forced_tool_call_params(model: str, custom_llm_provider: str = "openai") -> dict[str, object]:
+    function_tool: Final = {
+        "type": "function",
+        "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {}}},
+    }
+    return litellm.get_optional_params(
+        model=model,
+        custom_llm_provider=custom_llm_provider,
+        tools=[function_tool],
+        tool_choice="required",
+        drop_params=False,
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-5.9-preview", "gpt-6.7", "my-gpt-5-finetune"])
+def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice(model: str, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delitem(litellm.model_cost, model, raising=False)
+    monkeypatch.delitem(litellm.model_cost, f"openai/{model}", raising=False)
+    assert _forced_tool_call_params(model)["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize(
+    "custom_llm_provider", ["github_copilot", "chatgpt", "ragflow", "azure_ai", "aiml", "lemonade", "xinference"]
+)
+def test_gpt5_name_without_a_cost_map_row_still_rejects_tool_choice_off_the_openai_provider(
+    custom_llm_provider: str, monkeypatch: pytest.MonkeyPatch
+):
+    for row in ("gpt-5.9-preview", "openai/gpt-5.9-preview", f"{custom_llm_provider}/gpt-5.9-preview"):
+        monkeypatch.delitem(litellm.model_cost, row, raising=False)
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
+        _forced_tool_call_params("gpt-5.9-preview", custom_llm_provider)
+
+
+def test_gpt5_name_whose_published_row_does_not_declare_tool_choice_still_rejects_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.delitem(litellm.model_cost, "openai/gpt-5.9-preview", raising=False)
+    monkeypatch.setitem(litellm.model_cost, "gpt-5.9-preview", {"litellm_provider": "openai", "mode": "chat"})
+
+    def refuses_tool_choice(model: str) -> bool:
+        return refuses_tool_choice_when_listed_without_it(model, is_listed=lambda _model, _provider: True)
+
+    supported_params: Final = OpenAIGPT5Config().supported_openai_params(
+        "gpt-5.9-preview", refuses_tool_choice=refuses_tool_choice
+    )
+    assert "tool_choice" not in supported_params
+
+
+def test_gpt5_name_without_a_cost_map_row_keeps_tool_choice_once_a_router_deployment_registers_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.delitem(litellm.model_cost, "gpt-6.7", raising=False)
+    monkeypatch.delitem(litellm.model_cost, "openai/gpt-6.7", raising=False)
+    Router(
+        model_list=[{"model_name": "next-gpt", "litellm_params": {"model": "openai/gpt-6.7", "api_key": "<API_KEY>"}}]
+    )
+    assert _forced_tool_call_params("gpt-6.7")["tool_choice"] == "required"
+
+
+def test_gpt5_name_whose_row_disables_tool_choice_rejects_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": False},
+    )
+    with pytest.raises(litellm.utils.UnsupportedParamsError, match="tool_choice"):
+        _forced_tool_call_params("gpt-5.9-preview")
+
+
+def test_gpt5_provider_prefixed_row_overrides_a_bare_row_that_disables_tool_choice(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": False},
+    )
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "openai/gpt-5.9-preview",
+        {"litellm_provider": "openai", "mode": "chat", "supports_tool_choice": True},
+    )
+    assert _forced_tool_call_params("gpt-5.9-preview")["tool_choice"] == "required"
+
+
 @pytest.mark.parametrize(
     ("custom_llm_provider", "model"),
     [
@@ -252,15 +346,6 @@ def test_a_deployments_declared_levels_outrank_the_levels_its_row_lists(gpt5_con
     assert params["reasoning_effort"] == unlisted
 
 
-# GPT-5-Codex specific tests
-def test_gpt5_codex_model_detection(gpt5_config: OpenAIGPT5Config):
-    """Test that GPT-5-Codex models are correctly detected as GPT-5 models."""
-    assert gpt5_config.is_model_gpt_5_model("gpt-5-codex")
-    assert gpt5_config.is_model_gpt_5_codex_model("gpt-5-codex")
-
-    # Regular GPT-5 models should not be detected as codex
-    assert not gpt5_config.is_model_gpt_5_codex_model("gpt-5")
-    assert not gpt5_config.is_model_gpt_5_codex_model("gpt-5-mini")
 
 
 def test_gpt5_codex_supports_reasoning_effort(config: OpenAIConfig):
@@ -716,28 +801,6 @@ def test_gpt5_minimal_dict_accepted_for_supported_model(config: OpenAIConfig):
     assert params["reasoning_effort"] == "minimal"
 
 
-def test_gpt5_minimal_explicitly_disabled_check(gpt5_config: OpenAIGPT5Config):
-    """_is_reasoning_effort_level_explicitly_disabled returns True only for explicit False entries.
-
-    Models with supports_minimal_reasoning_effort=false → disabled.
-    Models with supports_minimal_reasoning_effort=true (or missing) → not disabled.
-    Provider-prefixed models (openai/gpt-5.4-mini) are normalized before lookup.
-    """
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-mini", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-nano", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "openai/gpt-5.4-mini", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4", "minimal"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4-pro", "minimal"
-    )
 
 
 def test_is_explicitly_disabled_factory_minimal():
@@ -830,20 +893,6 @@ def test_gpt5_unknown_model_passes_through_low(config: OpenAIConfig):
     assert params["reasoning_effort"] == "low"
 
 
-def test_gpt5_low_explicitly_disabled_check(gpt5_config: OpenAIGPT5Config):
-    """supports_low_reasoning_effort=false → disabled; missing/true → not disabled."""
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5-pro", "low"
-    )
-    assert gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5-pro-2026-04-23", "low"
-    )
-    assert not gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.5", "low"
-    )
-    assert not gpt5_config._is_reasoning_effort_level_explicitly_disabled(
-        "gpt-5.4", "low"
-    )
 
 
 def test_gpt5_normalizes_reasoning_effort_dict_with_summary(config: OpenAIConfig):

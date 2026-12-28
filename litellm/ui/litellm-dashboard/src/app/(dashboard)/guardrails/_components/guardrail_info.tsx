@@ -43,7 +43,11 @@ import {
   supportsDirectionalLoggingOnlyScope,
   toModeArray,
 } from "./guardrail_info_helpers";
-import { buildGuardrailUpdatePayload, guardrailInfoToFormValues } from "./guardrailInfoMapper";
+import {
+  buildGuardrailUpdatePayload,
+  guardrailInfoToFormValues,
+  withLatestOptionalParams,
+} from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
@@ -240,7 +244,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     Object.entries(mapped).forEach(([key, value]) => {
       setValue(key, value);
     });
-  }, [guardrailData, guardrailProviderSpecificParams, setValue]);
+  }, [guardrailData, setValue]);
 
   const resetToolPermissionEditor = useCallback(() => {
     if (guardrailData?.litellm_params?.guardrail === "tool_permission") {
@@ -305,7 +309,10 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
         return;
       }
 
-      await updateGuardrailCall(accessToken, guardrailId, updateData);
+      const payload = updateData.litellm_params?.optional_params
+        ? withLatestOptionalParams(updateParams, updateData, await getGuardrailInfo(accessToken, guardrailId))
+        : updateData;
+      await updateGuardrailCall(accessToken, guardrailId, payload);
       toast.success(t("guardrails.info.toasts.updated"));
       setHasUnsavedContentFilterChanges(false);
       fetchGuardrailInfo();

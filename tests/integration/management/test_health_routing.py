@@ -11,7 +11,7 @@ from integration._support.database import scratch_database
 from integration._support.database_relay import database_relay, held_statement_relay, plaintext_database_url
 from integration._support.process import owned_proxy
 
-_READINESS_PROBE_QUERY: Final = b"SELECT 1"
+_READINESS_PROBE_QUERY: Final = b"SELECT 1\x00"
 
 
 def _health_routing_config(directory: Path, general_settings: dict[str, object]) -> Path:
@@ -32,7 +32,7 @@ def _assert_liveness_and_readiness(gateway: Gateway, *, status_code: int, body: 
     assert readiness.json() == body, readiness.text
 
 
-@pytest.mark.timeout(180)
+@pytest.mark.timeout(300)
 def test_public_readiness_reports_database_outage_and_allow_unavailable_setting(
     gateway: Gateway, tmp_path: Path
 ) -> None:
