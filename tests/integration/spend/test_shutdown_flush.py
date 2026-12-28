@@ -43,7 +43,7 @@ logger = ShutdownLogger()
 """
 
 
-def _tag_shutdown_config(directory: Path, upstream: str, redis_buffer: bool, *, gated: bool = False) -> Path:
+def _tag_shutdown_config(directory: Path, upstream: str, redis_buffer: bool, *, gated: bool = False, ledger: bool = False) -> Path:
     path: Final = directory / "tag-shutdown.yaml"
     if gated:
         (directory / "shutdown_callbacks.py").write_text(_GATED_LOGGER)
@@ -67,6 +67,7 @@ def _tag_shutdown_config(directory: Path, upstream: str, redis_buffer: bool, *, 
                     "database_url": "os.environ/DATABASE_URL",
                     "proxy_batch_write_at": 3600,
                     "use_redis_transaction_buffer": redis_buffer,
+                    "use_spend_logs_ledger": ledger,
                     "disable_model_info_refresh": True,
                 },
                 "litellm_settings": {
@@ -138,6 +139,31 @@ def test_tagged_request_survives_shutdown_before_the_tag_timer(
             restarted.begin_shutdown()
             restarted.process.wait(timeout=90)
         _assert_shutdown_accounting(key, tags, 1)
+
+
+@pytest.mark.parametrize(
+    ("redis_buffer", "ledger"), [(False, False), (True, False), (False, True)], ids=["memory", "redis", "ledger"]
+)
+def test_new_tag_row_only_counts_spend_from_after_the_tag_was_created(
+    gateway: Gateway, tmp_path: Path, redis_buffer: bool, ledger: bool
+) -> None:
+    tags: Final = (f"late-a-{uuid.uuid4().hex}", f"late-b-{uuid.uuid4().hex}")
+    overrides: Final = {"DATABASE_URL": os.environ["DATABASE_URL"]}
+    with wire_server(_provider) as wire:
+        config: Final = _tag_shutdown_config(tmp_path, wire.url, redis_buffer, ledger=ledger)
+        with owned_proxy_process(gateway, tmp_path, overrides, config=config) as owned:
+            key: Final = string_value(
+                owned.gateway.post("/key/generate", {"user_id": f"late-tag-{uuid.uuid4().hex}"})["key"]
+            )
+            _tagged_chat(owned.gateway, key, tags)
+            owned.gateway.post("/tag/new", {"name": tags[0]})
+            _tagged_chat(owned.gateway, key, tags)
+            owned.begin_shutdown()
+            owned.process.wait(timeout=90)
+    rows: Final = read_rows('SELECT spend FROM "LiteLLM_TagTable" WHERE tag_name=%s', (tags[0],))
+    gateway.post("/tag/delete", {"name": tags[0]})
+    _assert_shutdown_accounting(key, tags, 2)
+    assert rows[0]["spend"] == pytest.approx(0.05, abs=1e-9), rows
 
 
 @pytest.mark.parametrize("redis_buffer", [False, True])

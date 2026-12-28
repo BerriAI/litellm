@@ -837,6 +837,41 @@ class TestEmulatedFileSearchHandler:
         assert any(_get(a, "file_id") == "file-xyz" for a in annotations)
 
     @pytest.mark.asyncio
+    async def test_an_answer_the_model_wrote_around_its_thinking_comes_back_whole(self):
+        from litellm.responses.file_search.emulated_handler import aresponses_with_emulated_file_search
+
+        final_resp = self._make_mock_responses_api_response()
+        final_resp.output = [
+            {"type": "reasoning", "id": "rs_1", "summary": []},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Linz holds 4200. "}]},
+            {"type": "reasoning", "id": "rs_2", "summary": []},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Graz holds 3100."}]},
+        ]
+        mock_search_response = MagicMock()
+        mock_search_response.data = []
+
+        with (
+            patch.object(
+                import_module("litellm.responses.file_search.emulated_handler"),
+                "_call_aresponses",
+                new=AsyncMock(
+                    side_effect=[self._make_mock_responses_api_response(include_function_call=True), final_resp]
+                ),
+            ),
+            patch("litellm.vector_stores.main.asearch", new=AsyncMock(return_value=mock_search_response)),
+        ):
+            result = await aresponses_with_emulated_file_search(
+                input="How many pallets do Linz and Graz hold?",
+                model="anthropic/claude-sonnet-4-6",
+                tools=[{"type": "file_search", "vector_store_ids": ["vs_001"]}],
+            )
+
+        message = result.output[1]
+        content = message["content"] if isinstance(message, dict) else message.content
+        text = content[0]["text"] if isinstance(content[0], dict) else content[0].text
+        assert text == "Linz holds 4200. Graz holds 3100."
+
+    @pytest.mark.asyncio
     async def test_H11b_emulated_full_flow_primary_queries_schema(self):
         """Primary path: provider returns queries (plural array) as defined in the tool schema."""
         from litellm.responses.file_search.emulated_handler import (
