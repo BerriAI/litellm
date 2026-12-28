@@ -526,10 +526,12 @@
       "title": "已发现",
       "registered": "已注册",
       "search": "搜索智能体或账户",
-      "views": {
+      "filters": {
+        "status": "状态",
+        "cloud": "云",
         "all": "全部",
-        "unmatched": "未匹配",
-        "removed": "已移除"
+        "added": "已添加",
+        "removed": "已从云端移除"
       },
       "accounts": "云账户",
       "sync": "立即扫描",
@@ -545,18 +547,13 @@
         "lastSeen": "上次发现",
         "actions": "操作"
       },
-      "noneFound": "未找到",
       "model": "模型",
-      "possible": "可能",
       "unchecked": "无法检查",
       "versioned": "{{name}}（版本 {{version}}）",
       "listSeparator": "、",
       "add": "添加",
       "addAgent": "添加 {{name}}",
       "actionsFor": "{{name}} 的操作",
-      "copyId": "复制 ID",
-      "copied": "ID 已复制",
-      "openAgent": "打开智能体",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -603,12 +600,13 @@
         "noAccountsHint": "通过 API 连接一个账户。",
         "docs": "查看文档",
         "noAgents": "未发现智能体",
-        "allMatched": "所有智能体均已匹配",
+        "allMatched": "所有智能体都已在 LiteLLM 中",
         "noRemoved": "没有已移除的智能体",
         "noMatch": "没有匹配的智能体",
         "scanning": "正在扫描你的账户",
         "scanFailed": "无法扫描你的账户"
       },
+      "notAdded": "未添加",
       "accountsHint": "LiteLLM 会扫描这些账户中的智能体。",
       "problem": {
         "one": "无法扫描 {{name}}",

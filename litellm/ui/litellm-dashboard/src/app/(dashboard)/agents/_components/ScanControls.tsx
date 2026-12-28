@@ -1,8 +1,6 @@
-import { RefreshCw } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Switch } from "@/components/ui/switch";
-import { cn } from "@/lib/cva.config";
 import { refusal, type Refusal } from "./discoveryRefusal";
 import type { Health, Source } from "./discoveryTypes";
 import { base, client } from "./useDiscovery";
@@ -65,10 +63,6 @@ export function usePauseResume(source: Source, controls: Controls) {
   }
 
   return { ...state, paused, toggle: () => void write(send, explain) };
-}
-
-export function SyncIcon({ spinning }: { spinning: boolean }) {
-  return <RefreshCw className={cn(spinning && "animate-spin motion-reduce:animate-none")} />;
 }
 
 export function ScanningSwitch({ stopped, ...controls }: Controls & { stopped: boolean }) {
