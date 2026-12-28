@@ -594,6 +594,7 @@
     "changes": {
       "differences": "What would change",
       "previous": "Before",
+      "noValue": "No value",
       "notSet": "Not set",
       "proposedValue": "Proposed",
       "destination": "Destination",
@@ -609,6 +610,14 @@
       "loading": "Loading…",
       "emptyQueue": "No changes here.",
       "emptyHistory": "This agent has no saved versions.",
+      "emptyHint": "Proposed changes show up here.",
+      "emptyHistoryHint": "Saved versions of this agent show up here.",
+      "columns": {
+        "change": "Change",
+        "state": "State",
+        "by": "By",
+        "date": "Date"
+      },
       "deletedAgent": "Deleted agent",
       "version": "Version {{version}}",
       "author": "{{author}}, {{time}}",
@@ -717,7 +726,8 @@
         "skills": "Skills",
         "options": "Other model settings",
         "headers": "Headers to send",
-        "forward": "Headers to forward"
+        "forward": "Headers to forward",
+        "temperature": "Temperature"
       },
       "submit": "Send for review",
       "propose": "Propose a change",
@@ -734,16 +744,15 @@
       "title": "Discovered",
       "registered": "Registered",
       "search": "Search agents or accounts",
-      "views": {
+      "filters": {
+        "status": "Status",
+        "cloud": "Cloud",
         "all": "All",
-        "unmatched": "Unmatched",
-        "removed": "Removed"
+        "added": "Added",
+        "removed": "Removed from cloud"
       },
-      "accounts": "Accounts",
-      "accountsFailed_one": "Accounts, {{count}} failed",
-      "accountsFailed_other": "Accounts, {{count}} failed",
-      "sync": "Sync",
-      "syncAccount": "Sync {{name}}",
+      "accounts": "Cloud accounts",
+      "sync": "Scan now",
       "pause": "Pause",
       "resume": "Resume",
       "scanning": "Scanning",
@@ -756,17 +765,13 @@
         "lastSeen": "Last seen",
         "actions": "Actions"
       },
-      "noneFound": "None found",
-      "possible": "Possible",
+      "model": "Model",
       "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
       "listSeparator": ", ",
       "add": "Add",
       "addAgent": "Add {{name}}",
       "actionsFor": "Actions for {{name}}",
-      "copyId": "Copy ID",
-      "copied": "ID copied",
-      "openAgent": "Open agent",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -774,29 +779,29 @@
         "days": "{{count}} d ago"
       },
       "status": {
-        "synced": "Synced {{ago}}",
-        "syncing": "Syncing",
+        "synced": "Scanned {{ago}}",
+        "syncing": "Scanning",
         "paused": "Paused",
-        "neverSynced": "Not synced yet",
-        "cancelled": "Sync cancelled",
+        "neverSynced": "Not scanned yet",
+        "cancelled": "Scan cancelled",
         "throttled": "Rate limited, retrying at {{time}}",
         "autoPaused": {
           "limit": "Paused: too many agents",
-          "crash": "Paused: sync keeps crashing"
+          "crash": "Paused: scan keeps crashing"
         }
       },
       "failure": {
         "denied": "Access denied",
         "throttled": "Rate limited",
-        "timeout": "Sync timed out",
+        "timeout": "Scan timed out",
         "invalid": "Unreadable reply from the cloud",
         "scope": "Account or project not found",
         "limit": "Too many agents",
-        "crash": "Sync crashed",
+        "crash": "Scan crashed",
         "internal": "Gateway error",
         "transient": "Cloud unavailable"
       },
-      "queued": "Will sync at {{time}}",
+      "queued": "Will scan at {{time}}",
       "errors": {
         "invalid_input": "The gateway rejected the request",
         "scanning_stopped": "Scanning is off",
@@ -813,11 +818,19 @@
         "noAccountsHint": "Connect one with the API.",
         "docs": "Read the docs",
         "noAgents": "No agents found",
-        "allMatched": "Every agent is matched",
+        "allMatched": "Every agent is in LiteLLM",
         "noRemoved": "No removed agents",
         "noMatch": "No matching agents",
         "scanning": "Scanning your accounts",
         "scanFailed": "Couldn't scan your accounts"
+      },
+      "notAdded": "Not added",
+      "accountsHint": "LiteLLM scans these accounts for agents.",
+      "problem": {
+        "one": "Couldn't scan {{name}}",
+        "many": "Couldn't scan {{count}} accounts",
+        "denied": "Access denied. Check that the {{credential}} credential can list agents.",
+        "view": "View accounts"
       }
     },
     "killSwitchConfig": {
@@ -6372,7 +6385,8 @@
         "title": "Confirm Delete",
         "message": "Are you sure you want to delete the IP address: <ip/>?",
         "confirm": "Yes",
-        "close": "Close"
+        "close": "Close",
+        "lastIpWarning": "This is the last allowed IP address. Deleting it lets every IP address reach the proxy."
       },
       "uiAccessControlModal": {
         "title": "UI Access Control Settings"
@@ -14182,6 +14196,10 @@
     },
     "connectionStatus": {
       "title": "Connection Status",
+      "signInAfterSave": {
+        "title": "Tools can't be loaded before the server is saved",
+        "description": "Save it, ask a proxy admin to give you access to it, then open it and pick Authorize on the MCP Tools tab."
+      },
       "incomplete": {
         "title": "Complete required fields to test connection",
         "description": "Fill in URL, Transport, and Authentication to test MCP server connection"
@@ -14283,6 +14301,7 @@
         "oauthAuthorized": "OAuth authorization successful! Please click 'Create MCP Server' to save the configuration.",
         "created": "MCP Server created successfully",
         "submittedForReview": "MCP Server submitted for admin review",
+        "askProxyAdmin": "Try another name, or ask a proxy admin to add this server.",
         "submittedForReviewDescription": "Once an admin approves it, the server will appear in your MCP Servers list.",
         "createFailed": "Error creating MCP Server: {{reason}}",
         "submitFailed": "Error submitting MCP Server: {{reason}}"
@@ -14346,9 +14365,9 @@
       }
     },
     "serverEdit": {
+      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
-        "hiddenValue": "The value of {{names}} is hidden, so this edit cannot keep it. Type the value again before saving.",
         "noChanges": "Nothing to save",
         "browserTokenHeld": "Token held for this browser session. Tools can now be loaded and configured; the token is not saved to LiteLLM.",
         "oauthAuthorized": "OAuth authorization successful! Please click 'Update MCP Server' to save the credentials.",
@@ -20755,8 +20774,8 @@
       "cacheWriteCost": "Cache Write Cost (per 1M tokens)",
       "cacheWriteCostHint": "If left blank, defaults to Input Cost (the backend falls back to input_cost_per_token when no cache-write rate is set).",
       "cacheWriteCost1h": "Cache Write Cost (1 hour, per 1M tokens)",
-      "cacheWriteCost1hHint": "Rate for prompt cache writes with a 1 hour TTL (Anthropic's cache_control ttl 1h). If left blank, known models use their cost map 1 hour rate, otherwise Cache Write Cost.",
-      "cacheWriteCost1hPlaceholder": "Defaults to the cost map 1 hour rate, else Cache Write Cost",
+      "cacheWriteCost1hHint": "Rate for prompt cache writes with a 1 hour TTL (Anthropic's cache_control ttl 1h). If left blank, known models use their cost map 1 hour rate, otherwise the higher of twice Input Cost and 1.6 times Cache Write Cost, and 0 when Cache Write Cost is 0.",
+      "cacheWriteCost1hPlaceholder": "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
       "costPerSecond": "Cost Per Second",
       "useInPassThrough": "Use in pass-through routes",
       "useInPassThroughHint": "Allow using these credentials in pass-through routes. <docs>Learn more</docs>",
@@ -21928,8 +21947,8 @@
       },
       "cacheWriteCost1h": {
         "label": "Cache Write Cost (1 hour, per 1M tokens)",
-        "placeholder": "Defaults to the cost map 1 hour rate, else Cache Write Cost",
-        "description": "Rate for prompt cache writes with a 1 hour TTL. If left blank on save, known models use their cost map 1 hour rate, otherwise Cache Write Cost."
+        "placeholder": "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        "description": "Rate for prompt cache writes with a 1 hour TTL. If left blank on save, known models use their cost map 1 hour rate, otherwise the higher of twice Input Cost and 1.6 times Cache Write Cost, and 0 when Cache Write Cost is 0."
       },
       "apiBase": {
         "label": "API Base",
@@ -22590,7 +22609,8 @@
       },
       "tabs": {
         "users": "Users",
-        "defaultSettings": "Default User Settings"
+        "defaultSettings": "Default User Settings",
+        "roles": "Roles"
       },
       "defaultSettingsLoading": "Loading default user settings",
       "deleteModal": {
@@ -22769,6 +22789,17 @@
         "memberRole": "Member Role",
         "submit": "Add to Team",
         "submitting": "Adding..."
+      },
+      "roles": {
+        "title": "Roles",
+        "none": "No roles assigned",
+        "add": "Add Role",
+        "remove": "Remove {{name}}",
+        "unknown": "Not available",
+        "licenseNeeded": "Adding a role needs an enterprise license.",
+        "unsupportedId": "Roles cannot be managed for this user ID.",
+        "name": "Role Name",
+        "noneToGive": "No roles exist yet. Create one in the Roles tab under Internal Users."
       }
     },
     "editView": {
@@ -22812,6 +22843,63 @@
       "actions": {
         "cancel": "Cancel",
         "save": "Save Changes"
+      }
+    },
+    "roles": {
+      "gone": "This role no longer exists.",
+      "intro": "Sets of permissions you give from a user's page. They apply while someone is signed in, never through API keys.",
+      "trusted": "Trusted",
+      "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
+      "loading": "Loading roles",
+      "delete": "Delete",
+      "columns": {
+        "role": "Role",
+        "permissions": "Permissions",
+        "actions": "Actions"
+      },
+      "deleteModal": {
+        "title": "Delete Role",
+        "message": "A role that users still hold cannot be deleted.",
+        "information": "Role Information"
+      },
+      "toasts": {
+        "notDeleted": "Role not deleted",
+        "deleted": "Deleted {{name}}",
+        "saved": "Saved {{name}}"
+      },
+      "create": "Create Role",
+      "edit": "Edit",
+      "licenseNeeded": "Creating a role needs an enterprise license.",
+      "editor": {
+        "createTitle": "Create Role",
+        "editTitle": "Edit Role",
+        "name": "Name",
+        "description": "Description",
+        "permissions": "Permissions",
+        "nameRequired": "Enter a name",
+        "changed": "This role changed while you were editing it. Reloading replaces what you typed with the saved version.",
+        "permissionsRequired": "Choose at least one permission",
+        "reload": "Reload Role",
+        "cancel": "Cancel",
+        "save": "Save",
+        "selected": "{{selected}} of {{total}}",
+        "startFrom": "Start from",
+        "blank": "Blank"
+      },
+      "title": "Roles",
+      "actions": "Open actions for {{name}}",
+      "view": "View",
+      "areas": {
+        "servers": "MCP servers",
+        "toolsets": "Toolsets",
+        "submissions": "Submissions",
+        "history": "Logs and history",
+        "guardrails": "Guardrails",
+        "other": "Other"
+      },
+      "empty": {
+        "title": "No roles yet",
+        "body": "A role is a set of permissions that lets someone who is not a proxy admin do specific admin tasks."
       }
     }
   },

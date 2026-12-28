@@ -9,8 +9,8 @@ from urllib.parse import urlsplit
 
 from pydantic import TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.untyped import as_fields, is_list, is_mapping
 from litellm.proxy.management.roles.permissions import Needs, NeedsPermissions, NeedsProxyAdmin, Permission
-from litellm.proxy.management.roles.untyped import as_fields, is_list, is_mapping
 from litellm.types.guardrails import LitellmParams, SupportedGuardrailIntegrations
 
 _SHOWN_PARAMS: Final = frozenset({"guardrail", "mode", "default_on"})

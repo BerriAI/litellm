@@ -21,6 +21,7 @@ from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
+    record_web_search_denied,
 )
 from litellm.litellm_core_utils.api_route_to_call_types import get_call_types_for_route
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, keyword_arguments
@@ -88,6 +89,12 @@ _TEXT_EDITOR_TOOL_NAMES: Final = frozenset({"str_replace_editor", "str_replace_b
 _TYPE_VERSION_SUFFIX: Final = re.compile(r"_\d{8}$")
 _CODE_EXECUTION_SUB_TOOL_NAMES: Final = ("bash_code_execution", "text_editor_code_execution")
 _PYTHON_ONLY_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
+_ALLOWED_CALLERS_KEY: Final = "allowed_callers"
+_DIRECT_CALLER: Final = "direct"
+_WEB_TOOL_STEMS: Final = frozenset({ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value, ANTHROPIC_HOSTED_TOOLS.WEB_FETCH.value})
+_CODE_CALLABLE_CLIENT_TYPES: Final = frozenset({"function", "custom"})
+_CODE_CALLED_WEB_TOOLS_SINCE: Final = "20260209"
+_WEB_TOOL_DEFAULT_CALLER: Final = "code_execution_20260120"
 _GEMINI_TYPED_HOSTED_TOOLS: Final = ("computer_use", "web_search", "web_search_preview")
 _NAMED_CHOICE_TYPES: Final = frozenset({"tool", "function", "custom", "allowed_tools", "any", "auto", "none"})
 _DECODED_ARGUMENTS: Final = TypeAdapter(object)
@@ -258,6 +265,105 @@ def _code_execution_call_names(tool: object) -> tuple[tuple[str, str], ...]:
     if name is None or not _runs_code_execution_sub_tools(tool_type):
         return ()
     return tuple((name, call_name) for call_name in (name, *_CODE_EXECUTION_SUB_TOOL_NAMES))
+
+
+def _declared_callers(fields: Mapping[str, object] | None) -> Sequence[object] | None:
+    return _object_list(fields.get(_ALLOWED_CALLERS_KEY)) if fields is not None else None
+
+
+def _callers_holder(fields: Mapping[str, object]) -> Mapping[str, object] | None:
+    if _declared_callers(fields) is not None:
+        return fields
+    function: Final = _object_mapping(fields.get("function"))
+    return function if _declared_callers(function) is not None else None
+
+
+def _effective_callers(fields: Mapping[str, object]) -> Sequence[object]:
+    holder: Final = _callers_holder(fields)
+    if holder is not None:
+        return _declared_callers(holder) or ()
+    return (_WEB_TOOL_DEFAULT_CALLER,) if _defaults_to_code_execution(fields) else ()
+
+
+def _code_execution_callers(tool: object) -> tuple[str, ...]:
+    fields: Final = _object_mapping(tool)
+    callers: Final = _effective_callers(fields) if fields is not None and _callable_from_code(fields) else ()
+    return tuple(caller for caller in callers if isinstance(caller, str) and _is_code_execution_type(caller))
+
+
+def _listed_members(tool: object) -> Sequence[object] | None:
+    fields: Final = _object_mapping(tool)
+    return _object_list(fields.get("tools")) if fields is not None and _is_namespace(tool) else None
+
+
+def _caller_tools(tool: object) -> Sequence[object]:
+    members: Final = _listed_members(tool)
+    return (tool,) if members is None else members
+
+
+def _type_stem(fields: Mapping[str, object]) -> str | None:
+    tool_type: Final = _non_empty_string(fields.get("type"))
+    return _TYPE_VERSION_SUFFIX.sub("", tool_type) if tool_type is not None else None
+
+
+def _is_web_tool(fields: Mapping[str, object]) -> bool:
+    return _type_stem(fields) in _WEB_TOOL_STEMS
+
+
+def _callable_from_code(fields: Mapping[str, object]) -> bool:
+    tool_type: Final = _non_empty_string(fields.get("type"))
+    return tool_type is None or tool_type in _CODE_CALLABLE_CLIENT_TYPES or _is_web_tool(fields)
+
+
+def _defaults_to_code_execution(fields: Mapping[str, object]) -> bool:
+    tool_type: Final = _non_empty_string(fields.get("type"))
+    version: Final = _TYPE_VERSION_SUFFIX.search(tool_type) if tool_type is not None else None
+    return version is not None and _is_web_tool(fields) and version.group()[1:] >= _CODE_CALLED_WEB_TOOLS_SINCE
+
+
+def _implied_code_execution_tools(sent_tools: Sequence[object]) -> tuple[Mapping[str, object], ...]:
+    tools: Final = chain.from_iterable(map(_caller_tools, sent_tools))
+    callers: Final = dict.fromkeys(chain.from_iterable(map(_code_execution_callers, tools)))
+    return tuple({"type": caller, "name": ANTHROPIC_HOSTED_TOOLS.CODE_EXECUTION.value} for caller in callers)
+
+
+def _with_implied_code_execution(sent_tools: Sequence[object]) -> tuple[object, ...]:
+    return (*sent_tools, *_implied_code_execution_tools(sent_tools))
+
+
+def _denied_callers(denied_targets: frozenset[_ToolTarget]) -> frozenset[str]:
+    return frozenset(
+        tool_type for _, tool_type in denied_targets if tool_type is not None and _is_code_execution_type(tool_type)
+    )
+
+
+def _namespace_without_callers(
+    fields: Mapping[str, object], members: Sequence[object], denied_callers: frozenset[str]
+) -> tuple[object, ...]:
+    kept: Final = tuple(chain.from_iterable(_without_denied_callers(member, denied_callers) for member in members))
+    if kept == tuple(members):
+        return (fields,)
+    return ({**fields, "tools": list(kept)},) if kept else ()
+
+
+def _without_denied_callers(tool: object, denied_callers: frozenset[str]) -> tuple[object, ...]:
+    fields: Final = _object_mapping(tool)
+    if fields is None or not denied_callers:
+        return (tool,)
+    members: Final = _listed_members(tool)
+    if members is not None:
+        return _namespace_without_callers(fields, members, denied_callers)
+    if not _callable_from_code(fields):
+        return (tool,)
+    holder: Final = _callers_holder(fields) or fields
+    callers: Final = _effective_callers(fields)
+    kept: Final = [caller for caller in callers if not isinstance(caller, str) or caller not in denied_callers]
+    if len(kept) == len(callers):
+        return (tool,)
+    if not kept and not _is_web_tool(fields):
+        return ()
+    stripped: Final = {**holder, _ALLOWED_CALLERS_KEY: kept or [_DIRECT_CALLER]}
+    return (stripped if holder is fields else {**fields, "function": stripped},)
 
 
 def _code_execution_judged_calls(sent_tools: Sequence[object]) -> _JudgedCalls:
@@ -1124,7 +1230,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             {sent_name: ((tool.full_name, tool.name),) for sent_name, tool in _bridged_tools(data).items()}
         )
         sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
-        code_execution_calls: Final = _code_execution_judged_calls(sent_tools)
+        code_execution_calls: Final = _code_execution_judged_calls(_with_implied_code_execution(sent_tools))
         member_names: Final = tuple(chain.from_iterable(map(self._bare_member_names, sent_tools)))
         if not member_names:
             return _ReturnedCalls(named=bridged_calls, code_execution=code_execution_calls)
@@ -1255,6 +1361,10 @@ class ToolPermissionGuardrail(CustomGuardrail):
         targets: Final = chain.from_iterable(map(self._unqualified_member_targets, members))
         return tuple((qualified_member_name(namespace, name), name) for name, _ in targets if name is not None)
 
+    def _denies_web_search(self) -> bool:
+        targets: Final = self._get_request_tool_targets({"type": ANTHROPIC_HOSTED_TOOLS.WEB_SEARCH.value})
+        return any(not self._check_tool_permission(name, tool_type)[0] for name, tool_type in targets)
+
     def _get_request_tool_targets(self, tool: object) -> tuple[_ToolTarget, ...]:
         group: Final = _member_group(tool, self._namespace_member_targets)
         member_targets: Final = (
@@ -1331,11 +1441,13 @@ class ToolPermissionGuardrail(CustomGuardrail):
         forced: Final = chain.from_iterable(map(self._forced_layer_names, layers))
         replayed: Final = map(_function_tool_name, replayed_tool_search_tools(request))
         input_tools: Final = _tools_in_items(tuple(chain.from_iterable(map(_input_items, layers))))
+        implied_tools: Final = _implied_code_execution_tools(_sent_tools(request))
         return (
             *listed,
             *((name, "function") for name in forced if name is not None and name not in listed_names),
             *((name, "function") for name in replayed if name is not None),
             *chain.from_iterable(map(self._get_request_tool_targets, input_tools)),
+            *chain.from_iterable(map(self._get_request_tool_targets, implied_tools)),
         )
 
     def _legacy_function_targets(self, function: object) -> tuple[_ToolTarget, ...]:
@@ -1439,7 +1551,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
         denied_targets: frozenset[_ToolTarget],
         denied_names: frozenset[str],
     ) -> tuple[object, ...]:
-        return tuple(chain.from_iterable(self._kept_tools(tool, denied_targets, denied_names) for tool in tools))
+        kept: Final = chain.from_iterable(self._kept_tools(tool, denied_targets, denied_names) for tool in tools)
+        callable_without: Final = partial(_without_denied_callers, denied_callers=_denied_callers(denied_targets))
+        return tuple(chain.from_iterable(map(callable_without, kept)))
 
     def _kept_input_list(
         self,
@@ -1663,6 +1777,9 @@ class ToolPermissionGuardrail(CustomGuardrail):
         if self.should_run_guardrail(data=data, event_type=event_type) is not True:
             return data
 
+        if data.get("web_search_options") is not None and self._denies_web_search():
+            record_web_search_denied(data)
+
         new_tools: Final = self._collect_request_tools(data)
         if not new_tools:
             verbose_proxy_logger.debug(
@@ -1671,7 +1788,7 @@ class ToolPermissionGuardrail(CustomGuardrail):
             return data
 
         bridged: Final = _bridged_tools(_REQUEST_DATA.validate_python(data))
-        sent_tools: Final = _sent_tools(_REQUEST_DATA.validate_python(data))
+        sent_tools: Final = _with_implied_code_execution(_sent_tools(_REQUEST_DATA.validate_python(data)))
         member_names: Final = (
             *chain.from_iterable(map(self._bare_member_names, sent_tools)),
             *chain.from_iterable(map(_code_execution_call_names, sent_tools)),

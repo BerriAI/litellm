@@ -13,8 +13,8 @@ export const useCanEdit = (group: EditGroup): boolean => useContext(EditableGrou
 
 interface LockableSectionProps {
   readonly group: EditGroup;
-  readonly className?: string;
   readonly children: ReactNode;
+  readonly className?: string;
 }
 
 const ignore = (event: SyntheticEvent) => event.stopPropagation();
@@ -51,16 +51,18 @@ const disableCustomControls = (section: HTMLElement | null) => {
   };
 };
 
-export const LockableSection = ({ group, className, children }: LockableSectionProps) => {
+export const LockableSection = ({ group, children, className }: LockableSectionProps) => {
   const editable = useContext(EditableGroupsContext);
   const canEdit = editable.has(group);
+  // Nobody who may change everything gets an element here, as even a `contents` one changes the spacing around it.
+  if (editable === EVERY_GROUP) return <>{children}</>;
   // One element whether locked or not, so a change of lock keeps what the fields inside hold.
   // Not `inert`, which would also hide the values from screen readers.
   return (
     <fieldset
       disabled={!canEdit}
       ref={canEdit ? undefined : disableCustomControls}
-      className={canEdit ? className ?? "contents" : cn("min-w-0 opacity-60", className)}
+      className={cn("w-full min-w-0", className, !canEdit && "opacity-60")}
       onClickCapture={canEdit ? undefined : ignore}
       onChangeCapture={canEdit ? undefined : ignore}
       onFocusCapture={canEdit ? undefined : refuseFocus}

@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -161,6 +162,14 @@ def chunk_has_reported_usage(chunk: object) -> bool:
     return _reported_usage_from_chunk(chunk) is not None
 
 
+def _unreported_server_tool_use(chunk: object) -> ServerToolUse | None:
+    usage: Final = chunk_usage(chunk)
+    server_tool_use: Final[object] = (
+        getattr(usage, "server_tool_use", None) if isinstance(usage, UnreportedUsage) else None
+    )
+    return server_tool_use if isinstance(server_tool_use, ServerToolUse) else None
+
+
 def _choice_has_annotations(choice: object) -> bool:
     choice_map: Final = as_str_mapping(choice)
     delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
@@ -224,6 +233,16 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     thinking: str | None
     signature: str | None
     text_offset: ReadOnly[int]
+    index: ReadOnly[int]
+
+
+def _only_places_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    """A stream that learns a block's place after the block ended sends it as a fragment with nothing else."""
+    return (
+        "text_offset" in fragment
+        and "index" in fragment
+        and not (fragment.get("thinking") or fragment.get("signature") or fragment.get("data"))
+    )
 
 
 def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
@@ -239,13 +258,19 @@ def _with_text_offsets(
     that text as ``text_offset``, on the block's first fragment. The combined
     block keeps it, so the turn can go back in the order it was written.
     """
-    fragments: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    every_fragment: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    placed_later: Final = {
+        f.get("index"): f.get("text_offset") for f in every_fragment if _only_places_a_thinking_block(f)
+    }
+    fragments: Final = tuple(f for f in every_fragment if not _only_places_a_thinking_block(f))
     ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
     if len(ends) != len(thinking_blocks):
         yield from thinking_blocks
         return
-    for block, start, end in zip(thinking_blocks, (0, *ends), ends):
-        offset = next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+    for position, (block, start, end) in enumerate(zip(thinking_blocks, (0, *ends), ends)):
+        offset = placed_later.get(
+            position, next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        )
         if offset is None:
             yield block
         elif block["type"] == "thinking":
@@ -1290,7 +1315,11 @@ class ChunkProcessor:
             completion_tokens=recovered_completion_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
-            server_tool_use=server_tool_use,
+            server_tool_use=(
+                server_tool_use
+                if server_tool_use is not None
+                else next(filter(None, map(_unreported_server_tool_use, chunks)), None)
+            ),
             web_search_requests=web_search_requests,
             google_maps_grounding_requests=google_maps_grounding_requests,
             completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
@@ -1680,14 +1709,48 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
+def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Optional["Logging"]) -> bool:
+    if logging_obj is None:
+        return False
+    custom_pricing: Final = logging_obj.custom_pricing_for(response)
+    router_model_id: Final = logging_obj.get_router_model_id()
+    return provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
+        custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
+        requested_model_info_override=logging_obj.custom_model_info
+        if custom_pricing and logging_obj.per_call_pricing_beats_provider_total
+        else None,
+        request_set_prices=logging_obj.prices_set_by_request,
+        router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+        call_type=str(logging_obj.call_type),
+    )
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    ) and not _custom_price_beats_provider_cost(response, logging_obj):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
+            provider_reported_usage_cost(_opencode_chunk_usage(chunk), logged_provider) for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:

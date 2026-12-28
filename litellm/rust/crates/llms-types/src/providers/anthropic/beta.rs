@@ -405,11 +405,11 @@ impl AnthropicBeta {
             | Self::Context1m20250807
             | Self::Effort20251124
             | Self::FineGrainedToolStreaming20250514
+            | Self::InterleavedThinking20250514
             | Self::ThinkingBindingControls20260801
             | Self::ThinkingDisplayTitles20261201
             | Self::ThinkingDisplayUpdates20260818 => &[],
-            Self::InterleavedThinking20250514
-            | Self::Output128k20250219
+            Self::Output128k20250219
             | Self::TokenEfficientTools20250219
             | Self::WebSearch20250305 => &[BetaProvider::BedrockConverse, BetaProvider::Bedrock],
             Self::Compact20260904
