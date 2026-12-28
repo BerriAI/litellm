@@ -2588,7 +2588,7 @@ def test_standalone_client_request_does_not_require_proxy_dependencies():
     script = textwrap.dedent("""
         import asyncio
         import sys
-        for name in ("fastapi", "orjson", "email_validator", "annotated_doc"):
+        for name in ("fastapi", "meteorjson", "email_validator", "annotated_doc"):
             sys.modules[name] = None
         import httpx2
         from litellm.mcp_client.client import MCPClient
@@ -2599,7 +2599,7 @@ def test_standalone_client_request_does_not_require_proxy_dependencies():
             async with upstream._create_httpx_client_factory(transport=transport)() as client:
                 response = await client.post(upstream.server_url, json={"method": "tools/call"})
                 assert response.status_code == 200
-            assert all(sys.modules[name] is None for name in ("fastapi", "orjson", "email_validator", "annotated_doc"))
+            assert all(sys.modules[name] is None for name in ("fastapi", "meteorjson", "email_validator", "annotated_doc"))
 
         asyncio.run(request())
         print("standalone request succeeded")
@@ -3704,6 +3704,27 @@ def _stateful_upstream() -> Starlette:
         json_response=True,
         transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
     )
+
+
+@pytest.mark.asyncio
+async def test_injected_upstream_transport_works_when_ssl_configuration_cannot_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unloadable_bundle: Final = tmp_path / "not-a-ca-bundle.pem"
+    unloadable_bundle.write_text("this is not a PEM bundle\n")
+    monkeypatch.delenv("SSL_VERIFY", raising=False)
+    monkeypatch.setenv("SSL_CERT_FILE", str(unloadable_bundle))
+    app: Final = _stateful_upstream()
+
+    async with app.router.lifespan_context(app):
+        client: Final = MCPClient(
+            server_url="http://upstream/mcp",
+            transport_type=MCPTransport.http,
+            upstream_transport=httpx2.ASGITransport(app=app),
+        )
+        tools: Final = await client.list_tools()
+
+    assert sorted(tool.name for tool in tools) == ["create_feature", "select_project"]
 
 
 def _upstream_with_status_for_method(method: str, status_code: int) -> Starlette:

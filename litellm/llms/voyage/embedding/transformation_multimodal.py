@@ -109,8 +109,7 @@ class VoyageMultimodalEmbeddingConfig(BaseEmbeddingConfig):
                     "Got an image content block without a `url`."
                 )
             if isinstance(image_url, str) and image_url.startswith("data:image/"):
-                _, _, encoded = image_url.partition(",")
-                return {"type": "image_base64", "image_base64": encoded}
+                return {"type": "image_base64", "image_base64": image_url}
             return {"type": "image_url", "image_url": image_url}
         return item
 

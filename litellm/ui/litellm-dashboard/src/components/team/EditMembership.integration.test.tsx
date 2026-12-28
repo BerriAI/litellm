@@ -106,6 +106,29 @@ describe("EditMembership submit payload", () => {
     });
   });
 
+  it("keeps the edited member's email and user id when someone types over them", async () => {
+    renderEdit(teamMemberConfig, { user_id: "u1", user_email: "a@b.com", role: "user" });
+
+    const user = userEvent.setup();
+    const replaceAll = { initialSelectionStart: 0, initialSelectionEnd: Number.MAX_SAFE_INTEGER };
+    await user.type(screen.getByLabelText("Email"), "admin@b.com", replaceAll);
+    await user.type(screen.getByLabelText("User ID"), "admin", replaceAll);
+    save();
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(submitted()).toMatchObject({ user_email: "a@b.com", user_id: "u1" });
+  });
+
+  it("saves a budget change for a member whose stored email the add form would reject", async () => {
+    renderEdit(teamMemberConfig, { user_id: "u1", user_email: "josé@corp.com", role: "user" });
+
+    fireEvent.change(screen.getByLabelText("Team Member Budget (USD)"), { target: { value: "25" } });
+    save();
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledOnce());
+    expect(submitted()).toMatchObject({ user_email: "josé@corp.com", user_id: "u1", max_budget_in_team: "25" });
+  });
+
   it("shows Never resets and submits a null duration for a member without a reset period", async () => {
     renderEdit(teamMemberConfig, { user_id: "u1", user_email: "a@b.com", role: "user" });
 
@@ -346,12 +369,20 @@ describe("EditMembership submit payload", () => {
   );
 
   it.each(["not-an-email", "john@@example.com", "john tag@example.com", "john@example#com"])(
-    "blocks submission for an invalid address: %s",
+    "blocks adding a member with an invalid address: %s",
     async (user_email) => {
-      renderEdit(orgMemberConfig, { user_id: "u1", user_email: "a@b.com", role: "user" });
+      renderWithProviders(
+        <EditMembership
+          visible
+          onCancel={vi.fn()}
+          onSubmit={onSubmit}
+          mode="add"
+          config={{ ...orgMemberConfig, title: "Add Member", defaultRole: "user" } as never}
+        />,
+      );
 
       fireEvent.change(screen.getByLabelText("Email"), { target: { value: user_email } });
-      save();
+      fireEvent.click(screen.getByRole("button", { name: "Add Member" }));
 
       expect(await screen.findByText("Please enter a valid email!")).toBeInTheDocument();
       expect(onSubmit).not.toHaveBeenCalled();

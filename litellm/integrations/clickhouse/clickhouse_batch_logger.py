@@ -17,7 +17,6 @@ from litellm._logging import verbose_logger
 from litellm.constants import (
     CLICKHOUSE_BATCH_SIZE,
     CLICKHOUSE_FLUSH_INTERVAL_SECONDS,
-    CLICKHOUSE_MAX_BUFFERED_ROWS,
     CLICKHOUSE_MAX_RETRIES,
 )
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
@@ -63,10 +62,6 @@ class ClickHouseBatchLogger(CustomBatchLogger):
             if self._stop.is_set():
                 return
             await self.flush_queue()
-
-    def is_full(self) -> bool:
-        """Backpressure signal: producers should reject (429) instead of enqueueing."""
-        return len(self.log_queue) >= CLICKHOUSE_MAX_BUFFERED_ROWS
 
     def enqueue(self, rows: Sequence[Mapping[str, object]]) -> None:
         """Never awaits ClickHouse. Kicks off an early flush once a full batch is queued."""

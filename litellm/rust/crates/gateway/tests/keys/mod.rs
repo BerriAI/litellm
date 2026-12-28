@@ -134,6 +134,17 @@ impl Held {
         statements.execute(self.postgres.pool()).await.unwrap();
     }
 
+    pub async fn recorded_spend(&self) -> Vec<f64> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture query over the migrated database"
+        )]
+        sqlx::query_scalar(r#"SELECT spend FROM "LiteLLM_SpendLogs""#)
+            .fetch_all(self.postgres.pool())
+            .await
+            .unwrap()
+    }
+
     /// Every `LiteLLM_UserTable` row, each as an object of its columns.
     pub async fn users(&self) -> Vec<Value> {
         #[expect(
@@ -157,6 +168,24 @@ impl Held {
         )));
         statement.execute(&mut *transaction).await.unwrap();
         transaction
+    }
+
+    /// Ends the connection of every read waiting on a lock of `table`, as a database that goes
+    /// away mid-read does.
+    pub async fn end_reads_waiting_on(&self, table: &str) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture statements are outside the compile-checked query set"
+        )]
+        let statement = sqlx::query(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND position($1 in query) > 0",
+        );
+        statement
+            .bind(table)
+            .execute(self.postgres.pool())
+            .await
+            .unwrap();
     }
 
     /// Where a config names this database, as `general_settings.database_url`.

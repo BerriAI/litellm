@@ -1,14 +1,13 @@
-
 import time
 import pytest
 import requests
-
 
 
 import responses
 
 from litellm.proxy.client import Client, ModelsManagementClient
 from litellm.proxy.client.exceptions import NotFoundError, UnauthorizedError
+from litellm.types.router import updateDeployment
 
 
 @pytest.fixture
@@ -210,9 +209,7 @@ def test_new_without_model_info(client):
     model_name = "gpt-4"
     model_params = {"model": "openai/gpt-4", "api_base": "https://api.openai.com/v1"}
 
-    request = client.new(
-        model_name=model_name, model_params=model_params, return_request=True
-    )
+    request = client.new(model_name=model_name, model_params=model_params, return_request=True)
 
     # Check request body doesn't include model_info
     assert request.json == {"model_name": model_name, "litellm_params": model_params}
@@ -468,18 +465,14 @@ def test_get_invalid_params():
     client = ModelsManagementClient(base_url="http://localhost:8000")
 
     # Test with no parameters
-    with pytest.raises(ValueError, match='Exactly one of model_id or model_name must be provided') as exc_info:
+    with pytest.raises(ValueError, match="Exactly one of model_id or model_name must be provided") as exc_info:
         client.get()
-    assert "Exactly one of model_id or model_name must be provided" in str(
-        exc_info.value
-    )
+    assert "Exactly one of model_id or model_name must be provided" in str(exc_info.value)
 
     # Test with both parameters
-    with pytest.raises(ValueError, match='Exactly one of model_id or model_name must be provided') as exc_info:
+    with pytest.raises(ValueError, match="Exactly one of model_id or model_name must be provided") as exc_info:
         client.get(model_id="123", model_name="gpt-4")
-    assert "Exactly one of model_id or model_name must be provided" in str(
-        exc_info.value
-    )
+    assert "Exactly one of model_id or model_name must be provided" in str(exc_info.value)
 
 
 @responses.activate
@@ -546,11 +539,7 @@ def test_get_not_found(client):
     responses.add(
         responses.GET,
         f"{client._base_url}/v1/model/info",
-        json={
-            "data": [
-                {"model_name": "gpt-3.5-turbo", "model_info": {"id": "other-model"}}
-            ]
-        },
+        json={"data": [{"model_name": "gpt-3.5-turbo", "model_info": {"id": "other-model"}}]},
         status=200,
     )
 
@@ -617,9 +606,8 @@ def test_update_request_creation(client, base_url, api_key):
 
     # Check request body
     assert request.json == {
-        "id": model_id,
         "litellm_params": model_params,
-        "model_info": model_info,
+        "model_info": {**model_info, "id": model_id},
     }
 
 
@@ -628,12 +616,38 @@ def test_update_without_model_info(client):
     model_id = "model-123"
     model_params = {"model": "openai/gpt-4", "api_base": "https://api.openai.com/v1"}
 
+    request = client.update(model_id=model_id, model_params=model_params, return_request=True)
+
+    assert request.json == {"litellm_params": model_params, "model_info": {"id": model_id}}
+
+
+@pytest.mark.parametrize("model_info", [None, {"tier": "paid"}, {"id": "model-123", "tier": "paid"}])
+def test_update_sends_model_id_where_the_proxy_reads_it(client, model_info):
+    """POST /model/update picks its target from model_info.id, so model_id has to land there"""
     request = client.update(
-        model_id=model_id, model_params=model_params, return_request=True
+        model_id="model-123",
+        model_params={"model": "openai/gpt-4"},
+        model_info=model_info,
+        return_request=True,
     )
 
-    # Check request body doesn't include model_info
-    assert request.json == {"id": model_id, "litellm_params": model_params}
+    parsed = updateDeployment(**request.json)
+    assert parsed.model_info is not None
+    assert parsed.model_info.id == "model-123"
+
+
+@pytest.mark.parametrize("model_id", ["777", 777])
+def test_update_accepts_an_integer_model_info_id_for_the_same_model(client, model_id):
+    request = client.update(
+        model_id=model_id,
+        model_params={"rpm": 9},
+        model_info={"id": 777},
+        return_request=True,
+    )
+
+    parsed = updateDeployment(**request.json)
+    assert parsed.model_info is not None
+    assert parsed.model_info.id == "777"
 
 
 @responses.activate
@@ -747,3 +761,14 @@ def test_list_gives_up_at_the_timeout_instead_of_hanging(hanging_server):
         client.list()
 
     assert time.monotonic() - started < 10
+
+
+def test_update_rejects_model_info_id_for_another_model(client):
+    """A model_info id naming a different model must not silently pick or lose the update target"""
+    with pytest.raises(ValueError, match="other-model"):
+        client.update(
+            model_id="model-123",
+            model_params={"model": "openai/gpt-4"},
+            model_info={"id": "other-model"},
+            return_request=True,
+        )
