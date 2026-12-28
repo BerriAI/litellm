@@ -156,9 +156,9 @@ class GuardrailsAI(CustomGuardrail):
     async def _validated_text_or_original(self, text: str, request_data: dict[str, object]) -> str:
         try:
             return await self._validated_text(text, request_data)
-        except Exception as e:  # noqa: BLE001  # a tool output the guard cannot clear must not unmask the other texts
+        except Exception as e:  # noqa: BLE001  # a text the guard cannot clear must not unmask the other texts
             verbose_proxy_logger.warning(
-                "Guardrails AI: a tool output failed validation (%s), so it is logged unmasked", type(e).__name__
+                "Guardrails AI: a message text failed validation (%s), so it is logged unmasked", type(e).__name__
             )
             return text
 
@@ -167,7 +167,7 @@ class GuardrailsAI(CustomGuardrail):
         messages: Sequence[AllMessageValues],
         request_data: dict[str, object],
         *,
-        keep_failed_tool_outputs: bool,
+        keep_failed_texts: bool,
     ) -> Sequence[AllMessageValues] | None:
         from litellm.litellm_core_utils.prompt_templates.common_utils import (
             current_turn_tool_output_fields,
@@ -180,10 +180,11 @@ class GuardrailsAI(CustomGuardrail):
         tool_fields: Final = (
             () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
         )
-        validate_tool_text: Final = (
-            self._validated_text_or_original if keep_failed_tool_outputs else self._validated_text
+        validate_tool_text: Final = self._validated_text_or_original if keep_failed_texts else self._validated_text
+        validate_prompt: Final = (
+            self._validated_text_or_original if keep_failed_texts and tool_fields else self._validated_text
         )
-        validated_text: Final = None if text is None else await self._validated_text(text, request_data)
+        validated_text: Final = None if text is None else await validate_prompt(text, request_data)
         updated_text: Final = None if validated_text == text else validated_text
         validated_tool_texts: Final = await gather_then_raise_first_failure(
             validate_tool_text(field.text, request_data) for field in tool_fields
@@ -207,7 +208,7 @@ class GuardrailsAI(CustomGuardrail):
             return data
 
         messages: Final[Sequence[AllMessageValues]] = data["messages"]
-        screened: Final = await self._screened_messages(messages, data, keep_failed_tool_outputs=False)
+        screened: Final = await self._screened_messages(messages, data, keep_failed_texts=False)
         if screened is not None:
             data["messages"] = screened
 
@@ -242,7 +243,7 @@ class GuardrailsAI(CustomGuardrail):
         if call_type not in ("acompletion", "completion") or not isinstance(messages, list):
             return kwargs, result
         chat_messages: Final = cast("list[AllMessageValues]", messages)  # cast-ok: isinstance(list) checked above
-        screened: Final = await self._screened_messages(chat_messages, kwargs, keep_failed_tool_outputs=True)
+        screened: Final = await self._screened_messages(chat_messages, kwargs, keep_failed_texts=True)
         if screened is None:
             return kwargs, result
         return {**kwargs, "messages": screened}, result

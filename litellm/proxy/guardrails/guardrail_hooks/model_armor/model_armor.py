@@ -31,8 +31,13 @@ from litellm.litellm_core_utils.core_helpers import (
     get_metadata_variable_name_from_kwargs,
     get_or_create_metadata_bucket,
 )
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    current_turn_tool_output_fields,
+    get_last_user_message,
+)
 from litellm.llms.base_llm.guardrail_translation.utils import (
     choice_refusal,
+    effective_scan_only_tool_results_for_guardrail,
     effective_skip_tool_message_for_guardrail,
 )
 from litellm.llms.custom_httpx.http_handler import (
@@ -952,12 +957,7 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         if self.should_run_guardrail(data=data, event_type=GuardrailEventHooks.post_call) is not True:
             return
 
-        # Extract content from response
-        content: Final = (
-            self._responses_api_response_text(response)
-            if isinstance(response, ResponsesAPIResponse)
-            else self._extract_content_from_response(response)
-        )
+        content: Final = self._response_content(response)
         if not content:
             verbose_proxy_logger.debug("Model Armor: No text content to process in response, skipping guardrail")
             return
@@ -1139,6 +1139,96 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 tool_calls_to_check=tool_calls,
             )
         return "".join((*texts, *(json.dumps(tool_call) for tool_call in tool_calls)))
+
+    def _response_content(self, response: object) -> str:
+        return (
+            self._responses_api_response_text(response)
+            if isinstance(response, ResponsesAPIResponse)
+            else self._extract_content_from_response(response)
+        )
+
+    def _contents_to_scan(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: Mapping[str, object],
+        input_type: Literal["request", "response"],
+        texts: tuple[str, ...],
+    ) -> tuple[str, ...]:
+        mirrors_hooks: Final = self._event_hook_is_event_type(
+            GuardrailEventHooks.logging_only
+        ) and not effective_scan_only_tool_results_for_guardrail(self)
+        contents: Final = (
+            ("\n".join(texts),)
+            if not mirrors_hooks
+            else self._logged_request_contents(inputs, texts)
+            if input_type == "request"
+            else (self._logged_response_content(inputs, request_data, texts),)
+        )
+        return tuple(content for content in contents if content)
+
+    async def _recorded_scan(
+        self,
+        text: str,
+        *,
+        scanned: Callable[[str], Awaitable[_ModelArmorResponse]],
+        fails_open: Callable[[Exception], bool],
+        request_data: dict[str, object],
+        mask: bool,
+        partial_scan_fails: bool,
+    ) -> _ModelArmorResponse | None:
+        start_time: Final = time.time()
+        try:
+            scan: Final = await scanned(text)
+        except Exception as e:
+            if not fails_open(e):
+                raise
+            return None
+        end_time: Final = time.time()
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response=self._build_logging_response(scan),
+            request_data=request_data,
+            guardrail_status=self._scan_status(scan, mask=mask, partial_scan_fails=partial_scan_fails),
+            guardrail_provider="model_armor",
+            start_time=start_time,
+            end_time=end_time,
+            duration=end_time - start_time,
+        )
+        return scan
+
+    def _scan_status(
+        self, scan: _ModelArmorResponse, *, mask: bool, partial_scan_fails: bool
+    ) -> Literal["guardrail_flagged", "guardrail_failed_to_respond", "success"]:
+        if self._should_block_content(scan, allow_sanitization=mask):
+            return "guardrail_flagged"
+        if partial_scan_fails and self._skipped_a_filter(scan):
+            return "guardrail_failed_to_respond"
+        return "success"
+
+    def _logged_request_contents(self, inputs: GenericGuardrailAPIInputs, texts: tuple[str, ...]) -> tuple[str, ...]:
+        messages: Final = inputs.get("structured_messages")
+        if not messages:
+            return ("\n".join(texts),)
+        prompt: Final = get_last_user_message(messages)
+        tool_fields: Final = (
+            () if effective_skip_tool_message_for_guardrail(self) else current_turn_tool_output_fields(messages)
+        )
+        tool_output_chunks: Final = chain.from_iterable(
+            split_text_at_whitespace(field.text, MODEL_ARMOR_TEXT_CHUNK_CHARACTERS) for field in tool_fields
+        )
+        return (*((prompt,) if prompt else ()), *tool_output_chunks)
+
+    def _logged_response_content(
+        self, inputs: GenericGuardrailAPIInputs, request_data: Mapping[str, object], texts: tuple[str, ...]
+    ) -> str:
+        response: Final = request_data.get("response")
+        legacy_function_call: Final = isinstance(response, litellm.ModelResponse) and any(
+            choice.message.function_call for choice in response.choices
+        )
+        scans_calls: Final = bool(inputs.get("tool_calls")) or legacy_function_call
+        if not scans_calls or not isinstance(response, (litellm.ModelResponse, ResponsesAPIResponse)):
+            return "\n".join(texts)
+        reply: Final = self._response_content(response)
+        return "\n".join((reply, *(text for text in texts if text not in reply)))
 
     def _extract_streaming_content(self, assembled_response: object) -> str:
         """Text to scan from an assembled stream, for every endpoint shape this hook serves."""
@@ -1432,9 +1522,13 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         input_type: Literal["request", "response"],
         logging_obj: "LiteLLMLoggingObj | None" = None,
     ) -> GenericGuardrailAPIInputs:
+        logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         unique_texts: Final = tuple(dict.fromkeys(text for text in inputs.get("texts") or () if text.strip()))
-        content: Final = "\n".join(unique_texts)
-        if not content:
+        logged_request: Final = (
+            logging_only and input_type == "request" and not effective_scan_only_tool_results_for_guardrail(self)
+        )
+        contents: Final = self._contents_to_scan(inputs, request_data, input_type, unique_texts)
+        if not contents:
             return inputs
 
         source: Final[Literal["user_prompt", "model_response"]] = (
@@ -1454,13 +1548,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 end_time=error_end_time,
                 duration=error_end_time - start_time,
             )
-            return fails_open_on_error or self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
+            return fails_open_on_error or logging_only
 
         fails_on_a_skipped_filter: Final = input_type == "response" and self._event_hook_is_event_type(
             GuardrailEventHooks.post_mcp_call
         )
 
-        logging_only: Final = self._event_hook_is_event_type(GuardrailEventHooks.logging_only)
         mask: Final = input_type == "response" and self.mask_response_content and not logging_only
 
         async def scanned(text: str, *, rescan: bool = False) -> _ModelArmorResponse:
@@ -1476,29 +1569,25 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise incomplete
             return scan
 
-        try:
-            armor_response: Final = await scanned(content)
-        except Exception as e:
-            if not fails_open(e):
-                raise
+        recorded_scan: Final = partial(
+            self._recorded_scan,
+            scanned=scanned,
+            fails_open=fails_open,
+            request_data=request_data,
+            mask=mask,
+            partial_scan_fails=fails_on_a_skipped_filter,
+        )
+
+        if logged_request:
+            for text in contents:
+                _ = await recorded_scan(text)
             return inputs
 
+        content: Final = contents[0]
+        armor_response: Final = await recorded_scan(content)
+        if armor_response is None:
+            return inputs
         flagged: Final = self._should_block_content(armor_response, allow_sanitization=mask)
-        partly_scanned: Final = fails_on_a_skipped_filter and self._skipped_a_filter(armor_response)
-        end_time: Final = time.time()
-        self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response=self._build_logging_response(armor_response),
-            request_data=request_data,
-            guardrail_status="guardrail_flagged"
-            if flagged
-            else "guardrail_failed_to_respond"
-            if partly_scanned
-            else "success",
-            guardrail_provider="model_armor",
-            start_time=start_time,
-            end_time=end_time,
-            duration=end_time - start_time,
-        )
         if flagged and not logging_only:
             raise HTTPException(
                 status_code=400,
