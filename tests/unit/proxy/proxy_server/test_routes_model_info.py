@@ -2185,8 +2185,11 @@ def test_model_group_info_lists_batch_only_to_the_team_that_owns_the_batch_deplo
 @pytest.mark.parametrize(
     ("team_id", "expected"),
     [
-        (None, {"terra": [922000, None], "terra-alias": [922000, None], "plain": [None]}),
-        ("team-a", {"terra": [922000, None, 400000], "terra-alias": [922000, None, 400000], "plain": [None]}),
+        (None, {"terra": [922000, None], "terra-alias": [922000, None], "plain": [None], "stale": [None]}),
+        (
+            "team-a",
+            {"terra": [922000, None, 400000], "terra-alias": [922000, None, 400000], "plain": [None], "stale": [None]},
+        ),
     ],
     ids=["no_team", "team_deployment_included"],
 )
@@ -2213,6 +2216,11 @@ def test_model_group_info_lists_the_max_input_tokens_each_routable_deployment_se
                 "model_name": "plain",
                 "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-3"},
                 "model_info": {"key": "gpt-4o", "max_input_tokens": litellm.model_cost["gpt-4o"]["max_input_tokens"]},
+            },
+            {
+                "model_name": "stale",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "fake-4"},
+                "model_info": {"key": "gpt-4o", "max_input_tokens": litellm.model_cost["gpt-4o"]["max_input_tokens"] + 1},
             },
         ],
         model_group_alias={"terra-alias": "terra"},

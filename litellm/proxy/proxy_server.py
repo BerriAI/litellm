@@ -21533,7 +21533,7 @@ async def model_group_info(
                 {
                     **group.model_dump(),
                     "configured_max_input_tokens": registry.group(
-                        lookup_id, field="max_input_tokens", team_id=user_api_key_dict.team_id
+                        lookup_id, field="uncopied_max_input_tokens", team_id=user_api_key_dict.team_id
                     ),
                 }
             )

@@ -79,7 +79,7 @@ from litellm.types.router import (
     ModelGroupInfo,
     codex_priority_value,
 )
-from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo
+from litellm.types.utils import COST_MAP_LOOKUP_KEY, ModelInfo, echoed_cost_map_fields
 from litellm.types.utils import ModelInfo as ModelMapInfo
 from litellm.utils import (
     catalog_with_runtime_registrations,
@@ -287,16 +287,27 @@ def _endpoint_list(endpoints: object) -> tuple[str, ...] | None:
     )
 
 
+def _saved_cost_map_entry(model_info: Mapping[str, object]) -> Mapping[str, object] | None:
+    catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
+    return GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
+
+
 def _operator_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
     """``_operator_max_input_tokens``: the deployment's own limit, skipping one a saved
-    ``/model/info`` response copied from the cost map, which is never above the cost map's
-    limit unless the cost map has lowered it since the copy was saved."""
+    ``/model/info`` response copied from the cost map."""
     model_info: Final = _configured_model_info(deployment)
-    limit: Final = coerce_token_limit(model_info.get("max_input_tokens"))
-    catalog_key: Final = model_info.get(COST_MAP_LOOKUP_KEY)
-    catalog_entry: Final = (
-        GetModelCostMap.loaded_model_cost_map().get(catalog_key) if isinstance(catalog_key, str) else None
-    )
+    catalog_entry: Final = _saved_cost_map_entry(model_info)
+    if catalog_entry is not None and "max_input_tokens" in echoed_cost_map_fields(model_info, catalog_entry):
+        return None
+    return coerce_token_limit(model_info.get("max_input_tokens"))
+
+
+def _uncopied_max_input_tokens(deployment: Mapping[str, object]) -> int | None:
+    """``_operator_max_input_tokens``, also skipping any limit at or above the cost map's on a row a
+    saved ``/model/info`` response wrote, since a copy saved before the cost map lowered that limit
+    looks like one an admin typed."""
+    limit: Final = _operator_max_input_tokens(deployment)
+    catalog_entry: Final = _saved_cost_map_entry(_configured_model_info(deployment))
     catalog_limit: Final = coerce_token_limit(catalog_entry.get("max_input_tokens")) if catalog_entry else None
     if limit is not None and catalog_limit is not None and limit >= catalog_limit:
         return None
@@ -1084,6 +1095,19 @@ class HostModelInfo:
         """
         return tuple(
             _operator_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
+        )
+
+    def _core_get_uncopied_max_input_tokens(
+        self, model_name: str, team_id: str | None = None
+    ) -> tuple[int | None, ...]:
+        """
+        _core_get_configured_max_input_tokens, except a deployment whose model_info
+        a saved /model/info response wrote also gives None for any limit at or
+        above the cost map's, since a copy saved before the cost map lowered it
+        cannot be told apart from a typed one.
+        """
+        return tuple(
+            _uncopied_max_input_tokens(deployment) for deployment in self._routable_deployments(model_name, team_id)
         )
 
     def _core_get_configured_codex_priorities(

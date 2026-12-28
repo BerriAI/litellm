@@ -326,7 +326,18 @@ def test_max_input_tokens_skip_a_value_a_saved_model_info_copied_from_the_cost_m
         ]
     )
 
-    assert core.registry().group("echo", field="max_input_tokens") == (None, catalog_limit - 1, None, catalog_limit + 1)
+    assert core.registry().group("echo", field="max_input_tokens") == (
+        None,
+        catalog_limit - 1,
+        catalog_limit + 1,
+        catalog_limit + 1,
+    )
+    assert core.registry().group("echo", field="uncopied_max_input_tokens") == (
+        None,
+        catalog_limit - 1,
+        None,
+        catalog_limit + 1,
+    )
 
 
 # -- deployment model info --------------------------------------------------------------------------
