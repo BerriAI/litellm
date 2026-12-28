@@ -257,6 +257,8 @@ class TestConfigureClaudeWithAVirtualKey:
         assert written["env"]["ANTHROPIC_AUTH_TOKEN"] == VALID_KEY
         assert "model" not in written and "ANTHROPIC_MODEL" not in written["env"]
         assert "Starting model: not pinned" in result.output
+        assert "all 0 of the proxy's models" not in result.output
+        assert "lists no models by name" in result.output
 
     @responses.activate
     def test_refuses_a_model_the_proxy_does_not_list(self, runner, paths):

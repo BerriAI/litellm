@@ -238,9 +238,11 @@ def _effort_with_false_as_none(
     model: str,
     base_model: str | None,
     custom_llm_provider: str,
+    call_sets_provider_reasoning: bool,
 ) -> RequestedReasoningEffort:
     effort_none_turns_thinking_off: Final = (
         reasoning_effort is None
+        and not call_sets_provider_reasoning
         and custom_llm_provider in _ROUTES_TURNING_THINKING_OFF_WITH_EFFORT_NONE
         and _false_leaves_thinking_on(
             thinking, reasoning_effort, model=model, base_model=base_model, custom_llm_provider=custom_llm_provider
@@ -409,6 +411,7 @@ def resolve_chat_reasoning(
     deployment_model_info: object,
     model_group: str | None,
     drop_params: bool,
+    call_sets_provider_reasoning: bool = False,
     remap_logger: RemapLogger = verbose_logger,
 ) -> ChatReasoning:
     def resolve(requested: RequestedReasoningEffort) -> DeploymentReasoningEffort:
@@ -437,6 +440,7 @@ def resolve_chat_reasoning(
             model=model,
             base_model=thinking_base_model,
             custom_llm_provider=custom_llm_provider,
+            call_sets_provider_reasoning=call_sets_provider_reasoning,
         )
     )
     output: Final = resolve(output_config).value
