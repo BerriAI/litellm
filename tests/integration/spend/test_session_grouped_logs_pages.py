@@ -197,6 +197,28 @@ def test_failure_filter_keeps_only_sessions_whose_outcome_failed(gateway: Gatewa
     assert pages[0].total == 2
 
 
+def test_session_id_filter_matches_a_full_id_exactly_and_any_other_value_as_a_substring(
+    gateway: Gateway, seeded: _Seeded
+) -> None:
+    longer_session: Final = f"{seeded.prefix}bb"
+    logged_at: Final = (datetime.fromisoformat(seeded.window["start_date"]) + timedelta(seconds=25)).isoformat()
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, api_key, "startTime", "endTime", model, '
+        "session_id, status, spend) VALUES (%s, 'acompletion', 'key-1', %s::timestamp, %s::timestamp, 'm-a', %s, "
+        "'success', 0)",
+        (f"{seeded.prefix}bb1", logged_at, logged_at, longer_session),
+    )
+
+    def sessions_matching(session_filter: str) -> set[tuple[str, str]]:
+        return set(_sessions(seeded, _cursor_walk(gateway, seeded, {"session_id": session_filter})))
+
+    logs_with_a_session_id: Final = {*_NEWEST_FIRST, ("bb", "key-1")} - {("e1", "key-1")}
+    assert sessions_matching(f"{seeded.prefix}b") == {("b", "key-1"), ("b", "key-2")}
+    assert sessions_matching(longer_session) == {("bb", "key-1")}
+    assert sessions_matching(seeded.prefix) == logs_with_a_session_id - {("f1", "key-1")}
+    assert sessions_matching("") == logs_with_a_session_id
+
+
 def test_model_filter_ranks_each_session_by_its_matching_rows_only(gateway: Gateway, seeded: _Seeded) -> None:
     pages: Final = _cursor_walk(gateway, seeded, {"model": "m-b"})
     assert _sessions(seeded, pages) == (("e1", "key-1"), ("b", "key-2"), ("b", "key-1"))

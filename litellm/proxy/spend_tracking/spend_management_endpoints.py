@@ -2603,6 +2603,23 @@ def _build_spend_log_search_condition(
     return _SpendLogSearchCondition(sql=sql, params=(search, start_date, end_date))
 
 
+async def _build_spend_log_session_condition(
+    prisma_client: PrismaClient,
+    session_id: str,
+    sql_conditions: Sequence[str],
+    sql_params: Sequence[object],
+    next_param_index: int,
+) -> _SpendLogSearchCondition:
+    exact_sql: Final = f"session_id = ${next_param_index}"
+    exact_probe: Final = f'SELECT 1 FROM "LiteLLM_SpendLogs" WHERE {" AND ".join((*sql_conditions, exact_sql))} LIMIT 1'
+    if session_id and await _query_spend_logs(prisma_client, exact_probe, *sql_params, session_id):
+        return _SpendLogSearchCondition(sql=exact_sql, params=(session_id,))
+    like_escaped_session_id: Final = session_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return _SpendLogSearchCondition(
+        sql=f"session_id LIKE ${next_param_index}", params=(f"%{like_escaped_session_id}%",)
+    )
+
+
 @router.get(
     "/spend/logs/v2",
     tags=["Budget & Spend Tracking"],
@@ -2637,7 +2654,10 @@ async def ui_view_spend_logs(
     ),
     session_id: str | None = fastapi.Query(
         default=None,
-        description="Filter spend logs by exact session_id",
+        description=(
+            "Filter spend logs by session_id. A full session_id that has logs matches exactly, "
+            "and any other value is a partial string match"
+        ),
     ),
     team_id: str | None = fastapi.Query(
         default=None,
@@ -3018,8 +3038,11 @@ async def ui_view_spend_logs(
             p += len(scope_params)
 
         if session_id is not None and isinstance(session_id, str):
-            sql_conditions.append(f"session_id = ${p}")
-            sql_params.append(session_id)
+            session_condition: Final = await _build_spend_log_session_condition(
+                prisma_client, session_id, sql_conditions, sql_params, p
+            )
+            sql_conditions.append(session_condition.sql)
+            sql_params.extend(session_condition.params)
             p += 1
 
         scope_api_keys: Final = (

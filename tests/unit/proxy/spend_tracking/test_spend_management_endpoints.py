@@ -142,6 +142,7 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
         msg = re.search(r"error_message' LIKE \$(\d+)", cond)
         credential = re.fullmatch(r"metadata->>'used_client_oauth_token' = \$(\d+)", cond)
         sess = re.fullmatch(r"session_id = \$(\d+)", cond)
+        sess_like = re.fullmatch(r"session_id LIKE \$(\d+)", cond)
         status = re.fullmatch(r"status = \$(\d+)", cond)
         api_key_not_in = re.fullmatch(r"api_key NOT IN \(\$(\d+), \$(\d+)\)", cond)
         api_key_any = re.fullmatch(r"api_key = ANY\(\$(\d+)::text\[\]\)", cond)
@@ -172,6 +173,8 @@ def _reconstruct_ui_where_from_sql(sql_query, params):
                 where["span_type"] = "batch"
         elif sess:
             where["session_id"] = {"equals": params[int(sess.group(1)) - 1]}
+        elif sess_like:
+            where["session_id"] = {"contains": str(params[int(sess_like.group(1)) - 1]).strip("%")}
         elif status:
             where["status"] = {"equals": params[int(status.group(1)) - 1]}
         elif api_key_any:
@@ -335,6 +338,8 @@ def make_ui_spend_logs_mock_prisma(
             if "COUNT(*)" in sql_query:
                 cap_plus_one = params[-1]
                 return [{"total_count": min(total, cap_plus_one)}]
+            if sql_query.rstrip().endswith("LIMIT 1"):
+                return filtered[:1]
             if "unnest(" in sql_query:
                 return [
                     row
@@ -1167,10 +1172,10 @@ async def test_ui_view_spend_logs_search_with_user_filter_is_not_narrowed_to_the
     [
         ("session-filter-demo-1", {"req1", "req2"}),
         ("session-filter-demo-2", {"req3"}),
-        ("session-filter-demo", set()),
-        ("session-filter", set()),
-        ("demo", set()),
+        ("session-filter-demo", {"req1", "req2", "req3", "req5"}),
+        ("demo", {"req1", "req2", "req3", "req5"}),
         ("no-such-session", set()),
+        ("", {"req1", "req2", "req3", "req4", "req5"}),
     ],
 )
 async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_id_query, expected_request_ids):
@@ -1191,13 +1196,16 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
         make_log("req2", "session-filter-demo-1"),
         make_log("req3", "session-filter-demo-2"),
         make_log("req4", "unrelated-abc"),
+        make_log("req5", "session-filter-demo-10"),
     ]
 
     def filter_by_session(where):
         session_filter = where.get("session_id")
         if session_filter is None:
             return mock_spend_logs
-        return [log for log in mock_spend_logs if session_filter["equals"] == log["session_id"]]
+        if "equals" in session_filter:
+            return [log for log in mock_spend_logs if session_filter["equals"] == log["session_id"]]
+        return [log for log in mock_spend_logs if session_filter["contains"] in log["session_id"]]
 
     monkeypatch.setattr(
         "litellm.proxy.proxy_server.prisma_client",
@@ -1220,7 +1228,7 @@ async def test_ui_view_spend_logs_with_session_id(client, monkeypatch, session_i
     data = response.json()
     assert data["total"] == len(expected_request_ids)
     assert {log["request_id"] for log in data["data"]} == expected_request_ids
-    assert all(session_id_query == log["session_id"] for log in data["data"])
+    assert all(session_id_query in log["session_id"] for log in data["data"])
 
 
 # Mock spend logs with distinct values for sorting tests.
