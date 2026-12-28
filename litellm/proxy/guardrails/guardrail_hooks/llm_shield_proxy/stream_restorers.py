@@ -124,8 +124,9 @@ class AnthropicSSERestorer:
     does not open like SSE at all is passed through chunk by chunk, never buffered.
     """
 
-    def __init__(self, step: StreamStep) -> None:
+    def __init__(self, step: StreamStep, arguments_step: StreamStep | None = None) -> None:
         self._step: Final = step
+        self._arguments_step: Final = arguments_step or step
         self._carries: Final[dict[int, str]] = {}  # mutable-ok: per-block windows advanced in place.
         self._delta_types: Final[dict[int, str]] = {}  # mutable-ok: each block's delta type, for its flush.
         self._pending = b""
@@ -222,11 +223,15 @@ class AnthropicSSERestorer:
         text: Final = delta.get(field) if field is not None else None
         if field is None or not isinstance(text, str) or not text:
             return False
-        emitted, remaining = await self._step(text, self._carries.get(index, ""), False)
+        step: Final = self._step_for(delta_type)
+        emitted, remaining = await step(text, self._carries.get(index, ""), False)
         self._carries[index] = remaining
         self._delta_types[index] = delta_type
         delta[field] = emitted
         return True
+
+    def _step_for(self, delta_type: str) -> StreamStep:
+        return self._arguments_step if delta_type == "input_json_delta" else self._step
 
     async def _flush(self, index: int) -> bytes:
         """One synthetic delta frame carrying whatever `index`'s window still holds."""
@@ -235,7 +240,7 @@ class AnthropicSSERestorer:
         field: Final = ANTHROPIC_DELTA_FIELDS.get(delta_type) if isinstance(delta_type, str) else None
         if not carry or field is None:
             return b""
-        text, _ = await self._step("", carry, True)
+        text, _ = await self._step_for(delta_type)("", carry, True)
         if not text:
             return b""
         event: Final[JsonBody] = {
@@ -269,8 +274,9 @@ class ResponsesStreamRestorer:
       restored the same way the non-streaming reply is.
     """
 
-    def __init__(self, step: StreamStep, rehydrate: Rehydrate) -> None:
+    def __init__(self, step: StreamStep, rehydrate: Rehydrate, arguments_step: StreamStep | None = None) -> None:
         self._step: Final = step
+        self._arguments_step: Final = arguments_step or step
         self._rehydrate: Final = rehydrate
         self._carries: Final[dict[ResponsesStreamKey, str]] = {}  # mutable-ok: per-stream windows advanced in place.
         self._last_deltas: Final[dict[ResponsesStreamKey, object]] = {}  # mutable-ok: newest delta per stream.
@@ -326,17 +332,20 @@ class ResponsesStreamRestorer:
         if not isinstance(text, str) or not text:
             return
         key: Final = responses_stream_key(event, kind)
-        emitted, remaining = await self._step(text, self._carries.get(key, ""), False)
+        emitted, remaining = await self._step_for(key)(text, self._carries.get(key, ""), False)
         self._carries[key] = remaining
         self._last_deltas[key] = event
         write_field(event, "delta", emitted)
+
+    def _step_for(self, key: ResponsesStreamKey) -> StreamStep:
+        return self._arguments_step if key[0].endswith("_arguments") else self._step
 
     async def _flush(self, key: ResponsesStreamKey) -> tuple[object, ...]:
         carry: Final = self._carries.pop(key, "")
         template: Final = self._last_deltas.pop(key, None)
         if not carry or template is None:
             return ()
-        text, _ = await self._step("", carry, True)
+        text, _ = await self._step_for(key)("", carry, True)
         if not text:
             return ()
         flush: Final = copy.deepcopy(template)
