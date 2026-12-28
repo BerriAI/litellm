@@ -190,12 +190,13 @@ from litellm.router_rust.routing_stores import (
 )
 from litellm.router_rust.steps.access import caller_fields, pinned_deployment_wildcard_grant, selection_refusal
 from litellm.router_rust.steps.callbacks import OptionalChecks, RustOptionalChecks, narrowed_for_custom_pick
+from litellm.router_rust.steps.capabilities import lacks_capability, requested_capabilities
 from litellm.router_rust.steps.plugins import SYNC_PATH_MESSAGE, candidate_models, run_plugins
 from litellm.router_rust.steps.precall import (
     DECISIONS_MEDIA_CALL_TYPES,
     PreCallFacts,
     cannot_serve_route,
-    declares_no_vision,
+    declares_no_support,
     refuses_decisions_media,
     request_carries_file_input,
     request_carries_image,
@@ -709,6 +710,10 @@ def _plain(value: object) -> object:
 def _document(value: object) -> Mapping[str, object]:
     """A mapping as the plain JSON document the Rust core reads."""
     return as_str_mapping(_plain(value)) or {}
+
+
+def _lacks_any(deployment: Mapping[str, object], group: str, capabilities: Sequence[str]) -> bool:
+    return any(lacks_capability(deployment, group, capability) for capability in capabilities)
 
 
 def _as_list(value: object) -> Sequence[object]:
@@ -3068,6 +3073,7 @@ class RustCore(
         # The generic handler `_route_capability_pin` names: a call only some providers serve
         # drops the others, and a Decisions call carrying media skips the deployments refusing it.
         handler: Final = plan.handler
+        capabilities: Final = requested_capabilities(request, handler)
         decisions_media: Final = handler in DECISIONS_MEDIA_CALL_TYPES and bool(
             request.get("audio")
             or request.get("videos")
@@ -3080,6 +3086,7 @@ class RustCore(
             **({"endpoint": endpoint} if endpoint is not None else {}),
             **({"web_search": True} if web_search else {}),
             **({"route_handler": handler} if serves_route_capability(handler) else {}),
+            **({"requested_capabilities": list(capabilities)} if capabilities else {}),
             **({"decisions_media": True} if decisions_media else {}),
             # `batch_create_routing`: a batch create and its file upload keep to the deployments that can run batches.
             **({"batch_create": True} if _routes_as_batch_create(plan, request) else {}),
@@ -3740,7 +3747,7 @@ class RustCore(
         return [
             str(id)
             for id in _as_list(step.get("candidates"))
-            if declares_no_vision(as_str_mapping(self._handle.deployment(str(id))) or {}, group)
+            if declares_no_support(as_str_mapping(self._handle.deployment(str(id))) or {}, group, "supports_vision")
         ]
 
     def _route_incapable(self, step: Mapping[str, object]) -> list[str]:  # mutable-ok: the step's answer
@@ -3751,6 +3758,32 @@ class RustCore(
             str(id)
             for id in _as_list(step.get("candidates"))
             if cannot_serve_route(as_str_mapping(self._handle.deployment(str(id))) or {}, group, handler)
+        ]
+
+    def _dropped_by_stage(
+        self, step: Mapping[str, object], request: Mapping[str, object]
+    ) -> list[str] | None:  # mutable-ok: the step's answer
+        """The candidates a filter stage drops, or None for a step of another stage."""
+        match step.get("stage"):
+            case "text_only":
+                return self._text_only(step)
+            case "route_incapable":
+                return self._route_incapable(step)
+            case "lacks_capabilities":
+                return self._lacks_capabilities(step)
+            case "media_refusing":
+                return self._media_refusing(step, request)
+            case _:
+                return None
+
+    def _lacks_capabilities(self, step: Mapping[str, object]) -> list[str]:  # mutable-ok: the step's answer
+        """The candidates that lack one of the step's capabilities."""
+        group: Final = str(step.get("model_group"))
+        capabilities: Final = tuple(str(capability) for capability in _as_list(step.get("capabilities")))
+        return [
+            str(id)
+            for id in _as_list(step.get("candidates"))
+            if _lacks_any(as_str_mapping(self._handle.deployment(str(id))) or {}, group, capabilities)
         ]
 
     def _media_refusing(
@@ -3851,12 +3884,8 @@ class RustCore(
             return candidate_models(request)
         if step.get("stage") == "tags":
             return await self._answer_tags(step, request)
-        if step.get("stage") == "text_only":
-            return self._text_only(step)
-        if step.get("stage") == "route_incapable":
-            return self._route_incapable(step)
-        if step.get("stage") == "media_refusing":
-            return self._media_refusing(step, request)
+        if (dropped := self._dropped_by_stage(step, request)) is not None:
+            return dropped
         if step.get("stage") == "embedding_batch":
             return self._embedding_batch(step, request, input, tags=True)
         if step.get("stage") == "override_check":
@@ -3924,12 +3953,8 @@ class RustCore(
         if step.get("stage") == "callback_filters":
             # Only the async candidate lists run the callback filters.
             return step["candidates"]
-        if step.get("stage") == "text_only":
-            return self._text_only(step)
-        if step.get("stage") == "route_incapable":
-            return self._route_incapable(step)
-        if step.get("stage") == "media_refusing":
-            return self._media_refusing(step, request)
+        if (dropped := self._dropped_by_stage(step, request)) is not None:
+            return dropped
         if step.get("stage") == "embedding_batch":
             return self._embedding_batch(step, request, input, tags=False)
         if step.get("stage") == "override_check":
@@ -4588,6 +4613,9 @@ class _Selection:
             is_web_search_request(request)
         ):
             fields["web_search"] = True
+        capabilities: Final = requested_capabilities(request, None)
+        if capabilities:
+            fields["requested_capabilities"] = list(capabilities)
         # `_text_completion` wraps its sync pick in `endpoint_selection`.
         endpoint: Final = selected_endpoint()
         if endpoint is not None:

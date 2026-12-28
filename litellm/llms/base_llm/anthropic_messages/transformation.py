@@ -146,6 +146,10 @@ class BaseAnthropicMessagesConfig(ABC):
     def model_specific_anthropic_betas(self, model: str, litellm_params: GenericLiteLLMParams) -> frozenset[str]:
         return frozenset()
 
+    def forwards_anthropic_beta(self, beta: str, model: str, litellm_params: GenericLiteLLMParams) -> bool:
+        """Whether the request this config sends keeps the ``anthropic-beta`` value ``beta``."""
+        return True
+
     def supports_safeguards(self) -> bool:
         return True
 

@@ -84,6 +84,8 @@ pub(crate) enum Stage {
     TextOnly,
     /// `_deployment_serves_route`: return the candidates that cannot serve `handler`'s call.
     RouteIncapable { handler: String },
+    /// `lacks_capability`: return the candidates that lack one of `capabilities`.
+    LacksCapabilities { capabilities: Vec<String> },
     /// `_decisions_deployment_refuses_media`: return the candidates that refuse the call's media.
     MediaRefusing,
     /// `deployments_admitting_embedding_batch`: return the candidates the embedding pick keeps.
@@ -951,6 +953,9 @@ impl RouterHost for PythonRouterHost {
                 SelectStage::TextOnly => Stage::TextOnly,
                 SelectStage::RouteIncapable { handler } => Stage::RouteIncapable {
                     handler: handler.clone(),
+                },
+                SelectStage::LacksCapabilities { capabilities } => Stage::LacksCapabilities {
+                    capabilities: capabilities.clone(),
                 },
                 SelectStage::MediaRefusing => Stage::MediaRefusing,
                 SelectStage::EmbeddingBatch => Stage::EmbeddingBatch,

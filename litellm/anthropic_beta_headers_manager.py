@@ -242,6 +242,20 @@ def loaded_beta_headers_config() -> Mapping[str, object] | None:
     return _BETA_HEADERS_CONFIG
 
 
+def read_beta_headers_config_without_fetching(read: Callable[[], _BuiltT]) -> _BuiltT:
+    """Run `read` against the loaded config, or the bundled one while none is loaded, and then load the config on
+    the loader thread, so a read on the event loop never waits for the fetch"""
+    unloaded_config_read: Final = threading.Event()
+    token: Final = _UNLOADED_CONFIG_READ.set(unloaded_config_read)
+    try:
+        answer: Final = read()
+    finally:
+        _UNLOADED_CONFIG_READ.reset(token)
+    if unloaded_config_read.is_set():
+        load_beta_headers_config_in_background()
+    return answer
+
+
 def _cache_beta_headers_config() -> None:
     try:
         _load_beta_headers_config()

@@ -3148,6 +3148,7 @@ class _SelectStep(_Step):
         "tags",
         "pre_call",
         "text_only",
+        "lacks_capabilities",
         "callback_filters",
         "routing_plugins",
         "provider_request",
@@ -3167,6 +3168,8 @@ class _SelectStep(_Step):
     # `callback_filters` only: the ids the request already failed on.
     excluded_ids: NotRequired[list[str]]
     skipped_ids: NotRequired[list[str]]
+    # `lacks_capabilities` only: the capabilities the request needs, as `requested_capabilities` names them.
+    capabilities: NotRequired[list[str]]
 
 # Pre-routing before a pick resolves `model`: answered with the model group to resolve instead
 # (a string), a custom strategy's deployment document (a mapping), or None.

@@ -62,6 +62,8 @@ struct ScriptedHost {
     /// Every callback filter run raises this, as a filter refusing the group does.
     callback_filter_refusal: Option<AttemptError>,
     text_only_ids: &'static [&'static str],
+    /// The deployments that declare a requested capability false.
+    lacking_ids: &'static [&'static str],
     /// The deployments the tag stage drops, as ones without the request's tags.
     untagged_ids: &'static [&'static str],
 }
@@ -299,6 +301,12 @@ impl RouterHost for ScriptedHost {
             return Ok(candidates
                 .into_iter()
                 .filter(|deployment| self.text_only_ids.contains(&deployment.id.as_str()))
+                .collect());
+        }
+        if matches!(stage, SelectStage::LacksCapabilities { .. }) {
+            return Ok(candidates
+                .into_iter()
+                .filter(|deployment| self.lacking_ids.contains(&deployment.id.as_str()))
                 .collect());
         }
         match self.pick_failures.lock().pop_front() {
@@ -6049,6 +6057,69 @@ fn with_first_info(info: serde_json::Value) -> RouterConfig {
         ]
     }))
     .unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_capability_request_skips_the_deployments_that_lack_it(config: RouterConfig) {
+    let host = Arc::new(ScriptedHost {
+        lacking_ids: &["a1"],
+        ..ScriptedHost::default()
+    });
+    let router = router(config, json!({}), host);
+    let request = RouterRequest {
+        requested_capabilities: vec!["supports_persistent_reasoning".into()],
+        ..request()
+    };
+    for _ in 0..16 {
+        let picked = router
+            .select(&Op::from("aresponses"), &request)
+            .await
+            .unwrap();
+        assert_eq!(picked.id, "a2");
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_capability_request_keeps_the_group_when_every_deployment_lacks_it(config: RouterConfig) {
+    let host = Arc::new(ScriptedHost {
+        lacking_ids: &["a1", "a2"],
+        ..ScriptedHost::default()
+    });
+    let router = router(config, json!({}), host.clone());
+    let request = RouterRequest {
+        requested_capabilities: vec!["supports_persistent_reasoning".into()],
+        ..request()
+    };
+    router.call(Op::from("aresponses"), request).await.unwrap();
+    assert_eq!(host.selected().len(), 1);
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_capability_request_falls_back_to_the_deployment_that_has_it() {
+    let config = serde_json::from_value(json!({"model_list": [
+        {"model_name": "primary", "litellm_params": {"model": "openai/a"}, "model_info": {"id": "a1"}},
+        {"model_name": "backup", "litellm_params": {"model": "openai/b"}, "model_info": {"id": "b1"}},
+        {"model_name": "backup", "litellm_params": {"model": "openai/c"}, "model_info": {"id": "b2"}},
+    ]}))
+    .unwrap();
+    let host = Arc::new(ScriptedHost {
+        lacking_ids: &["b1"],
+        ..ScriptedHost::failing("primary", vec![server_error()])
+    });
+    let router = router(
+        config,
+        json!({"num_retries": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let request = RouterRequest {
+        requested_capabilities: vec!["supports_persistent_reasoning".into()],
+        ..request()
+    };
+    router.call(Op::from("aresponses"), request).await.unwrap();
+    assert_eq!(host.selected(), ["a1", "b2"]);
 }
 
 #[rstest]
