@@ -1847,9 +1847,15 @@ WEATHER_CALL: Final = {
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
-    "tool_call", [{**WEATHER_CALL, "index": 0}, WEATHER_CALL], ids=["litellm-response-call", "hand-written-call"]
+    "tool_call",
+    [
+        {**WEATHER_CALL, "index": 0},
+        WEATHER_CALL,
+        {**WEATHER_CALL, "function": {**WEATHER_CALL["function"], "provider_specific_fields": {"thought_signature": "sig"}}},
+    ],
+    ids=["litellm-response-call", "hand-written-call", "gemini-signed-call"],
 )
-def test_cohere_v2_tool_result_turn_reaches_cohere_without_tool_call_index(
+def test_cohere_v2_tool_result_turn_reaches_cohere_with_only_the_tool_call_fields_cohere_takes(
     respx_mock: respx.MockRouter, tool_call: Mapping[str, object]
 ) -> None:
     route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(

@@ -105,6 +105,7 @@ _COHERE_PROVIDERS: Final = ("cohere_chat", "cohere")
 _VERSIONED_NAME: Final = re.compile(r"(.+)-(?:\d{2}-\d{4}|\d+\.\d+)")
 _COHERE_ASSISTANT_FIELDS: Final = frozenset({"role", "content", "tool_calls", "tool_plan", "citations"})
 _COHERE_TOOL_CALL_FIELDS: Final = frozenset({"id", "type", "function"})
+_COHERE_FUNCTION_FIELDS: Final = frozenset({"name", "arguments"})
 _HISTORY: Final = TypeAdapter(list[object])
 _SCHEMA_DEPTH_CHECKED: Final = 64
 _RESPONSE_FORMAT_SCHEMA_TOO_DEEP: Final = (
@@ -144,7 +145,11 @@ def _cohere_tool_call(tool_call: object) -> object:
     fields: Final = as_str_mapping(tool_call)
     if fields is None:
         return tool_call
-    return {key: value for key, value in fields.items() if key in _COHERE_TOOL_CALL_FIELDS}
+    kept: Final = {key: value for key, value in fields.items() if key in _COHERE_TOOL_CALL_FIELDS}
+    function: Final = as_str_mapping(kept.get("function"))
+    if function is None:
+        return kept
+    return {**kept, "function": {key: value for key, value in function.items() if key in _COHERE_FUNCTION_FIELDS}}
 
 
 def _cohere_assistant_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
