@@ -254,6 +254,34 @@ def _resolve_credential_from_service_key(service_key: object, cv: CredentialsVal
 SERVICE_KEY_FILE_FIELDS: Final = frozenset({"cert_file_path", "key_file_path"})
 
 
+def _decoded_credential_document(api_key: object) -> Mapping[str, object] | None:
+    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
+        return None
+    if not isinstance(api_key, (str, bytes, bytearray)):
+        return as_str_mapping(api_key)
+    try:
+        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
+        return as_str_mapping(
+            _DECODED_JSON.validate_python(json.loads(decoded)) if isinstance(decoded, str) else decoded
+        )
+    except (ValueError, RecursionError):
+        return None
+
+
+def credential_document_names_server_files(api_key: object) -> bool:
+    document: Final = _decoded_credential_document(api_key)
+    return document is not None and bool(document.keys() & SERVICE_KEY_FILE_FIELDS)
+
+
+def reject_credential_document_naming_server_files(api_key: object) -> None:
+    """A caller's credential document must never make LiteLLM read certificate or key files from its own disk."""
+    if credential_document_names_server_files(api_key):
+        raise ValueError(
+            "Rejected Request: an api_key credential document cannot name certificate or key files on the server. "
+            "Put the PEM inline in the document's certificate and key fields instead."
+        )
+
+
 def _service_key_document(
     service_key: str | Mapping[str, object] | None,
 ) -> str | Mapping[str, object] | None:

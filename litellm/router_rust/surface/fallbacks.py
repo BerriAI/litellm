@@ -36,8 +36,9 @@ def refuse_malformed_fallbacks(fallback_param: Sequence[object] | None) -> None:
 def rejected_fallback_target(targets: Sequence[object]) -> Exception | None:
     """The error ``run_async_fallback`` raises before its walk when a chain, from any list and of
     any level, has a dict target a request may not set (a server-owned federation field, an
-    ``oidc/`` api key): every target of that walk is refused."""
+    ``oidc/`` api key, a credential document naming server files): every target of that walk is refused."""
     from litellm.litellm_core_utils.credential_accessor import reject_api_key_secret_reference
+    from litellm.llms.sap.credentials import reject_credential_document_naming_server_files
     from litellm.types.router import reject_server_owned_wif_params
 
     for target in targets:
@@ -45,6 +46,7 @@ def rejected_fallback_target(targets: Sequence[object]) -> Exception | None:
             try:
                 reject_server_owned_wif_params(target)  # pyright: ignore[reportUnknownArgumentType]  # a chain as configured
                 reject_api_key_secret_reference(target)  # pyright: ignore[reportUnknownArgumentType]  # see above
+                reject_credential_document_naming_server_files(target.get("api_key"))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # see above
             except Exception as error:  # noqa: BLE001  # the walk's own refusal, reported as its failure
                 return error
     return None

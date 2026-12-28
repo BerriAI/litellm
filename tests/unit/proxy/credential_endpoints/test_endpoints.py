@@ -961,19 +961,22 @@ class TestNonAdminCannotPersistWifFieldsOnCredential:
         assert response.status_code == expected_status, response.text
         assert repository.create.await_count == (1 if expected_status == 200 else 0)
 
+    @pytest.mark.parametrize("in_embedding_config", [False, True], ids=["own_api_key", "embedding_config_api_key"])
     @pytest.mark.parametrize(
         "auth, expected_status",
         [(_as_non_admin, 403), (_as_admin, 200)],
         ids=["non_admin", "proxy_admin"],
     )
     def test_only_a_proxy_admin_can_create_a_credential_whose_service_key_names_server_files(
-        self, restore_credential_list, auth, expected_status: int
+        self, restore_credential_list, auth, expected_status: int, in_embedding_config: bool
     ):
+        service_key = {"api_key": _sap_key_naming_server_files()}
+        credential_values = {"litellm_embedding_config": service_key} if in_embedding_config else service_key
         with _repository_holding(None) as repository:
             response = _post_credential(
                 {
                     "credential_name": "sap-files",
-                    "credential_values": {"api_key": _sap_key_naming_server_files()},
+                    "credential_values": credential_values,
                     "credential_info": {"custom_llm_provider": "sap"},
                 },
                 auth=auth,

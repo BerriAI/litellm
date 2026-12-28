@@ -55,7 +55,10 @@ from litellm.litellm_core_utils.url_utils import (
 )
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
-from litellm.llms.sap.credentials import SERVICE_KEY_FILE_FIELDS
+from litellm.llms.sap.credentials import (
+    credential_document_names_server_files,
+    reject_credential_document_naming_server_files,
+)
 from litellm.proxy._types import *
 from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
@@ -962,29 +965,11 @@ def _is_credential_document(api_key: object) -> bool:
         return True
 
 
-def _decoded_credential_document(api_key: object) -> Mapping[str, object] | None:
-    if isinstance(api_key, str) and not api_key.lstrip().startswith(("{", '"')):
-        return None
-    if not isinstance(api_key, (str, bytes, bytearray)):
-        return as_str_mapping(api_key)
-    try:
-        decoded: Final = _DECODED_JSON.validate_python(json.loads(api_key))
-        return as_str_mapping(
-            _DECODED_JSON.validate_python(json.loads(decoded)) if isinstance(decoded, str) else decoded
-        )
-    except (ValueError, RecursionError):
-        return None
-
-
-def credential_document_names_server_files(api_key: object) -> bool:
-    document: Final = _decoded_credential_document(api_key)
-    return document is not None and bool(document.keys() & SERVICE_KEY_FILE_FIELDS)
-
-
 def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_api_key_dict: UserAPIKeyAuth) -> None:
     if values is None or user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
         return
-    if credential_document_names_server_files(values.get("api_key")):
+    embedding_config: Final = as_str_mapping(values.get("litellm_embedding_config")) or {}
+    if any(credential_document_names_server_files(saved.get("api_key")) for saved in (values, embedding_config)):
         raise ProxyException(
             message=(
                 "Only proxy admins can save an api_key credential document that names certificate or key files on "
@@ -993,15 +978,6 @@ def reject_non_admin_server_file_key(values: Mapping[str, object] | None, user_a
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,
             param="api_key",
-        )
-
-
-def reject_credential_document_naming_server_files(api_key: object) -> None:
-    """A caller's credential document must never make the proxy read certificate or key files from its own disk."""
-    if credential_document_names_server_files(api_key):
-        raise ValueError(
-            "Rejected Request: an api_key credential document cannot name certificate or key files on the server. "
-            "Put the PEM inline in the document's certificate and key fields instead."
         )
 
 

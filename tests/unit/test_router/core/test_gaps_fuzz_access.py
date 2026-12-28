@@ -4,6 +4,7 @@ may not be set from any list, which metadata bucket names the caller's team, the
 the async pass-through pick, and a name several teams share falling back.
 """
 
+import json
 from typing import Final
 
 import pytest
@@ -22,6 +23,18 @@ from tests.unit.test_router.core.scripted_host import ScriptedHost, content_poli
 from tests.unit.test_router.core.test_selection_characterization_prerouting import Narrowing
 
 OIDC_TARGET: Final = {"model": "b", "api_key": "oidc/google/x"}
+SERVER_FILE_KEY_TARGET: Final = {
+    "model": "b",
+    "api_key": json.dumps(
+        {
+            "certurl": "https://auth.example",
+            "clientid": "client",
+            "cert_file_path": "/srv/sap/cert.pem",
+            "key_file_path": "/srv/sap/key.pem",
+            "serviceurls": {"AI_API_URL": "https://api.example"},
+        }
+    ),
+}
 
 # --- dict fallback targets from a router's lists ---------------------------------------------------
 
@@ -29,8 +42,8 @@ OIDC_TARGET: Final = {"model": "b", "api_key": "oidc/google/x"}
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "target",
-    [OIDC_TARGET, {"model": "b", "anthropic_issuer_url": "https://issuer.example"}],
-    ids=["oidc-api-key", "federation-field"],
+    [OIDC_TARGET, {"model": "b", "anthropic_issuer_url": "https://issuer.example"}, SERVER_FILE_KEY_TARGET],
+    ids=["oidc-api-key", "federation-field", "credential-document-naming-server-files"],
 )
 async def test_a_router_level_dict_target_refuses_the_whole_chain(
     make_core: MakeCore, host: ScriptedHost, target: dict[str, str]

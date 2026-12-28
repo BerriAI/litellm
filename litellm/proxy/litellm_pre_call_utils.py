@@ -114,6 +114,7 @@ from litellm.llms.anthropic.messages.utils import (
     MessagesKeyHashStamp,
     prompt_cache_key_from_user_id,
 )
+from litellm.llms.sap.credentials import reject_credential_document_naming_server_files
 from litellm.proxy._types import (
     STORED_CALLBACK_ENTRY,
     AddTeamCallback,
@@ -130,7 +131,6 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_utils import (
     get_request_route,
     get_request_route_template,
-    reject_credential_document_naming_server_files,
     reject_unopted_credential_document,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
