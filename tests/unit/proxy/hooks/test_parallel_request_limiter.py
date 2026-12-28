@@ -2,9 +2,10 @@
 Unit Tests for the max parallel request limiter v1 for the proxy
 """
 
+import asyncio
 import contextlib
 import itertools
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Final
 
@@ -12,10 +13,14 @@ import pytest
 
 from litellm import Router
 from litellm.caching.caching import DualCache
+from litellm.caching._embedding_router import build_router_embedding_metadata
 from litellm.constants import (
     INTERNAL_CALL_ORIGIN_METADATA_KEY,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
     REALTIME_SESSION_SLOT_RELEASED_KEY,
+    SEMANTIC_CACHE_EMBEDDING_MARKER,
+    SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY,
+    SEMANTIC_CACHE_EMBEDDING_METADATA_KEY,
     USAGE_ONLY_SETTLEMENT_KEY,
 )
 from litellm.interactions.background_cost_polling import rebuild_logging_obj
@@ -1022,3 +1027,179 @@ async def test_a_rejected_realtime_attempt_does_not_free_a_slot_it_never_took():
     await proxy_logging_obj.arelease_responses_websocket_slot(auth)
     after_socket_close = await handler.internal_usage_cache.async_get_cache(key=bucket, litellm_parent_otel_span=None)
     assert after_socket_close["current_requests"] == 0, after_socket_close
+
+
+def _semantic_cache_embedding_row(
+    api_key: str, forged_flags: Mapping[str, object] | None = None
+) -> dict[str, object]:
+    request_metadata: Final = {"user_api_key": api_key, "global_max_parallel_requests": 10}
+    return {
+        "call_type": CallTypes.aembedding.value,
+        "litellm_params": {
+            "metadata": (
+                build_router_embedding_metadata({"metadata": request_metadata})
+                if forged_flags is None
+                else {**request_metadata, **forged_flags}
+            )
+        },
+    }
+
+
+def _admit_with_one_parallel_slot(
+    handler: PROXY_MaxParallelRequestsHandler, api_key: str
+) -> Callable[[], Coroutine[object, object, None]]:
+    async def admit() -> None:
+        await handler.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key=api_key, max_parallel_requests=1),
+            cache=DualCache(),
+            data={"model": "gpt-5.4-mini", "metadata": {"global_max_parallel_requests": 10}},
+            call_type="completion",
+        )
+
+    return admit
+
+
+async def _log_semantic_cache_embedding(
+    handler: PROXY_MaxParallelRequestsHandler,
+    api_key: str,
+    outcome: str,
+    forged_flags: Mapping[str, object] | None = None,
+) -> None:
+    if outcome == "success":
+        await handler.async_log_success_event(
+            kwargs=_semantic_cache_embedding_row(api_key, forged_flags),
+            response_obj=EmbeddingResponse(usage=Usage(prompt_tokens=9, completion_tokens=0, total_tokens=9)),
+            start_time=FROZEN_INSTANT,
+            end_time=FROZEN_INSTANT,
+        )
+        return
+    await handler.async_log_failure_event(
+        kwargs={**_semantic_cache_embedding_row(api_key, forged_flags), "exception": TimeoutError("embedding timed out")},
+        response_obj=None,
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_a_semantic_cache_embedding_inside_a_request_keeps_that_requests_parallel_slot(outcome: str):
+    api_key: Final = hash_token("test-key-semantic-cache-embedding")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    admit: Final = _admit_with_one_parallel_slot(handler, api_key)
+
+    await admit()
+    await _log_semantic_cache_embedding(handler, api_key, outcome)
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 1, "current_tpm": 0, "current_rpm": 1}
+    assert (
+        await handler.internal_usage_cache.async_get_cache(
+            key="global_max_parallel_requests", local_only=True, litellm_parent_otel_span=None
+        )
+        == 1
+    )
+    with pytest.raises(ProxyRateLimitError):
+        await admit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+@pytest.mark.parametrize(
+    "forged_flags",
+    [
+        {SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True},
+        {
+            SEMANTIC_CACHE_EMBEDDING_METADATA_KEY: True,
+            SEMANTIC_CACHE_EMBEDDING_MARKER_METADATA_KEY: SEMANTIC_CACHE_EMBEDDING_MARKER.value,
+        },
+    ],
+    ids=["json-true", "marker-string"],
+)
+async def test_a_request_whose_metadata_names_the_cache_embedding_flag_still_counts_and_releases(
+    outcome: str, forged_flags: Mapping[str, object]
+):
+    api_key: Final = hash_token("request-sending-the-cache-embedding-flag")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+    admit: Final = _admit_with_one_parallel_slot(handler, api_key)
+
+    await admit()
+    await _log_semantic_cache_embedding(handler, api_key, outcome, forged_flags)
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 9 if outcome == "success" else 0, "current_rpm": 1}
+    await admit()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "failure"])
+async def test_a_semantic_cache_embedding_logged_in_an_uncounted_minute_takes_no_parallel_slot(outcome: str):
+    api_key: Final = hash_token("test-key-semantic-cache-embedding-new-minute")
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(DualCache()), clock=_frozen_clock
+    )
+
+    await _log_semantic_cache_embedding(handler, api_key, outcome)
+
+    assert (
+        await handler.internal_usage_cache.async_get_cache(key=_minute_bucket(api_key), litellm_parent_otel_span=None)
+        is None
+    )
+    await _admit_with_one_parallel_slot(handler, api_key)()
+
+
+class _SlowWriteCache(DualCache):
+    def __init__(self) -> None:
+        super().__init__()
+        self.slow_next_write = False
+        self.write_started = asyncio.Event()
+        self.write_may_finish = asyncio.Event()
+
+    async def async_set_cache_pipeline(
+        self, cache_list: Sequence[tuple[str, object]], local_only: bool = False, **kwargs: object
+    ) -> None:
+        if self.slow_next_write:
+            self.slow_next_write = False
+            self.write_started.set()
+            await self.write_may_finish.wait()
+        await super().async_set_cache_pipeline(cache_list, local_only=local_only, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_slow_semantic_cache_embedding_log_does_not_take_back_a_slot_its_request_released():
+    api_key: Final = hash_token("test-key-slow-embedding-log")
+    cache: Final = _SlowWriteCache()
+    handler: Final = PROXY_MaxParallelRequestsHandler(
+        internal_usage_cache=InternalUsageCache(cache), clock=_frozen_clock
+    )
+    await handler.internal_usage_cache.async_set_cache(
+        key=_minute_bucket(api_key),
+        value={"current_requests": 1, "current_tpm": 0, "current_rpm": 1},
+        litellm_parent_otel_span=None,
+    )
+
+    cache.slow_next_write = True
+    embedding_log: Final = asyncio.create_task(_log_semantic_cache_embedding(handler, api_key, "success"))
+    embedding_write_started: Final = asyncio.create_task(cache.write_started.wait())
+    await asyncio.wait({embedding_log, embedding_write_started}, return_when=asyncio.FIRST_COMPLETED)
+    cache.slow_next_write = False
+    await handler.async_log_success_event(
+        kwargs={"call_type": CallTypes.acompletion.value, "litellm_params": {"metadata": {"user_api_key": api_key}}},
+        response_obj=ModelResponse(usage=Usage(prompt_tokens=20, completion_tokens=5, total_tokens=25)),
+        start_time=FROZEN_INSTANT,
+        end_time=FROZEN_INSTANT,
+    )
+    cache.write_may_finish.set()
+    await embedding_log
+    embedding_write_started.cancel()
+
+    assert await handler.internal_usage_cache.async_get_cache(
+        key=_minute_bucket(api_key), litellm_parent_otel_span=None
+    ) == {"current_requests": 0, "current_tpm": 25, "current_rpm": 1}
+    await _admit_with_one_parallel_slot(handler, api_key)()

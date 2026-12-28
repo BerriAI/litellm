@@ -11,7 +11,7 @@ Has 4 methods:
 import ast
 import asyncio
 import os
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -38,6 +38,7 @@ from litellm.types.semantic_cache import semantic_similarity_override
 from litellm.types.utils import EmbeddingResponse
 
 from ._embedding_router import (
+    build_embedding_logging_params,
     build_router_embedding_metadata,
     resolve_embedding_max_input_tokens,
     resolve_embedding_router,
@@ -241,7 +242,9 @@ class QdrantSemanticCache(BaseCache):
             resolve_embedding_max_input_tokens(self.embedding_max_input_tokens, self.embedding_model, router),
         )
 
-    def _get_embedding(self, prompt: str, metadata: dict[str, object] | None = None) -> EmbeddingResponse:
+    def _get_embedding(
+        self, prompt: str, request_kwargs: Mapping[str, object] = MappingProxyType({})
+    ) -> EmbeddingResponse:
         """Embed via the proxy Router when it serves the model, else direct."""
         try:
             from litellm.proxy.proxy_server import llm_model_list, llm_router
@@ -256,7 +259,8 @@ class QdrantSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
-                metadata=build_router_embedding_metadata(metadata),
+                metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -264,11 +268,15 @@ class QdrantSemanticCache(BaseCache):
             model=self.embedding_model,
             input=embedding_input,
             cache={"no-store": True, "no-cache": True},
+            metadata=build_router_embedding_metadata(request_kwargs),
+            **build_embedding_logging_params(request_kwargs),
             timeout=self.embedding_timeout,
             num_retries=0,
         )
 
-    async def _get_async_embedding(self, prompt: str, metadata: dict[str, object] | None = None) -> EmbeddingResponse:
+    async def _get_async_embedding(
+        self, prompt: str, request_kwargs: Mapping[str, object] = MappingProxyType({})
+    ) -> EmbeddingResponse:
         try:
             from litellm.proxy.proxy_server import llm_model_list, llm_router
         except ImportError:
@@ -282,7 +290,8 @@ class QdrantSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
-                metadata=build_router_embedding_metadata(metadata),
+                metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -291,6 +300,8 @@ class QdrantSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
+                metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -306,7 +317,7 @@ class QdrantSemanticCache(BaseCache):
         prompt: Final = get_semantic_cache_prompt_from_messages(messages)
 
         # create an embedding for prompt
-        embedding_response: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
+        embedding_response: Final = self._get_embedding(prompt, kwargs)
 
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])
@@ -342,7 +353,7 @@ class QdrantSemanticCache(BaseCache):
         prompt: Final = get_semantic_cache_prompt_from_messages(messages)
 
         # convert to embedding
-        embedding_response: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
+        embedding_response: Final = self._get_embedding(prompt, kwargs)
 
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])
@@ -415,7 +426,7 @@ class QdrantSemanticCache(BaseCache):
         # get the prompt
         messages: Final = kwargs["messages"]
         prompt: Final = get_semantic_cache_prompt_from_messages(messages)
-        embedding_response: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
+        embedding_response: Final = await self._get_async_embedding(prompt, kwargs)
 
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])
@@ -451,7 +462,7 @@ class QdrantSemanticCache(BaseCache):
         messages: Final = kwargs["messages"]
         prompt: Final = get_semantic_cache_prompt_from_messages(messages)
 
-        embedding_response: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
+        embedding_response: Final = await self._get_async_embedding(prompt, kwargs)
 
         # get the embedding
         embedding: Final = _EMBEDDING_VECTOR.validate_python(embedding_response["data"][0]["embedding"])

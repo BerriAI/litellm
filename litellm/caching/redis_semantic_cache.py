@@ -15,6 +15,7 @@ import json
 import os
 from collections.abc import Callable, Mapping
 from importlib.metadata import PackageNotFoundError, version
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, NamedTuple, cast
 
 from packaging.specifiers import SpecifierSet
@@ -31,6 +32,7 @@ from litellm.types.semantic_cache import semantic_similarity_override
 from litellm.types.utils import EmbeddingResponse
 
 from ._embedding_router import (
+    build_embedding_logging_params,
     build_router_embedding_metadata,
     resolve_embedding_max_input_tokens,
     resolve_embedding_router,
@@ -397,7 +399,7 @@ class RedisSemanticCache(BaseCache):
             resolve_embedding_max_input_tokens(self.embedding_max_input_tokens, self.embedding_model, router),
         )
 
-    def _get_embedding(self, prompt: str, metadata: dict[str, object] | None = None) -> list[float]:
+    def _get_embedding(self, prompt: str, request_kwargs: Mapping[str, object] = MappingProxyType({})) -> list[float]:
         """
         Routes through the proxy Router when the embedding model is a Router
         deployment so per-deployment auth (e.g. Bedrock aws_role_name) applies,
@@ -418,7 +420,8 @@ class RedisSemanticCache(BaseCache):
                     model=self.embedding_model,
                     input=embedding_input,
                     cache={"no-store": True, "no-cache": True},
-                    metadata=build_router_embedding_metadata(metadata),
+                    metadata=build_router_embedding_metadata(request_kwargs),
+                    **build_embedding_logging_params(request_kwargs),
                     timeout=self.embedding_timeout,
                     num_retries=0,
                 ),
@@ -430,6 +433,8 @@ class RedisSemanticCache(BaseCache):
                     model=self.embedding_model,
                     input=embedding_input,
                     cache={"no-store": True, "no-cache": True},
+                    metadata=build_router_embedding_metadata(request_kwargs),
+                    **build_embedding_logging_params(request_kwargs),
                     timeout=self.embedding_timeout,
                     num_retries=0,
                 ),
@@ -487,7 +492,7 @@ class RedisSemanticCache(BaseCache):
 
             value_str = str(value)
 
-            prompt_embedding: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
+            prompt_embedding: Final = self._get_embedding(prompt, kwargs)
 
             store_kwargs: Final[dict[str, object]] = {
                 "vector": prompt_embedding,
@@ -525,7 +530,7 @@ class RedisSemanticCache(BaseCache):
 
             # Check the cache for semantically similar prompts in this exact
             # LiteLLM cache-key scope.
-            prompt_embedding: Final = self._get_embedding(prompt, metadata=kwargs.get("metadata"))
+            prompt_embedding: Final = self._get_embedding(prompt, kwargs)
             threshold: Final = semantic_similarity_override(cache)
             check_kwargs: Final[Mapping[str, object]] = {
                 "prompt": prompt,
@@ -573,13 +578,15 @@ class RedisSemanticCache(BaseCache):
             print_verbose(f"Error retrieving from Redis semantic cache: {e}")
             kwargs.setdefault("metadata", {})["semantic-similarity"] = 0.0
 
-    async def _get_async_embedding(self, prompt: str, metadata: dict[str, object] | None = None) -> list[float]:
+    async def _get_async_embedding(
+        self, prompt: str, request_kwargs: Mapping[str, object] = MappingProxyType({})
+    ) -> list[float]:
         """
         Asynchronously generate an embedding for the given prompt.
 
         Args:
             prompt: The text to generate an embedding for
-            metadata: Request metadata forwarded to the Router embedding call
+            request_kwargs: The request's kwargs, whose proxy-stamped identity the embedding is charged to
 
         Returns:
             List[float]: The embedding vector
@@ -597,7 +604,8 @@ class RedisSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
-                metadata=build_router_embedding_metadata(metadata),
+                metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -606,6 +614,8 @@ class RedisSemanticCache(BaseCache):
                 model=self.embedding_model,
                 input=embedding_input,
                 cache={"no-store": True, "no-cache": True},
+                metadata=build_router_embedding_metadata(request_kwargs),
+                **build_embedding_logging_params(request_kwargs),
                 timeout=self.embedding_timeout,
                 num_retries=0,
             )
@@ -640,7 +650,7 @@ class RedisSemanticCache(BaseCache):
             value_str: Final = str(value)
 
             # Generate embedding for the value (response) to cache
-            prompt_embedding: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
+            prompt_embedding: Final = await self._get_async_embedding(prompt, kwargs)
 
             store_kwargs: Final[dict[str, object]] = {
                 "vector": prompt_embedding,
@@ -681,7 +691,7 @@ class RedisSemanticCache(BaseCache):
                 return None
 
             # Generate embedding for the prompt
-            prompt_embedding: Final = await self._get_async_embedding(prompt, metadata=kwargs.get("metadata"))
+            prompt_embedding: Final = await self._get_async_embedding(prompt, kwargs)
 
             # Check the cache for semantically similar prompts in this exact
             # LiteLLM cache-key scope.

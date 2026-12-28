@@ -19,7 +19,7 @@ import hashlib
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Final
+from typing import Final
 
 from pydantic import TypeAdapter
 from redis import Redis
@@ -243,11 +243,6 @@ class ValkeySemanticCache(RedisSemanticCache):
         """Stamp the semantic-similarity score onto the request metadata carried in ``kwargs``."""
         set_item(kwargs.setdefault("metadata", dict[str, object]()), "semantic-similarity", similarity)
 
-    @staticmethod
-    def _embedding_metadata(kwargs: dict[str, Any]) -> dict[str, object] | None:
-        """The request metadata forwarded to the embedding call."""
-        return kwargs.get("metadata")
-
     def _resolve_hit(self, hit: _ValkeyCacheHit | None, key: str, **kwargs: object) -> object:
         if hit is None:
             self._record_similarity(kwargs, 0.0)
@@ -308,7 +303,7 @@ class ValkeySemanticCache(RedisSemanticCache):
                 print_verbose("No prompt provided for semantic caching")
                 return
 
-            embedding: Final = await self._get_async_embedding(prompt, metadata=self._embedding_metadata(kwargs))
+            embedding: Final = await self._get_async_embedding(prompt, kwargs)
             await self._ensure_index_async(len(embedding))
 
             doc_key: Final = self._doc_key(key)
@@ -327,7 +322,7 @@ class ValkeySemanticCache(RedisSemanticCache):
                 self._record_similarity(kwargs, 0.0)
                 return None
 
-            embedding: Final = await self._get_async_embedding(prompt, metadata=self._embedding_metadata(kwargs))
+            embedding: Final = await self._get_async_embedding(prompt, kwargs)
             await self._ensure_index_async(len(embedding))
 
             search_result: Final[object] = await self._async_search(key, embedding)
