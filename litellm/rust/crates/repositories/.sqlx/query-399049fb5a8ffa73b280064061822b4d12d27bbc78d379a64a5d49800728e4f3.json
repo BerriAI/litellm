@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT user_id\nFROM \"LiteLLM_UserTable\"\nWHERE user_id = $1\n   OR sso_user_id = $2\n   OR lower(user_email) = lower($3)\nORDER BY user_id\nLIMIT 2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserTable\"",
+            "name": "user_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "399049fb5a8ffa73b280064061822b4d12d27bbc78d379a64a5d49800728e4f3"
+}

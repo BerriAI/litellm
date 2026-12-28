@@ -24,6 +24,7 @@ BACKEND_PATH_PREFIXES: tuple[str, ...] = (
     "/sso/",
     "/liteadmin/slack/connect/",
     "/moyai/connect/",
+    "/v1/agent_sessions",
     "/login",
     "/v2/login",
     "/v3/login",

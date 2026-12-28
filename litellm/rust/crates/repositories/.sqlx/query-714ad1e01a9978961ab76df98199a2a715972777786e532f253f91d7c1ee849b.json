@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH renewed AS (\n    UPDATE \"LiteLLM_AgentSession\"\n    SET expires_at = LEAST(NOW() AT TIME ZONE 'UTC' + make_interval(secs => $2), max_expires_at)\n    WHERE id = $1\n      AND ended_at IS NULL\n      AND expires_at > NOW() AT TIME ZONE 'UTC'\n    RETURNING key_hash, expires_at, max_expires_at\n)\nUPDATE \"LiteLLM_VerificationToken\" AS k\nSET expires = renewed.expires_at,\n    updated_at = NOW() AT TIME ZONE 'UTC'\nFROM renewed\nWHERE k.token = renewed.key_hash\nRETURNING renewed.expires_at, renewed.max_expires_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "expires_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentSession\"",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "max_expires_at",
+        "type_info": "Timestamp",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_AgentSession\"",
+            "name": "max_expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "714ad1e01a9978961ab76df98199a2a715972777786e532f253f91d7c1ee849b"
+}

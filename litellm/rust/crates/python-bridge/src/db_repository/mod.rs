@@ -3,6 +3,7 @@
 
 mod access_group;
 mod agent_identity;
+mod agent_session;
 mod audit_log;
 mod budget;
 mod end_user;
@@ -21,6 +22,7 @@ mod user;
 
 pub(crate) use access_group::RustAccessGroupRepository;
 pub(crate) use agent_identity::RustAgentIdentityRepository;
+pub(crate) use agent_session::RustAgentSessionRepository;
 pub(crate) use audit_log::RustAuditLogRepository;
 pub(crate) use budget::RustBudgetRepository;
 pub(crate) use end_user::RustEndUserRepository;

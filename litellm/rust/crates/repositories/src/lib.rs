@@ -1,7 +1,8 @@
 //! Rust repositories for the objects the proxy reads from Postgres: the auth objects it reads when its auth cache
 //! misses, the spend log sums it reseeds cold budget window counters from, and the config, model, credential, UI
 //! settings and stored object rows the gateway loads its DB config from. The spend log repository also writes the
-//! spend logs and their ledger deliveries, and the gateway request repository adds the daily gateway request counts.
+//! spend logs and their ledger deliveries, and the gateway request repository adds the daily gateway request counts. The agent session
+//! repository owns the sessions agent platforms open and the lifetime of each session's key.
 //!
 //! Each repository is a folder that owns its queries, the shaping of their rows into what their callers consume,
 //! and any memory tier private to that object. Queries are private to their folder, so every read goes through a
@@ -15,6 +16,7 @@ macro_rules_attribute::attribute_alias! {
 
 mod access_group;
 mod agent_identity;
+mod agent_session;
 mod audit_log;
 mod budget;
 mod config;
@@ -46,6 +48,10 @@ mod utc_timestamp;
 
 pub use access_group::{AccessGroup, AccessGroupRepository};
 pub use agent_identity::AgentIdentityRepository;
+pub use agent_session::{
+    AgentSession, AgentSessionLog, AgentSessionRepository, NewAgentSession, PersonRef,
+    SessionParties, SessionPeriod, SessionStanding,
+};
 pub use audit_log::{AuditLogRepository, NewAuditLog};
 pub use budget::{Budget, BudgetRepository};
 pub use config::{ConfigParam, ConfigRepository};
