@@ -203,7 +203,7 @@ class GenerateContentHelper:
 
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
         # get provider config
-        generate_content_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
+        native_provider_config: Final[BaseGoogleGenAIGenerateContentConfig | None] = (
             ProviderConfigManager.get_provider_google_genai_generate_content_config(
                 model=model,
                 provider=litellm.LlmProviders(custom_llm_provider),
@@ -211,6 +211,14 @@ class GenerateContentHelper:
             )
             if custom_handler is None
             else None
+        )
+        generate_content_provider_config: Final = (
+            None
+            if native_provider_config is None
+            or native_provider_config.answers_through_chat_completion(
+                _STR_KEYED_MAPPING.validate_python(kwargs), _STR_KEYED_MAPPING.validate_python(request_config or {})
+            )
+            else native_provider_config
         )
 
         if generate_content_provider_config is None:
