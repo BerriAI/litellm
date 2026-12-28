@@ -4226,6 +4226,11 @@ def _hung_then_answered(arn: str, is_async: bool, aws: respx.MockRouter) -> tupl
     transport, lookups = _bedrock_with_control_plane(arn, _hangs_until(released), aws)
     _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async)
     released.set()
+    pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
+    assert pricing is not None
+    settle_by: Final = time.monotonic() + _HANG_GUARD_SECONDS
+    while pricing.settled_model_id() is None and time.monotonic() < settle_by:
+        time.sleep(0.01)
     return _cost(_chat(f"bedrock/converse/{arn}"), transport, is_async), lookups
 
 
