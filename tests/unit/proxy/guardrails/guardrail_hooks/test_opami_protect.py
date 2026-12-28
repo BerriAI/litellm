@@ -1,8 +1,10 @@
 import asyncio
+import copy
 import json
 import logging
 import re
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from datetime import datetime
 from types import MappingProxyType
 from typing import Final
 
@@ -14,6 +16,7 @@ from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.exceptions import GuardrailRaisedException
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import (
     SEPARATOR,
@@ -1148,3 +1151,60 @@ async def test_a_responses_tool_stream_stays_valid_json(monkeypatch):
     expected = {"to": 'Rui "Ruca" Matos'}
     assert json.loads("".join(event.delta for event in out[:-1])) == expected
     assert json.loads(out[-1].arguments) == expected
+
+
+def _logged_request(route: str, call_type: str, **body: object) -> dict:
+    """A request as the proxy hands it over: with its own copy of the body and a logging object."""
+    messages = body.get("messages") or body.get("prompt")
+    logging_obj = Logging(
+        model="m",
+        messages=copy.deepcopy(messages),
+        stream=False,
+        call_type=call_type,
+        start_time=datetime.now(),
+        litellm_call_id="call-1",
+        function_id="f",
+    )
+    snapshot = {"url": route, "method": "POST", "headers": {}, "body": copy.deepcopy(body)}
+    return {**body, "proxy_server_request": snapshot, "litellm_logging_obj": logging_obj}
+
+
+def _kept_for_logs(data: dict) -> str:
+    return repr((data["proxy_server_request"], data["litellm_logging_obj"].model_call_details.get("messages")))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, call_type, body",
+    [
+        ("/v1/chat/completions", "acompletion", {"messages": [{"role": "user", "content": "Call Ana Silva"}]}),
+        ("/v1/completions", "atext_completion", {"prompt": "Call Ana Silva"}),
+    ],
+)
+async def test_the_copies_litellm_logs_hold_labels(monkeypatch, route, call_type, body):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), route)
+
+    sent = await proxy.hide(_logged_request(route, call_type, model="m", **body), call_type)
+
+    assert "[PERSON_1]" in _kept_for_logs(sent)
+    assert "Ana Silva" not in _kept_for_logs(sent)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, call_type, body",
+    [
+        ("/v1/chat/completions", "acompletion", {"messages": [{"role": "user", "content": "Call Ana Silva"}]}),
+        ("/v1/completions", "atext_completion", {"prompt": "Call Ana Silva"}),
+    ],
+)
+async def test_a_refused_request_leaves_no_text_for_the_failure_logs(monkeypatch, route, call_type, body):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), route)
+    data = _logged_request(route, call_type, model="m", **body)
+
+    with pytest.raises(GuardrailRaisedException):
+        await proxy.hide(data, call_type)
+
+    everything = _kept_for_logs(data) + repr((data.get("messages"), data.get("prompt")))
+    assert "[withheld by Opami Protect]" in everything
+    assert "Ana Silva" not in everything

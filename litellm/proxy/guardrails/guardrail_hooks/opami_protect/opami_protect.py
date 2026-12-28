@@ -21,6 +21,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,  # pyright: ignore[reportUnknownVariableType]  # the decorator is untyped
 )
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client, httpxSpecialProvider
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import (
@@ -28,6 +29,7 @@ from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import (
     RequestTooDeep,
     Slot,
     StreamStep,
+    as_array,
     as_object,
     choice_index,
     collect_json_leaves,
@@ -67,6 +69,7 @@ _MAX_TABLES: Final = 10_000
 _MAX_ENTRY_BYTES: Final = 1_000
 _CALL_SLOTS: Final = asyncio.Semaphore(4)
 _REF_KEY: Final = "opami_protect_ref"
+_WITHHELD: Final = "[withheld by Opami Protect]"
 _LABEL: Final = re.compile(r"\[[\w.\-]{1,48}_[0-9]{1,9}\]")
 _JSON_STRING_OR_LABEL: Final = re.compile(rf'("(?:\\.|[^"\\])*")|{_LABEL.pattern}')
 _CONTROL_CHARACTERS: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -101,6 +104,18 @@ class _Detected(BaseModel):
 @dataclass(frozen=True, slots=True)
 class _Issued:
     values: Mapping[str, str]
+
+
+def _update_logged_copies(data: MutableRequest) -> None:
+    """LiteLLM keeps its own copy of the request body and of the prompt for spend records and logging tools."""
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    refresh_proxy_server_request_body_snapshot(data, guardrails_applied=True)
+    logging_obj: Final = data.get("litellm_logging_obj")
+    logged: Final = data.get("messages") or data.get("input") or data.get("prompt")
+    messages: Final = logged if isinstance(logged, str) else as_array(logged)
+    if isinstance(logging_obj, Logging) and messages:
+        logging_obj.update_messages(messages)
 
 
 def _sendable(entry: _Entry) -> _Entry:
@@ -511,11 +526,18 @@ class OpamiProtectGuardrail(CustomGuardrail):
         if not slots:
             return MappingProxyType({})
         texts: Final = tuple(_readable(text) for text, _ in slots)
-        replaced, values = await self._detect_within_time(texts)
-        checked: Final = tuple(map(self._checked, texts, replaced))
+        try:
+            replaced, values = await self._detect_within_time(texts)
+            checked: Final = tuple(map(self._checked, texts, replaced))
+        except GuardrailRaisedException:
+            for _, write in slots:
+                write(_WITHHELD)  # LiteLLM logs a refused request as it stands
+            _update_logged_copies(data)
+            raise
         for (_, write), text, replacement in zip(slots, texts, checked):
             if replacement != text:
                 write(replacement)
+        _update_logged_copies(data)
         shown: Final = SEPARATOR.join(checked[len(privileged) :])
         plain: Final = SEPARATOR.join(text for text in texts if not _is_json_document(text))
         return MappingProxyType(
