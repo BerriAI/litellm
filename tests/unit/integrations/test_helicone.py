@@ -1,11 +1,13 @@
-import asyncio, importlib, litellm, logging, os, pytest, sys
+import asyncio, concurrent.futures, datetime, httpx, importlib, json, litellm, logging, os, pytest, sys, threading
 import types
 
 
 from litellm.integrations.helicone import HeliconeLogger
+from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
+from litellm.litellm_core_utils import litellm_logging
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.litellm_core_utils.model_cost_table import publish
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
@@ -238,44 +240,54 @@ def pre_helicone_setup(log_path: Path) -> None:
     file_handler.setLevel(logging.DEBUG)
     logger.addHandler(file_handler)
 
+class _HeldHeliconeApi:
+    """Helicone's HTTP API, answering each log only once the test releases it."""
+
+    def __init__(self) -> None:
+        self.release: Final = threading.Event()
+        self.received: Final = threading.Semaphore(0)
+        self.timeline: Final[list[str]] = []  # mutable-ok: appended by the logging threads and the test
+
+    def answer(self, request: httpx.Request) -> httpx.Response:
+        self.release.wait()
+        self.timeline.append("released log")
+        self.received.release()
+        return httpx.Response(200, request=request)
+
+
 @pytest.mark.usefixtures("_vcr_outcome_gate", "isolate_litellm_state", "setup_and_teardown", "helicone_global_state")
-def test_helicone_logging_async(helicone_global_state: Path):
-    try:
-        pre_helicone_setup(helicone_global_state / "helicone.log")
-        litellm.success_callback = []
-        start_time_empty_callback = asyncio.run(make_async_calls())
-        print("done with no callback test")
+def test_helicone_logging_async(helicone_global_state: Path, monkeypatch: pytest.MonkeyPatch):
+    pre_helicone_setup(helicone_global_state / "helicone.log")
+    helicone: Final = _HeldHeliconeApi()
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(helicone.answer)))
+    )
+    monkeypatch.setenv("HELICONE_API_KEY", "<API_KEY>")
+    monkeypatch.delenv("HELICONE_MOCK", raising=False)
+    monkeypatch.setattr(litellm_logging, "heliconeLogger", HeliconeLogger())
+    litellm.success_callback = ["helicone"]
 
-        print("starting helicone test")
-        litellm.success_callback = ["helicone"]
-        start_time_helicone = asyncio.run(make_async_calls())
-        print("done with helicone test")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as completions_thread:
+        completions: Final = completions_thread.submit(lambda: asyncio.run(make_async_calls()))
+        try:
+            responses: Final = completions.result(timeout=30)
+            helicone.timeline.append("completions returned")
+        except concurrent.futures.TimeoutError:
+            pytest.fail("completions did not return while Helicone held its replies")
+        finally:
+            helicone.release.set()
+    logs_received: Final = [helicone.received.acquire(timeout=10) for _ in responses]
 
-        print(f"Time taken with success_callback='helicone': {start_time_helicone}")
-        print(f"Time taken with empty success_callback: {start_time_empty_callback}")
+    assert [response.choices[0].message.content for response in responses] == [
+        "It's simple to use and easy to get started"
+    ] * 5
+    assert logs_received == [True] * 5, f"Helicone received {logs_received.count(True)} of 5 logs"
+    assert helicone.timeline == ["completions returned"] + ["released log"] * 5
 
-        assert abs(start_time_helicone - start_time_empty_callback) < 1
 
-    except litellm.Timeout as e:
-        pass
-    except Exception as e:
-        pytest.fail(f"An exception occurred - {e}")
+async def make_async_calls():
+    return await asyncio.gather(*(create_async_task() for _ in range(5)))
 
-async def make_async_calls(metadata=None, **completion_kwargs):
-    tasks = []
-    for _ in range(5):
-        tasks.append(create_async_task())
-
-    start_time = asyncio.get_event_loop().time()
-
-    responses = await asyncio.gather(*tasks)
-
-    for idx, response in enumerate(responses):
-        print(f"Response from Task {idx + 1}: {response}")
-
-    total_time = asyncio.get_event_loop().time() - start_time
-
-    return total_time
 
 def create_async_task(**completion_kwargs):
     completion_args = {
@@ -328,3 +340,67 @@ def test_helicone_removes_otel_span_from_metadata():
     assert result_metadata["other_metadata"] == "some_value"
 
     print("✅ Test passed: litellm_parent_otel_span was successfully removed from metadata")
+
+
+@pytest.mark.usefixtures("anthropic_prompts")
+@pytest.mark.parametrize("strip", [True, False])
+@pytest.mark.parametrize("model", ["gpt-4o", "claude-opus-5-5"])
+def test_helicone_request_drops_attachments_only_when_strip_base64_files_from_logs_is_on(
+    monkeypatch: pytest.MonkeyPatch, strip: bool, model: str
+) -> None:
+    question: Final = {"type": "text", "text": "What is in this scan?"}
+    image: Final = {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+    client: Final = MagicMock()
+    monkeypatch.setenv("HELICONE_API_KEY", "sk-helicone")
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", strip)
+    monkeypatch.setattr(litellm, "module_level_client", client)
+    now: Final = datetime.datetime(2026, 1, 1)
+
+    HeliconeLogger().log_success(
+        model=model,
+        messages=[{"role": "user", "content": [image, question]}],
+        response_obj={
+            "id": "chatcmpl-1",
+            "choices": [{"message": {"role": "assistant", "content": "a scan"}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+        },
+        start_time=now,
+        end_time=now,
+        print_verbose=lambda *_: None,
+        kwargs={},
+    )
+
+    assert client.post.call_args.kwargs["json"]["providerRequest"]["json"]["messages"] == [
+        {"role": "user", "content": [question] if strip else [image, question]}
+    ]
+
+
+def test_helicone_logs_an_sdk_request_whose_metadata_carries_the_callers_otel_span(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    posted: Final[list[dict[str, object]]] = []
+
+    def helicone(request: httpx.Request) -> httpx.Response:
+        posted.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    monkeypatch.setenv("HELICONE_API_KEY", "helicone-key")
+    monkeypatch.setattr(
+        litellm, "module_level_client", HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(helicone)))
+    )
+    now: Final = datetime.datetime(2026, 1, 1)
+    logged: Final[list[str]] = []
+
+    HeliconeLogger().log_success(
+        model="gpt-4o",
+        messages=[{"role": "user", "content": "hi"}],
+        response_obj={"id": "chatcmpl-1"},
+        start_time=now,
+        end_time=now,
+        print_verbose=logged.append,
+        kwargs={"litellm_params": {"metadata": {"customer": "acme", "litellm_parent_otel_span": object()}}},
+    )
+
+    assert [log["providerRequest"]["meta"] for log in posted] == [
+        {"Helicone-Auth": "Bearer helicone-key", "customer": "acme"}
+    ], logged

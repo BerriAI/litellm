@@ -57,6 +57,19 @@ describe("provider_info_helpers", () => {
     expect(getProviderModels("PERPLEXITY_ORCHESTRATOR", BUNDLED_MODEL_MAP).sort()).toEqual(orchestratorModels.sort());
   });
 
+  it("lists both CoreWeave routes and keeps their model prefixes separate", () => {
+    const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "COREWEAVE");
+    expect(getProviderLogoAndName("coreweave").displayName).toBe(metadata?.provider_display_name);
+    const legacy = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "WANDB");
+    expect(getProviderLogoAndName("wandb").displayName).toBe("CoreWeave (wandb)");
+    expect(legacy?.provider_display_name).toBe(Providers.WANDB);
+    expect(getPlaceholder("WANDB")).toBe(legacy?.default_model_placeholder);
+    expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).toContain(getPlaceholder("WANDB"));
+    const placeholder = getPlaceholder("COREWEAVE");
+    expect(getProviderModels("COREWEAVE", BUNDLED_MODEL_MAP)).toContain(placeholder);
+    expect(getProviderModels("WANDB", BUNDLED_MODEL_MAP)).not.toContain(placeholder);
+  });
+
   it("resolves BigModel metadata, name, logo and model placeholder", () => {
     const metadata = PROVIDER_CREATE_FIELDS.find((provider) => provider.provider === "BIGMODEL");
     expect(provider_map.BIGMODEL).toBe(metadata?.litellm_provider);
@@ -288,6 +301,8 @@ describe("provider_info_helpers", () => {
         Providers.Cognition,
         Providers.COMPACTIFAI,
         Providers.CORALBRICKS,
+        Providers.COREWEAVE,
+        Providers.CYSUO,
         Providers.DATAROBOT,
         Providers.DOCKER_MODEL_RUNNER,
         Providers.DOTPROMPT,
@@ -469,6 +484,10 @@ describe("provider_info_helpers", () => {
 
     it("should return a coralbricks/ placeholder for the CoralBricks provider", () => {
       expect(getPlaceholder(Providers.CORALBRICKS)).toBe("coralbricks/glm-5.3-fast");
+    });
+
+    it("shows a Cysuo model example when the catalog is unavailable", () => {
+      expect(getPlaceholder("CYSUO")).toBe("cysuo/deepseek-v4.1-flash-1017");
     });
 
     it("should return a perplexity_orchestrator/ placeholder for the Perplexity Orchestrator provider", () => {

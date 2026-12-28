@@ -78,6 +78,9 @@ That's it! The provider will be automatically loaded and available.
     // forwards_verbosity_where_supported forwards verbosity to the models whose
     // cost map row sets <provider>_supports_verbosity, and to a model with no row
     // only when its name is GPT-5 or later, the only ones OpenAI gives it to
+    // rejects_native_responses_websocket marks a /v1/responses provider that
+    // refuses OpenAI's native WebSocket handshake, so a Responses WebSocket
+    // session runs through LiteLLM's HTTP bridge instead
     "special_handling": {
       "convert_content_list_to_string": true
     },

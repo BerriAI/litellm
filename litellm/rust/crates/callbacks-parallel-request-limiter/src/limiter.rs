@@ -93,6 +93,8 @@ pub struct PreCallFacts {
     #[serde(default)]
     pub reuses_request_slot: bool,
     #[serde(default)]
+    pub borrows_request_slot: bool,
+    #[serde(default)]
     pub nested_tool_call: bool,
     #[serde(default)]
     pub prior_response: Option<PriorResponse>,
@@ -627,6 +629,9 @@ impl ParallelRequestLimiter {
 
     async fn release_stashed(&self, state: &LimiterState, in_logging_callback: bool, ctx: Ctx<'_>) {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return;
+        }
         let Some(acquisition) = state.stash().parallel_slot.clone() else {
             return;
         };
@@ -799,15 +804,19 @@ impl ParallelRequestLimiter {
         if response.is_over() {
             return Ok(self.refuse(&response, facts));
         }
+        let took_slot = slot_id.is_some();
         {
             let mut stash = state.stash();
             stash.first_pass_admitted = true;
-            if !reuse && !facts.nested_tool_call {
+            if (!reuse || facts.borrows_request_slot) && !facts.nested_tool_call {
                 stash.rate_limit_response = Some(response);
             }
             if let Some(slot_id) = slot_id {
                 stash.parallel_slot = Some(SlotAcquisition { slot_id, gauges });
             }
+        }
+        if took_slot {
+            state.reopens_lending();
         }
         Ok(None)
     }
@@ -1396,7 +1405,22 @@ impl ParallelRequestLimiter {
 
     pub async fn take_parallel_slot(&self, state: &LimiterState) -> Option<SlotAcquisition> {
         let _guard = state.release.lock().await;
+        if state.defers_release_to_borrowers() {
+            return None;
+        }
         state.stash().parallel_slot.take()
+    }
+
+    /// Ends one borrower's use of the request's slot, freeing the slot when its owner already let go of it.
+    pub async fn return_borrowed_slot(&self, state: &LimiterState) {
+        let _guard = state.release.lock().await;
+        if !state.last_borrower_returns_released_slot() {
+            return;
+        }
+        let Some(acquisition) = state.stash().parallel_slot.take() else {
+            return;
+        };
+        self.engine.release_slots(&acquisition).await;
     }
 
     pub async fn release_for_settlement(
@@ -2088,6 +2112,7 @@ impl ParallelRequestLimiter {
                     requested_model,
                     ptu_ceiling: built.ptu_ceiling.or(inputs.held_ptu_ceiling),
                     reuses_request_slot,
+                    borrows_request_slot: inputs.borrows_request_slot,
                     nested_tool_call,
                     ..base
                 },

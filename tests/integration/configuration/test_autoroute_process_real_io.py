@@ -1,3 +1,4 @@
+import os
 import secrets
 import sys
 from collections.abc import Iterator
@@ -115,3 +116,28 @@ def test_python_startup_settings_in_home_dotenv_never_reach_the_proxys_interpret
 
     assert proxy.wait(timeout=60) == 0
     assert report.read_text().split() == ["True", "home"]
+
+
+def test_launch_proxy_starts_from_a_source_checkout_with_relative_paths(tmp_path, monkeypatch):
+    start_folder = tmp_path / "checkout"
+    (start_folder / "lite").mkdir(parents=True)
+    (start_folder / "lite" / "config.yaml").write_text(
+        f"general_settings:\n  master_key: sk-{secrets.token_hex(8)}\nmodel_list: []\n"
+    )
+    (start_folder / "source").symlink_to(Path(process_module.__file__).parents[6], target_is_directory=True)
+    monkeypatch.chdir(start_folder)
+    monkeypatch.setenv("PYTHONPATH", "source")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    port = allocate_port()
+    log_path = Path("lite") / "proxy.log"
+
+    proxy = launch_proxy(Path("lite") / "config.yaml", port, log_path)
+    try:
+        poll_liveliness(f"http://127.0.0.1:{port}", log_path, proxy, timeout=300)
+        loaded_from = {
+            Path(entry).resolve()
+            for entry in psutil.Process(proxy.pid).environ()["PYTHONPATH"].split(os.pathsep)
+        }
+        assert loaded_from == {(start_folder / "source").resolve()}
+    finally:
+        terminate(proxy.pid, port)

@@ -7,47 +7,37 @@ from fastapi import APIRouter, Depends, FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from litellm.proxy._types import ConfigGeneralSettings
-from litellm.proxy.agent_endpoints.change_request_flag import ChangeRequestGatedRoute, change_requests_enabled
+from litellm.proxy import proxy_server
+from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.agent_endpoints.change_request_route import ChangeRequestGatedRoute
+from tests.unit.proxy.agent_endpoints.change_request_switch import switch_change_requests
 
 
-_VARIABLE: Final = "LITELLM_ENABLE_AGENT_CHANGE_REQUESTS"
-_OFF_VALUES: Final = (None, "", "false", "FALSE", "0", "1", "yes", "on", "enabled", "truthy")
-
-
-def _set_flag(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
-    if value is None:
-        monkeypatch.delenv(_VARIABLE, raising=False)
-    else:
-        monkeypatch.setenv(_VARIABLE, value)
+_OFF_VALUES: Final = (None, False, "false", "FALSE", "0", 0, "", "unreadable", "truthy", (), {})
 
 
 @pytest.mark.parametrize("value", _OFF_VALUES)
-def test_change_requests_are_off_unless_the_variable_says_true(
-    monkeypatch: pytest.MonkeyPatch, value: str | None
-) -> None:
-    _set_flag(monkeypatch, value)
+def test_change_requests_are_off_unless_the_setting_says_true(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", value)
 
     assert change_requests_enabled() is False
 
 
-@pytest.mark.parametrize("value", ["true", "TRUE", " True "])
-def test_change_requests_follow_the_variable_without_a_restart(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
-    _set_flag(monkeypatch, None)
+@pytest.mark.parametrize("value", [True, "true", "TRUE"])
+def test_change_requests_follow_the_setting_without_a_restart(monkeypatch: pytest.MonkeyPatch, value: object) -> None:
+    switch_change_requests(monkeypatch, None)
     assert change_requests_enabled() is False
 
-    _set_flag(monkeypatch, value)
+    monkeypatch.setitem(proxy_server.general_settings, "enable_change_requests", value)
 
     assert change_requests_enabled() is True
 
 
-def test_the_old_general_setting_turns_nothing_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_flag(monkeypatch, None)
-    monkeypatch.setattr("litellm.proxy.proxy_server.general_settings_view", lambda: {"enable_change_requests": True})
+@pytest.mark.parametrize("settings", [None, "enable_change_requests"])
+def test_settings_that_are_not_a_mapping_turn_nothing_on(monkeypatch: pytest.MonkeyPatch, settings: object) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", settings)
 
     assert change_requests_enabled() is False
-    assert _client([]).get("/v1/change_requests").status_code == 404
-    assert "enable_change_requests" not in ConfigGeneralSettings.model_fields
 
 
 class _SamplePayload(BaseModel, frozen=True):
@@ -89,13 +79,13 @@ def _client(lookups: list[str]) -> TestClient:
     return TestClient(app)
 
 
-@pytest.mark.parametrize("value", [None, "false"])
+@pytest.mark.parametrize("value", [None, False])
 @pytest.mark.parametrize("valid", [True, False])
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
-    monkeypatch: pytest.MonkeyPatch, value: str | None, valid: bool, method: str, path: str
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, valid: bool, method: str, path: str
 ) -> None:
-    _set_flag(monkeypatch, value)
+    switch_change_requests(monkeypatch, value)
     lookups: Final[list[str]] = []
     client: Final = _client(lookups)
     query: Final = {"limit": "1" if valid else "not-an-int"}
@@ -109,7 +99,7 @@ def test_a_route_that_is_off_answers_like_one_that_does_not_exist(
 
 @pytest.mark.parametrize(("method", "path"), _ROUTES)
 def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str, path: str) -> None:
-    _set_flag(monkeypatch, "true")
+    switch_change_requests(monkeypatch, True)
     lookups: Final[list[str]] = []
     answer: Final = _client(lookups).request(
         method, path, params={"limit": "7"}, json={"version": 7} if method == "POST" else None
@@ -119,7 +109,7 @@ def test_a_route_that_is_on_answers(monkeypatch: pytest.MonkeyPatch, method: str
 
 
 def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_flag(monkeypatch, None)
+    switch_change_requests(monkeypatch, None)
     test_app: Final = FastAPI()
     router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
 
@@ -148,3 +138,35 @@ def test_gated_route_off_does_not_leak_405_or_307(monkeypatch: pytest.MonkeyPatc
     assert rollback_wrong_method.status_code == 404
     assert "allow" not in rollback_wrong_method.headers
     assert rollback_wrong_method.json() == {"detail": "Not Found"}
+
+
+@pytest.mark.parametrize("value", [None, True])
+@pytest.mark.parametrize("includes", [0, 1, 2])
+def test_the_api_docs_list_a_gated_route_whether_it_is_on_or_off(
+    monkeypatch: pytest.MonkeyPatch, value: bool | None, includes: int
+) -> None:
+    switch_change_requests(monkeypatch, value)
+    router: Final = APIRouter(route_class=ChangeRequestGatedRoute)
+
+    @router.get("/v1/gated", include_in_schema=True)
+    async def _gated() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    app: Final = FastAPI()
+
+    @app.get("/v1/open")
+    async def _open() -> dict[str, str]:
+        return {"ok": "yes"}
+
+    if includes == 0:
+        app.router.routes.extend(router.routes)
+    elif includes == 1:
+        app.include_router(router)
+    else:
+        outer: Final = APIRouter()
+        outer.include_router(router)
+        app.include_router(outer)
+
+    client: Final = TestClient(app)
+    assert client.get("/v1/gated").status_code == (200 if value else 404)
+    assert sorted(client.get("/openapi.json").json()["paths"]) == ["/v1/gated", "/v1/open"]
