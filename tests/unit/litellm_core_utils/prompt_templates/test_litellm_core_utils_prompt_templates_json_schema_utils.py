@@ -1104,3 +1104,67 @@ class TestCapSchemaKeywords:
             "properties": {"text": {"type": "string", "maxLength": 10_000}, "other": {"not": shared}},
         }
         assert shared == {"type": "string", "maxLength": 20_000}
+
+    @pytest.mark.parametrize(
+        "union",
+        [
+            lambda tags: {"oneOf": [tags, {"type": "array"}]},
+            lambda tags: {"oneOf": [tags, {"type": ["array", "null"]}]},
+            lambda tags: {"oneOf": [tags, {"minItems": 1}]},
+            lambda tags: {"oneOf": [tags, True]},
+            lambda tags: {
+                "oneOf": [{"type": "object", "properties": {"tags": tags}}, {"type": "object", "required": ["tags"]}]
+            },
+            lambda tags: {"if": tags, "then": {"minItems": 1}},
+            lambda tags: {"type": "array", "contains": tags, "maxContains": 1},
+        ],
+        ids=["same_type", "shared_type", "untyped", "boolean", "nested", "if", "contains"],
+    )
+    def test_keeps_a_limit_as_sent_where_lowering_it_would_allow_what_the_caller_ruled_out(self, union):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        def schema(other_bound: int) -> dict[str, object]:
+            return {
+                "type": "object",
+                "properties": {
+                    "union": union({"type": "array", "maxItems": 20_000}),
+                    "other": {"type": "array", "maxItems": other_bound},
+                },
+            }
+
+        assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
+
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            lambda bound: {"oneOf": [{"type": "array", "maxItems": bound}, {"type": "null"}]},
+            lambda bound: {"oneOf": [{"type": ["array", "null"], "maxItems": bound}, {"type": "string"}]},
+            lambda bound: {
+                "discriminator": {"propertyName": "kind"},
+                "oneOf": [{"$ref": "#/$defs/Many"}, {"$ref": "#/$defs/One"}],
+                "$defs": {
+                    "Many": {
+                        "type": "object",
+                        "properties": {"kind": {"const": "many"}, "tags": {"type": "array", "maxItems": bound}},
+                    },
+                    "One": {"type": "object", "properties": {"kind": {"const": "one"}}},
+                },
+            },
+        ],
+        ids=["nullable", "type_list", "discriminated"],
+    )
+    def test_lowers_a_one_of_whose_branches_cannot_both_match(self, schema):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
+
+    def test_keeps_a_schema_as_sent_when_an_overlapping_one_of_references_what_would_be_lowered(self):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        schema: Final = {
+            "type": "object",
+            "properties": {"tags": {"oneOf": [{"$ref": "#/$defs/Tags"}, {"type": "array"}]}},
+            "$defs": {"Tags": {"type": "array", "maxItems": 20_000}},
+        }
+
+        assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) == schema
