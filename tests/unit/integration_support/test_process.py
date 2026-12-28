@@ -34,6 +34,7 @@ from tests.integration._support.process import (
     WorkerKill,
     _is_gone,
     _proxy_environment,
+    _runs_prisma,
     boots_private_state,
     healthcheck_seconds,
     kill_stray_process,
@@ -90,9 +91,7 @@ def test_worker_configuration_preserves_sibling_auth_modules(
     auth_state: Final = tmp_path / "sibling_auth.json"
     auth_state.write_text("authenticated")
     (tmp_path / "sibling_auth.py").write_text(
-        "from pathlib import Path\n"
-        "def authenticate():\n"
-        "    return Path(__file__).with_suffix('.json').read_text()\n"
+        "from pathlib import Path\ndef authenticate():\n    return Path(__file__).with_suffix('.json').read_text()\n"
     )
 
     configured: Final = worker_configuration(source, tmp_path / "worker")
@@ -131,9 +130,7 @@ def test_pool_limit_for_prisma_leaves_prisma_its_connections_after_the_rust_shar
 
 
 @pytest.mark.parametrize(("prisma", "limit"), ((1, 2), (2, 6), (4, 8)))
-def test_pool_limit_for_prisma_adds_the_spend_log_writer_reserve_when_the_ledger_is_on(
-    prisma: int, limit: int
-) -> None:
+def test_pool_limit_for_prisma_adds_the_spend_log_writer_reserve_when_the_ledger_is_on(prisma: int, limit: int) -> None:
     assert pool_limit_for_prisma(prisma, rust_spend_log_writer=True) == limit
 
 
@@ -288,7 +285,11 @@ def test_an_unreadable_member_does_not_hide_another_owned_listener(
     ),
 )
 def test_only_live_readable_workers_can_satisfy_readiness(
-    process_module: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, status: str | type[psutil.Error], ready: bool
+    process_module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    status: str | type[psutil.Error],
+    ready: bool,
 ) -> None:
     member: Final = MagicMock(spec=psutil.Process)
     member.pid = os.getpid()
@@ -355,6 +356,22 @@ def test_readiness_never_sends_a_request_to_a_port_the_launch_does_not_own(
     monkeypatch.setenv("INTEGRATION_PROXY_READY_SECONDS", "-1")
     with pytest.raises(AssertionError, match="readiness deadline"):
         process_module._wait_until_ready(launch)
+
+
+def test_a_denied_command_line_sample_does_not_stop_proxy_startup() -> None:
+    def inaccessible() -> list[str]:
+        raise SystemError("Could not read the command line") from PermissionError()
+
+    child: Final = MagicMock(spec=psutil.Process)
+    child.cmdline.side_effect = inaccessible
+    assert not _runs_prisma(child)
+
+
+def test_a_broken_process_probe_still_reports_unrelated_errors() -> None:
+    child: Final = MagicMock(spec=psutil.Process)
+    child.cmdline.side_effect = SystemError("Invalid process data")
+    with pytest.raises(SystemError, match="Invalid process data"):
+        _runs_prisma(child)
 
 
 def test_boot_phases_mark_when_prisma_ran_the_port_bound_and_each_worker_answered(

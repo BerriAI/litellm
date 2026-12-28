@@ -594,7 +594,11 @@ class _Probe:
 def _runs_prisma(process: psutil.Process) -> bool:
     try:
         return any(Path(part).name == "prisma" for part in process.cmdline())
-    except psutil.Error:
+    except (psutil.Error, PermissionError):
+        return False
+    except SystemError as error:
+        if not isinstance(error.__cause__, PermissionError):
+            raise
         return False
 
 
