@@ -20,7 +20,7 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 NOW: Final = datetime(2026, 1, 1, 12, 0, 0, 5000, tzinfo=timezone.utc)
 SEEN: Final = "2026-01-01T12:00:00.005000Z"
 READ: Final = Permission.MCP_SUBMISSION_READ
-DECIDE: Final = Permission.MCP_SUBMISSION_DECIDE
+APPROVE: Final = Permission.MCP_SUBMISSION_APPROVE
 SETTINGS: Final = Permission.MCP_SERVER_CONFIG_READ
 ADMIN_ONLY: Final = (403, "Only a proxy admin can do this. No role includes it.")
 URL: Final = "https://mcp.example.com/mcp"
@@ -80,12 +80,12 @@ async def _refusal(
 
 
 async def test_a_reviewer_decides_what_someone_else_submitted() -> None:
-    assert await _refusal(_submitted(), _holder(READ, DECIDE)) is None
-    assert await _refusal(_submitted(), _holder(READ, DECIDE), approving=False) is None
+    assert await _refusal(_submitted(), _holder(READ, APPROVE)) is None
+    assert await _refusal(_submitted(), _holder(READ, APPROVE), approving=False) is None
 
 
 @pytest.mark.parametrize(
-    "permissions, missing", [((DECIDE,), "mcp.submission.read"), ((READ,), "mcp.submission.decide")]
+    "permissions, missing", [((APPROVE,), "mcp.submission.read"), ((READ,), "mcp.submission.approve")]
 )
 @pytest.mark.parametrize("approving", [True, False])
 async def test_a_decision_takes_reading_and_deciding(
@@ -99,7 +99,7 @@ async def test_a_decision_takes_reading_and_deciding(
 @pytest.mark.parametrize("submitted_by", ["reviewer", None], ids=["own", "unknown-submitter"])
 @pytest.mark.parametrize("approving", [True, False])
 async def test_nobody_decides_what_could_be_their_own(submitted_by: str | None, approving: bool) -> None:
-    reviewer: Final = _holder(READ, DECIDE)
+    reviewer: Final = _holder(READ, APPROVE)
     refused: Final = await _refusal(_submitted(submitted_by=submitted_by), reviewer, approving=approving)
 
     assert refused == (403, "Only a proxy admin can do this. No role includes it.")
@@ -118,7 +118,7 @@ async def test_nobody_decides_what_could_be_their_own(submitted_by: str | None, 
     ],
 )
 async def test_a_reviewer_who_did_not_see_this_row_gets_409(fields: dict[str, object], seen: str | None) -> None:
-    refused: Final = await _refusal(_submitted(**fields), _holder(READ, DECIDE), seen=seen)
+    refused: Final = await _refusal(_submitted(**fields), _holder(READ, APPROVE), seen=seen)
 
     assert refused == (409, "This submission was changed or decided already. Reload it and try again.")
 
@@ -149,13 +149,13 @@ async def test_a_reviewer_who_did_not_see_this_row_gets_409(fields: dict[str, ob
 async def test_approving_more_than_a_plain_server_needs_a_proxy_admin(fields: dict[str, object]) -> None:
     submitted: Final = _submitted(**fields)
 
-    assert await _refusal(submitted, _holder(READ, DECIDE, SETTINGS)) == ADMIN_ONLY
-    assert await _refusal(submitted, _holder(READ, DECIDE), approving=False) is None
+    assert await _refusal(submitted, _holder(READ, APPROVE, SETTINGS)) == ADMIN_ONLY
+    assert await _refusal(submitted, _holder(READ, APPROVE), approving=False) is None
 
 
 @pytest.mark.parametrize("key", ["server_name", "description", "logo_url"])
 async def test_approving_a_text_key_that_is_not_text_is_refused_as_an_edit_is(key: str) -> None:
-    refused: Final = await _refusal(_submitted(mcp_info={key: 5}), _holder(READ, DECIDE))
+    refused: Final = await _refusal(_submitted(mcp_info={key: 5}), _holder(READ, APPROVE))
 
     assert refused == (400, f"mcp_info.{key} must be text or null.")
 
@@ -177,7 +177,7 @@ async def test_a_name_that_is_already_in_use_is_a_proxy_admins_to_approve(
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {} if running is None else {"other": other})
     monkeypatch.setattr(litellm, "public_mcp_servers", public)
 
-    assert await _refusal(_submitted(), _holder(READ, DECIDE)) == ADMIN_ONLY
+    assert await _refusal(_submitted(), _holder(READ, APPROVE)) == ADMIN_ONLY
 
 
 @pytest.mark.parametrize("name", ["corp__api", "corp api", "corp.api", "_corp_api"])
@@ -187,7 +187,7 @@ async def test_a_name_whose_headers_reach_another_server_is_a_proxy_admins_to_ap
     other: Final = MCPServer(server_id="other", name="corp_api", transport="http")
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"other": other})
 
-    assert await _refusal(_submitted(server_name=name), _holder(READ, DECIDE)) == ADMIN_ONLY
+    assert await _refusal(_submitted(server_name=name), _holder(READ, APPROVE)) == ADMIN_ONLY
 
 
 async def test_a_saved_server_this_worker_has_not_loaded_is_a_proxy_admins_to_approve_beside() -> None:
@@ -200,7 +200,7 @@ async def test_a_saved_server_this_worker_has_not_loaded_is_a_proxy_admins_to_ap
 
     with pytest.raises(HTTPException) as refused:
         await check_role_decides(
-            database, _submitted(server_name="corp__api"), _holder(READ, DECIDE), approving=True, seen_updated_at=SEEN
+            database, _submitted(server_name="corp__api"), _holder(READ, APPROVE), approving=True, seen_updated_at=SEEN
         )
 
     assert refused.value.status_code == 403
@@ -214,7 +214,7 @@ async def test_a_saved_server_with_an_empty_id_does_not_stop_an_approval() -> No
 
     database: Final = SimpleNamespace(writer_db=SimpleNamespace(query_raw=query_raw))
 
-    assert await _refusal(_submitted(), _holder(READ, DECIDE), database=database) is None
+    assert await _refusal(_submitted(), _holder(READ, APPROVE), database=database) is None
 
 
 def test_a_role_takes_nothing_from_what_a_view_only_admin_is_shown() -> None:
@@ -252,7 +252,7 @@ async def test_a_reviewer_approves_a_server_that_sets_only_what_they_are_shown()
         available_on_public_internet=False,
     )
 
-    assert await _refusal(plain, _holder(READ, DECIDE)) is None
+    assert await _refusal(plain, _holder(READ, APPROVE)) is None
 
 
 @pytest.mark.parametrize(
@@ -262,7 +262,7 @@ async def test_a_reviewer_approves_a_server_that_sets_only_what_they_are_shown()
         ((READ, SETTINGS), "pending_review", URL),
         ((READ, SETTINGS), "active", "https://mcp.example.com"),
         ((READ,), "rejected", None),
-        ((DECIDE, SETTINGS), "pending_review", None),
+        ((APPROVE, SETTINGS), "pending_review", None),
     ],
 )
 def test_a_reviewer_sees_the_address_while_it_waits(
@@ -283,7 +283,7 @@ async def test_an_address_that_cannot_be_shown_whole_is_an_admins_to_approve(add
     submitted: Final = _submitted(url=address)
 
     assert submission_shown(submitted, frozenset({READ, SETTINGS})).url == "https://mcp.example.com"
-    assert await _refusal(submitted, _holder(READ, DECIDE, SETTINGS)) == ADMIN_ONLY
+    assert await _refusal(submitted, _holder(READ, APPROVE, SETTINGS)) == ADMIN_ONLY
 
 
 PLAIN: Final = [
@@ -321,7 +321,7 @@ async def test_a_path_that_cannot_be_a_key_is_shown_and_may_be_approved(path: st
     address: Final = f"https://mcp.example.com{path}"
 
     assert submission_shown(_submitted(url=address), frozenset({READ})).url == address
-    assert await _refusal(_submitted(url=address), _holder(READ, DECIDE)) is None
+    assert await _refusal(_submitted(url=address), _holder(READ, APPROVE)) is None
 
 
 @pytest.mark.parametrize("path", COULD_BE_A_KEY.values(), ids=COULD_BE_A_KEY.keys())
@@ -329,8 +329,8 @@ async def test_a_path_that_could_be_a_key_is_hidden_and_a_proxy_admins_to_approv
     submitted: Final = _submitted(url=f"https://mcp.example.com{path}")
 
     assert submission_shown(submitted, frozenset({READ, SETTINGS})).url == "https://mcp.example.com"
-    assert await _refusal(submitted, _holder(READ, DECIDE, SETTINGS)) == ADMIN_ONLY
-    assert await _refusal(submitted, _holder(READ, DECIDE), approving=False) is None
+    assert await _refusal(submitted, _holder(READ, APPROVE, SETTINGS)) == ADMIN_ONLY
+    assert await _refusal(submitted, _holder(READ, APPROVE), approving=False) is None
 
 
 SETTINGS_IN_FORCE: Final[dict[str, object]] = {
@@ -388,7 +388,7 @@ async def test_each_setting_is_shown_or_needs_a_proxy_admin(name: str) -> None:
     submitted: Final = _submitted(**{name: SETTINGS_IN_FORCE[name]})
     held: Final = frozenset({READ, SETTINGS})
 
-    refused: Final = await _refusal(submitted, _holder(READ, DECIDE, SETTINGS))
+    refused: Final = await _refusal(submitted, _holder(READ, APPROVE, SETTINGS))
 
     assert refused == ADMIN_ONLY or getattr(submission_shown(submitted, held), name) == getattr(submitted, name)
 
@@ -396,4 +396,4 @@ async def test_each_setting_is_shown_or_needs_a_proxy_admin(name: str) -> None:
 def test_without_the_read_permission_todays_answer_is_returned_unchanged() -> None:
     today: Final = _submitted(health_check_error="raw")
 
-    assert submission_shown(_submitted(), frozenset({DECIDE}), today=today) is today
+    assert submission_shown(_submitted(), frozenset({APPROVE}), today=today) is today

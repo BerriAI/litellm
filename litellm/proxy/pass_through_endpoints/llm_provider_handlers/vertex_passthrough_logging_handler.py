@@ -22,7 +22,9 @@ from litellm.litellm_core_utils.core_helpers import (
     iter_items,
     joined,
     loads_json_object,
+    native_messages_reported_cost,
     require_get,
+    set_response_cost_in_hidden_params,
 )
 from litellm.litellm_core_utils.hidden_params import get_hidden_params, set_hidden_param
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -90,6 +92,7 @@ _VERTEX_INTERACTIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/
 _VERTEX_DECISIONS_PATH: Final = re.compile(r"/projects/[^/]+/locations/[^/]+/decisions/?$")
 _INTERACTION_ITEM_PATH: Final = re.compile(r"/interactions/([^/]+)/?$")
 _PENDING_INTERACTION_STATUSES: Final = frozenset({"queued", "in_progress"})
+_PROVIDERS_SERVING_NATIVE_GENERATE_CONTENT: Final = frozenset({"gemini", "opencode", "opencode_go"})
 _INTERACTIONS_RESPONSE_BODY: Final = TypeAdapter(dict[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
 _JSON_OBJECT: Final = TypeAdapter(dict[str, object], config=ConfigDict(hide_input_in_errors=True))
@@ -940,6 +943,14 @@ class VertexPassthroughLoggingHandler:
             }
 
         provider: Final = VertexPassthroughLoggingHandler._get_custom_llm_provider(url_route, litellm_logging_obj)
+        reported_costs: Final = (
+            native_messages_reported_cost(event.get("usageMetadata"), provider)
+            for event in _stream_events(reversed(all_chunks))
+        )
+        if isinstance(complete_streaming_response, ModelResponse):
+            set_response_cost_in_hidden_params(
+                complete_streaming_response, next((cost for cost in reported_costs if cost is not None), None)
+            )
         logging_kwargs: Final = (
             VertexPassthroughLoggingHandler._create_vertex_response_logging_payload_for_generate_content(
                 litellm_model_response=complete_streaming_response,
@@ -1114,8 +1125,9 @@ class VertexPassthroughLoggingHandler:
 
     @staticmethod
     def _get_custom_llm_provider(url: str, logging_obj: LiteLLMLoggingObj) -> str:
-        if logging_obj.model_call_details.get("custom_llm_provider") == litellm.LlmProviders.GEMINI.value:
-            return litellm.LlmProviders.GEMINI.value
+        logged_provider: Final = logging_obj.model_call_details.get("custom_llm_provider")
+        if isinstance(logged_provider, str) and logged_provider in _PROVIDERS_SERVING_NATIVE_GENERATE_CONTENT:
+            return logged_provider
         return VertexPassthroughLoggingHandler.custom_llm_provider_from_url(url)
 
     @staticmethod
