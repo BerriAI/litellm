@@ -66,7 +66,12 @@ from litellm.constants import (
     MICROSOFT_USER_ID_ATTRIBUTE,
     MICROSOFT_USER_LAST_NAME_ATTRIBUTE,
 )
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, decoded_json_object, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_or_none,
+    decoded_json_object,
+    require_attributes,
+)
 from litellm.litellm_core_utils.dot_notation_indexing import get_nested_value
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -97,6 +102,7 @@ from litellm.proxy.auth.auth_checks import (
     find_sso_user_read_only,
     get_team_object,
     get_user_object,
+    keeps_stored_email,
     read_email_verified,
 )
 from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module exports
@@ -2345,7 +2351,7 @@ async def get_user_info_from_db(
         user_info = await SSOAuthenticationHandler.upsert_sso_user(
             result=result,
             user_info=user_info,
-            user_email=stored_email if email_taken else user_email,
+            user_email=stored_email if email_taken or keeps_stored_email(user_info, email_verified) else user_email,
             user_defined_values=new_user_values,
             prisma_client=prisma_client,
             raise_database_outage=resolved_by_database_only,
@@ -2468,10 +2474,16 @@ async def _sync_admitted_cli_sso_user(
 ) -> LiteLLM_UserTable:
     user_id: Final = _require_sso_user_id(user_info.user_id)
     stored_email: Final = user_info.user_email
-    email_taken: Final = await _sso_email_taken(prisma_client, user_email, user_id, stored_email)
+    claims: Final = as_str_mapping(result)
+    email_verified: Final = read_email_verified(
+        attribute_or_none(result, "email_verified") if claims is None else claims.get("email_verified")
+    )
+    keeps_email: Final = keeps_stored_email(user_info, email_verified) or await _sso_email_taken(
+        prisma_client, user_email, user_id, stored_email
+    )
     update_data: Final = _build_sso_user_update_data(
         result=result,
-        user_email=stored_email if email_taken else user_email,
+        user_email=stored_email if keeps_email else user_email,
         user_id=user_id,
         existing_user_alias=user_info.user_alias,
     )

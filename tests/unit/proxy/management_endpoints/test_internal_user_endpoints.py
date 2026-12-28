@@ -2939,6 +2939,92 @@ async def test_user_update_saves_the_scim_marker_only_for_proxy_admins(
     assert [write["metadata"] for write in writes] == [saved_metadata]
 
 
+_EDITED_MARKER: Final = {**_DIRECTORY_MARKER, "email_edited_outside_directory": True}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("caller_role", "stored_metadata", "request_fields", "saved_metadata"),
+    [
+        pytest.param(
+            LitellmUserRoles.ORG_ADMIN,
+            {"note": "old", "scim_metadata": _DIRECTORY_MARKER},
+            {"user_email": "pat@example.test"},
+            {"note": "old", "scim_metadata": _EDITED_MARKER},
+            id="own-email-change-is-noted",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"scim_metadata": _DIRECTORY_MARKER},
+            {"user_email": "pat@example.test", "metadata": {"scim_metadata": _DIRECTORY_MARKER}},
+            {"scim_metadata": _EDITED_MARKER},
+            id="own-email-change-with-metadata-is-noted",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"scim_metadata": _EDITED_MARKER},
+            {"metadata": {"scim_metadata": _DIRECTORY_MARKER}},
+            {"scim_metadata": _EDITED_MARKER},
+            id="self-write-cannot-remove-the-note",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"scim_metadata": _DIRECTORY_MARKER},
+            {"user_email": "Spruce@Example.test"},
+            {"scim_metadata": _DIRECTORY_MARKER},
+            id="same-email-is-not-a-change",
+        ),
+        pytest.param(
+            LitellmUserRoles.INTERNAL_USER,
+            {"note": "old"},
+            {"user_email": "pat@example.test"},
+            {"note": "old"},
+            id="account-outside-the-directory-is-untouched",
+        ),
+        pytest.param(
+            LitellmUserRoles.PROXY_ADMIN,
+            {"scim_metadata": _EDITED_MARKER},
+            {"user_email": "pat@example.test"},
+            {"scim_metadata": _DIRECTORY_MARKER},
+            id="proxy-admin-email-change-clears-the-note",
+        ),
+    ],
+)
+async def test_user_update_notes_an_email_changed_outside_the_directory(
+    mocker: MockerFixture,
+    caller_role: LitellmUserRoles,
+    stored_metadata: Mapping[str, object],
+    request_fields: Mapping[str, object],
+    saved_metadata: Mapping[str, object],
+) -> None:
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _update_single_user_helper
+
+    saved_user: Final = LiteLLM_UserTable(
+        user_id="user-spruce", user_email="spruce@example.test", metadata=dict(stored_metadata)
+    )
+    prisma_client: Final = mocker.MagicMock()
+    prisma_client.db.litellm_usertable.find_first = mocker.AsyncMock(return_value=saved_user)
+    writes: Final[list[Mapping[str, object]]] = []
+
+    async def update_data(*, data: Mapping[str, object], **_: object) -> Mapping[str, object]:
+        writes.append(data)
+        return {"user_id": saved_user.user_id, "data": saved_user}
+
+    prisma_client.update_data = update_data
+    mocker.patch(
+        "litellm.proxy.proxy_server.prisma_client", prisma_client
+    )  # test-quality-ok: substitute the database dependency
+
+    await _update_single_user_helper(
+        user_request=UpdateUserRequest.model_validate({"user_id": saved_user.user_id, **request_fields}),
+        user_api_key_dict=UserAPIKeyAuth(user_id=saved_user.user_id, user_role=caller_role),
+    )
+
+    assert [(write.get("user_email"), write["metadata"]) for write in writes] == [
+        (request_fields.get("user_email"), saved_metadata)
+    ]
+
+
 @pytest.mark.parametrize(
     ("caller", "sent_metadata", "saved_metadata"),
     [

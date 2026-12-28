@@ -3135,14 +3135,23 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
+def _from_scim(user: object) -> bool:
+    return "scim_metadata" in (as_str_mapping(attribute_or_none(user, "metadata")) or {})
+
+
+def keeps_stored_email(user: object, email_verified: bool | None) -> bool:
+    """Whether a sign-in leaves `user`'s email alone: a SCIM account is matched by its email, so an email the identity
+    provider states is unverified does not become it"""
+    return email_verified is False and _from_scim(user) and not _email_fallback_links_any_user()
+
+
 def _allowed_match(user: LiteLLM_UserTable | None, sso_user_id: str, scim_by_email: bool) -> LiteLLM_UserTable | None:
     """`user`, unless `scim_by_email` is off and a sign-in as `sso_user_id` reached it only through its email, as a
     SCIM account that keeps the SSO id its directory wrote"""
     if scim_by_email or user is None or _email_fallback_links_any_user():
         return user
     linked_elsewhere: Final = user.sso_user_id is not None and sso_user_id not in (user.user_id, user.sso_user_id)
-    from_scim: Final = "scim_metadata" in (as_str_mapping(attribute_or_none(user, "metadata")) or {})
-    return None if linked_elsewhere and from_scim else user
+    return None if linked_elsewhere and _from_scim(user) else user
 
 
 async def find_sso_user_read_only(
@@ -3181,8 +3190,11 @@ async def _backfill_null_user_email(
     user_api_key_cache: UserApiKeyCache,
     user_row: LiteLLM_UserTable,
     user_email: str | None,
+    email_verified: bool | None,
 ) -> LiteLLM_UserTable:
     if user_email is None or user_row.user_email is not None or prisma_client is None:
+        return user_row
+    if keeps_stored_email(user_row, email_verified):
         return user_row
     in_use_key: Final = f"{user_row.user_id}:{user_email.casefold()}"
     if not _should_check_db(
@@ -3246,6 +3258,7 @@ async def get_user_object(
                 user_api_key_cache=user_api_key_cache,
                 user_row=cached_user_obj,
                 user_email=user_email,
+                email_verified=email_verified,
             )
     # else, check db
     if prisma_client is None:
@@ -3327,7 +3340,7 @@ async def get_user_object(
                 )
             _response = inserted.user
         elif _response is None:
-            if should_check_db:
+            if should_check_db and scim_by_email:  # without it, None can be an account this lookup may not match
                 _update_last_db_access_time(
                     key=db_access_time_key,
                     value=None,
@@ -3340,6 +3353,7 @@ async def get_user_object(
             user_api_key_cache=user_api_key_cache,
             user_row=_response,
             user_email=user_email,
+            email_verified=email_verified,
         )
         response_dict: Final = _response.model_dump()
 

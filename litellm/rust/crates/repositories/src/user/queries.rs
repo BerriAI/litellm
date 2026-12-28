@@ -89,7 +89,8 @@ pub(super) async fn find_user(
 }
 
 /// A user whose email matches `user_email` ignoring case, the lowest id first; with `unlinked_only`, only one no
-/// sign-in has linked yet, or else one SCIM provisioned, whose SSO id is the directory's `externalId`
+/// sign-in has linked yet, or else one SCIM provisioned, whose SSO id is the directory's `externalId`, unless a
+/// person other than a proxy admin changed its email
 pub(super) async fn find_user_by_email(
     executor: impl PgExecutor<'_>,
     user_email: &str,
@@ -857,6 +858,37 @@ mod tests {
         let found = super::find_user_by_email(&mut *tx, lookup, true).await?;
 
         assert_eq!(user_ids(found).as_deref(), expected);
+        Ok(())
+    }
+
+    #[rstest]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn unlinked_only_email_match_skips_a_scim_row_whose_email_its_user_changed(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_scim_user(&mut tx, "scim", "pat@example.com", "directory-nickname").await?;
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Fixture updates are outside the compile-checked query set"
+        )]
+        sqlx::query(
+            r#"
+            UPDATE "LiteLLM_UserTable"
+            SET metadata = jsonb_set(metadata, '{scim_metadata,email_edited_outside_directory}', 'true')
+            WHERE user_id = 'scim'
+            "#,
+        )
+        .execute(&mut *tx)
+        .await?;
+
+        let as_unlinked = super::find_user_by_email(&mut *tx, "pat@example.com", true).await?;
+        let as_any = super::find_user_by_email(&mut *tx, "pat@example.com", false).await?;
+
+        assert_eq!(user_ids(as_unlinked).as_deref(), None);
+        assert_eq!(user_ids(as_any).as_deref(), Some("scim"));
         Ok(())
     }
 
