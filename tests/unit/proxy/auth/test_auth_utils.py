@@ -6140,7 +6140,14 @@ def test_rag_ingest_vector_store_still_rejects_aws_credentials(route: str, param
 
 
 def _single_deployment_router(model_name: str, model: str) -> Router:
-    return Router(model_list=[{"model_name": model_name, "litellm_params": {"model": model, "api_key": "configured"}}])
+    return Router(
+        model_list=[
+            {
+                "model_name": model_name,
+                "litellm_params": {"model": model, "api_key": "configured", "aws_region_name": "us-east-1"},
+            }
+        ]
+    )
 
 
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
@@ -6199,7 +6206,10 @@ def test_aws_credentials_and_region_are_rejected_when_a_fallback_reads_them(para
     router: Final = Router(
         model_list=[
             {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
-            {"model_name": "pinned-bedrock", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
         ]
     )
     with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
@@ -6215,7 +6225,10 @@ def _no_aws_and_pinned_bedrock_router() -> Router:
     return Router(
         model_list=[
             {"model_name": "no-aws", "litellm_params": {"model": "openai/gpt-5.6", "api_key": "configured"}},
-            {"model_name": "pinned-bedrock", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
         ]
     )
 
@@ -6316,7 +6329,10 @@ def _strategy_router_to_bedrock(opted_in: tuple[str, ...]) -> Router:
                     "configurable_clientside_auth_params": list(opted_in),
                 },
             },
-            {"model_name": "pinned-bedrock", "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5"}},
+            {
+                "model_name": "pinned-bedrock",
+                "litellm_params": {"model": "bedrock/us.anthropic.claude-haiku-5-5", "aws_region_name": "us-east-1"},
+            },
         ]
     )
 
@@ -6363,7 +6379,9 @@ def test_a_prompt_managed_deployment_is_judged_by_the_provider_it_wraps(
         is_request_body_safe,
         request_body={"model": "agent", param: "caller-chosen"},
         general_settings={},
-        llm_router=Router(model_list=[{"model_name": "agent", "litellm_params": agent_params}]),
+        llm_router=Router(
+            model_list=[{"model_name": "agent", "litellm_params": {**agent_params, "aws_region_name": "us-east-1"}}]
+        ),
         model="agent",
         served_models=("agent",),
     )
