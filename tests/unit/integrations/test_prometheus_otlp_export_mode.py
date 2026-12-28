@@ -1,5 +1,6 @@
 """PrometheusLogger with ``prometheus_metrics_export_mode`` set to push over OTLP."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -16,6 +17,7 @@ from prometheus_client.metrics_core import Metric
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers.event_loop_lag import EVENT_LOOP_LAG_METRIC
 from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
 from litellm.proxy import proxy_server
 from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
@@ -104,6 +106,31 @@ async def test_closing_the_proxy_pushes_the_last_window_and_ends_the_push_thread
 
     assert [value for push in exporter.pushes for _, value in _points(push, name)] == [3]
     assert logger.otlp_metrics_pusher.wait_until_stopped(timeout=5)
+
+
+async def test_otlp_mode_pushes_the_event_loop_lag_of_every_logger_built_on_one_loop(
+    pushing_logger: PushingLogger,
+) -> None:
+    built: Final = (pushing_logger("otlp"), pushing_logger("otlp"))
+
+    async def lag_pushed_by(logger: PrometheusLogger, exporter: RecordingExporter) -> list[tuple[dict, float]]:
+        assert logger.otlp_metrics_pusher is not None
+        while True:
+            logger.otlp_metrics_pusher.push()
+            points: Final = [point for push in exporter.pushes for point in _points(push, EVENT_LOOP_LAG_METRIC)]
+            if points:
+                return points
+            await asyncio.sleep(0.05)
+
+    pushed: Final = await asyncio.wait_for(
+        asyncio.gather(*(lag_pushed_by(logger, exporter) for logger, exporter in built)), timeout=10
+    )
+    for logger, _ in built:
+        await logger.async_close_proxy()
+
+    assert len(pushed) == 2
+    assert all(attributes == {} and value >= 0 for points in pushed for attributes, value in points)
+    assert REGISTRY.get_sample_value(EVENT_LOOP_LAG_METRIC) is None
 
 
 def test_default_mode_creates_no_pusher_and_serves_the_scrape() -> None:
