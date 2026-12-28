@@ -157,12 +157,6 @@ function BulkAddMembersDialogBody({
   const canSubmit = emails.length > 0 && !overLimit && budgetValid;
   const roleLabels = { user: t("teams.bulkAddMembers.roles.user"), admin: t("teams.bulkAddMembers.roles.admin") };
 
-  const close = () => {
-    form.reset(emptyBulkAddMembersForm);
-    setOutcomes(null);
-    onClose();
-  };
-
   const loadFile = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -183,7 +177,7 @@ function BulkAddMembersDialogBody({
   };
 
   if (outcomes !== null) {
-    return <SubmissionResult outcomes={outcomes} onBack={() => setOutcomes(null)} onClose={close} />;
+    return <SubmissionResult outcomes={outcomes} onBack={() => setOutcomes(null)} onClose={onClose} />;
   }
 
   return (
@@ -256,7 +250,7 @@ function BulkAddMembersDialogBody({
         )}
       </div>
       <DialogFooter>
-        <Button variant="outline" onClick={close} disabled={isPending}>
+        <Button variant="outline" onClick={onClose} disabled={isPending}>
           {t("teams.bulkAddMembers.cancel")}
         </Button>
         <Button onClick={submit} disabled={isPending || !canSubmit}>
@@ -278,12 +272,18 @@ export default function BulkAddMembersDialog({
 }: BulkAddMembersDialogProps) {
   const { t } = useTranslation();
   const { mutate, isPending } = useBulkAddTeamMembers();
+  const [resetKey, setResetKey] = useState(0);
+
+  const close = () => {
+    setResetKey((current) => current + 1);
+    onClose();
+  };
 
   return (
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && !isPending) onClose();
+        if (!nextOpen && !isPending) close();
       }}
     >
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
@@ -291,11 +291,12 @@ export default function BulkAddMembersDialog({
           <DialogTitle>{t("teams.bulkAddMembers.title")}</DialogTitle>
         </DialogHeader>
         <BulkAddMembersDialogBody
+          key={resetKey}
           teamId={teamId}
           members={members}
           isPending={isPending}
           mutate={mutate}
-          onClose={onClose}
+          onClose={close}
           onMembersAdded={onMembersAdded}
         />
       </DialogContent>
