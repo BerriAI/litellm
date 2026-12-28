@@ -40,12 +40,14 @@ MAX_OUTPUT_TOKENS: Final = 16000
 
 USER_TURNS: Final = (
     (
-        "Think about which warehouse to check first. Then write one sentence telling me your plan. Then think again "
-        "about whether Linz or Graz is the better first choice. Only then call get_inventory for it."
+        "Think about which warehouse to check first. Then write one sentence telling me your plan, and keep going after "
+        "it: think again about whether Linz or Graz is the better first choice and call get_inventory for it. I can only "
+        "read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
     ),
     (
-        "Think about which warehouse to check next. Then write one sentence telling me your plan. Then think again "
-        "about whether Wels or Steyr is the better choice. Only then call get_inventory for it."
+        "Think about which warehouse to check next. Then write one sentence telling me your plan, and keep going after "
+        "it: think again about whether Wels or Steyr is the better choice and call get_inventory for it. I can only "
+        "read your sentence once the get_inventory call has been made, so never end the reply on the sentence."
     ),
     (
         "Do not call any tool in this turn. Think about which of these cities suits a new warehouse. Then write one "
