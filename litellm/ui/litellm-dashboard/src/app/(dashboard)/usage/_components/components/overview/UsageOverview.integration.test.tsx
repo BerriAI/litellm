@@ -76,4 +76,28 @@ describe("UsageOverview", () => {
     await user.click(screen.getByRole("button", { name: "View all models" }));
     expect(openModels).toHaveBeenCalledOnce();
   });
+
+  it("puts subscription costs below every usage breakdown", () => {
+    render(
+      <UsageOverview
+        results={results}
+        totals={totals}
+        loading={false}
+        requestCountsPending={false}
+        onOpenModels={vi.fn()}
+        onOpenKeys={vi.fn()}
+        onOpenUsers={vi.fn()}
+        subscriptionCosts={<div>subscription costs</div>}
+        topKeys={<div>top keys</div>}
+        topUsers={<div>top users</div>}
+        topAgents={<div>top agents</div>}
+        gatewayByEndpoint={<div>gateway endpoints</div>}
+        providerBreakdown={<div>provider spend</div>}
+      />,
+    );
+    const subscriptionCosts = screen.getByText("subscription costs");
+    ["top agents", "top keys", "top users", "provider spend", "gateway endpoints"].forEach((label) => {
+      expect(screen.getByText(label).compareDocumentPosition(subscriptionCosts)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    });
+  });
 });

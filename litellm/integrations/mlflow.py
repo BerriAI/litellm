@@ -7,6 +7,7 @@ from typing import Final, Protocol
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, iter_items, require_attributes, require_get
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.types.utils import CallTypes
 
 
@@ -42,10 +43,6 @@ class _ChoiceWithDelta(Protocol):
 class _HasModelDump(Protocol):
     @property
     def model_dump(self) -> object: ...
-
-
-class _Poppable(Protocol):
-    def pop(self, key: str, default: None, /) -> object: ...
 
 
 class _MlflowSpan(Protocol):
@@ -260,12 +257,13 @@ class MlflowLogger(CustomLogger):
 
     def _construct_input(self, kwargs: Mapping[str, object]) -> Mapping[str, object]:
         """Construct span inputs with optional parameters"""
-        inputs: Final = {"messages": kwargs.get("messages")}
+        inputs: Final = {"messages": logged_request_messages(kwargs.get("messages"))}
         if tools := kwargs.get("tools"):
             inputs["tools"] = tools
 
+        optional_params: Final = require_get(kwargs.get("optional_params", {}))
         for key in ["functions", "tools", "stream", "tool_choice", "user"]:
-            if value := require_attributes(kwargs.get("optional_params", {}), _Poppable, "pop").pop(key, None):
+            if value := optional_params.get(key, None):
                 inputs[key] = value
 
         if prediction := kwargs.get("prediction"):

@@ -3,11 +3,16 @@ import { MCPServer, MCPToolset } from "../mcp_tools/types";
 import {
   applyToolPermissionWrite,
   emptyMcpAccessGroups,
+  mcpAccessGroupsMayGrantToolsOn,
   mcpAllowedToolsFor,
   mcpGrantsAllTools,
+  mcpKeyOwnedAccessGroups,
+  mcpNamedAccessGroups,
   mcpServersForIdentifier,
   mcpToolPermissionKeyFor,
+  mcpToolsetsMayGrantToolsOn,
   resolveEffectiveMcpServers,
+  type McpAccessGroupGrant,
 } from "./effectiveMcpServers";
 
 const server = (overrides: Partial<MCPServer> & { server_id: string }): MCPServer =>
@@ -64,6 +69,121 @@ describe("mcpServersForIdentifier", () => {
     const catalog = idOwnerFirst ? [byId, byName] : [byName, byId];
 
     expect(mcpServersForIdentifier(catalog, "collide").map((match) => match.server_id)).toEqual(["collide"]);
+  });
+});
+
+describe("mcpToolsetsMayGrantToolsOn", () => {
+  const notes = server({ server_id: "uuid-1", server_name: "notes", alias: "Notes" });
+  const twin = server({ server_id: "uuid-2", server_name: "notes" });
+  const onNotes = toolset({ toolset_id: "ts-1", tools: [{ server_id: "uuid-1", tool_name: "list" }] });
+  const onTwin = toolset({ toolset_id: "ts-2", tools: [{ server_id: "uuid-2", tool_name: "list" }] });
+  const onOther = toolset({ toolset_id: "ts-3", tools: [{ server_id: "uuid-9", tool_name: "list" }] });
+
+  it("is true when a selected toolset has a tool on the server, however the server is named", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-1"], [onNotes])).toBe(true);
+    expect(mcpToolsetsMayGrantToolsOn("Notes", [notes], ["ts-1"], [onNotes])).toBe(true);
+  });
+
+  it("is true when the toolset covers any server sharing the name", () => {
+    expect(mcpToolsetsMayGrantToolsOn("notes", [notes, twin], ["ts-2"], [onTwin])).toBe(true);
+  });
+
+  it("is false when the selected toolsets only cover other servers or none are selected", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-3"], [onNotes, onOther])).toBe(false);
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], [], [onNotes])).toBe(false);
+  });
+
+  it("is true while a selected toolset or the server itself cannot be resolved yet", () => {
+    expect(mcpToolsetsMayGrantToolsOn("uuid-1", [notes], ["ts-1"], [])).toBe(true);
+    expect(mcpToolsetsMayGrantToolsOn("Notes", [], ["ts-1"], [onNotes])).toBe(true);
+  });
+});
+
+describe("access group tool grants", () => {
+  const notes = server({ server_id: "uuid-1", server_name: "notes", alias: "Notes" });
+  const group = (overrides: Partial<McpAccessGroupGrant> & { access_group_id: string }): McpAccessGroupGrant => ({
+    access_mcp_server_ids: [],
+    mcp_tool_permissions: null,
+    assigned_team_ids: [],
+    assigned_key_ids: [],
+    ...overrides,
+  });
+
+  const withTools = group({
+    access_group_id: "g-1",
+    access_mcp_server_ids: ["Notes"],
+    mcp_tool_permissions: { "uuid-1": ["list"] },
+  });
+
+  const withToolsById = group({
+    access_group_id: "g-3",
+    access_mcp_server_ids: ["uuid-1"],
+    mcp_tool_permissions: { "uuid-1": ["list"] },
+  });
+
+  it("counts a group that names tools on the server, however the group spells the server", () => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("notes", [notes], [withTools])).toBe(true);
+  });
+
+  it.each([
+    ["grants another server", group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-9"] })],
+    [
+      "grants this one with an empty tool list",
+      group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"], mcp_tool_permissions: { "uuid-1": [] } }),
+    ],
+  ])("does not count a group that %s", (_case, other) => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [other])).toBe(false);
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [])).toBe(false);
+  });
+
+  it.each([
+    ["no tool entry", group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"] })],
+    [
+      "the wildcard",
+      group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-1"], mcp_tool_permissions: { "uuid-1": ["*"] } }),
+    ],
+  ])("adds nothing once a granting group is unrestricted through %s", (_case, unrestricted) => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [unrestricted])).toBe(false);
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], [withTools, unrestricted])).toBe(false);
+  });
+
+  it("judges each server sharing a name on its own groups", () => {
+    const twin = { ...notes, server_id: "uuid-2" };
+    const unrestrictedOnTwin = group({ access_group_id: "g-2", access_mcp_server_ids: ["uuid-2"] });
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [notes, twin], [withToolsById, unrestrictedOnTwin])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [notes, twin], [unrestrictedOnTwin])).toBe(false);
+  });
+
+  it("assumes a grant for a server the catalog cannot resolve when a group grants any server", () => {
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [], [withTools])).toBe(true);
+    expect(mcpAccessGroupsMayGrantToolsOn("Notes", [], [group({ access_group_id: "g-2" })])).toBe(false);
+  });
+
+  it("assumes a grant while the groups cannot be read", () => {
+    expect(mcpAccessGroupsMayGrantToolsOn("uuid-1", [notes], null)).toBe(true);
+  });
+
+  it("keeps only the groups a key names that list the key or its team as an owner", () => {
+    const byKey = group({ access_group_id: "g-1", assigned_key_ids: ["key-hash"] });
+    const byTeam = group({ access_group_id: "g-2", assigned_team_ids: ["team-1"] });
+    const attachedOnly = group({ access_group_id: "g-3" });
+    const unnamed = group({ access_group_id: "g-4", assigned_key_ids: ["key-hash"] });
+    const owner = { teamId: "team-1", keyToken: "key-hash" };
+
+    expect(mcpKeyOwnedAccessGroups(["g-1", "g-2", "g-3"], [byKey, byTeam, attachedOnly, unnamed], owner)).toEqual([
+      byKey,
+      byTeam,
+    ]);
+    expect(mcpKeyOwnedAccessGroups(["g-1"], [byKey], { teamId: null, keyToken: "other" })).toEqual([]);
+  });
+
+  it("is unreadable when a named group is missing from the catalog, and empty when none is named", () => {
+    const owner = { teamId: "team-1", keyToken: "key-hash" };
+
+    expect(mcpNamedAccessGroups(["g-1"], undefined)).toBeNull();
+    expect(mcpKeyOwnedAccessGroups(["g-1", "g-2"], [group({ access_group_id: "g-1" })], owner)).toBeNull();
+    expect(mcpNamedAccessGroups([], undefined)).toEqual([]);
   });
 });
 

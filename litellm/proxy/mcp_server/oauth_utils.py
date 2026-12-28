@@ -602,8 +602,13 @@ _DEFAULT_NATIVE_REDIRECT_URIS: Final[list[str]] = [
     "cursor://anysphere.cursor-mcp/oauth/callback",
 ]
 
-_GOOGLE_AUTHORIZATION_HOSTS: Final = frozenset({"accounts.google.com"})
-_GOOGLE_OFFLINE_ACCESS_PARAMS: Final = GOOGLE_REFRESH_TOKEN_PARAMS
+_NO_PARAMS: Final = MappingProxyType[str, str]({})
+_OFFLINE_ACCESS_PARAMS: Final = MappingProxyType(
+    {
+        "accounts.google.com": GOOGLE_REFRESH_TOKEN_PARAMS,
+        "www.dropbox.com": MappingProxyType({"token_access_type": "offline"}),
+    }
+)
 
 _warned_invalid_proxy_base_url: str | None = None
 
@@ -663,11 +668,7 @@ _redact_mcp_resource_url: Final = redact_mcp_resource_url
 
 def build_upstream_authorize_url(authorization_url: str, params: Mapping[str, str]) -> str:
     parsed: Final = urlparse(authorization_url)
-    provider_defaults: Final = (
-        _GOOGLE_OFFLINE_ACCESS_PARAMS
-        if parsed.hostname in _GOOGLE_AUTHORIZATION_HOSTS
-        else MappingProxyType[str, str]({})
-    )
+    provider_defaults: Final = _OFFLINE_ACCESS_PARAMS.get(parsed.hostname or "", _NO_PARAMS)
     merged: Final = {**provider_defaults, **dict(parse_qsl(parsed.query)), **params}
     return urlunparse(parsed._replace(query=urlencode(merged)))
 
