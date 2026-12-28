@@ -146,6 +146,7 @@ PROVIDERS: Final = (
     pytest.param("qostodian", "qostodian_nexus", {}, "pre_call", False, id="qostodian-nexus"),
     pytest.param("straiker", "straiker", {"default_app": "synthetic-app"}, "pre_call", False, id="straiker"),
     pytest.param("zscaler", "zscaler_ai_guard", {}, "pre_call", False, id="zscaler-ai-guard"),
+    pytest.param("opami-protect", "opami_protect", {}, "pre_call", False, id="opami-protect"),
     pytest.param("pillar", "pillar", {}, "pre_call", False, id="pillar"),
     pytest.param("cisco", "cisco_ai_defense", {}, "pre_call", False, id="cisco-ai-defense"),
     pytest.param("vigil", "vigil_guard", {}, "pre_call", False, id="vigil-guard"),
