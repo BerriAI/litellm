@@ -1,3 +1,4 @@
+import type { DiscoverableMCPServer } from "@/components/mcp_tools/types";
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -283,7 +284,7 @@ describe("CreateMCPServer", () => {
       });
 
       // Leave auth value empty and submit
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "Test_Server",
         alias: "Test_Server",
@@ -294,7 +295,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
@@ -325,7 +327,7 @@ describe("CreateMCPServer", () => {
       });
 
       // Leave auth value empty and submit
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "Test_Server",
         alias: "Test_Server",
@@ -336,7 +338,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
@@ -369,7 +372,7 @@ describe("CreateMCPServer", () => {
       const authInput = screen.getByPlaceholderText("Enter token or secret");
       fireEvent.change(authInput, { target: { value: "my-secret-key" } });
 
-      vi.mocked(networking.createMCPServer).mockResolvedValue({
+      const savedServer = {
         server_id: "new-server-1",
         server_name: "My_Server",
         alias: "My_Server",
@@ -380,7 +383,8 @@ describe("CreateMCPServer", () => {
         created_by: "user-1",
         updated_at: "2024-01-01T00:00:00Z",
         updated_by: "user-1",
-      });
+      };
+      vi.mocked(networking.createMCPServer).mockResolvedValue(savedServer);
 
       const submitButton = screen.getByRole("button", { name: "Add MCP Server" });
       await act(async () => {
@@ -1709,6 +1713,26 @@ describe("CreateMCPServer", () => {
     // Empty/whitespace token_validation is covered in createServerPayload.test.ts; the sibling
     // test above still proves the textarea reaches token_validation_json.
 
+    it.each([["True Pass-Through (no LiteLLM auth)"], ["OAuth Delegate (client-supplied upstream token)"]])(
+      "does not send a client method picked for OAuth when signing in with %s",
+      async (mode) => {
+        await setupOAuthInteractive();
+        fireEvent.change(screen.getByPlaceholderText("https://your-mcp-server.com"), {
+          target: { value: "https://example.com/mcp" },
+        });
+        await selectOption("Token Endpoint Auth Method (optional)", "Client Secret Basic");
+        expect(oauthHook.getTemporaryPayload?.()?.credentials).toMatchObject({
+          token_endpoint_auth_method: "client_secret_basic",
+        });
+
+        await selectOption("Authentication", mode);
+
+        const payload = oauthHook.getTemporaryPayload?.();
+        expect(payload).toMatchObject({ url: "https://example.com/mcp" });
+        expect(payload?.credentials).toBeUndefined();
+      },
+    );
+
     it("includes credentials.token_endpoint_auth_method in payload when client_secret_basic is selected", async () => {
       vi.mocked(networking.createMCPServer).mockResolvedValue({
         server_id: "new-server-oauth",
@@ -1992,6 +2016,42 @@ describe("CreateMCPServer", () => {
   });
 
   describe("when prefillData is provided", () => {
+    it("saves how a vendor wants the client sent after the admin signs in", async () => {
+      const preset: DiscoverableMCPServer = {
+        name: "zoom",
+        title: "Zoom",
+        description: "",
+        category: "Other",
+        transport: "http",
+        url: "https://mcp.example.com",
+        auth_type: "oauth2",
+        upstream_resource: "auto",
+        oauth_client: {
+          vendor: "zoom",
+          vendor_name: "Zoom",
+          setup_url: "https://vendor.example.com",
+          scopes: ["read"],
+          token_endpoint_auth_method: "client_secret_basic",
+        },
+      };
+      render(<CreateMCPServer {...defaultProps} prefillData={preset} />);
+      fireEvent.change(await screen.findByPlaceholderText("Enter client ID"), { target: { value: "app" } });
+      fireEvent.change(screen.getByPlaceholderText("Enter client secret"), { target: { value: "<SECRET>" } });
+      await act(async () => {
+        oauthHook.onTokenReceived!({ access_token: "tok", token_type: "Bearer" }, undefined);
+      });
+      await userEvent.click(screen.getByRole("button", { name: "Add MCP Server" }));
+      await waitFor(() => expect(networking.createMCPServer).toHaveBeenCalledOnce());
+      const [, payload] = vi.mocked(networking.createMCPServer).mock.calls[0];
+      const saved = {
+        client_id: "app",
+        upstream_resource: "auto",
+        token_endpoint_auth_method: "client_secret_basic",
+        scopes: ["read"],
+      };
+      expect(payload.credentials).toMatchObject(saved);
+    });
+
     it("should populate form fields from discovery data", async () => {
       const prefillData = {
         name: "github-mcp",

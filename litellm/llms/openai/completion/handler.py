@@ -305,6 +305,8 @@ class OpenAITextCompletion(BaseLLM):
             raise OpenAIError(
                 status_code=status_code, message=error_text, headers=error_headers, body=upstream_error_body(e)
             )
+        finally:
+            streamwrapper.close()
 
     async def async_streaming(
         self,

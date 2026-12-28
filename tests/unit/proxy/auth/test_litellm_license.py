@@ -37,6 +37,20 @@ def test_is_over_limit():
     assert license_check.is_over_limit(99) is False
 
 
+@pytest.mark.parametrize(
+    ("license_data", "expected_limit"),
+    [({"max_teams": 100}, 100), ({"max_users": 5}, None), ({}, None), (None, None)],
+)
+def test_team_limit_is_only_set_when_the_license_caps_teams(
+    license_data: dict[str, int] | None, expected_limit: int | None
+) -> None:
+    license_check: Final = LicenseCheck()
+    license_check.airgapped_license_data = license_data
+    assert license_check.team_limit() == expected_limit
+    assert license_check.is_team_count_over_limit(101) is (expected_limit is not None)
+    assert license_check.is_team_count_over_limit(100) is False
+
+
 def test_auto_router_capability_limit() -> None:
     """The signed license's auto_router feature or its "*" wildcard lifts the one-router limit; an
     API-verified license (no airgapped data) and an airgapped license without either keep it."""

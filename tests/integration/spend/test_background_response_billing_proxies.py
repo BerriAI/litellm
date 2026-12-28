@@ -1,4 +1,6 @@
 import itertools
+import json
+import time
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -7,8 +9,10 @@ from pathlib import Path
 from typing import Final
 
 import httpx
+import jwt
 import pytest
 import yaml
+from cryptography.hazmat.primitives.asymmetric import rsa
 from integration._support.client import Gateway, Scenario, eventually, held, object_value, string_value
 from integration._support.database import read_rows, scratch_database, write_rows
 from integration._support.otlp_sink import Span, configure_sink, owned_sinks, recorded_spans
@@ -16,6 +20,7 @@ from integration._support.process import graceful_stop_seconds, owned_proxy, own
 from integration._support.prometheus_series import Sample, scrape
 from integration._support.timing import assert_not_delayed_by, timed
 from integration._support.upstream import ScenarioHandle, delete_scenario, register_scenario
+from integration._support.wire import Reply, Request, wire_server
 from integration.cost_calculation.cost_tracking_case import RoutedResponse, SseResponse
 from integration.spend._background_responses import (
     INPUT_COST_PER_TOKEN,
@@ -235,6 +240,62 @@ def test_with_the_cost_poll_off_the_first_finished_read_bills_the_creator_once_a
                 lambda: _spans_of(sinks.operator, key), lambda found: len(found) >= READS + 3, seconds=30
             )
             assert [_span_cost(span) for span in spans if _span_cost(span) > 0] == pytest.approx([PRICE])
+
+
+JWT_KEY_ID: Final = "integration-jwt-signing-key"
+
+
+def _bills_of_user(user: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        'SELECT request_id, api_key, spend FROM "LiteLLM_SpendLogs" WHERE "user" = %s AND spend > 0', (user,)
+    )
+
+
+@pytest.mark.timeout(OWNED_PROXY_SECONDS + 120)
+def test_with_the_cost_poll_off_a_background_response_created_with_a_jwt_is_billed_once_under_the_users_session_key(
+    gateway: Gateway, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    signing_key: Final = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk: Final = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(signing_key.public_key()))
+
+    def jwks(request: Request) -> Reply:
+        assert request.method == "GET", request
+        return Reply(body=json.dumps({"keys": [{**public_jwk, "kid": JWT_KEY_ID}]}).encode())
+
+    with _scripted(background_routes("queued")) as (handle,), wire_server(jwks) as identity_provider:
+        config: Final = _config(
+            tmp_path,
+            (handle,),
+            general_settings={
+                "enable_jwt_auth": True,
+                "litellm_jwtauth": {"user_id_jwt_field": "sub", "team_id_jwt_field": "team_id"},
+            },
+        )
+        overrides: Final = {**POLL_OFF, "JWT_PUBLIC_KEY_URL": identity_provider.url}
+        with (
+            _scratch_proxy(gateway, tmp_path, monkeypatch, config, overrides) as proxy,
+            proxy.scenario() as scenario,
+        ):
+            team: Final = scenario.team()
+            user: Final = scenario.member(team)
+            now: Final = int(time.time())
+            token: Final = jwt.encode(
+                {"sub": user, "team_id": team, "iat": now, "exp": now + 300},
+                signing_key,
+                algorithm="RS256",
+                headers={"kid": JWT_KEY_ID},
+            )
+            response_id: Final = create_background_response(scenario, token, handle.scenario_id)
+            unfinished: Final = read_response(proxy, token, response_id)
+            _rescript((handle,), background_routes("completed"))
+            finished: Final = tuple(read_response(proxy, token, response_id) for _ in range(READS))
+            assert (unfinished.status, unfinished.cost) == ("queued", 0.0)
+            assert finished == settling_reads("completed", READS)
+            assert_charged_exactly(lambda: sum(number(row["spend"]) for row in _bills_of_user(user)), PRICE)
+            assert [
+                (row["api_key"], string_value(row["request_id"]).endswith("_background_cost"))
+                for row in _bills_of_user(user)
+            ] == [(f"jwt-session-{user}", True)]
 
 
 @pytest.mark.timeout(OWNED_PROXY_SECONDS + 60)

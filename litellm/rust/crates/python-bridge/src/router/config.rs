@@ -201,6 +201,7 @@ struct RequestSpec {
     wildcard_request: Option<String>,
     unrouted: Option<bool>,
     passthrough_on_no_deployment: Option<bool>,
+    keep_callback_filter_refusal: Option<bool>,
     skip_weighted_failover: Option<bool>,
     same_group_fallbacks_only: Option<bool>,
     model_group_retry_policy: Option<BTreeMap<String, RetryPolicy>>,
@@ -211,6 +212,8 @@ struct RequestSpec {
     context_window_fallbacks: Option<Option<Fallbacks>>,
     #[serde(default, deserialize_with = "present")]
     content_policy_fallbacks: Option<Option<Fallbacks>>,
+    #[serde(default)]
+    provider_prefixed: BTreeMap<String, String>,
     max_fallbacks: Option<u32>,
     mock_failure: Option<MockFailure>,
     cooldown_time: Option<f64>,
@@ -273,6 +276,7 @@ pub(crate) fn parse_request(value: Value, model: Option<&str>) -> Result<RouterR
         wildcard_request: spec.wildcard_request,
         unrouted: spec.unrouted.unwrap_or(false),
         passthrough_on_no_deployment: spec.passthrough_on_no_deployment.unwrap_or(false),
+        keep_callback_filter_refusal: spec.keep_callback_filter_refusal.unwrap_or(false),
         skip_weighted_failover: spec.skip_weighted_failover.unwrap_or(false),
         same_group_fallbacks_only: spec.same_group_fallbacks_only.unwrap_or(false),
         model_group_retry_policy: spec.model_group_retry_policy,
@@ -280,6 +284,7 @@ pub(crate) fn parse_request(value: Value, model: Option<&str>) -> Result<RouterR
         fallbacks: spec.fallbacks,
         context_window_fallbacks: spec.context_window_fallbacks,
         content_policy_fallbacks: spec.content_policy_fallbacks,
+        provider_prefixed: spec.provider_prefixed,
         max_fallbacks: spec.max_fallbacks,
         mock_failure: spec.mock_failure,
         cooldown_time: spec.cooldown_time,

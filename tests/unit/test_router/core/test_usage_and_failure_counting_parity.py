@@ -11,8 +11,10 @@ from datetime import datetime, timezone
 from typing import Final
 
 import pytest
+from fastapi import HTTPException
 
 import litellm
+from litellm.constants import PROXY_REJECTED_BEFORE_ROUTING_KEY
 from litellm.exceptions import MidStreamFallbackError
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.router_core import RouterCore
@@ -286,6 +288,28 @@ async def test_a_failure_raised_before_the_litellm_call_records_nothing(
     assert host.calls == []
     assert core.health().failures_this_minute("d1") == 0
     assert await core.health().usage("g") == (None, None)
+
+
+def guardrail_rejection(raised_before_provider: bool) -> HTTPException:
+    error: Final = HTTPException(
+        status_code=400, detail={"error": "Violated guardrail policy", "detection_message": "denied"}
+    )
+    if raised_before_provider:
+        setattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, True)
+    return error
+
+
+@pytest.mark.parametrize(("raised_before_provider", "counted"), [(True, 0), (False, 1)])
+async def test_a_guardrail_rejection_flagged_before_the_provider_counts_against_no_deployment(
+    make_core: MakeCore, host: SharedLoggingHost, raised_before_provider: bool, counted: int
+) -> None:
+    core: Final = make_core(model_list=[deployment("g", "d1")], num_retries=0, allowed_fails=0, cooldown_time=60)
+    host.answer("*", lambda **_: guardrail_rejection(raised_before_provider))
+
+    raised: Final = await attempt(core, "g")
+
+    assert isinstance(raised, HTTPException)
+    assert core.health().failures_this_minute("d1") == counted
 
 
 async def test_an_exception_with_no_status_is_counted_and_never_cooled(
