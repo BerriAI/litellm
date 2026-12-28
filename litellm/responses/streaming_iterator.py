@@ -3153,6 +3153,7 @@ class GuardedResponsesWsFrame:
 
 
 ResponsesWsFrameGuard: TypeAlias = Callable[[str], Awaitable[GuardedResponsesWsFrame]]
+ResponsesWsModelCheck: TypeAlias = Callable[[str, Mapping[str, object]], Awaitable[bool | Exception]]
 ResponsesWsTurnUsageRecorder: TypeAlias = Callable[[Mapping[str, object], int], Awaitable[None]]
 
 
@@ -4280,6 +4281,7 @@ class ManagedResponsesWebSocketHandler:
         guardrail_callbacks: Sequence[PresidioGuardrailCallback] | None = None,
         on_unfinished_turn: Callable[[], None] | None = None,
         token_limits: ResponsesWsTokenLimits | None = None,
+        socket_model_check: ResponsesWsModelCheck | None = None,
         **kwargs: object,
     ) -> None:
         self.websocket = websocket
@@ -4293,6 +4295,7 @@ class ManagedResponsesWebSocketHandler:
         self.user_api_key_dict = user_api_key_dict
         self.litellm_metadata: Mapping[str, object] = litellm_metadata or {}
         self.model_group: str | None = _connection_model_group(self.litellm_metadata)
+        self.socket_model_check: ResponsesWsModelCheck | None = socket_model_check
         self.api_key = api_key
         self.api_base = api_base
         self.timeout = timeout
@@ -4640,6 +4643,11 @@ class ManagedResponsesWebSocketHandler:
             # cross-connection multi-turn when spend logs are committed)
             call_kwargs["previous_response_id"] = previous_response_id
 
+    async def _is_socket_model(self, name: str, turn: Mapping[str, object]) -> bool | Exception:
+        return name == self.model_group or (
+            self.socket_model_check is not None and await self.socket_model_check(name, turn)
+        )
+
     @staticmethod
     def _resolve_provider(model: str | None) -> str | None:
         """Resolve the LLM provider for a model string, or None if unresolvable."""
@@ -4870,14 +4878,18 @@ class ManagedResponsesWebSocketHandler:
         call_kwargs: Final = self._build_base_call_kwargs(_load_json_object(guarded.frame))
         call_kwargs["stream"] = True
 
-        # A frame that repeats the connection's public alias (model_group) must
-        # reuse the router-resolved self.model; passing the alias raw to
-        # litellm.aresponses fails in get_llm_provider. A genuinely different
-        # provider-prefixed per-frame model is still honored.
         requested_model: Final[str | None] = _optional_str(call_kwargs.pop("model", None))
-        model: Final[str] = (
-            self.model if requested_model is None or requested_model == self.model_group else requested_model
+        socket_model: Final = (
+            True
+            if requested_model is None
+            else await self._is_socket_model(requested_model, MappingProxyType(dict(call_kwargs)))
         )
+        if isinstance(socket_model, Exception):
+            if self._failure is None:
+                self._failure = socket_model
+            await _reject_guarded_turn(self.websocket, guarded, socket_model, quota_settlements)
+            return
+        model: Final[str] = requested_model if requested_model is not None and not socket_model else self.model
 
         previous_response_id: Final[str | None] = _optional_str(call_kwargs.pop("previous_response_id", None))
         current_messages: Final = self._input_to_messages(call_kwargs.get("input"))
