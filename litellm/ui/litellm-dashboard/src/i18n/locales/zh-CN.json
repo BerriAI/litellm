@@ -17996,6 +17996,7 @@
         "memberRemoveFailed": "移除团队成员失败，请重试",
         "settingsUpdated": "团队设置已更新",
         "invalidSecretManagerJson": "密钥管理器设置不是有效的 JSON，请检查格式",
+        "reenterMaskedSecret": "此修改会发送已遮蔽的密钥管理器凭据。请重新输入该凭据后再保存",
         "invalidPerModelEstimatesJson": "各模型预计输出 Token 配置不是有效的 JSON，请检查格式",
         "adminEditingDisabledTitle": "此代理不允许团队管理员编辑团队设置",
         "adminEditingDisabledDescription": "请联系代理管理员，在“设置 > UI > 团队管理员可编辑字段”中启用可编辑项。"

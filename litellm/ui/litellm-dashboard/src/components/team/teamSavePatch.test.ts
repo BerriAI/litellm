@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MASKED_SECRET, maskFreeTeamPatch, mergePatch } from "./teamSavePatch";
+import { MASKED_SECRET, maskFreeTeamPatch, mergePatch, sendsMaskedSecret } from "./teamSavePatch";
 
 const stored = {
   owner: "platform",
@@ -75,5 +75,24 @@ describe("maskFreeTeamPatch", () => {
 
   it("should return null when the save sends no metadata", () => {
     expect(maskFreeTeamPatch(stored, { max_budget: 42 })).toBeNull();
+  });
+});
+
+describe("sendsMaskedSecret", () => {
+  const profiles = [{ name: "primary", aws_region_name: "us-east-1", aws_secret_access_key: MASKED_SECRET }];
+  const team = { secret_manager_settings: { profiles } };
+  const patchFor = (profile: Record<string, unknown>) =>
+    maskFreeTeamPatch(team, { metadata: { secret_manager_settings: { profiles: [{ ...profiles[0], ...profile }] } } });
+
+  it("should flag a list edit that carries the mask next to it", () => {
+    expect(sendsMaskedSecret(patchFor({ aws_region_name: "eu-central-1" }) ?? {})).toBe(true);
+  });
+
+  it("should pass a list edit whose credential was entered again", () => {
+    expect(sendsMaskedSecret(patchFor({ aws_secret_access_key: "entered-again" }) ?? {})).toBe(false);
+  });
+
+  it("should ignore masks outside the secret manager settings", () => {
+    expect(sendsMaskedSecret({ metadata: { logging: [{ callback_vars: { key: MASKED_SECRET } }] } })).toBe(false);
   });
 });

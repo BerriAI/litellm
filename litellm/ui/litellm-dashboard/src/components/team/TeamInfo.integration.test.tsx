@@ -1253,4 +1253,28 @@ describe("TeamInfoView saving a team with masked secret manager credentials", ()
     expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].metadata).toMatchObject({ region: "eu" });
     expect(teamPATCH).not.toHaveBeenCalled();
   });
+
+  it("sends nothing when a list edit would carry a mask", async () => {
+    const user = userEvent.setup({ delay: null });
+    const settings = { profiles: [{ aws_region_name: "us-east-1", aws_secret_access_key: "***REDACTED***" }] };
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({ metadata: { secret_manager_settings: settings } }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} premiumUser={true} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    const box = await screen.findByPlaceholderText(
+      '{"namespace": "admin", "mount": "secret", "path_prefix": "litellm"}',
+    );
+    fireEvent.change(box, { target: { value: JSON.stringify(settings).replace("us-east-1", "eu-central-1") } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("Enter the credential again")),
+    );
+    expect(teamPATCH).not.toHaveBeenCalled();
+    expect(networking.teamUpdateCall).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: /save changes/i })).toBeInTheDocument();
+  });
 });

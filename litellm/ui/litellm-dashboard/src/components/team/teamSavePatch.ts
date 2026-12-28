@@ -50,3 +50,7 @@ export const maskFreeTeamPatch = (
   const changes = mergePatch(storedMetadata, metadata);
   return Object.keys(changes).length > 0 ? { ...fields, metadata: changes } : fields;
 };
+
+/** An edited list goes out whole, so a mask next to the edit goes with it and an older proxy would store it. */
+export const sendsMaskedSecret = (patch: JsonObject): boolean =>
+  isJsonObject(patch.metadata) && holdsMaskedSecret(patch.metadata.secret_manager_settings);
