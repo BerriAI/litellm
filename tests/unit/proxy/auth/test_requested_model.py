@@ -23,7 +23,8 @@ class Groups:
         return self.nim
 
 
-_VERTEX_MODELS: Final = "/vertex_ai/v1/projects/p/locations/l/publishers/google/models"
+_VERTEX_LOCATION: Final = "/vertex_ai/v1/projects/p/locations/l"
+_VERTEX_MODELS: Final = f"{_VERTEX_LOCATION}/publishers/google/models"
 
 
 def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> tuple[str, ...]:
@@ -53,8 +54,22 @@ def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> t
         ("/gemini/v1/models/gemini:generateContent", ("gemini",)),
         ("/gemini/v1alpha/models/gemini:streamGenerateContent", ("gemini",)),
         ("/gemini//v1beta//models//gemini:generateContent", ("gemini",)),
+        ("/gemini/v1beta/tunedModels/t1:generateContent", ("tunedModels/t1",)),
+        ("/gemini/v1/tunedModels/t1:streamGenerateContent", ("tunedModels/t1",)),
+        ("/gemini//v1beta//tunedModels//t1:batchGenerateContent", ("tunedModels/t1",)),
+        ("/gemini/v1beta/dynamic/d1:generateContent", ("dynamic/d1",)),
         (f"{_VERTEX_MODELS}/gemini:generateContent", ("gemini",)),
         (f"{_VERTEX_MODELS}/gemini", ("gemini",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123:generateContent", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123:predict", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123:rawPredict", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123/chat/completions", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123/invoke/models/other", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123/invoke/endpoints/openapi/x", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/123/deployedModels/1/invoke/x", ("endpoints/123",)),
+        (f"{_VERTEX_LOCATION}/endpoints/openapi-tuned/chat/completions", ("endpoints/openapi-tuned",)),
+        (f"{_VERTEX_LOCATION}/endpoints/openapi:predict", ("endpoints/openapi",)),
+        ("/vertex-ai/endpoints/123:predict", ("endpoints/123",)),
         ("/vertex-ai/v1/publishers/google/models/team/gemini:predict", ("team/gemini",)),
     ],
 )
@@ -73,9 +88,15 @@ def test_a_provider_path_decides_the_model_over_the_request(route: str, expected
         "/azure_ai/az-group",
         "/nvidia_nim/plain/v1/chat/completions",
         "/gemini/v1beta/models/gemini",
+        "/gemini/v1beta/tunedModels",
+        "/gemini/v1beta/tunedModels/t1",
         "/gemini/v1beta/cachedContents",
         "/gemini/v1beta/openai/chat/completions",
-        "/vertex_ai/v1/projects/p/locations/l/batchPredictionJobs",
+        f"{_VERTEX_LOCATION}/batchPredictionJobs",
+        f"{_VERTEX_LOCATION}/endpoints",
+        f"{_VERTEX_LOCATION}/endpoints/openapi/chat/completions",
+        f"{_VERTEX_LOCATION}/endpoints/openapi/embeddings",
+        f"{_VERTEX_LOCATION}/endpoints/google/science/inference",
         "/anthropic/v1/messages",
         "/v1/chat/completions",
     ],
@@ -116,11 +137,28 @@ def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, ex
         f"{_VERTEX_MODELS}/allowed:countTokens/../secret:generateContent",
         f"{_VERTEX_MODELS}/allowed:countTokens/%2e%2e/secret:generateContent",
         f"{_VERTEX_MODELS}/secret%3AgenerateContent",
-        "/vertex_ai/v1/projects/p/locations/l/publishers/google/%6dodels/secret:generateContent",
+        f"{_VERTEX_LOCATION}/publishers/google/%6dodels/secret:generateContent",
     ],
 )
 def test_a_path_the_upstream_reads_differently_names_the_model_it_reaches(route: str) -> None:
     assert "secret" in _requested(route, "allowed")
+
+
+@pytest.mark.parametrize(
+    ("route", "reached"),
+    [
+        ("/gemini/v1beta/models/allowed:countTokens/../../tunedModels/t1:generateContent", "tunedModels/t1"),
+        ("/gemini/v1beta/models/allowed:countTokens/%252e%252e/%252e%252e/dynamic/d1:generateContent", "dynamic/d1"),
+        ("/gemini/v1beta/tunedModels/t1%253AgenerateContent", "tunedModels/t1"),
+        ("/gemini/v1beta/%74unedModels/t1:generateContent", "tunedModels/t1"),
+        (f"{_VERTEX_MODELS}/allowed:countTokens/../../../../endpoints/123:predict", "endpoints/123"),
+        (f"{_VERTEX_LOCATION}/endpoints/openapi/%2e%2e/123/chat/completions", "endpoints/123"),
+        (f"{_VERTEX_LOCATION}/endpoints/openapi/%252e%252e/123/chat/completions", "endpoints/123"),
+        (f"{_VERTEX_LOCATION}/%65ndpoints/123%3Apredict", "endpoints/123"),
+    ],
+)
+def test_a_path_the_upstream_reads_differently_names_the_custom_model_it_reaches(route: str, reached: str) -> None:
+    assert reached in _requested(route, "allowed")
 
 
 def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
@@ -134,3 +172,11 @@ def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
     for route in ("/gemini/v1beta/models/gemini:generateContent", f"{_VERTEX_MODELS}/gemini:generateContent"):
         assert _requested(route, "body-model", checks_url_model=False) == ("body-model",)
         assert _requested(route, checks_url_model=False) == ("gemini",)
+    for route in (
+        "/gemini/v1beta/tunedModels/t1:generateContent",
+        "/gemini/v1beta/dynamic/d1:generateContent",
+        f"{_VERTEX_LOCATION}/endpoints/123:predict",
+        f"{_VERTEX_LOCATION}/endpoints/123/chat/completions",
+    ):
+        assert _requested(route, "body-model", checks_url_model=False) == ("body-model",)
+        assert _requested(route, checks_url_model=False) == ()
