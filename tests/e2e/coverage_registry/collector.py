@@ -159,10 +159,14 @@ _NOT_NEWLINE = re.compile(r"[^\n]")
 _EXPRESSION_KEYWORDS = frozenset(
     {
         "await",
+        "break",
         "case",
+        "continue",
+        "default",
         "delete",
         "do",
         "else",
+        "extends",
         "in",
         "instanceof",
         "new",
@@ -192,7 +196,8 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
     characters: after an operator, an opening bracket, a keyword such as `return`
     or `typeof`, the head of an `if`/`while`/`for`, a closing brace, or at the
     start of the file it opens a regex; after a name, a number, a literal, `]` or
-    any other `)` it divides. The two ambiguous cases (`}` and postfix `++`) lean
+    any other `)` it divides. The ambiguous cases (`}`, postfix `++` and `!`, which
+    is a negation in JavaScript and also a postfix assertion in TypeScript) lean
     towards regex: reading a division as a regex can only hide a real test, which
     fails loudly, while the reverse would let literal text pass for a test."""
     position = 0
@@ -220,8 +225,6 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
             regex_may_start = True
         elif text == ")":
             regex_may_start = heads.pop() if heads else False
-        elif text == "!" and not regex_may_start and not source.startswith("=", position):
-            pass  # TypeScript's postfix non-null assertion: `value! / 2` still divides
         else:
             regex_may_start = kind == "punct" and text != "]"
         previous = text

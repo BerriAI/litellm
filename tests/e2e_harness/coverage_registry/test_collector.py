@@ -770,6 +770,9 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         """/test("Update key TPM and RPM limits", /.exec(source);""",
         """const matches = (line: string) => /test("Update key TPM and RPM limits", /.test(line);""",
         """const matches = line => /test("Update key TPM and RPM limits", /.test(line);""",
+        """export default /test("Update key TPM and RPM limits", /;""",
+        """export default !/test("Update key TPM and RPM limits", /.test(source);""",
+        """const ready = loaded\n!/test("Update key TPM and RPM limits", /.test(source) && run();""",
         """const quoted = /"/; const snippet = 'test("Update key TPM and RPM limits", async () => {})';""",
     ],
     ids=[
@@ -786,6 +789,9 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         "regex-opening-a-statement",
         "regex-as-an-arrow-body",
         "regex-as-an-arrow-body-with-a-bare-parameter",
+        "regex-after-export-default",
+        "regex-after-a-negation-following-a-keyword",
+        "regex-after-a-negation-on-a-new-line",
         "string-after-a-regex-holding-a-quote",
     ],
 )
@@ -829,7 +835,6 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "const share = limits.in / 2;",
         "const share = 10 / 2;",
         "const share = `${total}`.length / 2;",
-        "const share = total! / 2;",
     ],
     ids=[
         "after-a-call-paren",
@@ -837,7 +842,6 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "after-a-keyword-named-member",
         "after-a-number",
         "after-a-template",
-        "after-a-non-null-assertion",
     ],
 )
 def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, statement: str) -> None:
