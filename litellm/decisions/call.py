@@ -1466,9 +1466,7 @@ def _with_global_drop_params(call: DecisionsCall) -> DecisionsCall:
         return call
     return _with_drop_params_sent(
         call,
-        call.provider_config.forwards_global_drop_params(
-            call.model, call.api_base, call.api_key, call.headers, call.litellm_params
-        ),
+        call.provider_config.forwards_global_drop_params(call.api_base, call.timeout),
     )
 
 
@@ -1477,9 +1475,7 @@ async def _awith_global_drop_params(call: DecisionsCall) -> DecisionsCall:
         return call
     return _with_drop_params_sent(
         call,
-        await call.provider_config.aforwards_global_drop_params(
-            call.model, call.api_base, call.api_key, call.headers, call.litellm_params
-        ),
+        await call.provider_config.aforwards_global_drop_params(call.api_base, call.timeout),
     )
 
 

@@ -816,24 +816,10 @@ class BaseDecisionsConfig(ABC):
     ) -> str | None:
         return api_key
 
-    def forwards_global_drop_params(
-        self,
-        model: str,
-        api_base: str,
-        api_key: str | None,
-        headers: Mapping[str, str],
-        litellm_params: Mapping[str, object],
-    ) -> bool:
+    def forwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return False
 
-    async def aforwards_global_drop_params(
-        self,
-        model: str,
-        api_base: str,
-        api_key: str | None,
-        headers: Mapping[str, str],
-        litellm_params: Mapping[str, object],
-    ) -> bool:
+    async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
         return False
 
     @staticmethod

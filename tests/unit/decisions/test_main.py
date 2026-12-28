@@ -6,6 +6,7 @@ import copy
 import json
 import re
 import threading
+import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from concurrent.futures import wait
@@ -33,7 +34,7 @@ from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.azure_ai.common_utils import get_azure_ai_auth_headers
 from litellm.llms.bedrock.base_aws_llm import AWS_SIGNING_EXECUTOR
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.litellm_proxy.decisions.transformation import _is_litellm_proxy
+from litellm.llms.litellm_proxy.decisions.transformation import _ais_litellm_proxy, _is_litellm_proxy
 from litellm.types.decisions import (
     ChoiceAnswer,
     DecisionsResponse,
@@ -900,7 +901,7 @@ async def test_litellm_proxy_calls_without_drop_params_never_probe_the_next_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("api", "request_kwargs", "proxy_response"), _HOP_CALLS)
-async def test_a_global_drop_params_probes_each_next_proxy_once_with_the_calls_credentials(
+async def test_a_global_drop_params_checks_each_next_proxy_once_without_the_calls_credentials(
     api: str,
     request_kwargs: dict[str, object],
     proxy_response: dict[str, object],
@@ -917,49 +918,129 @@ async def test_a_global_drop_params_probes_each_next_proxy_once_with_the_calls_c
             model="litellm_proxy/gemini/gemini-decision-1",
             api_base=api_base,
             api_key="proxy-key",
+            extra_headers={"x-gateway-token": "gateway-secret"},
             **request_kwargs,
         )
 
     assert [json.loads(call.request.content)["drop_params"] for call in route.calls] == [True, True]
     assert probe.call_count == 1
-    assert probe.calls.last.request.headers["authorization"] == "Bearer proxy-key"
+    assert "authorization" not in probe.calls.last.request.headers
+    assert "x-gateway-token" not in probe.calls.last.request.headers
 
 
 @pytest.mark.parametrize(
-    ("first_answer", "cached_for"),
+    ("first_answer", "fresh_for"),
     [
-        pytest.param(_LITELLM_LIVENESS, 3600, id="litellm_proxy"),
-        pytest.param((404, {"detail": "Not Found"}), 3600, id="another_server"),
+        pytest.param(_LITELLM_LIVENESS, 300, id="litellm_proxy"),
+        pytest.param((404, {"detail": "Not Found"}), 300, id="another_server"),
         pytest.param((503, {"status": "shutting_down"}), 60, id="no_answer"),
         pytest.param((429, {"error": "slow down"}), 60, id="rate_limited"),
         pytest.param(httpx.ConnectTimeout("hung"), 60, id="hung"),
     ],
 )
-def test_the_next_servers_answer_is_kept_an_hour_and_a_missing_answer_a_minute(
-    first_answer: _Liveness, cached_for: int, respx_mock: respx.MockRouter
+def test_the_next_servers_answer_is_kept_five_minutes_and_a_missing_answer_one_minute(
+    first_answer: _Liveness, fresh_for: int, respx_mock: respx.MockRouter
 ) -> None:
     clock: Final = _FakeClock()
-    cache: Final = InMemoryCache(max_size_in_memory=10, default_ttl=3600, clock=clock.now)
+    cache: Final = InMemoryCache(max_size_in_memory=10)
     root: Final = _unique_proxy_root()
     probe: Final = _mock_liveness(respx_mock, root, first_answer, _LITELLM_LIVENESS)
 
-    first: Final = _is_litellm_proxy(f"{root}/v1", {}, cache)
-    clock.advance(cached_for - 1)
-    held: Final = _is_litellm_proxy(root, {}, cache)
+    first: Final = _is_litellm_proxy(f"{root}/v1", None, cache, clock.now)
+    clock.advance(fresh_for - 1)
+    held: Final = _is_litellm_proxy(root, None, cache, clock.now)
     clock.advance(2)
-    asked_again: Final = _is_litellm_proxy(root, {}, cache)
+    asked_again: Final = _is_litellm_proxy(root, None, cache, clock.now)
 
     assert held is first
     assert asked_again is True
     assert probe.call_count == 2
 
 
-def test_a_hung_next_server_costs_a_call_at_most_five_seconds(respx_mock: respx.MockRouter) -> None:
+def test_a_hung_next_server_check_gives_up_within_the_calls_timeout(respx_mock: respx.MockRouter) -> None:
     root: Final = _unique_proxy_root()
     probe: Final = _mock_liveness(respx_mock, root, httpx.ReadTimeout("hung"))
 
-    assert _is_litellm_proxy(root, {}, InMemoryCache(max_size_in_memory=10)) is False
-    assert probe.calls.last.request.extensions["timeout"] == httpx.Timeout(5.0).as_dict()
+    assert _is_litellm_proxy(root, 0.5, InMemoryCache(max_size_in_memory=10)) is False
+    assert probe.calls.last.request.extensions["timeout"] == httpx.Timeout(0.5).as_dict()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("timeout", "longest"), [(0.3, 1.0), (None, 3.0)], ids=("call_timeout", "two_seconds"))
+async def test_a_slow_next_server_check_gives_up_on_its_whole_deadline(
+    timeout: float | None, longest: float, respx_mock: respx.MockRouter
+) -> None:
+    root: Final = _unique_proxy_root()
+
+    async def trickling_liveness(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, json="I'm alive!", request=request)
+
+    respx_mock.get(f"{root}/health/liveliness").mock(side_effect=trickling_liveness)
+    started: Final = time.monotonic()
+
+    answer: Final = await _ais_litellm_proxy(root, timeout, InMemoryCache(max_size_in_memory=10), InMemoryCache())
+
+    assert answer is False
+    assert time.monotonic() - started < longest
+
+
+@pytest.mark.asyncio
+async def test_a_hop_call_waits_no_longer_than_its_own_timeout_on_a_hung_next_server_check(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+
+    async def hung_liveness(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(30)
+        return httpx.Response(200, json="I'm alive!", request=request)
+
+    respx_mock.get(f"{root}/health/liveliness").mock(side_effect=hung_liveness)
+    route: Final = respx_mock.post(f"{root}/v1/systemone").respond(json=_RESPONSE)
+    started: Final = time.monotonic()
+
+    await litellm.asystemone(
+        model="litellm_proxy/gemini/gemini-decision-1",
+        state="review",
+        questions=_QUESTIONS,
+        api_base=root,
+        api_key="proxy-key",
+        timeout=0.3,
+    )
+
+    assert time.monotonic() - started < 1.5
+    assert "drop_params" not in json.loads(route.calls.last.request.content)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_answer_is_refreshed_in_the_background_without_holding_the_call(
+    respx_mock: respx.MockRouter,
+) -> None:
+    clock: Final = _FakeClock()
+    cache: Final = InMemoryCache(max_size_in_memory=10)
+    checks: Final = InMemoryCache(max_size_in_memory=10)
+    root: Final = _unique_proxy_root()
+    replies: Final = iter(((200, "I'm alive!", 0.0), (404, {"detail": "Not Found"}, 0.5)))
+
+    async def liveness(request: httpx.Request) -> httpx.Response:
+        status, body, delay = next(replies)
+        await asyncio.sleep(delay)
+        return httpx.Response(status, json=body, request=request)
+
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=liveness)
+
+    first: Final = await _ais_litellm_proxy(root, None, cache, checks, clock.now)
+    clock.advance(301)
+    started: Final = time.monotonic()
+    stale: Final = await _ais_litellm_proxy(root, None, cache, checks, clock.now)
+    waited: Final = time.monotonic() - started
+    await asyncio.sleep(1)
+    refreshed: Final = await _ais_litellm_proxy(root, None, cache, checks, clock.now)
+
+    assert (first, stale, refreshed) == (True, True, False)
+    assert waited < 0.3
+    assert probe.call_count == 2
 
 
 @pytest.mark.asyncio

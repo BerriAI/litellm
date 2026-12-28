@@ -1,5 +1,6 @@
 import asyncio
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain, pairwise, repeat
@@ -48,9 +49,10 @@ _DROPPED_IMAGE_PART: Final = OpenAIDecisionInputImage(type="input_image", image_
 _LIVENESS_PATH: Final = "/health/liveliness"
 _LIVENESS_ANSWER: Final = "I'm alive!"
 _LIVENESS_MAX_BYTES: Final = 1024
-_LIVENESS_TIMEOUT_SECONDS: Final = 5.0
-_ANSWERED_TTL_SECONDS: Final = 3600
-_UNANSWERED_TTL_SECONDS: Final = 60
+_LIVENESS_DEADLINE_SECONDS: Final = 2.0
+_ANSWERED_FRESH_SECONDS: Final = 300
+_UNANSWERED_FRESH_SECONDS: Final = 60
+_REMEMBERED_SECONDS: Final = 86400
 _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _Slotted = TypeVar("_Slotted")
 
@@ -61,10 +63,13 @@ class _NextHop(Enum):
     UNANSWERED = "unanswered"
 
 
-class _ProbeCache(Protocol):
-    def get_cache(self, key: str) -> object: ...
+@dataclass(frozen=True, slots=True)
+class _Remembered:
+    next_hop: _NextHop
+    fresh_until: float
 
-    def set_cache(self, key: str, value: str, *, ttl: float, replace_ttl: bool) -> None: ...
+    def is_litellm_proxy(self) -> bool:
+        return self.next_hop is _NextHop.LITELLM_PROXY
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,14 +78,20 @@ class _CheckInFlight:
     task: "asyncio.Task[bool]"
 
 
+class _AnswerCache(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: _Remembered, *, ttl: float) -> None: ...
+
+
 class _CheckCache(Protocol):
     def get_cache(self, key: str) -> object: ...
 
     def set_cache(self, key: str, value: _CheckInFlight, *, ttl: float) -> None: ...
 
 
-_NEXT_HOPS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
-_CHECKS_IN_FLIGHT: Final[_CheckCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
+_NEXT_HOPS: Final[_AnswerCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
+_CHECKS_IN_FLIGHT: Final[_CheckCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_REMEMBERED_SECONDS)
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
@@ -180,13 +191,18 @@ def _liveness_url(api_root: str) -> str:
     return join_api_base(api_root, _LIVENESS_PATH)
 
 
-def _probed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
+def _deadline(timeout: float | httpx.Timeout | None) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, int | float):
+        return _LIVENESS_DEADLINE_SECONDS
+    return min(_LIVENESS_DEADLINE_SECONDS, float(timeout))
+
+
+def _probed_next_hop(api_root: str, deadline: float) -> _NextHop:
     try:
         response: Final = litellm.module_level_client.get(
             _liveness_url(api_root),
-            headers=dict(headers),
             follow_redirects=False,
-            timeout=_LIVENESS_TIMEOUT_SECONDS,
+            timeout=deadline,
             max_response_bytes=_LIVENESS_MAX_BYTES,
         )
     except HTTPResponseLimitError:
@@ -196,18 +212,20 @@ def _probed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
     return _liveness_next_hop(response)
 
 
-async def _aprobed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
+async def _aprobed_next_hop(api_root: str, deadline: float) -> _NextHop:
     try:
-        response: Final = await get_async_httpx_client(llm_provider=LlmProviders.LITELLM_PROXY).get(
-            _liveness_url(api_root),
-            headers=dict(headers),
-            follow_redirects=False,
-            timeout=_LIVENESS_TIMEOUT_SECONDS,
-            max_response_bytes=_LIVENESS_MAX_BYTES,
+        response: Final = await asyncio.wait_for(
+            get_async_httpx_client(llm_provider=LlmProviders.LITELLM_PROXY).get(
+                _liveness_url(api_root),
+                follow_redirects=False,
+                timeout=deadline,
+                max_response_bytes=_LIVENESS_MAX_BYTES,
+            ),
+            timeout=deadline,
         )
     except HTTPResponseLimitError:
         return _NextHop.OTHER_SERVER
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, asyncio.TimeoutError):
         return _NextHop.UNANSWERED
     return _liveness_next_hop(response)
 
@@ -216,51 +234,65 @@ def _api_root(api_base: str) -> str:
     return api_base.rstrip("/").removesuffix("/v1")
 
 
-def _remembered(cache: _ProbeCache, api_root: str, next_hop: _NextHop) -> bool:
-    ttl: Final = _UNANSWERED_TTL_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_TTL_SECONDS
-    cache.set_cache(api_root, next_hop.value, ttl=ttl, replace_ttl=True)
-    return next_hop is _NextHop.LITELLM_PROXY
+def _remember(cache: _AnswerCache, api_root: str, next_hop: _NextHop, now: float) -> _Remembered:
+    fresh_for: Final = _UNANSWERED_FRESH_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_FRESH_SECONDS
+    remembered: Final = _Remembered(next_hop=next_hop, fresh_until=now + fresh_for)
+    cache.set_cache(api_root, remembered, ttl=_REMEMBERED_SECONDS)
+    return remembered
 
 
-def _cached_answer(cache: _ProbeCache, api_root: str) -> bool | None:
-    cached: Final = cache.get_cache(api_root)
-    return _NextHop(cached) is _NextHop.LITELLM_PROXY if isinstance(cached, str) else None
+def _remembered(cache: _AnswerCache, api_root: str) -> _Remembered | None:
+    value: Final = cache.get_cache(api_root)
+    return value if isinstance(value, _Remembered) else None
 
 
-def _is_litellm_proxy(api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _NEXT_HOPS) -> bool:
+def _is_litellm_proxy(
+    api_base: str,
+    timeout: float | httpx.Timeout | None,
+    cache: _AnswerCache = _NEXT_HOPS,
+    clock: Callable[[], float] = time.monotonic,
+) -> bool:
     api_root: Final = _api_root(api_base)
-    cached: Final = _cached_answer(cache, api_root)
-    return cached if cached is not None else _remembered(cache, api_root, _probed_next_hop(api_root, headers))
+    known: Final = _remembered(cache, api_root)
+    if known is not None and known.fresh_until > clock():
+        return known.is_litellm_proxy()
+    return _remember(cache, api_root, _probed_next_hop(api_root, _deadline(timeout)), clock()).is_litellm_proxy()
 
 
-async def _checked_and_remembered(cache: _ProbeCache, api_root: str, headers: Mapping[str, str]) -> bool:
-    return _remembered(cache, api_root, await _aprobed_next_hop(api_root, headers))
+async def _checked(cache: _AnswerCache, api_root: str, deadline: float, clock: Callable[[], float]) -> bool:
+    return _remember(cache, api_root, await _aprobed_next_hop(api_root, deadline), clock()).is_litellm_proxy()
 
 
-def _shared_check(checks: _CheckCache, api_root: str, loop: asyncio.AbstractEventLoop) -> "asyncio.Task[bool] | None":
+def _check(
+    checks: _CheckCache,
+    cache: _AnswerCache,
+    api_root: str,
+    deadline: float,
+    clock: Callable[[], float],
+) -> "asyncio.Task[bool]":
+    loop: Final = asyncio.get_running_loop()
     in_flight: Final = checks.get_cache(api_root)
     if isinstance(in_flight, _CheckInFlight) and in_flight.loop is loop and not in_flight.task.done():
         return in_flight.task
-    return None
+    task: Final = loop.create_task(_checked(cache, api_root, deadline, clock))
+    checks.set_cache(api_root, _CheckInFlight(loop=loop, task=task), ttl=deadline + 1)
+    return task
 
 
 async def _ais_litellm_proxy(
     api_base: str,
-    headers: Mapping[str, str],
-    cache: _ProbeCache = _NEXT_HOPS,
+    timeout: float | httpx.Timeout | None,
+    cache: _AnswerCache = _NEXT_HOPS,
     checks: _CheckCache = _CHECKS_IN_FLIGHT,
+    clock: Callable[[], float] = time.monotonic,
 ) -> bool:
     api_root: Final = _api_root(api_base)
-    cached: Final = _cached_answer(cache, api_root)
-    if cached is not None:
-        return cached
-    loop: Final = asyncio.get_running_loop()
-    shared: Final = _shared_check(checks, api_root, loop)
-    if shared is not None:
-        return await asyncio.shield(shared)
-    task: Final = loop.create_task(_checked_and_remembered(cache, api_root, headers))
-    checks.set_cache(api_root, _CheckInFlight(loop=loop, task=task), ttl=_LIVENESS_TIMEOUT_SECONDS + 1)
-    return await asyncio.shield(task)
+    known: Final = _remembered(cache, api_root)
+    if known is None:
+        return await asyncio.shield(_check(checks, cache, api_root, _deadline(timeout), clock))
+    if known.fresh_until <= clock():
+        _check(checks, cache, api_root, _LIVENESS_DEADLINE_SECONDS, clock)
+    return known.is_litellm_proxy()
 
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
@@ -288,33 +320,11 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     ) -> str | None:
         return api_key
 
-    def forwards_global_drop_params(
-        self,
-        model: str,
-        api_base: str,
-        api_key: str | None,
-        headers: Mapping[str, str],
-        litellm_params: Mapping[str, object],
-    ) -> bool:
-        return _is_litellm_proxy(
-            api_base,
-            self.validate_environment(headers=headers, model=model, api_key=api_key, litellm_params=litellm_params),
-        )
+    def forwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return _is_litellm_proxy(api_base, timeout)
 
-    async def aforwards_global_drop_params(
-        self,
-        model: str,
-        api_base: str,
-        api_key: str | None,
-        headers: Mapping[str, str],
-        litellm_params: Mapping[str, object],
-    ) -> bool:
-        return await _ais_litellm_proxy(
-            api_base,
-            await self.avalidate_environment(
-                headers=headers, model=model, api_key=api_key, litellm_params=litellm_params
-            ),
-        )
+    async def aforwards_global_drop_params(self, api_base: str, timeout: float | httpx.Timeout | None) -> bool:
+        return await _ais_litellm_proxy(api_base, timeout)
 
     def supports_box_questions(
         self, model: str, custom_llm_provider: str, headers: Mapping[str, str], deployment_flag: bool | None
