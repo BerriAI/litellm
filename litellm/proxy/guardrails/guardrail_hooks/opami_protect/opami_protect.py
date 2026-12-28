@@ -118,6 +118,38 @@ def _update_logged_copies(data: MutableRequest) -> None:
         logging_obj.update_messages(messages)
 
 
+def _placeholders() -> Mapping[str, object]:
+    """One harmless value of a valid shape for every request field that carries text."""
+    return MappingProxyType(
+        {
+            "messages": [{"role": "user", "content": _WITHHELD}],
+            "input": _WITHHELD,
+            "prompt": _WITHHELD,
+            "suffix": _WITHHELD,
+            "system": _WITHHELD,
+            "instructions": _WITHHELD,
+            "tools": [],
+            "functions": [],
+            "prediction": {"type": "content", "content": _WITHHELD},
+            "response_format": {"type": "text"},
+            "text": {"format": {"type": "text"}},
+            "web_search_options": {},
+            "user": _WITHHELD,
+            "safety_identifier": _WITHHELD,
+            "extra_body": {},
+        }
+    )
+
+
+def _withhold(data: MutableRequest) -> None:
+    """LiteLLM logs a refused request as it stands, so its text is taken out first."""
+    key_hash: Final = ("user",) if litellm.overwrite_user_with_key_hash is True else ()
+    for name, placeholder in _placeholders().items():
+        if data.get(name) is not None and name not in key_hash:
+            data[name] = placeholder  # rebind-ok: LiteLLM logs this same object
+    _update_logged_copies(data)
+
+
 def _sendable(entry: _Entry) -> _Entry:
     text: Final = _CONTROL_CHARACTERS.sub(" ", entry.text).encode()[:_MAX_ENTRY_BYTES].decode(errors="ignore")
     return entry.model_copy(update={"text": text})
@@ -520,20 +552,21 @@ class OpamiProtectGuardrail(CustomGuardrail):
         return (*visible, *_history_refusals(data)), privileged
 
     async def _hide(self, data: MutableRequest) -> Mapping[str, str]:
+        try:
+            return await self._hide_texts(data)
+        except BaseException:
+            _withhold(data)
+            raise
+
+    async def _hide_texts(self, data: MutableRequest) -> Mapping[str, str]:
         """Writes the labelled texts into `data` and returns what may be restored in the answer."""
         visible, privileged = self._locate(data)
         slots: Final = (*privileged, *visible)
         if not slots:
             return MappingProxyType({})
         texts: Final = tuple(_readable(text) for text, _ in slots)
-        try:
-            replaced, values = await self._detect_within_time(texts)
-            checked: Final = tuple(map(self._checked, texts, replaced))
-        except GuardrailRaisedException:
-            for _, write in slots:
-                write(_WITHHELD)  # LiteLLM logs a refused request as it stands
-            _update_logged_copies(data)
-            raise
+        replaced, values = await self._detect_within_time(texts)
+        checked: Final = tuple(map(self._checked, texts, replaced))
         for (_, write), text, replacement in zip(slots, texts, checked):
             if replacement != text:
                 write(replacement)

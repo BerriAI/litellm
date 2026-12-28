@@ -1208,3 +1208,27 @@ async def test_a_refused_request_leaves_no_text_for_the_failure_logs(monkeypatch
     everything = _kept_for_logs(data) + repr((data.get("messages"), data.get("prompt")))
     assert "[withheld by Opami Protect]" in everything
     assert "Ana Silva" not in everything
+
+
+@pytest.mark.asyncio
+async def test_a_too_deep_request_leaves_no_text_for_the_failure_logs(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/messages")
+    block = {"type": "tool_use", "id": "t1", "name": "f", "input": _deep(100)}
+    data = _logged_request(
+        "/v1/messages",
+        "anthropic_messages",
+        model="m",
+        messages=[{"role": "user", "content": "Call Ana Silva"}, {"role": "assistant", "content": [block]}],
+        system="The owner is Ana Silva",
+        tools=[{"name": "f", "description": "Calls Ana Silva"}],
+        extra_body={"input": "Ana Silva"},
+        user="Ana Silva",
+    )
+
+    with pytest.raises(GuardrailRaisedException, match="too deep"):
+        await proxy.hide(data, "anthropic_messages")
+
+    everything = _kept_for_logs(data) + repr({k: v for k, v in data.items() if k != "litellm_logging_obj"})
+    assert "[withheld by Opami Protect]" in everything
+    assert "Ana Silva" not in everything
+    assert data["model"] == "m" and data["tools"] == []
