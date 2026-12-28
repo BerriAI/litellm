@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 import litellm
@@ -224,7 +226,7 @@ def test_parse_prompt_version_accepts_integers_and_json_strings(raw_version: obj
     assert parse_prompt_version(raw_version) == expected
 
 
-@pytest.mark.parametrize("raw_version", ["²", "１²", "①"])
+@pytest.mark.parametrize("raw_version", ["²", "１²", "①", pytest.param("9" * (sys.get_int_max_str_digits() + 1), id="over_int_digit_limit")])
 def test_parse_prompt_version_ignores_digit_strings_int_cannot_parse(raw_version: str) -> None:
     assert raw_version.isdigit()
     assert parse_prompt_version(raw_version) is None
