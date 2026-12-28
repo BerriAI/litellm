@@ -490,5 +490,15 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "runaiapi": {
+    "base_url": "https://runaiapi.com/api/v1",
+    "api_key_env": "RUNAIAPI_API_KEY",
+    "api_base_env": "RUNAIAPI_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ]
   }
 }
