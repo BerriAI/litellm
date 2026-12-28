@@ -3403,7 +3403,7 @@ async def _keyed_echo_answer(cache_key: str | None, stream: bool, send_null_key:
         model="openai/gpt-5.6",
         messages=[{"role": "user", "content": "Call echo with PING"}],
         tools=[{"type": "mcp", "server_url": "litellm_proxy/mcp/demo", "require_approval": "never"}],
-        api_key="sk-mcp-chat-rounds",
+        api_key="<API_KEY>",
         api_base="https://mcp-chat-rounds.example.com/v1",
         stream=stream,
         **({"cache_key": cache_key} if cache_key is not None or send_null_key else {}),

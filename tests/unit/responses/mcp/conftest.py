@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 from collections.abc import Awaitable, Callable, Sequence
+from typing import Final
 from unittest.mock import AsyncMock
 
 import pytest
@@ -22,10 +23,10 @@ def import_mcp_server_before_manager_doubles() -> None:
 def response_cache(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> litellm.Cache:
     if request.param == "redis":
         in_memory_cache_obj.flush_cache()
-        server = FakeServer()
+        server: Final = FakeServer()
         monkeypatch.setattr("litellm._redis.get_redis_client", lambda **_: FakeRedis(server=server))
         monkeypatch.setattr("litellm._redis.get_redis_async_client", lambda **_: AsyncFakeRedis(server=server))
-    cache = (
+    cache: Final = (
         litellm.Cache(type="local")
         if request.param == "local"
         else litellm.Cache(type="redis", host="127.0.0.1", port="6379")
@@ -50,7 +51,7 @@ def cache_writes_settled() -> Callable[[], Awaitable[None]]:
 def echo_tool_run_after_the_round_is_cached() -> AsyncMock:
     async def run_echo(*, tool_calls: Sequence[object], **_: object) -> list[dict[str, str]]:
         await _settle_cache_writes()
-        details = [LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(call) for call in tool_calls]
+        details: Final = [LiteLLM_Proxy_MCP_Handler.extract_tool_call_details(call) for call in tool_calls]
         return [{"tool_call_id": call_id or "", "result": "PING", "name": name or ""} for name, _, call_id in details]
 
     return AsyncMock(side_effect=run_echo)

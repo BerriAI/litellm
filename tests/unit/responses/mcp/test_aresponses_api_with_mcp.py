@@ -3782,7 +3782,7 @@ async def _keyed_echo_response(
         model="openai/gpt-5.6",
         input="Call echo with PING",
         tools=[dict(_ECHO_MCP_TOOL)],
-        api_key="sk-mcp-rounds",
+        api_key="<API_KEY>",
         api_base="https://mcp-rounds.example.com/v1",
         stream=stream,
         **({"cache_key": cache_key} if cache_key is not None or send_null_key else {}),
