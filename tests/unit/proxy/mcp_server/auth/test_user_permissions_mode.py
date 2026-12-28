@@ -1679,9 +1679,9 @@ async def test_a_listing_reads_a_toolset_once(world: World, mode: str | None, ho
         team_id="team",
         object_permission=key_row,
         object_permission_id=None if key_row is None else "perm-key",
-        requires_fresh_policy=True,  # as ``/mcp`` marks a caller whose policy names a toolset
     )
 
+    # ``/mcp`` itself marks this caller fresh: its policy names a toolset.
     listed: Final = await catalog.list_gateway_catalog(
         prepare_context(user_api_key_auth=auth), ListToolsRequest(), log_list_tools_to_spendlogs=False
     )
@@ -1772,8 +1772,23 @@ async def test_a_toolset_route_listing_reads_it_once(world: World) -> None:
     assert _toolset_reads() == 1
 
 
+def _toolset_caller(world: World, holder: str, toolset_id: str, *, fresh: bool = False) -> UserAPIKeyAuth:
+    """A team key whose key or team holds ``toolset_id``."""
+    granted: Final = {"mcp_toolsets": [toolset_id]}
+    world.team_row(**(granted if holder == "team" else {"mcp_servers": list(SERVERS)}))
+    if holder == "key":
+        world.permission("perm-key", **granted)
+    own: Final = (
+        {"object_permission": _permission("perm-key", **granted), "object_permission_id": "perm-key"}
+        if holder == "key"
+        else {}
+    )
+    # Server-only fields are dropped on validation, so this one is set afterwards.
+    return _key(team_id="team", **own).model_copy(update=MappingProxyType({"requires_fresh_policy": fresh}))
+
+
 async def test_a_cancelled_listing_stops_its_toolset_read(world: World) -> None:
-    world.team_row(mcp_toolsets=["toolset-team"])
+    auth: Final = _toolset_caller(world, "key", "toolset-team", fresh=True)
     started: Final = asyncio.Event()
     stopped: Final = asyncio.Event()
 
@@ -1786,14 +1801,14 @@ async def test_a_cancelled_listing_stops_its_toolset_read(world: World) -> None:
             raise
         return []
 
-    proxy_server.prisma_client.db.litellm_mcptoolsettable.find_many.side_effect = hang
+    proxy_server.prisma_client.writer_db.litellm_mcptoolsettable.find_many.side_effect = hang
 
     async def listing() -> None:
         with CatalogEntitlements().bind():
-            await _servers(_key(team_id="team"))
+            await _servers(auth)
 
     running: Final = asyncio.create_task(listing())
-    await started.wait()
+    await asyncio.wait_for(started.wait(), timeout=10)  # a guard, so a listing that never reads fails
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
@@ -1801,3 +1816,46 @@ async def test_a_cancelled_listing_stops_its_toolset_read(world: World) -> None:
         await asyncio.sleep(0)
 
     assert stopped.is_set()
+
+
+def _uncached_toolsets() -> None:
+    """As after an eviction: every cached toolset read goes back to the database."""
+    proxy_server.mcp_state_cache.in_memory_cache.max_size_in_memory = 0  # the test's own cache, from World.fresh
+
+
+async def _tools_of_every_server(auth: UserAPIKeyAuth, together: bool) -> list[frozenset[str]]:
+    with CatalogEntitlements().bind():
+        await _servers(auth)
+        if together:
+            return await asyncio.gather(*(_tools(server, auth) for server in SERVERS))
+        return [await _tools(server, auth) for server in SERVERS]
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one-by-one", "together"])
+@pytest.mark.parametrize("holder", ["key", "team"])
+async def test_a_listing_reads_again_after_a_swallowed_toolset_fault(world: World, holder: str, together: bool) -> None:
+    _toolsets({"wide": dict.fromkeys(SERVERS, "t1")})
+    find_many: Final = proxy_server.prisma_client.db.litellm_mcptoolsettable.find_many
+    working: Final = find_many.side_effect
+
+    async def fail_once(**_: object) -> list[object]:
+        find_many.side_effect = working
+        raise RuntimeError("blip")
+
+    find_many.side_effect = fail_once
+    _uncached_toolsets()
+
+    assert await _tools_of_every_server(_toolset_caller(world, holder, "wide"), together) == [{"t1"}] * len(SERVERS)
+
+
+@pytest.mark.parametrize("together", [False, True], ids=["one-by-one", "together"])
+@pytest.mark.parametrize("toolset_id", ["deleted", "hollow"])
+@pytest.mark.parametrize(("holder", "expected"), [("key", ALL), ("team", frozenset())])
+@pytest.mark.parametrize("fresh", [False, True], ids=["cached", "fresh"])
+async def test_a_toolset_that_grants_nothing(
+    world: World, holder: str, expected: frozenset[str], toolset_id: str, together: bool, fresh: bool
+) -> None:
+    _toolsets({"hollow": {}})
+    auth: Final = _toolset_caller(world, holder, toolset_id, fresh=fresh)
+
+    assert await _tools_of_every_server(auth, together) == [expected] * len(SERVERS)

@@ -3465,10 +3465,11 @@ class MCPRequestHandler:
             )
 
         snapshot: Final = _catalog_entitlements.get()
-        if snapshot is None:
+        # A cached read can turn a database fault into {}, so only fresh reads, which raise, are shared
+        if snapshot is None or not requires_fresh_policy:
             return await load()
         # JSON, not a joining character: ids are free text
-        return await snapshot.toolset_grants.get((json.dumps(sorted(toolset_ids)), requires_fresh_policy), load)
+        return await snapshot.toolset_grants.get((json.dumps(sorted(toolset_ids)), ""), load)
 
     @staticmethod
     async def _toolset_tool_permissions(
