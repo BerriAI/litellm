@@ -3320,6 +3320,7 @@
           "organization": "组织预算",
           "user": "用户预算"
         },
+        "windowScope": "{{scope}}（每 {{duration}}）",
         "throttlesInstead": "{{scope}}，限流而非拦截",
         "throttled": "已限流",
         "blocking": "正在拦截请求",
@@ -10236,7 +10237,8 @@
         "user": "用户"
       },
       "memberAlias": "{{team}} 中的 {{member}}",
-      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算：",
+      "introWithKeyBudget": "此密钥的费用还计入以下预算："
     },
     "appliedBudgets": {
       "title": "适用的预算",
@@ -10347,7 +10349,9 @@
         "memberBudget": "· {{spend}} / ${{budget}}（团队成员）",
         "ofBudget": "/ ${{budget}}",
         "meterValue": "{{spend}} / ${{budget}}",
-        "memberSpend": "团队成员费用 {{spend}}"
+        "memberSpend": "团队成员费用 {{spend}}",
+        "windowBudget": "· {{spend}} / ${{budget}}（每 {{duration}}）",
+        "windowLimit": "· ${{budget}}（每 {{duration}}）"
       },
       "userPopoverCell": {
         "userAlias": "用户别名",

@@ -3614,6 +3614,7 @@
           "organization": "Organization budget",
           "user": "User budget"
         },
+        "windowScope": "{{scope}}, per {{duration}}",
         "throttlesInstead": "{{scope}}, throttles instead of blocking",
         "throttled": "Throttled",
         "blocking": "Blocking requests",
@@ -10547,7 +10548,8 @@
         "user": "User"
       },
       "memberAlias": "{{member}} in {{team}}",
-      "intro": "This key has no budget of its own, but its spend still counts toward:"
+      "intro": "This key has no budget of its own, but its spend still counts toward:",
+      "introWithKeyBudget": "This key's spend also counts toward:"
     },
     "appliedBudgets": {
       "title": "Budgets that apply",
@@ -10658,7 +10660,9 @@
         "memberBudget": "· {{spend}} of ${{budget}} (team member)",
         "ofBudget": "of ${{budget}}",
         "meterValue": "{{spend}} of ${{budget}}",
-        "memberSpend": "team member spend {{spend}}"
+        "memberSpend": "team member spend {{spend}}",
+        "windowBudget": "· {{spend}} of ${{budget}} per {{duration}}",
+        "windowLimit": "· ${{budget}} per {{duration}}"
       },
       "userPopoverCell": {
         "userAlias": "User Alias",
