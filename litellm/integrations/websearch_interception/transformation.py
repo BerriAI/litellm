@@ -28,13 +28,27 @@ from litellm.types.integrations.websearch_interception import (
 _DECODED_JSON: Final = TypeAdapter(object)
 
 
+def _normalized_host(hostname: str | None) -> str:
+    host: Final = (hostname or "").lower()
+    stripped: Final = host.removesuffix(".")
+    if not stripped or not all(stripped.split(".")):
+        return ""
+    return stripped
+
+
+def _has_ambiguous_authority(netloc: str) -> bool:
+    return "\\" in netloc or "@" in netloc
+
+
 def _normalized_path(path: str) -> str:
     return normpath(unquote(path) or "/")
 
 
 def _split_domain(domain: str) -> tuple[str, str]:
     rule: Final = urlsplit(domain if "://" in domain else f"//{domain}")
-    return (rule.hostname or "").lower(), _normalized_path(rule.path).rstrip("/")
+    if _has_ambiguous_authority(rule.netloc):
+        return "", ""
+    return _normalized_host(rule.hostname), _normalized_path(rule.path).rstrip("/")
 
 
 def domain_host(domain: str) -> str:
@@ -44,8 +58,12 @@ def domain_host(domain: str) -> str:
 def _url_matches_domain(url: str, domain: str) -> bool:
     """Anthropic web_search domain semantics: subdomains are included and an optional path matches whole path segments."""
     target: Final = urlsplit(url)
-    host: Final = (target.hostname or "").lower()
+    if _has_ambiguous_authority(target.netloc):
+        return False
+    host: Final = _normalized_host(target.hostname)
     rule_host, rule_path = _split_domain(domain)
+    if not host or not rule_host:
+        return False
     host_matches: Final = host == rule_host or host.endswith(f".{rule_host}")
     path: Final = _normalized_path(target.path)
     path_matches: Final = not rule_path or path == rule_path or path.startswith(f"{rule_path}/")
@@ -60,6 +78,11 @@ def _url_passes_domain_filter(url: str, domains: WebSearchDomainFilter) -> bool:
 
 
 def _parsed_url_passes_domain_filter(url: str, domains: WebSearchDomainFilter) -> bool:
+    if not domains.allowed and not domains.blocked:
+        return True
+    target: Final = urlsplit(url)
+    if _has_ambiguous_authority(target.netloc) or not _normalized_host(target.hostname):
+        return False
     allowed: Final = not domains.allowed or any(_url_matches_domain(url, domain) for domain in domains.allowed)
     return allowed and not any(_url_matches_domain(url, domain) for domain in domains.blocked)
 
