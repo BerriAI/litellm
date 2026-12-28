@@ -1,6 +1,6 @@
 import json
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import quote
@@ -13,7 +13,7 @@ from integration._support.bedrock_runtime_peer import NATIVE_RESPONSES, answer, 
 from integration._support.client import Gateway, Scenario, eventually, list_value, object_value
 from integration._support.database import read_rows
 from integration._support.sigv4 import signature
-from integration._support.wire import Request, Wire, wire_server
+from integration._support.wire import Reply, Request, Wire, wire_server
 from openai.types.chat import ChatCompletionChunk, ChatCompletionFunctionToolParam, ChatCompletionMessageParam
 from openai.types.chat.chat_completion_chunk import ChoiceDelta
 from pydantic import JsonValue, TypeAdapter
@@ -57,6 +57,11 @@ SDK_TOOL: Final[ChatCompletionFunctionToolParam] = {
     },
 }
 ENCRYPTED_REASONING: Final = "reasoning.encrypted_content"
+PROJECT_DENIAL: Final = (
+    "User: arn:aws:sts::123456789012:assumed-role/scoped/session is not authorized to perform: bedrock:InvokeModel"
+    " on resource: arn:aws:bedrock:us-east-1:123456789012:project/default"
+    " because no session policy allows the bedrock:InvokeModel action"
+)
 CONVERSE_TOOL: Final[Mapping[str, JsonValue]] = MappingProxyType(
     {
         "toolSpec": {
@@ -504,6 +509,41 @@ def test_streamed_tools_while_reasoning_are_bridged_to_native_responses(gateway:
         assert (body["store"], body["include"]) == (False, [ENCRYPTED_REASONING]), body
         assert [tool["name"] for tool in body["tools"]] == ["lookup_invoice"], body
         assert _only_spend_row_of(model) == _bridged_success_row(model, wire.url)
+
+
+def _responses_refusing(message: str) -> Callable[[Request], Reply]:
+    def refuse_responses(request: Request) -> Reply:
+        if target_of(request) != NATIVE_RESPONSES:
+            return respond(request)
+        error: Final = {"message": message, "type": "permission_denied_error", "param": None, "code": "access_denied"}
+        return Reply(status=401, body=json.dumps({"error": error}).encode())
+
+    return refuse_responses
+
+
+def test_tools_while_reasoning_fall_back_to_converse_when_the_principal_lacks_the_responses_project(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(_responses_refusing(PROJECT_DENIAL)) as wire, gateway.scenario() as scenario:
+        model: Final = _deployment(scenario, wire)
+        response: Final = _chat(gateway, model, marker, tools=[dict(TOOL)], reasoning_effort="high")
+        payload: Final = _payload(response)
+        assert payload["choices"][0]["message"]["content"] == answer(marker), response.text
+        received: Final = wire.drain()
+        assert [target_of(request) for request in received] == [NATIVE_RESPONSES, CONVERSE_TARGET], received
+        assert _body(received[1])["toolConfig"]["tools"] == [dict(CONVERSE_TOOL)], received[1].body
+        assert _only_spend_row_of(model) == _success_row(model, f"{wire.url}{CONVERSE_TARGET}")
+
+
+def test_tools_while_reasoning_surface_any_other_responses_denial_without_a_converse_retry(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(_responses_refusing("The security token included in the request is invalid")) as wire:
+        with gateway.scenario() as scenario:
+            model: Final = _deployment(scenario, wire)
+            response: Final = _chat(gateway, model, marker, tools=[dict(TOOL)], reasoning_effort="high")
+            assert response.status_code == 401, response.text
+            assert [target_of(request) for request in wire.drain()] == [NATIVE_RESPONSES], response.text
 
 
 def test_tools_while_reasoning_are_bridged_with_the_deployments_rounded_effort(gateway: Gateway) -> None:

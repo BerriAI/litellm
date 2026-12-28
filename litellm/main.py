@@ -40,7 +40,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, Union, cast, get_args
 
-from litellm._internal_context import is_resent_failure
+from litellm._internal_context import is_resent_failure, resent_on
 from litellm._logging import redact_string
 from litellm._uuid import uuid
 
@@ -193,6 +193,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_strict_tools_fallback,
     deployment_model_info,
     for_bedrock_json_tool_retry,
+    is_bedrock_responses_project_access_denial,
     is_bedrock_service_tier_rejection,
     requests_native_output,
     without_bedrock_route_prefix,
@@ -1112,7 +1113,11 @@ async def acompletion(
                 response = _model_response_from_cached_dict(init_response)
             response = init_response
         elif asyncio.iscoroutine(init_response):
-            response = await _resolve_dispatched_chat_response(init_response)
+            response = await _resolved_or_resent_on_converse(
+                init_response,
+                model,
+                lambda: loop.run_in_executor(None, partial(ctx.run, partial(func, _skip_responses_api_bridge=True))),
+            )
         else:
             response = init_response
 
@@ -1177,6 +1182,30 @@ async def acompletion(
             completion_kwargs={**completion_kwargs, **prompt_overrides},
             extra_kwargs=kwargs,
         )
+
+
+async def _resolved_or_resent_on_converse(
+    pending: Coroutine[object, object, ModelResponse | CustomStreamWrapper],
+    model: str,
+    dispatch_without_responses_bridge: Callable[
+        [],
+        Awaitable[Coroutine[object, object, ModelResponse | CustomStreamWrapper] | ModelResponse | CustomStreamWrapper],
+    ],
+) -> ModelResponse | CustomStreamWrapper:
+    """A Bedrock principal scoped to the model and inference profile is denied on the Responses API's project
+    resource, which Converse never authorizes, so that one denial is sent again on Converse instead of failing a
+    request Converse serves."""
+    try:
+        with resent_on(is_bedrock_responses_project_access_denial):
+            return await _resolve_dispatched_chat_response(pending)
+    except Exception as error:
+        if not is_bedrock_responses_project_access_denial(error):
+            raise
+    verbose_logger.warning("Bedrock denied %s on its Responses API project resource. Retrying on Converse.", model)
+    resent: Final = await dispatch_without_responses_bridge()
+    if isinstance(resent, (ModelResponse, CustomStreamWrapper)):
+        return resent
+    return await _resolve_dispatched_chat_response(resent)
 
 
 async def _resolve_dispatched_chat_response(

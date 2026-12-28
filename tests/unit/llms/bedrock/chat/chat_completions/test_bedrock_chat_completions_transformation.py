@@ -22,12 +22,14 @@ from litellm.llms.bedrock.chat.chat_completions.transformation import (
 )
 from litellm.llms.bedrock.common_utils import (
     BEDROCK_CONVERSE_ONLY_REQUEST_KEYS,
+    BedrockError,
     BedrockModelInfo,
     bedrock_request_bridges_to_responses,
     bedrock_request_needs_converse,
     bedrock_route_for_request,
     bedrock_runtime_chat_completions_is_default,
     get_bedrock_chat_config,
+    is_bedrock_responses_project_access_denial,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
@@ -3115,3 +3117,35 @@ def test_native_chat_completions_refuses_ultrafast_for_models_not_priced_for_it(
             )
         assert error.value.status_code == 400
         assert "ultrafast" not in error.value.message.split("one of")[1]
+
+
+_PROJECT_DENIAL: Final = (
+    "User: arn:aws:sts::123456789012:assumed-role/scoped/session is not authorized to perform: bedrock:InvokeModel"
+    " on resource: arn:aws:bedrock:us-east-1:123456789012:project/default"
+)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "message", "denied"),
+    [
+        pytest.param(401, _PROJECT_DENIAL, True, id="project-denial-401"),
+        pytest.param(403, _PROJECT_DENIAL, True, id="project-denial-403"),
+        pytest.param(
+            403,
+            _PROJECT_DENIAL.replace("bedrock:InvokeModel ", "bedrock:InvokeModelWithResponseStream "),
+            True,
+            id="streamed-project-denial",
+        ),
+        pytest.param(
+            403,
+            _PROJECT_DENIAL.replace("project/default", "inference-profile/us.openai.gpt-5.6-sol"),
+            False,
+            id="profile-denial",
+        ),
+        pytest.param(401, "The security token included in the request is invalid", False, id="bad-credentials"),
+        pytest.param(500, _PROJECT_DENIAL, False, id="server-error-quoting-the-denial"),
+    ],
+)
+def test_only_a_responses_project_denial_is_retried_on_converse(status_code: int, message: str, denied: bool) -> None:
+    error: Final = BedrockError(status_code=status_code, message=message)
+    assert is_bedrock_responses_project_access_denial(error) is denied

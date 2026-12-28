@@ -2022,6 +2022,21 @@ def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
     return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
 
 
+_RESPONSES_PROJECT_ACCESS_DENIAL: Final = re.compile(
+    r"is not authorized to perform: bedrock:InvokeModel\w* on resource: arn:[\w-]+:bedrock:\S*:project/"
+)
+
+
+def is_bedrock_responses_project_access_denial(error: Exception) -> bool:
+    """Bedrock's /openai/v1/responses also authorizes the account's project
+    resource, which Converse never checks, so a principal scoped to the model
+    and inference profile is denied there while Converse still serves it."""
+    return (
+        getattr(error, "status_code", None) in (401, 403)
+        and _RESPONSES_PROJECT_ACCESS_DENIAL.search(str(error)) is not None
+    )
+
+
 DROP_DISABLED_REASONING_EFFORT_WARNING: Final = (
     "Dropping %s=%r for Bedrock model=%r (drop_params=True) because the model map marks that level unsupported. "
     "Send a level the model supports."
