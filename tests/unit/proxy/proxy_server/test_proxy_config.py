@@ -5343,6 +5343,74 @@ async def test_an_admin_save_still_rewrites_config_yaml_that_no_longer_parses(
 
 
 @pytest.mark.asyncio
+async def test_a_worker_reading_config_yaml_during_an_admin_save_reads_the_whole_previous_file(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    previous = Path(config_file).read_text()
+
+    with open(config_file) as other_worker:
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+        read_during_the_save = other_worker.read()
+
+    assert (read_during_the_save, yaml.safe_load(Path(config_file).read_text())["litellm_settings"]) == (
+        previous,
+        {"drop_params": False},
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can create files in a read-only folder")
+async def test_an_admin_save_writes_config_yaml_in_a_folder_it_cannot_create_files_in(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    folder = Path(config_file).parent
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    folder.chmod(0o500)
+    try:
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+    finally:
+        folder.chmod(0o700)
+
+    assert yaml.safe_load(Path(config_file).read_text())["litellm_settings"] == {"drop_params": False}
+
+
+@pytest.mark.asyncio
+async def test_an_admin_save_keeps_a_symlinked_config_yaml_a_symlink_with_its_file_mode(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    import stat
+
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    linked = Path(config_file)
+    real_file = linked.with_name("mounted-config.yaml")
+    real_file.write_text(linked.read_text())
+    real_file.chmod(0o640)
+    linked.unlink()
+    linked.symlink_to(real_file)
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+
+    await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert (
+        linked.is_symlink(),
+        stat.S_IMODE(real_file.stat().st_mode),
+        yaml.safe_load(real_file.read_text())["litellm_settings"],
+    ) == (True, 0o640, {"drop_params": False})
+
+
+@pytest.mark.asyncio
 async def test_a_reload_with_the_saved_list_unchanged_restores_the_auth_view_a_settings_write_replaced(
     worker_serving_a_saved_open_pass_through,
 ):

@@ -5510,9 +5510,27 @@ async def initialize_pass_through_endpoints(
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )
+    _put_config_routes_first(combined_pass_through_endpoints, config_passthrough_endpoints or ())
     if not builtin_pass_through_routes_first():
         SafeRouteAdder.remove_unregistered_routes(app)
     return tuple(failure for _, failure in failures if failure is not None)
+
+
+def _put_config_routes_first(
+    registered: Sequence[Mapping[str, object] | PassThroughGenericEndpoint],
+    config_endpoints: Sequence[object],
+) -> None:
+    config_entries: Final = frozenset(map(id, config_endpoints))
+    config_endpoint_ids: Final = frozenset(
+        endpoint.id if isinstance(endpoint, PassThroughGenericEndpoint) else endpoint.get("id")
+        for endpoint in registered
+        if id(endpoint) in config_entries
+    )
+    in_boot_order: Final = sorted(
+        _registered_pass_through_routes.items(), key=lambda item: item[1]["endpoint_id"] not in config_endpoint_ids
+    )
+    _registered_pass_through_routes.clear()
+    _registered_pass_through_routes.update(in_boot_order)
 
 
 def _get_pass_through_endpoints_from_config() -> list[PassThroughGenericEndpoint]:

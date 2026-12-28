@@ -11,9 +11,11 @@ import os
 import random
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -6380,6 +6382,31 @@ def _root_general_settings(config_file_path: str) -> Mapping[str, object] | None
     return _general_settings_of(root)
 
 
+def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> None:
+    target: Final = os.path.realpath(config_file_path)
+    rendered: Final = yaml.dump(dict(config), default_flow_style=False)
+    try:
+        _replace_file(target, rendered)
+    except OSError as replace_error:
+        verbose_proxy_logger.debug("Writing %s in place, since it cannot be replaced: %s", target, replace_error)
+        with open(target, "w") as config_file:
+            config_file.write(rendered)
+
+
+def _replace_file(target: str, contents: str) -> None:
+    with tempfile.NamedTemporaryFile(
+        "w", dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp", delete=False
+    ) as staged:
+        staged.write(contents)
+    try:
+        if os.path.exists(target):
+            shutil.copymode(target, staged.name)
+        os.replace(staged.name, target)
+    except OSError:
+        os.unlink(staged.name)
+        raise
+
+
 def _with_only_file_pass_through_endpoints(
     config: Mapping[str, object], file_general_settings: Mapping[str, object]
 ) -> Mapping[str, object]:
@@ -6876,8 +6903,7 @@ class ProxyConfig:
             if file_general_settings is None
             else _with_only_file_pass_through_endpoints(new_config, file_general_settings)
         )
-        with open(f"{user_config_file_path}", "w") as config_file:
-            yaml.dump(dict(written_config), config_file, default_flow_style=False)
+        _write_config_file(f"{user_config_file_path}", written_config)
 
     async def _config_file_general_settings(self, config_file_path: str) -> Mapping[str, object] | None:
         try:
