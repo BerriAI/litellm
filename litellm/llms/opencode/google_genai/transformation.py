@@ -22,22 +22,7 @@ _ASYNC_UNARY_ENTRYPOINT_MARKERS: Final = ("agenerate_content",)
 _CHAT_PATH_GENERATION_SETTINGS: Final = frozenset(
     ("temperature", "maxOutputTokens", "max_output_tokens", "topP", "top_p", "stopSequences", "stop_sequences")
 )
-_FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
-_CHAT_PATH_TOOL_MODES: Final = frozenset(("AUTO", "ANY", "NONE"))
-_CHAT_PATH_PART_KEYS: Final = frozenset(
-    (
-        "text",
-        "inlineData",
-        "inline_data",
-        "fileData",
-        "file_data",
-        "functionCall",
-        "function_call",
-        "functionResponse",
-        "function_response",
-    )
-)
-_FUNCTION_TOOL_KEYS: Final = frozenset(("functionDeclarations", "function_declarations"))
+_CHAT_PATH_PART_KEYS: Final = frozenset(("text",))
 _NATIVE_ONLY_REQUEST_FIELDS: Final = (
     "cachedContent",
     "cached_content",
@@ -46,6 +31,8 @@ _NATIVE_ONLY_REQUEST_FIELDS: Final = (
     "labels",
     "continuationToken",
     "continuation_token",
+    "toolConfig",
+    "tool_config",
 )
 
 
@@ -111,33 +98,6 @@ def _first_present(fields: Mapping[str, object], names: Sequence[str]) -> object
     return next((fields[name] for name in names if fields.get(name) is not None), None)
 
 
-def _sets_tool_config_beyond_a_chat_mode(tool_config: object) -> bool:
-    """A tool config the chat path cannot carry: anything other than a functionCallingConfig whose only setting is
-    one of the modes in ``_CHAT_PATH_TOOL_MODES``, so allowedFunctionNames and VALIDATED stay native."""
-    if tool_config is None:
-        return False
-    fields: Final = {
-        key: value for key, value in (as_str_mapping(tool_config) or {"": None}).items() if value is not None
-    }
-    calling: Final = as_str_mapping(_first_present(fields, _FUNCTION_CALLING_CONFIG_KEYS)) or {}
-    settings: Final = {key: value for key, value in calling.items() if value is not None}
-    return (
-        any(key not in _FUNCTION_CALLING_CONFIG_KEYS for key in fields)
-        or any(key != "mode" for key in settings)
-        or settings.get("mode", "AUTO") not in _CHAT_PATH_TOOL_MODES
-    )
-
-
-def _is_function_tool(tool: object) -> bool:
-    fields: Final = as_str_mapping(tool)
-    return fields is not None and all(key in _FUNCTION_TOOL_KEYS for key, value in fields.items() if value is not None)
-
-
-def _has_a_tool_other_than_functions(tools: object) -> bool:
-    """A tool such as googleSearch or codeExecution, which the chat path drops."""
-    return not all(_is_function_tool(tool) for tool in (_entries(tools) or (() if tools is None else (tools,))))
-
-
 def _is_a_part_the_chat_path_keeps(part: object) -> bool:
     fields: Final = as_str_mapping(part)
     return isinstance(part, str) or (
@@ -153,7 +113,7 @@ def _is_a_turn_the_chat_path_keeps(turn: object) -> bool:
 
 
 def _has_a_part_the_chat_path_drops(contents: object) -> bool:
-    """A part such as executableCode, codeExecutionResult, a thought or a thought signature in the history."""
+    """A part other than plain text: media, a function call or response, code execution, a thought or a signature."""
     return not all(
         _is_a_turn_the_chat_path_keeps(turn)
         for turn in (_entries(contents) or (() if contents is None else (contents,)))
@@ -165,18 +125,18 @@ def _has_several_system_parts(system_instruction: object) -> bool:
 
 
 def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]) -> bool:
-    """Whether the request sets anything the chat path would drop. The chat path keeps text, media, function call and function response parts, function tools,
-    a tool mode of AUTO, ANY or NONE, a one-part system instruction and the generation settings in ``_CHAT_PATH_GENERATION_SETTINGS``.
-    Everything else, such as thinkingConfig, seed, topK, a googleSearch tool, allowedFunctionNames, cachedContent, safetySettings,
-    labels and an ``extra_body``, reaches the model only on the native call."""
+    """Whether the request sets anything the chat path would drop or reshape. The chat path is kept for the plain
+    request it carries whole: text parts, a one-part system instruction and the generation settings in
+    ``_CHAT_PATH_GENERATION_SETTINGS``. Everything else, such as tools, a tool config, media, thinkingConfig, seed,
+    topK, cachedContent, safetySettings, labels and an ``extra_body``, reaches the model only on the native call."""
     return (
         any(key not in _CHAT_PATH_GENERATION_SETTINGS for key, value in generation_config.items() if value is not None)
         or _first_present(request_kwargs, _NATIVE_ONLY_REQUEST_FIELDS) is not None
         or bool(request_kwargs.get("extra_body"))
-        or _has_a_tool_other_than_functions(request_kwargs.get("tools"))
+        or bool(request_kwargs.get("tools"))
         or _has_a_part_the_chat_path_drops(request_kwargs.get("contents"))
         or _has_several_system_parts(_first_present(request_kwargs, ("systemInstruction", "system_instruction")))
-        or _sets_tool_config_beyond_a_chat_mode(_first_present(request_kwargs, ("toolConfig", "tool_config")))
+        or _has_a_part_the_chat_path_drops(_first_present(request_kwargs, ("systemInstruction", "system_instruction")))
     )
 
 

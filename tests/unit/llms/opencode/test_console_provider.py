@@ -1792,6 +1792,16 @@ async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_re
         {"config": {"topK": 5}},
         {"labels": {"team": "search"}},
         {"tools": [{"googleSearch": {}}]},
+        {"tools": [{"functionDeclarations": [{"name": "lookup", "response": {"type": "OBJECT"}}]}]},
+        {"toolConfig": {"functionCallingConfig": {"mode": "ANY"}}},
+        {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": "aGk="}}, {"text": "describe"}],
+                }
+            ]
+        },
         {"toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}},
         {
             "contents": [
@@ -1989,6 +1999,51 @@ async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_
     usage: Final = logged[0]["combined_usage_object"]
     assert usage.prompt_tokens >= 50, usage
     assert usage.completion_tokens >= 1, usage
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_tool_definitions_in_the_prompt(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            tools=[
+                {
+                    "functionDeclarations": [
+                        {"name": "lookup", "description": "weather " * 300, "parameters": {"type": "OBJECT"}}
+                    ]
+                }
+            ],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert usage.prompt_tokens >= 300, usage
 
 
 @pytest.mark.asyncio

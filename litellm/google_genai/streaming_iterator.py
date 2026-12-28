@@ -119,7 +119,11 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         from litellm.litellm_core_utils.token_counter import token_counter
 
         request: Final = generate_content_body_to_completion(self.request_body or {}, self.model)
-        return 0 if request is None else token_counter(model=self.model, messages=request["messages"])
+        if request is None:
+            return 0
+        tools: Final = request.get("tools")
+        tools_tokens: Final = token_counter(model=self.model, text=json.dumps(tools, default=str)) if tools else 0
+        return token_counter(model=self.model, messages=request["messages"]) + tools_tokens
 
     def _record_partial_usage(self) -> None:
         """The failure log bills the events the caller received before the failure event, the last one collected."""
