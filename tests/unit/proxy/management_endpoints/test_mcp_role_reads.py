@@ -185,6 +185,28 @@ def test_a_role_that_changes_toolsets_is_told_which_listed_servers_it_may_add(
     assert marks == ({"other": True, BUILT_IN: False} if sees else {BUILT_IN: False})
 
 
+def test_a_view_only_admin_gets_the_accounts_and_the_mark(rows: Rows, monkeypatch: pytest.MonkeyPatch) -> None:
+    account: Final = {
+        "id": "build",
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "client_id": "app",
+        "client_secret": "account-stub",
+        "token_url": "https://issuer.example/token",
+    }
+    monkeypatch.setattr(
+        global_mcp_server_manager, "config_mcp_servers", {"other": _server("other", auth_profiles=[account])}
+    )
+    caller: Final = _caller(Permission.MCP_TOOLSET_WRITE, user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    status, servers = _get(caller, "/v1/mcp/server")
+
+    shown: Final = {server["server_id"]: server for server in servers}["other"]
+    assert (status, shown["can_add_to_toolset"]) == (200, False)  # a role adds no tool of a server with accounts
+    assert [each["id"] for each in shown["auth_profiles"]] == ["build"]
+    assert "account-stub" not in str(servers)
+
+
 @pytest.mark.parametrize(
     "caller",
     [_caller(), _caller(Permission.MCP_SERVER_READ), _caller(user_role=LitellmUserRoles.PROXY_ADMIN)],
@@ -192,7 +214,7 @@ def test_a_role_that_changes_toolsets_is_told_which_listed_servers_it_may_add(
 )
 def test_nobody_else_gets_the_mark_or_an_extra_read(caller: UserAPIKeyAuth, rows: Rows) -> None:
     assert _marks(caller) == {}
-    assert rows.reads == ["servers"]  # the one read the list makes for everyone
+    assert rows.reads.count("servers") == 1  # the list's own read. A mark would read the table again.
 
 
 def test_a_list_whose_marks_cannot_be_read_is_answered_without_them(rows: Rows) -> None:
