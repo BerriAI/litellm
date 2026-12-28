@@ -119,7 +119,6 @@ _SENT_ON_PARAMS: Final = frozenset(
         "bos_token",
         "custom_prompt_dict",
         "eos_token",
-        "fallbacks",
         "final_prompt_value",
         "initial_prompt_value",
         "litellm_system_prompt",
@@ -129,6 +128,8 @@ _SENT_ON_PARAMS: Final = frozenset(
         "user_continue_message",
     )
 )
+# A caller may only name models here. An entry with its own request fields is refused, not walked.
+_FALLBACK_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _SEALED: Final = 0  # identifiers and metadata: never restored
 _PRIVILEGED: Final = 1  # what only the application wrote
 _VISIBLE: Final = 2  # what the caller sees: replies, tool calls and tool results
@@ -171,14 +172,15 @@ def _each(types: str, shape: _Shape) -> Mapping[str, _Shape]:
 _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
     {
         "request": _shape(
-            "conversation fallbacks include modalities model previous_response_id reasoning_effort service_tier "
+            "conversation include modalities model previous_response_id reasoning_effort service_tier "
             "tool_choice truncation",
             {
                 "mcp_servers": "mcp_server",
                 "audio": "options",
                 "cache_control": "options",
                 "extra_body": "request",
-                "fallbacks": "request",
+                "litellm_metadata": "metadata",
+                "metadata": "metadata",
                 "functions": "function",
                 "input": "message",
                 "messages": "message",
@@ -581,6 +583,26 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
         yield value, functools.partial(write_field, holder, name)
 
 
+def _are_names(value: object) -> bool:
+    entries: Final = as_array(value)
+    return entries is not None and all(isinstance(entry, str) for entry in entries)
+
+
+def _maps_model_groups(value: object) -> bool:
+    groups: Final = as_object(value)
+    return groups is not None and "model" not in groups and all(map(_are_names, groups.values()))
+
+
+def _names_models_only(value: object) -> bool:
+    """Whether a fallback setting holds model names only: strings, or model groups mapped to lists of them."""
+    if value is None or isinstance(value, str):
+        return True
+    entries: Final = as_array(value)
+    if entries is None:
+        return _maps_model_groups(value)
+    return all(isinstance(entry, str) or _maps_model_groups(entry) for entry in entries)
+
+
 def _declared_binary(fields: Mapping[str, object], name: str, value: str) -> tuple[str, str]:
     """The media type and payload of a value sent as a base64 data URL or beside its media type."""
     if value.startswith("data:"):
@@ -629,15 +651,21 @@ def _secret_params() -> frozenset[str]:
         _TEAM_CALLBACK_LIST_FIELDS,  # pyright: ignore[reportPrivateUsage]  # success_callback and its kin
     )
     from litellm.types.router import CredentialLiteLLMParams
+    from litellm.types.utils import secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
 
     return frozenset(
         itertools.chain(
+            _FALLBACK_KEYS,  # model names only, checked on their own
             clientside_credential_keys,
             CredentialLiteLLMParams.model_fields,
             _supported_callback_params,
             _BANNED_REQUEST_BODY_PARAMS,
             _TEAM_CALLBACK_LIST_FIELDS,
-            ("extra_headers", "extra_query"),  # the SDK's transport arguments, which carry keys
+            server_owned_wif_litellm_params,
+            secret_bearing_wif_litellm_params,
+            # headers and the proxy's own copies of the request, which carry keys
+            ("default_headers", "extra_headers", "extra_query", "headers", "provider_specific_header"),
+            ("proxy_server_request", "secret_fields"),
         )
     )
 
@@ -668,6 +696,8 @@ def _callback_params() -> frozenset[str]:
 
 def _shape_of(fields: Mapping[str, object], position: str | None) -> _Shape | None:
     """The shape of an object standing in this position. None where it is free-form."""
+    if position == "metadata":  # LiteLLM reads callback secrets out of metadata
+        return _Shape(frozenset(f"!{name}" for name in _callback_params()), MappingProxyType({}))
     if position not in ("message", "part"):
         return None if position is None else _SHAPES[position]
     kind: Final = fields.get("type")
@@ -679,7 +709,7 @@ def _shape_of(fields: Mapping[str, object], position: str | None) -> _Shape | No
 def _sink_of(name: str, position: str | None, sink: int) -> int:
     """Who wrote the text under this key, which decides whether a value may be restored from it."""
     if position == "request":
-        if name in ("metadata", "safety_identifier", "user"):
+        if name in ("litellm_metadata", "metadata", "safety_identifier", "user"):
             return _SEALED
         if name in _USER_KEYS:
             return _USER
@@ -1085,11 +1115,15 @@ class OpamiProtectGuardrail(CustomGuardrail):
 
     async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
+        payloads: Final = tuple(payload for payload in (data, as_object(data.get("extra_body"))) if payload)
         try:
             if call_type not in _CHECKED_CALL_TYPES:
                 raise self._refusal(
                     "it does not check this route, only chat completions, messages, responses and completions"
                 )
+            settings: Final = itertools.product(payloads, _FALLBACK_KEYS)
+            if not all(_names_models_only(payload.get(name)) for payload, name in settings):
+                raise self._refusal("it takes fallbacks only as model names")
             return await self._hide_texts(data, key_hash)
         except BaseException:
             _withhold(data, key_hash)

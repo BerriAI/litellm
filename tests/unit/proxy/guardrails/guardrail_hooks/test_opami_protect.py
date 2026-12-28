@@ -1705,18 +1705,9 @@ def _shapes() -> list[tuple[str, str, dict]]:
             "timeout": "t",
             "tags": ["t"],
             "mock_response": "r",
-            "fallbacks": [{"model": "m2", "messages": [{"role": "user", "content": "t"}]}],
+            "fallbacks": ["m2"],
         },
-        "fallbacks": [
-            "m2",
-            {
-                "model": "m3",
-                "messages": [{"role": "user", "content": "t"}],
-                "system": "s",
-                "tools": [{"type": "function", "function": {"name": "send", "description": "d"}}],
-            },
-        ],
-        "an_unknown_field": {"role": "r", "name": "n", "data": "d"},
+        "fallbacks": ["m2", {"group": ["m3"]}],
     }
     responses = {
         "model": "m",
@@ -1761,8 +1752,7 @@ def _shapes() -> list[tuple[str, str, dict]]:
 # The protocol positions: the model needs these as sent, so a name standing there is not hidden.
 _PROTOCOL_POSITIONS = re.compile(
     r"^(model|previous_response_id)$"
-    r"|(^|\.)fallbacks\.\d+(\.model)?$"  # the models to fall back to
-    r"|fallbacks\.\d+\.messages\.\d+\.role$"
+    r"|(^|\.)fallbacks\.\d+(\.group\.\d+)?$"  # the models to fall back to
     r"|^(messages|input)\.\d+\.(role|type|id|call_id|tool_call_id|status)$"
     r"|^messages\.3\.name$"  # the function name of a tool message
     r"|(content|output|outputs|summary|system)\.\d+\.(type|id|tool_use_id)$"
@@ -1841,15 +1831,27 @@ def _with_credentials() -> list[tuple[str, str, dict]]:
     }
     server = {"type": "url", "name": "n", "url": _SECRET, "authorization_token": _SECRET}
     hello = [{"role": "user", "content": "hello"}]
-    fallback = {"model": "m2", "messages": hello, "tools": [mcp], **params}
-    chat = {
-        "model": "m",
-        "messages": hello,
-        "tools": [mcp],
+    extra = {
         **params,
-        "extra_body": {**params, "tools": [mcp], "fallbacks": [fallback]},
-        "fallbacks": [fallback],
+        **dict.fromkeys(
+            (
+                "anthropic_identity_token",
+                "default_headers",
+                "github_copilot_app_private_key",
+                "headers",
+                "oauth_client_secret",
+                "openai_identity_token_file",
+                "provider_specific_header",
+                "proxy_server_request",
+                "secret_fields",
+            ),
+            {"value": _SECRET},
+        ),
+        "metadata": {"langfuse_secret_key": _SECRET},
+        "litellm_metadata": {"langsmith_api_key": _SECRET},
+        "tools": [mcp],
     }
+    chat = {"model": "m", "messages": hello, "tools": [mcp], **params, "extra_body": extra}
     messages = {"model": "m", "messages": hello, "mcp_servers": [server], "extra_body": {"mcp_servers": [server]}}
     responses = {"model": "m", "input": "hello", "tools": [mcp]}
     return [
@@ -1990,13 +1992,50 @@ _PROMPT_SETTINGS = frozenset(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("holder", ["root", "extra_body", "fallbacks"])
+@pytest.mark.parametrize("holder", ["root", "extra_body"])
 async def test_every_prompt_option_of_litellm_is_hidden_or_named_as_not_sent(monkeypatch, holder):
     options = {field.name for field in dataclasses.fields(PromptOptions)} - _PROMPT_SETTINGS
     values = {name: {"any_key": ["Ana Silva"]} for name in options}
-    body = {"root": values, "extra_body": {"extra_body": values}, "fallbacks": {"fallbacks": [values]}}[holder]
+    body = values if holder == "root" else {"extra_body": values}
     proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
 
     sent = await proxy.hide({**_chat("hello"), **copy.deepcopy(body)})
 
     assert "Ana Silva" not in repr(sent), "a new prompt option must be walked or listed as not sent"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        [{"model": "m2", "messages": [{"role": "user", "content": "Ana Silva"}]}],
+        ["m2", {"model": "m3"}],
+        [{"metadata": {"note": "Ana Silva"}}],
+        [{"group": [{"model": "m2", "api_key": "k"}]}],
+        {"group": "m2"},
+        [["m2"]],
+    ],
+    ids=["own_messages", "own_model", "own_metadata", "rich_group", "group_not_a_list", "nested_list"],
+)
+async def test_a_fallback_with_its_own_fields_is_refused(monkeypatch, key, value):
+    for body in ({key: value}, {"extra_body": {key: value}}):
+        api = FakeOpami()
+        proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+        with pytest.raises(GuardrailRaisedException, match="fallbacks only as model names"):
+            await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)})
+
+        assert api.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "m2", ["m2", "m3"], [{"group": ["m2"]}], {"group": ["m2", "m3"]}])
+async def test_fallbacks_that_only_name_models_pass_unchanged(monkeypatch, value):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide({**_chat("hello"), "extra_body": {"context_window_fallbacks": copy.deepcopy(value)}})
+
+    assert sent["extra_body"]["context_window_fallbacks"] == value
+    assert api.texts == ["hello"]
