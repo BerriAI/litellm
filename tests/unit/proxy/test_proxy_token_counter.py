@@ -5865,9 +5865,7 @@ async def test_every_bedrock_row_of_a_model_counts_like_the_row_it_was_measured_
     monkeypatch: pytest.MonkeyPatch, model_id: str, measured: str, tools: tuple[dict[str, object], ...]
 ):
     rows: Final = tuple(
-        row if "/" in row else f"bedrock/converse/{row}"
-        for row, entry in litellm.model_cost.items()
-        if row.endswith(model_id) and str(entry.get("litellm_provider")).startswith("bedrock")
+        row if "/" in row else f"bedrock/converse/{row}" for row in litellm.model_cost if row.endswith(model_id)
     )
     monkeypatch.setattr(
         litellm.proxy.proxy_server,
