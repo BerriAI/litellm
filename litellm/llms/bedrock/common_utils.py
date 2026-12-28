@@ -2022,6 +2022,30 @@ def is_bedrock_service_tier_rejection(error: BedrockError, tier: str) -> bool:
     return nested is not None and nested.get("message") == f"'{tier}' is not supported for 'service_tier' on this model"
 
 
+_CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES: Final = frozenset(
+    {"text", "image_url", "file", "tool_reference", "thinking", "redacted_thinking", "reasoning"}
+)
+_CONTENT_PARTS: Final = TypeAdapter(tuple[object, ...])
+
+
+def _is_a_part_the_responses_bridge_carries(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is None or fields.get("type") in _CHAT_PART_TYPES_THE_RESPONSES_BRIDGE_CARRIES
+
+
+def _holds_only_parts_the_responses_bridge_carries(message: object) -> bool:
+    content: Final = (as_str_mapping(message) or {}).get("content")
+    return not isinstance(content, list) or all(
+        _is_a_part_the_responses_bridge_carries(part) for part in _CONTENT_PARTS.validate_python(content)
+    )
+
+
+def bedrock_responses_bridge_carries_every_content_part(messages: Sequence[object]) -> bool:
+    """The Responses bridge turns a content part it has no shape for into text of the part's fields, which
+    Converse carries, rejects or leaves out, so a request holding one stays on Converse."""
+    return all(_holds_only_parts_the_responses_bridge_carries(message) for message in messages)
+
+
 _RESPONSES_PROJECT_ACCESS_DENIAL: Final = re.compile(
     r"is not authorized to perform: bedrock:InvokeModel\w* on resource: arn:[\w-]+:bedrock:\S*:project/"
 )

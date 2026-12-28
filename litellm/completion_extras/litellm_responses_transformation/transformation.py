@@ -610,60 +610,6 @@ def _tool_references_as_text(messages: Sequence["AllMessageValues"]) -> tuple["A
     )
 
 
-_CHAT_PART_TYPES_THE_BRIDGE_CARRIES: Final = frozenset(
-    {
-        "text",
-        "image_url",
-        "input_audio",
-        "image",
-        "file",
-        "tool_reference",
-        "document",
-        "video_url",
-        "audio_url",
-        "input_text",
-        "input_image",
-        "output_text",
-        "refusal",
-        "input_file",
-        "computer_screenshot",
-        "summary_text",
-        "thinking",
-        "redacted_thinking",
-        "reasoning",
-    }
-)
-
-
-def _is_a_part_converse_leaves_out(part: object) -> bool:
-    fields: Final = as_str_mapping(part)
-    if fields is None or "text" in fields:
-        return False
-    part_type: Final = fields.get("type")
-    return isinstance(part_type, str) and part_type not in _CHAT_PART_TYPES_THE_BRIDGE_CARRIES
-
-
-_CONTENT_PARTS: Final = TypeAdapter(tuple[object, ...])
-
-
-def _message_without_parts_converse_leaves_out(message: "AllMessageValues") -> Mapping[str, object]:
-    fields: Final = as_str_mapping(message) or {}
-    content: Final = fields.get("content")
-    if not isinstance(content, list):
-        return fields
-    parts: Final = _CONTENT_PARTS.validate_python(content)
-    return {**fields, "content": [part for part in parts if not _is_a_part_converse_leaves_out(part)]}
-
-
-def _without_parts_converse_leaves_out(messages: Sequence["AllMessageValues"]) -> tuple["AllMessageValues", ...]:
-    """Converse sends no content part of a type it does not know, so the Bedrock bridge leaves the same parts
-    out instead of sending their fields to the model as text no input guardrail read."""
-    return cast(  # cast-ok: each message keeps its fields, and only unknown content parts are left out
-        'tuple["AllMessageValues", ...]',
-        tuple(_message_without_parts_converse_leaves_out(message) for message in messages),
-    )
-
-
 def _with_reasoning_origin(output_items: Sequence[object], origin: str | None) -> Sequence[object]:
     if origin is None:
         return output_items
@@ -1955,9 +1901,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             for message, bridged in zip(messages, bridged_messages, strict=True)
         )
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
-            _without_parts_converse_leaves_out(_tool_references_as_text(bridged_messages))
-            if provider == "bedrock"
-            else bridged_messages,
+            _tool_references_as_text(bridged_messages) if provider == "bedrock" else bridged_messages,
             drop_params=bool(litellm_params.get("drop_params") or litellm.drop_params),
             target_trims_breakpoints=drops_unsupported_params(litellm_params.get("drop_params")),
             keep_prompt_cache_breakpoints=supports_prompt_cache_breakpoint,

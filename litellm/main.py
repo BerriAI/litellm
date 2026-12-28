@@ -188,6 +188,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_price_region,
     bedrock_request_bridges_to_responses,
     bedrock_responses_bridge_call_params,
+    bedrock_responses_bridge_carries_every_content_part,
     bedrock_route_for_request,
     bedrock_served_endpoint,
     bedrock_strict_tools_fallback,
@@ -5627,7 +5628,13 @@ def completion(
             )
             else requested_param_args
         )
-        bedrock_responses_bridge_allowed: Final = all((acompletion is True, not skip_responses_api_bridge))
+        bedrock_responses_bridge_allowed: Final = all(
+            (
+                acompletion is True,
+                not skip_responses_api_bridge,
+                custom_llm_provider != "bedrock" or bedrock_responses_bridge_carries_every_content_part(messages),
+            )
+        )
         provider_reasoning_effort: Final = reasoning_effort_with_summary_alias(
             resolved_reasoning_effort,
             provider_params,
