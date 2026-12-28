@@ -1,9 +1,11 @@
 import asyncio
 import copy
+import functools
 import json
 import logging
+import operator
 import re
-from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
 from datetime import datetime
 from types import MappingProxyType
 from typing import Final
@@ -1274,8 +1276,8 @@ async def test_completions_are_restored_streamed_and_not(monkeypatch):
         [TextCompletionResponse(choices=[TextChoices(index=0, text=part)]) for part in ("Hi [PERS", "ON_1] [")],
     )
 
-    assert sent["prompt"] == "[PERSON_2] says", "the suffix is read first"
-    assert whole.choices[0].text == "Bruno Costa"
+    assert sent["prompt"] == "[PERSON_1] says", "texts are read in the order of the request"
+    assert whole.choices[0].text == "Ana Silva"
     assert "".join(_joined(out, lambda choice: choice.text)) == "Hi Ana Silva ["
 
 
@@ -1486,14 +1488,14 @@ async def test_protocol_and_binary_fields_stay_as_sent(monkeypatch):
     blocks = [
         {"type": "text", "text": "Call Ana Silva"},
         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
-        {"type": "thinking", "thinking": "Ana Silva", "signature": "sig"},
+        {"type": "thinking", "thinking": "[PERSON_1] asked", "signature": "c2lnbmF0dXJl" * 4},
         {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
     ]
 
     sent = await proxy.hide({"messages": [{"role": "assistant", "content": copy.deepcopy(blocks)}]})
 
     assert sent["messages"][0]["content"][1:] == blocks[1:]
-    assert "".join(api.texts) == "Call Ana Silva", "one slot for each text, none for protocol fields"
+    assert api.texts == [SEPARATOR.join(("Call Ana Silva", "[PERSON_1] asked"))], "no protocol value is sent"
 
 
 @pytest.mark.asyncio
@@ -1523,11 +1525,12 @@ async def test_a_value_only_identifiers_and_metadata_hold_never_comes_back(monke
         **_chat("hello"),
         "user": "Ana Silva",
         "safety_identifier": "ana@example.com",
-        "metadata": {"requester_metadata": {"note": "Bruno Costa"}},
+        "metadata": {"requester_metadata": {"note": "Bruno Costa", "tools": "Ana Silva"}},
     }
 
     sent = await proxy.hide(data)
-    labels = f"{sent['user']} {sent['safety_identifier']} {sent['metadata']['requester_metadata']['note']}"
+    held = sent["metadata"]["requester_metadata"]
+    labels = f"{sent['user']} {sent['safety_identifier']} {held['note']} {held['tools']}"
     answer = await proxy.restore(data, _reply(labels))
 
     assert answer.choices[0].message.content == labels
@@ -1579,7 +1582,8 @@ async def test_a_refusal_leaves_no_field_of_the_caller_for_the_failure_logs(monk
         await proxy.hide(data, call_type)
 
     assert name not in repr(data)
-    assert (data["model"], data["stream"], data["temperature"], data["litellm_call_id"]) == ("m", True, 0.5, "call-1")
+    assert (data["model"], data["stream"], data["litellm_call_id"]) == ("m", True, "call-1")
+    assert data["temperature"] is None, "a number the caller sent can be a phone or card number"
     assert (data[holder]["user_api_key_alias"], data[holder]["tags"]) == ("team-key", ["team"])
 
 
@@ -1609,3 +1613,181 @@ async def test_protocol_looking_keys_in_free_form_json_are_hidden(monkeypatch):
     assert name not in repr({k: v for k, v in sent.items() if k != "litellm_metadata"})
     assert [item.get("name") for item in sent["input"]] == [None, None, None, "f", None]
     assert sent["messages"][0]["content"][0]["name"] == "f"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "route, call_type, key",
+    [
+        ("/v1beta/models/m:generateContent", "agenerate_content", "contents"),
+        ("/v1/rerank", "arerank", "query"),
+        ("/v1/embeddings", "aembedding", "input"),
+    ],
+)
+async def test_an_unchecked_route_leaves_nothing_in_the_logged_messages(monkeypatch, route, call_type, key):
+    name = "Ana Silva"
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), route)
+    data = _logged_request(route, call_type, model="m", **{key: name})
+    data["litellm_logging_obj"].update_messages(name)
+
+    with pytest.raises(GuardrailRaisedException):
+        await proxy.hide(data, call_type)
+
+    assert name not in _kept_for_logs(data)
+
+
+MARK = "Ana Silva"
+_PNG = "aGVsbG8="
+
+
+def _shapes() -> list[tuple[str, str, dict]]:
+    """Real request shapes. Every string in them gets the marked name in turn."""
+    schema = {"type": "object", "properties": {"to": {"type": "string", "description": "d", "enum": ["e"]}}}
+    record = {"type": "text", "role": "r", "name": "n", "id": "i", "url": "u", "data": "d", "media_type": "image/png"}
+    function = {"name": "send", "arguments": '{"to": "x"}'}
+    image = {"type": "base64", "media_type": "image/png", "data": _PNG}
+    blocks = [
+        {
+            "type": "text",
+            "text": "t",
+            "citations": [{"type": "char_location", "cited_text": "c", "document_title": "d"}],
+        },
+        {"type": "image", "source": image},
+        {"type": "document", "title": "t", "context": "c", "source": {"type": "content", "content": "c"}},
+        {"type": "tool_use", "id": "t1", "name": "send", "input": {"a": record}},
+        {"type": "tool_result", "tool_use_id": "t1", "content": [{"type": "text", "text": "t"}, {"row": record}]},
+        {"type": "web_search_tool_result", "tool_use_id": "t2", "content": [{"type": "web_search_result", "url": "u"}]},
+        {"type": "mcp_tool_use", "id": "t3", "name": "send", "server_name": "s", "input": {"q": "q"}},
+        {"type": "bash_code_execution_tool_result", "tool_use_id": "t4", "content": {"stdout": "o", "stderr": "e"}},
+        {"type": "new_shape", "anything": ["x", {"deeper": "y"}]},
+    ]
+    chat = {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "s", "name": "n"},
+            {
+                "role": "user",
+                "name": "n",
+                "content": [
+                    {"type": "text", "text": "t"},
+                    {"type": "image_url", "image_url": {"url": "https://example.com/a.png", "detail": "auto"}},
+                    {"type": "file", "file": {"filename": "f", "file_data": "data:application/pdf;base64," + _PNG}},
+                ],
+            },
+            {
+                "role": "assistant",
+                "content": None,
+                "refusal": "r",
+                "reasoning_content": "r",
+                "tool_calls": [{"id": "c1", "type": "function", "function": function}],
+                "function_call": function,
+                "thinking_blocks": [{"type": "thinking", "thinking": "t", "signature": "c2ln" * 12}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "name": "send", "content": [{"type": "text", "text": "t"}]},
+        ],
+        "tools": [{"type": "function", "function": {"name": "send", "description": "d", "parameters": schema}}],
+        "tool_choice": {"type": "function", "function": {"name": "send"}},
+        "response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": schema}},
+        "prediction": {"type": "content", "content": "p"},
+        "stop": ["s"],
+        "user": "u",
+        "safety_identifier": "s",
+        "metadata": {"a": {"b": ["c"]}, "type": "t", "name": "n", "id": "i"},
+        "extra_body": {"metadata": {"a": "b"}, "user": "u", "documents": [{"text": "t"}], "unknown": {"name": "n"}},
+        "an_unknown_field": {"role": "r", "name": "n", "data": "d"},
+    }
+    responses = {
+        "model": "m",
+        "instructions": "i",
+        "previous_response_id": "resp_1",
+        "input": [
+            {"role": "user", "name": "n", "content": [{"type": "input_text", "text": "t"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]},
+            {"type": "function_call", "id": "f1", "call_id": "c1", "name": "send", "arguments": '{"to": "x"}'},
+            {"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_text", "text": "t"}]},
+            {"type": "function_call_output", "call_id": "c2", "output": {"owner": record}},
+            {"type": "web_search_call", "id": "w1", "action": record},
+            {"type": "computer_call", "call_id": "c3", "actions": [record]},
+            {"type": "file_search_call", "id": "f2", "queries": ["q"], "results": [{"text": "t", "filename": "f"}]},
+            {"type": "shell_call_output", "call_id": "c4", "output": [{"stdout": "o", "stderr": "e"}]},
+            {"type": "code_interpreter_call", "id": "k1", "code": "c", "outputs": [{"type": "logs", "logs": "l"}]},
+            {"type": "reasoning", "id": "r1", "summary": [{"type": "summary_text", "text": "t"}]},
+            {"type": "mcp_call", "id": "m1", "name": "send", "server_label": "s", "arguments": "a", "output": "o"},
+            {"type": "new_item", "name": "n", "payload": record},
+        ],
+        "tools": [{"type": "function", "name": "send", "description": "d", "parameters": schema}],
+        "text": {"format": {"type": "json_schema", "name": "out", "schema": schema}},
+        "metadata": {"a": "b"},
+    }
+    messages = {
+        "model": "m",
+        "system": [{"type": "text", "text": "s"}],
+        "messages": [{"role": "user", "content": blocks}],
+        "tools": [{"name": "send", "description": "d", "input_schema": schema}],
+        "stop_sequences": ["s"],
+        "metadata": {"user_id": "u"},
+    }
+    completions = {"model": "m", "prompt": "p", "suffix": "s"}
+    return [
+        ("/v1/chat/completions", "acompletion", chat),
+        ("/v1/responses", "aresponses", responses),
+        ("/v1/messages", "anthropic_messages", messages),
+        ("/v1/completions", "atext_completion", completions),
+    ]
+
+
+# The protocol positions: the model needs these as sent, so a name standing there is not hidden.
+_PROTOCOL_POSITIONS = re.compile(
+    r"^(model|previous_response_id)$"
+    r"|^(messages|input)\.\d+\.(role|type|id|call_id|tool_call_id|status)$"
+    r"|^messages\.3\.name$"  # the function name of a tool message
+    r"|(content|output|outputs|summary|system)\.\d+\.(type|id|tool_use_id)$"
+    r"|(tool_calls|tools)\.\d+\.(id|type|name)$"
+    r"|(function|function_call|tool_choice)\.(name|type)$"
+    r"|^(response_format|response_format\.json_schema|text\.format|prediction)\.(type|name)$"
+    r"|content\.\d+\.(name|server_name)$"  # tool_use and mcp_tool_use
+    r"|^input\.(2|11)\.(name|server_label)$"  # function_call and mcp_call
+    r"|source\.(type|media_type)$"
+    r"|image_url\.detail$"
+    r"|thinking_blocks\.\d+\.(type|signature)$"
+)
+
+
+def _strings_of(node: object, path: tuple = ()) -> Iterator[tuple]:
+    if isinstance(node, str):
+        yield path
+    for key, value in node.items() if isinstance(node, dict) else enumerate(node) if isinstance(node, list) else ():
+        yield from _strings_of(value, (*path, key))
+
+
+def _marked(body: dict, path: tuple) -> dict:
+    marked = copy.deepcopy(body)
+    holder = functools.reduce(operator.getitem, path[:-1], marked)
+    holder[path[-1]] = MARK
+    return marked
+
+
+@pytest.mark.asyncio
+async def test_a_name_in_any_string_position_reaches_neither_the_model_nor_a_failure_record(monkeypatch):
+    leaked, kept_on_refusal = [], []
+    for route, call_type, body in _shapes():
+        for path in _strings_of(body):
+            position = ".".join(map(str, path))
+            proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), route)
+            try:
+                sent = await proxy.hide(_marked(body, path), call_type)
+            except GuardrailRaisedException:
+                sent = {}
+            sent.pop("litellm_metadata", None)
+            if MARK in repr(sent) and not _PROTOCOL_POSITIONS.search(position):
+                leaked.append(f"{call_type} {position}")
+
+            refusing = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500] * 3)), route)
+            refused = _marked(body, path)
+            refused.setdefault("messages", [{"role": "user", "content": "x"}])
+            with pytest.raises(GuardrailRaisedException):
+                await refusing.hide(refused, call_type)
+            if MARK in repr(refused) and position != "model":
+                kept_on_refusal.append(f"{call_type} {position}")
+
+    assert (leaked, kept_on_refusal) == ([], [])

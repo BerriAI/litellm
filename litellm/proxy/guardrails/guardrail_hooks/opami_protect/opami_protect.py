@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import functools
 import itertools
 import json
@@ -43,7 +44,6 @@ from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import (
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.request_walk import (
     MAX_CONTENT_DEPTH,
     PRIVILEGED_ROLES,
-    locate_request_texts,
 )
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.stream_restorers import (
     AnthropicSSERestorer,
@@ -100,138 +100,177 @@ _KEPT_ON_REFUSAL: Final = frozenset(
     (
         "model",
         "stream",
-        "guardrails",
         "metadata",
         "litellm_metadata",
         "litellm_call_id",
-        "litellm_trace_id",
-        "litellm_session_id",
         "litellm_logging_obj",
         "proxy_server_request",
         "secret_fields",
     )
 )
-_IDENTIFIERS: Final = ("user", "safety_identifier")
-# Skipped only on a message, an input item or a content part, never inside free-form JSON.
-_ENVELOPE_KEYS: Final = frozenset(
-    (
-        "approval_request_id",
-        "b64_json",
-        "cache_control",
-        "call_id",
-        "encrypted_content",
-        "encrypted_index",
-        "file_data",
-        "id",
-        "image_url",
-        "index",
-        "input_audio",
-        "role",
-        "signature",
-        "status",
-        "thinking",
-        "thinking_blocks",
-        "tool_call_id",
-        "tool_use_id",
-        "type",
-    )
-)
-# What more is protocol in a part, by its `type`. A type not listed here is read like free-form JSON.
-_TYPED_PARTS: Final[Mapping[str, Sequence[str]]] = MappingProxyType(
-    {
-        **dict.fromkeys(
-            (
-                "compaction",
-                "computer_call",
-                "computer_call_output",
-                "content",
-                "custom_tool_call_output",
-                "document",
-                "file_search_call",
-                "function_call_output",
-                "image_url",
-                "input_audio",
-                "input_text",
-                "local_shell_call",
-                "local_shell_call_output",
-                "logs",
-                "message",
-                "reasoning",
-                "reasoning_text",
-                "refusal",
-                "search_result",
-                "shell_call",
-                "shell_call_output",
-                "summary_text",
-                "text",
-                "tool_result",
-                "web_search_call",
-            ),
-            (),
-        ),
-        **dict.fromkeys(
-            (
-                "bash_code_execution_tool_result",
-                "code_execution_tool_result",
-                "mcp_tool_result",
-                "text_editor_code_execution_tool_result",
-                "tool_search_tool_result",
-                "web_fetch_tool_result",
-                "web_search_tool_result",
-            ),
-            (),
-        ),
-        **dict.fromkeys(("custom_tool_call", "function_call", "server_tool_use", "tool_use"), ("name",)),
-        "apply_patch_call": (),
-        "base64": ("data", "media_type"),
-        "code_interpreter_call": ("container_id",),
-        "computer_screenshot": ("file_id",),
-        "file": ("file_id",),
-        "file_citation": ("file_id",),
-        "image": ("url",),
-        "image_generation_call": ("result",),
-        "input_file": ("file_id", "file_url"),
-        "input_image": ("detail", "file_id"),
-        "mcp_approval_request": ("name", "server_label"),
-        "mcp_approval_response": (),
-        "mcp_call": ("name", "server_label"),
-        "mcp_list_tools": ("server_label",),
-        "mcp_tool_use": ("name", "server_name"),
-        "output_text": ("logprobs",),
-        "url": ("media_type", "url"),
-        "url_citation": ("url",),
-        "web_search_result": ("url",),
-        "web_search_result_location": ("url",),
-    }
-)
-# What is protocol in a part that needs no `type`, by the key it stands under.
-_KEYED_PARTS: Final[Mapping[str, Sequence[str]]] = MappingProxyType(
-    {
-        "audio": ("data", "format"),
-        "custom": ("name",),
-        "file": ("file_id", "file_url", "format"),
-        "function": ("name",),
-        "function_call": ("name",),
-        "provider_specific_fields": ("thought_signature", "thought_signatures"),
-        "tool_calls": (),
-        "tools": ("name",),
-        "url_citation": ("url",),
-    }
-)
-_FREE_FORM_KEYS: Final = frozenset(
-    ("action", "actions", "arguments", "input", "input_schema", "operation", "parameters", "results")
-)
+_LITELLM_IDS: Final = frozenset(("litellm_trace_id", "litellm_session_id"))
 _SPEND_ROW_KEYS: Final = frozenset(
+    ("endpoint", "inherited_tags", "litellm_api_version", "litellm_received_at", "requester_ip_address")
+)
+# Top-level keys that are LiteLLM's own or carry credentials. Metadata is walked on its own.
+_NOT_TEXT: Final = frozenset(
     (
-        "deployment",
-        "endpoint",
-        "inherited_tags",
-        "litellm_api_version",
-        "litellm_received_at",
-        "model_group",
-        "model_info",
-        "requester_ip_address",
+        "api_base",
+        "api_key",
+        "api_version",
+        "extra_headers",
+        "guardrails",
+        "headers",
+        "litellm_call_id",
+        "litellm_logging_obj",
+        "litellm_metadata",
+        "litellm_session_id",
+        "litellm_trace_id",
+        "metadata",
+        "provider_specific_header",
+        "proxy_server_request",
+        "secret_fields",
     )
+)
+_SEALED: Final = 0  # identifiers and metadata: never restored
+_PRIVILEGED: Final = 1  # what only the application wrote
+_VISIBLE: Final = 2  # what the caller sees
+_CALLER_KEYS: Final = frozenset(
+    ("contents", "documents", "input", "messages", "prediction", "prompt", "query", "suffix")
+)
+_OPAQUE: Final = re.compile(r"[A-Za-z0-9+/_-]{32,}={0,2}")
+_BINARY_MEDIA: Final = re.compile(r"(image|audio)/[\w.+-]+|application/pdf")
+
+
+@dataclass(frozen=True, slots=True)
+class _Shape:
+    """A known object of a request: its protocol values, and the shape of what its other keys hold.
+
+    A protocol key starting with `~` is skipped only where its value is a long opaque blob. A key
+    with no shape holds free-form JSON, where every string is text.
+    """
+
+    protocol: frozenset[str]
+    holds: Mapping[str, str]
+
+
+def _shape(protocol: str, holds: Mapping[str, str] = MappingProxyType({})) -> _Shape:
+    return _Shape(frozenset(protocol.split()), holds)
+
+
+def _each(types: str, shape: _Shape) -> Mapping[str, _Shape]:
+    return MappingProxyType(dict.fromkeys(types.split(), shape))
+
+
+# The shapes a position names. In a "message" or "part" position the object's `type` decides, see `_TYPED`.
+_SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
+    {
+        "request": _shape(
+            "conversation include modalities model previous_response_id reasoning_effort service_tier "
+            "tool_choice truncation",
+            {
+                "audio": "options",
+                "cache_control": "options",
+                "extra_body": "request",
+                "functions": "function",
+                "input": "message",
+                "messages": "message",
+                "prompt": "prompt_reference",
+                "reasoning": "options",
+                "response_format": "format",
+                "stream_options": "options",
+                "system": "part",
+                "text": "text_options",
+                "thinking": "options",
+                "tool_choice": "tool",
+                "tools": "tool",
+            },
+        ),
+        "message": _shape(
+            "id role status tool_call_id type",
+            {
+                "audio": "stored_audio",
+                "content": "part",
+                "function_call": "function",
+                "provider_specific_fields": "provider",
+                "thinking_blocks": "part",
+                "tool_calls": "tool",
+            },
+        ),
+        "tool": _shape(
+            "id index name server_label type",
+            {
+                "cache_control": "options",
+                "custom": "function",
+                "function": "function",
+                "provider_specific_fields": "provider",
+            },
+        ),
+        "function": _shape("name", {"provider_specific_fields": "provider"}),
+        "options": _shape("effort format summary ttl type voice"),
+        "text_options": _shape("verbosity", {"format": "format"}),
+        "format": _shape("name type", {"json_schema": "format"}),
+        "prompt_reference": _shape("id version"),
+        "media": _shape("detail format"),
+        "file_reference": _shape("file_id format"),
+        "stored_audio": _shape("id"),
+        "provider": _shape("~thought_signature ~thought_signatures"),
+    }
+)
+_TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
+    {
+        **_each(
+            "input_text output_text reasoning_text refusal summary_text text",
+            _shape("type", {"annotations": "part", "cache_control": "options", "citations": "part"}),
+        ),
+        **_each(
+            "bash_code_execution_tool_result code_execution_tool_result mcp_tool_result search_result "
+            "text_editor_code_execution_tool_result tool_result tool_search_tool_result web_fetch_tool_result "
+            "web_search_tool_result",
+            _shape("tool_use_id type", {"cache_control": "options", "citations": "options", "content": "part"}),
+        ),
+        **_each("server_tool_use tool_use", _shape("id name type", {"cache_control": "options"})),
+        **_each("custom_tool_call function_call", _shape("call_id id name status type")),
+        **_each(
+            "apply_patch_call_output computer_call_output custom_tool_call_output function_call_output "
+            "local_shell_call_output shell_call_output",
+            _shape("call_id id status type", {"output": "part"}),
+        ),
+        **_each("apply_patch_call computer_call local_shell_call shell_call", _shape("call_id id status type")),
+        **_each("file_search_call web_search_call", _shape("id status type")),
+        **_each(
+            "char_location container_file_citation content_block_location file_citation page_location "
+            "search_result_location url_citation",
+            _shape("container_id file_id type"),
+        ),
+        "base64": _shape("media_type type"),
+        "code_interpreter_call": _shape("container_id id status type", {"outputs": "part"}),
+        "compaction": _shape("id type ~encrypted_content"),
+        "computer_screenshot": _shape("file_id type"),
+        "content": _shape("type", {"content": "part"}),
+        "document": _shape("type", {"cache_control": "options", "citations": "options", "source": "part"}),
+        "file": _shape("file_id type", {"file": "file_reference"}),
+        "image": _shape("type", {"cache_control": "options", "source": "part"}),
+        "image_generation_call": _shape("id status type ~result"),
+        "image_url": _shape("type", {"cache_control": "options", "image_url": "media"}),
+        "input_audio": _shape("type", {"input_audio": "media"}),
+        "input_file": _shape("file_id type"),
+        "input_image": _shape("detail file_id type"),
+        "item_reference": _shape("id type"),
+        "logs": _shape("type"),
+        "mcp_approval_request": _shape("id name server_label type"),
+        "mcp_approval_response": _shape("approval_request_id id type"),
+        "mcp_call": _shape("approval_request_id id name server_label status type"),
+        "mcp_list_tools": _shape("id server_label type", {"tools": "tool"}),
+        "mcp_tool_use": _shape("id name server_name type"),
+        "message": _SHAPES["message"],
+        "reasoning": _shape("id status type ~encrypted_content", {"content": "part", "summary": "part"}),
+        "redacted_thinking": _shape("type ~data"),
+        "thinking": _shape("type ~signature"),
+        "url": _shape("media_type type"),
+        "web_search_result": _shape("type ~encrypted_content"),
+        "web_search_result_location": _shape("type ~encrypted_index"),
+    }
 )
 _LABEL: Final = re.compile(r"\[[\w.\-]{1,48}_[0-9]{1,9}\]")
 _JSON_STRING_OR_LABEL: Final = re.compile(rf'("(?:\\.|[^"\\])*")|{_LABEL.pattern}')
@@ -269,7 +308,7 @@ class _Issued:
     values: Mapping[str, str]
 
 
-def _update_logged_copies(data: MutableRequest) -> None:
+def _update_logged_copies(data: MutableRequest, *, refused: bool = False) -> None:
     """LiteLLM keeps its own copy of the request body and of the prompt for spend records and logging tools."""
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
@@ -277,8 +316,9 @@ def _update_logged_copies(data: MutableRequest) -> None:
     logging_obj: Final = data.get("litellm_logging_obj")
     logged: Final = data.get("messages") or data.get("input") or data.get("prompt")
     messages: Final = logged if isinstance(logged, str) else as_array(logged)
-    if isinstance(logging_obj, Logging) and messages:
-        logging_obj.update_messages(messages)
+    if isinstance(logging_obj, Logging) and (messages or refused):
+        # a route with `contents` or `query` logs a prompt the body has no `messages` for
+        logging_obj.update_messages(messages or _WITHHELD)
 
 
 def _placeholders() -> Mapping[str, object]:
@@ -324,16 +364,23 @@ def _stamped_user(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth)
 
 
 def _emptied(value: object) -> object:
-    """An empty value of the same shape, which takes everything nested in it along."""
+    """An empty value in place of one the caller sent, which takes everything nested in it along."""
     if isinstance(value, str):
         return _WITHHELD
     if isinstance(value, (list, tuple)):
         return []
-    return {} if isinstance(value, dict) else value
+    if isinstance(value, dict):
+        return {}
+    return None if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+
+
+def _stamped(holder: Mapping[str, object]) -> bool:
+    """Whether this is the metadata LiteLLM wrote into. A caller cannot set these keys."""
+    return any(key.startswith("user_api_key") for key in holder)
 
 
 def _withhold_metadata(data: MutableRequest) -> None:
-    """Empties all of metadata but what LiteLLM stamps itself and the spend row needs."""
+    """Leaves in metadata only what LiteLLM stamps itself, in the holder it stamped."""
     from litellm.proxy.litellm_pre_call_utils import (
         _is_proxy_owned_metadata_key,  # pyright: ignore[reportPrivateUsage]  # the keys no caller can set
     )
@@ -341,6 +388,9 @@ def _withhold_metadata(data: MutableRequest) -> None:
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         if holder is None:
+            continue
+        if not _stamped(holder):
+            holder.clear()
             continue
         inherited = read_list(holder, "inherited_tags")
         for key in tuple(holder):
@@ -355,10 +405,21 @@ def _withhold(data: MutableRequest, key_hash: str | None) -> None:
     kept: Final = _KEPT_ON_REFUSAL if key_hash is None else _KEPT_ON_REFUSAL | {"user"}
     shapes: Final = _placeholders()
     for name, value in tuple(data.items()):
-        if name not in kept and isinstance(value, (str, list, tuple, dict)):
-            data[name] = shapes.get(name, _emptied(data[name]))  # rebind-ok: LiteLLM logs this same object
+        if name in kept or (name in _LITELLM_IDS and _is_uuid(value)):
+            continue
+        data[name] = shapes.get(name, _emptied(value))  # rebind-ok: LiteLLM logs this same object
+    snapshot: Final = as_object(data.get("proxy_server_request"))
+    if snapshot is not None and "headers" in snapshot:
+        snapshot["headers"] = {}
     _withhold_metadata(data)
-    _update_logged_copies(data)
+    _update_logged_copies(data, refused=True)
+
+
+def _is_uuid(value: object) -> bool:
+    try:
+        return isinstance(value, str) and str(uuid.UUID(value)) == value
+    except ValueError:
+        return False
 
 
 def _restorable(
@@ -500,115 +561,118 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
         yield value, functools.partial(write_field, holder, name)
 
 
-def _place(write: Callable[[str], None]) -> tuple[int, object]:
-    """Where a slot writes to, so that no text is collected twice."""
-    if not isinstance(write, functools.partial):
-        return id(write), None
-    holder: Final[object] = getattr(write.func, "__self__", None)
-    arguments: Final[tuple[object, ...]] = write.args
-    if holder is None:
-        return id(arguments[0]), arguments[1]
-    return id(holder), arguments[0]
+def _declared_binary(fields: Mapping[str, object], name: str, value: str) -> tuple[str, str]:
+    """The media type and payload of a value sent as a data URL or beside its media type."""
+    if value.startswith("data:"):
+        url: Final = value.removeprefix("data:").partition(";base64,")
+        return url[0], url[2]
+    if name == "data" and ("media_type" in fields or "format" in fields):
+        return str(fields.get("media_type") or f"audio/{fields.get('format')}"), value
+    return "", ""
 
 
-def _held_slots(
-    held: Sequence[tuple[MutableRequest, str, object]], data: MutableRequest, key_hash: str | None
-) -> Iterator[Slot]:
-    """The identifiers of a request, bar the key hash LiteLLM wrote into `user` itself."""
-    for payload, name, _ in held:
-        if payload is not data or name != "user" or key_hash is None:
-            yield from _text_slot(payload, name)
+def _is_binary(fields: Mapping[str, object], name: str, value: str) -> bool:
+    """Strictly decodable base64 with a binary media type."""
+    media, payload = _declared_binary(fields, name, value)
+    if not _BINARY_MEDIA.fullmatch(media):
+        return False
+    try:
+        base64.b64decode(payload, validate=True)
+    except ValueError:
+        return False
+    return True
 
 
-def _skipped_keys(fields: MutableRequest, key: object, free: bool) -> frozenset[str] | None:
-    """The protocol and binary keys of this object. None where it is free-form, so all of it is text."""
+def _is_protocol(fields: Mapping[str, object], name: str, value: object, protocol: frozenset[str]) -> bool:
+    if isinstance(value, str):
+        opaque: Final = f"~{name}" in protocol and _OPAQUE.fullmatch(value) is not None
+        return name in protocol or opaque or _is_binary(fields, name, value)
+    entries: Final = as_array(value)
+    return name in protocol and entries is not None and all(isinstance(entry, str) for entry in entries)
+
+
+def _shape_of(fields: Mapping[str, object], position: str | None) -> _Shape | None:
+    """The shape of an object standing in this position. None where it is free-form."""
+    if position not in ("message", "part"):
+        return None if position is None else _SHAPES[position]
     kind: Final = fields.get("type")
-    if not free and kind in ("thinking", "redacted_thinking"):
-        return frozenset(fields)
-    if not free and isinstance(key, str) and key in _KEYED_PARTS:
-        return _ENVELOPE_KEYS.union(_KEYED_PARTS[key])
-    if not free and isinstance(kind, str) and kind in _TYPED_PARTS:
-        return _ENVELOPE_KEYS.union(_TYPED_PARTS[kind])
-    if not free and key is None:
-        return _ENVELOPE_KEYS.union(("name",) if "role" in fields else ())  # the shared walker reads names
-    return None
+    if isinstance(kind, str) and kind in _TYPED:
+        return _TYPED[kind]
+    return _SHAPES["message"] if position == "message" and kind is None else None
 
 
-def _children(node: object, key: object, free: bool) -> Iterator[tuple[object, object, bool, Callable[[object], None]]]:
-    """What a JSON object or list holds: key, value, whether it is free-form and the write that replaces it."""
-    fields: Final = as_object(node)
-    if fields is not None:
-        skipped: Final = _skipped_keys(fields, key, free)
-        inline: Final = ("data",) if fields.get("type") == "base64" and "media_type" in fields else ()
-        for name, value in fields.items():
-            if name not in (inline if skipped is None else skipped):
-                unread = skipped is None or name in _FREE_FORM_KEYS
-                yield name, value, unread, functools.partial(fields.__setitem__, name)
+def _sink_of(name: str, position: str | None, sink: int) -> int:
+    """Who wrote the text under this key, which decides whether a value may be restored from it."""
+    if position == "request":
+        if name in ("metadata", "safety_identifier", "user"):
+            return _SEALED
+        return _VISIBLE if name in _CALLER_KEYS else _PRIVILEGED
+    if name == "tools" and sink != _SEALED:
+        return _PRIVILEGED
+    return _VISIBLE if position is None and name in ("const", "enum") and sink == _PRIVILEGED else sink
+
+
+@dataclass(frozen=True, slots=True)
+class _Node:
+    value: object
+    write: Callable[[object], None] | None  # None for signed text, which cannot be rewritten
+    position: str | None
+    sink: int
+
+
+def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_Node]:
+    """What an object or a list holds, without the protocol values."""
+    fields: Final = as_object(node.value)
+    if fields is None:
+        entries: Final = as_array(node.value)
+        if entries is None:
+            return
+        for index, value in enumerate(entries):
+            yield _Node(value, functools.partial(entries.__setitem__, index), node.position, node.sink)
         return
-    entries: Final = as_array(node)
-    if entries is None:
+    shape: Final = _shape_of(fields, node.position)
+    role: Final = fields.get("role") if node.position == "message" else None
+    named: Final = frozenset(("name",)) if role in ("function", "tool") else frozenset[str]()
+    protocol: Final = named if shape is None else shape.protocol | named
+    holds: Final[Mapping[str, str]] = MappingProxyType({}) if shape is None else shape.holds
+    sink: Final = _PRIVILEGED if role in PRIVILEGED_ROLES else node.sink
+    signed: Final = shape is not None and fields.get("type") == "thinking"
+    for name, value in fields.items():
+        if name not in skipped and not _is_protocol(fields, name, value, protocol):
+            write = None if signed and name == "thinking" else functools.partial(fields.__setitem__, name)
+            yield _Node(value, write, holds.get(name), _sink_of(name, node.position, sink))
+
+
+def _strings(node: _Node, lists: int = 0, depth: int = 0) -> Iterator[_Node]:
+    """Every string under this node, in the order of the request. Both bounds keep the recursion shallow."""
+    if isinstance(node.value, str):
+        if node.value:
+            yield node
         return
-    for index, value in enumerate(entries):
-        yield key, value, free, functools.partial(entries.__setitem__, index)
+    nested: Final = lists + (node.position is not None and as_array(node.value) is not None)
+    if nested > MAX_CONTENT_DEPTH or depth > MAX_JSON_DEPTH:
+        raise RequestTooDeep("content")
+    for child in _children(node):
+        yield from _strings(child, nested, depth + 1)
 
 
-def _entry_slots(entry: object) -> Iterator[tuple[bool, Slot]]:
-    """Every string of a message or input item except protocol and binary fields, and whether it is a tool
-    definition. What is not a known part is read as free-form JSON, so a new kind of block is hidden too.
-    """
-    pending: Final[list[tuple[object, object, bool, bool, int, int]]] = [  # mutable-ok: local queue
-        (entry, None, False, False, 0, 0)
-    ]
-    cursor = 0  # rebind-ok: advances through the queue
-    while cursor < len(pending):
-        node, key, free, definition, lists, depth = pending[cursor]
-        cursor += 1
-        nested = lists + (not free and as_array(node) is not None)
-        if nested > MAX_CONTENT_DEPTH or depth > MAX_JSON_DEPTH:
-            raise RequestTooDeep("content")
-        for name, value, unread, write in _children(node, key, free):
-            private = definition or name == "tools"
-            if isinstance(value, str) and value:
-                yield private, (value, write)
-            elif value:
-                pending.append((value, name, unread, private, nested, depth + 1))
-
-
-def _metadata_slots(data: MutableRequest) -> Iterator[Slot]:
+def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
     """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
     own: Final = as_object(data.get("metadata"))
-    extra: Final = as_object(data.get("extra_body"))
-    leaves: Final[list[Slot]] = []  # mutable-ok: the shared walker appends to it
-    collect_json_leaves(extra.get("metadata") if extra else None, leaves, strict=True)
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
-        requester = as_object(holder.get("requester_metadata")) if holder else None
+        if holder is None:
+            continue
+        if not _stamped(holder):
+            yield from _children(_Node(holder, None, None, _SEALED))
+            continue
+        requester = as_object(holder.get("requester_metadata"))
         if requester is None:
             continue
-        collect_json_leaves(requester, leaves, strict=True)
-        for key, value in requester.items():
-            if own is not None and own is not requester and own.get(key) == value:
-                leaves.extend(_text_slot(own, key))
-                collect_json_leaves(own[key], leaves, strict=True)
-    yield from leaves
-
-
-def _unwalked_slots(data: MutableRequest) -> tuple[Sequence[Slot], Sequence[Slot]]:
-    """Text the shared walker leaves out, split like it: what the caller can see, and what they cannot."""
-    visible: Final[list[Slot]] = []  # mutable-ok: the shared walkers append to it
-    privileged: Final[list[Slot]] = []  # mutable-ok: the shared walkers append to it
-    for payload in (data, as_object(data.get("extra_body"))):
-        for name in ("stop", "stop_sequences"):
-            privileged.extend(_text_slot(payload, name))
-            collect_json_leaves(read_field(payload, name), privileged, strict=True)
-        for tool in read_list(payload, "tools"):
-            privileged.extend(_text_slot(tool, "server_description"))
-        collect_json_leaves(read_field(payload, "documents"), visible, strict=True)
-        for entry in (*read_list(payload, "messages"), *read_list(payload, "input")):
-            of_system = read_field(entry, "role") in PRIVILEGED_ROLES
-            for definition, slot in _entry_slots(entry):
-                (privileged if of_system or definition else visible).append(slot)
-    return tuple(visible), tuple(privileged)
+        yield from _children(_Node(requester, None, None, _SEALED))
+        if own is not None and own is not requester and _stamped(own):
+            unsent = frozenset(key for key in own if key not in requester or own[key] != requester[key])
+            yield from _children(_Node(own, None, None, _SEALED), unsent)
 
 
 def _message_slots(message: object) -> Iterator[Slot]:
@@ -909,32 +973,26 @@ class OpamiProtectGuardrail(CustomGuardrail):
         except Exception:  # noqa: BLE001  # fail closed: any other failure must refuse the request
             raise self._refusal("the API could not be reached or its answer could not be read") from None
 
+    def _keep_signed(self, _: str) -> None:
+        raise self._refusal("a value to hide stands in a signed thinking block")
+
     def _locate(
         self, data: MutableRequest, key_hash: str | None
     ) -> tuple[Sequence[Slot], Sequence[Slot], Sequence[Slot]]:
         """The texts of a request: identifiers and metadata, what only the application wrote, what the caller sees."""
-        payloads: Final = tuple(payload for payload in (data, as_object(data.get("extra_body"))) if payload)
-        held: Final = tuple(
-            (payload, name, payload.pop(name))
-            for payload, name in itertools.product(payloads, _IDENTIFIERS)
-            if name in payload
-        )
+        # `user` holding the key hash is LiteLLM's own stamp, not the caller's text
+        skipped: Final = _NOT_TEXT if key_hash is None else _NOT_TEXT | {"user"}
+        request: Final = _Node(data, None, "request", _PRIVILEGED)
         try:
-            visible, privileged = locate_request_texts(data)
-            other_visible, other_privileged = _unwalked_slots(data)
-            metadata: Final = tuple(_metadata_slots(data))
+            roots: Final = itertools.chain(_children(request, skipped), _metadata_nodes(data))
+            found: Final = tuple(itertools.chain.from_iterable(map(_strings, roots)))
         except RequestTooDeep:
             raise self._refusal("the request nests text too deep to check") from None
-        finally:
-            for payload, name, value in held:
-                payload[name] = value
-        identifiers: Final = tuple(_held_slots(held, data, key_hash))
-        taken: Final = {_place(write) for _, write in (*visible, *privileged, *metadata)}
-        return (
-            (*identifiers, *metadata),
-            (*privileged, *(slot for slot in other_privileged if _place(slot[1]) not in taken)),
-            (*visible, *(slot for slot in other_visible if _place(slot[1]) not in taken)),
+        sealed, privileged, visible = (
+            tuple((str(node.value), node.write or self._keep_signed) for node in found if node.sink == sink)
+            for sink in (_SEALED, _PRIVILEGED, _VISIBLE)
         )
+        return sealed, privileged, visible
 
     async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
