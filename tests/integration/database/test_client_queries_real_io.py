@@ -9,6 +9,7 @@ from psycopg import sql
 from pydantic import BaseModel
 
 from litellm.proxy.utils import hash_token_if_needed
+from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.transactions import ForeignKeyViolation, QueryFailure, UniqueViolation
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.auth_accounts import refused_writes
@@ -834,7 +835,7 @@ async def test_a_submillisecond_cutoff_selects_only_overdue_budgets(writer: str)
     for name, due in ((owner, stamp), (later, stamp + timedelta(milliseconds=1))):
         _seed_reset_rows(writer, name, name, due)
     async with connected_proxy_database(writer) as client:
-        for shift, expected in ((0, set()), (1, {owner}), (999, {owner}), (1000, {owner})):
+        for shift, expected in ((0, set()), (1, {owner}), (999, {owner}), (1000, {owner}), (1001, {owner, later})):
             cutoff: Final = stamp + timedelta(microseconds=shift)
             rows: Final = await client.get_data(table_name="user", query_type="find_all", reset_at=cutoff)
             assert {r.user_id for r in rows} & {owner, later} == expected
@@ -844,6 +845,10 @@ async def test_a_submillisecond_cutoff_selects_only_overdue_budgets(writer: str)
                 table_name="budget", query_type="find_all", reset_at=cutoff.replace(tzinfo=timezone.utc)
             )
             assert {r.budget_id for r in budgets} & {owner, later} == expected
+            windows: Final = await BudgetRepository(client).due_tier_windows(
+                (owner, later), due_before=cutoff.replace(tzinfo=timezone.utc)
+            )
+            assert set(windows) == expected
             keys: Final = await client.get_data(
                 table_name="key", query_type="find_all", reset_at=cutoff, expires=cutoff
             )
