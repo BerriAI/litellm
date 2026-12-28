@@ -1453,3 +1453,35 @@ def test_github_copilot_gets_replayed_thinking_blocks_without_text_offset() -> N
     sent: Final = GithubCopilotConfig()._transform_messages([dict(message) for message in MESSAGES], "claude-opus-5")
 
     assert sent[1] == {**TURN, "thinking_blocks": [FIRST, SECOND]}
+
+
+@pytest.mark.parametrize(
+    "tool_result",
+    (
+        [{"type": "tool_reference", "tool_name": "WebFetch", "cache_control": {"type": "ephemeral"}}],
+        [
+            {"type": "text", "text": "Found:"},
+            {"type": "tool_reference", "tool_name": "WebFetch", "cache_control": {"type": "ephemeral"}},
+        ],
+    ),
+    ids=["reference_only", "text_then_reference"],
+)
+def test_tool_search_result_keeps_its_reference_cache_marker_when_flattened(tool_result: list[dict[str, object]]) -> None:
+    messages: Final = [
+        {"role": "user", "content": "find a fetch tool"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "ToolSearch", "arguments": "{}"}}],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": tool_result},
+    ]
+
+    transformed: Final = GithubCopilotConfig().transform_messages(
+        cast(list[AllMessageValues], messages), model="github_copilot/claude-sonnet-5-5"
+    )
+
+    tool_message: Final = transformed[-1]
+    assert isinstance(tool_message["content"], str)
+    assert "Loaded tool WebFetch." in tool_message["content"]
+    assert tool_message.get("cache_control") == {"type": "ephemeral"}
