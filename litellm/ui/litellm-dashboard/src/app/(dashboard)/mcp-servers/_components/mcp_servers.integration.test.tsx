@@ -603,7 +603,7 @@ describe("MCPServers with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_custom_roles: true });
   });
 
   afterEach(() => {
@@ -732,7 +732,7 @@ describe("MCPServers submissions with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_custom_roles: true });
   });
 
   afterEach(() => {
@@ -760,7 +760,7 @@ describe("MCPServers activity tab", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_custom_roles: true });
   });
 
   afterEach(() => {
@@ -818,7 +818,7 @@ describe("MCPServers settings with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_custom_roles: true });
   });
 
   afterEach(() => {
@@ -846,7 +846,7 @@ describe("MCPServers adding a server with roles", () => {
     window.sessionStorage.clear();
     vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
     vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
-    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_custom_roles: true });
   });
 
   afterEach(() => {

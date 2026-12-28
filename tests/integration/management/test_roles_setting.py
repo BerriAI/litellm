@@ -39,12 +39,12 @@ def _answers(proxy: Gateway, key: str, submission: str) -> tuple[int, int, objec
     return (
         proxy.request("GET", MINE, key=key).status_code,
         proxy.request("GET", submission, key=key).status_code,
-        proxy.get("/get/ui_settings")["enable_roles"],
+        proxy.get("/get/ui_settings")["enable_custom_roles"],
     )
 
 
 def _set(proxy: Gateway, value: object) -> int:
-    body: Final = {"field_name": "enable_roles", "field_value": value, "config_type": "general_settings"}
+    body: Final = {"field_name": "enable_custom_roles", "field_value": value, "config_type": "general_settings"}
     return proxy.request("POST", "/config/field/update", body).status_code
 
 
@@ -74,9 +74,9 @@ def test_the_config_file_turns_roles_on_only_with_a_true_value(
 ) -> None:
     config: Final = roles_on(tmp_path)
     loaded: Final = yaml.safe_load(config.read_text())
-    general: Final = {**loaded["general_settings"], "enable_roles": value}
+    general: Final = {**loaded["general_settings"], "enable_custom_roles": value}
     if value is None:
-        del general["enable_roles"]
+        del general["enable_custom_roles"]
     config.write_text(yaml.safe_dump({**loaded, "general_settings": general}))
 
     with owned_proxy(gateway, tmp_path, {}, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
