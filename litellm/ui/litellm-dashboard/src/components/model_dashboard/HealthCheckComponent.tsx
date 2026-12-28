@@ -48,7 +48,11 @@ const useModelHealthStatuses = () => {
       queryClient.setQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY, (prev) => update(prev ?? NO_STATUSES)),
     [queryClient],
   );
-  return [data, setStatuses] as const;
+  const getStatuses = useCallback(
+    () => queryClient.getQueryData<HealthStatusMap>(HEALTH_STATUSES_KEY) ?? NO_STATUSES,
+    [queryClient],
+  );
+  return [data, setStatuses, getStatuses] as const;
 };
 
 const STATUS_TO_ERROR: Record<string, string> = {
@@ -161,12 +165,6 @@ const checkedAtOr = (checkedAt: string | null | undefined, fallback: string): st
 const lastSuccessAtOr = (checkData: LatestHealthCheck, fallback: string): string =>
   checkData.status === "healthy" ? checkedAtOr(checkData.checked_at, fallback) : fallback;
 
-const isNewerThanStored = (current: HealthStatus, stored: HealthStatus | undefined): boolean =>
-  current.loading ||
-  !stored ||
-  stored.lastCheck === "None" ||
-  Date.parse(current.lastCheck) > Date.parse(stored.lastCheck);
-
 interface HealthCheckComponentProps {
   accessToken: string | null;
   modelData: any;
@@ -194,7 +192,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 }) => {
   const { t } = useTranslation();
   const controlPlane = useControlPlane();
-  const [modelHealthStatuses, setModelHealthStatuses] = useModelHealthStatuses();
+  const [modelHealthStatuses, setModelHealthStatuses, getModelHealthStatuses] = useModelHealthStatuses();
   const { mutateAsync: listAllModels } = useMutation({ mutationKey: LIST_MODELS_KEY, mutationFn: fetchAllModelIds });
   const isListingModels = useIsMutating({ mutationKey: LIST_MODELS_KEY }) > 0;
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
@@ -216,6 +214,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
     const initializeHealthStatuses = async () => {
       const healthStatusMap: HealthStatusMap = {};
+      const statusesBeforeLoad = getModelHealthStatuses();
 
       // Initialize all models with default state using model ids
       modelData.data.forEach((model: any) => {
@@ -270,13 +269,16 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
       setModelHealthStatuses((prev) => ({
         ...healthStatusMap,
         ...Object.fromEntries(
-          Object.entries(prev).filter(([modelId, current]) => isNewerThanStored(current, healthStatusMap[modelId])),
+          Object.entries(prev).filter(([modelId, current]) => {
+            const hasStoredCheck = (healthStatusMap[modelId]?.lastCheck ?? "None") !== "None";
+            return current.loading || !hasStoredCheck || current !== statusesBeforeLoad[modelId];
+          }),
         ),
       }));
     };
 
     initializeHealthStatuses();
-  }, [accessToken, modelData, setModelHealthStatuses]);
+  }, [accessToken, modelData, setModelHealthStatuses, getModelHealthStatuses]);
 
   const runIndividualHealthCheck = useCallback(
     async (modelId: string) => {
@@ -520,12 +522,12 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           health_status: status.status,
           last_check: status.lastCheck,
           last_success: status.lastSuccess || "None",
-          health_loading: status.loading,
+          health_loading: isListingModels || status.loading,
           health_error: status.error,
           health_full_error: status.fullError,
         };
       }),
-    [modelData, modelHealthStatuses],
+    [modelData, modelHealthStatuses, isListingModels],
   );
 
   const isPartialSelection = selectedModelIds.length > 0 && selectedModelIds.length < rowCount;

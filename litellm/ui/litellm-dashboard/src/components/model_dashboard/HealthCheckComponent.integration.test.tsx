@@ -292,6 +292,7 @@ describe("HealthCheckComponent", () => {
         const firstVisit = await renderHealthCheck(props, queryClient);
         await userEvent.setup().click(screen.getByTestId("run-health-checks"));
         expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+        screen.getAllByTestId("run-health-check-btn").forEach((button) => expect(button).toBeDisabled());
         firstVisit.unmount();
 
         await renderHealthCheck(props, queryClient);
@@ -301,7 +302,8 @@ describe("HealthCheckComponent", () => {
 
     it("can be run again after the model list fails to load", async () => {
       const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(bothIds);
-      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 });
+      const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+      await renderHealthCheck(props);
       const user = userEvent.setup();
 
       await user.click(screen.getByTestId("run-health-checks"));
@@ -311,27 +313,52 @@ describe("HealthCheckComponent", () => {
       expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledTimes(2);
     });
 
-    it.each([
-      ["older", "2024-01-15T10:00:00Z", "healthy"],
-      ["newer", "2999-01-15T10:00:00Z", "unhealthy"],
-    ])(
-      "resolves a finished check against an %s stored result when the table reloads",
-      async (_age, checkedAt, shown) => {
-        const queryClient = new QueryClient();
-        const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
-        const firstVisit = await renderHealthCheck(props, queryClient);
-        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
-        expect(await screen.findByText("healthy")).toBeInTheDocument();
-        firstVisit.unmount();
+    const failure = { status: "unhealthy", checked_at: "2999-01-15T10:00:00Z", error_message: "down" };
 
-        mockLatestHealthChecksCall.mockResolvedValue({
-          latest_health_checks: { "id-alpha": { status: "unhealthy", checked_at: checkedAt, error_message: "down" } },
-        });
-        await renderHealthCheck(props, queryClient);
+    it("keeps a result that arrives while the stored results are loading", async () => {
+      let finishLoading = () => {};
+      mockLatestHealthChecksCall.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishLoading = () => resolve({ latest_health_checks: { "id-alpha": failure, "id-beta": failure } });
+          }),
+      );
+      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: ["id-alpha"], rowCount: 2 });
+      await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
 
-        expect(screen.getByText(shown)).toBeInTheDocument();
-      },
-    );
+      finishLoading();
+
+      expect(await screen.findAllByText("unhealthy")).toHaveLength(1);
+      expect(screen.getByText("healthy")).toBeInTheDocument();
+    });
+
+    it("shows a stored result from a later check when the table reloads", async () => {
+      const queryClient = new QueryClient();
+      const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
+      const firstVisit = await renderHealthCheck(props, queryClient);
+      await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+      firstVisit.unmount();
+
+      mockLatestHealthChecksCall.mockResolvedValue({ latest_health_checks: { "id-alpha": failure } });
+      await renderHealthCheck(props, queryClient);
+
+      expect(await screen.findByText("unhealthy")).toBeInTheDocument();
+    });
+
+    it("keeps results across a reload when nothing is stored", async () => {
+      const queryClient = new QueryClient();
+      const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
+      const firstVisit = await renderHealthCheck(props, queryClient);
+      await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+      expect(await screen.findByText("healthy")).toBeInTheDocument();
+      firstVisit.unmount();
+
+      await renderHealthCheck(props, queryClient);
+
+      expect(screen.getByText("healthy")).toBeInTheDocument();
+    });
 
     it("treats a full page selection as running everything", async () => {
       await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 });
