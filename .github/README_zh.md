@@ -113,7 +113,8 @@ LiteLLM 原生支持 Anthropic `/v1/messages` 协议，可直接将 Claude Code 
 ```bash
 export ANTHROPIC_BASE_URL="http://localhost:4000"
 export ANTHROPIC_AUTH_TOKEN="$LITELLM_MASTER_KEY"
-claude
+export ANTHROPIC_MODEL="deepseek-v3.2"
+claude --model deepseek-v3.2
 ```
 
 ---

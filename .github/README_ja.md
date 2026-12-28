@@ -113,7 +113,8 @@ LiteLLM は Anthropic `/v1/messages` エンドポイントに対応している�
 ```bash
 export ANTHROPIC_BASE_URL="http://localhost:4000"
 export ANTHROPIC_AUTH_TOKEN="$LITELLM_MASTER_KEY"
-claude
+export ANTHROPIC_MODEL="claude-sonnet"
+claude --model claude-sonnet
 ```
 
 ---
