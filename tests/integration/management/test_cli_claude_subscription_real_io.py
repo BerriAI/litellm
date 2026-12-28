@@ -84,7 +84,7 @@ def test_one_command_connects_reconnects_and_disconnects_a_claude_subscription(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     name: Final = f"subscription-{uuid.uuid4().hex}"
-    model: Final = "claude-haiku-5-5"
+    model: Final = "claude-haiku-4-5"
 
     _install_claude(tmp_path / "bin", FIRST_TOKEN)
     code, output = _lite_claude(gateway, tmp_path, "connect", name, "--model", model)

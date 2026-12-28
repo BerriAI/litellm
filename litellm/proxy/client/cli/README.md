@@ -545,21 +545,21 @@ A proxy admin can add a Claude subscription to LiteLLM with one command. Claude 
 lite claude connect
 ```
 
-It runs the official `claude setup-token`, which signs you in through your browser. LiteLLM reads the token Claude Code prints, stores it encrypted on the proxy as a `claude_subscription` credential, and adds the current Haiku, Sonnet and Opus models on it. If it cannot read the token, it asks you to paste it and hides what you type. Use `--paste` to skip the sign-in and paste a token made on another computer. Claude Code prints the token in your terminal, so clear the screen if you share it.
+It runs the official `claude setup-token`, which signs you in through your browser. LiteLLM reads the token Claude Code prints, stores it encrypted on the proxy as a `claude_subscription` credential, and adds `claude-haiku-4-5` on it as an ordinary model. If it cannot read the token, it asks you to paste it and hides what you type. Use `--paste` to skip the sign-in and paste a token made on another computer. Claude Code prints the token in your terminal, so clear the screen if you share it.
 
 ```bash
-lite claude connect work --model claude-sonnet-5-6   # choose the name and the models
+lite claude connect work --model claude-sonnet-5-6   # choose the name and the model, repeat --model for more
 lite claude status                                   # list subscriptions, models and expiry
 lite claude reconnect work                           # replace the token, keep the models
 lite claude disconnect work                          # remove the credential and its models
 ```
 
-- Connect a second account under another name to share the same model names. The router then balances and fails over between them like any other deployments
-- `connect` leaves out a default model whose name already uses another credential, so a subscription never joins an API key, Bedrock or Vertex group by accident. Pass `--model` to add it on purpose
+- Connect a second account under another name to share the same model name. The router then balances and fails over between them like any other deployments
+- `connect` stops when `claude-haiku-4-5` on the proxy already uses another credential, so a subscription never joins an API key, Bedrock or Vertex group by accident. Pass `--model` to share that name on purpose
 - The token lasts one year and Claude Code offers no way to refresh it, so run `reconnect` before it expires. The date shown counts from when you connected, so a token pasted later can expire sooner
 - `disconnect` does not revoke the token at Anthropic. Do that in your Claude account
 
-LiteLLM sends the token as a plain Bearer token and does not present itself as Claude Code. Anthropic decides which clients and models a subscription covers, and can answer 429 for a model outside Claude Code. Its terms also limit using or sharing a subscription outside its own apps, so check them before you connect one. For shared or production traffic use an Anthropic API key, Bedrock, Vertex AI or Microsoft Foundry.
+LiteLLM sends the token as a plain Bearer token and does not present itself as Claude Code. Anthropic decides which clients and models a subscription covers. When this was written, plain requests worked on Haiku 4.5, and Haiku 5.5, Sonnet 5.6 and Opus 5.6 answered 429, so only Haiku 4.5 is added by default. Its terms also limit using or sharing a subscription outside its own apps, so check them before you connect one. For shared or production traffic use an Anthropic API key, Bedrock, Vertex AI or Microsoft Foundry.
 
 To run Claude Code on your own subscription without storing a token, use `lite claude --subscription`. To pass one of the words above to Claude Code as a prompt, put `--` first, as in `lite claude -- status`.
 

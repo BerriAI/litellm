@@ -9,7 +9,7 @@ import responses
 from click.testing import CliRunner
 
 from litellm.proxy.client.cli.commands.claude_subscription import (
-    DEFAULT_MODELS,
+    DEFAULT_MODEL,
     Gateway,
     SetupToken,
     connect_subscription,
@@ -132,7 +132,7 @@ def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
             "credential_values": {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
         },
     )
-    assert [body["model_name"] for _, _, body in models if isinstance(body, dict)] == list(DEFAULT_MODELS)
+    assert [body["model_name"] for _, _, body in models if isinstance(body, dict)] == [DEFAULT_MODEL]
     assert all(
         isinstance(body, dict)
         and body["litellm_params"] == {"model": f"anthropic/{body['model_name']}", "litellm_credential_name": "work"}
@@ -170,24 +170,32 @@ def test_connect_saves_nothing_without_a_setup_token(pasted: str) -> None:
 
 
 @responses.activate
-def test_a_second_account_joins_the_first_but_never_a_metered_group(capsys: pytest.CaptureFixture[str]) -> None:
-    subscribed, metered, *free = DEFAULT_MODELS
-    _proxy((_credential("first"),), (_model(subscribed, "first", "1"), _model(metered, None, "2")))
+def test_a_second_account_joins_the_first() -> None:
+    _proxy((_credential("first"),), (_model(DEFAULT_MODEL, "first", "1"),))
     responses.post(f"{PROXY}/credentials", json={"success": True})
     responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
 
     connect_subscription(_gateway(), _setup(TOKEN), "second", (), paste=False)
 
-    added: Final = [
-        body["model_name"] for _, path, body in _writes() if path == "/model/new" and isinstance(body, dict)
-    ]
-    assert added == [subscribed, *free]
-    assert metered in capsys.readouterr().out
+    added: Final = _writes()[1][2]
+    assert isinstance(added, dict) and added["model_name"] == DEFAULT_MODEL
+    assert added["litellm_params"]["litellm_credential_name"] == "second"
+
+
+@responses.activate
+def test_connect_never_joins_a_metered_group_by_default_or_signs_in_first() -> None:
+    _proxy(models=(_model(DEFAULT_MODEL, None, "1"),))
+    setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
+
+    with pytest.raises(click.ClickException, match="already uses another credential"):
+        connect_subscription(_gateway(), setup, "work", (), paste=False)
+
+    assert _writes() == ()
 
 
 @responses.activate
 def test_an_explicit_model_joins_a_metered_group() -> None:
-    model: Final = DEFAULT_MODELS[0]
+    model: Final = DEFAULT_MODEL
     _proxy(models=(_model(model, None, "1"),))
     responses.post(f"{PROXY}/credentials", json={"success": True})
     responses.post(f"{PROXY}/model/new", json={"model_id": "new"})

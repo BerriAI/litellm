@@ -20,7 +20,7 @@ from ...models import ModelsManagementClient
 from .auth import cli_context_obj
 
 DEFAULT_NAME: Final = "claude-subscription"
-DEFAULT_MODELS: Final = ("claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6")
+DEFAULT_MODEL: Final = "claude-haiku-4-5"
 SETUP_TOKEN_LIFETIME: Final = timedelta(days=365)
 _AUTH_TYPE: Final = "claude_subscription"
 _EXPIRES_AT: Final = "claude_subscription_expires_at"
@@ -199,10 +199,12 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     subscriptions: Final = frozenset(
         credential.credential_name for credential in existing if credential.is_subscription
     )
-    skipped: Final = tuple(
-        model for model in DEFAULT_MODELS if _shared_with_other_billing(model, deployments, subscriptions)
-    )
-    chosen: Final = tuple(models) or tuple(model for model in DEFAULT_MODELS if model not in skipped)
+    if not models and _shared_with_other_billing(DEFAULT_MODEL, deployments, subscriptions):
+        raise click.ClickException(
+            f"{DEFAULT_MODEL} on this proxy already uses another credential. "
+            f"Pass `--model {DEFAULT_MODEL}` to share that name with it, or choose another model."
+        )
+    chosen: Final = tuple(models) or (DEFAULT_MODEL,)
     token: Final = _new_token(setup, paste)
     try:
         gateway.credentials.create(name, _info(setup), _values(token))
@@ -216,12 +218,7 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
             f"{_failure(error).message} {name} is saved but not every model was added. "
             f"Run `lite claude disconnect {name}` and connect again."
         ) from None
-    click.echo(f"Connected {name}. Models: {', '.join(chosen) or 'none'}")
-    if skipped and not models:
-        click.echo(
-            f"Left alone because they already use another credential: {', '.join(skipped)}. "
-            "Add one to its group with --model."
-        )
+    click.echo(f"Connected {name}. Models: {', '.join(chosen)}")
     click.echo(
         "Anthropic decides which clients may use a subscription. It can answer 429 for a model outside Claude Code."
     )
@@ -307,13 +304,15 @@ def claude_subscription_group() -> None:
 
 @claude_subscription_group.command()
 @click.argument("name", default=DEFAULT_NAME)
-@click.option("--model", "models", multiple=True, help="Claude model to add. Repeat for several.")
+@click.option(
+    "--model", "models", multiple=True, help=f"Claude model to add, {DEFAULT_MODEL} by default. Repeat for several."
+)
 @click.option("--paste", is_flag=True, help=_PASTE_HELP)
 @click.pass_context
 def connect(ctx: click.Context, name: str, models: tuple[str, ...], paste: bool) -> None:
-    """Sign in with Claude Code and add the subscription's models to LiteLLM.
+    """Sign in with Claude Code and add the subscription to LiteLLM as a model.
 
-    Connect a second account under another NAME to share the same models between them.
+    Connect a second account under another NAME to share the same model between them.
     """
     connect_subscription(_gateway(ctx), OFFICIAL_SETUP_TOKEN, name, models, paste=paste)
 
