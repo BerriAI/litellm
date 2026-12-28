@@ -3458,8 +3458,12 @@ async def test_a_bucket_video_before_the_mark_is_cached_with_the_turns_through_i
             {"type": "text", "text": "Here is the screenshot."},
             {"type": "image_url", "image_url": {"url": "https://images.example.com/button", "format": "image/png"}},
         ],
+        [
+            {"type": "text", "text": "Here is the screenshot."},
+            {"type": "image", "source": {"type": "url", "url": "https://images.example.com/button.png"}},
+        ],
     ],
-    ids=["image-link", "typed-image-link-beside-text"],
+    ids=["image-link", "typed-image-link-beside-text", "anthropic-image-block-beside-text"],
 )
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
 async def test_a_web_image_link_in_a_tool_result_leaves_the_turns_uncached_and_caches_the_system_prompt_alone(

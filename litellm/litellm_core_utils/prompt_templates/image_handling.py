@@ -661,10 +661,16 @@ def file_id_urls_before_an_unreadable_part(
     return tuple(dict.fromkeys(url for part in readable_parts if (url := _file_id_url(part, url_starts)) is not None))
 
 
+def _links_remote_image(fields: Mapping[str, object]) -> bool:
+    return _parse_remote_image(fields) is not None or (
+        fields.get("type") == "image" and _parse_remote_source(fields) is not None
+    )
+
+
 def tool_results_link_remote_images(messages: Iterable[AllMessageValues]) -> bool:
     tool_results: Final = (message for message in messages if message["role"] in ("tool", "function"))
     parts: Final = (_as_mapping(part) for part in _message_parts(tool_results))
-    return any(fields is not None and _parse_remote_image(fields) is not None for fields in parts)
+    return any(fields is not None and _links_remote_image(fields) for fields in parts)
 
 
 def _image_url_or_file_data_link(part: object) -> object:
