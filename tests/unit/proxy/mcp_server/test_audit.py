@@ -142,12 +142,18 @@ async def test_a_server_entry_holds_no_account(rows: list[LiteLLM_AuditLogs], mo
     write: Final = AccountsWrite(sent, saved=[ReplacedProfiles(changed=True)])
     record: Final = audit_mcp_server("updated", UserAPIKeyAuth(user_id="someone"), accounts=write)
     assert record is not None
-    server: Final = LiteLLM_MCPServerTable(server_id="server", transport="http")
+    server: Final = LiteLLM_MCPServerTable.model_validate(
+        {
+            "server_id": "server",
+            "transport": "http",
+            "auth_profiles": ({"id": "planted-account", "auth_type": "bearer_token"},),
+        }
+    )
     record("server", server, server.model_copy(update={"description": "new"}))
     await drain_audit_tasks()
 
     (row,) = rows
-    assert json.loads(row.updated_values)["changed_fields"] == ["additional_auth", "description"]
+    assert json.loads(row.updated_values)["changed_fields"] == ["auth_profiles", "description"]
     assert "planted" not in row.before_value + row.updated_values
 
 
@@ -164,7 +170,7 @@ async def test_a_created_server_entry_says_its_accounts_were_set(
     await drain_audit_tasks()
 
     (row,) = rows
-    assert json.loads(row.updated_values)["changed_fields"] == ["additional_auth"]
+    assert json.loads(row.updated_values)["changed_fields"] == ["auth_profiles"]
     assert "planted" not in row.updated_values
 
 

@@ -27,7 +27,7 @@ def watched(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Cluster,
 
 
 def test_server_write_spans(watched: tuple[Cluster, SpanSinks], monkeypatch: pytest.MonkeyPatch) -> None:
-    """POST and PUT /v1/mcp/server, accepted and refused, send no part of additional_auth to a span."""
+    """POST and PUT /v1/mcp/server, accepted and refused, send no part of auth_profiles to a span."""
     cluster, sinks = watched
     use_cluster_database(cluster, monkeypatch)
     pod: Final = cluster.pod
@@ -38,13 +38,13 @@ def test_server_write_spans(watched: tuple[Cluster, SpanSinks], monkeypatch: pyt
         "server_name": f"span{uuid.uuid4().hex[:8]}",
         "url": "https://upstream.invalid/mcp",
         "transport": "http",
-        "additional_auth": accounts,
+        "auth_profiles": accounts,
     }
     writes: Final = (
         ("POST", {**body, "description": "span-created"}, 201),
         ("POST", {**body, "description": "span-taken"}, 400),
-        ("PUT", {"server_id": server, "description": "span-edited", "additional_auth": accounts}, 202),
-        ("PUT", {"server_id": str(uuid.uuid4()), "description": "span-missing", "additional_auth": accounts}, 404),
+        ("PUT", {"server_id": server, "description": "span-edited", "auth_profiles": accounts}, 202),
+        ("PUT", {"server_id": str(uuid.uuid4()), "description": "span-missing", "auth_profiles": accounts}, 404),
     )
 
     def spans() -> tuple[tuple[str, str], ...]:
@@ -62,5 +62,5 @@ def test_server_write_spans(watched: tuple[Cluster, SpanSinks], monkeypatch: pyt
         eventually(spans, written, seconds=30)
 
     attributes: Final = "".join(dumped for _, dumped in spans())
-    for exposed in ("additional_auth", "spanaccount", "span-canary-token"):
+    for exposed in ("auth_profiles", "spanaccount", "span-canary-token"):
         assert exposed not in attributes, exposed
