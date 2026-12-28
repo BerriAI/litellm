@@ -6394,6 +6394,32 @@ def test_azure_ai_search_index_definition_put_names_the_mapped_index(
         assert json.loads(sent.content) == {"name": upstream_name, "fields": fields}
 
 
+@pytest.mark.parametrize(
+    "sent_name, upstream_name",
+    [("virtual-idx", "real-idx"), ("some-other-idx", "some-other-idx")],
+)
+def test_azure_ai_search_index_definition_put_in_a_custom_body_names_the_mapped_index(
+    azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient], sent_name: str, upstream_name: str
+) -> None:
+    client: Final = azure_ai_search_virtual_index_client(
+        UserAPIKeyAuth(api_key="sk-admin", user_role=LitellmUserRoles.PROXY_ADMIN)
+    )
+    fields: Final = [{"name": "id", "type": "Edm.String", "key": True}]
+    with respx.mock(assert_all_called=True) as upstream:
+        azure: Final = upstream.route(host="svc.search.windows.net").mock(
+            return_value=httpx.Response(201, json={"name": upstream_name})
+        )
+        response: Final = client.put(
+            "/azure_ai/indexes/virtual-idx?api-version=2024-07-01",
+            json={"custom_body": {"name": sent_name, "fields": fields}},
+        )
+
+        assert response.status_code == 201, response.text
+        sent: Final = azure.calls.last.request
+        assert (sent.method, sent.url.path) == ("PUT", "/indexes/real-idx")
+        assert json.loads(sent.content) == {"name": upstream_name, "fields": fields}
+
+
 def test_azure_ai_search_index_delete_on_the_virtual_index_deletes_the_mapped_index(
     azure_ai_search_virtual_index_client: Callable[[UserAPIKeyAuth], TestClient],
 ) -> None:

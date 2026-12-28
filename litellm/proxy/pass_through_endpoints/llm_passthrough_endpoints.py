@@ -2801,10 +2801,19 @@ async def name_azure_ai_search_index_definition(
 ) -> None:
     if endpoint.strip("/") != f"indexes/{virtual_index}":
         return
-    index_definition: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(await read_request_body(request))
-    if index_definition.get("name") != virtual_index:
+    body: Final = _AZURE_AI_SEARCH_INDEX_DEFINITION.validate_python(await read_request_body(request))
+    custom_body: Final = body.get("custom_body")
+    if isinstance(custom_body, Mapping):
+        if custom_body.get("name") == virtual_index:
+            setattr(
+                request.state,
+                LITELLM_PASS_THROUGH_CUSTOM_BODY_STATE_KEY,
+                {**custom_body, "name": vector_store_index},
+            )
         return
-    safe_set_request_parsed_body(request, {**index_definition, "name": vector_store_index})
+    if body.get("name") != virtual_index:
+        return
+    safe_set_request_parsed_body(request, {**body, "name": vector_store_index})
 
 
 async def _relay_upstream_bytes(upstream: AsyncGenerator[bytes, bytes]) -> AsyncGenerator[bytes, None]:
