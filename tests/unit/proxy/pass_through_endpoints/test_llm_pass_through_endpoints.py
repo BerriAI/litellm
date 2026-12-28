@@ -9730,6 +9730,39 @@ async def test_bedrock_native_count_tokens_skips_a_paused_bedrock_deployment_whe
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "request_body",
+    (
+        {"input": _AWS_SDK_CONVERSE_INPUT},
+        {"model": _BEDROCK_COUNT_ALIAS, "messages": [{"role": "user", "content": "hi"}]},
+    ),
+    ids=("aws-sdk-body", "anthropic-body"),
+)
+async def test_bedrock_native_count_tokens_refuses_a_group_whose_only_bedrock_deployment_is_paused(
+    monkeypatch: pytest.MonkeyPatch,
+    httpx_transport: None,
+    respx_mock: respx.MockRouter,
+    request_body: dict[str, object],
+) -> None:
+    with pytest.raises(HTTPException) as exc_info:
+        await _bedrock_native_count(
+            monkeypatch,
+            respx_mock,
+            httpx.Response(200, json={"inputTokens": 12}),
+            Response(),
+            request_body=request_body,
+            model_list=(
+                _bedrock_count_deployment(
+                    _BEDROCK_COUNT_ALIAS, _BEDROCK_COUNT_MODEL, {"id": "paused-bedrock-deployment", "blocked": True}
+                ),
+            ),
+        )
+
+    assert exc_info.value.status_code == 400
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.asyncio
 async def test_bedrock_native_count_tokens_keeps_the_deployment_order_when_the_router_serves_elsewhere(
     monkeypatch: pytest.MonkeyPatch,
     httpx_transport: None,

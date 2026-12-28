@@ -17195,7 +17195,7 @@ class CountRoute:
         self, keep: Callable[[Mapping[str, object]], bool]
     ) -> Mapping[str, object] | None:
         usable: Final = self.usable_deployment()
-        if usable is not None and keep(usable):
+        if usable is not None and keep(usable) and not _is_paused_deployment(usable):
             return usable
         allowed: Final = tuple(
             deployment
