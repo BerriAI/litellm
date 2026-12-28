@@ -259,6 +259,47 @@ async def test_compaction_accepts_assistant_history_sent_as_content_parts(
     assert "MAPLE-47" in str(response)
 
 
+async def test_fitting_responses_history_with_assistant_content_parts_is_answered_without_compaction(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    compactor, answer = wire
+    response: Final = await invoke(
+        make_router(window=32000, settings={"enable_context_window_escalation": True}),
+        "responses",
+        {"input": [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer with the project code"}]},
+            {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed", "content": [
+                {"type": "output_text", "text": "MAPLE-47"},
+            ]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Answer again"}]},
+        ]},
+    )
+    assert (compactor.call_count, answer.call_count) == (0, 1)
+    assert "MAPLE-47" in str(response)
+
+
+async def test_responses_compaction_keeps_cache_markers_out_of_the_compactor_request(
+    wire: tuple[respx.Route, respx.Route],
+) -> None:
+    payload: Final = history("responses")
+    marked: Final = {"type": "message", "role": "user", "content": [
+        {"type": "input_text", "text": "Project code MAPLE-47. Background detail. " * 30, "cache_control": {"type": "ephemeral"}}
+        for _ in range(5)
+    ]}
+    sent: Final = {**payload, "input": [
+        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code") else item
+        for item in payload["input"]
+    ]}
+    assert marked in sent["input"]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), "responses", sent)
+    assert compactor.call_count == answer.call_count == 1
+    summarized: Final = compactor.calls[0].request.content.decode()
+    assert "Background detail" in summarized
+    assert "cache_control" not in summarized
+    assert "MAPLE-47" in str(response)
+
+
 async def _compaction_child(
     surface: Surface, parent_metadata: Mapping[str, object]
 ) -> tuple[native.CompactionProtocol, Mapping[str, object]]:

@@ -310,13 +310,25 @@ async def _compactor_model(
     )
 
 
+def _without_cache_markers(items: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    return [
+        {
+            **item,
+            "content": [{key: value for key, value in part.items() if key != "cache_control"} for part in parts],
+        }
+        if (parts := _blocks(item))
+        else item
+        for item in items
+    ]
+
+
 def _native_prefix(payload: Mapping[str, object], surface: Surface) -> Mapping[str, object]:
     if surface != "responses":
         return payload
     from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
 
     messages: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_input_to_messages(
-        input=_ITEMS.validate_python(payload["input"]),  # pyright: ignore[reportArgumentType]  # validating as ResponseInputParam leaves one-shot iterators in content
+        input=_without_cache_markers(_ITEMS.validate_python(payload["input"])),  # pyright: ignore[reportArgumentType]  # validating as ResponseInputParam leaves one-shot iterators in content
         responses_api_request=_DICT.validate_python(payload),
     )
     tools, _ = LiteLLMCompletionResponsesConfig.transform_responses_api_tools_to_chat_completion_tools(
