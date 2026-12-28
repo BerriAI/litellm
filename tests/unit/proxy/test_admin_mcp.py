@@ -830,8 +830,10 @@ def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch:
         return {"model": model, "type": fallback_type}
 
     @management_app.post("/fallback", openapi_extra=route_category(RouteCategory.MANAGEMENT))
-    async def create_fallback(payload: dict[str, str]) -> dict[str, str]:
-        return payload
+    async def create_fallback(payload: KeyRequest, request: Request) -> dict[str, str]:
+        assert _native_credential(request) == "admin-a"
+        assert request.headers["litellm-changed-by"] == "admin-a"
+        return {"model": payload.key_alias, "api_key": "private"}
 
     with TestClient(management_app, base_url="http://localhost:4000") as client:
         def invoke(name: str, arguments: dict[str, object]) -> dict[str, object]:
@@ -844,7 +846,7 @@ def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch:
             assert not result["isError"], result
             return json.loads(result["content"][0]["text"])
 
-        assert invoke("create_fallback", {"body": {"model": "primary"}}) == {"model": "primary"}
-        assert invoke("get_fallback", {"path": {"model": "provider/model"}, "query": {"fallback_type": "general"}}) == {
+        assert invoke("create_fallback", {"key_alias": "primary"}) == {"model": "primary", "api_key": "[redacted]"}
+        assert invoke("get_fallback", {"model": "provider/model", "fallback_type": "general"}) == {
             "model": "provider/model", "type": "general",
         }

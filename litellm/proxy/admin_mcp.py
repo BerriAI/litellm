@@ -175,7 +175,7 @@ def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Ope
 
     def tool_name(method: str, path: str, route: APIRoute) -> str:
         stem: Final = re.sub(r"[^a-z0-9]+", "_", (method + path).lower()).strip("_")
-        return route.name if path.startswith(("/fallback", "/router/")) or len(stem) > 64 else stem
+        return route.name if path.startswith(("/fallback", "/router/")) or len(stem) > 56 else stem
 
     def extra() -> Iterator["Operation"]:
         for (method, path), route in routes.items():
@@ -387,95 +387,112 @@ class _CallerContext:
             self.caller.reset(token)
 
 
-def _management_gateway(app: FastAPI, allowed: frozenset[str]) -> type["Gateway"]:
+def _management_gateway(app: FastAPI, allowed: frozenset[str], transport: ASGIApp) -> type["Gateway"]:
+    import httpx2
+    from fastmcp import FastMCP
+    from fastmcp.server.providers.openapi import MCPType, RouteMap
     from litellm_admin_mcp.catalog import BY_NAME  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-        RESPONSE_SCHEMA,
+    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
         AdminError,
         Gateway,
-        catalog_tool,  # pyright: ignore[reportUnknownVariableType]  # connector leaves its schema dictionary untyped
+        catalog_tool,  # pyright: ignore[reportUnknownVariableType]  # connector accepts arbitrary JSON schemas
         safe_result,
     )
-    from litellm_admin_mcp.schema import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-        SchemaError,
-        tool_schema,  # pyright: ignore[reportUnknownVariableType]  # connector leaves OpenAPI dictionaries untyped
-    )
-    from litellm_admin_mcp.skills import FORM_TOOLS  # pyright: ignore[reportMissingTypeStubs]  # optional connector
 
     class ManagementGateway(Gateway):
-        _schema: object = None
+        _legacy: Mapping[str, "Tool"] | None = None
 
         async def _load_tools(
             self, credential: str
-        ) -> dict[str, "Tool"]:  # mutable-ok: the connector override must return its dictionary of MCP tools
+        ) -> dict[str, "Tool"]:  # mutable-ok: matches the connector's tool cache
+            legacy: Final = await super()._load_tools(credential)
             async with self._schema_lock:
-                spec: Final = app.openapi()
-                if self._tools is not None and self._schema is spec:
-                    return self._tools
-                paths: Final = TypeAdapter(Mapping[str, dict[str, dict[str, object]]]).validate_python(spec["paths"])
-                self.operations = _operations(dict(_admin_routes(app)))
+                if self._legacy is not legacy:
+                    operations: Final = _operations(dict(_admin_routes(app)))
+                    selected: Final = {
+                        item.operation_id: item
+                        for item in operations.values()
+                        if item.name not in BY_NAME and self._enabled(item) and (not allowed or item.name in allowed)
+                    }
+                    names: Final = {key: item.name for key, item in selected.items()}
+                    # from_openapi accepts the authenticated ASGI client that from_fastapi would replace.
+                    provider: Final = FastMCP.from_openapi(
+                        app.openapi(),
+                        client=self.api,
+                        mcp_names=names,
+                        forward_client_headers=False,
+                        route_maps=[RouteMap(mcp_type=MCPType.EXCLUDE)],
+                        route_map_fn=lambda route, _: (
+                            MCPType.TOOL
+                            if route.operation_id
+                            and (item := selected.get(route.operation_id))
+                            and (item.method, item.path) == (route.method, route.path)
+                            else MCPType.EXCLUDE
+                        ),
+                        allow_path_slashes=True,
+                        validate_output=False,
+                    )
+                    self.generated = {
+                        tool.name: tool
+                        for tool in await provider.list_tools()
+                        if tool.name in operations and tool.name not in BY_NAME
+                    }
+                    self.combined = {
+                        **{key: tool for key, tool in legacy.items() if not allowed or key in allowed},
+                        **{key: catalog_tool(operations[key], tool.parameters) for key, tool in self.generated.items()},
+                    }
+                    self._legacy = legacy
+                return self.combined
 
-                def build(item: "Operation") -> "Tool | None":
-                    if (allowed and item.name not in allowed) or not self._enabled(item):
-                        return None
-                    path: Final = paths.get(item.path, {})
-                    entry: Final = path.get(item.method.lower())
-                    if not entry or entry.get("operationId") != item.operation_id:
-                        return None
-                    try:
-                        schema: Final = _SETTINGS.validate_python(
-                            tool_schema(spec, path, entry, skill_form=item.name in FORM_TOOLS)
-                        )
-                    except SchemaError:
-                        return None
-                    properties: Final = _SETTINGS.validate_python(schema["properties"])
-                    return catalog_tool(item, {**schema, "properties": {**properties, "response": RESPONSE_SCHEMA}})
+        async def __aenter__(self) -> "ManagementGateway":
+            self.invocation = ContextVar[tuple[str, str, str]]("management_call")
+            self.resource = ContextVar[str]("management_resource")
 
-                self._tools = {
-                    item.name: tool for item in self.operations.values() if (tool := build(item)) is not None
-                }
-                self._schema = spec
-                return self._tools
+            async def authorized(scope: Scope, receive: Receive, send: Send) -> None:
+                name, credential, principal = self.invocation.get()
+                path: Final = quote(Request(scope).url.path, safe="/")
+                auth: Final = await self._verify(credential, principal, tool=name, path=path)
+                self.resource.set(path)
+                headers: Final = Headers(scope=scope)
+                forwarded: Final = [
+                    (key, val) for key, val in headers.raw if key in (b"content-type", b"content-length")
+                ]
+                audit: Final = [(b"litellm-changed-by", auth.changed_by.encode())] if auth.changed_by else []
+                identity: Final = [(b"authorization", f"Bearer {credential}".encode("ascii"))]
+                await transport({**scope, "headers": forwarded + identity + audit}, receive, send)
+
+            self.api = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=authorized), base_url="http://localhost")
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            await self.api.aclose()
+            await super().__aexit__(*args)  # pyright: ignore[reportUnknownMemberType]  # untyped connector lifespan
 
         async def _execute(
             self, name: str, arguments: Mapping[str, JsonValue], credential: str, principal: str, view: str
         ) -> object:
             if name in BY_NAME:
                 return await super()._execute(name, arguments, credential, principal, view)  # pyright: ignore[reportUnknownMemberType]  # untyped connector dispatch
-            item: Final = self.operations[name]
-
-            def segment(match: re.Match[str]) -> str:
-                raw: Final = str(_SETTINGS.validate_python(arguments.get("path", {}))[match[1]])
-                parts: Final = raw.split("/") if item.path == "/fallback/{model}" else [raw]
-                if any(part in {"", ".", ".."} or re.search(r"[/\\%\x00-\x1f]", part) for part in parts):
-                    raise AdminError("Invalid resource identifier.")
-                return "/".join(quote(part, safe="") for part in parts)
-
-            path: Final = re.sub(r"\{(\w+)\}", segment, item.path)
-            auth: Final = await self._verify(credential, principal, tool=name, path=path)
-            headers: Final = {"litellm-changed-by": auth.changed_by} if auth.changed_by else {}
-            result: Final = _JSON.validate_python(
-                await self._request(  # pyright: ignore[reportUnknownMemberType]  # connector forwards HTTP keyword arguments
-                    item.method,
-                    path,
-                    credential,
-                    tool=name,
-                    headers=headers,
-                    params=arguments.get("query"),
-                    json=arguments.get("body"),
+            token: Final = self.invocation.set((name, credential, principal))
+            try:
+                result: Final = await self.generated[name].run(dict(arguments))
+                path: Final = self.resource.get()
+                auth: Final = await self._verify(credential, principal, tool=name, path=path)
+                content: Final = (
+                    result.structured_content
+                    if result.structured_content is not None
+                    else [block.model_dump(mode="json") for block in result.content]
                 )
-            )
-            checked: Final = await self._verify(credential, principal, tool=name, path=path)
-            return _JSON.validate_python(
-                self._view(
-                    name,
-                    safe_result(result, credential, mcp=True),
-                    credential,
-                    principal,
-                    view if checked.allow_snapshots else "full",
-                    path=path,
+                value: Final = _JSON.validate_python(safe_result(content, credential, mcp=True))
+                return _JSON.validate_python(
+                    self._view(name, value, credential, principal, view if auth.allow_snapshots else "full", path=path)
                 )
-            )
+            except AdminError:
+                raise
+            except Exception as exc:  # noqa: BLE001  # FastMCP errors can include upstream credentials and response bodies
+                raise AdminError("Management call failed. Check gateway state before retrying a write.", 502) from exc
+            finally:
+                self.invocation.reset(token)
 
     return ManagementGateway
 
@@ -587,7 +604,7 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 return replace(authorization, allow_snapshots=False)
             return authorization
 
-        gateway: Final = _management_gateway(app, allowed)(config, client, authorizer=hosted_authorizer)
+        gateway: Final = _management_gateway(app, allowed, management_api)(config, client, authorizer=hosted_authorizer)
         admin_app: Final = create_http_app(gateway)
         route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
         async with admin_app.router.lifespan_context(admin_app):
