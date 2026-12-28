@@ -25354,8 +25354,6 @@ app.add_middleware(
     get_settings=lambda: get_admission_control_settings(general_settings),
     state=admission_control_state,
 )
-app.add_middleware(AccessLogMiddleware)
-app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
 
 
 def _invalid_host_response(scope: Scope) -> ASGIApp:
@@ -25383,6 +25381,9 @@ def _invalid_host_response(scope: Scope) -> ASGIApp:
 
 
 app.add_middleware(MalformedHostHeaderMiddleware, invalid_host_response=_invalid_host_response)
+app.add_middleware(AccessLogMiddleware)
+app.add_middleware(LiteLLMResponseHeadersMiddleware, include_litellm_headers=_include_litellm_headers)
+
 
 # Added last on purpose - last-added is outermost, and the client-visible URL
 # prefix must be resolved into scope["root_path"] before any inner middleware

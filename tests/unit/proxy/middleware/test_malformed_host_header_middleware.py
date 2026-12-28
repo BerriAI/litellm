@@ -1,3 +1,4 @@
+import logging
 from typing import Final
 from urllib.parse import urlsplit
 
@@ -90,6 +91,26 @@ def test_otlp_upload_with_a_host_header_starlette_cannot_parse_gets_a_400_in_the
     assert (response.status_code, response.headers["content-type"].split(";")[0]) == (400, content_type)
     assert "Invalid host header" not in response.text
     assert response.headers["x-content-type-options"] == "nosniff"
+
+
+@needs_an_unparseable_bracketed_host
+def test_a_request_with_a_host_header_starlette_cannot_parse_still_gets_its_access_log_record(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from litellm._logging import verbose_access_logger
+    from litellm.proxy.proxy_server import app
+
+    verbose_access_logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level(logging.INFO, logger=verbose_access_logger.name):
+            response: Final = TestClient(app, raise_server_exceptions=False).post(
+                "/chat/completions", headers={"host": "[1:2]"}
+            )
+    finally:
+        verbose_access_logger.removeHandler(caplog.handler)
+
+    assert response.status_code == 400
+    assert any('"POST /chat/completions" 400 ' in record.getMessage() for record in caplog.records), caplog.text
 
 
 @pytest.mark.parametrize("host", VALID_HOSTS)
