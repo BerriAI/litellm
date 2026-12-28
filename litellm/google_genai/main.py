@@ -214,11 +214,16 @@ class GenerateContentHelper:
             if custom_handler is None
             else None
         )
+        routed_request: Final[Mapping[str, object]] = {
+            **_STR_KEYED_MAPPING.validate_python(kwargs),
+            "extra_body": extra_body,
+            "tools": _request_json(tools),  # pyright: ignore[reportUnknownArgumentType]  # ToolConfigDict is Any without google-genai installed
+        }
         generate_content_provider_config: Final = (
             None
             if native_provider_config is None
             or native_provider_config.answers_through_chat_completion(
-                {**_STR_KEYED_MAPPING.validate_python(kwargs), "extra_body": extra_body},
+                routed_request,
                 _STR_KEYED_MAPPING.validate_python(request_config or {}),
             )
             else native_provider_config
@@ -820,6 +825,7 @@ def generate_content(
                 litellm_params=setup_result.litellm_params,
                 extra_headers=extra_headers,
                 custom_logging_obj=setup_result.litellm_logging_obj if custom_handler is not None else None,
+                timeout=timeout,
                 **kwargs,
             )
             if custom_handler is not None:
@@ -946,6 +952,7 @@ async def agenerate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 
@@ -1060,6 +1067,7 @@ def generate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 

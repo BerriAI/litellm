@@ -1791,6 +1791,7 @@ async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_re
         {"config": {"seed": 7}},
         {"config": {"topK": 5}},
         {"labels": {"team": "search"}},
+        {"tools": [{"googleSearch": {}}]},
         {"extra_body": {"cachedContent": "cachedContents/abc"}},
     ],
 )
@@ -1910,6 +1911,22 @@ async def test_opencode_go_generate_content_repeat_with_settings_the_chat_path_k
     assert route.call_count == 1
     sent: Final = json.loads(route.calls.last.request.content)["generationConfig"]
     assert sent == {"max_output_tokens": 64, "stop_sequences": ["END"], "temperature": 0.2, "top_p": 0.9}, sent
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_served_through_the_cache_path_keeps_the_callers_timeout(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+            api_key="console-key",
+            timeout=7.5,
+        )
+    assert route.calls.last.request.extensions["timeout"]["read"] == 7.5
 
 
 @pytest.mark.asyncio

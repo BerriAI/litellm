@@ -118,6 +118,8 @@ class GenerateContentToCompletionHandler:
             completion_kwargs.update(
                 {key: extra_kwargs[key] for key in _RESPONSE_CACHE_CONTROLS if key in extra_kwargs}
             )
+            if extra_kwargs.get("timeout") is not None:
+                completion_kwargs.update({"timeout": extra_kwargs["timeout"]})
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj
