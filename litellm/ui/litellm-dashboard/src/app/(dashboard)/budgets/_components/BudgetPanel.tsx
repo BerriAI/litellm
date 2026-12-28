@@ -4,7 +4,7 @@
  */
 
 import { PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
-import { Plus, Wallet } from "lucide-react";
+import { Plus, UserPlus, Wallet } from "lucide-react";
 import React, { useCallback, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Prism as SyntaxHighlighter } from "react-syntax-highlighter";
@@ -17,6 +17,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import DeleteResourceModal from "@/components/common_components/DeleteResourceModal";
 import { toast } from "@/lib/toast";
 import { useBudgetList, useDeleteBudget, budgetItem } from "@/app/(dashboard)/hooks/budgets/useBudgets";
+import AssignBudgetModal from "./AssignBudgetModal";
 import BudgetModal from "./BudgetModal";
 import BudgetTable from "./BudgetTable";
 import EditBudgetModal from "./EditBudgetModal";
@@ -37,6 +38,8 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
   const { t } = useTranslation();
   const syntaxTheme = useSyntaxTheme(prism);
   const [isCreateModelVisible, setIsCreateModelVisible] = useState(false);
+  const [isAssignModalVisible, setIsAssignModalVisible] = useState(false);
+  const [assignTargetBudget, setAssignTargetBudget] = useState<budgetItem | null>(null);
   const [isEditModalVisible, setIsEditModalVisible] = useState(false);
   const [selectedBudget, setSelectedBudget] = useState<budgetItem | null>(null);
   const [isDeleteModalVisible, setIsDeleteModalVisible] = useState(false);
@@ -47,6 +50,17 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
 
   const budgetList = useBudgetList();
   const deleteBudget = useDeleteBudget();
+
+  const handleAssignClick = useCallback(
+    (budget: budgetItem | null) => {
+      if (accessToken == null) {
+        return;
+      }
+      setAssignTargetBudget(budget);
+      setIsAssignModalVisible(true);
+    },
+    [accessToken],
+  );
 
   // Stable identities keep the memoized column defs stable; new ones remount every header and cell.
   const handleEditCall = useCallback(
@@ -97,10 +111,16 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
           <PageTabsBar
             actions={
               canModify && (
-                <Button onClick={() => setIsCreateModelVisible(true)}>
-                  <Plus className="size-4" />
-                  {t("budgets.panel.createButton")}
-                </Button>
+                <div className="flex items-center gap-2">
+                  <Button variant="outline" onClick={() => handleAssignClick(null)}>
+                    <UserPlus className="size-4" />
+                    {t("budgets.panel.assignButton")}
+                  </Button>
+                  <Button onClick={() => setIsCreateModelVisible(true)}>
+                    <Plus className="size-4" />
+                    {t("budgets.panel.createButton")}
+                  </Button>
+                </div>
               )
             }
           >
@@ -112,6 +132,12 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
       <TabsContent value="budgets" className="flex min-h-0 flex-1 flex-col" keepMounted>
         <div className="flex min-h-0 flex-1 flex-col">
           <BudgetModal isModalVisible={isCreateModelVisible} setIsModalVisible={setIsCreateModelVisible} />
+          <AssignBudgetModal
+            isModalVisible={isAssignModalVisible}
+            setIsModalVisible={setIsAssignModalVisible}
+            accessToken={accessToken}
+            initialBudget={assignTargetBudget}
+          />
           {selectedBudget && (
             <EditBudgetModal
               isModalVisible={isEditModalVisible}
@@ -122,6 +148,7 @@ const BudgetPanel: React.FC<BudgetSettingsPageProps> = ({ accessToken }) => {
           <BudgetTable
             list={budgetList}
             canModify={canModify}
+            onAssignClick={handleAssignClick}
             onEditClick={handleEditCall}
             onDeleteClick={handleDeleteClick}
           />

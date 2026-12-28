@@ -41,6 +41,7 @@ from litellm.proxy.auth.customer_hierarchy_auth import (
     forget_customer_organization_aliases,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.common_utils.ai_tool_identity import ai_tool_budget_tags, ai_tool_id
 from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.timezone_utils import (
     get_budget_reset_settings,
@@ -63,12 +64,12 @@ from litellm.proxy.management_helpers.customer_hierarchy import (
     budget_row_values,
     delete_unattached_customer_budget,
 )
-from litellm.proxy.management_helpers.utils import validate_budget_windows_update
+from litellm.proxy.management_helpers.utils import validate_budget_windows_update, validate_scalar_budget_attachment
 from litellm.proxy.utils import PrismaClient, jsonify_object
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories.budget_limits_repository import BudgetLimitsTransaction, lock_budget_limits
 from litellm.repositories.budget_repository import BudgetRepository
-from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
+from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE, find_many_in
 from litellm.repositories.prisma_protocols import TableActions, TransactionDatabase
 from litellm.repositories.table_repositories import (
     CustomerMemberRepository,
@@ -107,6 +108,40 @@ def _with_json_nulls(data: Mapping[str, object]) -> Mapping[str, object]:
 class _BudgetUpdateTx(BudgetLimitsTransaction, Protocol):
     @property
     def litellm_budgettable(self) -> TableActions["prisma_models.LiteLLM_BudgetTable"]: ...
+
+
+class _BudgetAssignTx(Protocol):
+    @property
+    def litellm_endusertable(self) -> TableActions["prisma_models.LiteLLM_EndUserTable"]: ...
+
+    @property
+    def litellm_tagtable(self) -> TableActions["prisma_models.LiteLLM_TagTable"]: ...
+
+
+class BudgetUserAgentAssignment(BaseModel, frozen=True):
+    user_agent: str
+    team_id: str
+    user_id: str | None = None
+
+
+class BudgetAssignRequest(BaseModel, frozen=True):
+    budget_id: str
+    end_user_ids: tuple[str, ...] = ()
+    user_agent_assignments: tuple[BudgetUserAgentAssignment, ...] = ()
+
+
+class AssignedUserAgentBudget(BaseModel, frozen=True):
+    user_agent: str
+    tool_id: str
+    team_id: str
+    user_id: str | None = None
+    tag_name: str
+
+
+class BudgetAssignResponse(BaseModel, frozen=True):
+    budget_id: str
+    assigned_end_user_ids: tuple[str, ...]
+    assigned_user_agents: tuple[AssignedUserAgentBudget, ...]
 
 
 def _stored_budget_limit(window: Mapping[str, object]) -> BudgetLimit | None:
@@ -666,3 +701,152 @@ async def delete_budget(
     )
 
     return _budget_response(response)
+
+
+def _normalize_end_user_ids(raw_ids: Sequence[str]) -> tuple[str, ...]:
+    stripped: Final = tuple(raw.strip() for raw in raw_ids)
+    if any(not user_id for user_id in stripped):
+        raise HTTPException(status_code=400, detail={"error": "End-user ID cannot be blank."})
+    return tuple(dict.fromkeys(stripped))
+
+
+def _resolve_single_user_agent(item: BudgetUserAgentAssignment) -> AssignedUserAgentBudget:
+    user_agent: Final = item.user_agent.strip()
+    team_id: Final = item.team_id.strip()
+    user_id: Final = item.user_id.strip() if item.user_id is not None and item.user_id.strip() else None
+    if not user_agent:
+        raise HTTPException(status_code=400, detail={"error": "User-agent cannot be blank."})
+    if not team_id:
+        raise HTTPException(status_code=400, detail={"error": "team_id is required for user-agent budgets."})
+    tool_id: Final = ai_tool_id(user_agent)
+    if tool_id is None:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": f"Could not derive a user-agent identifier from '{user_agent}'."},
+        )
+    tag_name: Final = ai_tool_budget_tags(user_agent, team_id, user_id)[-1]
+    return AssignedUserAgentBudget(
+        user_agent=user_agent,
+        tool_id=tool_id,
+        team_id=team_id,
+        user_id=user_id,
+        tag_name=tag_name,
+    )
+
+
+def _resolve_user_agent_assignments(
+    raw_assignments: Sequence[BudgetUserAgentAssignment],
+) -> tuple[AssignedUserAgentBudget, ...]:
+    deduped: Final[Mapping[str, AssignedUserAgentBudget]] = {
+        resolved.tag_name: resolved for resolved in (_resolve_single_user_agent(item) for item in raw_assignments)
+    }
+    return tuple(deduped.values())
+
+
+@router.post(
+    "/budget/assign",
+    tags=["budget management"],
+    dependencies=[Depends(user_api_key_auth)],
+    response_model=BudgetAssignResponse,
+    operation_id="assign_budget_budget_assign_post",
+)
+async def assign_budget(
+    data: BudgetAssignRequest,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> BudgetAssignResponse:
+    """Assign an existing budget to one or more end-users and/or team-scoped user-agents."""
+    from litellm.proxy.proxy_server import litellm_proxy_admin_name, prisma_client, user_api_key_cache
+
+    if prisma_client is None:
+        raise HTTPException(
+            status_code=500,
+            detail={"error": CommonProxyErrors.db_not_connected_error.value},
+        )
+
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        raise HTTPException(
+            status_code=403,
+            detail={"error": f"{CommonProxyErrors.not_allowed_access.value}, your role={user_api_key_dict.user_role}"},
+        )
+
+    budget_id: Final = data.budget_id.strip()
+    if not budget_id:
+        raise HTTPException(status_code=400, detail={"error": "budget_id is required."})
+
+    end_user_ids: Final = _normalize_end_user_ids(data.end_user_ids)
+    resolved_user_agents: Final = _resolve_user_agent_assignments(data.user_agent_assignments)
+    if not end_user_ids and not resolved_user_agents:
+        raise HTTPException(
+            status_code=400,
+            detail={"error": "Provide at least one end-user or user-agent assignment."},
+        )
+
+    budget_row: Final = await validate_scalar_budget_attachment(prisma_client, budget_id)
+    if budget_row is None:
+        raise HTTPException(status_code=404, detail={"error": f"Budget '{budget_id}' not found."})
+
+    if resolved_user_agents:
+        unique_team_ids: Final = tuple(dict.fromkeys(item.team_id for item in resolved_user_agents))
+        team_rows: Final = await find_many_in(prisma_client.db.litellm_teamtable, "team_id", unique_team_ids)
+        found_team_ids: Final = frozenset(row.team_id for row in team_rows)
+        missing_team_ids: Final = tuple(tid for tid in unique_team_ids if tid not in found_team_ids)
+        if missing_team_ids:
+            raise HTTPException(
+                status_code=404,
+                detail={"error": f"Team(s) not found: {', '.join(missing_team_ids)}"},
+            )
+
+    actor: Final = user_api_key_dict.user_id or litellm_proxy_admin_name
+    async with prisma_client.tx() as tx_ctx:
+        tx: Final = cast("_BudgetAssignTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
+        for end_user_id in end_user_ids:
+            await tx.litellm_endusertable.upsert(
+                where={"user_id": end_user_id},
+                data={
+                    "create": {"user_id": end_user_id, "budget_id": budget_id},
+                    "update": {"budget_id": budget_id},
+                },
+            )
+        for item in resolved_user_agents:
+            description = (
+                f"User-agent budget for {item.tool_id} (team {item.team_id}, user {item.user_id})"
+                if item.user_id is not None
+                else f"User-agent budget for {item.tool_id} (team {item.team_id})"
+            )
+            await tx.litellm_tagtable.upsert(
+                where={"tag_name": item.tag_name},
+                data={
+                    "create": {
+                        "tag_name": item.tag_name,
+                        "description": description,
+                        "models": [],
+                        "model_info": "{}",
+                        "spend": 0.0,
+                        "budget_id": budget_id,
+                        "created_by": actor,
+                    },
+                    "update": {"budget_id": budget_id},
+                },
+            )
+
+    end_user_cache_keys: Final = (
+        (
+            *(AuthObject.end_user(eid).key for eid in end_user_ids),
+            *(AuthObject.end_user_validation(eid).key for eid in end_user_ids),
+            AuthObject.end_user_restricted_registry().key,
+        )
+        if end_user_ids
+        else ()
+    )
+    tag_cache_keys: Final = (
+        (*(AuthObject.tag(item.tag_name).key for item in resolved_user_agents), AuthObject.tag_registry().key)
+        if resolved_user_agents
+        else ()
+    )
+    await evict_and_broadcast((*end_user_cache_keys, *tag_cache_keys), user_api_key_cache)
+
+    return BudgetAssignResponse(
+        budget_id=budget_id,
+        assigned_end_user_ids=end_user_ids,
+        assigned_user_agents=resolved_user_agents,
+    )
