@@ -1,6 +1,8 @@
 """Tests for minting the ``lite login`` credential from a consented native-client grant."""
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+from typing import Final
 from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
@@ -21,6 +23,7 @@ from litellm.proxy.mcp_server.proxy_api_credentials import (
     lookup_consent_teams_from_database,
     mint_proxy_credential,
 )
+from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 _LOAD_USER = "litellm.proxy.mcp_server.proxy_api_credentials.load_active_user_by_id"
@@ -272,8 +275,21 @@ async def test_lookup_consent_teams_reports_unavailable_when_details_cannot_load
     assert await lookup_consent_teams("u1") == "unavailable"
 
 
-def _route_status(minted: MintedProxyCredential, route: str, method: str | None = None) -> int:
-    request = None if method is None else MagicMock(method=method)
+_CONFIGURED_PASS_THROUGH_HANDLER: Final = SimpleNamespace(**{LITELLM_PASS_THROUGH_ENDPOINT_MARKER: True})
+
+
+def _request(method: str | None, served_by_pass_through: bool) -> MagicMock | None:
+    if method is None:
+        return None
+    if served_by_pass_through:
+        return MagicMock(method=method, scope={"endpoint": _CONFIGURED_PASS_THROUGH_HANDLER})
+    return MagicMock(method=method)
+
+
+def _route_status(
+    minted: MintedProxyCredential, route: str, method: str | None = None, served_by_pass_through: bool = False
+) -> int:
+    request = _request(method, served_by_pass_through)
     try:
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=_decoded(minted), request=request)
     except HTTPException as refused:
@@ -404,7 +420,10 @@ async def test_an_llm_only_credential_keeps_the_llm_api_carve_outs_except_mcp_di
         "litellm.proxy.pass_through_endpoints.pass_through_endpoints.InitPassThroughEndpointHelpers.is_registered_pass_through_route",
         side_effect=lambda route: route.startswith("/my-llm-endpoint"),
     ):
-        assert _route_status(minted, "/my-llm-endpoint/v1/chat", "POST") == registered_pass_through
+        assert (
+            _route_status(minted, "/my-llm-endpoint/v1/chat", "POST", served_by_pass_through=True)
+            == registered_pass_through
+        )
     assert _route_status(minted, "/auto_router/session", "GET") == auto_router_session
     assert _route_status(minted, "/v1/mcp/server", "GET") == mcp_server_listing
     assert _route_status(minted, "/v1/agents", "GET") == agent_registry
