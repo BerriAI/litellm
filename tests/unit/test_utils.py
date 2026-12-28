@@ -17,7 +17,7 @@ import time
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
@@ -31,6 +31,7 @@ import pytest
 import respx
 from jsonschema import Draft7Validator, validate
 from openai import OpenAI
+from typing_extensions import override
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -8880,6 +8881,44 @@ async def test_oidc_google_api_key_fails_closed_when_the_metadata_server_fails_a
     assert reference in caplog.text
     assert sent_while_failing == 0
     assert sent_after_recovery == [f"Bearer {recovered_token}"]
+
+
+class _FinishesBeforeItIsAwaited(Executor):
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        finished: Final[Future[object]] = Future()
+        try:
+            finished.set_result(fn(*args, **kwargs))
+        except Exception as error:
+            finished.set_exception(error)
+        return finished
+
+
+@pytest.mark.asyncio
+async def test_oidc_google_api_key_recovers_on_the_next_call_when_the_failed_metadata_fetch_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FinishesBeforeItIsAwaited())
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    recovered_token: Final = _google_id_token(audience, _CLOCK_START)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[
+                httpx.Response(500, text="metadata server unavailable"),
+                httpx.Response(200, text=recovered_token),
+            ]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        await _ping_vllm_through("async", "vllm-sa")
+        sent_after_recovery: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, sent_after_recovery) == (2, [f"Bearer {recovered_token}"])
 
 
 @pytest.mark.asyncio
