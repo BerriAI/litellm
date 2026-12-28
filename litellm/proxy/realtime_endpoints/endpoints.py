@@ -3,7 +3,7 @@
 import json
 import re
 import time
-from collections.abc import Callable, Coroutine, Generator, Mapping
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1099,6 +1099,13 @@ def _may_attach_realtime_calls(caller: UserAPIKeyAuth) -> bool:
     )
 
 
+_ONE_REQUEST_HEADERS: Final = frozenset({b"x-litellm-call-id"})
+
+
+def _metering_headers(raw: Sequence[tuple[bytes, bytes]]) -> RawHeaders:
+    return tuple((name, value) for name, value in raw if name.lower() not in _ONE_REQUEST_HEADERS)
+
+
 def _attach_refusal(status_code: int, message: str, param: str | None = None) -> ProxyException:
     return ProxyException(
         message=message, type=openai_error_type_for_status(status_code), param=param, code=status_code
@@ -1262,7 +1269,7 @@ async def attach_realtime_call(
         is_translation=endpoints is not None and _TRANSLATIONS_ENDPOINT in endpoints,
         fall_back_here=False,
         sidebands=sidebands,
-        headers=tuple(request.headers.raw),
+        headers=_metering_headers(request.headers.raw),
         backend_model=backend.model,
     )
     return _attached(started, call_id, attach.model)

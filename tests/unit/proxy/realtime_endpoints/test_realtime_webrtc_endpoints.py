@@ -3444,6 +3444,21 @@ async def test_an_attached_calls_metering_sees_the_attach_requests_end_user_and_
     ]
 
 
+async def test_an_attached_calls_sessions_never_reuse_the_call_id_the_attach_request_sent(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async with _running_calls() as calls:
+        response: Final = await _attach(
+            monkeypatch,
+            attach_proxy,
+            _worker(calls),
+            headers={"x-litellm-call-id": "client-chosen-id", "x-litellm-tags": "support"},
+        )
+
+    assert response.status_code == 200, response.text
+    assert [(seen.get("x-litellm-call-id"), seen.get("x-litellm-tags")) for seen in calls.headers] == [(None, "support")]
+
+
 async def test_an_attach_is_refused_when_the_workers_shared_store_does_not_answer_in_time(
     attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
