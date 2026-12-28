@@ -123,6 +123,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
     carries_aws_credential_or_region,
@@ -3140,6 +3141,7 @@ async def _recheck_request_body_after_key_lookup(
         served_fallback_models=served.fallback_models if served is not None else (),
         body_skips_batch=parsed_body_skips_comma_batch(request),
         url_model=dispatch.url_model if dispatch is not None else None,
+        admits_stored_credential_name=user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN,
     )
 
 
@@ -3188,6 +3190,10 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
+    is_proxy_admin: Final = user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN
+    stored_credential_name_rejection: Final = getattr(request.state, "stored_credential_name_rejection", None)
+    if not sub_call and isinstance(stored_credential_name_rejection, str) and not is_proxy_admin:
+        raise StoredCredentialNameRejected(stored_credential_name_rejection)
     if not sub_call:
         await _recheck_request_body_after_key_lookup(user_api_key_auth_obj, request, request_data, route)
 

@@ -1508,6 +1508,8 @@ def _request_for(method: str, path: str, body: bytes):
     "read_body, deployment_model, billed_input_tokens, deployment_fetches",
     [
         (b"", "openai/gpt-5.6", 1000, 0),
+        (b'{"litellm_credential_name": "team-b-key"}', "openai/gpt-5.6", 1000, 0),
+        (b'{"extra_body": {"litellm_credential_name": "team-b-key"}}', "openai/gpt-5.6", 1000, 0),
         (b'{"api_base": "https://caller.example/v1"}', "openai/gpt-5.6", 100, 1),
         (b'{"aws_region_name": "eu-west-1"}', "openai/gpt-5.6", 1000, 0),
         (b'{"aws_region_name": "eu-west-1"}', "bedrock/us.anthropic.claude-haiku-5-5", 100, 1),
