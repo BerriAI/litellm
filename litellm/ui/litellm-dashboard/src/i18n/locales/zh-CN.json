@@ -22474,7 +22474,6 @@
       "title": "角色",
       "actions": "打开 {{name}} 的操作菜单",
       "view": "查看",
-      "newer": "由更新版本的 LiteLLM 添加",
       "areas": {
         "servers": "MCP 服务器",
         "toolsets": "工具集",

@@ -40,7 +40,6 @@ from urllib.parse import urlparse
 
 from fastapi import (
     APIRouter,
-    Body,
     Depends,
     Form,
     Header,
@@ -1444,7 +1443,7 @@ if MCP_AVAILABLE:
         dependencies=[Depends(user_api_key_auth)],
         response_model=list[LiteLLM_MCPServerTable],
     )
-    @role_route(Permission.MCP_SERVER_READ)
+    @role_route(Permission.MCP_SERVER_READ, Permission.MCP_TOOLSET_WRITE)
     @catalog_operation(lambda: global_mcp_server_manager)
     async def fetch_all_mcp_servers(
         user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
@@ -1568,14 +1567,37 @@ if MCP_AVAILABLE:
             filtered: Final = connected_app_view is True or any(
                 isinstance(value, str) and value.strip() for value in (team_id, user_id)
             )
-            if filtered or not may(user_api_key_dict, Permission.MCP_SERVER_READ):
+            if filtered:
                 return todays
+            if not may(user_api_key_dict, Permission.MCP_SERVER_READ):
+                return await _marked_for_toolsets(todays, user_api_key_dict)
             every: Final = _redact_mcp_credentials_list(
                 await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
             )
-            return sorted(servers_shown(todays, every, held(user_api_key_dict)), key=_mcp_server_display_order)
+            shown: Final = sorted(servers_shown(todays, every, held(user_api_key_dict)), key=_mcp_server_display_order)
+            return await _marked_for_toolsets(shown, user_api_key_dict)
 
         return redacted_mcp_servers
+
+    async def _marked_for_toolsets(
+        servers: Sequence[LiteLLM_MCPServerTable], caller: UserAPIKeyAuth
+    ) -> Sequence[LiteLLM_MCPServerTable]:
+        """For a caller who changes toolsets through a role, each server says whether a save would accept its tools.
+        A read that fails leaves the list unmarked, and the save still refuses what the role may not add."""
+        from litellm.proxy.proxy_server import prisma_client
+
+        if caller.user_role == LitellmUserRoles.PROXY_ADMIN or not may(caller, Permission.MCP_TOOLSET_WRITE):
+            return servers
+        if prisma_client is None:
+            return servers
+        try:
+            open_ids: Final = frozenset(
+                await servers_open_to_roles(prisma_client, tuple(server.server_id for server in servers))
+            )
+        except Exception as exc:  # noqa: BLE001  # a role must not break the list the caller already had
+            verbose_proxy_logger.warning("Could not tell which servers a toolset takes (%s)", type(exc).__name__)
+            return servers
+        return [server.model_copy(update={"can_add_to_toolset": server.server_id in open_ids}) for server in servers]
 
     def _mcp_health_status_for_response(
         health_status: Literal["healthy", "reachable", "unhealthy", "unknown"] | None,
@@ -4123,35 +4145,6 @@ if MCP_AVAILABLE:
         if not granted:
             return []
         return await list_mcp_toolsets(prisma_client, toolset_ids=sorted(granted))
-
-    _MOST_SERVERS_ASKED_ABOUT: Final = 10_000
-
-    @role_route(Permission.MCP_TOOLSET_WRITE)
-    @management_endpoint_wrapper
-    async def fetch_toolset_addable_servers(
-        server_ids: Annotated[tuple[str, ...], Body(embed=True, max_length=_MOST_SERVERS_ASKED_ABOUT)],
-        user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
-    ) -> Mapping[str, Sequence[str]]:
-        """Which of the named servers a role may add a tool of. A toolset picker asks this about the servers it
-        lists, so it offers no tool that saving would refuse. A proxy admin may add any of them."""
-        prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
-        if not may(user_api_key_dict, Permission.MCP_TOOLSET_WRITE):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": "Only a role that changes MCP toolsets may ask which servers it can add."},
-            )
-        if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
-            return {"server_ids": server_ids}
-        return {"server_ids": await servers_open_to_roles(prisma_client, server_ids)}
-
-    router.add_api_route(
-        "/toolset/addable_servers",
-        fetch_toolset_addable_servers,
-        methods=["POST"],
-        description="Which of the named MCP servers a role may add a tool of to a toolset",
-        dependencies=[Depends(user_api_key_auth)],
-        route_class_override=RolesGatedRoute,
-    )
 
     @router.get(
         "/toolset/{toolset_id}",
