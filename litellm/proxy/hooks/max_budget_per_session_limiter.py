@@ -244,14 +244,14 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
     def _get_session_id(self, data: dict) -> str | None:
-        """Extract session_id from request metadata."""
-        metadata: Final = data.get("metadata") or {}
-        session_id = metadata.get("session_id")
+        """Extract the session_id the call will be charged to, which the proxy keeps in litellm_metadata when present."""
+        litellm_metadata: Final = data.get("litellm_metadata") or {}
+        session_id = litellm_metadata.get("session_id")
         if session_id is not None:
             return str(session_id)
 
-        litellm_metadata: Final = data.get("litellm_metadata") or {}
-        session_id = litellm_metadata.get("session_id")
+        metadata: Final = data.get("metadata") or {}
+        session_id = metadata.get("session_id")
         if session_id is not None:
             return str(session_id)
 

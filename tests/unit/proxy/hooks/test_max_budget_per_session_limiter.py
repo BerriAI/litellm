@@ -495,6 +495,40 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
 
 
 @pytest.mark.asyncio
+async def test_the_session_a_call_is_charged_to_is_the_one_checked_when_the_body_names_another():
+    handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    request: Final = {
+        "metadata": {"session_id": "session-from-body"},
+        "litellm_metadata": {"session_id": "session-from-header", "agent_id": "agent-budget-123"},
+    }
+
+    global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
+    try:
+        await handler.async_log_success_event(
+            {
+                "call_type": "aresponses",
+                "response_cost": 1.5,
+                "litellm_params": {"metadata": request["litellm_metadata"]},
+            },
+            None,
+            None,
+            None,
+        )
+        with pytest.raises(HTTPException) as exc_info:
+            await handler.async_pre_call_hook(
+                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test-key-budget", agent_id="agent-budget-123"),
+                cache=DualCache(),
+                data=request,
+                call_type="aresponses",
+            )
+    finally:
+        global_agent_registry.deregister_agent(agent_name="budget-agent")
+
+    assert exc_info.value.status_code == 429
+    assert "session-from-header" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
 async def test_a_retry_counts_the_follow_up_its_failure_already_billed_once_toward_the_session():
     handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     logging_obj: Final = LitellmLogging(
