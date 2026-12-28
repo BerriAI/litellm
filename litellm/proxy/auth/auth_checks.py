@@ -3236,11 +3236,13 @@ async def get_user_object(
     - Check if user id in proxy User Table
     - if valid, return LiteLLM_UserTable object with defined limits
     - if not, then raise an error
-    - without scim_by_email, a SCIM account that only shares the email counts as not found
+    - without scim_by_email, a SCIM account that only shares the email counts as not found, and none is given the email
     """
 
     if user_id is None:
         return None
+
+    email_to_save_verified: Final = email_verified if scim_by_email else False
 
     # check if in cache
     if not check_db_only:
@@ -3258,7 +3260,7 @@ async def get_user_object(
                 user_api_key_cache=user_api_key_cache,
                 user_row=cached_user_obj,
                 user_email=user_email,
-                email_verified=email_verified,
+                email_verified=email_to_save_verified,
             )
     # else, check db
     if prisma_client is None:
@@ -3353,7 +3355,7 @@ async def get_user_object(
             user_api_key_cache=user_api_key_cache,
             user_row=_response,
             user_email=user_email,
-            email_verified=email_verified,
+            email_verified=email_to_save_verified,
         )
         response_dict: Final = _response.model_dump()
 

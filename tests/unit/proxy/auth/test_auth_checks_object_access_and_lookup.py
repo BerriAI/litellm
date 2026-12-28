@@ -2066,12 +2066,22 @@ async def test_get_user_object_backfills_null_email_from_cache_hit(rust_auth_sto
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cached", [True, False])
 @pytest.mark.parametrize(
-    ("email_verified", "stored"), [(False, None), (True, "pat@example.com"), (None, "pat@example.com")]
+    ("email_verified", "scim_by_email", "stored"),
+    [
+        (False, True, None),
+        (True, True, "pat@example.com"),
+        (None, True, "pat@example.com"),
+        (None, False, None),
+    ],
 )
 async def test_get_user_object_does_not_backfill_a_scim_account_with_an_unverified_email(
-    rust_auth_stores: RustAuthStores, cached: bool, email_verified: bool | None, stored: str | None
+    rust_auth_stores: RustAuthStores,
+    cached: bool,
+    email_verified: bool | None,
+    scim_by_email: bool,
+    stored: str | None,
 ) -> None:
-    user_id: Final = f"scim-{cached}-{email_verified}"
+    user_id: Final = f"scim-{cached}-{email_verified}-{scim_by_email}"
     row: Final = LiteLLM_UserTable(user_id=user_id, user_email=None, metadata={"scim_metadata": {}})
     rust_auth_stores.user.rows[user_id] = row.model_dump()
     cache: Final = UserApiKeyCache()
@@ -2086,6 +2096,7 @@ async def test_get_user_object_does_not_backfill_a_scim_account_with_an_unverifi
         proxy_logging_obj=None,
         user_email="pat@example.com",
         email_verified=email_verified,
+        scim_by_email=scim_by_email,
     )
 
     assert user is not None and user.user_email == stored
