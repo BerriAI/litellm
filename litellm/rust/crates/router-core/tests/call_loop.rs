@@ -2444,13 +2444,14 @@ async fn a_request_over_one_deployments_itpm_re_picks_its_group_with_fallbacks_o
 }
 
 #[rstest]
-#[case::fallbacks_on(request(), json!({}))]
-#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() }, json!({}))]
-#[case::no_fallback_allowed(request(), json!({"max_fallbacks": 0}))]
+#[case::fallbacks_on_counts_it_as_main_does(request(), json!({}), 1)]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() }, json!({}), 0)]
+#[case::no_fallback_allowed(request(), json!({"max_fallbacks": 0}), 0)]
 #[tokio::test]
-async fn a_request_over_the_first_order_tiers_itpm_goes_to_the_next_tier_uncounted(
+async fn a_request_over_the_first_order_tiers_itpm_goes_to_the_next_tier(
     #[case] call: RouterRequest,
     #[case] dynamic: serde_json::Value,
+    #[case] attempted_fallbacks: u32,
 ) {
     let host = Arc::new(ScriptedHost::failing(
         "primary",
@@ -2463,7 +2464,7 @@ async fn a_request_over_the_first_order_tiers_itpm_goes_to_the_next_tier_uncount
             response.deployment_id.as_str(),
             response.attempted_fallbacks
         ),
-        ("p2", 0)
+        ("p2", attempted_fallbacks)
     );
     assert_eq!(host.selected(), ["p1", "p2"]);
 }
@@ -2499,27 +2500,32 @@ async fn a_request_over_one_deployments_itpm_stays_in_its_order_tier_when_anothe
     assert_eq!(response.deployment_id, selected[1]);
 }
 
+#[rstest]
+#[case::fallbacks_on(request())]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() })]
 #[tokio::test]
-async fn a_next_order_tier_that_fails_with_fallbacks_disabled_answers_with_its_own_error() {
+async fn a_next_order_tier_that_fails_raises_its_own_error(#[case] call: RouterRequest) {
     let host = Arc::new(ScriptedHost::failing(
         "primary",
         vec![over_the_picked_deployments_itpm(), server_error()],
     ));
     let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
-    let refused = router
-        .call(
-            Op::from("acompletion"),
-            RouterRequest {
-                disable_fallbacks: true,
-                ..request()
-            },
-        )
-        .await;
+    let refused = router.call(Op::from("acompletion"), call).await;
     assert!(
         matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.status == Some(500)),
         "{refused:?}"
     );
     assert_eq!(host.selected(), ["p1", "p2"]);
+    assert!(
+        host.events.lock().iter().any(|event| matches!(
+            event,
+            RouterEvent::OrderChainFailed {
+                level: 0,
+                last_hop: true
+            }
+        )),
+        "the host raises the last tier's error only on this event"
+    );
 }
 
 #[tokio::test]

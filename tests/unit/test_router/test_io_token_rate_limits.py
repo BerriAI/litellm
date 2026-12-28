@@ -3429,6 +3429,63 @@ async def test_an_image_too_big_for_one_deployment_of_an_order_tier_stays_in_tha
     assert answer.choices[0].message.content == "first-tier-roomy"
 
 
+def _tiers_whose_first_is_too_tight_for_the_image(second_tier_answer: str) -> Router:
+    return Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            _weighted_deployment("tiers", second_tier_answer, weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+
+
+def _image_messages_and_mock(url: str) -> tuple[list[dict[str, object]], bytes]:
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    return [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}], image_bytes
+
+
+async def _complete(
+    router: Router, messages: list[dict[str, object]], request_settings: Mapping[str, object], *, sync: bool
+) -> object:
+    if sync:
+        return router.completion(model="tiers", messages=messages, **request_settings)
+    return await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_a_next_order_tier_that_fails_answers_with_its_own_error(
+    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    router: Final = _tiers_whose_first_is_too_tight_for_the_image("litellm.InternalServerError")
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        with pytest.raises(litellm.InternalServerError):
+            await _complete(router, messages, request_settings, sync=sync)
+
+
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+def test_a_sync_call_sends_an_image_too_big_for_the_first_order_tier_to_the_next(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    router: Final = _tiers_whose_first_is_too_tight_for_the_image("second-tier")
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = router.completion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "second-tier"
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra
