@@ -13,6 +13,7 @@ from litellm.proxy.pass_through_endpoints.background_response_polling import (
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.fal_ai_job_settlement import (
     FalAIJobFetch,
+    fal_ai_job_result_read,
     fal_ai_job_submitted,
 )
 
@@ -49,6 +50,34 @@ def test_only_a_unit_priced_submit_that_returns_a_request_id_is_tracked_for_sett
     assert submitted == (
         (_MODEL, "req-1", httpx.URL("https://queue.fal.run/synthetic/polled-3d/requests")) if tracked else None
     )
+
+
+def test_a_unit_priced_submit_whose_path_only_resembles_a_job_url_is_tracked_for_settlement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model: Final = "synthetic/polled-3d/requests/x/text-to-3d"
+    monkeypatch.setitem(litellm.model_cost, f"fal_ai/{model}", litellm.model_cost[f"fal_ai/{_MODEL}"])
+    submitted: Final = fal_ai_job_submitted(
+        httpx.Request("POST", f"https://queue.fal.run/{model}"), {"request_id": "req-1"}
+    )
+    assert submitted == (model, "req-1", httpx.URL("https://queue.fal.run/synthetic/polled-3d/requests"))
+
+
+@pytest.mark.parametrize(
+    ("path", "settled_request_id"),
+    [
+        ("synthetic/polled-3d/requests/req-1", "req-1"),
+        ("workflows/synthetic/polled-3d/requests/req-1", "req-1"),
+        ("synthetic/polled-3d/requests/req-1/status", None),
+        ("synthetic/polled-3d/text-to-3d/requests/req-1", None),
+        ("synthetic/polled-3d/requests/req-1%2Fstatus", None),
+        ("synthetic/polled-3d/requests/req%2D1", None),
+    ],
+)
+def test_only_a_read_of_the_exact_result_url_settles_a_job(path: str, settled_request_id: str | None) -> None:
+    request: Final = httpx.Request("GET", f"https://queue.fal.run/{path}")
+    read: Final = fal_ai_job_result_read(httpx.Response(200, headers={"x-fal-billable-units": "20"}, request=request))
+    assert (None if read is None else read[0]) == settled_request_id
 
 
 async def _fetch(status: httpx.Response, result: httpx.Response) -> tuple[FetchOutcome, list[str]]:

@@ -190,6 +190,24 @@ def test_handler_charges_a_unit_priced_model_only_when_the_proxy_settles_the_job
     assert logging_obj.model_call_details["response_cost"] == approx_expected
 
 
+def test_handler_charges_a_priced_submit_whose_path_only_resembles_a_job_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    model: Final = "acme/app/requests/x/draw"
+    monkeypatch.setitem(
+        litellm.model_cost,
+        f"fal_ai/{model}",
+        {"litellm_provider": "fal_ai", "mode": "image_generation", "output_cost_per_image": 0.04},
+    )
+    handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
+        response_body={"request_id": "req-1"},
+        request_body={"prompt": "a red boat", "num_images": 2},
+        logging_obj=_logging_obj(),
+        url_route=f"https://queue.fal.run/{model}",
+        kwargs={},
+    )
+    assert handler_result["kwargs"]["model"] == model
+    assert handler_result["kwargs"]["response_cost"] == pytest.approx(0.08)
+
+
 def test_handler_keeps_a_submit_priced_model_free_on_a_result_that_reports_units() -> None:
     handler_result: Final = FalAIPassthroughLoggingHandler().fal_ai_passthrough_handler(
         response_body={"model_glb": {"url": "https://fal.media/model.glb"}},
