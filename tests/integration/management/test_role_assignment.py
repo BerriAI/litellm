@@ -23,10 +23,12 @@ MINE: Final = "/management/v1/users/me/permissions"
 ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 ASSIGN_BY_SQL: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 REFUSAL: Final = "Only a proxy admin may invite a role holder."
-SESSION_WAITING: Final = (
-    "SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' "
-    'AND strpos(query, \'INSERT INTO "public"."LiteLLM_VerificationToken"\') > 0'
-)
+SESSION_WAITING: Final = """
+    SELECT pid FROM pg_locks
+    WHERE relation = '"LiteLLM_VerificationToken"'::regclass
+      AND mode = 'RowExclusiveLock' AND NOT granted
+      AND %s::int = ANY(pg_blocking_pids(pid))
+"""
 
 
 def _roles_of(user_id: str) -> str:
@@ -278,11 +280,6 @@ def test_racing_an_invitation_against_a_role_never_leaves_both(
     assert [invitee for invitee in invitees if _claimable(first, invitee)] == []
 
 
-def _cancel_waiting_sessions() -> None:
-    for row in read_rows(SESSION_WAITING, ()):
-        read_rows("SELECT pg_cancel_backend(%s) AS cancelled", (row["pid"],))
-
-
 def test_a_used_link_stays_ended_when_the_sign_up_that_used_it_fails(
     scenario: Scenario, two_proxies: tuple[Gateway, ...]
 ) -> None:
@@ -295,9 +292,15 @@ def test_a_used_link_stays_ended_when_the_sign_up_that_used_it_fails(
         with psycopg.connect(os.environ["DATABASE_URL"]) as holder:
             holder.execute('LOCK TABLE "LiteLLM_VerificationToken" IN EXCLUSIVE MODE')
             signed_up: Final = pool.submit(_sign_up, first, invitee, invitation)
-            eventually(lambda: read_rows(SESSION_WAITING, ()), bool, seconds=30)
+            blocker: Final = (str(holder.info.backend_pid),)
+            eventually(lambda: read_rows(SESSION_WAITING, blocker), bool, seconds=30)
             assert _give(second, scenario, invitee) == 204
-            eventually(lambda: _cancel_waiting_sessions() or signed_up.done(), bool, seconds=30)
+
+            def cancel_until_done() -> bool:
+                read_rows(f"SELECT pg_cancel_backend(pid) AS cancelled FROM ({SESSION_WAITING}) AS waiting", blocker)
+                return signed_up.done()
+
+            eventually(cancel_until_done, bool, seconds=30)
             status: Final = signed_up.result()
 
     assert status == 500
@@ -473,11 +476,13 @@ def _invitations(proxy: Gateway, user_id: str) -> list[str]:
 def _claim(proxy: Gateway, user_id: str, invitation: str) -> Callable[[], int]:
     session: Final = proxy.client.get(f"/onboarding/get_token?invite_link={invitation}").json()["token"]
     claims: Final = json.loads(base64.urlsafe_b64decode(session.split(".")[1] + "=="))
-    return lambda: proxy.client.post(
-        "/onboarding/claim_token",
-        json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
-        headers={"Authorization": f"Bearer {claims['key']}"},
-    ).status_code
+    return lambda: (
+        proxy.client.post(
+            "/onboarding/claim_token",
+            json={"invitation_link": invitation, "user_id": user_id, "password": f"Aa1!{uuid.uuid4().hex}"},
+            headers={"Authorization": f"Bearer {claims['key']}"},
+        ).status_code
+    )
 
 
 def _sign_up(proxy: Gateway, user_id: str, invitation: str) -> int:
