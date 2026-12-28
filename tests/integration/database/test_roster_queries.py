@@ -67,7 +67,7 @@ async def test_alias_upsert_retains_an_existing_id_and_uses_the_sequence_when_th
 
 
 @pytest.mark.asyncio
-async def test_scim_preserves_subject_case_email_patterns_and_ambiguous_identities(writer: str) -> None:
+async def test_scim_single_and_batch_reads_agree_on_subject_case_and_literal_emails(writer: str) -> None:
     from litellm.proxy.management_endpoints.scim.scim_v2 import _identity_rows_for_values, _users_named_by_member_value
 
     write_rows(
@@ -79,10 +79,34 @@ async def test_scim_preserves_subject_case_email_patterns_and_ambiguous_identiti
     async with connected_proxy_database(writer) as client:
         assert not await _users_named_by_member_value("SUBJECT", client)
         assert await _users_named_by_member_value(" subject ", client) == ("scim-a",)
-        assert set(await _users_named_by_member_value("A_B", client, take=None)) == {"scim-a", "scim-b", "scim-c"}
-        assert len(await _users_named_by_member_value("A_B", client)) == 2
+        single: Final = await _users_named_by_member_value("A_B", client, take=None)
+        assert set(single) == {"scim-b", "scim-c"}
+        assert set(await _users_named_by_member_value("A_B", client)) == set(single)
         matched: Final = await _identity_rows_for_values((" A_B ", " A_B "), client)
-        assert {item.user_id for item in matched} == {"scim-b", "scim-c"}
+        assert {item.user_id for item in matched} == set(single)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("local", "neighbor"), [("one_two", "oneXtwo"), ("a%b", "axyb"), ("x\\y", "xy")])
+async def test_login_and_duplicate_checks_match_the_same_literal_address(
+    writer: str, local: str, neighbor: str
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy.management_endpoints.internal_user_endpoints import _check_duplicate_user_email
+
+    address: Final = f"{local}@example.invalid"
+    async with connected_proxy_database(writer) as client:
+        users: Final = rows.UserRowsRepository(client)
+        await users.create_user_record({"user_id": neighbor, "user_email": f"{neighbor}@example.invalid"})
+        assert await users.login_by_email(address) is None
+        await _check_duplicate_user_email(address, client)
+        await users.create_user_record({"user_id": local, "user_email": address})
+        found: Final = await users.login_by_email(address.upper())
+        assert found is not None and found.user_id == local
+        with pytest.raises(HTTPException) as duplicate:
+            await _check_duplicate_user_email(address.upper(), client)
+        assert duplicate.value.status_code == 409
 
 
 @pytest.mark.asyncio

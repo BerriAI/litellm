@@ -36,7 +36,6 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import BudgetLimitEntry
 from litellm.proxy._types import *
 from litellm.proxy.auth.auth_checks import (
-    escape_ilike,
     evict_budget_windows_absent_marker,
     forget_missing_user,
     get_team_object,
@@ -278,7 +277,7 @@ async def _check_duplicate_user_field(
         value: Final = field_value.strip()
         records: Final = database_rows.UserRowsRepository(prisma_client)
         existing_user: Final = (
-            await records.login_by_email(escape_ilike(value))
+            await records.login_by_email(value)
             if field_name == "user_email"
             else await records.first_record_by_user_id(value)
         )
