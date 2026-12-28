@@ -1644,9 +1644,8 @@ def _get_extrapolating_count_function(
         if len(text) <= max_exact_chars:
             return count_exactly(text)
         samples: Final = _evenly_spaced_samples(text, max_exact_chars)
-        sampled_bytes: Final = sum(len(sample.encode(errors="surrogatepass")) for sample in samples)
-        text_bytes: Final = len(text.encode(errors="surrogatepass"))
-        return round(sum(count_exactly(sample) for sample in samples) * text_bytes / sampled_bytes)
+        sampled_chars: Final = sum(len(sample) for sample in samples)
+        return round(sum(count_exactly(sample) for sample in samples) * len(text) / sampled_chars)
 
     return count_tokens
 
@@ -1702,11 +1701,25 @@ class TokenCountMemo:
 _TOKEN_COUNT_MEMO: Final = TokenCountMemo()
 
 
+UTF8_BYTE_ENCODING: Final = tiktoken.Encoding(
+    name="utf8_bytes",
+    pat_str=r"[\s\S]+",
+    mergeable_ranks={bytes((byte,)): byte for byte in range(256)},
+    special_tokens={},
+)
+
+
+def _count_utf8_bytes(text: str) -> int:
+    return len(text.encode(errors="surrogatepass"))
+
+
 def _get_count_function(
     model: str | None,
     custom_tokenizer: Mapping[str, object] | SelectTokenizerResponse | None = None,
 ) -> TokenCounterFunction:
     exact: Final = _resolve_exact_count(model, custom_tokenizer)
+    if exact.tokenizer is UTF8_BYTE_ENCODING:
+        return _count_utf8_bytes
     count: Final = _get_extrapolating_count_function(exact.count)
     memoizable: Final = custom_tokenizer is None or isinstance(exact.tokenizer, tiktoken.Encoding | OpenAIEncoding)
     return _TOKEN_COUNT_MEMO.wrap(exact.tokenizer, count) if memoizable else count

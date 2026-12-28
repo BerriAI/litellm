@@ -46,6 +46,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
+    UTF8_BYTE_ENCODING,
     PdfCountBudgetExceeded,
     calculate_img_tokens,
     count_pdf_file_tokens,
@@ -104,15 +105,7 @@ class _Counting:
 _ESTIMATE: Final = _Counting()
 
 _UTF8_BYTE_BOUND: Final = _Counting(
-    custom_tokenizer={
-        "type": "openai_tokenizer",
-        "tokenizer": tiktoken.Encoding(
-            name="utf8_bytes",
-            pat_str=r"[\s\S]+",
-            mergeable_ranks={bytes((byte,)): byte for byte in range(256)},
-            special_tokens={},
-        ),
-    },
+    custom_tokenizer={"type": "openai_tokenizer", "tokenizer": UTF8_BYTE_ENCODING},
     use_default_image_token_count=True,
 )
 

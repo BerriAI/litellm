@@ -44,6 +44,7 @@ from litellm.constants import (
 )
 from litellm.litellm_core_utils.asyncify import asyncify
 from litellm.litellm_core_utils.token_counter import (
+    UTF8_BYTE_ENCODING,
     PdfCountBudgetExceeded,
     PdfDocumentPricing,
     TokenCountMemo,
@@ -256,15 +257,25 @@ def test_count_at_or_below_the_cap_is_exact():
     assert count_exactly.call_args_list == [(("a" * 5_000,),)]
 
 
-@pytest.mark.parametrize("max_exact_chars", [64, 1_000, 2_500])
-def test_a_byte_count_above_the_cap_extrapolates_to_every_byte_of_a_mixed_width_text(max_exact_chars: int):
-    mixed_width: Final = "a" * 4_000 + "中" * 1_000
+def test_the_utf8_byte_encoding_counts_every_byte_of_a_mixed_width_text_past_the_cap():
+    max_exact_chars: Final = litellm.constants.TOKEN_COUNTER_MAX_EXACT_CHARS
+    mixed_width: Final = "a" * max_exact_chars + "中" * 1_000 + "\ud800"
 
-    count_bytes: Final = _get_extrapolating_count_function(
-        lambda chunk: len(chunk.encode()), max_exact_chars=max_exact_chars
+    counted: Final = token_counter_new(
+        custom_tokenizer={"type": "openai_tokenizer", "tokenizer": UTF8_BYTE_ENCODING}, text=mixed_width
     )
 
-    assert count_bytes(mixed_width) == len(mixed_width.encode())
+    assert counted == len(mixed_width.encode(errors="surrogatepass"))
+
+
+@pytest.mark.parametrize("max_exact_chars", [64, 1_000, 2_500])
+def test_wide_characters_in_the_samples_do_not_lower_a_count_above_the_cap(max_exact_chars: int):
+    sample_chars: Final = max_exact_chars // 16
+    sample_spacing: Final = 40 * sample_chars
+    block: Final = "\u3000" * sample_chars + "a" * (sample_spacing - sample_chars)
+    text: Final = block * 15 + "\u3000" * sample_chars
+
+    assert _get_extrapolating_count_function(len, max_exact_chars=max_exact_chars)(text) == len(text)
 
 
 def test_a_count_above_the_cap_extrapolates_a_text_holding_a_lone_surrogate():
