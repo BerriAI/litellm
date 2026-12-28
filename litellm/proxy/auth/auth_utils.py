@@ -41,6 +41,8 @@ from litellm.constants import (
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
+    is_blank_credential,
+    is_whitespace_only,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor, reject_api_key_secret_reference
@@ -1180,6 +1182,47 @@ def _reject_url_valued_fallback_target(value: str) -> None:
         )
 
 
+_OWN_GIGACHAT_CREDENTIALS: Final[tuple[str, ...]] = ("api_key", "gigachat_access_token")
+
+
+def _sends_own_gigachat_credential(params: Mapping[str, object]) -> bool:
+    return any(
+        not is_blank_credential(params.get(key)) and not is_whitespace_only(params.get(key))
+        for key in _OWN_GIGACHAT_CREDENTIALS
+    )
+
+
+def _gigachat_auth_url_levels(
+    request_body: Mapping[str, object], root_body: Mapping[str, object]
+) -> Iterator[tuple[Mapping[str, object], bool]]:
+    root_credential: Final = _sends_own_gigachat_credential(request_body)
+    yield root_body, root_credential
+    nested_levels: Final = (_coerce_metadata_to_dict(request_body.get(key)) for key in _NESTED_CONFIG_KEYS)
+    yield from (
+        (level, root_credential or _sends_own_gigachat_credential(level))
+        for level in nested_levels
+        if level is not None
+    )
+    fallback_targets: Final = iter_request_fallback_targets(request_body)
+    yield from (
+        (target, _sends_own_gigachat_credential(target)) for target in fallback_targets if isinstance(target, Mapping)
+    )
+
+
+def _reject_gigachat_auth_url_without_own_credential(
+    request_body: Mapping[str, object], root_body: Mapping[str, object]
+) -> None:
+    if any(
+        not is_blank_credential(params.get("gigachat_auth_url")) and not sends_own_credential
+        for params, sends_own_credential in _gigachat_auth_url_levels(request_body, root_body)
+    ):
+        raise ValueError(
+            "Rejected Request: a request that sets gigachat_auth_url must also send its own api_key or "
+            "gigachat_access_token, so the model's own GigaChat credentials are never sent to a token URL "
+            "the request chose."
+        )
+
+
 def is_request_body_safe(
     request_body: Mapping[str, object],
     general_settings: Mapping[str, object],
@@ -1325,6 +1368,7 @@ def is_request_body_safe(
     for user_config_params in _user_config_litellm_params(request_body):
         reject_api_key_secret_reference(user_config_params)
         _reject_user_config_secret_references(user_config_params)
+    _reject_gigachat_auth_url_without_own_credential(request_body, root_body)
     return True
 
 
