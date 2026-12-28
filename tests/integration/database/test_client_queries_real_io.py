@@ -229,6 +229,116 @@ async def test_empty_user_updates_leave_the_row_untouched_but_identity_assignmen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ("strict", "create", "update", "override"))
+async def test_bad_team_lists_cannot_create_or_partially_update_a_user(writer: str, mode: str) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    owner: Final = uuid.uuid4().hex
+    existing: Final = mode in ("update", "override")
+    initial: Final = {"user_id": owner, "teams": ["first"], "user_alias": "before"}
+    invalid: Final = {"teams": [None], "user_alias": "after"}
+    async with connected_proxy_database(writer) as client:
+        if existing:
+            await client.update_data(user_id=owner, data=initial)
+        if mode == "strict":
+            with pytest.raises(MissingRequiredValueError):
+                await client.insert_data({"user_id": owner, **invalid}, "user", allow_existing_user=False)
+        else:
+            create: Final = initial if mode == "override" else {"user_id": owner, **invalid}
+            with pytest.raises(MissingRequiredValueError):
+                await client.update_data(
+                    user_id=owner, data=create, update_key_values=invalid if mode == "override" else None
+                )
+    assert read_rows(
+        'SELECT user_id, teams, user_alias FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer
+    ) == ([initial] if existing else [])
+
+
+@pytest.mark.asyncio
+async def test_user_inserts_and_overrides_keep_time_offsets_and_json_values(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"max_parallel_requests": 2.75, "budget_reset_at": "2020-01-01T04:00:00+04:00"}
+    async with connected_proxy_database(writer) as client:
+        created: Final = await client.insert_data({"user_id": owner, **values}, "user", allow_existing_user=False)
+        result: Final = await client.update_data(
+            user_id=owner,
+            data={"user_id": owner},
+            update_key_values={"budget_reset_at": "2020-01-01T01:00:00-01:00", "metadata": {"set": 1}},
+        )
+    assert created.max_parallel_requests == 2
+    assert created.budget_reset_at == datetime(2020, 1, 1, tzinfo=timezone.utc)
+    assert result["data"].budget_reset_at == datetime(2020, 1, 1, 2, tzinfo=timezone.utc)
+    assert result["data"].metadata == {"set": 1}
+
+
+@pytest.mark.asyncio
+async def test_user_upsert_requires_an_identifier_in_the_create_record(writer: str) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    owner: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(MissingRequiredValueError):
+            await client.update_data(user_id=owner, data={"spend": 3.0})
+    assert read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer) == []
+
+
+@pytest.mark.asyncio
+async def test_user_timestamp_strings_round_at_the_column_but_datetimes_use_client_precision(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    values: Final = {
+        "user_id": owner,
+        "budget_reset_at": "2020-01-01T01:00:00.999500+01:00",
+        "created_at": datetime(2020, 1, 1, 0, 0, 0, 999500, tzinfo=timezone.utc),
+        "tpm_limit": "-00000000000000000000009",
+    }
+    async with connected_proxy_database(writer) as client:
+        row: Final = await client.insert_data(values, "user", allow_existing_user=False)
+    assert row.budget_reset_at == datetime(2020, 1, 1, 0, 0, 1, tzinfo=timezone.utc)
+    assert row.created_at == datetime(2020, 1, 1, 0, 0, 0, 999000, tzinfo=timezone.utc)
+    assert row.tpm_limit == -9
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "invalid",
+    (
+        {"max_parallel_requests": 2**31},
+        {"budget_reset_at": "2020-01-01 12:00:00Z"},
+        {"spend": 10**25},
+        {"metadata": "NaN"},
+    ),
+)
+async def test_bad_user_insert_values_leave_no_record(writer: str, invalid: dict[str, object]) -> None:
+    from prisma.errors import DataError
+
+    owner: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(DataError):
+            await client.insert_data({"user_id": owner, **invalid}, "user", allow_existing_user=False)
+    assert read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", (True, False))
+async def test_a_user_upsert_cannot_write_under_a_different_identifier(writer: str, existing: bool) -> None:
+    from prisma.errors import DataError
+
+    owner, other = uuid.uuid4().hex, uuid.uuid4().hex
+    initial: Final = {"user_id": owner, "spend": 7.0}
+    conflict: Final = {"user_id": other, "spend": 10.0}
+    async with connected_proxy_database(writer) as client:
+        if existing:
+            await client.update_data(user_id=owner, data=initial)
+        with pytest.raises(DataError):
+            await client.update_data(
+                user_id=owner, data=initial if existing else conflict, update_key_values=conflict if existing else {}
+            )
+    assert read_rows(
+        'SELECT user_id, spend FROM "LiteLLM_UserTable" WHERE user_id IN (%s, %s)', (owner, other), database_url=writer
+    ) == ([initial] if existing else [])
+
+
+@pytest.mark.asyncio
 async def test_custom_assignments_keep_int_bigint_and_timestamp_conversions_distinct(writer: str) -> None:
     owner: Final = uuid.uuid4().hex
     create: Final = {"user_id": owner, "max_parallel_requests": 7, "tpm_limit": 3}
@@ -314,7 +424,7 @@ async def test_user_upsert_and_spend_listing_preserve_missing_aliases_and_null_r
             data={**user, "user_email": "other@example.invalid"}, table_name="user", update_key_values={"spend": 11.0}
         )
         assert changed["data"].user_email == email and changed["data"].spend == 11
-        await client.update_data(user_id=other, data={"spend": 1.5})
+        await client.update_data(user_id=other, data={"user_id": other, "spend": 1.5})
         now: Final = datetime.now(timezone.utc)
         due: Final = await client.get_data(table_name="user", query_type="find_all", reset_at=now)
         assert {row.user_id for row in due} & {owner, other} == {owner}

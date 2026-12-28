@@ -119,6 +119,7 @@ from litellm.proxy.common_utils.openai_error_payload import (
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories import user_values
 from litellm.repositories.row_values import insert_or_read, without_identity
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -7251,6 +7252,14 @@ def _stop_write_retry(error: Exception) -> bool:
     return isinstance(error, HTTPException) and error.status_code == 409
 
 
+def _raise_user_write_failure(error: database_transactions.QueryFailure) -> Never:
+    if (error.sqlstate or "").startswith("22"):
+        from prisma.errors import DataError
+
+        raise DataError({}, message="Invalid value for a user write") from error
+    raise error
+
+
 def jsonify_object(data: dict) -> dict:
     db_data: Final = copy.deepcopy(data)
 
@@ -8280,9 +8289,13 @@ class PrismaClient:
             )
             return
         key: Final = "team_id" if table_name == "team" else "budget_id" if table_name == "budget" else "user_id"
-        changes: Final = without_identity(data_json, key, _lookup_id(data_json.get(key), key))
+        record: Final = user_values.assignments(data_json, creating=True) if table_name == "user" else data_json
+        changes: Final = without_identity(record, key, _lookup_id(record.get(key), key))
         if table_name == "user":
-            await database_rows.UserRowsRepository(batcher).upsert_user(data_json, changes)
+            try:
+                await database_rows.UserRowsRepository(batcher).upsert_user(record, changes)
+            except database_transactions.QueryFailure as error:
+                _raise_user_write_failure(error)
         elif table_name == "enduser":
             await database_rows.EndUserRowsRepository(batcher).upsert_end_user(data_json, changes)
         elif table_name == "budget":
@@ -8295,7 +8308,7 @@ class PrismaClient:
     ) -> "prisma_models.LiteLLM_UserTable":
         from prisma.errors import UniqueViolationError
 
-        db_data: Final = self.jsonify_object(data=data)
+        db_data: Final = user_values.assignments(self.jsonify_object(data=data), creating=True)
         try:
             new_user_row: Final = await UserRepository(self).upsert_user(db_data, allow_existing=allow_existing_user)
             if new_user_row is None:
@@ -8312,8 +8325,8 @@ class PrismaClient:
             if foreign_key.constraint == "LiteLLM_UserTable_organization_id_fkey":
                 raise _unknown_organization(db_data["organization_id"]) from foreign_key
             raise
-        except database_transactions.QueryFailure:
-            raise
+        except database_transactions.QueryFailure as error:
+            _raise_user_write_failure(error)
         except Exception as e:
             if "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`" in str(e):
                 raise _unknown_organization(db_data["organization_id"]) from e
@@ -8329,24 +8342,25 @@ class PrismaClient:
         custom: Mapping[str, object] | None,
     ) -> "prisma_models.LiteLLM_UserTable":
         users: Final = database_rows.UserRowsRepository(self)
-        create: Final = {**data, "user_id": user_id}
-        override: Final = updates if updates is not None else custom
-        changes: Final = override if override is not None else data
-        if not changes:
-            return await insert_or_read(
-                lambda: users.insert_user_if_new(create), lambda: users.record_by_user_id(user_id, use_writer=True)
-            )
-        custom_update: Final = updates is None and custom is not None
-        try:
-            return await users.upsert_user(
-                create, without_identity(changes, "user_id", user_id), custom_update=custom_update
-            )
-        except database_transactions.QueryFailure as error:
-            if not custom_update or not (error.sqlstate or "").startswith("22"):
-                raise
+        create: Final = user_values.assignments(data, creating=True)
+        override: Final = user_values.assignments(updates, creating=False) if updates is not None else custom
+        changes: Final = override if override is not None else create
+        if create["user_id"] != user_id or changes.get("user_id", user_id) != user_id:
             from prisma.errors import DataError
 
-            raise DataError({}, message="Invalid value for a user update") from error
+            raise DataError({}, message="Conflicting user identifiers")
+        try:
+            if not changes:
+                return await insert_or_read(
+                    lambda: users.insert_user_if_new(create), lambda: users.record_by_user_id(user_id, use_writer=True)
+                )
+            return await users.upsert_user(
+                create,
+                without_identity(changes, "user_id", user_id),
+                custom_update=updates is None and custom is not None,
+            )
+        except database_transactions.QueryFailure as error:
+            _raise_user_write_failure(error)
 
     @backoff.on_exception(
         backoff.expo,

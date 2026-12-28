@@ -21,7 +21,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import httpx
 import pytest
 from fastapi import HTTPException
-from prisma.errors import UniqueViolationError
 
 from litellm._service_logger import ServiceTypes
 from litellm.models.user import LiteLLM_UserTable
@@ -211,6 +210,8 @@ async def test_user_conflict_names_constraint_and_does_not_retry(
     metadata: Mapping[str, object] | None,
     message: str,
 ) -> None:
+    from prisma.errors import UniqueViolationError
+
     create: Final = AsyncMock(side_effect=UniqueViolationError({"user_facing_error": {"meta": metadata}}))
     prisma_client.db.litellm_usertable.create = create
     with pytest.raises(HTTPException) as error:
@@ -228,6 +229,8 @@ async def test_user_conflict_names_constraint_and_does_not_retry(
 async def test_user_upsert_recovers_from_concurrent_creation(
     prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from prisma.errors import UniqueViolationError
+
     row: Final = LiteLLM_UserTable(user_id="requested-user")
     conflict: Final = UniqueViolationError({"user_facing_error": {"meta": {"target": ["user_id"]}}})
     prisma_client.db.litellm_usertable.upsert = AsyncMock(side_effect=[conflict, row])
@@ -288,10 +291,10 @@ async def test_insert_data_debug_log_tolerates_none_token(
     prisma_client: PrismaClient, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A None token must not crash the redacting debug log added for LIT-4356."""
-    prisma_client.db.litellm_usertable.upsert = AsyncMock(return_value=SimpleNamespace(user_id="u1"))
-    with caplog.at_level(logging.DEBUG, logger="LiteLLM Proxy"):
-        result = await prisma_client.insert_data(data={"user_id": "u1", "token": None}, table_name="user")
-    assert result.user_id == "u1"
+    from prisma.errors import FieldNotFoundError
+
+    with caplog.at_level(logging.DEBUG, logger="LiteLLM Proxy"), pytest.raises(FieldNotFoundError):
+        await prisma_client.insert_data(data={"user_id": "u1", "token": None}, table_name="user")
     assert any("insert_data" in record.getMessage() for record in caplog.records)
 
 

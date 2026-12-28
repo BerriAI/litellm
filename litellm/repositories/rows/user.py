@@ -1,137 +1,13 @@
-import json
-import math
-import re
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from pydantic import TypeAdapter
-
-from litellm.repositories import directory_values, rust_database
+from litellm.repositories import directory_values, rust_database, user_values
 from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustUserRepository
 
 if TYPE_CHECKING:
     from prisma.models import LiteLLM_UserTable
-
-_USER_JSON: Final = ("budget_limits", "metadata", "model_spend", "model_max_budget")
-_USER_FLOATS: Final = ("spend", "max_budget", "rollover_credit", "rollover_max_budget")
-_USER_INTS: Final = ("max_parallel_requests", "tpm_limit", "rpm_limit")
-_USER_LISTS: Final = ("teams", "models", "policies", "allowed_cache_controls")
-_UPDATE: Final = TypeAdapter(dict[str, object])
-_ITEMS: Final = TypeAdapter(tuple[object, ...])
-_USER_TIMES: Final = ("created_at", "updated_at", "last_breach_check_at", "budget_reset_at")
-_USER_MATH: Final = ("increment", "decrement", "multiply", "divide", "set")
-
-
-_USER_FIELDS: Final = (
-    *_USER_JSON,
-    *_USER_FLOATS,
-    *_USER_INTS,
-    *_USER_LISTS,
-    *_USER_TIMES,
-    "user_alias",
-    "team_id",
-    "sso_user_id",
-    "organization_id",
-    "object_permission_id",
-    "password",
-    "password_reset_required",
-    "user_role",
-    "user_email",
-    "budget_duration",
-)
-
-
-def _user_number(field: str, value: object) -> float | int:
-    from prisma.errors import DataError
-
-    if field in ("rpm_limit", "tpm_limit") and isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,19}", value):
-        return int(value)
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    if isinstance(value, float) and math.isfinite(value):
-        if field in _USER_FLOATS:
-            return value
-        if field == "max_parallel_requests":
-            return int(value)
-    raise DataError({}, message=f"Invalid number for {field}")
-
-
-def _user_list(field: str, operation: str, value: object) -> tuple[object, ...]:
-    from prisma.errors import DataError, MissingRequiredValueError
-
-    if operation == "push" and isinstance(value, str):
-        return (value,)
-    if isinstance(value, (list, tuple)):
-        items: Final = _ITEMS.validate_python(value)
-        if None in items:
-            raise MissingRequiredValueError({}, message=f"Missing item in {field}")
-        if all(isinstance(item, str) for item in items):
-            return items
-    raise DataError({}, message=f"Invalid list for {field}")
-
-
-def _user_operand(field: str, operation: str, value: object) -> object:
-    from prisma import Json
-    from prisma.errors import DataError, MissingRequiredValueError
-
-    if value is None:
-        if operation == "set" and field not in (*_USER_LISTS, *_USER_JSON, "spend"):
-            return None
-        raise MissingRequiredValueError({}, message=f"A value is required for {field}")
-    if field in _USER_LISTS and operation in ("push", "set"):
-        return _user_list(field, operation, value)
-    if field in (*_USER_FLOATS, *_USER_INTS) and operation in _USER_MATH:
-        return _user_number(field, value)
-    if operation != "set":
-        raise DataError({}, message=f"Invalid operation for {field}")
-    if field in _USER_JSON:
-        if isinstance(value, str):
-            try:
-                json.loads(value)
-            except ValueError as error:
-                raise DataError({}, message=f"Invalid JSON for {field}") from error
-            return value
-        if isinstance(value, Json):
-            return value
-    elif field in _USER_TIMES:
-        if isinstance(value, datetime):
-            return value
-        if isinstance(value, str):
-            try:
-                parsed: Final = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            except ValueError as error:
-                raise DataError({}, message=f"Invalid date for {field}") from error
-            if parsed.tzinfo is not None:
-                return parsed
-    elif field == "password_reset_required":
-        if isinstance(value, bool):
-            return value
-    elif isinstance(value, str):
-        return value
-    raise DataError({}, message=f"Invalid update for {field}")
-
-
-def _user_change(field: str, value: object) -> tuple[str, object]:
-    from prisma.errors import DataError, FieldNotFoundError
-
-    if field not in _USER_FIELDS:
-        raise FieldNotFoundError({}, message=f"Unknown user field {field}")
-    if not isinstance(value, Mapping):
-        return "set", _user_operand(field, "set", value)
-    if field in _USER_JSON or len(value) != 1:
-        raise DataError({}, message=f"Expected a single field operation for {field}")
-    ((operation, operand),) = _UPDATE.validate_python(value).items()
-    return operation, _user_operand(field, operation, operand)
-
-
-def _user_changes(changes: Mapping[str, object]) -> tuple[dict[str, object], dict[str, str]]:
-    actions: Final = {field: _user_change(field, value) for field, value in changes.items()}
-    return (
-        {field: value for field, (_, value) in actions.items()},
-        {field: op for field, (op, _) in actions.items() if op != "set"},
-    )
 
 
 class UserRowsRepository:
@@ -390,39 +266,8 @@ class UserRowsRepository:
         stored: Final = await self._repository.create_user_record(
             encode_fields(
                 values,
-                (
-                    "rollover_max_budget",
-                    "rollover_credit",
-                    "budget_limits",
-                    "user_id",
-                    "user_alias",
-                    "team_id",
-                    "sso_user_id",
-                    "organization_id",
-                    "object_permission_id",
-                    "password",
-                    "password_reset_required",
-                    "last_breach_check_at",
-                    "teams",
-                    "user_role",
-                    "max_budget",
-                    "spend",
-                    "user_email",
-                    "models",
-                    "metadata",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "allowed_cache_controls",
-                    "policies",
-                    "model_spend",
-                    "model_max_budget",
-                    "created_at",
-                    "updated_at",
-                ),
-                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+                user_values.CREATE_FIELDS,
+                user_values.JSON_FIELDS,
             )
         )
         return LiteLLM_UserTable.model_validate_json(stored)
@@ -433,39 +278,8 @@ class UserRowsRepository:
         stored: Final = await self._repository.insert_user_if_new(
             encode_fields(
                 values,
-                (
-                    "rollover_max_budget",
-                    "rollover_credit",
-                    "budget_limits",
-                    "user_id",
-                    "user_alias",
-                    "team_id",
-                    "sso_user_id",
-                    "organization_id",
-                    "object_permission_id",
-                    "password",
-                    "password_reset_required",
-                    "last_breach_check_at",
-                    "teams",
-                    "user_role",
-                    "max_budget",
-                    "spend",
-                    "user_email",
-                    "models",
-                    "metadata",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "allowed_cache_controls",
-                    "policies",
-                    "model_spend",
-                    "model_max_budget",
-                    "created_at",
-                    "updated_at",
-                ),
-                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+                user_values.CREATE_FIELDS,
+                user_values.JSON_FIELDS,
             )
         )
         return rust_database.decode(LiteLLM_UserTable, stored)
@@ -492,38 +306,7 @@ class UserRowsRepository:
         stored: Final = await self._repository.matching_users(
             encode_fields(
                 criteria,
-                (
-                    "rollover_max_budget",
-                    "rollover_credit",
-                    "budget_limits",
-                    "user_id",
-                    "user_alias",
-                    "team_id",
-                    "sso_user_id",
-                    "organization_id",
-                    "object_permission_id",
-                    "password",
-                    "password_reset_required",
-                    "last_breach_check_at",
-                    "teams",
-                    "user_role",
-                    "max_budget",
-                    "spend",
-                    "user_email",
-                    "models",
-                    "metadata",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "allowed_cache_controls",
-                    "policies",
-                    "model_spend",
-                    "model_max_budget",
-                    "created_at",
-                    "updated_at",
-                ),
+                user_values.CREATE_FIELDS,
             ),
             use_writer=rust_database.read_from_writer(use_writer),
         )
@@ -569,38 +352,7 @@ class UserRowsRepository:
         stored: Final = await self._repository.first_matching_record(
             encode_fields(
                 criteria,
-                (
-                    "rollover_max_budget",
-                    "rollover_credit",
-                    "budget_limits",
-                    "user_id",
-                    "user_alias",
-                    "team_id",
-                    "sso_user_id",
-                    "organization_id",
-                    "object_permission_id",
-                    "password",
-                    "password_reset_required",
-                    "last_breach_check_at",
-                    "teams",
-                    "user_role",
-                    "max_budget",
-                    "spend",
-                    "user_email",
-                    "models",
-                    "metadata",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "allowed_cache_controls",
-                    "policies",
-                    "model_spend",
-                    "model_max_budget",
-                    "created_at",
-                    "updated_at",
-                ),
+                user_values.CREATE_FIELDS,
             ),
             use_writer=rust_database.read_from_writer(use_writer),
         )
@@ -615,10 +367,10 @@ class UserRowsRepository:
     ) -> "LiteLLM_UserTable":
         from prisma.models import LiteLLM_UserTable
 
-        values, operations = _user_changes(changes) if custom_update else (changes, {})
+        values, operations = user_values.custom_changes(changes) if custom_update else (changes, {})
         stored: Final = await self._repository.upsert_user(
-            encode_fields(insert_values, ("user_id", *_USER_FIELDS), _USER_JSON),
-            encode_fields(values, _USER_FIELDS, _USER_JSON),
+            encode_fields(insert_values, user_values.CREATE_FIELDS, user_values.JSON_FIELDS),
+            encode_fields(values, user_values.UPDATE_FIELDS, user_values.JSON_FIELDS),
             operations,
         )
         return LiteLLM_UserTable.model_validate_json(stored)
@@ -882,38 +634,8 @@ class UserRowsRepository:
             user_id,
             encode_fields(
                 changes,
-                (
-                    "rollover_max_budget",
-                    "rollover_credit",
-                    "budget_limits",
-                    "user_alias",
-                    "team_id",
-                    "sso_user_id",
-                    "organization_id",
-                    "object_permission_id",
-                    "password",
-                    "password_reset_required",
-                    "last_breach_check_at",
-                    "teams",
-                    "user_role",
-                    "max_budget",
-                    "spend",
-                    "user_email",
-                    "models",
-                    "metadata",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "allowed_cache_controls",
-                    "policies",
-                    "model_spend",
-                    "model_max_budget",
-                    "created_at",
-                    "updated_at",
-                ),
-                ("budget_limits", "metadata", "model_spend", "model_max_budget"),
+                user_values.UPDATE_FIELDS,
+                user_values.JSON_FIELDS,
             ),
         )
         return rust_database.decode(LiteLLM_UserTable, stored)
