@@ -1132,27 +1132,61 @@ class _HuggingFaceConfigs:
 _HUGGINGFACE_MODELS: Final = tuple(f"huggingface/example-org/model-{number}" for number in range(65))
 
 
+class _Clock:
+    """Stands in for ``time`` in ``model_cost_table``, with a monotonic clock the test moves by hand."""
+
+    time: Final = staticmethod(time.time)
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> _Clock:
+    hand_moved: Final = _Clock()
+    monkeypatch.setattr("litellm.litellm_core_utils.model_cost_table.time", hand_moved)
+    return hand_moved
+
+
+def _wait_for_model_info_refreshes() -> None:
+    for thread in threading.enumerate():
+        if thread.name == "litellm-late-model-info":
+            thread.join()
+
+
 def _huggingface_max_tokens() -> set[int | None]:
     return {litellm.get_model_info(model)["max_tokens"] for model in _HUGGINGFACE_MODELS}
 
 
-def test_a_changed_upstream_value_is_read_again_across_more_server_described_models_than_the_default_lru_cache(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("models", [_HUGGINGFACE_MODELS, _HUGGINGFACE_MODELS[:3]], ids=["65 models", "3 models"])
+def test_a_changed_upstream_value_is_read_again_once_the_refresh_interval_passes(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, models: tuple[str, ...]
 ) -> None:
+    from litellm.constants import SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
     upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
     monkeypatch.setattr(litellm.module_level_client, "get", upstream.get)
     litellm.get_model_info.cache_clear()
-    assert _huggingface_max_tokens() == {4096}
+    assert {litellm.get_model_info(model)["max_tokens"] for model in models} == {4096}
 
     upstream.max_position_embeddings = 8192
+    clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+    for model in models:
+        litellm.get_model_info(model)
+    _wait_for_model_info_refreshes()
 
-    assert _huggingface_max_tokens() == {8192}
+    assert {litellm.get_model_info(model)["max_tokens"] for model in models} == {8192}
     litellm.get_model_info.cache_clear()
 
 
 def test_server_described_models_wider_than_the_default_lru_cache_recover_once_an_upstream_outage_ends(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
 ) -> None:
+    from litellm.constants import SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
     upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
     upstream.down = True
     monkeypatch.setattr(litellm.module_level_client, "get", upstream.get)
@@ -1160,9 +1194,207 @@ def test_server_described_models_wider_than_the_default_lru_cache_recover_once_a
     assert _huggingface_max_tokens() == {None}
 
     upstream.down = False
+    clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+    _huggingface_max_tokens()
+    _wait_for_model_info_refreshes()
 
     assert _huggingface_max_tokens() == {4096}
     litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("server_is_down", [False, True], ids=["server answers", "server is down"])
+def test_a_listing_after_the_refresh_interval_answers_from_what_it_has_while_the_server_has_not_answered(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, server_is_down: bool
+) -> None:
+    from litellm.constants import SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
+    upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
+    lister: Final = threading.current_thread()
+    server_answers: Final = threading.Event()
+    answered_refreshes: Final[list[str]] = []
+
+    def get(url: str, **kwargs: object) -> object:
+        if threading.current_thread() is lister:
+            return upstream.get(url, **kwargs)
+        _ = server_answers.wait(timeout=30)
+        answered_refreshes.append(url)
+        return upstream.get(url, **kwargs)
+
+    monkeypatch.setattr(litellm.module_level_client, "get", get)
+    litellm.get_model_info.cache_clear()
+    try:
+        assert _huggingface_max_tokens() == {4096}
+        upstream.max_position_embeddings = 8192
+        upstream.down = server_is_down
+        clock.now += SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS
+
+        while_the_server_is_silent: Final = (_huggingface_max_tokens(), list(answered_refreshes))
+        server_answers.set()
+        _wait_for_model_info_refreshes()
+
+        assert (while_the_server_is_silent, _huggingface_max_tokens(), len(answered_refreshes) > 0) == (
+            ({4096}, []),
+            {None if server_is_down else 8192},
+            True,
+        )
+    finally:
+        server_answers.set()
+        _wait_for_model_info_refreshes()
+        litellm.get_model_info.cache_clear()
+
+
+def test_refreshing_one_model_in_a_full_cache_sends_no_caller_back_to_the_server_for_another(clock: _Clock) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    lister: Final = threading.current_thread()
+    asked_by_the_lister: Final[list[str]] = []
+    models: Final = [f"model-{number}" for number in range(8)]
+
+    def look_up(model: str) -> str:
+        if threading.current_thread() is lister:
+            asked_by_the_lister.append(model)
+        return model
+
+    cached: Final = VersionCached(look_up, maxsize=len(models), refreshed_every=60)
+    assert cached(models[0]) == models[0]
+    clock.now += 30
+    assert [cached(model) for model in models[1:]] == models[1:]
+    clock.now += 30
+    assert cached(models[0]) == models[0]
+    _wait_for_model_info_refreshes()
+
+    assert ([cached(model) for model in models], asked_by_the_lister) == (models, models)
+
+
+def test_a_refreshed_model_in_a_full_cache_keeps_its_refreshed_answer_when_another_model_is_added(
+    clock: _Clock,
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import VersionCached
+
+    served: Final = {"size": 4096}
+    cached: Final = VersionCached(lambda model: (model, served["size"]), maxsize=4, refreshed_every=60)
+    models: Final = [f"model-{number}" for number in range(4)]
+    assert [cached(model) for model in models] == [(model, 4096) for model in models]
+    served["size"] = 8192
+    clock.now += 60
+    assert cached(models[0]) == (models[0], 4096)
+    _wait_for_model_info_refreshes()
+    assert cached(models[0]) == (models[0], 8192)
+
+    assert cached("one-more-model") == ("one-more-model", 8192)
+
+    assert cached(models[0]) == (models[0], 8192)
+
+
+def test_a_second_listing_of_more_server_described_models_than_the_default_lru_cache_asks_the_server_nothing(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock
+) -> None:
+    upstream: Final = _HuggingFaceConfigs(max_position_embeddings=4096)
+    asked: Final[list[str]] = []
+
+    def get(url: str, **kwargs: object) -> object:
+        asked.append(url)
+        return upstream.get(url, **kwargs)
+
+    monkeypatch.setattr(litellm.module_level_client, "get", get)
+    litellm.get_model_info.cache_clear()
+    assert _huggingface_max_tokens() == {4096}
+    first_listing: Final = len(asked)
+
+    assert _huggingface_max_tokens() == {4096}
+
+    assert (first_listing, len(asked)) == (len(_HUGGINGFACE_MODELS), len(_HUGGINGFACE_MODELS))
+    litellm.get_model_info.cache_clear()
+
+
+@pytest.mark.parametrize("model", ["ollama/price-edited-model", "huggingface/example-org/price-edited-model"])
+def test_a_price_edited_in_place_on_a_server_described_model_is_charged_on_the_next_call(
+    monkeypatch: pytest.MonkeyPatch, clock: _Clock, model: str
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    monkeypatch.setattr(litellm.module_level_client, "get", _HuggingFaceConfigs(max_position_embeddings=4096).get)
+    provider: Final = model.partition("/")[0]
+    row: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "litellm_provider": provider}
+    litellm.register_model({model: {**row, "mode": "chat", "max_tokens": 4096}})
+    try:
+        assert litellm.get_model_info(model)["input_cost_per_token"] == 0.001
+        litellm.model_cost[model]["input_cost_per_token"] = 0.5
+
+        prompt_cost, _ = litellm.cost_per_token(model=model, prompt_tokens=1000, completion_tokens=0)
+
+        assert litellm.get_model_info(model)["input_cost_per_token"] == 0.5
+        assert prompt_cost == pytest.approx(500.0)
+    finally:
+        litellm.model_cost.pop(model, None)
+        changed_in_place()
+
+
+def test_a_price_edited_in_place_on_an_ollama_model_is_the_rate_a_call_records() -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    model: Final = "ollama/rate-edited-model"
+    row: Final = {"input_cost_per_token": 0.001, "output_cost_per_token": 0.002, "litellm_provider": "ollama"}
+    litellm.register_model({model: {**row, "mode": "chat", "max_tokens": 4096}})
+    try:
+        assert litellm.utils.get_model_info_for_call(model, "ollama", None, None)["input_cost_per_token"] == 0.001
+        litellm.model_cost[model]["input_cost_per_token"] = 0.5
+
+        assert litellm.utils.get_model_info_for_call(model, "ollama", None, None)["input_cost_per_token"] == 0.5
+    finally:
+        litellm.model_cost.pop(model, None)
+        changed_in_place()
+
+
+def test_a_failed_lookup_is_not_retried_early_when_the_refresh_interval_turns_over(clock: _Clock) -> None:
+    from litellm.litellm_core_utils.model_cost_table import FailedLookup, VersionCached
+
+    asked: Final[list[str]] = []
+
+    def look_up(model: str) -> FailedLookup[str]:
+        asked.append(model)
+        return FailedLookup("unknown")
+
+    cached: Final = VersionCached(look_up, refreshed_every=60)
+    clock.now = 1019.0
+    assert cached("some-model") == "unknown"
+
+    clock.now = 1021.0
+
+    assert (cached("some-model"), asked) == ("unknown", ["some-model"])
+
+
+def test_a_caller_deleting_key_from_the_model_info_it_was_handed_still_gets_model_info_and_costs() -> None:
+    litellm.get_model_info.cache_clear()
+    handed: Final = litellm.get_model_info("gpt-4o")
+    expected_cost: Final = litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+    try:
+        del handed["key"]
+
+        assert litellm.get_model_info("gpt-4o")["max_input_tokens"] == handed["max_input_tokens"]
+        assert litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0) == expected_cost
+    finally:
+        litellm.get_model_info.cache_clear()
+
+
+class _RaisesWhenPickled:
+    def __reduce__(self) -> str:
+        raise ValueError("this value cannot be pickled")
+
+
+def test_a_row_holding_a_value_that_raises_when_pickled_is_still_priced(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.litellm_core_utils.model_cost_table import changed_in_place
+
+    litellm.get_model_info("gpt-4o")
+    expected_cost: Final = litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0)
+    try:
+        monkeypatch.setitem(litellm.model_cost["gpt-4o"], "custom_note", _RaisesWhenPickled())
+
+        assert litellm.cost_per_token(model="gpt-4o", prompt_tokens=1000, completion_tokens=0) == expected_cost
+        assert litellm.get_model_info("gpt-4o")["input_cost_per_token"] == expected_cost[0] / 1000
+    finally:
+        monkeypatch.undo()
+        changed_in_place()
 
 
 @pytest.mark.parametrize(
@@ -1170,6 +1402,7 @@ def test_server_described_models_wider_than_the_default_lru_cache_recover_once_a
     [
         ({}, 8192),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "   "}, 8192),
+        ({"DEFAULT_MAX_LRU_CACHE_SIZE": "not-a-number"}, 8192),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "0"}, 0),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128"}, 128),
         ({"DEFAULT_MAX_LRU_CACHE_SIZE": "128", "MODEL_INFO_CACHE_SIZE": "512"}, 512),

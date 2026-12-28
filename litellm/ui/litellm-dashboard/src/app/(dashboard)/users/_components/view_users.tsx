@@ -12,6 +12,7 @@ import BulkCreateUsersButton from "@/components/bulk_create_users_button";
 import { CreateUserButton } from "@/components/CreateUserButton";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import BetaBadge from "@/components/BetaBadge";
 import { PageContent, PageTabs, PageTabsBar, PageTabsTrigger } from "@/components/shared/Page";
 import { PageHeader, PageHeaderControls, PageHeaderDescription, PageHeaderTitle } from "@/components/shared/PageHeader";
 import { TabsContent } from "@/components/ui/tabs";
@@ -411,7 +412,7 @@ const ViewUserDashboard: React.FC<ViewUserDashboardProps> = ({
                   </ControlPlaneActionTooltip>
                   {managesRoles && (
                     <PageTabsTrigger value="roles" className="data-active:text-primary after:bg-primary">
-                      {t("users.page.tabs.roles")}
+                      <BetaBadge>{t("users.page.tabs.roles")}</BetaBadge>
                     </PageTabsTrigger>
                   )}
                 </PageTabsBar>

@@ -67,11 +67,11 @@ from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
     destination_backends,
+    exporting_request_destinations,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
-    request_destinations,
     request_root_http_route,
     request_root_span,
     request_traces_excluded,
@@ -309,9 +309,13 @@ class OpenTelemetryV2(CustomLogger):
             return None
         return GenAIEventRecorder(get_event_logger(provider, LITELLM_TRACER_NAME), provider.resource)
 
-    def _capture_span_content(self) -> bool:
+    def _capture_span_content(self, span: Span | None = None) -> bool:
+        """Whether content is captured: for ``span``, a destination that already dropped
+        its trace no longer asks for any."""
+        trace_id: Final = span.get_span_context().trace_id if span is not None else 0
         return self.config.capture_span_content or any(
-            captures_span_content(destination.capture_message_content) for destination in request_destinations()
+            captures_span_content(destination.capture_message_content)
+            for destination in exporting_request_destinations(trace_id)
         )
 
     # ====================================================================== #
@@ -673,7 +677,7 @@ class OpenTelemetryV2(CustomLogger):
             return None
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
-            capture_content=self._capture_span_content(),
+            capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),
