@@ -11,6 +11,7 @@ from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.anthropic.messages.utils import proxy_sub_call_logging_kwargs
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import CustomPricingLiteLLMParams, ModelResponse
@@ -31,6 +32,20 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
     if isinstance(outer_logging_obj, LiteLLMLoggingObj):
         outer_logging_obj.mark_logging_complete(event_type="sync_failure")
         outer_logging_obj.mark_logging_complete(event_type="async_failure")
+
+
+def _parent_logging_controls(
+    parent_kwargs: Mapping[str, object], completion_kwargs: Mapping[str, object]
+) -> Mapping[str, object]:
+    """The inner completion call writes the log, so it gets the request's message-logging, callback and
+    ``no-log`` settings, which the proxy stamps on the outer call from the team's or key's settings."""
+    controls: Final = {
+        **{key: value for key, value in proxy_sub_call_logging_kwargs(parent_kwargs).items() if value is not None},
+        **({"no-log": parent_kwargs["no-log"]} if "no-log" in parent_kwargs else {}),
+    }
+    return {
+        key: value for key, value in controls.items() if key != "proxy_server_request" and key not in completion_kwargs
+    }
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:
@@ -104,6 +119,9 @@ class GenerateContentToCompletionHandler:
             completion_kwargs.update(
                 {key: value for key, value in (extra_kwargs or {}).items() if key in CUSTOM_PRICING_PARAMS}
             )
+
+        else:
+            completion_kwargs.update(_parent_logging_controls(extra_kwargs or {}, completion_kwargs))
 
         if stream:
             completion_kwargs["stream"] = stream
