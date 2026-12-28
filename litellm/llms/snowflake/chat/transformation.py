@@ -19,7 +19,7 @@ import httpx
 from typing_extensions import ReadOnly
 
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
+from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
@@ -35,6 +35,7 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
+from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.types.llms.openai import (
     AllMessageValues,
     ChatCompletionToolCallChunk,
@@ -128,9 +129,10 @@ def is_snowflake_claude_model(model: str) -> bool:
 
 
 def _is_openai_reasoning_model(name: str) -> bool:
-    """Only an explicit false in the cost map turns this off, so an unlisted model gets OpenAI's current behavior."""
+    """Without a cost map flag only GPT-4 is non-reasoning, so an unlisted model gets OpenAI's current behavior."""
     row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
-    return row.get("supports_reasoning") is not False
+    flag: Final = row.get("supports_reasoning")
+    return flag if isinstance(flag, bool) else not name.startswith("openai-gpt-4")
 
 
 def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
@@ -767,6 +769,14 @@ def _openai_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock
     )
 
 
+def _exceeds_generic_chunk(chunk: Mapping[str, object]) -> bool:
+    """GenericStreamingChunk has no refusal field and holds one tool call."""
+    choices: Final = as_object_list(chunk.get("choices"))
+    choice: Final = (as_str_mapping(choices[0]) if choices else None) or {}
+    delta: Final = as_str_mapping(choice.get("delta")) or {}
+    return bool(delta.get("refusal")) or len(as_object_list(delta.get("tool_calls")) or ()) > 1
+
+
 class SnowflakeStreamingHandler(BaseModelResponseIterator):
     """
     Parse streaming events from both Snowflake endpoints.
@@ -790,8 +800,13 @@ class SnowflakeStreamingHandler(BaseModelResponseIterator):
             sync_stream=sync_stream,
             json_mode=json_mode,
         )
+        self._openai_parser: Final = OpenAIChatCompletionStreamingHandler(
+            streaming_response=None, sync_stream=sync_stream
+        )
 
     def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk | ModelResponseStream:
+        if _exceeds_generic_chunk(chunk):
+            return self._openai_parser.chunk_parser(chunk)  # pyright: ignore[reportUnknownMemberType]  # takes a bare dict
         if "choices" in chunk:
             return self._parse_openai_chunk(chunk, _openai_chunk_usage(chunk))
         return self._anthropic_parser.chunk_parser(chunk)

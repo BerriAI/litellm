@@ -24,7 +24,7 @@ from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthr
 from litellm.llms.snowflake.chat.transformation import SnowflakeConfig, SnowflakeStreamingHandler
 from litellm.litellm_core_utils.core_helpers import loads_json_object
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.types.utils import ModelResponse, ModelResponseStream, Usage
+from litellm.types.utils import Message, ModelResponse, ModelResponseStream, Usage
 from tests.thinking_after_text import FIRST, FORWARDED_TURN, SECOND, TURN, WRITTEN, assistant_turn_sent_upstream
 
 
@@ -1244,3 +1244,86 @@ def test_cost_map_decides_whether_an_openai_model_takes_reasoning_params(
     assert supported is not None
     assert accepted in supported
     assert refused not in supported
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_a_cost_map_without_the_reasoning_flag_keeps_gpt_4_1_a_non_reasoning_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    row: Final = litellm.model_cost["snowflake/openai-gpt-4.1"]
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "snowflake/openai-gpt-4.1",
+        {field: value for field, value in row.items() if field != "supports_reasoning"},
+    )
+
+    supported: Final = litellm.get_supported_openai_params(model="openai-gpt-4.1", custom_llm_provider="snowflake")
+
+    assert supported is not None
+    assert "stop" in supported
+    assert "reasoning_effort" not in supported
+
+
+def _tool_call_delta(index: int, name: str, arguments: str) -> dict[str, object]:
+    return {
+        "index": index,
+        "id": f"call_{name}",
+        "type": "function",
+        "function": {"name": name, "arguments": arguments},
+    }
+
+
+def _streamed_answer(respx_mock: respx.MockRouter, deltas: tuple[Mapping[str, object], ...], finish: str) -> Message:
+    choices: Final = (
+        *({"index": 0, "delta": delta, "finish_reason": None} for delta in deltas),
+        {"index": 0, "delta": {}, "finish_reason": finish},
+    )
+    chunk: Final = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "openai-gpt-4.1"}
+    body: Final = "".join(f"data: {json.dumps({**chunk, 'choices': [choice]})}\n\n" for choice in choices)
+    respx_mock.post("https://acct.snowflakecomputing.com/api/v2/cortex/v1/chat/completions").mock(
+        return_value=httpx.Response(
+            200, headers={"content-type": "text/event-stream"}, content=f"{body}data: [DONE]\n\n"
+        )
+    )
+    stream: Final = completion(
+        model="snowflake/openai-gpt-4.1",
+        messages=[{"role": "user", "content": "hi"}],
+        api_key="pat/fake-token",
+        api_base="https://acct.snowflakecomputing.com/api/v2",
+        stream=True,
+        **_SHARED_OPENAI_PARAMS,
+    )
+    answer: Final = litellm.stream_chunk_builder(list(stream))
+    assert isinstance(answer, ModelResponse)
+    assert answer.choices[0].finish_reason == finish
+    return answer.choices[0].message
+
+
+def test_streamed_refusal_reaches_the_caller(respx_mock: respx.MockRouter) -> None:
+    message: Final = _streamed_answer(
+        respx_mock,
+        ({"role": "assistant", "content": None, "refusal": ""}, {"refusal": "I can't "}, {"refusal": "help."}),
+        "stop",
+    )
+
+    assert message.refusal == "I can't help."
+
+
+def test_every_tool_call_in_one_streamed_chunk_reaches_the_caller(respx_mock: respx.MockRouter) -> None:
+    message: Final = _streamed_answer(
+        respx_mock,
+        (
+            {"role": "assistant", "content": "Checking."},
+            {"tool_calls": [_tool_call_delta(0, "weather", '{"city":'), _tool_call_delta(1, "time", '{"zone":')]},
+            {"tool_calls": [{"index": 0, "function": {"arguments": '"Seoul"}'}}]},
+            {"tool_calls": [{"index": 1, "function": {"arguments": '"KST"}'}}]},
+        ),
+        "tool_calls",
+    )
+
+    assert message.content == "Checking."
+    assert message.tool_calls is not None
+    assert [(call.id, call.function.name, call.function.arguments) for call in message.tool_calls] == [
+        ("call_weather", "weather", '{"city":"Seoul"}'),
+        ("call_time", "time", '{"zone":"KST"}'),
+    ]
