@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Final, Literal
+from typing import Annotated, Final, Literal
 
 from e2e_metadata import Provider
 from models import LiteLLMParamsBody
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 type LaunchRoute = Literal["anthropic", "vertex_ai", "azure_ai", "bedrock", "openai", "gemini"]
 
@@ -17,8 +18,12 @@ LAUNCH_MODELS_PATH: Final = Path(__file__).resolve().parent / "launch_models.jso
 class LaunchModels(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    models: dict[str, tuple[LaunchRoute, ...]]
-    not_launched_here: dict[str, str]
+    models: dict[str, Annotated[tuple[LaunchRoute, ...], Field(min_length=1)]]
+    not_launched_here: dict[str, Annotated[str, Field(min_length=1)]]
+
+    def launches(self, only: frozenset[LaunchRoute] | None = None) -> Iterator[tuple[str, LaunchRoute]]:
+        for model, routes in self.models.items():
+            yield from ((model, route) for route in routes if only is None or route in only)
 
 
 LAUNCH_MODELS: Final = LaunchModels.model_validate_json(LAUNCH_MODELS_PATH.read_text())

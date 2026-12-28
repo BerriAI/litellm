@@ -51,9 +51,7 @@ def _launches(route: Route, mode: Mode, only: frozenset[LaunchRoute] | None = No
                     )
                 ),
             )
-            for model, provider_routes in LAUNCH_MODELS.models.items()
-            for provider_route in provider_routes
-            if only is None or provider_route in only
+            for model, provider_route in LAUNCH_MODELS.launches(only)
         ],
     )
 
@@ -77,7 +75,10 @@ def _unless_refused(hold_conversation: Callable[[], Conversation], attempts: int
 def _assert_agent_finishes(hold_conversation: Callable[[], Conversation]) -> None:
     conversation: Final = _unless_refused(hold_conversation)
     assert conversation.tool_calls, "the model never called the tool, so no tool turn was replayed"
-    assert conversation.last_answer.strip(), "the conversation ended without an answer"
+    assert str(conversation.units) in conversation.last_answer, (
+        f"the tool returned {conversation.units} units in the first turn, and the last answer does not repeat it, so "
+        f"the model lost the tool result or the earlier turns: {conversation.last_answer!r}"
+    )
 
 
 class TestModelLaunch:

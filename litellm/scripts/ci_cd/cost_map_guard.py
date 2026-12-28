@@ -245,8 +245,11 @@ def _launch_model_names(launch_models: str) -> frozenset[str] | str:
     parsed: Final = _parse_object(launch_models, LAUNCH_MODELS_PATH)
     if isinstance(parsed, str):
         return parsed
-    sections: Final = (parsed.get("models"), parsed.get("not_launched_here"))
-    return frozenset(name for section in sections if isinstance(section, dict) for name in section)
+    return frozenset(_filled(parsed.get("models"))) | frozenset(_filled(parsed.get("not_launched_here")))
+
+
+def _filled(section: object) -> tuple[str, ...]:
+    return tuple(name for name, value in section.items() if value) if isinstance(section, dict) else ()
 
 
 def _needs_launch(entry: Mapping[str, object]) -> bool:
@@ -266,7 +269,8 @@ def launch_failures(base: Snapshot, head_map: CostMap, merged: Snapshot | None) 
         return (listed,)
     return tuple(
         f"{key} is a new model that no launch test covers; add {name} to models in {LAUNCH_MODELS_PATH} with every "
-        "provider route that serves it, or to not_launched_here with the reason it cannot run there"
+        "provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave neither "
+        "empty"
         for key, entry in _entries(head_map).items()
         if key not in base_map
         and _needs_launch(entry)

@@ -7,12 +7,14 @@ the SDK's own error out of the conversation."""
 from __future__ import annotations
 
 import json
+import secrets
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
 import anthropic
 import openai
+from e2e_metadata import step
 from anthropic.types import MessageParam, ToolParam
 from openai.types.chat import ChatCompletionMessage, ChatCompletionMessageParam, ChatCompletionToolParam
 from openai.types.responses import (
@@ -33,7 +35,6 @@ TOOL_SCHEMA: Final[dict[str, object]] = {
     "properties": {"warehouse": {"type": "string"}},
     "required": ["warehouse"],
 }
-TOOL_RESULT: Final = json.dumps({"units": 4711})
 MAX_REQUESTS_PER_TURN: Final = 6
 MAX_OUTPUT_TOKENS: Final = 16000
 
@@ -51,7 +52,7 @@ USER_TURNS: Final = (
         "sentence with your first impression. Then think again about transport links and labour cost. Then write "
         "your final answer in two sentences."
     ),
-    "Thanks. Now say which city you picked in one word.",
+    "Thanks. Now tell me only the number of units get_inventory reported for the first warehouse you checked.",
 )
 
 
@@ -59,6 +60,15 @@ USER_TURNS: Final = (
 class Conversation:
     tool_calls: int
     last_answer: str
+    units: int
+
+
+def _fresh_units() -> int:
+    return 100 + secrets.randbelow(900)
+
+
+def _tool_result(units: int) -> str:
+    return json.dumps({"units": units})
 
 
 class ConversationStalled(AssertionError):
@@ -71,12 +81,12 @@ class ModelRefused(AssertionError):
 
 def _refused(response: Response) -> bool:
     filtered: Final = response.incomplete_details is not None and response.incomplete_details.reason == "content_filter"
-    return filtered or any(
-        part.type == "refusal"
-        for item in response.output
-        if isinstance(item, ResponseOutputMessage)
-        for part in item.content
-    )
+    messages: Final = tuple(item for item in response.output if isinstance(item, ResponseOutputMessage))
+    return filtered or any(_has_refusal(message) for message in messages)
+
+
+def _has_refusal(message: ResponseOutputMessage) -> bool:
+    return any(part.type == "refusal" for part in message.content)
 
 
 def _responses_reply(
@@ -125,11 +135,15 @@ def _responses_reply(
     return last.response
 
 
+@step(
+    "Hold a tool-calling conversation with {model} on /v1/responses, stream: {stream}, resend history: {resend_history}"
+)
 def hold_responses_conversation(
     client: openai.OpenAI, model: str, *, stream: bool, resend_history: bool
 ) -> Conversation:
     history: tuple[ResponseInputItemParam, ...] = ()
     previous: str | None = None
+    units: Final = _fresh_units()
     tool_calls = 0
     text = ""
     for prompt in USER_TURNS:
@@ -157,11 +171,12 @@ def hold_responses_conversation(
             if not calls:
                 break
             pending = tuple(
-                {"type": "function_call_output", "call_id": call.call_id, "output": TOOL_RESULT} for call in calls
+                {"type": "function_call_output", "call_id": call.call_id, "output": _tool_result(units)}
+                for call in calls
             )
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text)
+    return Conversation(tool_calls, text, units)
 
 
 def _chat_reply(
@@ -197,8 +212,10 @@ def _chat_reply(
             raise ModelRefused(str(refusal)) from refusal
 
 
+@step("Hold a tool-calling conversation with {model} on /v1/chat/completions, stream: {stream}")
 def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -> Conversation:
     history: tuple[ChatCompletionMessageParam, ...] = ()
+    units: Final = _fresh_units()
     tool_calls = 0
     text = ""
     for prompt in USER_TURNS:
@@ -210,7 +227,10 @@ def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -
                 *history,
                 cast(ChatCompletionMessageParam, message.model_dump(exclude_none=True, exclude={"parsed"})),
                 *(
-                    cast(ChatCompletionMessageParam, {"role": "tool", "tool_call_id": call.id, "content": TOOL_RESULT})
+                    cast(
+                        ChatCompletionMessageParam,
+                        {"role": "tool", "tool_call_id": call.id, "content": _tool_result(units)},
+                    )
                     for call in calls
                 ),
             )
@@ -220,12 +240,14 @@ def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -
                 break
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text)
+    return Conversation(tool_calls, text, units)
 
 
+@step("Hold a streamed tool-calling conversation with {model} on /v1/messages")
 def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conversation:
     tool: Final[ToolParam] = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_SCHEMA}
     history: tuple[MessageParam, ...] = ()
+    units: Final = _fresh_units()
     tool_calls = 0
     text = ""
     for prompt in USER_TURNS:
@@ -263,10 +285,11 @@ def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conve
                 {
                     "role": "user",
                     "content": [
-                        {"type": "tool_result", "tool_use_id": call.id, "content": TOOL_RESULT} for call in calls
+                        {"type": "tool_result", "tool_use_id": call.id, "content": _tool_result(units)}
+                        for call in calls
                     ],
                 },
             )
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
-    return Conversation(tool_calls, text)
+    return Conversation(tool_calls, text, units)

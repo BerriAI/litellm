@@ -401,10 +401,16 @@ def test_a_new_model_missing_from_the_launch_list_fails(
     key: str, provider: str, mode: str, name: str, bot: bool
 ) -> None:
     unlisted: Final = _adding(key, _launch_list(), litellm_provider=provider, mode=mode)
-    assert _failures(unlisted, base=LAUNCH_BASE, bot=bot) == (
+    expected: Final = (
         f"{key} is a new model that no launch test covers; add {name} to models in {guard.LAUNCH_MODELS_PATH} with "
-        "every provider route that serves it, or to not_launched_here with the reason it cannot run there",
+        "every provider route that serves it, or to not_launched_here with the reason it cannot run there, and leave "
+        "neither empty"
     )
+    assert _failures(unlisted, base=LAUNCH_BASE, bot=bot) == (expected,)
+    for empty in (json.dumps({"models": {name: []}}), json.dumps({"not_launched_here": {name: ""}})):
+        assert _failures(_adding(key, empty, litellm_provider=provider, mode=mode), base=LAUNCH_BASE, bot=bot) == (
+            expected,
+        )
     for listed in (_launch_list(models=(name,)), _launch_list(not_launched_here=(name,))):
         assert _failures(_adding(key, listed, litellm_provider=provider, mode=mode), base=LAUNCH_BASE, bot=bot) == ()
 
