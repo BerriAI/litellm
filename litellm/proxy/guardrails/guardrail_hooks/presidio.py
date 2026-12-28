@@ -1325,7 +1325,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 "This may indicate a missing caller update."
             )
             request_data = {}
-        if not request_data.get("metadata"):
+        if not isinstance(request_data.get("metadata"), dict):
             request_data["metadata"] = {}
         if "pii_tokens" not in request_data["metadata"]:
             request_data["metadata"]["pii_tokens"] = {}

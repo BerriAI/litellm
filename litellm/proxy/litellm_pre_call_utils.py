@@ -65,6 +65,7 @@ from litellm.constants import (
     SESSION_ID_OMITTED_METADATA_KEY,
     TYPESAFE_DANGER_ZONE_HEADER_PREFIX,
     UI_SESSION_TOKEN_TEAM_ID,
+    UNSCANNED_REASONING_KWARG,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
     WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
@@ -3669,6 +3670,7 @@ def refresh_proxy_server_request_body_snapshot(
                 "_litellm_strip_stream_usage",
                 "_headroom_request_context",
                 SENT_SESSION_ID_PARAM_KEY,
+                UNSCANNED_REASONING_KWARG,
             }
         )
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS

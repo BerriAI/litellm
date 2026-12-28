@@ -3869,8 +3869,15 @@ AUDIT_GUARDRAIL_FIELDS: Final[frozenset[str]] = frozenset(
         "guardrail_cost_by_unit",
         "guardrail_cost_in_spend",
         "guardrail_scope",
+        "replayed_reasoning_scan",
     }
 )
+
+
+class ReplayedReasoningScanResult(TypedDict, total=False):
+    guardrail_status: ReadOnly[GuardrailStatus]
+    duration: ReadOnly[float | None]
+    masked_entity_count: ReadOnly[Mapping[str, int] | None]
 
 
 class StandardLoggingGuardrailInformation(TypedDict, total=False):
@@ -3962,6 +3969,11 @@ class StandardLoggingGuardrailInformation(TypedDict, total=False):
     guardrail_scope: ReadOnly[str | None]
     """The part of the request this entry scanned when it is not the request as a whole, e.g.
     ``replayed_reasoning`` for the scan of reasoning a client replays in earlier assistant turns."""
+
+    replayed_reasoning_scan: ReadOnly[ReplayedReasoningScanResult | None]
+    """The outcome of this guardrail's separate scan of the reasoning the client replays, which runs
+    alongside the main scan and is folded into this entry: the entry keeps the worse status and the
+    longer duration of the two."""
 
 
 class EvalVerdict(TypedDict, total=False):

@@ -6,13 +6,15 @@ import threading
 from copy import deepcopy
 from itertools import chain
 from collections.abc import Callable, Iterator, Mapping
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import httpx
 import pytest
+import respx
 from fakeredis import TcpFakeServer
 
 import litellm
+from litellm.caching import DualCache
 from litellm.exceptions import GuardrailRaisedException
 from litellm.integrations.custom_guardrail import CustomGuardrail, guardrail_log_entries, guardrail_scope
 from litellm.integrations.custom_logger import CustomLogger
@@ -21,10 +23,12 @@ from litellm.types.guardrails import GuardrailEventHooks
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import REPLAYED_REASONING_SCOPE
-from litellm.llms.base_llm.guardrail_translation.utils import UnappliableRequestRewrite
 from litellm.llms.openai.chat.guardrail_translation.handler import OpenAIChatCompletionsHandler
 from litellm.llms.openai.responses.guardrail_translation.handler import OpenAIResponsesHandler
 from litellm.types.utils import GenericGuardrailAPIInputs
+
+if TYPE_CHECKING:
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 CANARY: Final = "CANARY-7"
 MASKED: Final = "[MASKED]"
@@ -877,12 +881,21 @@ class CountingMaskingGuardrail(CanaryMaskingGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_the_replayed_reasoning_scan_is_labelled_in_the_guardrail_log(targets: litellm.Router) -> None:
+async def test_the_replayed_reasoning_scan_is_reported_inside_the_guardrails_one_log_entry(
+    targets: litellm.Router,
+) -> None:
     data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
 
     await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CountingMaskingGuardrail())
 
-    assert [entry.get("guardrail_scope") for entry in guardrail_log_entries(data)] == [None, REPLAYED_REASONING_SCOPE]
+    (entry,) = guardrail_log_entries(data)
+    assert "guardrail_scope" not in entry
+    assert entry["guardrail_status"] == "guardrail_intervened"
+    assert entry["replayed_reasoning_scan"] == {
+        "guardrail_status": "guardrail_intervened",
+        "duration": None,
+        "masked_entity_count": {"CANARY": 1},
+    }
 
 
 @pytest.mark.asyncio
@@ -1015,13 +1028,15 @@ class TextDroppingGuardrail(CustomGuardrail):
 
 
 @pytest.mark.asyncio
-async def test_a_guardrail_that_returns_fewer_reasoning_texts_is_rejected(targets: litellm.Router) -> None:
+async def test_reasoning_a_guardrail_answers_with_fewer_texts_and_no_rows_goes_out_empty(
+    targets: litellm.Router,
+) -> None:
     turn: Final = _turn(reasoning_content=f"Plan {CANARY}", thinking=f"Also {CANARY}")
+    data: Final = _chat_request("deepseek", deepcopy(turn))
 
-    with pytest.raises(UnappliableRequestRewrite):
-        await _chat_handler(targets).process_input_messages(
-            data=_chat_request("deepseek", turn), guardrail_to_apply=TextDroppingGuardrail()
-        )
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=TextDroppingGuardrail())
+
+    assert data["messages"][1] == {**turn, "reasoning_content": "", "thinking": ""}
 
 
 @pytest.mark.asyncio
@@ -1601,10 +1616,14 @@ class AttemptCapture(CustomLogger):
         super().__init__()
         self.requests: dict[str, str] = {}
         self.kwarg_names: set[str] = set()
+        self.stored_bodies: list[dict[str, object]] = []
 
     async def async_pre_call_deployment_hook(self, kwargs: dict[str, object], call_type: object) -> None:
         self.requests[str(kwargs.get("model"))] = json.dumps(kwargs.get("messages") or kwargs.get("input"), default=str)
         self.kwarg_names.update(kwargs)
+        proxy_server_request: Final = kwargs.get("proxy_server_request")
+        if isinstance(proxy_server_request, dict):
+            self.stored_bodies.append(proxy_server_request["body"])
 
 
 CLAUDE_MODEL: Final = "anthropic/claude-sonnet-4-5"
@@ -2502,3 +2521,526 @@ async def test_an_unguarded_request_after_a_guarded_one_skips_the_deployment_ano
     await this_instance.acompletion(**_chat_request("split", _turn()))
 
     assert list(capture.requests) == [CLAUDE_MODEL]
+
+
+HANDLERS: Final = {"chat": _chat_handler, "messages": _messages_handler, "responses": _responses_handler}
+TWO_REASONING_TEXTS: Final = {
+    "chat": {
+        "model": "deepseek",
+        "messages": [
+            {"role": "user", "content": "What did you plan?"},
+            _turn(reasoning_content=f"First {CANARY}"),
+            {"role": "user", "content": "And then?"},
+            _turn(reasoning_content=f"Second {CANARY}"),
+            {"role": "user", "content": "Go on."},
+        ],
+    },
+    "messages": {
+        "model": "deepseek",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "What did you plan?"}]},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": f"First {CANARY}"},
+                    {"type": "thinking", "thinking": f"Second {CANARY}"},
+                    {"type": "text", "text": "Done."},
+                ],
+            },
+            {"role": "user", "content": [{"type": "text", "text": "Go on."}]},
+        ],
+    },
+    "responses": _responses_request("deepseek", _summary_item(f"First {CANARY}", f"Second {CANARY}")),
+}
+
+
+def _hiddenlayer_answer(request: httpx.Request) -> httpx.Response:
+    scanned: Final = json.dumps(json.loads(request.content)["input"]["messages"])
+    if CANARY not in scanned:
+        return httpx.Response(200, json={"evaluation": {"action": "Allow"}})
+    return httpx.Response(
+        200,
+        json={
+            "evaluation": {"action": "Redact"},
+            "modified_data": {"input": {"messages": [{"role": "assistant", "content": "[REDACTED]"}]}},
+        },
+    )
+
+
+@pytest.fixture
+def httpx_transport(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    yield
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+async def test_a_hiddenlayer_redaction_of_several_reasoning_texts_lets_the_request_through_without_them(
+    route: str, targets: litellm.Router, httpx_transport: None
+) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.hiddenlayer.hiddenlayer import HiddenlayerGuardrail
+
+    data: Final = deepcopy(TWO_REASONING_TEXTS[route])
+    with respx.mock(assert_all_called=False) as mock:
+        mock.post("https://hiddenlayer.internal/detection/v1/interactions").mock(side_effect=_hiddenlayer_answer)
+        guardrail: Final = HiddenlayerGuardrail(api_base="https://hiddenlayer.internal", guardrail_name="hiddenlayer")
+        await HANDLERS[route](targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    assert CANARY not in json.dumps(data)
+    assert "Go on." in json.dumps(data)
+
+
+class OneTextManyRowsGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="one-text-many-rows")
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        rows: Final = inputs.get("structured_messages") or []
+        if not any(CANARY in json.dumps(row.get("content")) for row in rows):
+            return inputs
+        return {**inputs, "texts": [MASKED], "structured_messages": _rows_masked(json.loads(json.dumps(rows)))}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["chat", "messages", "responses"])
+async def test_reasoning_is_masked_from_the_rows_when_a_guardrail_answers_with_fewer_texts(
+    route: str, targets: litellm.Router
+) -> None:
+    data: Final = deepcopy(TWO_REASONING_TEXTS[route])
+
+    await HANDLERS[route](targets).process_input_messages(data=data, guardrail_to_apply=OneTextManyRowsGuardrail())
+
+    assert CANARY not in json.dumps(data)
+    assert json.dumps(data).count(f"First {MASKED}") == json.dumps(data).count(f"Second {MASKED}") == 1
+
+
+class PreCallCanaryBlockingGuardrail(CanaryBlockingGuardrail):
+    def __init__(self) -> None:
+        CustomGuardrail.__init__(
+            self, guardrail_name="canary-block-pre-call", event_hook=GuardrailEventHooks.pre_call, default_on=True
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route_type", "path", "body"), ROUTES_WITH_SIGNED_HISTORY)
+async def test_the_stored_request_body_never_carries_the_unscanned_reasoning_record(
+    route_type: str, path: str, body: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm.constants import UNSCANNED_REASONING_KWARG
+
+    capture: Final = await _served_through_the_proxy(
+        route_type, path, body, PreCallCanaryBlockingGuardrail(), monkeypatch
+    )
+
+    assert capture.stored_bodies
+    assert all(UNSCANNED_REASONING_KWARG not in stored for stored in capture.stored_bodies)
+
+
+class TimedCanaryGuardrail(CustomGuardrail):
+    def __init__(self, *, reasoning_logs_first: bool, blocks: bool = False) -> None:
+        super().__init__(guardrail_name="timed-canary")
+        self.reasoning_logs_first: Final = reasoning_logs_first
+        self.blocks: Final = blocks
+
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        reasoning: Final = guardrail_scope.get() == REPLAYED_REASONING_SCOPE
+        if reasoning != self.reasoning_logs_first:
+            await asyncio.sleep(0.02)
+        texts: Final = inputs.get("texts", [])
+        hits: Final = sum(CANARY in text for text in texts)
+        self.add_standard_logging_guardrail_information_to_request_data(
+            guardrail_json_response={"hits": hits},
+            request_data=request_data,
+            guardrail_status="guardrail_intervened" if hits else "success",
+            start_time=1700.1 if reasoning else 1700.0,
+            end_time=1700.4 if reasoning else 1700.2,
+            duration=0.3 if reasoning else 0.2,
+            masked_entity_count={"CANARY": hits} if hits else {},
+        )
+        if hits and self.blocks:
+            raise GuardrailRaisedException(guardrail_name=self.guardrail_name, message="canary found")
+        return {**inputs, "texts": [text.replace(CANARY, MASKED) for text in texts]}
+
+
+def _span_exporter(monkeypatch: pytest.MonkeyPatch) -> "InMemorySpanExporter":
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from litellm.integrations.otel import OpenTelemetryV2Config
+    from litellm.integrations.otel.logger import OpenTelemetryV2
+    from litellm.integrations.otel.plumbing import providers
+    from litellm.proxy import proxy_server
+
+    config: Final = OpenTelemetryV2Config(exporter="in_memory")
+    exporter: Final = InMemorySpanExporter()
+    logger: Final = OpenTelemetryV2(
+        config=config, tracer_provider=providers.build_tracer_provider(config, exporter=exporter)
+    )
+    monkeypatch.setattr(proxy_server, "open_telemetry_logger", logger)
+    return exporter
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reasoning_logs_first", [False, True], ids=["main-first", "reasoning-first"])
+async def test_a_guardrail_logs_one_entry_holding_its_reasoning_scan_and_keeps_both_spans(
+    reasoning_logs_first: bool, targets: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    exporter: Final = _span_exporter(monkeypatch)
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(targets).process_input_messages(
+        data=data, guardrail_to_apply=TimedCanaryGuardrail(reasoning_logs_first=reasoning_logs_first)
+    )
+
+    (entry,) = guardrail_log_entries(data)
+    assert (entry["guardrail_status"], entry["duration"], entry["start_time"], entry["end_time"]) == (
+        "guardrail_intervened",
+        0.3,
+        1700.0,
+        1700.4,
+    )
+    assert entry["guardrail_response"] == {"hits": 0}
+    assert entry["replayed_reasoning_scan"] == {
+        "guardrail_status": "guardrail_intervened",
+        "duration": 0.3,
+        "masked_entity_count": {"CANARY": 1},
+    }
+    assert sorted(span.name for span in exporter.get_finished_spans()) == [
+        "execute_guardrail timed-canary",
+        "execute_guardrail timed-canary replayed_reasoning",
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("latest_message", "reasoning_logs_first"),
+    [
+        pytest.param("Go on.", False, id="the-reasoning-scan-blocks"),
+        pytest.param(f"Go on, {CANARY}.", True, id="the-main-scan-blocks-after-it"),
+    ],
+)
+async def test_a_blocked_request_still_logs_one_entry_holding_its_reasoning_scan(
+    latest_message: str, reasoning_logs_first: bool, targets: litellm.Router
+) -> None:
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+    data["messages"][-1]["content"] = latest_message
+
+    with pytest.raises(GuardrailRaisedException):
+        await _chat_handler(targets).process_input_messages(
+            data=data,
+            guardrail_to_apply=TimedCanaryGuardrail(reasoning_logs_first=reasoning_logs_first, blocks=True),
+        )
+
+    (entry,) = guardrail_log_entries(data)
+    assert entry["guardrail_status"] == "guardrail_intervened"
+    assert entry["replayed_reasoning_scan"]["guardrail_status"] == "guardrail_intervened"
+
+
+class MetadataReplacingGuardrail(CanaryMaskingGuardrail):
+    async def apply_guardrail(
+        self,
+        inputs: GenericGuardrailAPIInputs,
+        request_data: dict[str, object],
+        input_type: Literal["request", "response"],
+        logging_obj: LiteLLMLoggingObj | None = None,
+    ) -> GenericGuardrailAPIInputs:
+        metadata: Final = request_data.get("metadata") or {}
+        scope: Final = guardrail_scope.get() or "request"
+        request_data["metadata"] = {**metadata, "scanned_by": {**metadata.get("scanned_by", {}), scope: "done"}}
+        return await super().apply_guardrail(inputs, request_data, input_type, logging_obj)
+
+
+@pytest.mark.asyncio
+async def test_what_a_guardrail_records_on_a_metadata_dict_it_replaces_in_the_reasoning_scan_reaches_the_request(
+    targets: litellm.Router,
+) -> None:
+    data: Final = {**_chat_request("deepseek", deepcopy(REASONING_CONTENT)), "metadata": {"user_id": "u-1"}}
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=MetadataReplacingGuardrail())
+
+    assert data["metadata"]["user_id"] == "u-1"
+    assert data["metadata"]["scanned_by"] == {"request": "done", REPLAYED_REASONING_SCOPE: "done"}
+
+
+DEEPSEEK_TOOL_CALL_TURNS: Final = {
+    "model": "claude",
+    "messages": [
+        {"role": "user", "content": "What is the weather in Paris?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": f"Plan {CANARY}",
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "weather", "arguments": '{"city": "Paris"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": "Sunny"},
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Check the forecast too",
+            "tool_calls": [
+                {"id": "call_2", "type": "function", "function": {"name": "forecast", "arguments": '{"city": "Paris"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_2", "content": "Rain tomorrow"},
+        {"role": "user", "content": "Go on."},
+    ],
+}
+FALLBACK_ONLY_REQUESTS: Final = [
+    pytest.param("chat", DEEPSEEK_TOOL_CALL_TURNS, id="chat-tool-call-turns"),
+    pytest.param("messages", _messages_beside_signed_block(), id="messages-unsigned-beside-signed"),
+    pytest.param(
+        "responses",
+        _responses_request("claude", {**_summary_item(f"Plan {CANARY}"), "encrypted_content": "gAAAAB"}),
+        id="responses-summary-beside-openai-reasoning",
+    ),
+]
+
+
+def _routed(router: litellm.Router, route: str) -> Callable[..., object]:
+    return {"chat": router.acompletion, "messages": router.aanthropic_messages, "responses": router.aresponses}[route]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("route", "request_body"), FALLBACK_ONLY_REQUESTS)
+async def test_a_fallback_gets_the_masked_reasoning_only_it_reads(
+    route: str, request_body: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    router: Final = _hop_router("deepseek")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = deepcopy(request_body)
+    await HANDLERS[route](router).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    await _routed(router, route)(**data)
+
+    assert f"Plan {MASKED}" in capture.requests[DEEPSEEK_MODEL]
+    assert CANARY not in capture.requests[DEEPSEEK_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_only_the_blocked_reasoning_a_fallback_reads_is_kept_off_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    router: Final = _hop_router("deepseek")
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    data: Final = deepcopy(DEEPSEEK_TOOL_CALL_TURNS)
+    await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+
+    response: Final = await router.acompletion(**data)
+
+    assert response.choices[0].message.content == "ok"
+    assert "Check the forecast too" in capture.requests[DEEPSEEK_MODEL]
+    assert CANARY not in capture.requests[DEEPSEEK_MODEL]
+
+
+TEMPLATE_FETCHING_DEPLOYMENTS: Final = [
+    pytest.param({"model": "sagemaker/acme-chat-endpoint", "aws_region_name": "us-east-1"}, id="sagemaker"),
+    pytest.param({"model": "replicate/acme/chat-model"}, id="replicate"),
+    pytest.param({"model": "predibase/acme-chat", "api_base": "https://serving.app.predibase.com"}, id="predibase"),
+    pytest.param(
+        {
+            "model": "bedrock/llama/arn:aws:bedrock:us-east-1:123456789012:imported-model/acme",
+            "aws_region_name": "us-east-1",
+        },
+        id="bedrock-imported-llama",
+    ),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("litellm_params", TEMPLATE_FETCHING_DEPLOYMENTS)
+async def test_the_probe_fetches_no_chat_template_and_scans_the_reasoning_of_a_target_that_would(
+    litellm_params: dict[str, object],
+) -> None:
+    router: Final = litellm.Router(model_list=[{"model_name": "templated", "litellm_params": dict(litellm_params)}])
+    data: Final = _chat_request("templated", deepcopy(REASONING_CONTENT))
+    with respx.mock(assert_all_called=False) as mock:
+        hub: Final = mock.route(host="huggingface.co").respond(404)
+        await _chat_handler(router).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert hub.call_count == 0
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+async def test_the_probe_neither_fetches_nor_caches_the_anthropic_beta_header_config(
+    targets: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from litellm import anthropic_beta_headers_manager
+
+    monkeypatch.setattr(anthropic_beta_headers_manager, "_BETA_HEADERS_CONFIG", None)
+    monkeypatch.delenv("LITELLM_LOCAL_ANTHROPIC_BETA_HEADERS", raising=False)
+    data: Final = _chat_request("kimi-anthropic", deepcopy(REASONING_CONTENT))
+    with respx.mock(assert_all_called=False) as mock:
+        github: Final = mock.route(host="raw.githubusercontent.com").respond(404)
+        await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=CanaryMaskingGuardrail())
+
+    assert github.call_count == 0
+    assert anthropic_beta_headers_manager.loaded_beta_headers_config() is None
+    assert data["messages"][1] == _with_canary_masked(REASONING_CONTENT)
+
+
+@pytest.mark.asyncio
+async def test_a_watsonx_deployment_is_probed_with_the_project_id_its_calls_send() -> None:
+    from litellm._logging import verbose_logger
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "granite",
+                "litellm_params": {
+                    "model": "watsonx_text/ibm/granite-3-8b-instruct",
+                    "project_id": "project-1",
+                    "api_base": "https://us-south.ml.cloud.ibm.com",
+                },
+            }
+        ]
+    )
+    recorded: Final = _RecordedWarnings()
+    guardrail: Final = CanaryMaskingGuardrail()
+    verbose_logger.addHandler(recorded)
+    try:
+        await _chat_handler(router).process_input_messages(
+            data=_chat_request("granite", deepcopy(REASONING_CONTENT)), guardrail_to_apply=guardrail
+        )
+    finally:
+        verbose_logger.removeHandler(recorded)
+
+    assert [message for message in recorded.messages if "could not be built" in message] == []
+    assert not guardrail.saw_canary()
+
+
+def _presidio() -> CustomGuardrail:
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _OPTIONAL_PresidioPIIMasking
+
+    class LocalPresidio(_OPTIONAL_PresidioPIIMasking):
+        async def analyze_text(self, text: str, presidio_config: object, request_data: dict[str, object]) -> object:
+            start: Final = text.find(PHONE)
+            if start < 0:
+                await asyncio.sleep(0.02)
+                return []
+            return [{"entity_type": "PHONE_NUMBER", "start": start, "end": start + len(PHONE), "score": 0.99}]
+
+        async def _post_presidio_anonymize(self, text: str, analyze_results: object) -> object:
+            return {"text": text.replace(PHONE, "<PHONE_NUMBER>"), "items": [{"entity_type": "PHONE_NUMBER"}]}
+
+    return LocalPresidio(
+        guardrail_name="presidio",
+        event_hook="pre_call",
+        output_parse_pii=True,
+        presidio_analyzer_api_base="http://presidio-analyzer.internal/",
+        presidio_anonymizer_api_base="http://presidio-anonymizer.internal/",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("route", "request_body"),
+    [
+        pytest.param(
+            "chat",
+            {**_chat_request("deepseek", _turn(reasoning_content=f"Call me at {PHONE}")), "metadata": {}},
+            id="chat",
+        ),
+        pytest.param(
+            "messages",
+            {
+                **_messages_request("deepseek", {"type": "thinking", "thinking": f"Call me at {PHONE}"}),
+                "litellm_metadata": {},
+            },
+            id="messages",
+        ),
+    ],
+)
+async def test_presidio_keeps_the_tokens_it_masks_replayed_reasoning_with_on_the_request(
+    route: str, request_body: dict[str, object], targets: litellm.Router
+) -> None:
+    data: Final = deepcopy(request_body)
+
+    await HANDLERS[route](targets).process_input_messages(data=data, guardrail_to_apply=_presidio())
+
+    assert PHONE not in json.dumps(data["messages"])
+    assert PHONE in data["metadata"]["pii_tokens"].values()
+
+
+class SlowSessionCache(DualCache):
+    async def async_get_cache(self, key: str, *args: object, **kwargs: object) -> object:
+        cached: Final = await super().async_get_cache(key, *args, **kwargs)
+        await asyncio.sleep(0.01)
+        return cached
+
+
+@pytest.mark.asyncio
+async def test_bedrock_remembers_both_the_reasoning_and_the_main_text_it_scanned_for_a_session(
+    targets: litellm.Router, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
+
+    session_cache: Final = SimpleNamespace(internal_usage_cache=SimpleNamespace(dual_cache=SlowSessionCache()))
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", session_cache)
+    scanned: Final[list[str]] = []
+
+    def bedrock(request: httpx.Request) -> httpx.Response:
+        scanned.extend(item["text"]["text"] for item in json.loads(request.content)["content"])
+        return httpx.Response(200, json={"action": "NONE", "outputs": [], "assessments": []})
+
+    guardrail: Final = BedrockGuardrail(
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_region_name="us-east-1",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+        only_scan_new_messages=True,
+    )
+    request: Final = {
+        **_chat_request("deepseek", _turn(reasoning_content="Plan the trip")),
+        "litellm_session_id": "session-1",
+    }
+    await _chat_handler(targets).process_input_messages(data=deepcopy(request), guardrail_to_apply=guardrail)
+    first_scan: Final = tuple(scanned)
+
+    await _chat_handler(targets).process_input_messages(data=deepcopy(request), guardrail_to_apply=guardrail)
+
+    assert "Plan the trip" in first_scan
+    assert tuple(scanned) == first_scan
+
+
+@pytest.mark.asyncio
+async def test_panw_reports_the_replayed_reasoning_it_never_scans_as_not_run(targets: litellm.Router) -> None:
+    from litellm.proxy.guardrails.guardrail_hooks.panw_prisma_airs.panw_prisma_airs import PanwPrismaAirsHandler
+
+    guardrail: Final = PanwPrismaAirsHandler(
+        guardrail_name="panw",
+        api_key="panw-test-key",
+        profile_name="default",
+        api_base="https://panw.internal",
+        http_client=AsyncHTTPHandler(
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"action": "allow", "category": "benign"}))
+        ),
+    )
+    data: Final = _chat_request("deepseek", deepcopy(REASONING_CONTENT))
+
+    await _chat_handler(targets).process_input_messages(data=data, guardrail_to_apply=guardrail)
+
+    (entry,) = guardrail_log_entries(data)
+    assert entry["guardrail_status"] == "success"
+    assert entry["replayed_reasoning_scan"]["guardrail_status"] == "not_run"

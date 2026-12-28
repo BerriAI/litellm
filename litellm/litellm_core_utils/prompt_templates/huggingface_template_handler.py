@@ -5,6 +5,7 @@ from typing import Final, Literal
 from pydantic import TypeAdapter
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
+from litellm.litellm_core_utils.network_fetch_guard import refuse_network_fetch
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
@@ -57,6 +58,7 @@ def get_tokenizer_config(hf_model_name: str) -> _TokenizerConfigResult:
     """
     try:
         url: Final = f"https://huggingface.co/{hf_model_name}/raw/main/tokenizer_config.json"
+        refuse_network_fetch(url)
         client: Final = get_httpx_client()
         response: Final = client.get(url=url)
     except Exception as e:
@@ -83,6 +85,7 @@ async def aget_tokenizer_config(hf_model_name: str) -> _TokenizerConfigResult:
     """
     try:
         url: Final = f"https://huggingface.co/{hf_model_name}/raw/main/tokenizer_config.json"
+        refuse_network_fetch(url)
         client: Final = get_async_httpx_client(
             llm_provider=httpxSpecialProvider.PromptFactory,
         )
@@ -110,6 +113,7 @@ def get_chat_template_file(hf_model_name: str) -> _ChatTemplateFileResult:
         Dict with 'status' and optionally 'chat_template' keys
     """
     template_filenames: Final = ["chat_template.jinja", "chat_template.jinja2"]
+    refuse_network_fetch(f"https://huggingface.co/{hf_model_name}/raw/main/{template_filenames[0]}")
     client: Final = get_httpx_client()
 
     for filename in template_filenames:
@@ -141,6 +145,7 @@ async def aget_chat_template_file(hf_model_name: str) -> _ChatTemplateFileResult
         Dict with 'status' and optionally 'chat_template' keys
     """
     template_filenames: Final = ["chat_template.jinja", "chat_template.jinja2"]
+    refuse_network_fetch(f"https://huggingface.co/{hf_model_name}/raw/main/{template_filenames[0]}")
     client: Final = get_async_httpx_client(
         llm_provider=httpxSpecialProvider.PromptFactory,
     )

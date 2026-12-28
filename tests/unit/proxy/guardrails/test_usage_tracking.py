@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE
 from litellm.proxy.guardrails import usage_tracking
 from litellm.proxy.guardrails.usage_tracking import (
     _MAX_PENDING_ROWS,
@@ -129,48 +128,6 @@ async def test_flagged_status_counts_as_flagged_not_passed_or_blocked():
         1,
         1,
     )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("main_status", "reasoning_status", "evaluated_passed_blocked"),
-    [
-        ("success", "guardrail_intervened", (1, 0, 1)),
-        ("guardrail_intervened", "success", (1, 0, 1)),
-        ("guardrail_intervened", "guardrail_intervened", (1, 0, 1)),
-        ("success", "success", (1, 1, 0)),
-        ("not_run", "guardrail_intervened", (1, 0, 1)),
-    ],
-)
-async def test_a_guardrails_replayed_reasoning_scan_counts_inside_its_one_evaluation_of_the_request(
-    main_status: str, reasoning_status: str, evaluated_passed_blocked: tuple[int, int, int]
-) -> None:
-    prisma: Final = _prisma()
-    entries: Final = [
-        {"guardrail_id": "presidio", "guardrail_mode": "pre_call", "guardrail_status": main_status, "duration": 0.02},
-        {
-            "guardrail_id": "presidio",
-            "guardrail_mode": "pre_call",
-            "guardrail_status": reasoning_status,
-            "duration": 0.03,
-            "guardrail_scope": REPLAYED_REASONING_GUARDRAIL_SCOPE,
-        },
-        {"guardrail_id": "other-guard", "guardrail_mode": "pre_call", "guardrail_status": "success"},
-    ]
-    payload: Final = {**_payload("r1"), "metadata": json.dumps({"guardrail_information": entries})}
-
-    await process_spend_logs_guardrail_usage(prisma, [payload])
-
-    rows: Final = {
-        call.kwargs["data"]["create"]["guardrail_id"]: call.kwargs["data"]["create"]
-        for call in prisma.db.litellm_dailyguardrailmetrics.upsert.call_args_list
-    }
-    presidio: Final = rows["presidio"]
-    assert (presidio["requests_evaluated"], presidio["passed_count"], presidio["blocked_count"]) == (
-        evaluated_passed_blocked
-    )
-    assert (presidio["latency_count"], presidio["total_latency_ms"]) == (1, pytest.approx(30.0))
-    assert rows["other-guard"]["requests_evaluated"] == 1
 
 
 def _fake_sleep() -> tuple[AsyncMock, list[float]]:

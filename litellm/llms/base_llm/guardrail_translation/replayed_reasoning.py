@@ -27,13 +27,18 @@ from pydantic import TypeAdapter
 import litellm
 from litellm._logging import verbose_logger, verbose_proxy_logger, verbose_router_logger
 from litellm.constants import REPLAYED_REASONING_GUARDRAIL_SCOPE, UNSCANNED_REASONING_KWARG
-from litellm.integrations.custom_guardrail import guardrail_scope
+from litellm.integrations.custom_guardrail import (
+    fold_replayed_reasoning_scans,
+    guardrail_log_entries,
+    guardrail_scope,
+)
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
     get_or_create_metadata_bucket,  # pyright: ignore[reportUnknownVariableType]  # it returns the untyped metadata dict
 )
 from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+from litellm.litellm_core_utils.network_fetch_guard import NetworkFetchRefused, without_network_fetches
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import strip_encrypted_reasoning_from_messages
 from litellm.litellm_core_utils.routing_common_utils import get_request_team_id
 from litellm.llms.anthropic.common_utils import replays_unsigned_thinking, verifies_claude_thinking_signatures
@@ -45,8 +50,13 @@ from litellm.router_utils.fallback_event_handlers import continuation_fallback_t
 from litellm.router_utils.pre_call_checks.encrypted_content_affinity_check import EncryptedContentAffinityCheck
 from litellm.types.llms.openai import ChatCompletionAssistantMessage
 from litellm.types.router import GenericLiteLLMParams
-from litellm.types.utils import GenericGuardrailAPIInputs, LlmProviders, LlmProvidersSet
-from litellm.utils import ProviderConfigManager, get_deployment_order
+from litellm.types.utils import (
+    GenericGuardrailAPIInputs,
+    LlmProviders,
+    LlmProvidersSet,
+    StandardLoggingGuardrailInformation,
+)
+from litellm.utils import ProviderConfigManager, filter_out_litellm_params, get_deployment_order
 
 if TYPE_CHECKING:
     from litellm.integrations.custom_guardrail import CustomGuardrail
@@ -67,6 +77,7 @@ _BODY_NEUTRAL_PARAMS: Final = frozenset(
     {"api_key", "rpm", "tpm", "max_parallel_requests", "timeout", "stream_timeout", "num_retries", "max_retries"}
 )
 _FALLBACK_KINDS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
+_REASONING_ROW_KEYS: Final = ("messages", "input")
 REPLAYED_REASONING_SCOPE: Final = REPLAYED_REASONING_GUARDRAIL_SCOPE
 _MARKER_PATTERN: Final = re.compile(r"\[litellm-replayed-reasoning-(\d+)\]")
 _OFF_LOOP_ENTRIES: Final = 64
@@ -600,6 +611,11 @@ def _chat_params(config: "BaseConfig", model: str, request: Mapping[str, object]
         return _NO_FIELDS
 
 
+def _provider_specific_params(target: _Target) -> Mapping[str, object]:
+    passed: Final = filter_out_litellm_params(target.litellm_params, excluding=litellm.OPENAI_CHAT_COMPLETION_PARAMS)
+    return copy.deepcopy({key: value for key, value in passed.items() if key not in _ROUTING_KEYS})
+
+
 def _chat_messages(
     messages: Sequence[Mapping[str, object]],
 ) -> "list[AllMessageValues]":  # mutable-ok: transforms take a list
@@ -620,7 +636,10 @@ async def _chat_body(
     return await config.request_body(
         model=target.model,
         messages=_chat_messages(messages),
-        optional_params=dict(_chat_params(config, target.model, {**target.litellm_params, **request})),
+        optional_params={
+            **_chat_params(config, target.model, {**target.litellm_params, **request}),
+            **_provider_specific_params(target),
+        },
         litellm_params=_detached_params(target),
     )
 
@@ -633,12 +652,18 @@ def _scannable(target: _Target, texts: Sequence[ReplayedReasoningText], primary_
     return frozenset(index for index, item in enumerate(texts) if not (item.signed and skips_signed))
 
 
-async def _built(target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body) -> object:
-    probing: Final = _probing.set(True)
+async def _body_or_error(target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body) -> object:
     try:
         return await body(target, _JSON_OBJECTS.validate_python(json.loads(skeleton_json)), request)
     except Exception as error:  # noqa: BLE001  # a transform that cannot build this shape fails the real call too
         return error
+
+
+async def _built(target: _Target, skeleton_json: str, request: Mapping[str, object], body: _Body) -> object:
+    probing: Final = _probing.set(True)
+    try:
+        built, refused = await without_network_fetches(lambda: _body_or_error(target, skeleton_json, request, body))
+        return NetworkFetchRefused(target.model) if refused else built
     finally:
         _probing.reset(probing)
 
@@ -649,6 +674,8 @@ async def _probe(
     if not target.resolved:
         return scannable
     built: Final = [await _built(target, skeleton_json, request, body) for skeleton_json in skeletons]
+    if any(isinstance(error, NetworkFetchRefused) for error in built):
+        return scannable
     failed: Final = next((error for error in built if isinstance(error, Exception)), None)
     if failed is not None:
         verbose_logger.warning(
@@ -1034,7 +1061,7 @@ def _reasoning_request(
     rows: "Sequence[AllMessageValues]",
 ) -> dict[str, object]:  # mutable-ok: guardrails take the request as a dict
     get_or_create_metadata_bucket(request_data)
-    return {**request_data, **{key: list(rows) for key in ("messages", "input") if key in request_data}}
+    return {**request_data, **{key: list(rows) for key in _REASONING_ROW_KEYS if key in request_data}}
 
 
 async def _guardrailed(
@@ -1043,35 +1070,107 @@ async def _guardrailed(
     request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
     logging_obj: "LiteLLMLoggingObj | None",
     model: object,
-) -> tuple[str, ...] | None:
+) -> tuple[str, ...]:
     guardrail_scope.set(REPLAYED_REASONING_SCOPE)
     assistant_turns: Final[list[AllMessageValues]] = [  # mutable-ok: guardrail inputs take a list
         ChatCompletionAssistantMessage(role="assistant", content=item.text) for item in texts
     ]
     inputs: Final = GenericGuardrailAPIInputs(texts=[item.text for item in texts], structured_messages=assistant_turns)
+    reasoning_request: Final = _reasoning_request(request_data, assistant_turns)
+    handed_over: Final = MappingProxyType(dict(reasoning_request))
     guardrailed: Final = await guardrail.apply_guardrail(
         inputs={**inputs, "model": model} if isinstance(model, str) and model else inputs,
-        request_data=_reasoning_request(request_data, assistant_turns),
+        request_data=reasoning_request,
         input_type="request",
         logging_obj=logging_obj,
     )
-    originals: Final = tuple(item.text for item in texts)
+    for key, value in reasoning_request.items():
+        if key not in _REASONING_ROW_KEYS and value is not handed_over.get(key, _REMOVED):
+            _keep_field(request_data, key, value)
+    return _rewrites(tuple(item.text for item in texts), guardrailed, assistant_turns)
+
+
+def _keep_field(
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    key: str,
+    value: object,
+) -> None:
+    kept: Final = request_data.get(key)
+    if key not in request_data:
+        request_data[key] = value  # rebind-ok: a guardrail keeps what it recorded, as on the request itself
+        return
+    if kept is value or not isinstance(kept, dict) or not isinstance(value, Mapping):
+        return
+    for nested_key, nested_value in cast("Mapping[str, object]", value).items():  # cast-ok: JSON object fields
+        _keep_field(cast("dict[str, object]", kept), nested_key, nested_value)  # cast-ok: JSON object fields
+
+
+def _rewrites(
+    originals: tuple[str, ...], guardrailed: GenericGuardrailAPIInputs, sent_rows: Sequence[object]
+) -> tuple[str, ...]:
     returned_texts: Final = tuple(guardrailed.get("texts") or originals)
-    if len(returned_texts) != len(originals):
-        return None
     returned_rows: Final = guardrailed.get("structured_messages")
     by_rows: Final = (
-        originals
-        if returned_rows is None or returned_rows is assistant_turns
-        else _row_rewrites(originals, returned_rows)
+        None if returned_rows is None or returned_rows is sent_rows else _row_rewrites(originals, returned_rows)
     )
+    if len(returned_texts) != len(originals):
+        return ("",) * len(originals) if by_rows is None else by_rows
     return tuple(
         text if text != original else row_text
-        for text, row_text, original in zip(returned_texts, by_rows, originals, strict=True)
+        for text, row_text, original in zip(returned_texts, by_rows or originals, originals, strict=True)
     )
 
 
-def _retrieve_exception(task: "asyncio.Task[tuple[str, ...] | None]") -> None:
+@dataclass(frozen=True, slots=True)
+class _ScanOutcome:
+    rewrites: tuple[str, ...]
+    blocked: tuple[ReplayedReasoningText, ...] = ()
+
+
+async def _scanned_alone(
+    guardrail: "CustomGuardrail",
+    item: ReplayedReasoningText,
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    logging_obj: "LiteLLMLoggingObj | None",
+    model: object,
+) -> str | None:
+    try:
+        (rewrite,) = await _guardrailed(guardrail, (item,), request_data, logging_obj, model)
+    except Exception:  # noqa: BLE001  # reasoning only a fallback reads is kept off the fallback instead of failing
+        return None
+    return rewrite
+
+
+async def _scanned(
+    guardrail: "CustomGuardrail",
+    reasoning: ProbedReasoning,
+    request_data: dict[str, object],  # mutable-ok: guardrails record what they did on the request
+    logging_obj: "LiteLLMLoggingObj | None",
+    model: object,
+) -> _ScanOutcome:
+    try:
+        return _ScanOutcome(
+            await _guardrailed(guardrail, (*reasoning.sent, *reasoning.fallback_only), request_data, logging_obj, model)
+        )
+    except Exception:
+        if not reasoning.fallback_only:
+            raise
+    sent: Final = (
+        await _guardrailed(guardrail, reasoning.sent, request_data, logging_obj, model) if reasoning.sent else ()
+    )
+    alone: Final = await asyncio.gather(
+        *(_scanned_alone(guardrail, item, request_data, logging_obj, model) for item in reasoning.fallback_only)
+    )
+    return _ScanOutcome(
+        (
+            *sent,
+            *(item.text if text is None else text for item, text in zip(reasoning.fallback_only, alone, strict=True)),
+        ),
+        tuple(item for item, text in zip(reasoning.fallback_only, alone, strict=True) if text is None),
+    )
+
+
+def _retrieve_exception(task: "asyncio.Task[_ScanOutcome]") -> None:
     if not task.cancelled():
         task.exception()
 
@@ -1079,23 +1178,33 @@ def _retrieve_exception(task: "asyncio.Task[tuple[str, ...] | None]") -> None:
 @dataclass(frozen=True, slots=True)
 class ReasoningScan:
     texts: tuple[ReplayedReasoningText, ...]
-    task: "asyncio.Task[tuple[str, ...] | None] | None"
+    task: "asyncio.Task[_ScanOutcome] | None"
+    request_data: dict[str, object]  # mutable-ok: the scan records what it keeps off fallbacks on the request
+    logged_before: tuple[StandardLoggingGuardrailInformation, ...] = ()
+    guardrail_name: str | None = None
+    serving_order: int | None = None
 
     async def alongside(self, main_call: Awaitable[_MainResult]) -> _MainResult:
         try:
             return await main_call
         except BaseException:
-            if self.task is not None:
+            if self.task is not None and not self.task.done():
                 self.task.cancel()
+            elif self.task is not None:
+                fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name)
             raise
 
     async def write_back(self, messages: Sequence[object], guardrail: "CustomGuardrail") -> None:
         if self.task is None:
             return
-        rewrites: Final = await self.task
-        if rewrites is None:
-            raise unappliable_request_rewrite(guardrail.guardrail_name)
-        _write_back(messages, self.texts, rewrites, guardrail)
+        try:
+            outcome: Final = await self.task
+        finally:
+            fold_replayed_reasoning_scans(self.request_data, self.logged_before, self.guardrail_name)
+        _write_back(messages, self.texts, outcome.rewrites, guardrail)
+        _record_unscanned(
+            self.request_data, ProbedReasoning(fallback_only=outcome.blocked, serving_order=self.serving_order)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1299,10 +1408,14 @@ def start_reasoning_scan(
     *,
     model: object,
 ) -> ReasoningScan:
-    _record_unscanned(request_data, reasoning)
-    texts: Final = reasoning.sent
+    _record_unscanned(
+        request_data,
+        ProbedReasoning(skipped_as_signed=reasoning.skipped_as_signed, serving_order=reasoning.serving_order),
+    )
+    texts: Final = (*reasoning.sent, *reasoning.fallback_only)
     if not texts:
-        return ReasoningScan(texts, None)
-    task: Final = asyncio.ensure_future(_guardrailed(guardrail, texts, request_data, logging_obj, model))
+        return ReasoningScan(texts, None, request_data)
+    logged_before: Final = guardrail_log_entries(request_data)
+    task: Final = asyncio.ensure_future(_scanned(guardrail, reasoning, request_data, logging_obj, model))
     task.add_done_callback(_retrieve_exception)
-    return ReasoningScan(texts, task)
+    return ReasoningScan(texts, task, request_data, logged_before, guardrail.guardrail_name, reasoning.serving_order)

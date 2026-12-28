@@ -37,6 +37,7 @@ import httpx
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_logger
+from litellm.litellm_core_utils.network_fetch_guard import refusing_network_fetches
 from litellm.litellm_core_utils.offline_mode import is_offline_mode
 
 # Cache for the loaded configuration
@@ -194,6 +195,8 @@ def _load_beta_headers_config() -> dict:
 
     if _BETA_HEADERS_CONFIG is not None:
         return _BETA_HEADERS_CONFIG
+    if refusing_network_fetches():
+        return GetAnthropicBetaHeadersConfig.load_local_beta_headers_config()
 
     with _BETA_HEADERS_CONFIG_LOCK:
         if _BETA_HEADERS_CONFIG is not None:
