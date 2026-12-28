@@ -995,8 +995,9 @@ class _GoogleTokenFetch:
         self.in_flight = fetch
         return fetch
 
-    def _land(self, _fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
-        self.in_flight = None
+    def _land(self, fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
+        if self.in_flight is fetch:
+            self.in_flight = None
 
 
 @lru_cache(maxsize=256)

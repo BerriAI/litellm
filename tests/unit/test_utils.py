@@ -8921,6 +8921,68 @@ async def test_oidc_google_api_key_recovers_on_the_next_call_when_the_failed_met
     assert (metadata.call_count, sent_after_recovery) == (2, [f"Bearer {recovered_token}"])
 
 
+class _FirstFetchFinishesBeforeItIsAwaited(Executor):
+    def __init__(self, later_fetches: Executor) -> None:
+        self._first: Final = _FinishesBeforeItIsAwaited()
+        self._later_fetches: Final = later_fetches
+        self._submitted: Final = itertools.count()
+
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        executor: Final = self._first if next(self._submitted) == 0 else self._later_fetches
+        return executor.submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced_one_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    token: Final = _google_id_token(audience, _CLOCK_START)
+    fetch_started: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
+    release: Final = threading.Event()
+
+    def held_token(_request: httpx.Request) -> httpx.Response:
+        fetch_started.put(threading.get_ident())
+        release.wait(timeout=30)
+        return httpx.Response(200, text=token)
+
+    async def join_once_the_retry_is_fetching(observer: Executor) -> None:
+        await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(observer, fetch_started.get), timeout=30)
+        joiner: Final = asyncio.ensure_future(_ping_vllm_through("async", "vllm-sa"))
+        try:
+            for _ in range(100):
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        await joiner
+
+    with (
+        ThreadPoolExecutor(max_workers=4) as workers,
+        ThreadPoolExecutor(max_workers=1) as observer,
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FirstFetchFinishesBeforeItIsAwaited(workers))
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[httpx.Response(500, text="metadata server unavailable"), held_token, held_token]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        joined: Final = asyncio.ensure_future(join_once_the_retry_is_fetching(observer))
+        try:
+            await _ping_vllm_through("async", "vllm-sa")
+        finally:
+            release.set()
+        await joined
+        sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, sent) == (2, [f"Bearer {token}", f"Bearer {token}"])
+
+
 @pytest.mark.asyncio
 async def test_an_oidc_google_api_key_token_cached_when_the_call_starts_is_sent_though_it_expires_mid_call(
     monkeypatch: pytest.MonkeyPatch,
