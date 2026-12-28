@@ -104,6 +104,11 @@ return amount
 DEFAULT_MAX_BUDGET_PER_SESSION_TTL: Final = 3600
 
 
+def _session_id_in(metadata: object) -> str | None:
+    session_id: Final = (as_str_mapping(metadata) or {}).get("session_id")
+    return None if session_id is None else str(session_id)
+
+
 class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     """
     Pre-call hook that enforces max_budget_per_session.
@@ -246,20 +251,11 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
 
     def _get_session_id(self, data: Mapping[str, object], call_type: str) -> str | None:
         """Extract the session_id the call will be charged to: pass-through lets metadata win, other routes litellm_metadata."""
-        buckets: Final = (
-            ("metadata", "litellm_metadata")
-            if call_type == CallTypes.pass_through.value
-            else ("litellm_metadata", "metadata")
-        )
-        return next(
-            (
-                str(session_id)
-                for bucket in buckets
-                if (metadata := as_str_mapping(data.get(bucket))) is not None
-                and (session_id := metadata.get("session_id")) is not None
-            ),
-            None,
-        )
+        from_metadata: Final = _session_id_in(data.get("metadata"))
+        from_litellm_metadata: Final = _session_id_in(data.get("litellm_metadata"))
+        if from_litellm_metadata and call_type != CallTypes.pass_through.value:
+            return from_litellm_metadata
+        return from_litellm_metadata if from_metadata is None else from_metadata
 
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:
         """Extract max_budget_per_session from agent litellm_params."""
