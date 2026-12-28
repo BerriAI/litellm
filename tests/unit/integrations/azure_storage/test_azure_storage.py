@@ -13,6 +13,7 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
+from azure.core.exceptions import ResourceNotFoundError
 from dataclasses import replace
 
 import pytest
@@ -864,6 +865,7 @@ class _DataLakeOverRest:
         self.asked_for: Final[list[str]] = []
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
+        self.unreadable_once: Final[list[str]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
 
@@ -884,6 +886,9 @@ class _DataLakeOverRest:
         self.asked_for.append(_file_a_url_names(url))
         if not self.answers:
             await self.hangs.wait()
+        if _file_a_url_names(url).rsplit("/", 1)[-1] in self.unreadable_once:
+            self.unreadable_once.remove(_file_a_url_names(url).rsplit("/", 1)[-1])
+            return httpx.Response(503, request=httpx.Request("GET", url))
         stored: Final = self.files.get(_file_a_url_names(url))
         request: Final = httpx.Request("GET", url)
         return (
@@ -901,6 +906,7 @@ class _DataLakeOverSdk:
         self.files: Final[dict[str, bytes]] = {}
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
+        self.unreadable_once: Final[list[str]] = []
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
@@ -932,8 +938,11 @@ class _SdkFile:
         return None
 
     async def download_file(self) -> "_SdkFile":
+        if self.file_path.rsplit("/", 1)[-1] in self.store.unreadable_once:
+            self.store.unreadable_once.remove(self.file_path.rsplit("/", 1)[-1])
+            raise RuntimeError("503 ServerBusy")
         if self.file_path not in self.files:
-            raise FileNotFoundError(self.file_path)
+            raise ResourceNotFoundError(self.file_path)
         return self
 
     async def readall(self) -> bytes:
@@ -1221,8 +1230,12 @@ async def test_long_outage_drops_the_oldest_retried_logs_before_any_newer_log(da
 def _two_logs_of_one_file() -> tuple[AzureStorageLogQueueItem, AzureStorageLogQueueItem]:
     """A failed call and the fallback that answered it share a call id, so both logs name the same file"""
     older, newer = (
-        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
-        for status in ("failure", "success")
+        _queued_log(
+            *_success_event(
+                {**_logged_request(object_key=None, payload_id="call-1"), "status": status, "endTime": ended}
+            )
+        )
+        for status, ended in (("failure", 1_000.0), ("success", 1_001.0))
     )
     return older, newer
 
@@ -1265,6 +1278,77 @@ async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
     assert len(data_lake.created) == failed_tries + 1
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("written_by_the_other_worker", ["the newer log", "the same log"])
+async def test_retry_does_not_write_over_what_another_worker_wrote_to_the_file_since_the_failed_try(
+    data_lake, written_by_the_other_worker: str
+):
+    """Each proxy worker has its own queue, so only the file can tell a retry that it is out of date"""
+    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    data_lake.busy_once.append("call-1.json")
+    worker.log_queue.append(older)
+    await worker.flush_queue()
+
+    other_worker.log_queue.append(newer if written_by_the_other_worker == "the newer log" else older)
+    await other_worker.flush_queue()
+    stored: Final = dict(data_lake.files)
+    await worker.flush_queue()
+
+    assert data_lake.files == stored
+    assert len(data_lake.created) == 2
+    assert worker.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_retry_writes_a_newer_log_over_the_older_log_the_file_holds(data_lake):
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger.log_queue.append(older)
+    await logger.flush_queue()
+    data_lake.busy_once.append("call-1.json")
+    logger.log_queue.append(newer)
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_first_upload_of_a_log_is_written_without_reading_the_file_first(data_lake):
+    """As before the retry, the last log uploaded to a file is the one it holds"""
+    logger: Final = _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    logger.log_queue.extend([newer, older])
+
+    await logger.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
+
+
+@pytest.mark.asyncio
+async def test_retry_whose_read_of_the_file_fails_keeps_the_log_and_writes_nothing(data_lake):
+    now: Final = [1_000.0]
+    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
+    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
+    data_lake.busy_once.append("chatcmpl-1.json")
+    data_lake.unreadable_once.append("chatcmpl-1.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+
+    await logger.flush_queue()
+    now[0] += 10.0
+    await logger.flush_queue()
+    after_the_failed_read: Final = (len(data_lake.created), len(data_lake.files), len(logger.log_queue))
+    now[0] += 600.0
+    await logger.flush_queue()
+
+    assert after_the_failed_read == (1, 0, 1)
+    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
     assert logger.log_queue == []
 
 

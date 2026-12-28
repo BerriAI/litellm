@@ -11,6 +11,8 @@ from functools import cache
 from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
+import httpx
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -157,6 +159,7 @@ class AzureStorageLogQueueItem:
     retry_at: float = 0.0
 
 
+_stored_log: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _date_folder_of_the_log_being_uploaded: Final[ContextVar[str | None]] = ContextVar(
     "azure_storage_date_folder_of_the_log_being_uploaded", default=None
 )
@@ -421,45 +424,29 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             self._hold(len(batch), batch)
             raise
         now: Final = self._clock()
+        waiting: Final = tuple(item for item in batch if item.retry_at > now)
         due: Final = sorted(
             (item for item in batch if item.retry_at <= now), key=lambda item: item.first_failed_at is not None
         )
-        arrival: Final = {id(item): position for position, item in enumerate(batch)}
-        dated: Final[dict[int, AzureStorageLogQueueItem]] = {}  # mutable-ok: each log with the folder of its try
-        newest_upload: Final[dict[str, int]] = {}  # mutable-ok: filled as each upload of this flush lands
-        tried: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: uploads stop early, one at a time
-        attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: same, one result per tried log
+        attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: uploads stop early, one at a time
         for item in due:
             if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], item):
                 break
-            dated[id(item)] = replace(item, date_folder=item.date_folder or _date_folder())
-            if arrival[id(item)] < newest_upload.get(self._file_path_of(dated[id(item)]), -1):
-                continue
-            tried.append(item)
-            attempts.append(await self._upload_or_keep(dated[id(item)]))
-            if attempts[-1] is None:
-                newest_upload[self._file_path_of(dated[id(item)])] = arrival[id(item)]
+            attempts.append(await self._upload_or_keep(item))
         failed: Final = tuple(item for item in attempts if item is not None)
-        kept_after_its_try: Final = {
-            id(item): result if result is not None and result.retry_at >= now else None
-            for item, result in zip(tried, attempts, strict=True)
-        }
-        still_wanted: Final = tuple(
-            item
-            for item in batch
-            if arrival[id(item)] >= newest_upload.get(self._file_path_of(dated.get(id(item), item)), -1)
-        )
         if not failed:
-            self.log_queue[len(batch) : len(batch)] = (item for item in still_wanted if item.retry_at > now)
+            self.log_queue[len(batch) : len(batch)] = waiting
             return
+        kept_after_its_try: Final = {
+            id(item): tried if tried is not None and tried.retry_at >= now else None
+            for item, tried in zip(due, attempts, strict=False)
+        }
         given_up: Final = len(failed) - sum(kept is not None for kept in kept_after_its_try.values())
         if given_up:
             verbose_logger.warning(
                 "AzureBlobStorageLogger - gave up on %s logs after an hour of failed uploads", given_up
             )
-        held: Final = tuple(
-            kept for item in still_wanted if (kept := kept_after_its_try.get(id(item), item)) is not None
-        )
+        held: Final = tuple(kept for item in batch if (kept := kept_after_its_try.get(id(item), item)) is not None)
         self._hold(len(batch), held)
         raise RuntimeError(f"{len(failed)} uploads failed, {len(held)} logs stay queued")
 
@@ -470,12 +457,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         was_tried_before: Final = item.first_failed_at is not None
         return storage_is_failing and (was_tried_before or not self.azure_storage_account_key)
 
-    def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
-        """Two logs with one path are two writes of one file, as with a failed call and its fallback that share a
-        call id. Once the newer one is written the older one is dropped, so a retry never puts it back on top"""
-        with _writing_to(item.date_folder):
-            return item.cold_storage_path or self._log_file_path(item.payload, item.file_name)
-
     def _hold(self, batch_size: int, held: Sequence[AzureStorageLogQueueItem]) -> None:
         self.log_queue[:batch_size] = held[-_MAX_LOGS_HELD_FOR_RETRY:]
         if len(held) > _MAX_LOGS_HELD_FOR_RETRY:
@@ -484,23 +465,56 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 len(held) - _MAX_LOGS_HELD_FOR_RETRY,
             )
 
-    async def _upload_or_keep(self, attempt: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+    async def _upload_or_keep(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
         """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
         to, so a retry on a later day writes the same file again, and the time of its next retry, which is in the
         past once the log has failed for an hour"""
+        attempt: Final = replace(item, date_folder=item.date_folder or _date_folder())
         try:
             with _writing_to(attempt.date_folder):
-                await self.async_upload_payload_to_azure_blob_storage(
-                    payload=attempt.payload, file_name=attempt.file_name, cold_storage_path=attempt.cold_storage_path
-                )
+                if item.first_failed_at is None or not await self._file_holds_this_log_or_a_later_one(attempt):
+                    await self.async_upload_payload_to_azure_blob_storage(
+                        payload=attempt.payload,
+                        file_name=attempt.file_name,
+                        cold_storage_path=attempt.cold_storage_path,
+                    )
         except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
             now: Final = self._clock()
-            first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
+            first_failed_at: Final = now if item.first_failed_at is None else item.first_failed_at
             retry_at: Final = min(
                 2 * now - first_failed_at, now + _MAX_RETRY_WAIT_SECONDS, first_failed_at + _MAX_RETRY_AGE_SECONDS
             )
             return replace(attempt, first_failed_at=first_failed_at, retry_at=retry_at)
         return None
+
+    async def _file_holds_this_log_or_a_later_one(self, item: AzureStorageLogQueueItem) -> bool:
+        """Read before a retry. Two logs can name one file, as a failed call and its fallback do, and any worker
+        may have written the file since the failed try, so a retry never puts an older log back on top of a newer
+        one, and a log that did land is not written twice"""
+        ended: Final = item.payload.get("endTime", float("inf"))
+        content: Final = await self._file_content_if_any(
+            item.cold_storage_path or self._log_file_path(item.payload, item.file_name)
+        )
+        try:
+            stored_ended: Final = _stored_log.validate_json(content or b"").get("endTime")
+        except ValueError:
+            return False
+        return isinstance(stored_ended, (int, float)) and stored_ended >= ended
+
+    async def _file_content_if_any(self, file_path: str) -> bytes | None:
+        if self.azure_storage_account_key:
+            from azure.core.exceptions import ResourceNotFoundError
+
+            try:
+                return await self._download_file(file_path)
+            except ResourceNotFoundError:
+                return None
+        try:
+            return await self._download_file(file_path)
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                return None
+            raise
 
     async def async_upload_payload_to_azure_blob_storage(
         self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
