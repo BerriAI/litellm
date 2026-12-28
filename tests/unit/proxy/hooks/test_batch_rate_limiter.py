@@ -1325,44 +1325,93 @@ async def test_a_file_with_no_count_is_charged_at_least_one_request_per_row_it_h
     assert "requests" in str(refused.value.detail)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("file_kind", ["managed", "uploaded straight to Google"])
-async def test_a_size_estimate_is_charged_to_the_batch_model_output_limit(
-    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, file_kind: str
-):
-    rows: Final = _batch_rows(tuple(f"Say hi number {i}" for i in range(8)))
-    size: Final = len(_rows_jsonl(rows))
-    file_id: Final = (
-        _gemini_managed_file_id("uncounted-otpm")
-        if file_kind == "managed"
-        else f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}"
-    )
-    if file_kind == "managed":
-        await _install_gemini_managed_file(openai_files, monkeypatch, file_id, None, uploaded_bytes=size)
-    else:
-        _gemini_proxy_without_a_file_table(monkeypatch)
-        openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
-            return_value=httpx.Response(
-                200, json={"name": _GEMINI_PROVIDER_FILE, "sizeBytes": str(size), "createTime": "2026-12-25T00:00:00Z"}
-            )
-        )
-    _, _, batch_limiter = _make_limiters()
+def _eight_gemini_rows() -> bytes:
+    return _rows_jsonl(_batch_rows(tuple(f"Say hi number {i}" for i in range(8))))
 
-    with pytest.raises(HTTPException) as refused:
+
+async def _status_under_an_output_limit(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, file_id: str, counted: bool, limit_model: str
+) -> int | None:
+    from litellm.proxy.hooks.batch_input_file_summary import summarize_upload_to_deployment
+
+    content: Final = _eight_gemini_rows()
+    summary: Final = (
+        summarize_upload_to_deployment(
+            {"file": ("rows.jsonl", content, "application/jsonl"), "purpose": "batch"}, _GEMINI_DEPLOYMENT_MODEL
+        )
+        if counted
+        else None
+    )
+    await _install_gemini_managed_file(openai_files, monkeypatch, file_id, summary, uploaded_bytes=len(content))
+    _, _, batch_limiter = _make_limiters()
+    try:
         await batch_limiter.async_pre_call_hook(
             user_api_key_dict=UserAPIKeyAuth(
                 api_key=hash_token("sk-gemini-otpm"),
                 user_id="test-user-regression",
                 team_id="team-owner",
-                metadata={"model_otpm_limit": {"gemini-batch": 10}},
+                metadata={"model_otpm_limit": {limit_model: 10}},
             ),
             cache=DualCache(),
             data={"input_file_id": file_id, "model": "gemini-batch"},
             call_type="acreate_batch",
         )
+    except HTTPException as refused:
+        return refused.status_code
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_model", ["gemini-batch", _GEMINI_DEPLOYMENT_MODEL], ids=["proxy model", "deployment"])
+@pytest.mark.parametrize("file_kind", ["managed", "model-routed"])
+async def test_a_size_estimate_meets_the_same_per_model_limits_as_a_counted_copy(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, file_kind: str, limit_model: str
+):
+    from litellm.proxy.openai_files_endpoints.common_utils import encode_file_id_with_model
+
+    file_id: Final = (
+        _gemini_managed_file_id(f"otpm-{limit_model}")
+        if file_kind == "managed"
+        else encode_file_id_with_model(_GEMINI_PROVIDER_FILE, "gemini-batch")
+    )
+
+    counted: Final = await _status_under_an_output_limit(openai_files, monkeypatch, file_id, True, limit_model)
+    estimated: Final = await _status_under_an_output_limit(openai_files, monkeypatch, file_id, False, limit_model)
+
+    assert estimated == counted
+    assert estimated in (None, 429)
+    assert estimated == 429 or limit_model != _GEMINI_DEPLOYMENT_MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit_model", ["gemini-batch", _GEMINI_DEPLOYMENT_MODEL], ids=["proxy model", "deployment"])
+async def test_a_file_uploaded_straight_to_google_is_charged_to_the_batch_model_limits(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, limit_model: str
+):
+    size: Final = len(_eight_gemini_rows())
+    _gemini_proxy_without_a_file_table(monkeypatch)
+    openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
+        return_value=httpx.Response(
+            200, json={"name": _GEMINI_PROVIDER_FILE, "sizeBytes": str(size), "createTime": "2026-12-25T00:00:00Z"}
+        )
+    )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-gemini-otpm"), metadata={"model_otpm_limit": {limit_model: 10}}
+            ),
+            cache=DualCache(),
+            data={
+                "input_file_id": f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}",
+                "model": "gemini-batch",
+            },
+            call_type="acreate_batch",
+        )
 
     assert refused.value.status_code == 429
-    assert "gemini-batch" in str(refused.value.detail)
+    assert limit_model in str(refused.value.detail)
 
 
 _NEXT_PROXY_FILE: Final = "file-next123"
