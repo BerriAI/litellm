@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canEditKeySettings, canModifyKey } from "./keyPermissions";
+import { canEditKeySettings, canModifyKey, canRegenerateKey } from "./keyPermissions";
 
 const key = { user_id: "owner", team_id: "key-team" };
 
@@ -97,5 +97,61 @@ describe("canEditKeySettings", () => {
     expect(canEditKeySettings({ user_id: "owner", team_id: null }, [], "owner", "Internal User")).toBe(true);
     expect(canEditKeySettings(teamKey, [], "administrator", "proxy_admin")).toBe(true);
     expect(canEditKeySettings(teamKey, teamWith(null, "admin"), "member", "Internal User")).toBe(true);
+  });
+});
+
+describe("canRegenerateKey", () => {
+  type RegenerableKey = Parameters<typeof canRegenerateKey>[0];
+  const teamKey = { user_id: null, team_id: "key-team", expires: null } as unknown as RegenerableKey;
+  const teamWith = (permissions: string[] | null | undefined, memberRole = "user", teamId = "key-team") => [
+    {
+      team_id: teamId,
+      team_member_permissions: permissions,
+      members_with_roles: [{ user_id: "member", user_email: "member@example.com", role: memberRole }],
+    },
+  ];
+  const granted = teamWith(["/key/info", "/key/regenerate"]);
+
+  it("allows only regeneration when the team grants its members /key/regenerate on an ownerless team key", () => {
+    expect(canRegenerateKey(teamKey, granted, "member", "Internal User")).toBe(true);
+    expect(canModifyKey(teamKey, granted, "member", "Internal User")).toBe(false);
+    expect(canEditKeySettings(teamKey, granted, "member", "Internal User")).toBe(false);
+  });
+
+  it.each([
+    { name: "the team grants other routes only", permissions: ["/key/info", "/key/update"] },
+    { name: "the team has an empty grant list", permissions: [] },
+    { name: "the team has no grant list", permissions: null },
+  ])("denies a user-role member when $name", ({ permissions }) => {
+    expect(canRegenerateKey(teamKey, teamWith(permissions), "member", "Internal User")).toBe(false);
+  });
+
+  it("denies a granted member on a team key that belongs to another member", () => {
+    const anotherMembersKey = { ...teamKey, user_id: "another-member" };
+    expect(canRegenerateKey(anotherMembersKey, granted, "member", "Internal User")).toBe(false);
+  });
+
+  it("denies a caller outside the key's team, and ignores a grant from another team", () => {
+    expect(canRegenerateKey(teamKey, granted, "outsider", "Internal User")).toBe(false);
+    const otherTeam = teamWith(["/key/regenerate"], "user", "other-team");
+    expect(canRegenerateKey(teamKey, otherTeam, "member", "Internal User")).toBe(false);
+  });
+
+  it.each(["Internal Viewer", "Admin Viewer", "proxy_admin_viewer"])("denies a granted member who is an %s", (role) => {
+    expect(canRegenerateKey(teamKey, granted, "member", role)).toBe(false);
+  });
+
+  it("denies a granted member on an expired key, since they cannot send the new expiration it needs", () => {
+    const expired = { ...teamKey, expires: new Date(Date.now() - 60_000).toISOString() };
+    const unexpired = { ...teamKey, expires: new Date(Date.now() + 60_000).toISOString() };
+    expect(canRegenerateKey(expired, granted, "member", "Internal User")).toBe(false);
+    expect(canRegenerateKey(unexpired, granted, "member", "Internal User")).toBe(true);
+  });
+
+  it("keeps every caller canModifyKey already allows, on expired keys too", () => {
+    const expired = { ...teamKey, expires: "2020-01-01T00:00:00Z" };
+    expect(canRegenerateKey({ ...expired, user_id: "owner" }, [], "owner", "Internal User")).toBe(true);
+    expect(canRegenerateKey(expired, [], "administrator", "proxy_admin")).toBe(true);
+    expect(canRegenerateKey(expired, teamWith(null, "admin"), "member", "Internal User")).toBe(true);
   });
 });

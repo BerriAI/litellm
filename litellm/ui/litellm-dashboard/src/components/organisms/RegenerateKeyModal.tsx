@@ -18,7 +18,11 @@ import { Input } from "@/components/ui/input";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { useZodForm } from "@/lib/forms/useZodForm";
 import { calculateExpiryPreviewFromDuration, formatExpiresUtc, isKeyExpired } from "@/utils/keyExpiryUtils";
-import { buildRegenerateKeyPayload, type RegenerateKeyFormValues } from "./regenerateKeyPayload";
+import {
+  buildRegenerateKeyPayload,
+  buildRotationOnlyPayload,
+  type RegenerateKeyFormValues,
+} from "./regenerateKeyPayload";
 
 const DURATION_PATTERN = /^(\d+(s|m|h|d|w|mo))?$/;
 const DURATION_MESSAGE: ParseKeys = "regenerateKeyModal.validation.duration";
@@ -64,11 +68,18 @@ const labelWithHint = (label: string, hint: string): React.ReactNode => (
 interface RegenerateKeyModalProps {
   selectedToken: KeyResponse | null;
   visible: boolean;
+  rotationOnly?: boolean;
   onClose: () => void;
   onKeyUpdate?: (updatedKeyData: Partial<KeyResponse>) => void;
 }
 
-export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdate }: RegenerateKeyModalProps) {
+export function RegenerateKeyModal({
+  selectedToken,
+  visible,
+  rotationOnly = false,
+  onClose,
+  onKeyUpdate,
+}: RegenerateKeyModalProps) {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
   const [regeneratedKey, setRegeneratedKey] = useState<string | null>(null);
@@ -76,7 +87,7 @@ export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdat
   const [copied, setCopied] = useState(false);
 
   const keyIsExpired = isKeyExpired(selectedToken?.expires);
-  const schema = useMemo(() => buildSchema(keyIsExpired, t), [keyIsExpired, t]);
+  const schema = useMemo(() => buildSchema(keyIsExpired && !rotationOnly, t), [keyIsExpired, rotationOnly, t]);
   const form = useZodForm(schema, { defaultValues: EMPTY_VALUES });
   const durationValue = useWatch({ control: form.control, name: "duration" });
 
@@ -90,16 +101,18 @@ export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdat
         duration: selectedToken.duration || "",
         grace_period: "",
       };
-      form.reset(seededValues);
+      form.reset(rotationOnly ? EMPTY_VALUES : seededValues);
     }
-  }, [visible, selectedToken, form, accessToken]);
+  }, [visible, selectedToken, form, accessToken, rotationOnly]);
 
   const newExpiryTime = durationValue ? calculateExpiryPreviewFromDuration(durationValue) : null;
 
   const submitRegenerateKey = async (values: RegenerateKeyFormValues) => {
     if (!selectedToken || !accessToken) return;
 
-    const formValues = buildRegenerateKeyPayload(values, selectedToken.max_budget);
+    const formValues = rotationOnly
+      ? buildRotationOnlyPayload(values)
+      : buildRegenerateKeyPayload(values, selectedToken.max_budget);
     try {
       const response = await regenerateKeyCall(accessToken, selectedToken.token || selectedToken.token_id, formValues);
       setRegeneratedKey(response.key);
@@ -116,8 +129,8 @@ export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdat
         token: response.token_id || response.token || selectedToken.token,
         key_name: response.key,
         max_budget: "max_budget" in formValues ? formValues.max_budget : selectedToken.max_budget,
-        tpm_limit: formValues.tpm_limit,
-        rpm_limit: formValues.rpm_limit,
+        tpm_limit: "tpm_limit" in formValues ? formValues.tpm_limit : selectedToken.tpm_limit,
+        rpm_limit: "rpm_limit" in formValues ? formValues.rpm_limit : selectedToken.rpm_limit,
         expires: response.expires ?? selectedToken.expires,
       };
 
@@ -153,6 +166,19 @@ export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdat
     setCopied(true);
   };
 
+  const gracePeriodField = (
+    <FormField
+      control={form.control}
+      name="grace_period"
+      label={labelWithHint(t("regenerateKeyModal.form.gracePeriod"), t("regenerateKeyModal.form.gracePeriodHint"))}
+      description={<span className="text-xs">{t("regenerateKeyModal.form.gracePeriodRecommendation")}</span>}
+    >
+      {({ ref, ...field }) => (
+        <Input {...field} ref={ref} placeholder={t("regenerateKeyModal.form.gracePeriodPlaceholder")} />
+      )}
+    </FormField>
+  );
+
   return (
     <Dialog open={visible} onOpenChange={(open) => !open && handleClose()} disablePointerDismissal>
       <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-[520px]">
@@ -184,93 +210,95 @@ export function RegenerateKeyModal({ selectedToken, visible, onClose, onKeyUpdat
           <TooltipProvider>
             <form onSubmit={(event) => event.preventDefault()} noValidate className="mt-1">
               <FieldGroup>
-                <FormField control={form.control} name="key_alias" label={t("regenerateKeyModal.form.keyAlias")}>
-                  {({ ref, value, ...field }) => <Input {...field} ref={ref} value={value ?? ""} disabled />}
-                </FormField>
+                {rotationOnly ? (
+                  gracePeriodField
+                ) : (
+                  <>
+                    <FormField control={form.control} name="key_alias" label={t("regenerateKeyModal.form.keyAlias")}>
+                      {({ ref, value, ...field }) => <Input {...field} ref={ref} value={value ?? ""} disabled />}
+                    </FormField>
 
-                <div className="grid grid-cols-3 gap-3">
-                  <FormField control={form.control} name="max_budget" label={t("regenerateKeyModal.form.maxBudget")}>
-                    {({ ref, value, onChange, ...field }) => (
-                      <Input
-                        {...field}
-                        ref={ref}
-                        type="number"
-                        step={0.01}
-                        value={value ?? ""}
-                        onChange={(event) => onChange(event.target.value === "" ? null : event.target.valueAsNumber)}
-                      />
-                    )}
-                  </FormField>
-
-                  <FormField control={form.control} name="tpm_limit" label={t("regenerateKeyModal.form.tpmLimit")}>
-                    {({ ref, value, onChange, ...field }) => (
-                      <Input
-                        {...field}
-                        ref={ref}
-                        type="number"
-                        value={value ?? ""}
-                        onChange={(event) => onChange(event.target.value === "" ? null : event.target.valueAsNumber)}
-                      />
-                    )}
-                  </FormField>
-
-                  <FormField control={form.control} name="rpm_limit" label={t("regenerateKeyModal.form.rpmLimit")}>
-                    {({ ref, value, onChange, ...field }) => (
-                      <Input
-                        {...field}
-                        ref={ref}
-                        type="number"
-                        value={value ?? ""}
-                        onChange={(event) => onChange(event.target.value === "" ? null : event.target.valueAsNumber)}
-                      />
-                    )}
-                  </FormField>
-                </div>
-
-                <div className="grid grid-cols-2 gap-3">
-                  <FormField
-                    control={form.control}
-                    name="duration"
-                    label={t("regenerateKeyModal.form.expireKey")}
-                    description={
-                      <span className="flex flex-col gap-0.5 text-xs">
-                        <span className={keyIsExpired ? "text-destructive" : "text-muted-foreground"}>
-                          {t("regenerateKeyModal.form.currentExpiry")}
-                          {selectedToken?.expires
-                            ? formatExpiresUtc(selectedToken.expires)
-                            : t("regenerateKeyModal.form.never")}
-                          {keyIsExpired && t("regenerateKeyModal.form.expiredSuffix")}
-                        </span>
-                        {newExpiryTime && (
-                          <span className="text-success">
-                            {t("regenerateKeyModal.form.newExpiry")}
-                            {newExpiryTime}
-                          </span>
+                    <div className="grid grid-cols-3 gap-3">
+                      <FormField
+                        control={form.control}
+                        name="max_budget"
+                        label={t("regenerateKeyModal.form.maxBudget")}
+                      >
+                        {({ ref, value, onChange, ...field }) => (
+                          <Input
+                            {...field}
+                            ref={ref}
+                            type="number"
+                            step={0.01}
+                            value={value ?? ""}
+                            onChange={(event) =>
+                              onChange(event.target.value === "" ? null : event.target.valueAsNumber)
+                            }
+                          />
                         )}
-                      </span>
-                    }
-                  >
-                    {({ ref, ...field }) => (
-                      <Input {...field} ref={ref} placeholder={t("regenerateKeyModal.form.durationPlaceholder")} />
-                    )}
-                  </FormField>
+                      </FormField>
 
-                  <FormField
-                    control={form.control}
-                    name="grace_period"
-                    label={labelWithHint(
-                      t("regenerateKeyModal.form.gracePeriod"),
-                      t("regenerateKeyModal.form.gracePeriodHint"),
-                    )}
-                    description={
-                      <span className="text-xs">{t("regenerateKeyModal.form.gracePeriodRecommendation")}</span>
-                    }
-                  >
-                    {({ ref, ...field }) => (
-                      <Input {...field} ref={ref} placeholder={t("regenerateKeyModal.form.gracePeriodPlaceholder")} />
-                    )}
-                  </FormField>
-                </div>
+                      <FormField control={form.control} name="tpm_limit" label={t("regenerateKeyModal.form.tpmLimit")}>
+                        {({ ref, value, onChange, ...field }) => (
+                          <Input
+                            {...field}
+                            ref={ref}
+                            type="number"
+                            value={value ?? ""}
+                            onChange={(event) =>
+                              onChange(event.target.value === "" ? null : event.target.valueAsNumber)
+                            }
+                          />
+                        )}
+                      </FormField>
+
+                      <FormField control={form.control} name="rpm_limit" label={t("regenerateKeyModal.form.rpmLimit")}>
+                        {({ ref, value, onChange, ...field }) => (
+                          <Input
+                            {...field}
+                            ref={ref}
+                            type="number"
+                            value={value ?? ""}
+                            onChange={(event) =>
+                              onChange(event.target.value === "" ? null : event.target.valueAsNumber)
+                            }
+                          />
+                        )}
+                      </FormField>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <FormField
+                        control={form.control}
+                        name="duration"
+                        label={t("regenerateKeyModal.form.expireKey")}
+                        description={
+                          <span className="flex flex-col gap-0.5 text-xs">
+                            <span className={keyIsExpired ? "text-destructive" : "text-muted-foreground"}>
+                              {t("regenerateKeyModal.form.currentExpiry")}
+                              {selectedToken?.expires
+                                ? formatExpiresUtc(selectedToken.expires)
+                                : t("regenerateKeyModal.form.never")}
+                              {keyIsExpired && t("regenerateKeyModal.form.expiredSuffix")}
+                            </span>
+                            {newExpiryTime && (
+                              <span className="text-success">
+                                {t("regenerateKeyModal.form.newExpiry")}
+                                {newExpiryTime}
+                              </span>
+                            )}
+                          </span>
+                        }
+                      >
+                        {({ ref, ...field }) => (
+                          <Input {...field} ref={ref} placeholder={t("regenerateKeyModal.form.durationPlaceholder")} />
+                        )}
+                      </FormField>
+
+                      {gracePeriodField}
+                    </div>
+                  </>
+                )}
               </FieldGroup>
             </form>
           </TooltipProvider>

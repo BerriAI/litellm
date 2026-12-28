@@ -309,4 +309,58 @@ describe("RegenerateKeyModal submit payload", () => {
     expect(await screen.findByText("sk-new-regenerated-key")).toBeInTheDocument();
     expect(localSetItem.mock.calls.flat()).not.toContain("sk-new-regenerated-key");
   });
+
+  describe("for a member who can only rotate the key", () => {
+    const renderRotationOnly = (token = makeToken()) => {
+      const onKeyUpdate = vi.fn();
+      renderWithProviders(
+        <RegenerateKeyModal selectedToken={token} visible rotationOnly onClose={vi.fn()} onKeyUpdate={onKeyUpdate} />,
+      );
+      return { onKeyUpdate };
+    };
+
+    it("offers the grace period as the only field and submits only that", async () => {
+      const user = userEvent.setup();
+      renderRotationOnly();
+
+      expect(screen.getAllByRole("textbox")).toHaveLength(1);
+      expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText("e.g. 24h, 2d"), { target: { value: "24h" } });
+      await regenerate(user);
+
+      await waitFor(() => expect(mockRegenerateKeyCall).toHaveBeenCalledOnce());
+      expect(submittedPayload()).toStrictEqual({ grace_period: "24h" });
+    });
+
+    it("submits even when the key's stored duration would not pass the hidden field's check", async () => {
+      const user = userEvent.setup();
+      renderRotationOnly(makeToken({ duration: "bogus" }));
+
+      await regenerate(user);
+
+      await waitFor(() => expect(mockRegenerateKeyCall).toHaveBeenCalledOnce());
+      expect(submittedPayload()).toStrictEqual({ grace_period: "" });
+    });
+
+    it("submits when the key expires while the dialog is open", async () => {
+      const user = userEvent.setup();
+      renderRotationOnly(makeToken({ expires: "2020-01-01T00:00:00Z" }));
+
+      await regenerate(user);
+
+      await waitFor(() => expect(mockRegenerateKeyCall).toHaveBeenCalledOnce());
+    });
+
+    it("hands the parent the key's stored limits, since none were submitted", async () => {
+      const user = userEvent.setup();
+      const { onKeyUpdate } = renderRotationOnly();
+
+      await regenerate(user);
+
+      expect(await screen.findByText("sk-new-regenerated-key")).toBeInTheDocument();
+      expect(onKeyUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ max_budget: 100, tpm_limit: 5000, rpm_limit: 500 }),
+      );
+    });
+  });
 });

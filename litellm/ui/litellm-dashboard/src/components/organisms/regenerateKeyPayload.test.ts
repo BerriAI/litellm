@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { buildRegenerateKeyPayload, roundToPrecision, type RegenerateKeyFormValues } from "./regenerateKeyPayload";
+import {
+  buildRegenerateKeyPayload,
+  buildRotationOnlyPayload,
+  roundToPrecision,
+  type RegenerateKeyFormValues,
+} from "./regenerateKeyPayload";
 
 const values = (overrides: Partial<RegenerateKeyFormValues> = {}): RegenerateKeyFormValues => ({
   key_alias: "my-test-key",
@@ -114,5 +119,13 @@ describe("buildRegenerateKeyPayload", () => {
     buildRegenerateKeyPayload(original);
 
     expect(original.max_budget).toBe(42.567);
+  });
+});
+
+describe("buildRotationOnlyPayload", () => {
+  it.each(["", "24h"])("sends grace period %j and none of the key's settings", (gracePeriod) => {
+    expect(buildRotationOnlyPayload(values({ grace_period: gracePeriod }))).toStrictEqual({
+      grace_period: gracePeriod,
+    });
   });
 });

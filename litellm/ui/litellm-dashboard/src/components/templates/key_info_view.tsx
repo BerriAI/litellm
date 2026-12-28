@@ -15,7 +15,11 @@ import { formatBudgetResetTime } from "@/utils/budgetUtils";
 import { localTimestampParts } from "@/i18n/formats";
 import { formatNumberWithCommas } from "@/utils/dataUtils";
 import { mapEmptyStringToNull } from "@/utils/keyUpdateUtils";
-import { canEditKeySettings, canModifyKey as canModifyVirtualKey } from "@/utils/keyPermissions";
+import {
+  canEditKeySettings,
+  canModifyKey as canModifyVirtualKey,
+  canRegenerateKey as canRegenerateVirtualKey,
+} from "@/utils/keyPermissions";
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { ArrowLeft, SearchX } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -539,6 +543,7 @@ export default function KeyInfoView({
     t("keyDetail.keyInfoView.timestamp", localTimestampParts(timestamp, locale.language));
 
   const canModifyKey = canModifyVirtualKey(currentKeyData, teamsData, userID, userRole);
+  const canRegenerateKey = canRegenerateVirtualKey(currentKeyData, teamsData, userID, userRole);
   const canEditSettings = canEditKeySettings(currentKeyData, teamsData, userID, userRole);
   const canEditLens = canModifyKey && !isViewOnly && !editingMemberKeyAsTeamAdmin;
   const lensTeamStatus = currentKeyData.team_id && lensTeam.isPending ? "loading" : "ready";
@@ -699,6 +704,7 @@ export default function KeyInfoView({
             onToggleBlocked={canBlockKey ? () => setIsBlockModalOpen(true) : undefined}
             isBlocked={isBlocked}
             canModifyKey={canModifyKey}
+            canRegenerateKey={canRegenerateKey}
             backButtonText={backButtonText}
             regenerateDisabled={Boolean(controlPlane) || !premiumUser}
             regenerateTooltip={controlPlane ? t("controlPlane.actionUnavailable") : enterpriseRegenTooltip}
@@ -709,6 +715,7 @@ export default function KeyInfoView({
           <RegenerateKeyModal
             selectedToken={currentKeyData}
             visible={isRegenerateModalOpen}
+            rotationOnly={!canModifyKey}
             onClose={handleRegenerateModalClose}
             onKeyUpdate={handleRegenerateKeyUpdate}
           />

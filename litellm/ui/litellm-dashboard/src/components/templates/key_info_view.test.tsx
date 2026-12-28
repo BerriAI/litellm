@@ -1149,6 +1149,20 @@ describe("KeyInfoView", () => {
         expect(editViewMocks.editingMemberKeyAsTeamAdmin).toBe(false);
       });
 
+      it("should offer Regenerate alone, and send only the grace period, when the team grants /key/regenerate", async () => {
+        vi.mocked(regenerateKeyCall).mockClear();
+        signInAsMemberOfTeamGranting(["/key/info", "/key/regenerate"]);
+
+        await renderAndOpenSettingsTab(ownerlessTeamKey);
+
+        expect(screen.queryByRole("button", { name: /edit settings/i })).not.toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /more key actions/i })).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole("button", { name: /regenerate key/i }));
+        await userEvent.click(await screen.findByRole("button", { name: /^regenerate$/i }));
+        await waitFor(() => expect(regenerateKeyCall).toHaveBeenCalledOnce());
+        expect(vi.mocked(regenerateKeyCall).mock.calls[0][2]).toStrictEqual({ grace_period: "" });
+      });
+
       it("should not show the Edit Settings button when the team does not grant /key/update", async () => {
         signInAsMemberOfTeamGranting(["/key/info"]);
 

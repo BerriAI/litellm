@@ -136,6 +136,12 @@ describe("KeyInfoHeader", () => {
       expect(screen.queryByRole("button", { name: /more key actions/i })).not.toBeInTheDocument();
     });
 
+    it("shows Regenerate without the actions dropdown to someone who can only regenerate the key", () => {
+      render(<KeyInfoHeader data={MOCK_DATA} canModifyKey={false} canRegenerateKey />);
+      expect(screen.getByRole("button", { name: /regenerate key/i })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: /more key actions/i })).not.toBeInTheDocument();
+    });
+
     it("should call onRegenerate when Regenerate Key is clicked", async () => {
       const onRegenerate = vi.fn();
       render(<KeyInfoHeader data={MOCK_DATA} onRegenerate={onRegenerate} />);
