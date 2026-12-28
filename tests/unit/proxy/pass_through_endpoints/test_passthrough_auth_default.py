@@ -41,13 +41,14 @@ from litellm.proxy.auth.auth_utils import pass_through_request_is_open
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (
     get_api_key,
+    pass_through_auth_off,
+    pass_through_key,
     run_centralized_common_checks,
 )
-
-from litellm.proxy.auth.user_api_key_auth import pass_through_auth_off, pass_through_key
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     InitPassThroughEndpointHelpers,
     _register_pass_through_endpoint,
+    _registered_pass_through_routes,
 )
 from litellm.proxy.proxy_server import openai_exception_handler
 
@@ -97,6 +98,32 @@ async def test_register_passthrough_with_auth_true_works_for_oss(monkeypatch: py
         response: Final = client.get(endpoint.path)
     assert response.status_code == 401, response.text
     assert response.json()["error"]["type"] == "auth_error"
+
+
+@pytest.mark.asyncio
+async def test_register_raw_passthrough_defaults_to_authentication():
+    path = "/raw-auth-default"
+    route_key = f"raw-auth-default:exact:{path}:GET"
+    endpoint: dict[str, object] = {
+        "id": "raw-auth-default",
+        "path": path,
+        "target": "https://example.com",
+        "methods": ["GET"],
+    }
+
+    try:
+        await _register_pass_through_endpoint(
+            endpoint=endpoint,
+            app=FastAPI(),
+            premium_user=False,
+            visited_endpoints=set(),
+        )
+        assert _registered_pass_through_routes[route_key]["auth"] is True
+        assert path in LiteLLMRoutes.openai_routes.value
+    finally:
+        _registered_pass_through_routes.pop(route_key, None)
+        if path in LiteLLMRoutes.openai_routes.value:
+            LiteLLMRoutes.openai_routes.value.remove(path)
 
 
 @pytest.mark.asyncio
@@ -236,7 +263,7 @@ async def test_a_keyless_request_gets_the_same_answer_for_every_spelling_of_auth
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
+@pytest.mark.parametrize(("auth", "grant_required"), [*_AUTH_SPELLINGS, (_MISSING, True)], ids=[*_ROW_IDS, "missing"])
 async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_auth(
     registry_cleanup: None, monkeypatch: pytest.MonkeyPatch, auth: object, grant_required: bool
 ) -> None:
@@ -277,7 +304,7 @@ async def test_a_non_admin_key_needs_a_grant_for_every_spelling_that_requires_au
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("auth", "enforced"), [*_AUTH_SPELLINGS, (_MISSING, False)], ids=[*_ROW_IDS, "missing"])
+@pytest.mark.parametrize(("auth", "enforced"), [*_AUTH_SPELLINGS, (_MISSING, True)], ids=[*_ROW_IDS, "missing"])
 async def test_registration_enforces_every_spelling_of_auth_the_same_way_on_both_routes(
     registry_cleanup: None, auth: object, enforced: bool
 ) -> None:

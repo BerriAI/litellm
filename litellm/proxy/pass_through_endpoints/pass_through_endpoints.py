@@ -5252,7 +5252,7 @@ async def _register_pass_through_endpoint(
     dependencies = None
     auth_enforced: Final = pass_through_auth_enabled(
         cast(dict[str, object], endpoint_data),  # cast-ok: raw config dict
-        default=False,
+        default=True,
     )
 
     if auth_enforced:
