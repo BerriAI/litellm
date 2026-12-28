@@ -8723,12 +8723,28 @@ def test_bedrock_changing_system_prompt_is_detected_when_the_caller_moves_its_ca
             {"custom_llm_provider": "bedrock"},
         )
 
+    def tool_call(*, marked: bool) -> dict[str, object]:
+        call: Final = {"id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        return {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{**call, "cache_control": {"type": "ephemeral"}} if marked else call],
+        }
+
     opening: Final = "a first question whose cache mark moves on"
+    result: Final = {"role": "tool", "tool_call_id": "call_1", "content": "found"}
     _ = send("Request 1.", last=opening)
-    second: Final = send(
-        "Request 2.", user(opening, marked=False), {"role": "assistant", "content": "answer"}, last="question 2"
+    second: Final = send("Request 2.", user(opening, marked=False), tool_call(marked=True), result, last="question 2")
+    third: Final = send(
+        "Request 3.",
+        user(opening, marked=False),
+        tool_call(marked=False),
+        result,
+        user("question 2", marked=False),
+        {"role": "assistant", "content": "answer"},
+        last="question 3",
     )
-    assert second.get("instructions") == "Request 2."
+    assert [second.get("instructions"), third.get("instructions")] == ["Request 2.", "Request 3."]
 
 
 def test_bedrock_changing_system_prompt_stays_in_instructions_in_json_mode_when_the_history_holds_the_word_json(

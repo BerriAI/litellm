@@ -376,7 +376,7 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
 def _content_without_cache_marks(content: object) -> object:
     """``content`` without ``cache_control``, which callers move between turns and Bedrock Runtime never receives."""
     if (blocks := _as_object_sequence(content)) is None:
-        return content
+        return _without_key(mapping, "cache_control") if (mapping := as_str_mapping(content)) is not None else content
     return [
         block if (fields := as_str_mapping(block)) is None else _without_key(fields, "cache_control")
         for block in blocks
@@ -384,7 +384,8 @@ def _content_without_cache_marks(content: object) -> object:
 
 
 def _turn_without_cache_marks(turn: Mapping[str, object]) -> Mapping[str, object]:
-    return {**_without_key(turn, "cache_control"), "content": _content_without_cache_marks(turn.get("content"))}
+    """The turn without the marks on it, its content blocks, its tool calls and its thinking blocks."""
+    return {key: _content_without_cache_marks(value) for key, value in _without_key(turn, "cache_control").items()}
 
 
 def _without_key(mapping: Mapping[str, object], dropped: str) -> Mapping[str, object]:
