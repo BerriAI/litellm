@@ -111,8 +111,7 @@ const ROLE = {
   description: "Sees servers",
   permissions: ["mcp.server.read"],
   unknown_permissions: [],
-  built_in: true,
-  version: null,
+  version: 1,
 };
 
 let dashboardClient: QueryClient;
