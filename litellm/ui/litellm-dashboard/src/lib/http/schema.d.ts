@@ -35104,7 +35104,7 @@ export interface components {
             mcp_trusted_proxy_ranges?: string[] | null;
             /**
              * Mcp User Permissions Mode
-             * @description How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin's sign-in session, or key that has no team and no server list of its own, sees every server. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.
+             * @description How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin sees every server, unless their key or sign-in session is limited to a team or to specific servers. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.
              */
             mcp_user_permissions_mode?: ("additive" | "restrictive") | null;
             /**
