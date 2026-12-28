@@ -832,3 +832,15 @@ def test_a_websocket_refused_before_accept_is_logged_as_403():
             pass
 
     assert [(line["path"], line["status"]) for line in lines.lines] == [("/v1/realtime/refused", 403)]
+
+
+@pytest.mark.asyncio
+async def test_a_forwarded_client_ip_cannot_add_fields_to_the_access_line():
+    logger, lines = _access_logger()
+    forged: Final = "fe80::1%{'status':200}"
+    async with _client(_app(logger, trusted_proxy_cidrs=lambda: ["10.0.0.0/8"]), peer="10.1.2.3") as client:
+        response: Final = await client.post("/key/abc", headers={"x-forwarded-for": forged})
+
+    line: Final = lines.lines[0]
+    assert (response.status_code, line["status"]) == (405, 405), line
+    assert str(line["message"]).startswith('fe80::1%25%7B%27status%27:200%7D "POST /key/abc" 405 '), line["message"]

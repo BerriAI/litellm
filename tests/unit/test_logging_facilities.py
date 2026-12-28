@@ -1,3 +1,4 @@
+import itertools
 import json
 import logging
 from collections.abc import Mapping
@@ -338,19 +339,23 @@ _QUIET_CONFIG: Final = {"level": "ERROR", "facilities": {"access": "WARNING"}}
 _DEBUGGED: Final = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "LiteLLM Proxy.database")
 
 
+def _debug_and_info_lines(names: tuple[str, ...]) -> list[str]:
+    return [f"{name}:{level}:{level.lower()} line" for name, level in itertools.product(names, ("DEBUG", "INFO"))]
+
+
 @pytest.mark.parametrize(
     ("environ", "expected"),
     [
         pytest.param({}, [], id="config alone keeps every facility quiet"),
         pytest.param(
             _DEBUG_FLAG,
-            [f"{name}:{level}:{level.lower()} line" for name in _DEBUGGED for level in ("DEBUG", "INFO")],
+            _debug_and_info_lines(_DEBUGGED),
             id="--detailed_debug shows debug lines",
         ),
         pytest.param(_INFO_FLAG, [f"{name}:INFO:info line" for name in _DEBUGGED], id="--debug shows info lines"),
         pytest.param(
             {"LITELLM_LOG": "DEBUG"},
-            [f"{name}:{level}:{level.lower()} line" for name in _DEBUGGED for level in ("DEBUG", "INFO")],
+            _debug_and_info_lines(_DEBUGGED),
             id="LITELLM_LOG=DEBUG shows debug lines",
         ),
     ],
@@ -365,11 +370,7 @@ def test_debug_flags_and_litellm_log_beat_a_quieter_configured_level_but_never_t
 def test_a_quieter_flag_or_litellm_log_never_hides_a_line_the_config_asked_for(environ: Mapping[str, str]):
     lines: Final = _lines_logged_with(environ, {"level": "DEBUG"})
 
-    assert lines == [
-        f"{name}:{level}:{level.lower()} line"
-        for name in (*_DEBUGGED, "LiteLLM Proxy.access")
-        for level in ("DEBUG", "INFO")
-    ]
+    assert lines == _debug_and_info_lines((*_DEBUGGED, "LiteLLM Proxy.access"))
 
 
 def test_debug_flags_leave_the_server_and_access_facilities_at_their_configured_level():

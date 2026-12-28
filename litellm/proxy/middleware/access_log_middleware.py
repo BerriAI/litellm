@@ -340,7 +340,7 @@ class AccessLogMiddleware:
         }
         self.logger.info(
             '%s "%s %s" %s %sms%s',
-            client_ip or "-",
+            quote(client_ip or "-", safe=":."),
             quote(method, safe=""),
             quote(path, safe="/"),
             status,
