@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import { roleAreas } from "./permissionAreas";
 
-const summary = (permissions: string[], unknown_permissions: string[] = []) =>
-  roleAreas({ permissions, unknown_permissions }).map(({ area, items }) => [area, items.map(({ name }) => name)]);
+const summary = (permissions: string[]) =>
+  roleAreas({ permissions }).map(({ area, items }) => [area, items.map(({ name }) => name)]);
 
 describe("roleAreas", () => {
   it("groups by the start of the name, in the order the screens show", () => {
@@ -17,9 +17,7 @@ describe("roleAreas", () => {
     ]);
   });
 
-  it("puts what this version does not know under other", () => {
-    expect(summary(["skills.read"], ["mcp.server.from.a.newer.release"])).toEqual([
-      ["other", ["skills.read", "mcp.server.from.a.newer.release"]],
-    ]);
+  it("puts a name of no listed area under other", () => {
+    expect(summary(["skills.read"])).toEqual([["other", ["skills.read"]]]);
   });
 });

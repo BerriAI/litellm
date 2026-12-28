@@ -1353,5 +1353,184 @@ def test_a_left_out_search_result_is_stubbed_with_text_the_model_can_read_back()
     )
 
     sent: Final = _TOOL_RESULT_BLOCKS.validate_python(result["messages"][2]["content"])[0]["content"]
-    assert list(result["cache"].values()) == [finding]
-    assert sent == stub_tool_result_text(finding, next(iter(result["cache"])))
+    read_back: Final = f"Bridge works\nhttps://example.com/bridge\n{finding}"
+    assert list(result["cache"].values()) == [read_back]
+    assert sent == stub_tool_result_text(read_back, next(iter(result["cache"])))
+
+
+def test_a_search_result_clear_of_the_context_window_keeps_its_source_link() -> None:
+    search_call, search_result = _tool_exchange(
+        "toolu_search",
+        "search",
+        [
+            {
+                "type": "search_result",
+                "source": "https://example.com/bridge",
+                "title": "Bridge works",
+                "content": [{"type": "text", "text": "The harbour bridge closes for repairs on 14 March.\n" * 300}],
+                "citations": {"enabled": True},
+            }
+        ],
+    )
+    chatter: Final = [
+        {"role": "user" if turn % 2 == 0 else "assistant", "content": f"Ferry timetable row {turn}.\n" * 40}
+        for turn in range(1, 9)
+    ]
+    messages: Final = [
+        {"role": "user", "content": "Search for the bridge works."},
+        search_call,
+        search_result,
+        *chatter,
+        {"role": "user", "content": "Which page says when the bridge closes? Give the link."},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=1000,
+        compression_target=300,
+        stub_attachments_past_tokens=100_000,
+    )
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][2] == search_result
+
+
+def test_search_results_kept_whole_leave_room_for_earlier_user_notes() -> None:
+    def search_turn(turn: int) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": f"Note for later: my desk {turn} number is {48213 + turn}. Now search again."},
+            *_tool_exchange(
+                f"toolu_{turn}",
+                "search",
+                [
+                    {
+                        "type": "search_result",
+                        "source": f"https://example.com/works/{turn}",
+                        "title": f"Works report {turn}",
+                        "content": [{"type": "text", "text": f"Crews stay on site for report {turn}.\n" * 120}],
+                        "citations": {"enabled": True},
+                    }
+                ],
+            ),
+            {"role": "assistant", "content": f"Report {turn} says the crews stay on site.\n" * 100},
+        ]
+
+    notes: Final = [message for turn in range(9) for message in search_turn(turn)[:1]]
+    messages: Final = [
+        {"role": "user", "content": "Help me research city works. I will also give you numbers to remember."},
+        {"role": "assistant", "content": "Sure, send them over."},
+        *(message for turn in range(9) for message in search_turn(turn)),
+        {"role": "user", "content": "What is my desk 0 number?"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=10_000,
+        compression_target=7_000,
+        stub_attachments_past_tokens=100_000,
+    )
+
+    assert result["cache"], "the session was not compressed"
+    assert [note for note in notes if note not in result["messages"]] == []
+    assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9
+
+
+def test_search_results_sent_beside_a_stubbed_tool_result_leave_room_for_earlier_user_notes() -> None:
+    def search_turn(turn: int) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": f"Note for later: my desk {turn} number is {48213 + turn}. Now search again."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": f"toolu_search_{turn}", "name": "search", "input": {"turn": turn}},
+                    {"type": "tool_use", "id": f"toolu_read_{turn}", "name": "read_log", "input": {"turn": turn}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": f"toolu_search_{turn}",
+                        "content": [
+                            {
+                                "type": "search_result",
+                                "source": f"https://example.com/works/{turn}",
+                                "title": f"Works report {turn}",
+                                "content": [{"type": "text", "text": f"Crews stay on site for report {turn}.\n" * 120}],
+                                "citations": {"enabled": True},
+                            }
+                        ],
+                    },
+                    {"type": "tool_result", "tool_use_id": f"toolu_read_{turn}", "content": f"Log row {turn}.\n" * 60},
+                ],
+            },
+            {"role": "assistant", "content": f"Report {turn} says the crews stay on site.\n" * 100},
+        ]
+
+    notes: Final = [message for turn in range(9) for message in search_turn(turn)[:1]]
+    messages: Final = [
+        {"role": "user", "content": "Help me research city works. I will also give you numbers to remember."},
+        {"role": "assistant", "content": "Sure, send them over."},
+        *(message for turn in range(9) for message in search_turn(turn)),
+        {"role": "user", "content": "What is my desk 0 number?"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=10_000,
+        compression_target=7_000,
+        stub_attachments_past_tokens=100_000,
+    )
+
+    assert any("Log row" in original for original in result["cache"].values()), "no text tool result was stubbed"
+    assert [note for note in notes if note not in result["messages"]] == []
+    assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9
+
+
+def test_an_opening_request_kept_whole_leaves_room_for_a_later_user_note() -> None:
+    opening: Final = {"role": "user", "content": "Project brief for the whole session.\n" + "Keep every table tidy.\n" * 900}
+    exchanges: Final = [
+        message
+        for call in range(12)
+        for message in (
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": f"toolu_{call}",
+                        "name": "write_rows",
+                        "input": {"rows": f"{call} 48213 77120 90411 " * 40},
+                    }
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": f"toolu_{call}", "content": f"Wrote table {call}.\n" * 60}
+                ],
+            },
+        )
+    ]
+    note: Final = {"role": "user", "content": "Note for later: the deploy ticket number for Halcyon is 731904."}
+    messages: Final = [
+        opening,
+        *exchanges,
+        {"role": "assistant", "content": "Stage one is done."},
+        note,
+        {"role": "assistant", "content": "All stages are done."},
+        {"role": "user", "content": "What is the deploy ticket number for Halcyon?"},
+    ]
+
+    result: Final = _compress_anthropic(messages, trigger=10_000, target=7_000)
+
+    assert result["cache"], "the session was not compressed"
+    assert result["messages"][0] == opening
+    assert note in result["messages"]
