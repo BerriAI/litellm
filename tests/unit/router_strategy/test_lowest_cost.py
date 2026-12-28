@@ -523,3 +523,121 @@ async def test_cost_based_routing_prices_an_azure_deployment_through_its_base_mo
         "a cost-map priced Azure deployment must beat a $2 per token deployment, "
         "it loses only when it is scored at the $10 unmapped default"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("litellm_params", "expected_id"),
+    [
+        pytest.param(
+            {"metadata": {"model_group": "demo", "model_info": {"id": "meta-id"}}, "model_info": None},
+            "meta-id",
+            id="null-model-info-falls-back-to-metadata",
+        ),
+        pytest.param(
+            {
+                "metadata": {"model_group": "demo", "model_info": {"id": "meta-id"}},
+                "litellm_metadata": {"model_info": {"id": "litellm-meta-id"}},
+                "model_info": None,
+            },
+            "litellm-meta-id",
+            id="null-model-info-prefers-litellm-metadata-over-metadata",
+        ),
+        pytest.param(
+            {
+                "metadata": {"model_group": "demo", "model_info": {"id": "meta-id"}},
+                "litellm_metadata": {"model_info": {"id": "litellm-meta-id"}},
+                "model_info": {"id": "top-id"},
+            },
+            "top-id",
+            id="valid-top-level-id-preserved",
+        ),
+        pytest.param(
+            {"metadata": {"model_group": "demo", "model_info": {"id": "meta-id"}}, "model_info": "not-a-mapping"},
+            "meta-id",
+            id="non-mapping-model-info-falls-back",
+        ),
+        pytest.param(
+            {"metadata": {"model_group": "demo"}, "model_info": {"id": 0}},
+            "0",
+            id="zero-int-id-normalized-to-str",
+        ),
+        pytest.param(
+            {"metadata": {"model_group": "demo"}, "model_info": {"id": 42}},
+            "42",
+            id="int-id-normalized-to-str",
+        ),
+    ],
+)
+async def test_log_success_event_resolves_deployment_id_with_null_or_nested_model_info(
+    use_async: bool, litellm_params: dict[str, object], expected_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    logged_errors: Final[list[tuple[object, ...]]] = []
+    monkeypatch.setattr(litellm.verbose_logger, "exception", lambda *args: logged_errors.append(args))
+    now: Final = datetime(2026, 1, 1, 12, 0, 0)
+    kwargs: Final[dict[str, object]] = {"litellm_params": litellm_params}
+
+    if use_async:
+        await handler.async_log_success_event(kwargs, None, now, now)
+    else:
+        handler.log_success_event(kwargs, None, now, now)
+
+    cached: Final = cache.get_cache(key="cost_map:demo") or {}
+    assert list(cached.keys()) == [expected_id]
+    minute_buckets: Final = cached[expected_id]
+    assert len(minute_buckets) == 1
+    assert next(iter(minute_buckets.values())) == {"tpm": 0, "rpm": 1}
+    assert logged_errors == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"litellm_params": {"metadata": {"model_group": "demo"}, "model_info": None}}, id="no-id"),
+        pytest.param({"litellm_params": {"metadata": {}, "model_info": {"id": "dep"}}}, id="no-model-group"),
+        pytest.param({"litellm_params": {"metadata": None, "model_info": {"id": "dep"}}}, id="null-metadata"),
+        pytest.param({"litellm_params": {"metadata": {"model_group": "demo"}, "model_info": {"id": True}}}, id="bool-id"),
+        pytest.param({"litellm_params": None}, id="null-litellm-params"),
+    ],
+)
+async def test_log_success_event_skips_unidentifiable_deployment_without_exception(
+    use_async: bool, kwargs: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestCostLoggingHandler(router_cache=cache)
+    logged_errors: Final[list[tuple[object, ...]]] = []
+    monkeypatch.setattr(litellm.verbose_logger, "exception", lambda *args: logged_errors.append(args))
+    now: Final = datetime(2026, 1, 1, 12, 0, 0)
+
+    if use_async:
+        await handler.async_log_success_event(kwargs, None, now, now)
+    else:
+        handler.log_success_event(kwargs, None, now, now)
+
+    assert cache.get_cache(key="cost_map:demo") is None
+    assert logged_errors == []
+
+
+@pytest.mark.asyncio
+async def test_async_log_success_event_logs_its_own_callback_name_on_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingCache:
+        async def async_get_cache(self, key: str) -> object:
+            raise RuntimeError("cache down")
+
+    handler: Final = LowestCostLoggingHandler(router_cache=_FailingCache())  # type: ignore[arg-type]
+    logged_errors: Final[list[tuple[object, ...]]] = []
+    monkeypatch.setattr(litellm.verbose_logger, "exception", lambda *args: logged_errors.append(args))
+    now: Final = datetime(2026, 1, 1, 12, 0, 0)
+    kwargs: Final[dict[str, object]] = {"litellm_params": {"metadata": {"model_group": "demo"}, "model_info": {"id": "dep"}}}
+
+    await handler.async_log_success_event(kwargs, None, now, now)
+
+    assert len(logged_errors) == 1
+    assert "lowest_cost.py::async_log_success_event()" in str(logged_errors[0][0])

@@ -11,7 +11,6 @@ from litellm._logging import verbose_router_logger
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.batch_utils import is_batch_retrieve_call_type
-from litellm.litellm_core_utils.core_helpers import require_get, subscript
 from litellm.litellm_core_utils.deployment_pricing import deployment_pricing_models, str_keyed
 from litellm.litellm_core_utils.token_counter import deployment_input_tokens_async
 from litellm.redis.stores.router_usage import ROUTER_USAGE_TARGET
@@ -41,6 +40,38 @@ def _as_rate(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _model_info_id(container: object) -> object:
+    if not isinstance(container, Mapping):
+        return None
+    model_info: Final = container.get("model_info")
+    if not isinstance(model_info, Mapping):
+        return None
+    return model_info.get("id")
+
+
+def _resolve_deployment_lookup(kwargs: Mapping[str, object]) -> tuple[str, str] | None:
+    litellm_params: Final = kwargs.get("litellm_params")
+    if not isinstance(litellm_params, Mapping):
+        return None
+    metadata: Final = litellm_params.get("metadata")
+    if not isinstance(metadata, Mapping):
+        return None
+    model_group: Final = metadata.get("model_group")
+    if not isinstance(model_group, str):
+        return None
+    deployment_id = _model_info_id(litellm_params)
+    if deployment_id is None:
+        for meta_key in ("litellm_metadata", "metadata"):
+            deployment_id = _model_info_id(litellm_params.get(meta_key))
+            if deployment_id is not None:
+                break
+    if isinstance(deployment_id, int) and not isinstance(deployment_id, bool):
+        deployment_id = str(deployment_id)
+    elif not isinstance(deployment_id, str):
+        return None
+    return model_group, deployment_id
+
+
 class LowestCostLoggingHandler(CustomLogger):
     test_flag: bool = False
     logged_success: int = 0
@@ -59,70 +90,63 @@ class LowestCostLoggingHandler(CustomLogger):
             """
             Update usage on success
             """
-            litellm_params: Final = kwargs["litellm_params"]
-            if require_get(litellm_params).get("metadata") is None:
-                pass
-            else:
-                model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
+            resolved: Final = _resolve_deployment_lookup(kwargs)
+            if resolved is None:
+                return
+            model_group, id = resolved
 
-                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
-                if model_group is None or id is None:
-                    return
-                elif isinstance(id, int):
-                    id = str(id)
-
-                # ------------
-                # Setup values
-                # ------------
-                """
-                {
-                    cost_map:{model_group}: {
-                        id: {
-                            f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
-                        }
+            # ------------
+            # Setup values
+            # ------------
+            """
+            {
+                cost_map:{model_group}: {
+                    id: {
+                        f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
                     }
                 }
-                """
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
-                cost_key: Final = f"cost_map:{model_group}"
+            }
+            """
+            current_date: Final = datetime.now().strftime("%Y-%m-%d")
+            current_hour: Final = datetime.now().strftime("%H")
+            current_minute: Final = datetime.now().strftime("%M")
+            precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
+            cost_key: Final = f"cost_map:{model_group}"
 
-                total_tokens = 0
+            total_tokens = 0
 
-                if isinstance(response_obj, ModelResponse):
-                    _usage: Final = getattr(response_obj, "usage", None)
-                    if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
+            if isinstance(response_obj, ModelResponse):
+                _usage: Final = getattr(response_obj, "usage", None)
+                if _usage is not None and isinstance(_usage, litellm.Usage):
+                    total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
-                # ------------
-                # Update usage
-                # ------------
+            # ------------
+            # Update usage
+            # ------------
 
-                request_count_dict: Final = self.router_cache.get_cache(key=cost_key) or {}
+            request_count_dict: Final = self.router_cache.get_cache(key=cost_key) or {}
 
-                # check local result first
+            # check local result first
 
-                if id not in request_count_dict:
-                    request_count_dict[id] = {}
+            if id not in request_count_dict:
+                request_count_dict[id] = {}
 
-                if precise_minute not in request_count_dict[id]:
-                    request_count_dict[id][precise_minute] = {}
+            if precise_minute not in request_count_dict[id]:
+                request_count_dict[id][precise_minute] = {}
 
-                ## TPM
-                request_count_dict[id][precise_minute]["tpm"] = (
-                    request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
-                )
+            ## TPM
+            request_count_dict[id][precise_minute]["tpm"] = (
+                request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
+            )
 
-                ## RPM
-                request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
+            ## RPM
+            request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                self.router_cache.set_cache(key=cost_key, value=request_count_dict)
+            self.router_cache.set_cache(key=cost_key, value=request_count_dict)
 
-                ### TESTING ###
-                if self.test_flag:
-                    self.logged_success += 1
+            ### TESTING ###
+            if self.test_flag:
+                self.logged_success += 1
         except Exception as e:
             verbose_logger.exception(
                 "litellm.router_strategy.lowest_cost.py::log_success_event(): Exception occured - %s", e
@@ -138,73 +162,66 @@ class LowestCostLoggingHandler(CustomLogger):
             """
             Update cost usage on success
             """
-            litellm_params: Final = kwargs["litellm_params"]
-            if require_get(litellm_params).get("metadata") is None:
-                pass
-            else:
-                model_group: Final = require_get(subscript(litellm_params, "metadata")).get("model_group", None)
+            resolved: Final = _resolve_deployment_lookup(kwargs)
+            if resolved is None:
+                return
+            model_group, id = resolved
 
-                id = require_get(require_get(litellm_params).get("model_info", {})).get("id", None)
-                if model_group is None or id is None:
-                    return
-                elif isinstance(id, int):
-                    id = str(id)
-
-                # ------------
-                # Setup values
-                # ------------
-                """
-                {
-                    cost_map:{model_group}: {
-                        id: {
-                            f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
-                        }
+            # ------------
+            # Setup values
+            # ------------
+            """
+            {
+                cost_map:{model_group}: {
+                    id: {
+                        f"{date:hour:minute}" : {"tpm": 34, "rpm": 3}
                     }
                 }
-                """
-                cost_key: Final = f"cost_map:{model_group}"
+            }
+            """
+            cost_key: Final = f"cost_map:{model_group}"
 
-                current_date: Final = datetime.now().strftime("%Y-%m-%d")
-                current_hour: Final = datetime.now().strftime("%H")
-                current_minute: Final = datetime.now().strftime("%M")
-                precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
+            current_date: Final = datetime.now().strftime("%Y-%m-%d")
+            current_hour: Final = datetime.now().strftime("%H")
+            current_minute: Final = datetime.now().strftime("%M")
+            precise_minute: Final = f"{current_date}-{current_hour}-{current_minute}"
 
-                total_tokens = 0
+            total_tokens = 0
 
-                if isinstance(response_obj, ModelResponse):
-                    _usage: Final = getattr(response_obj, "usage", None)
-                    if _usage is not None and isinstance(_usage, litellm.Usage):
-                        total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
+            if isinstance(response_obj, ModelResponse):
+                _usage: Final = getattr(response_obj, "usage", None)
+                if _usage is not None and isinstance(_usage, litellm.Usage):
+                    total_tokens = response_tpm_tokens(kwargs, response_obj, _usage.total_tokens)
 
-                # ------------
-                # Update usage
-                # ------------
+            # ------------
+            # Update usage
+            # ------------
 
-                request_count_dict: Final = await self.router_cache.async_get_cache(key=cost_key) or {}
+            request_count_dict: Final = await self.router_cache.async_get_cache(key=cost_key) or {}
 
-                if id not in request_count_dict:
-                    request_count_dict[id] = {}
-                if precise_minute not in request_count_dict[id]:
-                    request_count_dict[id][precise_minute] = {}
+            if id not in request_count_dict:
+                request_count_dict[id] = {}
+            if precise_minute not in request_count_dict[id]:
+                request_count_dict[id][precise_minute] = {}
 
-                ## TPM
-                request_count_dict[id][precise_minute]["tpm"] = (
-                    request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
-                )
+            ## TPM
+            request_count_dict[id][precise_minute]["tpm"] = (
+                request_count_dict[id][precise_minute].get("tpm", 0) + total_tokens
+            )
 
-                ## RPM
-                request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
+            ## RPM
+            request_count_dict[id][precise_minute]["rpm"] = request_count_dict[id][precise_minute].get("rpm", 0) + 1
 
-                await self.router_cache.async_set_cache(
-                    key=cost_key, value=request_count_dict
-                )  # reset map within window
+            await self.router_cache.async_set_cache(
+                key=cost_key, value=request_count_dict
+            )  # reset map within window
 
-                ### TESTING ###
-                if self.test_flag:
-                    self.logged_success += 1
+            ### TESTING ###
+            if self.test_flag:
+                self.logged_success += 1
         except Exception as e:
             verbose_logger.exception(
-                "litellm.proxy.hooks.prompt_injection_detection.py::async_pre_call_hook(): Exception occured - %s", e
+                "litellm.router_strategy.lowest_cost.py::async_log_success_event(): Exception occured - %s", e
             )
 
     @with_service_target(ROUTER_USAGE_TARGET)
