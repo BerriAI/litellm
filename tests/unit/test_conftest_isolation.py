@@ -212,21 +212,14 @@ def _prompt_caching_check_is_listed() -> bool:
 
 
 @pytest.fixture(scope="module")
-def router_outliving_its_test() -> Iterator[list[Router]]:
-    kept_alive: Final[list[Router]] = []
-    yield kept_alive
-    for router in kept_alive:
-        router.retire()
+def router_outliving_its_test() -> Iterator[Router]:
+    router: Final = _prompt_caching_router()
+    yield router
+    router.retire()
 
 
-def test_pre_call_check_ownership_is_scoped_to_this_test(router_outliving_its_test: list[Router]) -> None:
-    router_outliving_its_test.append(_prompt_caching_router())
-    assert _prompt_caching_check_is_listed()
-
-
-def test_a_router_kept_alive_by_an_earlier_test_does_not_keep_a_pre_call_check_listed(
-    router_outliving_its_test: list[Router],
-) -> None:
+@pytest.mark.usefixtures("router_outliving_its_test")
+def test_a_router_kept_alive_by_an_earlier_test_does_not_keep_a_pre_call_check_listed() -> None:
     router: Final = _prompt_caching_router()
     assert _prompt_caching_check_is_listed()
 
