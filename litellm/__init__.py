@@ -941,7 +941,6 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
             "cysuo": cysuo_models,
-        "kie": kie_models,
             "kie": kie_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,

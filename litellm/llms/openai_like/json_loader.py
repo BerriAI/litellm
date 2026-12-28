@@ -40,7 +40,7 @@ _PYTHON_PLACEHOLDER: Final = "{python}"
 def _matching_model_key(keys: Collection[str], name: str) -> str | None:
     if name in keys:
         return name
-    return next((key for key in keys if key.endswith("*") and name.startswith(key.removesuffix("*"))), None)
+    return next((key for key in keys if key.endswith(("/*", "-*")) and name.startswith(key.removesuffix("*"))), None)
 
 
 class _ProviderEntries(Protocol):
