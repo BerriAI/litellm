@@ -10403,7 +10403,9 @@ class ProxyUpdateSpend:
                     break
                 except Exception as e:
                     if not _is_transient_spend_log_write_error(e):
-                        if PrismaDBExceptionHandler.is_prisma_error(e):
+                        if isinstance(
+                            e, database_transactions.QueryFailure
+                        ) or PrismaDBExceptionHandler.is_prisma_error(e):
                             await requeue_spend_logs(prisma_client, proxy_logging_obj, logs_to_process)
                             verbose_proxy_logger.warning(
                                 "Spend tracking - DB error writing spend logs, requeued %d rows for the next flush. error=%s",
@@ -10990,6 +10992,8 @@ MAX_SPEND_LOG_ISOLATION_FAILURES_PER_BATCH: Final = 256
 
 
 def _is_transient_spend_log_write_error(e: Exception) -> bool:
+    if isinstance(e, database_transactions.QueryFailure):
+        return e.kind == "unreachable" or isinstance(e, database_transactions.WriteConflict)
     return (
         PrismaDBExceptionHandler.is_database_transport_error(e)
         or PrismaDBExceptionHandler.is_prisma_engine_internal_error(e)

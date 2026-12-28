@@ -11,10 +11,12 @@ import psycopg
 import pytest
 import yaml
 from integration._support.client import JSON_OBJECT, Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows, write_rows
+from integration._support.database import private_schema, read_rows, write_rows
+from integration._support.database_relay import dropped_connection_relay
 from integration._support.prisma_clients import connected_proxy_database
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.redis_process import owned_redis
+from psycopg import sql
 from pydantic import JsonValue, TypeAdapter
 from redis import Redis
 
@@ -123,6 +125,51 @@ def test_chat_spend_rows_persist_with_numeric_agent_id(gateway: Gateway, tmp_pat
                 request_ids, ("agent-example", None, None, None), responses, strict=True
             )
         }
+
+
+def test_a_successful_chat_keeps_its_spend_when_the_first_insert_is_refused(gateway: Gateway, tmp_path: Path) -> None:
+    with (
+        owned_proxy(
+            gateway,
+            tmp_path,
+            {"LITELLM_RUST": "false", "SPEND_LOG_QUEUE_POLL_INTERVAL": "1"},
+            state=OwnedState.PRIVATE,
+            workers=2,
+        ) as owned,
+        owned.scenario() as scenario,
+    ):
+        assert owned.database_url is not None
+        model: Final = scenario.model(input_cost_per_token=0.001, output_cost_per_token=0.002)
+        marker: Final = str(uuid.uuid4())
+        with psycopg.connect(owned.database_url, autocommit=True) as db:
+            db.execute("CREATE SEQUENCE spend_attempts")
+            db.execute("GRANT USAGE ON SEQUENCE spend_attempts TO PUBLIC")
+            db.execute(
+                "CREATE FUNCTION refuse_first_spend() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN IF nextval('spend_attempts') = 1 THEN "
+                "RAISE EXCEPTION 'spend destination unavailable' USING ERRCODE = '42P01'; "
+                "END IF; RETURN NEW; END $$"
+            )
+            db.execute(
+                sql.SQL(
+                    'CREATE TRIGGER refuse_spend BEFORE INSERT ON "LiteLLM_SpendLogs" FOR EACH ROW '
+                    "WHEN (NEW.agent_id = {}) EXECUTE FUNCTION refuse_first_spend()"
+                ).format(sql.Literal(marker))
+            )
+            response: Final = owned.post(
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": marker}], "metadata": {"agent_id": marker}},
+            )
+            request_id: Final = string_value(response["id"])
+            rows: Final = eventually(
+                lambda: db.execute(
+                    'SELECT request_id, spend FROM "LiteLLM_SpendLogs" WHERE agent_id=%s', (marker,)
+                ).fetchall(),
+                bool,
+                seconds=70,
+            )
+            assert db.execute("SELECT last_value FROM spend_attempts").fetchall() == [(2,)]
+            assert len(rows) == 1 and rows[0][0] == request_id and rows[0][1] > 0
 
 
 def test_proxy_persists_parked_rows_with_mixed_agent_ids(gateway: Gateway, tmp_path: Path) -> None:
@@ -248,6 +295,65 @@ async def test_spend_writer_persists_rows_with_mixed_scalar_types(
         ]
     finally:
         write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE request_id=%s', (request_id,))
+
+
+def _queued_spend(request_id: str, ledger: bool) -> Mapping[str, object]:
+    return {
+        "request_id": request_id,
+        "call_type": "completion",
+        "startTime": SPEND_TIMESTAMP,
+        "endTime": SPEND_TIMESTAMP,
+        "spend": 2.0,
+        **({"accounting_delivery_id": request_id, "accounting_payload": {"spend": 2.0}} if ledger else {}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ledger", [False, True])
+async def test_failed_spend_flush_keeps_the_batch_until_the_table_recovers(
+    monkeypatch: pytest.MonkeyPatch, ledger: bool
+) -> None:
+    from prisma.errors import PrismaError
+
+    from litellm.proxy.utils import ProxyLogging, ProxyUpdateSpend, UserApiKeyCache, enqueue_spend_logs
+    from litellm.rust_bridge._rust import RustDatabaseFailure
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    request_id: Final = str(uuid.uuid4())
+    logging: Final = ProxyLogging(UserApiKeyCache())
+    with private_schema("LiteLLM_SpendLogDelivery") as (db, schema, url):
+        db.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        async with connected_proxy_database(url) as client:
+            monkeypatch.setattr(client, "spend_log_transactions", [])
+            await enqueue_spend_logs(client, [_queued_spend(request_id, ledger)])
+            with pytest.raises((PrismaError, RustDatabaseFailure)):
+                await ProxyUpdateSpend.update_spend_logs(0, client, None, logging)
+            assert db.execute('SELECT delivery_id FROM "LiteLLM_SpendLogDelivery"').fetchall() == []
+            db.execute('CREATE TABLE "LiteLLM_SpendLogs" (LIKE public."LiteLLM_SpendLogs" INCLUDING ALL)')
+            await ProxyUpdateSpend.update_spend_logs(0, client, None, logging)
+            assert db.execute('SELECT request_id, spend FROM "LiteLLM_SpendLogs"').fetchall() == [(request_id, 2.0)]
+            deliveries: Final = db.execute('SELECT delivery_id FROM "LiteLLM_SpendLogDelivery"').fetchall()
+            assert deliveries == ([(request_id,)] if ledger else [])
+
+
+@pytest.mark.asyncio
+async def test_spend_flush_retries_a_dropped_connection_before_the_next_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.utils import ProxyLogging, ProxyUpdateSpend, UserApiKeyCache
+
+    monkeypatch.setenv("LITELLM_RUST", "false")
+    request_id: Final = str(uuid.uuid4())
+    logging: Final = ProxyLogging(UserApiKeyCache())
+    with (
+        private_schema("LiteLLM_SpendLogs", "LiteLLM_SpendLogDelivery") as (db, schema, url),
+        dropped_connection_relay(url, b"LiteLLM_SpendLogs") as (relay, writer),
+    ):
+        db.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        async with connected_proxy_database(writer) as client:
+            relay.arm_once()
+            await ProxyUpdateSpend.update_spend_logs(1, client, None, logging, [_queued_spend(request_id, True)])
+            assert relay.dropped.is_set()
+            assert db.execute('SELECT request_id, spend FROM "LiteLLM_SpendLogs"').fetchall() == [(request_id, 2.0)]
+            assert db.execute('SELECT delivery_id FROM "LiteLLM_SpendLogDelivery"').fetchall() == [(request_id,)]
 
 
 @pytest.mark.asyncio
