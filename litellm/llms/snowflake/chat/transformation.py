@@ -18,6 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from typing_extensions import ReadOnly
 
+import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
@@ -313,7 +314,9 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         name: Final = model.lower().removeprefix("snowflake/")
         if name.startswith("openai-"):
             params.extend(_OPENAI_MODEL_PARAMS)
-            if name.startswith(_OPENAI_REASONING_MODEL_PREFIXES):
+            if litellm.supports_reasoning(model=name, custom_llm_provider="snowflake") or name.startswith(
+                _OPENAI_REASONING_MODEL_PREFIXES
+            ):
                 params.append("reasoning_effort")
             else:
                 params.extend(_OPENAI_NON_REASONING_MODEL_PARAMS)

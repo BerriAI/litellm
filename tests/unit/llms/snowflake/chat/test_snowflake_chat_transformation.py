@@ -1212,3 +1212,24 @@ def test_openai_models_send_the_params_cortex_supports_for_them(
 def test_params_cortex_or_openai_would_not_honor_are_still_rejected(model: str, params: Mapping[str, object]) -> None:
     with pytest.raises(litellm.UnsupportedParamsError):
         _cortex_completion(model, params)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_cost_map_flag_decides_reasoning_for_an_openai_model_with_an_unfamiliar_name() -> None:
+    litellm.register_model(
+        {
+            "snowflake/openai-next": {
+                "litellm_provider": "snowflake",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 1e-06,
+                "supports_reasoning": True,
+            }
+        }
+    )
+
+    supported: Final = litellm.get_supported_openai_params(model="openai-next", custom_llm_provider="snowflake")
+
+    assert supported is not None
+    assert "reasoning_effort" in supported
+    assert "stop" not in supported
