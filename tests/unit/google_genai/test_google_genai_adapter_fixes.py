@@ -3,6 +3,7 @@
 Test to verify the Google GenAI adapter fixes
 """
 import json
+from typing import Final
 import unittest
 from unittest.mock import patch
 
@@ -333,7 +334,7 @@ def test_extra_headers_not_present():
 def test_inner_completion_call_gets_the_request_message_logging_and_no_log_settings() -> None:
     from litellm.litellm_core_utils.litellm_logging import Logging
 
-    parent_logging = Logging(
+    parent_logging: Final = Logging(
         model="gemini-fixture",
         messages=[],
         stream=False,
@@ -344,7 +345,7 @@ def test_inner_completion_call_gets_the_request_message_logging_and_no_log_setti
         kwargs={"turn_off_message_logging": True},
     )
 
-    completion_kwargs = GenerateContentToCompletionHandler._prepare_completion_kwargs(
+    completion_kwargs: Final = GenerateContentToCompletionHandler._prepare_completion_kwargs(
         model="gemini-fixture",
         contents=[{"role": "user", "parts": [{"text": "hi"}]}],
         extra_kwargs={"litellm_logging_obj": parent_logging, "no-log": True},
