@@ -173,7 +173,7 @@ async def test_token_exchange_logs_validation_reason(caplog: pytest.LogCaptureFi
     )
 
     assert isinstance(result, Error)
-    assert "URL targets a blocked address (127.0.0.1)" in caplog.text
+    assert "URL targets a blocked address." in caplog.text
 
 
 @pytest.mark.asyncio

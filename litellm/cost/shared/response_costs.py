@@ -22,12 +22,14 @@ def provider_stated_cost_is_overridden(
     custom_cost_per_token: CostPerToken | None,
     custom_cost_per_second: float | None,
     requested_model_info_override: ModelInfo | None,
+    request_set_prices: bool,
     router_model_id: str | None,
     call_type: str | None,
 ) -> bool:
-    """A price passed for this one request always beats the total the provider stated. A deployment's custom price
-    beats it only with ``litellm.custom_pricing_overrides_provider_returned_cost`` on. A custom price on a call no Router
-    deployment served was passed for that request, and an image or video call keeps its deployment's price."""
+    """A price passed for this one request always beats the total the provider stated, even one equal to the Router
+    deployment's price. A deployment's custom price beats it only with
+    ``litellm.custom_pricing_overrides_provider_returned_cost`` on. A custom price on a call no Router deployment served
+    was passed for that request, and an image or video call keeps its deployment's price."""
     # Read on every call: the proxy sets it on the package after this module is imported.
     from litellm import custom_pricing_overrides_provider_returned_cost
 
@@ -35,6 +37,7 @@ def provider_stated_cost_is_overridden(
         custom_cost_per_token is not None
         or custom_cost_per_second is not None
         or requested_model_info_override is not None
+        or request_set_prices
         or (
             bool(custom_pricing)
             and (
@@ -136,6 +139,7 @@ def adjusted_stored_cost(
     bedrock_model_info: ModelInfo | None,
     api_base: str | None,
     api_key: str | None,
+    completion_window: str | None = None,
 ) -> float:
     adjusted: Final = adjusted_cost(original_cost, custom_llm_provider, discount_model, region_name)
     token_breakdown: Final = (
@@ -150,6 +154,7 @@ def adjusted_stored_cost(
             model_info=bedrock_model_info,
             api_base=api_base,
             api_key=api_key,
+            completion_window=completion_window,
         )
         if litellm_logging_obj is not None and usage is not None and model
         else None

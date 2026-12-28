@@ -55,9 +55,7 @@ from litellm.integrations.SlackAlerting.budget_alert_types import get_budget_ale
 from litellm.integrations.SlackAlerting.budget_delivery import BudgetDelivery, DeliveryOutcome, RedisDeliveryLease
 from litellm.proxy._types import (
     CallInfo,
-    InvitationNew,
     Litellm_EntityType,
-    UserAPIKeyAuth,
     WebhookEvent,
 )
 from litellm.proxy.common_utils.budget_alerts import (
@@ -173,6 +171,7 @@ class BaseEmailLogger(CustomLogger):
         """
         email_params = await self._get_email_params(
             email_event=EmailEvent.new_user_invitation,
+            invited_by_proxy_admin=event.invited_by_proxy_admin,
             user_id=event.user_id,
             user_email=getattr(event, "user_email", None),
             event_message=event.event_message,
@@ -873,6 +872,7 @@ class BaseEmailLogger(CustomLogger):
         user_id: Optional[str] = None,
         user_email: Optional[str] = None,
         event_message: Optional[str] = None,
+        invited_by_proxy_admin: str | None = None,
     ) -> EmailParams:
         """
         Get common email parameters used across different email sending methods
@@ -963,7 +963,9 @@ class BaseEmailLogger(CustomLogger):
         # if user invited event then send invitation link
         if email_event == EmailEvent.new_user_invitation:
             base_url = await self._get_invitation_link(
-                user_id=user_id, base_url=base_url
+                user_id=user_id,
+                base_url=base_url,
+                invited_by_proxy_admin=invited_by_proxy_admin,
             )
 
         copy_suffix: Final = {
@@ -1033,7 +1035,9 @@ class BaseEmailLogger(CustomLogger):
             return user_row.user_email
         return None
 
-    async def _get_invitation_link(self, user_id: Optional[str], base_url: str) -> str:
+    async def _get_invitation_link(
+        self, user_id: Optional[str], base_url: str, invited_by_proxy_admin: str | None = None
+    ) -> str:
         """
         Get invitation link for the user
         """
@@ -1054,7 +1058,7 @@ class BaseEmailLogger(CustomLogger):
         await self._wait_for_invitation_creation()
 
         # Get or create invitation
-        invitation = await self._get_or_create_invitation(user_id)
+        invitation: Final = await self._get_or_create_invitation(user_id, invited_by_proxy_admin)
         if not invitation:
             verbose_proxy_logger.warning(
                 f"Failed to get/create invitation for user_id: {user_id}. Email will link to base URL instead of onboarding page"
@@ -1089,7 +1093,9 @@ class BaseEmailLogger(CustomLogger):
 
         await asyncio.sleep(10)
 
-    async def _get_or_create_invitation(self, user_id: str):
+    async def _get_or_create_invitation(
+        self, user_id: str, invited_by_proxy_admin: str | None = None
+    ):
         """
         Get existing invitation or create a new one for the user
 
@@ -1097,7 +1103,7 @@ class BaseEmailLogger(CustomLogger):
             Invitation object with id attribute, or None if failed
         """
         from litellm.proxy.management_helpers.user_invitation import (
-            create_invitation_for_user,
+            welcome_mail_invitation,
         )
         from litellm.proxy.proxy_server import prisma_client
 
@@ -1116,19 +1122,10 @@ class BaseEmailLogger(CustomLogger):
                 )
             )
 
-            if existing_invitations and len(existing_invitations) > 0:
-                verbose_proxy_logger.debug(
-                    f"Found existing invitation for user_id: {user_id}"
-                )
-                return existing_invitations[0]
-
-            # Create new invitation if none exists
-            verbose_proxy_logger.debug(
-                f"Creating new invitation for user_id: {user_id}"
-            )
-            return await create_invitation_for_user(
-                data=InvitationNew(user_id=user_id),
-                user_api_key_dict=UserAPIKeyAuth(user_id=user_id),
+            return await welcome_mail_invitation(
+                invitee=user_id,
+                invited_by_proxy_admin=invited_by_proxy_admin,
+                latest=existing_invitations[0] if existing_invitations else None,
             )
 
         except Exception as e:

@@ -4,6 +4,7 @@ import itertools
 import json
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from importlib import import_module
@@ -5584,10 +5585,11 @@ class TestConfigBaseForHealthCheck:
         assert merged["rpm"] == 100
         assert "sk-configured" not in str(merged)
 
-    def test_blank_request_api_key_inherits_config_auth(self):
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_inherits_config_auth(self, blank):
         base: Final = self._base(
             self.CONFIG,
-            {"model": "openai/gpt-4o", "api_key": ""},
+            {"model": "openai/gpt-4o", "api_key": blank},
             selected_by_id=False,
         )
 
@@ -5912,6 +5914,47 @@ class TestTestConnectionUsesTheNamedCredential:
         assert probe.headers["authorization"] == f"Bearer {self.OTHER_DEPLOYMENT_KEY}"
         assert probe.url.host == "other-deployment.example"
 
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_probes_with_the_deployments_own_key(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_key": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(model="xai/grok-4", api_key=self.CREDENTIAL_KEY),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_base_probes_the_deployments_own_endpoint(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_base": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(
+                    model="xai/grok-4", api_key=self.CREDENTIAL_KEY, api_base="https://configured.example/v1"
+                ),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.url.host == "configured.example"
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
     def test_deployment_probed_by_id_keeps_the_endpoint_it_is_configured_with(self, monkeypatch):
         """The model detail page always echoes back the credential the deployment already uses."""
         from litellm.types.router import Deployment, LiteLLM_Params
@@ -6173,6 +6216,76 @@ async def test_health_services_endpoint_ms_teams_surfaces_delivery_failure():
             await health_services_endpoint(service="ms_teams")
 
     assert "status 400" in str(exc_info.value.message)
+
+
+def _slack_test_alert_patches(proxy_logging: MagicMock) -> contextlib.ExitStack:
+    stack: Final = contextlib.ExitStack()
+    stack.enter_context(
+        patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
+            "litellm.proxy.proxy_server.general_settings",
+            {"alerting": ["slack"]},
+        )
+    )
+    stack.enter_context(
+        patch(  # test-quality-ok: endpoint reads proxy_server module globals, same pattern as sibling tests
+            "litellm.proxy.proxy_server.proxy_logging_obj",
+            proxy_logging,
+        )
+    )
+    stack.enter_context(patch("litellm.proxy.proxy_server.prisma_client", None))
+    return stack
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "saved_webhooks",
+    [None, {"llm_exceptions": "", "budget_alerts": "https://chat.example.com/hooks/budget"}],
+    ids=["no-webhook", "one-alert-type-without-webhook"],
+)
+async def test_health_services_endpoint_slack_reports_alert_types_without_a_webhook(
+    monkeypatch: pytest.MonkeyPatch, saved_webhooks: dict[str, str] | None
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = SlackAlerting(alerting=["slack"], alert_to_webhook_url=saved_webhooks)
+    proxy_logging: Final = MagicMock(slack_alerting_instance=slack_alerting, alerting_handler=AsyncMock())
+
+    with _slack_test_alert_patches(proxy_logging), pytest.raises(ProxyException) as exc_info:
+        await health_services_endpoint(service="slack")
+
+    assert exc_info.value.code == "422"
+    assert "SLACK_WEBHOOK_URL" in exc_info.value.message
+    proxy_logging.alerting_handler.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("default_webhook", "saved_webhooks"),
+    [
+        ("https://chat.example.com/hooks/default", None),
+        (None, {"llm_exceptions": "https://chat.example.com/hooks/exceptions"}),
+    ],
+    ids=["default-webhook", "webhook-for-each-alert-type"],
+)
+async def test_health_services_endpoint_slack_sends_test_alerts_when_every_alert_type_has_a_webhook(
+    monkeypatch: pytest.MonkeyPatch, default_webhook: str | None, saved_webhooks: dict[str, str] | None
+) -> None:
+    from litellm.integrations.SlackAlerting.slack_alerting import SlackAlerting
+
+    monkeypatch.delenv("SLACK_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("ALERTING_WEBHOOK_URL", raising=False)
+    slack_alerting: Final = SlackAlerting(
+        alerting=["slack"], alert_to_webhook_url=saved_webhooks, default_webhook_url=default_webhook
+    )
+    proxy_logging: Final = MagicMock(slack_alerting_instance=slack_alerting, alerting_handler=AsyncMock())
+
+    with _slack_test_alert_patches(proxy_logging):
+        result: Final = await health_services_endpoint(service="slack")
+
+    assert result["status"] == "success"
+    assert proxy_logging.alerting_handler.await_count == 1
 
 
 @pytest.mark.asyncio

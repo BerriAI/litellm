@@ -4782,3 +4782,36 @@ def test_embedding_guardrail_messages_are_absent_without_input_text(
     )
 
     assert messages is None
+
+
+@pytest.mark.parametrize(
+    ("earlier_recorded", "later_recorded", "billed_on_failure"),
+    ((True, True, 0.03), (True, False, 0.0), (False, True, 0.0), (False, False, 0.0)),
+)
+def test_folded_scans_stay_billable_on_a_failed_request_only_when_the_proxy_recorded_both(
+    earlier_recorded: bool, later_recorded: bool, billed_on_failure: float
+):
+    from litellm.cost.shared.guardrail_cost import guardrail_information_cost, proxy_recorded, proxy_recorded_entries
+    from litellm.integrations.custom_guardrail import fold_guardrail_log_entries
+    from litellm.types.utils import StandardLoggingGuardrailInformation
+
+    def scan(recorded: bool, cost: float) -> StandardLoggingGuardrailInformation:
+        entry: Final = StandardLoggingGuardrailInformation(
+            guardrail_name="scan",
+            guardrail_status="success",
+            guardrail_usage={"units": 1},
+            guardrail_cost=cost,
+            guardrail_cost_by_unit={"units": cost},
+        )
+        return proxy_recorded(entry) if recorded else entry
+
+    earlier: Final = scan(earlier_recorded, 0.01)
+    later: Final = scan(later_recorded, 0.02)
+    request_data: Final = {"metadata": {"standard_logging_guardrail_information": [earlier, later]}}
+
+    folded: Final = fold_guardrail_log_entries(request_data, earlier, later)
+
+    logged: Final = request_data["metadata"]["standard_logging_guardrail_information"]
+    assert logged == [folded] and logged[0] is folded, logged
+    assert folded["guardrail_cost"] == pytest.approx(0.03), folded
+    assert guardrail_information_cost(proxy_recorded_entries(logged)) == pytest.approx(billed_on_failure), logged
