@@ -4351,7 +4351,9 @@ def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadlin
 ) -> None:
     arn: Final = _fresh_application_profile_arn()
     model_id_runtime: Final = httpx.MockTransport(_bedrock_runtime(_PROFILE_MODEL))
-    model_id_cost: Final = _router_stream_cost(f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async=False)
+    model_id_cost: Final = _router_stream_cost(
+        f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async=False, deadline=_FIRST_OUTPUT_DEADLINE_SECONDS
+    )
     profile: Final = json.dumps({"models": [{"modelArn": _foundation_model_arn("us-east-1")}], "type": "APPLICATION"})
     _, lookups = _bedrock_with_control_plane(arn, slow_upstream_answer(profile.encode()), respx_mock)
     respx_mock.post(path__startswith="/model/").mock(side_effect=_bedrock_runtime(arn))
