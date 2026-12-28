@@ -7,7 +7,7 @@ pub use interactive::TransactionMode;
 use std::{sync::Arc, time::Duration};
 
 use litellm_db::{Call, Checkout, ErrorKind, Observer, Pools, Statements};
-use sqlx::{PgConnection, Postgres};
+use sqlx::{Connection, PgConnection, Postgres};
 
 /// Which side of the database a read goes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, strum::VariantArray)]
@@ -289,11 +289,17 @@ async fn in_transaction<T>(
     schema: Option<&str>,
     steps: impl for<'t, 'c> AsyncFnOnce(&'t mut Transaction<'c>) -> Result<T, litellm_db::Error>,
 ) -> Result<T, litellm_db::Error> {
-    let mut transaction = Transaction {
-        inner: sqlx::Connection::begin(connection).await?,
-        named,
+    let (inner, pending_schema) = match schema {
+        Some("public") if !connection.is_in_transaction() => (
+            connection
+                .begin_with(r#"BEGIN; SET LOCAL search_path TO "public""#)
+                .await?,
+            None,
+        ),
+        _ => (connection.begin().await?, schema),
     };
-    if let Some(schema) = schema {
+    let mut transaction = Transaction { inner, named };
+    if let Some(schema) = pending_schema {
         set_local(&mut transaction, search_path_statement(schema)).await?;
     }
     let outcome = steps(&mut transaction).await?;
@@ -403,6 +409,36 @@ mod tests {
         })
         .await?;
         assert_eq!(path, "pg_catalog, public");
+        Ok(())
+    }
+
+    #[rstest]
+    #[case::commit(false)]
+    #[case::rollback(true)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn a_public_query_restores_the_borrowed_connections_schema(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] fail: bool,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::{Executor, Row};
+        let pool = database_pool?;
+        let mut connection = pool.acquire().await?;
+        connection.execute("SET search_path TO pg_catalog").await?;
+        let result = in_transaction(&mut connection, false, Some("public"), async |tx| {
+            let row = tx.inner.fetch_one("SELECT current_schema()::text").await?;
+            assert_eq!(row.try_get::<String, _>(0)?, "public");
+            if fail {
+                return Err(sqlx::Error::RowNotFound.into());
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(result.is_err(), fail);
+        let restored = connection
+            .fetch_one("SELECT current_schema()::text")
+            .await?;
+        assert_eq!(restored.try_get::<String, _>(0)?, "pg_catalog");
         Ok(())
     }
 
