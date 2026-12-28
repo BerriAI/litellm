@@ -1589,7 +1589,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
     # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1713,7 +1713,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -3522,6 +3522,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     enable_change_requests: bool = Field(
         default=False,
         description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
+    )
+    enable_roles: bool = Field(
+        default=False,
+        description="Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.",
     )
     agent_access_default_deny: bool = Field(
         False,

@@ -1,13 +1,17 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
 import type { ReactElement } from "react";
-import { renderWithProviders } from "@/../tests/test-utils";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { renderWithProviders, testQueryClient } from "@/../tests/test-utils";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toAgent } from "@/components/agents/types";
 import i18n from "@/i18n/i18n";
 import zhCN from "@/i18n/locales/zh-CN.json";
 import { toast } from "@/lib/toast";
 import { DiscoveredAgents } from "./DiscoveredAgents";
+
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ accessToken: "test-token", userId: "admin", userRole: "Admin" }),
+}));
 
 // The adapter's reset also runs on later renders, where it can drop a filter change.
 const render = (ui: ReactElement, searchParams = "") =>
@@ -90,9 +94,21 @@ const agentType = (agent_type: string, ...credential_fields: object[]) => ({
   credential_fields,
   use_a2a_form_fields: false,
 });
+const secret = (key: string, label: string) => ({ ...field(key, label, false), field_type: "password" });
 const agentTypes = [
-  agentType("bedrock_agentcore", field("agent_runtime_arn", "Agent Runtime ARN")),
-  agentType("azure_ai_foundry", field("agent_id", "Foundry Agent ID"), field("api_base", "Project endpoint")),
+  agentType(
+    "bedrock_agentcore",
+    field("agent_runtime_arn", "Agent Runtime ARN"),
+    secret("aws_secret_access_key", "AWS Secret Access Key"),
+    field("aws_region_name", "AWS Region", false),
+    field("aws_role_name", "AWS Role Name", false),
+  ),
+  agentType(
+    "azure_ai_foundry",
+    field("agent_id", "Foundry Agent ID"),
+    field("api_base", "Project endpoint"),
+    field("client_id", "Client ID", false),
+  ),
   // As /public/agents/fields answers: the Vertex provider's fields follow the engine's own.
   {
     ...agentType(
@@ -101,7 +117,7 @@ const agentTypes = [
       field("vertex_project", "Vertex Project"),
       field("vertex_location", "Vertex Location"),
       field("api_base", "API Base", false),
-      field("vertex_credentials", "Vertex Credentials", false),
+      { ...field("vertex_credentials", "Vertex Credentials", false), field_type: "upload" },
     ),
     litellm_params_template: { custom_llm_provider: "vertex_ai" },
     model_template: "vertex_ai/agent_engine/{reasoning_engine_id}",
@@ -116,6 +132,7 @@ interface Server {
   pageSize: number;
   requests: string[];
   created: unknown[];
+  credentials: (string | { credential_name: string; credential_info: object })[];
   answer?: (method: string, path: string, query: URLSearchParams) => Response | Promise<Response> | undefined;
 }
 
@@ -128,6 +145,7 @@ function serve(initial: Partial<Server> = {}): Server {
     pageSize: 100,
     requests: [],
     created: [],
+    credentials: [],
     ...initial,
   };
   vi.stubGlobal("fetch", (async (input, init) => {
@@ -141,6 +159,12 @@ function serve(initial: Partial<Server> = {}): Server {
     if (method === "POST" && url.pathname.endsWith("/v1/agents")) {
       server.created.push(JSON.parse(String(init?.body)));
       return Response.json({ agent_id: "agent-2", agent_name: "renewals" });
+    }
+    if (url.pathname.endsWith("/credentials")) {
+      const credentials = server.credentials.map((c) =>
+        typeof c === "string" ? { credential_name: c, credential_info: {} } : c,
+      );
+      return Response.json({ success: true, credentials });
     }
     const health = { sources: server.sources, stopped: server.stopped };
     if (path === "/sources") return Response.json(health);
@@ -640,7 +664,17 @@ describe("Accounts that could not be read", () => {
   });
 });
 
+async function openFormFor(name: string) {
+  const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+  await user.click(await button(`Add ${name}`));
+  await user.click(await screen.findByRole("button", { name: "More options" }));
+  await screen.findByRole("textbox", { name: /Agent Name/ });
+}
+
 describe("Adding a discovered agent", () => {
+  // The test client is shared and never refetches, so one test's saved credentials would reach the next.
+  beforeEach(() => testQueryClient.clear());
+
   const found = [
     agent("fraud_review", { external_id: "arn:aws:bedrock-agentcore:us-east-1:111122223333:runtime/fraud-1" }),
     agent("travel-desk", { source_id: "azure", external_id: "contoso/finance/travel-desk" }),
@@ -667,7 +701,7 @@ describe("Adding a discovered agent", () => {
   ])("fills the Add New Agent form for %s from what the cloud said", async (name, fields) => {
     serve({ sources: [aws, azure, vertex], listed: found });
     open();
-    await userEvent.setup().click(await button(`Add ${name}`));
+    await openFormFor(name);
     const form = await screen.findByRole("dialog");
     expect(await within(form).findByRole("textbox", { name: /Agent Name/ })).toHaveValue(name);
     for (const [label, value] of Object.entries(fields)) {
@@ -680,7 +714,7 @@ describe("Adding a discovered agent", () => {
     const server = serve({ sources: [{ ...vertex, region: "europe-west4" }], listed: [engine] });
     open();
     const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
-    await user.click(await button("Add renewals"));
+    await openFormFor("renewals");
     const form = await screen.findByRole("dialog");
     await within(form).findByRole("textbox", { name: /Vertex Location/ });
     for (const name of [/^Next/, /^Next/, /^Next/, /Create Agent/]) {
@@ -694,5 +728,240 @@ describe("Adding a discovered agent", () => {
         vertex_location: "europe-west4",
       },
     });
+    expect(server.created[0]).not.toHaveProperty("litellm_params.litellm_credential_name");
+  });
+
+  const cases = [
+    ["fraud_review", "aws-production", "AWS"],
+    ["travel-desk", "azure-finance", "Azure"],
+    ["renewals", "vertex-support", "Google Cloud"],
+  ] as const;
+
+  const dialog = () => screen.getByRole("dialog");
+  const confirm = () => within(dialog()).getByRole("button", { name: "Add agent" });
+  const nameField = () => within(dialog()).getByRole("textbox", { name: "Name" });
+  const keyField = () => within(dialog()).getByRole("combobox", { name: "Credential (optional)" });
+  const createOf = (method: string, path: string) => method === "POST" && path.endsWith("/v1/agents");
+  const scanned = ["aws-production", "azure-finance", "vertex-support"];
+
+  async function openDialogFor(name: string) {
+    const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    await user.click(await button(`Add ${name}`));
+    return user;
+  }
+
+  async function pickKey(user: ReturnType<typeof userEvent.setup>, key: string) {
+    await user.click(keyField());
+    await user.click(await screen.findByRole("option", { name: key }));
+  }
+
+  it.each(cases)("adds %s with no key, as the full form would", async (name, scan, cloud) => {
+    const server = serve({ sources: [aws, azure, vertex], listed: found, credentials: scanned });
+    const { onAgentAdded, onOpenAgent } = open();
+    await openFormFor(name);
+    const form = dialog();
+    await within(form).findByRole("textbox", { name: /Agent Runtime ARN|Foundry Agent ID|Vertex Location/ });
+    const filled = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+    for (const step of [/^Next/, /^Next/, /^Next/, /Create Agent/]) {
+      await filled.click(await within(form).findByRole("button", { name: step }));
+    }
+    await waitFor(() => expect(server.created).toHaveLength(1));
+    await filled.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    onAgentAdded.mockClear();
+    vi.mocked(toast.success).mockClear();
+
+    const user = await openDialogFor(name);
+    expect(keyField()).toHaveValue("");
+    expect(dialog()).toHaveTextContent(`If you skip it, LiteLLM uses the server's own ${cloud} access.`);
+    await user.click(confirm());
+
+    await waitFor(() => expect(onAgentAdded).toHaveBeenCalledTimes(1));
+    expect(server.created[1]).toEqual(server.created[0]);
+    expect(JSON.stringify(server.created)).not.toContain(scan);
+    expect(JSON.stringify(server.created)).not.toContain("litellm_credential_name");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    const [message, options] = vi.mocked(toast.success).mock.calls[0];
+    expect(message).toBe("renewals added");
+    renderWithProviders(<>{options?.description}</>);
+    await user.click(screen.getByRole("button", { name: "Open agent" }));
+    expect(onOpenAgent).toHaveBeenCalledWith("agent-2");
+  });
+
+  it.each(cases)("adds %s with only the name of the picked key", async (name, scan) => {
+    const server = serve({ sources: [aws, azure, vertex], listed: found, credentials: [...scanned, "contoso-calls"] });
+    open();
+    const user = await openDialogFor(name);
+
+    await pickKey(user, "contoso-calls");
+    await user.click(confirm());
+
+    await waitFor(() => expect(server.created).toHaveLength(1));
+    expect(server.created[0]).toMatchObject({ litellm_params: { litellm_credential_name: "contoso-calls" } });
+    expect(JSON.stringify(server.created)).not.toContain(scan);
+  });
+
+  it("does not offer a key that any discovery account scans with", async () => {
+    const retired = { ...azure, state: "retired" };
+    serve({ sources: [aws, retired, vertex], listed: [found[0]], credentials: [...scanned, "contoso-calls"] });
+    open();
+    const user = await openDialogFor("fraud_review");
+
+    await user.click(keyField());
+
+    await screen.findByRole("option", { name: "contoso-calls" });
+    expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["None", "contoso-calls"]);
+  });
+
+  const saved = (credential_name: string, custom_llm_provider: string) => ({
+    credential_name,
+    credential_info: { custom_llm_provider },
+  });
+  const byProvider = [
+    "no-provider",
+    saved("in-house", "my-own-gateway"),
+    saved("openai", "OpenAI"),
+    saved("gemini-key", "Google_AI_Studio"),
+    saved("bedrock-ui", "Bedrock"),
+    saved("bedrock-api", "bedrock"),
+    saved("sagemaker", "SageMaker"),
+    saved("foundry-ui", "Azure_AI_Studio"),
+    saved("azure-api", "azure"),
+    saved("vertex-ui", "Vertex_AI"),
+    saved("vertex-api", "vertex_ai"),
+  ];
+
+  it.each([
+    ["fraud_review", ["bedrock-ui", "bedrock-api", "sagemaker"]],
+    ["travel-desk", ["foundry-ui", "azure-api"]],
+    ["renewals", ["vertex-ui", "vertex-api"]],
+  ])("offers %s the credentials for its cloud and the ones that name no known provider", async (name, own) => {
+    serve({ sources: [aws, azure, vertex], listed: found, credentials: byProvider });
+    open();
+    const user = await openDialogFor(name);
+
+    await user.click(keyField());
+
+    await screen.findByRole("option", { name: "no-provider" });
+    const offered = screen.getAllByRole("option").map((option) => option.textContent);
+    expect(offered).toEqual(["None", "no-provider", "in-house", ...own]);
+  });
+
+  it("hides More options while a credential is picked, and brings it back when it is cleared", async () => {
+    serve({ listed: [found[0]], credentials: ["contoso-calls"] });
+    open();
+    const user = await openDialogFor("fraud_review");
+    const moreOptions = () => within(dialog()).queryByRole("button", { name: "More options" });
+    expect(moreOptions()).toBeInTheDocument();
+
+    await pickKey(user, "contoso-calls");
+    expect(moreOptions()).not.toBeInTheDocument();
+
+    await pickKey(user, "None");
+    expect(moreOptions()).toBeInTheDocument();
+  });
+
+  it("sends one request on a double click and holds the dialog until it answers", async () => {
+    let finish = (_: Response) => {};
+    let creates = 0;
+    const server = serve({ listed: [found[0]] });
+    server.answer = (method, path) => {
+      if (!createOf(method, path)) return undefined;
+      creates += 1;
+      return new Promise<Response>((resolve) => (finish = resolve));
+    };
+    const { onAgentAdded } = open();
+    const user = await openDialogFor("fraud_review");
+
+    fireEvent.click(confirm());
+    fireEvent.click(confirm());
+
+    await waitFor(() => expect(creates).toBe(1));
+    expect(confirm()).toBeDisabled();
+    await user.keyboard("{Escape}");
+    expect(dialog()).toBeInTheDocument();
+    await act(async () => finish(Response.json({ agent_id: "agent-2", agent_name: "fraud_review" })));
+    await waitFor(() => expect(onAgentAdded).toHaveBeenCalledTimes(1));
+    expect(creates).toBe(1);
+  });
+
+  it.each([
+    ["this server", 400, "Agent with name fraud_review already exists"],
+    ["another server worker", 409, "Agent name or Entra application is already registered"],
+  ])("keeps what was typed and marks the name when %s holds it", async (_, status, detail) => {
+    let taken = true;
+    const server = serve({ listed: [found[0]], credentials: ["contoso-calls"] });
+    server.answer = (method, path) =>
+      createOf(method, path) && taken ? Response.json({ detail }, { status }) : undefined;
+    const { onAgentAdded } = open();
+    const user = await openDialogFor("fraud_review");
+    await pickKey(user, "contoso-calls");
+
+    await user.click(confirm());
+
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent("An agent named fraud_review already exists");
+    expect(nameField()).toHaveValue("fraud_review");
+    expect(nameField()).toHaveAttribute("aria-invalid", "true");
+    expect(keyField()).toHaveValue("contoso-calls");
+    expect(onAgentAdded).not.toHaveBeenCalled();
+    taken = false;
+    fireEvent.change(nameField(), { target: { value: "fraud-review-2" } });
+    expect(within(dialog()).queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(confirm());
+    await waitFor(() => expect(server.created).toHaveLength(1));
+    expect(server.created[0]).toMatchObject({
+      agent_name: "fraud-review-2",
+      litellm_params: { litellm_credential_name: "contoso-calls" },
+    });
+  });
+
+  it("says in the dialog that the agent types cannot be loaded", async () => {
+    const down = Response.json({}, { status: 500 });
+    const server = serve({
+      listed: [found[0]],
+      answer: (_, path) => (path.endsWith("/public/agents/fields") ? down.clone() : undefined),
+    });
+    open();
+    const user = await openDialogFor("fraud_review");
+
+    await user.click(confirm());
+
+    expect(await within(dialog()).findByRole("alert")).toHaveTextContent("Couldn't load agent types");
+    expect(server.created).toEqual([]);
+  });
+
+  it("says why any other refusal happened and keeps the dialog", async () => {
+    const refused = Response.json({ detail: "Database is read-only" }, { status: 500 });
+    serve({ listed: [found[0]], answer: (method, path) => (createOf(method, path) ? refused : undefined) });
+    const { onAgentAdded } = open();
+    const user = await openDialogFor("fraud_review");
+
+    await user.click(confirm());
+
+    await waitFor(() => expect(toast.fromError).toHaveBeenCalledTimes(1));
+    expect(String(vi.mocked(toast.fromError).mock.calls[0][0])).toContain("Database is read-only");
+    expect(dialog()).toBeInTheDocument();
+    expect(onAgentAdded).not.toHaveBeenCalled();
+    await waitFor(() => expect(confirm()).toBeEnabled());
+  });
+
+  it("names what a possible match may already be", async () => {
+    serve({ listed: [agent("forecaster", { registration: possible })] });
+    open();
+
+    await openDialogFor("forecaster");
+
+    expect(dialog()).toHaveTextContent("You may already have it in LiteLLM as forecaster-blue.");
+  });
+
+  it("carries the typed name into the full form", async () => {
+    serve({ listed: [found[0]] });
+    open();
+    const user = await openDialogFor("fraud_review");
+    fireEvent.change(nameField(), { target: { value: "fraud-desk" } });
+
+    await user.click(within(dialog()).getByRole("button", { name: "More options" }));
+
+    expect(await screen.findByRole("textbox", { name: /Agent Name/ })).toHaveValue("fraud-desk");
   });
 });

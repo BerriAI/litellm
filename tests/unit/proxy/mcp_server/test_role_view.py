@@ -62,16 +62,8 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
 )
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
 _NEVER_SEEN: Final = frozenset(
-    {
-        "credentials",
-        "command",
-        "args",
-        "env",
-        "pinned_tools",
-        "oauth_identity_binding",
-        "needs_oauth_client",
-        "can_add_to_toolset",
-    }
+    """credentials command args env pinned_tools oauth_identity_binding needs_oauth_client
+    can_add_to_toolset auth_profiles""".split()
 )
 
 
