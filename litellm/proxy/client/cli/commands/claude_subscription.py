@@ -287,7 +287,10 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     subscriptions: Final = frozenset(
         credential.credential_name for credential in existing if credential.is_subscription
     )
-    chosen: Final = dict(map(_public_and_upstream, models)) or DEFAULT_MODELS
+    pairs: Final = tuple(map(_public_and_upstream, models))
+    chosen: Final = dict(pairs) or DEFAULT_MODELS
+    if len(chosen) < len(pairs):
+        raise click.ClickException("Two `--model` values share a name. Give each model its own NAME.")
     taken: Final = next(
         (model for model in chosen if not models and _shared_with_other_billing(model, deployments, subscriptions)),
         None,
@@ -417,13 +420,21 @@ def _gateway(ctx: click.Context) -> Gateway:
 _PASTE_HELP: Final = "Paste a token from `claude setup-token` instead of signing in here."
 
 
+def _trimmed_name(_ctx: click.Context, _param: click.Parameter, value: str) -> str:
+    """The name as the proxy saves it, so the models and later commands find the credential."""
+    name: Final = value.strip()
+    if not name:
+        raise click.BadParameter("Give the subscription a name.")
+    return name
+
+
 @click.group()
 def claude_subscription_group() -> None:
     """Connect Claude subscriptions to LiteLLM"""
 
 
 @claude_subscription_group.command()
-@click.argument("name", default=DEFAULT_NAME)
+@click.argument("name", default=DEFAULT_NAME, callback=_trimmed_name)
 @click.option(
     "--model",
     "models",
@@ -444,7 +455,7 @@ def connect(ctx: click.Context, name: str, models: tuple[str, ...], paste: bool)
 
 
 @claude_subscription_group.command()
-@click.argument("name", default=DEFAULT_NAME)
+@click.argument("name", default=DEFAULT_NAME, callback=_trimmed_name)
 @click.option("--paste", is_flag=True, help=_PASTE_HELP)
 @click.pass_context
 def reconnect(ctx: click.Context, name: str, paste: bool) -> None:
@@ -453,7 +464,7 @@ def reconnect(ctx: click.Context, name: str, paste: bool) -> None:
 
 
 @claude_subscription_group.command()
-@click.argument("name", default=DEFAULT_NAME)
+@click.argument("name", default=DEFAULT_NAME, callback=_trimmed_name)
 @click.pass_context
 def disconnect(ctx: click.Context, name: str) -> None:
     """Remove a subscription and the models it serves"""

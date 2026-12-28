@@ -611,3 +611,36 @@ def test_the_lite_shell_runs_a_subscription_command_instead_of_claude(monkeypatc
             standalone_mode=False,
             obj={"base_url": "http://gateway.example.com", "api_key": "sk-test"},
         )
+
+
+@responses.activate
+def test_two_models_under_one_name_stop_before_the_sign_in() -> None:
+    _proxy()
+    setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
+
+    with pytest.raises(click.ClickException, match="share a name"):
+        connect_subscription(_gateway(), setup, "work", ("fast=claude-haiku-5-5", "fast=claude-opus-5-6"), paste=False)
+
+    assert _writes() == ()
+
+
+@responses.activate
+def test_a_name_typed_with_spaces_is_the_name_the_proxy_saves_on_the_credential_and_its_models() -> None:
+    from click.testing import CliRunner
+
+    from litellm.proxy.client.cli.commands.claude_subscription import claude_subscription_group
+
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    result: Final = CliRunner().invoke(
+        claude_subscription_group,
+        ["connect", " work ", "--paste", "--model", "claude-fable-5"],
+        input=f"{TOKEN}\n",
+        obj={"base_url": PROXY, "api_key": "sk-test"},
+    )
+
+    assert result.exit_code == 0, result.output
+    (_, _, credential), (_, _, model) = _writes()
+    assert (credential["credential_name"], model["litellm_params"]["litellm_credential_name"]) == ("work", "work")
