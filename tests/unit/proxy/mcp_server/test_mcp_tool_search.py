@@ -843,7 +843,7 @@ class TestCallToolRestApiVirtualTools:
 
         mock_tool = MagicMock()
         mock_tool.name = "github-create_issue"
-        mock_tool.description = "Create a GitHub issue"
+        mock_tool.description = 'Create a GitHub issue: Задача "東京"\n📌'
         mock_tool.input_schema = {"type": "object", "properties": {}}
 
         with patch(
@@ -858,7 +858,11 @@ class TestCallToolRestApiVirtualTools:
 
         assert result.content
         assert result.content[0].type == "text"
+        assert "Задача" in result.content[0].text
+        assert "東京" in result.content[0].text
+        assert "📌" in result.content[0].text
         returned_tools = json.loads(result.content[0].text)
+        assert returned_tools[0]["description"] == mock_tool.description
         assert isinstance(returned_tools, list)
         assert any(t["name"] == "github-create_issue" for t in returned_tools)
 

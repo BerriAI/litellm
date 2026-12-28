@@ -124,7 +124,7 @@ class TestSdkResultArm:
         result = to_call_tool_result(incoming, WireCompat.LEGACY)
         assert isinstance(result, CallToolResult)
         assert result.structured_content is None
-        assert [c.text for c in result.content if isinstance(c, TextContent)] == ["[1, 2]"]
+        assert [c.text for c in result.content if isinstance(c, TextContent)] == ["[1,2]"]
         assert result.meta == {"trace": "t1"}
         assert incoming.structured_content == [1, 2] and incoming.content == []
 
@@ -132,9 +132,14 @@ class TestSdkResultArm:
         incoming = self._incoming([TextContent(type="text", text="Done")])
         result = to_call_tool_result(incoming, WireCompat.LEGACY)
         assert isinstance(result, CallToolResult)
-        assert [c.text for c in result.content if isinstance(c, TextContent)] == ["Done", "[1, 2]"]
+        assert [c.text for c in result.content if isinstance(c, TextContent)] == ["Done", "[1,2]"]
         assert incoming.content == [TextContent(type="text", text="Done")]
         assert incoming.structured_content == [1, 2]
+
+    def test_legacy_fallback_keeps_unicode_readable(self) -> None:
+        incoming: Final = CallToolResult(content=[], structured_content=["Задача", "東京"])
+        result: Final = complete_call_tool_result(incoming, WireCompat.LEGACY)
+        assert result.content == [TextContent(type="text", text='["Задача","東京"]')]
 
     def test_legacy_keeps_object_structured_content(self):
         incoming = CallToolResult(content=[], structured_content={"a": 1}, is_error=False)
@@ -218,7 +223,7 @@ class TestSdkWireSerialization:
         with pytest.raises(ValidationError):
             _wire(incoming, version)
         assert "structuredContent" not in frame
-        assert frame["content"] == [{"type": "text", "text": "Done"}, {"type": "text", "text": "[1, 2]"}]
+        assert frame["content"] == [{"type": "text", "text": "Done"}, {"type": "text", "text": "[1,2]"}]
 
     def test_modern_interim_serializes_with_its_fields_intact(self):
         frame = _wire(_interim(), "2026-07-28")

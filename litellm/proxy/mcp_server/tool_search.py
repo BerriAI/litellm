@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 import re
 from collections import deque
@@ -37,7 +36,7 @@ from litellm.proxy.common_utils.semantic_text_index import (
     SemanticTextIndex,
     router_embedder,
 )
-from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result
+from litellm.proxy.mcp_server.result_conversion import WireCompat, complete_call_tool_result, tool_result_json
 from litellm.types.mcp import MCPToolSearchSettings
 
 if TYPE_CHECKING:
@@ -657,7 +656,7 @@ async def handle_agent_search(query: str, top_k: int, user_api_key_dict: UserAPI
     match outcome:
         case AgentSearchHits(hits):
             results: Final = tuple(agent_search_result(hit).model_dump() for hit in hits)
-            return _text_tool_result(json.dumps(results), is_error=False)
+            return _text_tool_result(tool_result_json(results), is_error=False)
         case AgentSearchNotConfigured(reason) | AgentSearchEmbeddingFailed(reason):
             return _text_tool_result(reason, is_error=True)
         case _:
@@ -690,7 +689,7 @@ async def handle_skill_search(query: str, top_k: int, user_api_key_dict: UserAPI
     match outcome:
         case SkillSearchHits(hits):
             results: Final = tuple(skill_search_result(hit).model_dump() for hit in hits)
-            return _text_tool_result(json.dumps(results), is_error=False)
+            return _text_tool_result(tool_result_json(results), is_error=False)
         case SkillSearchNotConfigured(reason) | SkillSearchEmbeddingFailed(reason):
             return _text_tool_result(reason, is_error=True)
         case _:
@@ -753,7 +752,7 @@ async def handle_mcp_tool_search(
     )
     if isinstance(results, EmbeddingFailed):
         return _text_tool_result(results.reason, is_error=True)
-    return _text_tool_result(json.dumps(results), is_error=False)
+    return _text_tool_result(tool_result_json(results), is_error=False)
 
 
 async def handle_mcp_proxy_tool(
@@ -821,7 +820,7 @@ async def handle_mcp_proxy_tool(
         )
         if isinstance(results, EmbeddingFailed):
             return _text_tool_result(results.reason, is_error=True)
-        return _text_tool_result(json.dumps(tuple(_proxy_search_result(hit) for hit in results)), is_error=False)
+        return _text_tool_result(tool_result_json(tuple(_proxy_search_result(hit) for hit in results)), is_error=False)
 
     tool_id: Final = arguments.get("tool_id")
     tool: Final = (
@@ -846,7 +845,7 @@ async def handle_mcp_proxy_tool(
         return _text_tool_result("Unknown or unauthorized tool_id", is_error=True)
 
     if name == MCP_PROXY_SCHEMA_TOOL_NAME:
-        return _text_tool_result(json.dumps(_proxy_schema_result(tool)), is_error=False)
+        return _text_tool_result(tool_result_json(_proxy_schema_result(tool)), is_error=False)
     if name != MCP_PROXY_CALL_TOOL_NAME:
         raise HTTPException(status_code=400, detail=f"Unknown MCP proxy tool: {name}")
 

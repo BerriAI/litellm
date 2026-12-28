@@ -69,6 +69,10 @@ INPUT_REQUIRED_UNSUPPORTED_MESSAGE: Final = (
 )
 
 
+def tool_result_json(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
 def error_text_result(exc: Exception) -> CallToolResult:
     return CallToolResult(
         content=[TextContent(type="text", text=f"{type(exc).__name__}: {exc}")],
@@ -144,7 +148,7 @@ def _downgrade_structured_content(result: CallToolResult) -> CallToolResult:
     structured: Final = _structured_content(result)
     if structured is None or isinstance(structured, dict):
         return result
-    fallback: Final = TextContent(type="text", text=json.dumps(structured))
+    fallback: Final = TextContent(type="text", text=tool_result_json(structured))
     update: Final[_Downgraded] = {
         "structured_content": None,
         "content": [*result.content, fallback],
