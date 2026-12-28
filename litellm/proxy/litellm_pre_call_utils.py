@@ -128,6 +128,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.auth_utils import (
+    caller_aws_field_paths,
     get_request_route,
     get_request_route_template,
     reject_unopted_credential_document,
@@ -2360,8 +2361,8 @@ def clean_headers(
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
             if header_lower == "authorization":
                 continue
-            # Never forward x-litellm-api-key (it's for proxy auth only)
-            if header_lower == "x-litellm-api-key":
+            # Never forward the litellm key or the Claude Code connection token (proxy auth only)
+            if header_lower in ("x-litellm-api-key", "x-litellm-claude-connection-token"):
                 continue
             clean_headers[header] = value
         elif header_lower not in _SPECIAL_HEADERS_CACHE:
@@ -4013,6 +4014,9 @@ async def add_litellm_data_to_request(
     used_client_oauth_token: Final = add_provider_specific_headers_to_request(data=data, headers=_headers)
     caller_fields: Final = _caller_credential_fields(_REQUEST_FIELDS.validate_python(data))
     data["proxy_server_request"]["caller_credential_fields"] = caller_fields  # rebind-ok: data is an out-param
+    data["proxy_server_request"]["caller_aws_fields"] = caller_aws_field_paths(  # rebind-ok: data is an out-param
+        _REQUEST_FIELDS.validate_python(data)
+    )
 
     ## Cache Controls
     cache_control_header: Final[str | None] = _headers.get("cache-control")
@@ -5630,7 +5634,7 @@ def _match_and_track_policies(
         attachment_registry_override if attachment_registry_override is not None else get_attachment_registry()
     )
     matches_with_reasons: Final = attachment_registry.get_attached_policies_with_reasons(
-        context, PolicyMatcher.policy_applies(context, policies_override)
+        context, PolicyMatcher.policy_applies(context, policies_override), PolicyMatcher.policy_hooks(policies_override)
     )
     matching_policy_names: Final = [m["policy_name"] for m in matches_with_reasons]
     policy_reasons: Final = {m["policy_name"]: m["matched_via"] for m in matches_with_reasons}
@@ -5860,10 +5864,16 @@ _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     )
 )
 _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
-    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value)
+    (
+        LlmProviders.AZURE_AI.value,
+        LlmProviders.DATABRICKS.value,
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    )
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
 def forwarded_client_headers_stamp(
@@ -5904,6 +5914,9 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    opencode_session_headers: Final = {
+        header: value for header, value in headers.items() if header.lower() == "x-opencode-session" and value.strip()
+    }
 
     scoped_headers: Final = [
         scoped_header
@@ -5928,6 +5941,7 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.TYPESAFE.value, extra_headers=typesafe_danger_zone_headers
             ),
+            ProviderSpecificHeader(custom_llm_provider=_OPENCODE_PROVIDERS, extra_headers=opencode_session_headers),
             ProviderSpecificHeader(
                 custom_llm_provider=_CHATGPT_OAUTH_CREDENTIAL_PROVIDERS,
                 extra_headers=chatgpt_oauth_credential_headers,

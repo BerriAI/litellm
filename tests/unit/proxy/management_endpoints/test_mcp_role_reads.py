@@ -24,6 +24,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manage
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 SECRET: Final = "zq-stored-secret"
 READ: Final = frozenset({Permission.MCP_SERVER_READ})
@@ -91,13 +92,13 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
 
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     monkeypatch.setattr(global_mcp_server_manager, "registry", {"other": _server("other")})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
     monkeypatch.setattr(
         proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_mcpservertable=NoRows()))
     )
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})  # no catalog reload
+    switch_roles(monkeypatch, True)
 
 
 def _caller(*permissions: Permission, **fields: object) -> UserAPIKeyAuth:
@@ -140,6 +141,93 @@ def test_held_is_only_what_roles_gave() -> None:
     assert held(_caller(Permission.MCP_SERVER_READ)) == {Permission.MCP_SERVER_READ}
     assert held(_caller()) == frozenset()
     assert held(_caller(user_role=LitellmUserRoles.PROXY_ADMIN)) == frozenset()
+
+
+def _marks(caller: UserAPIKeyAuth) -> dict[str, object]:
+    status, servers = _get(caller, "/v1/mcp/server")
+    assert status == 200
+    return {server["server_id"]: server["can_add_to_toolset"] for server in servers if "can_add_to_toolset" in server}
+
+
+class Rows:
+    """The server table and the accounts query as a save reads them, counting each read."""
+
+    def __init__(self) -> None:
+        self.reads: list[str] = []
+        self.fails = False
+
+    async def find_many(self, **_query: object) -> list[object]:  # kwargs-ok: stands in for Prisma's query arguments
+        self.reads.append("servers")
+        if self.fails:
+            raise RuntimeError("database down")
+        return []
+
+    async def query_raw(self, *_query: object) -> list[object]:
+        self.reads.append("accounts")
+        return []
+
+
+@pytest.fixture
+def rows(monkeypatch: pytest.MonkeyPatch) -> Rows:
+    fake: Final = Rows()
+    table: Final = SimpleNamespace(find_unique=NoRows().find_unique, find_many=fake.find_many)
+    database: Final = SimpleNamespace(litellm_mcpservertable=table, query_raw=fake.query_raw)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"other": _server("other")})
+    return fake
+
+
+@pytest.mark.parametrize("sees", [frozenset[Permission](), READ])
+@pytest.mark.parametrize("saves", [Permission.MCP_TOOLSET_CREATE, Permission.MCP_TOOLSET_UPDATE])
+def test_a_role_that_saves_toolsets_is_told_which_listed_servers_it_may_add(
+    saves: Permission, sees: frozenset[Permission], rows: Rows
+) -> None:
+    marks: Final = _marks(_caller(saves, *sees))
+
+    assert marks == ({"other": True, BUILT_IN: False} if sees else {BUILT_IN: False})
+
+
+def test_a_view_only_admin_gets_the_accounts_and_the_mark(rows: Rows, monkeypatch: pytest.MonkeyPatch) -> None:
+    account: Final = {
+        "id": "build",
+        "auth_type": "oauth2",
+        "oauth2_flow": "client_credentials",
+        "client_id": "app",
+        "client_secret": "account-stub",
+        "token_url": "https://issuer.example/token",
+    }
+    monkeypatch.setattr(
+        global_mcp_server_manager, "config_mcp_servers", {"other": _server("other", auth_profiles=[account])}
+    )
+    caller: Final = _caller(Permission.MCP_TOOLSET_UPDATE, user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY)
+
+    status, servers = _get(caller, "/v1/mcp/server")
+
+    shown: Final = {server["server_id"]: server for server in servers}["other"]
+    assert (status, shown["can_add_to_toolset"]) == (200, False)  # a role adds no tool of a server with accounts
+    assert [each["id"] for each in shown["auth_profiles"]] == ["build"]
+    assert "account-stub" not in str(servers)
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        _caller(),
+        _caller(Permission.MCP_SERVER_READ),
+        _caller(Permission.MCP_TOOLSET_DELETE),
+        _caller(user_role=LitellmUserRoles.PROXY_ADMIN),
+    ],
+    ids=["no-role", "other-permission", "only-deletes", "proxy-admin"],
+)
+def test_nobody_else_gets_the_mark_or_an_extra_read(caller: UserAPIKeyAuth, rows: Rows) -> None:
+    assert _marks(caller) == {}
+    assert rows.reads.count("servers") == 1  # the list's own read. A mark would read the table again.
+
+
+def test_a_list_whose_marks_cannot_be_read_is_answered_without_them(rows: Rows) -> None:
+    rows.fails = True
+
+    assert _marks(_caller(Permission.MCP_TOOLSET_CREATE)) == {}
 
 
 def test_the_list_shows_every_server_to_server_read_without_its_secrets() -> None:
@@ -247,7 +335,7 @@ def test_tools_of_an_unknown_server_is_not_found() -> None:
 
 
 def test_the_tools_route_does_not_exist_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "false")
+    switch_roles(monkeypatch, False)
     assert _get(_caller(user_role=LitellmUserRoles.PROXY_ADMIN), TOOLS) == (404, {"detail": "Not Found"})
 
 

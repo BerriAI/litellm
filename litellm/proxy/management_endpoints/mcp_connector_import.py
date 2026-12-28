@@ -35,7 +35,7 @@ class MCPConnectorEntry(LiteLLMBaseModel):
     env: Mapping[str, str] = Field(default_factory=dict)
     description: str | None = None
     # Read only to refuse it: an import that dropped accounts would look like it kept them.
-    additional_auth: SkipJsonSchema[JsonValue] = Field(default=None, exclude=True, repr=False)
+    auth_profiles: SkipJsonSchema[JsonValue] = Field(default=None, exclude=True, repr=False)
 
 
 class MCPConnectorImportRequest(LiteLLMBaseModel):

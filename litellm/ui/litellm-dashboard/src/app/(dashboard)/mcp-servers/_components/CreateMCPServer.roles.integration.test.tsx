@@ -137,6 +137,6 @@ describe("CreateMCPServer for a role", () => {
   ])("says which settings are read only when the adder is a proxy admin: $isFullAdmin", ({ isFullAdmin, notices }) => {
     renderWithProviders(modal({ isFullAdmin, canAddServer: true }));
 
-    expect(screen.queryAllByText(/Your roles let you change some of these settings/)).toHaveLength(notices);
+    expect(screen.queryAllByText(/Your roles cover some of these settings/)).toHaveLength(notices);
   });
 });
