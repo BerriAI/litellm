@@ -1,5 +1,6 @@
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -142,6 +143,25 @@ async def test_google_secret_manager_reads_can_finish_while_vault_is_busy() -> N
     finally:
         release_vault.set()
         assert await pending_vault == "vault value"
+
+
+@pytest.mark.parametrize("key_manager", (KeyManagementSystem.HASHICORP_VAULT.value, KeyManagementSystem.CYBERARK.value))
+def test_sync_secret_reads_from_different_threads_overlap(key_manager: str) -> None:
+    both_reading: Final = threading.Barrier(2)
+
+    class SecretClient:
+        def sync_read_secret(self, secret_name: str) -> str:
+            both_reading.wait(timeout=5)
+            return f"value of {secret_name}"
+
+    client: Final = SecretClient()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reads: Final = tuple(
+            pool.submit(get_secret_from_manager, client, key_manager, name) for name in ("FIRST_KEY", "SECOND_KEY")
+        )
+        assert tuple(read.result(timeout=10) for read in reads) == ("value of FIRST_KEY", "value of SECOND_KEY"), (
+            "A sync secret read waited for another thread's read to finish"
+        )
 
 
 def _vault_reply(fields: dict[str, str]) -> dict[str, object]:

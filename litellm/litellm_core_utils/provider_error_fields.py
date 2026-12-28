@@ -1,7 +1,7 @@
 import json
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MappingProxyType
@@ -312,21 +312,41 @@ def redact_prompt_fields_from_provider_error(
 ) -> object:
     if not isinstance(fields, (Mapping, list)):
         return fields
-    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: populated iteratively from work stack
-        {} if isinstance(fields, Mapping) else []
+    return map_nested_error_strings(
+        _OBJECT_MAPPING.validate_python(fields)
+        if isinstance(fields, Mapping)
+        else _OBJECT_LIST.validate_python(fields),
+        lambda text: redact_prompt_leaks_in_error_string(text, marker),
+        redacted_keys=PROMPT_BEARING_PROVIDER_ERROR_KEYS,
+        marker=marker,
     )
-    initial: Final[object] = (
-        _OBJECT_MAPPING.validate_python(fields) if isinstance(fields, Mapping) else _OBJECT_LIST.validate_python(fields)
+
+
+def map_nested_error_strings(
+    value: object,
+    transform: Callable[[str], str] | None = None,
+    *,
+    redacted_keys: frozenset[str] = frozenset(),
+    marker: str = REDACTED_BY_LITELM_STRING,
+) -> object:
+    if transform is not None and isinstance(value, str):
+        return transform(value)
+    if not isinstance(value, (Mapping, list)):
+        return value
+    root: Final[dict[object, object] | list[object]] = (  # mutable-ok: iterative tree copy avoids recursion limit
+        {} if isinstance(value, Mapping) else []
     )
     stack: Final[list[tuple[object, dict[object, object] | list[object]]]] = [  # mutable-ok: explicit DFS work stack
-        (initial, root)
+        (value, root)
     ]
     while stack:
         current, target = stack.pop()
         if isinstance(current, Mapping) and isinstance(target, dict):
             for key, item in _OBJECT_MAPPING.validate_python(current).items():
-                if isinstance(key, str) and key.lower() in PROMPT_BEARING_PROVIDER_ERROR_KEYS:
+                if isinstance(key, str) and key.lower() in redacted_keys:
                     target[key] = marker
+                elif transform is not None and isinstance(item, str):
+                    target[key] = transform(item)
                 elif isinstance(item, Mapping):
                     child_dict: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
                     target[key] = child_dict
@@ -335,13 +355,13 @@ def redact_prompt_fields_from_provider_error(
                     child_list: list[object] = []  # mutable-ok: populated iteratively from work stack
                     target[key] = child_list
                     stack.append((_OBJECT_LIST.validate_python(item), child_list))
-                elif isinstance(item, str):
-                    target[key] = redact_prompt_leaks_in_error_string(item, marker)
                 else:
                     target[key] = item
         elif isinstance(current, list) and isinstance(target, list):
             for item in _OBJECT_LIST.validate_python(current):
-                if isinstance(item, Mapping):
+                if transform is not None and isinstance(item, str):
+                    target.append(transform(item))
+                elif isinstance(item, Mapping):
                     child_dict_item: dict[object, object] = {}  # mutable-ok: populated iteratively from work stack
                     target.append(child_dict_item)
                     stack.append((_OBJECT_MAPPING.validate_python(item), child_dict_item))
@@ -349,8 +369,6 @@ def redact_prompt_fields_from_provider_error(
                     child_list_item: list[object] = []  # mutable-ok: populated iteratively from work stack
                     target.append(child_list_item)
                     stack.append((_OBJECT_LIST.validate_python(item), child_list_item))
-                elif isinstance(item, str):
-                    target.append(redact_prompt_leaks_in_error_string(item, marker))
                 else:
                     target.append(item)
     return root

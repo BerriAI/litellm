@@ -2,6 +2,7 @@ import asyncio
 import copy
 import itertools
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 import contextlib
@@ -3565,6 +3566,31 @@ async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachab
 
 
 @pytest.mark.asyncio
+async def test_the_unreachable_pool_warning_follows_the_database_facility_level(
+    _rust_pool_ping: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_db_logger
+
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+    caplog.set_level(logging.WARNING)
+
+    def unreachable_pool_warnings() -> list[str]:
+        return [record.name for record in caplog.records if "pool is unreachable" in record.getMessage()]
+
+    _forget_db_health_cache()
+    verbose_db_logger.setLevel(logging.ERROR)
+    try:
+        await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    finally:
+        verbose_db_logger.setLevel(logging.NOTSET)
+    assert unreachable_pool_warnings() == []
+
+    _forget_db_health_cache()
+    await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    assert unreachable_pool_warnings() == ["LiteLLM Proxy"]
+
+
+@pytest.mark.asyncio
 async def test_db_health_stays_disconnected_when_the_rust_pool_ping_outlasts_its_timeout(
     _rust_pool_ping: AsyncMock,
 ) -> None:
@@ -5431,6 +5457,14 @@ class TestConfigBaseForHealthCheck:
         assert base["vertex_credentials"] == "configured-creds"
         assert base["api_key"] == "sk-configured"
 
+    @pytest.mark.parametrize(
+        "param", ["aws_access_key_id", "aws_secret_access_key", "aws_session_token", "aws_region_name"]
+    )
+    def test_request_naming_an_aws_key_or_region_still_inherits_config_credentials(self, param: str) -> None:
+        base: Final = self._base(self.CONFIG, {"model": "openai/gpt-4o", param: "us-west-2"}, selected_by_id=False)
+        assert base["vertex_credentials"] == "configured-creds"
+        assert base["api_key"] == "sk-configured"
+
     def test_add_model_flow_keeps_its_own_credentials(self):
         """Adding a second deployment for an already-configured name sends a
         complete connection; it is tested as sent, not as configured."""
@@ -5585,10 +5619,11 @@ class TestConfigBaseForHealthCheck:
         assert merged["rpm"] == 100
         assert "sk-configured" not in str(merged)
 
-    def test_blank_request_api_key_inherits_config_auth(self):
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_inherits_config_auth(self, blank):
         base: Final = self._base(
             self.CONFIG,
-            {"model": "openai/gpt-4o", "api_key": ""},
+            {"model": "openai/gpt-4o", "api_key": blank},
             selected_by_id=False,
         )
 
@@ -5912,6 +5947,47 @@ class TestTestConnectionUsesTheNamedCredential:
 
         assert probe.headers["authorization"] == f"Bearer {self.OTHER_DEPLOYMENT_KEY}"
         assert probe.url.host == "other-deployment.example"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_key_probes_with_the_deployments_own_key(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_key": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(model="xai/grok-4", api_key=self.CREDENTIAL_KEY),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
+
+    @pytest.mark.parametrize("blank", [None, ""])
+    def test_blank_request_api_base_probes_the_deployments_own_endpoint(self, monkeypatch, blank):
+        from litellm.types.router import Deployment, LiteLLM_Params
+
+        monkeypatch.setenv("XAI_API_KEY", "proxy-env-key")
+        probe = self._probe(
+            monkeypatch,
+            self._wildcard_deployment(api_key=self.OTHER_DEPLOYMENT_KEY),
+            {"model": "xai/grok-4", "custom_llm_provider": "xai", "api_base": blank},
+            deployment_by_id=Deployment(
+                model_name="grok-4",
+                litellm_params=LiteLLM_Params(
+                    model="xai/grok-4", api_key=self.CREDENTIAL_KEY, api_base="https://configured.example/v1"
+                ),
+                model_info={"id": "configured-deployment"},
+            ),
+            request_model_info={"id": "configured-deployment", "mode": "chat"},
+        )
+
+        assert probe.url.host == "configured.example"
+        assert probe.headers["authorization"] == f"Bearer {self.CREDENTIAL_KEY}"
 
     def test_deployment_probed_by_id_keeps_the_endpoint_it_is_configured_with(self, monkeypatch):
         """The model detail page always echoes back the credential the deployment already uses."""

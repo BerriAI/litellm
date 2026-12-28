@@ -79,10 +79,10 @@ describe("ChangeReview", () => {
     show(true, onAgentChanged);
 
     const approve = await screen.findByRole("button", { name: "Approve" });
-    expect(screen.getByText('"old-model"')).toBeInTheDocument();
-    expect(screen.getByText('"new-model"')).toBeInTheDocument();
+    expect(screen.getByText("old-model")).toBeInTheDocument();
+    expect(screen.getByText("new-model")).toBeInTheDocument();
     expect(screen.getAllByRole("paragraph").map((line) => line.textContent)).toContain(
-      "litellm_params.api_key · Changed",
+      "litellm_params.api_key Changed",
     );
     fireEvent.click(approve);
     fireEvent.click(approve);
@@ -97,7 +97,15 @@ describe("ChangeReview", () => {
     expect(sent()).toEqual([["/v1/change_requests/p1/decide", { deploy: true }]]);
     expect(onAgentChanged).toHaveBeenCalledExactlyOnceWith("agent-1");
     expect(toast.success).toHaveBeenCalledWith("Approved. The change is live.");
-    expect(screen.getByText(/^Live · sam/)).toBeInTheDocument();
+    expect(screen.getByText("Live")).toBeInTheDocument();
+  });
+
+  it("shows the year of an old version", async () => {
+    const old = { created_at: "2023-03-04T12:00:00Z", status: "deployed", version: 1, actions: [] };
+    proxy(change(old));
+    show();
+
+    expect(await screen.findByText(/^sam, Mar 4, 2023, \d\d:\d\d:00 \(.+\)$/)).toBeInTheDocument();
   });
 
   it("names the team, and says a version that was replaced is no longer live", async () => {
@@ -117,12 +125,12 @@ describe("ChangeReview", () => {
     );
 
     expect(await screen.findByText("Team Finance")).toBeInTheDocument();
-    expect(screen.getByText(/^Was live · sam/)).toBeInTheDocument();
+    expect(screen.getByText("Was live")).toBeInTheDocument();
   });
 
   it.each([
-    ["the newest version", 2, /^Live · sam/],
-    ["an earlier version", 1, /^Was live · sam/],
+    ["the newest version", 2, "Live"],
+    ["an earlier version", 1, "Was live"],
   ])("says where an admin edit stands when it is %s", async (_, version, state) => {
     // The proxy sends no current version for a change that is not a proposal.
     const stored = { kind: "admin_edit", status: "deployed", version, current_version: null, actions: [] };
@@ -141,7 +149,7 @@ describe("ChangeReview", () => {
     proxy(change({ ...removed, actions: [] }));
     show();
 
-    expect(await screen.findByText(/^Applied · sam/)).toBeInTheDocument();
+    expect(await screen.findByText("Applied")).toBeInTheDocument();
   });
 
   it("shows an admin who wrote and who decided a change, by email", async () => {
@@ -154,7 +162,7 @@ describe("ChangeReview", () => {
     show();
 
     expect(await screen.findByText("Decided by kim@example.com")).toBeInTheDocument();
-    expect(screen.getByText(/· sam@example.com,/)).toBeInTheDocument();
+    expect(screen.getByText(/^sam@example.com,/)).toBeInTheDocument();
   });
 
   it("tells a member an admin decided, without saying who", async () => {
@@ -163,7 +171,7 @@ describe("ChangeReview", () => {
     show(false);
 
     expect(await screen.findByText("Decided by an admin")).toBeInTheDocument();
-    expect(screen.getByText(/· You,/)).toBeInTheDocument();
+    expect(screen.getByText(/^You,/)).toBeInTheDocument();
     expect(network.mock.calls.map(([input]) => String(input)).join()).not.toContain("/user/list");
   });
 
@@ -233,7 +241,7 @@ describe("ChangeReview", () => {
     expect(screen.getByText(/"model": "new-model"/)).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Withdraw" }));
 
-    expect(await screen.findByText(/Withdrawn · sam/)).toBeInTheDocument();
+    expect(await screen.findByText("Withdrawn")).toBeInTheDocument();
     expect(sent()).toEqual([["/v1/change_requests/p1/withdraw", {}]]);
   });
 

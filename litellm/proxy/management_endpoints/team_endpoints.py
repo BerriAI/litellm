@@ -166,6 +166,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     entries_outranked_by,
     entry_names_model,
     is_enforced_budget_entry,
+    model_entries_displaced_by,
     proxy_routed_models,
     resolve_model_budget,
 )
@@ -245,6 +246,12 @@ from litellm.proxy.management_helpers.team_member_permission_checks import (
 from litellm.proxy.management_helpers.team_metadata_validation import (
     TEAM_METADATA_SCHEMA_REGISTRY,
     validate_team_metadata_if_configured,
+)
+from litellm.proxy.management_helpers.team_secret_manager_settings import (
+    MASKED_SECRET_WITHOUT_STORED_VALUE,
+    adds_masked_secrets,
+    team_request_with_stored_secrets,
+    team_without_secrets,
 )
 from litellm.proxy.management_helpers.utils import (
     MemberWriteTx,
@@ -1794,11 +1801,12 @@ def _check_team_model_budget_update_authority(
             _check_existing_model_cap_kept(entry=entry, cap_entry=entry, proposed=proposed, existing=existing)
             if is_enforced_budget_entry(existing) or not is_enforced_budget_entry(proposed):
                 continue
-        governing = resolve_model_budget(model=entry, model_max_budget=existing_model_max_budget, team_id=data.team_id)
-        if governing is not None and entry_names_model(entry=governing.budget_model, model=entry):
-            _check_existing_model_cap_kept(
-                entry=entry, cap_entry=governing.budget_model, proposed=proposed, existing=governing.budget_config
-            )
+        _check_displaced_model_caps_kept(
+            entry=entry,
+            proposed=proposed,
+            existing_model_max_budget=existing_model_max_budget,
+            routed_models=routed_models,
+        )
         _check_new_entry_outranks_no_cap(
             entry=entry,
             existing_model_max_budget=existing_model_max_budget,
@@ -1820,6 +1828,24 @@ def _check_existing_model_cap_kept(entry: str, cap_entry: str, proposed: BudgetC
             )
         },
     )
+
+
+def _check_displaced_model_caps_kept(
+    entry: str,
+    proposed: BudgetConfig,
+    existing_model_max_budget: Mapping[str, object],
+    routed_models: RoutedModels,
+) -> None:
+    """A new entry takes over the requests of each model entry it is resolved ahead of, so it must not be looser."""
+    displaced_caps: Final = (
+        (displaced, _existing_model_cap(existing_model_max_budget[displaced]))
+        for displaced in model_entries_displaced_by(
+            entry=entry, model_max_budget=existing_model_max_budget, routed_models=routed_models
+        )
+    )
+    for displaced, cap in displaced_caps:
+        if cap is not None:
+            _check_existing_model_cap_kept(entry=entry, cap_entry=displaced, proposed=proposed, existing=cap)
 
 
 def _check_new_entry_outranks_no_cap(
@@ -2004,6 +2030,8 @@ async def new_team(
     ```
     """
     try:
+        if adds_masked_secrets(data, None):
+            raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
         _raise_on_unsendable_mixpanel_callback(
             data.metadata  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # request models declare `metadata` as bare dict
         )
@@ -2433,10 +2461,7 @@ async def new_team(
                 )
             )
 
-        try:
-            return team_row.model_dump()
-        except Exception:
-            return team_row.dict()
+        return team_without_secrets(team_row).model_dump()
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -2922,6 +2947,7 @@ async def update_team(
         access_role: Final = await get_team_access().strongest_role(user_api_key_dict, existing_team)
         if access_role is None:
             team_access_denied()
+        data = team_request_with_stored_secrets(data, existing_team)  # rebind-ok: echoed masks read as stored values
         if access_role == "team_admin":
             permitted: Final = resolve_team_admin_editable_fields(
                 _general_settings(), SUPPORTED_TEAM_ADMIN_EDITABLE_TEAM_FIELDS
@@ -2950,6 +2976,8 @@ async def update_team(
                     declared_metadata_keys=frozenset(field.key for field in TEAM_METADATA_SCHEMA_REGISTRY.get()),
                 )
             )
+        if adds_masked_secrets(data, existing_team):
+            raise HTTPException(status_code=400, detail={"error": MASKED_SECRET_WITHOUT_STORED_VALUE})
 
         await validate_router_settings_weights(
             data.router_settings,
@@ -3112,25 +3140,28 @@ async def update_team(
         org_id_to_check: Final[object] = _as_object(
             data.organization_id if data.organization_id is not None else existing_team_row.organization_id
         )
-        org_allocation: _OrgAllocation | None = None  # rebind-ok: set once the org check ran
-        if org_id_to_check is not None and isinstance(org_id_to_check, str) and prisma_client is not None:
-            org_table: Final = await get_org_object(
+        org_table: Final = (
+            await get_org_object(
                 org_id=org_id_to_check,
                 user_api_key_cache=user_api_key_cache,
                 prisma_client=prisma_client,
                 include_budget_table=True,
             )
-            if org_table is not None:
-                await _check_org_team_limits(
-                    org_table=org_table,
-                    data=data,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                )
-                if _requests_guaranteed_throughput(data):
-                    org_allocation = _OrgAllocation(  # rebind-ok: set once the org check ran
-                        org_table=org_table, data=data
-                    )
+            if isinstance(org_id_to_check, str) and prisma_client is not None
+            else None
+        )
+        if org_table is not None:
+            await _check_org_team_limits(
+                org_table=org_table,
+                data=data,
+                prisma_client=prisma_client,
+                llm_router=llm_router,
+            )
+        org_allocation: Final = (
+            _OrgAllocation(org_table=org_table, data=data)
+            if org_table is not None and _requests_guaranteed_throughput(data)
+            else None
+        )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
         # within the org limits _check_org_team_limits() enforced above. Org admins are governed by those alone.
@@ -3385,7 +3416,7 @@ async def update_team(
                 litellm_proxy_admin_name=litellm_proxy_admin_name,
             )
 
-        return {"team_id": team_row.team_id, "data": team_row}
+        return {"team_id": team_row.team_id, "data": team_without_secrets(team_row)}
     except Exception as e:
         raise handle_exception_on_proxy(e)
 
@@ -4345,7 +4376,7 @@ async def team_member_add(
 
     return TeamAddMemberResponse.model_validate(
         {
-            **updated_team.model_dump(),
+            **team_without_secrets(updated_team).model_dump(),
             "updated_users": updated_users,
             "updated_team_memberships": updated_team_memberships,
         }
@@ -4427,7 +4458,7 @@ async def team_member_delete(
         litellm_proxy_admin_name=litellm_proxy_admin_name,
     )
 
-    return existing_team_row
+    return team_without_secrets(existing_team_row)
 
 
 async def _team_member_delete(
@@ -6075,7 +6106,7 @@ async def team_info(
 
         response_object: Final = TeamInfoResponseObject(
             team_id=team_id,
-            team_info=hydrated_team_info,
+            team_info=team_without_secrets(hydrated_team_info),
             keys=keys,
             team_memberships=tuple(
                 TeamInfoMembership.model_validate(
@@ -6263,7 +6294,7 @@ async def _set_team_blocked(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return record.model_copy(update=dict.fromkeys(_TEAM_UPDATE_INCLUDE))
+    return team_without_secrets(record.model_copy(update=dict.fromkeys(_TEAM_UPDATE_INCLUDE)))
 
 
 @router.post("/team/block", tags=["team management"], dependencies=[Depends(user_api_key_auth)])
@@ -6380,7 +6411,9 @@ async def list_available_teams(
 
     available_teams_db: Final = await _team_db(prisma_client).find_many(where={"team_id": {"in": available_teams}})
 
-    available_teams_correct_type = [LiteLLM_TeamTable.model_validate(team.model_dump()) for team in available_teams_db]
+    available_teams_correct_type = [
+        team_without_secrets(LiteLLM_TeamTable.model_validate(team.model_dump())) for team in available_teams_db
+    ]
 
     return available_teams_correct_type
 
@@ -7082,7 +7115,7 @@ async def list_team_v2(
         else team_list
     )
     return TeamListResponse(
-        teams=list(team_list_with_caller_membership),
+        teams=[team_without_secrets(team) for team in team_list_with_caller_membership],
         total=total_count,
         page=page,
         page_size=page_size,
@@ -7099,7 +7132,7 @@ class _TeamsWithModelTable:
 
 
 _TEAM_IDS_WITH_MEMBER_SQL: Final = """SELECT team_id FROM "LiteLLM_TeamTable"
- WHERE members_with_roles @> jsonb_build_array(jsonb_build_object('user_id', $1::text))
+ WHERE members_with_roles @> $1::text::jsonb
  ORDER BY ctid"""
 
 
@@ -7168,8 +7201,9 @@ async def _authorize_and_filter_teams(
         # Proxy admin: all teams
         return list(await _raw_team_db(TeamRepository(prisma_client)).find_many(include={"litellm_model_table": True}))
 
+    member_filter: Final = json.dumps([{"user_id": user_id}], ensure_ascii=True)
     member_team_ids: Final = [
-        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, user_id)
+        str(row["team_id"]) for row in await prisma_client.db.query_raw(_TEAM_IDS_WITH_MEMBER_SQL, member_filter)
     ]
     teams_by_id: Final = {
         team.team_id: team
@@ -7260,7 +7294,7 @@ async def list_team(
         else:
             returned_responses = [team for team in returned_responses if team.organization_id == organization_id]
 
-    return returned_responses
+    return [team_without_secrets(team) for team in returned_responses]
 
 
 async def get_paginated_teams(
@@ -7361,23 +7395,10 @@ async def ui_view_teams(
         if not teams:
             return []
 
-        return teams
+        return [team_without_secrets(team) for team in teams]
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error searching teams: {e}")
-
-
-def add_new_models_to_team(team_obj: LiteLLM_TeamTable, new_models: list[str]) -> list[str]:
-    """
-    Add new models to a team's allowed model list.
-    """
-    current_models = team_obj.models
-    if current_models is not None and len(current_models) == 0:  # implies all model access
-        current_models = [SpecialModelNames.all_proxy_models.value]
-    else:
-        current_models = team_obj.models
-    updated_models: Final = list(set(current_models + new_models))
-    return updated_models
 
 
 @router.post(
@@ -7493,7 +7514,7 @@ async def append_team_models(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return updated_team
+    return team_without_secrets(updated_team)
 
 
 @router.post(
@@ -7576,7 +7597,7 @@ async def team_model_delete(
         proxy_logging_obj=proxy_logging_obj,
     )
 
-    return updated_team
+    return team_without_secrets(updated_team)
 
 
 @router.get(
@@ -7703,7 +7724,7 @@ async def update_team_member_permissions(
             detail={"error": f"Team not found, passed team_id={data.team_id}"},
         )
 
-    return updated_team  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
+    return team_without_secrets(updated_team)  # pyright: ignore[reportReturnType]  # prisma row, coerced by this route's response_model
 
 
 @router.post(

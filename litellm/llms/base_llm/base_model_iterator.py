@@ -1,4 +1,3 @@
-from abc import abstractmethod
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, cast
 
@@ -22,6 +21,7 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     ModelResponseStream,
+    RebuiltStreamLogprobs,
     StreamingChoices,
 )
 
@@ -54,6 +54,10 @@ def _streaming_delta(message: Message) -> Delta:
     )
 
 
+def _replayed_logprobs(logprobs: object) -> object:
+    return None if isinstance(logprobs, RebuiltStreamLogprobs) else logprobs
+
+
 def convert_model_response_to_streaming(
     model_response: ModelResponse,
 ) -> ModelResponseStream:
@@ -80,7 +84,7 @@ def convert_model_response_to_streaming(
                     index=choice.index,
                     delta=_streaming_delta(cast(Choices, choice).message),
                     finish_reason=choice.finish_reason,
-                    logprobs=stored_attribute(choice, "logprobs"),
+                    logprobs=_replayed_logprobs(stored_attribute(choice, "logprobs")),
                 )
             )
         processed_chunk: Final = ModelResponseStream(
@@ -312,34 +316,3 @@ class MockResponseIterator:  # for returning ai21 streaming responses
             raise StopAsyncIteration
         self.is_done = True
         return self._chunk_parser(self.model_response)
-
-
-class FakeStreamResponseIterator:
-    def __init__(self, model_response, json_mode: bool | None = False):
-        self.model_response = model_response
-        self.json_mode = json_mode
-        self.is_done = False
-
-    # Sync iterator
-    def __iter__(self):
-        return self
-
-    @abstractmethod
-    def chunk_parser(self, chunk: dict[str, object]) -> GenericStreamingChunk:
-        pass
-
-    def __next__(self):
-        if self.is_done:
-            raise StopIteration
-        self.is_done = True
-        return self.chunk_parser(self.model_response)
-
-    # Async iterator
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        if self.is_done:
-            raise StopAsyncIteration
-        self.is_done = True
-        return self.chunk_parser(self.model_response)

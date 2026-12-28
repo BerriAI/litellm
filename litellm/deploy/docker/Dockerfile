@@ -140,6 +140,7 @@ COPY pyproject.toml uv.lock ./
 COPY litellm/enterprise/pyproject.toml litellm/enterprise/
 COPY litellm/proxy-extras/pyproject.toml litellm/proxy-extras/
 COPY litellm/packaging/litellm-proxy/pyproject.toml litellm/packaging/litellm-proxy/
+COPY litellm/packaging/litellm-runtime/pyproject.toml litellm/packaging/litellm-runtime/
 
 FROM builder-deps AS builder-deps-standard
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
