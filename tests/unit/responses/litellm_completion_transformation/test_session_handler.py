@@ -703,6 +703,44 @@ async def test_follow_up_to_a_cached_silent_model_answer_replays_it_once_without
 
 
 @pytest.mark.asyncio
+async def test_follow_up_to_a_cached_silent_model_answer_replays_it_after_the_turns_sent_before_the_cache_hit():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    call_id: Final = "098baea2-2faa-4f26-8185-73059ee887cc"
+    answered_turn: Final = {**_spend_log("resp_1111", session_id, "Pick a number", "5287403"), "metadata": {}}
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+    }
+    for turn in (answered_turn, silent_copy):
+        turn["proxy_server_request"] = {**turn["proxy_server_request"], "litellm_call_id": call_id}
+    another_question: Final = {**_spend_log("resp_3333", session_id, "Name an animal", "platypus"), "metadata": {}}
+    cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": "ca235665:2e5540de",
+    }
+    silent_copy["cache_key"] = cache_hit["cache_key"]
+    fake_prisma_client: Final = _FakePrismaClient(
+        results=[[answered_turn, silent_copy, another_question, cache_hit]]
+    )
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Name an animal"),
+        ("assistant", "platypus"),
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+    ]
+    assert result["previous_response_ids"] == ("resp_3333", silent_request_id)
+
+
+@pytest.mark.asyncio
 async def test_later_turns_keep_the_cached_silent_model_answer_the_conversation_continued():
     session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
     silent_request_id: Final = "resp_2222"

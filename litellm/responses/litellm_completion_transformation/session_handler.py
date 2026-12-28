@@ -360,12 +360,29 @@ def _repeats_a_shown_copy(
     )
 
 
+def _in_the_order_the_caller_saw(spend_logs: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    """A silent_model copy ran when the request it mirrors did, but the caller saw its answer when a cache hit last
+    served it, so it replays there, after the turns sent in between."""
+    last_serve_of: Final = {
+        spend_log.get("cache_key"): index for index, spend_log in enumerate(spend_logs) if _is_a_cache_hit(spend_log)
+    }
+    positions: Final = (
+        max(index, last_serve_of.get(spend_log.get("cache_key") or None, index))
+        if _is_a_silent_model_copy(spend_log)
+        else index
+        for index, spend_log in enumerate(spend_logs)
+    )
+    return [spend_log for _, spend_log in sorted(zip(positions, spend_logs), key=lambda placed: placed[0])]
+
+
 def _conversation_turns(
     spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str] = ()
 ) -> tuple[Mapping[str, object], ...]:
     shown_to_the_caller: Final = _request_ids_shown_to_the_caller(spend_logs, referenced_request_ids)
     shown_turns: Final = tuple(
-        spend_log for spend_log in spend_logs if _is_a_conversation_turn(spend_log, shown_to_the_caller)
+        spend_log
+        for spend_log in _in_the_order_the_caller_saw(spend_logs)
+        if _is_a_conversation_turn(spend_log, shown_to_the_caller)
     )
     shown_copies: Final = tuple(filter(_is_a_silent_model_copy, shown_turns))
     mirrored_call_ids: Final = frozenset(map(_mirrored_call_id, shown_copies)) - {None}
