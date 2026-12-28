@@ -2,6 +2,7 @@ from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
 from typing import Final, cast
 
 from openai.types.chat import ChatCompletionStreamOptionsParam
+from pydantic import TypeAdapter, ValidationError
 from typing_extensions import TypedDict
 
 import litellm
@@ -12,7 +13,11 @@ from litellm.litellm_core_utils.hidden_params import (
     fireworks_provider_headers_hidden_params,
 )
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
-from litellm.litellm_core_utils.routing_common_utils import DEPLOYMENT_PROVIDER_PARAMS_KWARG, ROUTER_ONLY_CALL_KWARGS
+from litellm.litellm_core_utils.routing_common_utils import (
+    BODY_FIELDS_BEFORE_HOOKS_KEY,
+    DEPLOYMENT_PROVIDER_PARAMS_KWARG,
+    ROUTER_ONLY_CALL_KWARGS,
+)
 from litellm.llms.base_llm.google_genai.transformation import GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS
 from litellm.types.google_genai.adapters import GenerateContentCompletionKwargs
 from litellm.types.router import GenericLiteLLMParams
@@ -24,9 +29,8 @@ from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
-_GENERATE_CONTENT_ONLY_KWARGS: Final = frozenset(
+_GENERATE_CONTENT_REQUEST_SHAPE_KWARGS: Final = frozenset(
     {
-        *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
         CallTypes.generate_content.value,
         CallTypes.agenerate_content.value,
         CallTypes.generate_content_stream.value,
@@ -39,7 +43,13 @@ _GENERATE_CONTENT_ONLY_KWARGS: Final = frozenset(
         "systemInstruction",
         "system_instruction",
         "tools",
+        "toolConfig",
         "tool_config",
+    }
+)
+_GENERATE_CONTENT_ONLY_KWARGS: Final = _GENERATE_CONTENT_REQUEST_SHAPE_KWARGS | frozenset(
+    {
+        *GENERATE_CONTENT_REQUEST_TOP_LEVEL_FIELDS,
         "safety_settings",
         "cached_content",
         "continuation_token",
@@ -68,12 +78,25 @@ def _mark_failure_logged_by_inner_completion(adapter_kwargs: Mapping[str, object
 
 
 _ABSENT: Final = object()
+_FIELD_NAMES: Final = TypeAdapter(tuple[str, ...])
+
+
+def _field_names(value: object) -> frozenset[str] | None:
+    try:
+        return frozenset(_FIELD_NAMES.validate_python(value, strict=True))
+    except ValidationError:
+        return None
 
 
 def _caller_request_fields(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
     proxy_request: Final = object_mapping(extra_kwargs.get("proxy_server_request"))
     body: Final = object_mapping(proxy_request.get("body")) if proxy_request is not None else None
-    return body if body is not None else {}
+    if proxy_request is None or body is None:
+        return {}
+    sent_before_hooks: Final = _field_names(proxy_request.get(BODY_FIELDS_BEFORE_HOOKS_KEY))
+    if sent_before_hooks is None:
+        return body
+    return {key: value for key, value in body.items() if key in sent_before_hooks}
 
 
 def _deployment_provider_params(extra_kwargs: Mapping[str, object]) -> Mapping[str, object]:
@@ -94,15 +117,18 @@ def _params_the_caller_did_not_set(
 def _provider_specific_params(
     extra_kwargs: Mapping[str, object], translated: Mapping[str, object]
 ) -> Mapping[str, object]:
-    kept_out: Final = (
-        _GENERATE_CONTENT_ONLY_KWARGS | ROUTER_ONLY_CALL_KWARGS | {DEPLOYMENT_PROVIDER_PARAMS_KWARG} | translated.keys()
+    never_forwarded: Final = ROUTER_ONLY_CALL_KWARGS | {DEPLOYMENT_PROVIDER_PARAMS_KWARG} | translated.keys()
+    kept_out_of_the_request: Final = never_forwarded | _GENERATE_CONTENT_ONLY_KWARGS
+    gemini_named_provider_params: Final = (
+        _GENERATE_CONTENT_ONLY_KWARGS - _GENERATE_CONTENT_REQUEST_SHAPE_KWARGS - never_forwarded
     )
+    deployment: Final = _deployment_provider_params(extra_kwargs)
     forwarded: Final = _params_the_caller_did_not_set(
-        get_non_default_completion_params(extra_kwargs),
-        _caller_request_fields(extra_kwargs),
-        _deployment_provider_params(extra_kwargs),
+        get_non_default_completion_params(extra_kwargs), _caller_request_fields(extra_kwargs), deployment
     )
-    return {key: value for key, value in forwarded if key not in kept_out}
+    from_request: Final = {key: value for key, value in forwarded if key not in kept_out_of_the_request}
+    from_deployment: Final = {key: value for key, value in deployment.items() if key in gemini_named_provider_params}
+    return {**from_request, **from_deployment}
 
 
 def _adapter_stream_options(requested: object) -> ChatCompletionStreamOptionsParam | None:

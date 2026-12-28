@@ -1069,6 +1069,38 @@ async def test_add_litellm_data_to_request_proxy_server_request_body_is_post_str
     assert "user_api_key_user_id" not in snapshot_metadata or (snapshot_metadata["user_api_key_user_id"] != "victim")
 
 
+
+@pytest.mark.asyncio
+async def test_add_litellm_data_to_request_drops_a_caller_sent_deployment_params_field():
+    from litellm.litellm_core_utils.routing_common_utils import DEPLOYMENT_PROVIDER_PARAMS_KWARG
+    from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+
+    request_mock = MagicMock(spec=Request)
+    request_mock.url = MagicMock()
+    request_mock.url.path = "/v1beta/models/chat:generateContent"
+    request_mock.url.__str__.return_value = "http://localhost/v1beta/models/chat:generateContent"
+    request_mock.method = "POST"
+    request_mock.query_params = {}
+    request_mock.headers = {"Content-Type": "application/json"}
+    request_mock.client = MagicMock()
+    request_mock.client.host = "127.0.0.1"
+
+    updated = await add_litellm_data_to_request(
+        data={
+            "model": "chat",
+            "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+            DEPLOYMENT_PROVIDER_PARAMS_KWARG: {"labels": {"team": "caller"}},
+        },
+        request=request_mock,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", metadata={}, team_metadata={}),
+        proxy_config=MagicMock(),
+        general_settings={},
+        version="test-version",
+    )
+
+    assert DEPLOYMENT_PROVIDER_PARAMS_KWARG not in updated
+    assert DEPLOYMENT_PROVIDER_PARAMS_KWARG not in updated["proxy_server_request"]["body"]
+
 @pytest.mark.asyncio
 async def test_add_litellm_data_to_request_body_snapshot_excludes_secret_fields():
     """Security: proxy_server_request['body'] must never contain secret_fields
@@ -1484,6 +1516,7 @@ async def _request_data_added_by_the_proxy(
 def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> None:
     from litellm.integrations.shadow_eval_logger import GuardrailRequestSnapshot
     from litellm.litellm_core_utils.litellm_logging import Logging
+    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     logging_obj: Final = Logging(
@@ -1510,11 +1543,15 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
     refresh_proxy_server_request_body_snapshot(data)
 
     assert logging_obj.shadow_eval_request_snapshot is None
-    assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
+    assert proxy_request == {
+        "body": {"messages": [{"role": "user", "content": "new request"}]},
+        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages",),
+    }
 
 
 def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
     from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
@@ -1527,10 +1564,11 @@ def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
 
     refresh_proxy_server_request_body_snapshot(data)
 
-    assert proxy_request == {"body": request}
+    assert proxy_request == {"body": request, BODY_FIELDS_BEFORE_HOOKS_KEY: ("litellm_session_id", "model")}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
+    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
     from litellm.types.litellm_params import TRUSTED_CALLBACK_VARS_FIELD
 
@@ -1551,7 +1589,8 @@ def test_body_snapshot_excludes_team_callback_credentials() -> None:
     refresh_proxy_server_request_body_snapshot(data)
 
     assert proxy_request == {
-        "body": {"messages": [{"role": "user", "content": "hi"}], "success_callback": ["langfuse"]}
+        "body": {"messages": [{"role": "user", "content": "hi"}], "success_callback": ["langfuse"]},
+        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages", "success_callback"),
     }, proxy_request
 
 
@@ -13428,6 +13467,7 @@ def test_signoz_callback_vars_are_scoped_to_the_signoz_callback():
 
 def test_body_snapshot_excludes_the_server_streaming_marker() -> None:
     from litellm.constants import SERVER_STREAMING_CLASSIFICATION_KEY, SERVER_STREAMING_CLASSIFICATION_MARKER
+    from litellm.litellm_core_utils.routing_common_utils import BODY_FIELDS_BEFORE_HOOKS_KEY
     from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
 
     proxy_request: Final = {"body": {}}
@@ -13439,7 +13479,10 @@ def test_body_snapshot_excludes_the_server_streaming_marker() -> None:
 
     refresh_proxy_server_request_body_snapshot(data)
 
-    assert proxy_request == {"body": {"messages": [{"role": "user", "content": "hi"}]}}
+    assert proxy_request == {
+        "body": {"messages": [{"role": "user", "content": "hi"}]},
+        BODY_FIELDS_BEFORE_HOOKS_KEY: ("messages",),
+    }
 
 
 @pytest.mark.parametrize(

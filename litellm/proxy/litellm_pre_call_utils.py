@@ -507,7 +507,11 @@ def sanitize_for_log(value: object) -> str:
     return _sanitize_for_log(value)
 
 
-from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
+from litellm.litellm_core_utils.routing_common_utils import (
+    BODY_FIELDS_BEFORE_HOOKS_KEY,
+    DEPLOYMENT_PROVIDER_PARAMS_KWARG,
+    resolve_model_group_alias,
+)
 from litellm.proxy.pricing_currency import (
     PRICING_CURRENCY_FIELD,
     PricingCurrencyRejected,
@@ -680,6 +684,7 @@ _UNTRUSTED_ROOT_CONTROL_FIELDS: Final = (
     # Recomputed from the TTFT request field so clients cannot forge a cooldown exemption.
     "client_side_stream_ttft_timeout",
     "keepalive_timeout",
+    DEPLOYMENT_PROVIDER_PARAMS_KWARG,
 )
 
 _UNTRUSTED_METADATA_CONTROL_FIELDS: Final = (
@@ -3678,6 +3683,8 @@ def refresh_proxy_server_request_body_snapshot(
         k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
     }
     proxy_server_request["body"] = body
+    if BODY_FIELDS_BEFORE_HOOKS_KEY not in proxy_server_request:
+        proxy_server_request[BODY_FIELDS_BEFORE_HOOKS_KEY] = tuple(sorted(body))
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
         proxy_server_request["body_fields"] = tuple(sorted(frozenset(body) - blank_fields))

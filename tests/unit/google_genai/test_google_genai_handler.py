@@ -1026,3 +1026,94 @@ async def test_generate_content_through_the_proxy_keeps_the_deployment_guardrail
     assert isinstance(sent, dict)
     assert sent["guardrailIdentifier"] == "word-block"
     assert sent["guardrailVersion"] == "DRAFT"
+
+
+_GEMINI_NAMED_DEPLOYMENT_PARAMS: Final = {
+    "labels": {"team": "search"},
+    "cache_control": {"type": "ephemeral"},
+    "output_config": {"effort": "low"},
+}
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["unary", "stream"])
+@pytest.mark.asyncio
+async def test_generate_content_through_the_router_sends_deployment_params_named_like_gemini_fields(
+    _httpx_transport: None, stream: bool
+):
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    **_GEMINI_NAMED_DEPLOYMENT_PARAMS,
+                },
+            }
+        ]
+    )
+    caller_body: Final = {
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "labels": {"team": "caller"},
+        "cacheControl": {"ttl": "60s"},
+    }
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=(
+                httpx.Response(200, text=_CHAT_SSE, headers={"content-type": "text/event-stream"})
+                if stream
+                else httpx.Response(200, json=_CHAT_BODY)
+            )
+        )
+        entrypoint: Final = router.agenerate_content_stream if stream else router.agenerate_content
+        response: Final = await entrypoint(
+            model="chat",
+            proxy_server_request={"url": "http://proxy.test", "method": "POST", "body": caller_body},
+            **caller_body,
+        )
+        if stream:
+            await _drain(response)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert {key: body.get(key) for key in _GEMINI_NAMED_DEPLOYMENT_PARAMS} == _GEMINI_NAMED_DEPLOYMENT_PARAMS
+    assert "cacheControl" not in body
+
+
+@pytest.mark.asyncio
+async def test_generate_content_through_the_proxy_sends_the_values_a_pre_call_hook_sets(_httpx_transport: None):
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "chat",
+                "litellm_params": {
+                    "model": "hosted_vllm/grok",
+                    "api_base": "http://upstream.test/v1",
+                    "api_key": "k",
+                    "repetition_penalty": 1.1,
+                },
+            }
+        ]
+    )
+    proxy_server_request: Final = {"url": "http://proxy.test", "method": "POST", "body": None}
+    caller_data: Final = {
+        "model": "chat",
+        "contents": [{"role": "user", "parts": [{"text": "Hello"}]}],
+        "proxy_server_request": proxy_server_request,
+    }
+    refresh_proxy_server_request_body_snapshot(caller_data)
+    hooked_data: Final = {**caller_data, "repetition_penalty": 1.5, "min_p": 0.2}
+    refresh_proxy_server_request_body_snapshot(hooked_data, guardrails_applied=True)
+
+    with respx.mock() as upstream:
+        route: Final = upstream.post("http://upstream.test/v1/chat/completions").mock(
+            return_value=httpx.Response(200, json=_CHAT_BODY)
+        )
+        await router.agenerate_content(**hooked_data)
+
+    body: Final = json.loads(route.calls.last.request.content)
+    assert body["repetition_penalty"] == 1.5
+    assert body["min_p"] == 0.2

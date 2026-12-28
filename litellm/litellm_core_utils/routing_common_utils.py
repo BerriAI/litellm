@@ -39,6 +39,7 @@ _V = TypeVar("_V")
 MID_STREAM_CONTINUATION_KWARG: Final = "_mid_stream_continuation"
 ROUTER_ONLY_CALL_KWARGS: Final = frozenset({"silent_model", "include_fallback_errors", MID_STREAM_CONTINUATION_KWARG})
 DEPLOYMENT_PROVIDER_PARAMS_KWARG: Final = "_deployment_provider_params"
+BODY_FIELDS_BEFORE_HOOKS_KEY: Final = "body_fields_before_hooks"
 _DEPLOYMENT_ROWS_ADAPTER: Final[TypeAdapter[tuple[Mapping[str, object], ...]]] = TypeAdapter(
     tuple[Mapping[str, object], ...]
 )
