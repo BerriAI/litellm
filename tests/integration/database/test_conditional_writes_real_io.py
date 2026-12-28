@@ -392,10 +392,10 @@ async def test_assigning_a_role_retires_an_invitation_and_rejects_conflicting_ch
         assert (
             await roles.update(role.role_id, role.version, name, "Stale", [], inviter) is RoleWriteRefusal.STALE_VERSION
         )
-        assert await roles.assign_custom(missing, role.role_id, inviter, ()) is AssignOutcome.USER_NOT_FOUND
-        assignment: Final = await roles.assign_custom(invitee, role.role_id, inviter, ())
+        assert await roles.assign(missing, role.role_id, inviter, ()) is AssignOutcome.USER_NOT_FOUND
+        assignment: Final = await roles.assign(invitee, role.role_id, inviter, ())
         assert isinstance(assignment, RoleAssignment)
-        assert await roles.assign_custom(invitee, role.role_id, inviter, ()) is AssignOutcome.ALREADY_ASSIGNED
+        assert await roles.assign(invitee, role.role_id, inviter, ()) is AssignOutcome.ALREADY_ASSIGNED
         assert await roles.assignments(invitee) == (assignment,)
         held: Final = await roles.held_roles((invitee, missing), timedelta(seconds=2))
         assert held[missing] == ()
@@ -403,7 +403,7 @@ async def test_assigning_a_role_retires_an_invitation_and_rejects_conflicting_ch
         assert await roles.delete(role.role_id) is RoleWriteRefusal.IN_USE
         assert await roles.unassign(invitee, role.role_id) == assignment
         assert await roles.delete(role.role_id) == updated
-        assert await roles.assign_custom(invitee, role.role_id, inviter, ()) is AssignOutcome.ROLE_NOT_FOUND
+        assert await roles.assign(invitee, role.role_id, inviter, ()) is AssignOutcome.ROLE_NOT_FOUND
     assert read_rows(
         'SELECT is_accepted AND expires_at < CURRENT_TIMESTAMP AS expired FROM "LiteLLM_InvitationLink" WHERE id = %s',
         (invitation.id,),
