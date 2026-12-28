@@ -1472,16 +1472,16 @@ async def make_agents_public(
 
         # Load existing config
         config: Final = await proxy_config.get_config()
-        litellm.public_agent_groups = request.agent_ids
 
         # Update config with new settings
         if "litellm_settings" not in config or config["litellm_settings"] is None:
             config["litellm_settings"] = {}
 
-        config["litellm_settings"]["public_agent_groups"] = litellm.public_agent_groups
+        config["litellm_settings"]["public_agent_groups"] = request.agent_ids
 
         # Save the updated config
         await proxy_config.save_config(new_config=config)
+        litellm.public_agent_groups = request.agent_ids
 
         verbose_proxy_logger.debug(
             "Updated public agent groups to: %s by user: %s", litellm.public_agent_groups, user_api_key_dict.user_id

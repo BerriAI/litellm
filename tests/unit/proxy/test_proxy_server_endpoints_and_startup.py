@@ -10841,7 +10841,7 @@ async def test_a_config_update_queued_behind_a_stuck_save_answers_a_retryable_50
     stalled.let_first_save_finish.set()
     await first
 
-    assert busy.value.code == "503"
+    assert (busy.value.code, busy.value.headers) == ("503", {"Retry-After": "1"})
     assert rows.stored("litellm_settings") == {"drop_params": True, "num_retries": 3}
 
 

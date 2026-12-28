@@ -1733,6 +1733,34 @@ async def test_delete_agent_still_deletes_when_its_unpublish_waits_behind_a_stuc
 
 
 @pytest.mark.asyncio
+async def test_make_agents_public_without_previous_agent_ids_keeps_serving_the_old_list_when_the_save_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    rows, _ = _replica_that_missed_a_publish(monkeypatch, stored_public_agent_groups=["agent-1"])
+    stalled: Final = FirstSaveHangs(rows, tables={"litellm_agentstable": RowsWithIds("agent_id", ())})
+    monkeypatch.setattr(proxy_server, "prisma_client", stalled)
+    monkeypatch.setattr(proxy_server, "_SECTION_SAVE_QUEUE_SECONDS", 0.05)
+    monkeypatch.setattr(litellm, "public_agent_groups", ["agent-1"])
+
+    publish: Final = asyncio.create_task(
+        agent_endpoints.make_agent_public(agent_id="agent-2", user_api_key_dict=_PROXY_ADMIN)
+    )
+    await stalled.first_save_entered.wait()
+    with pytest.raises(HTTPException) as busy:
+        await asyncio.wait_for(_make_agents_public(["agent-2"], previous_agent_ids=None), timeout=5)
+    served_after_the_refusal: Final = list(litellm.public_agent_groups)
+    stalled.let_first_save_finish.set()
+    await publish
+
+    assert busy.value.status_code == 503
+    assert served_after_the_refusal == ["agent-1"]
+    assert rows.stored("litellm_settings")["public_agent_groups"] == ["agent-1", "agent-2"]
+
+
+@pytest.mark.asyncio
 async def test_delete_agent_leaves_the_config_file_alone_when_settings_are_not_stored_in_the_db(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
