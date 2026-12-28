@@ -701,12 +701,14 @@ async def test_get_guardrail_info_masks_header_secrets_but_not_user_chosen_names
                 "headers": {"Authorization": authorization, "X-Trace": "visible"},
                 "custom_headers": {"X-Api-Token": authorization},
                 "pii_entities_config": {"API_KEY": "BLOCK", "EMAIL_ADDRESS": "MASK"},
+                "keyword_redaction_tag": "[REDACTED]",
             },
         }
     )
 
     params = (await get_guardrail_info("test-db-guardrail", request=_REQUEST)).litellm_params.model_dump(mode="json")
 
+    assert params["keyword_redaction_tag"] == "[REDACTED]"
     assert params["headers"] == {"Authorization": "be****ne", "X-Trace": "visible"}
     assert params["custom_headers"] == {"X-Api-Token": "be****ne"}
     assert params["mode"]["tags"] == {"secret-project": "pre_call", "team-a": "post_call"}
@@ -1906,6 +1908,30 @@ async def test_guardrail_update_keeps_stored_values_the_reads_showed_masked(
             },
             "service_credentials": {"oauth_token": {"client_secret": client_secret, "region": "eu"}},
         }
+    finally:
+        handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("send", (_patch_params, _put_params), ids=("patch", "put"))
+@pytest.mark.parametrize("new_tag", ("*****", "[R****D]"))
+async def test_guardrail_update_saves_a_redaction_tag_made_of_asterisks(
+    mocker, monkeypatch, mock_guardrail_registry, send, new_tag
+):
+    handler, stored_guardrail = _setup_patch_scope_guardrail(
+        mocker,
+        monkeypatch,
+        mock_guardrail_registry,
+        _PatchScopeSupportedGuardrail,
+        "masked_values_test",
+        {"mode": "pre_call", "keyword_redaction_tag": "[REDACTED]"},
+    )
+
+    try:
+        await send(stored_guardrail["guardrail_id"], {"mode": "pre_call", "keyword_redaction_tag": new_tag})
+
+        persisted = mock_guardrail_registry.update_guardrail_in_db.call_args.kwargs["guardrail"]["litellm_params"]
+        assert persisted.keyword_redaction_tag == new_tag
     finally:
         handler.delete_in_memory_guardrail(stored_guardrail["guardrail_id"])
 

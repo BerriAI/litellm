@@ -7,8 +7,9 @@ from fastapi.testclient import TestClient
 from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
-from litellm.proxy.management.roles.permissions import BUILT_IN_ROLES
-from tests.unit.proxy.management.roles.fake_database import FakeDatabase, problem
+from litellm.proxy.management.roles.permissions import ROLE_TEMPLATES
+from tests.unit.proxy.management.roles.fake_database import FakeDatabase, from_template, problem
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 ROLES: Final = "/management/v1/roles"
 
@@ -22,7 +23,7 @@ ADMIN: Final = UserAPIKeyAuth(user_id="root", user_role=LitellmUserRoles.PROXY_A
 
 @pytest.fixture
 def database(monkeypatch: pytest.MonkeyPatch) -> FakeDatabase:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    switch_roles(monkeypatch, True)
     fake: Final = FakeDatabase()
     monkeypatch.setattr(proxy_server, "prisma_client", fake)
     monkeypatch.setattr(proxy_server, "premium_user", True)
@@ -42,55 +43,79 @@ def client(database: FakeDatabase, caller: list[UserAPIKeyAuth]) -> TestClient:
     return TestClient(proxy_server.app)
 
 
-def test_the_list_holds_the_built_in_roles_and_every_permission(client: TestClient) -> None:
+@pytest.fixture
+def viewer(client: TestClient) -> str:
+    return from_template(client, "MCP Viewer")
+
+
+def test_the_list_starts_empty_beside_the_templates_and_every_permission(client: TestClient) -> None:
     listed: Final = client.get(ROLES).json()
 
-    assert [role["role_id"] for role in listed["roles"]] == list(BUILT_IN_ROLES)
-    assert all(role["built_in"] for role in listed["roles"])
+    assert listed["roles"] == []
+    assert [template["name"] for template in listed["templates"]] == [each.name for each in ROLE_TEMPLATES]
     assert "guardrail.test" in [permission["name"] for permission in listed["permissions"]]
 
 
-def test_a_role_is_given_once_listed_and_taken_away(client: TestClient, database: FakeDatabase) -> None:
-    given: Final = [client.put(f"{_held_by('ada')}/mcp-viewer").status_code for _ in range(2)]
+@pytest.mark.parametrize("template", [each.name for each in ROLE_TEMPLATES])
+def test_a_role_made_from_a_template_is_edited_and_then_deleted_once_nobody_holds_it(
+    client: TestClient, database: FakeDatabase, template: str
+) -> None:
+    role_id: Final = from_template(client, template)
+    path: Final = f"{ROLES}/{role_id}"
+    client.put(f"{_held_by('ada')}/{role_id}")
+
+    edited: Final = client.put(path, json={"name": "Mine", "permissions": ["guardrail.read"], "version": 1})
+    refused: Final = client.delete(path)
+    client.delete(f"{_held_by('ada')}/{role_id}")
+
+    assert (edited.status_code, edited.json()["permissions"]) == (200, ["guardrail.read"])
+    assert problem(refused) == (409, "role-in-use")
+    assert (client.delete(path).status_code, database.roles) == (204, {})
+
+
+def test_a_role_is_given_once_listed_and_taken_away(client: TestClient, database: FakeDatabase, viewer: str) -> None:
+    given: Final = [client.put(f"{_held_by('ada')}/{viewer}").status_code for _ in range(2)]
     held: Final = client.get(_held_by("ada")).json()["roles"]
-    taken: Final = [client.delete(f"{_held_by('ada')}/mcp-viewer").status_code for _ in range(2)]
+    taken: Final = [client.delete(f"{_held_by('ada')}/{viewer}").status_code for _ in range(2)]
 
     assert (given, taken) == ([204, 204], [204, 204])
     assert [(role["role_id"], role["name"], role["known"], role["assigned_by"]) for role in held] == [
-        ("mcp-viewer", "MCP Viewer", True, "root")
+        (viewer, "MCP Viewer", True, "root")
     ]
     assert database.assignments == {}
 
 
-def test_a_held_role_this_version_does_not_ship_has_no_name(client: TestClient, database: FakeDatabase) -> None:
-    database.assignments[("ada", "from-a-newer-release")] = "root"
+def test_a_held_id_that_no_stored_role_has_is_unknown_and_can_be_removed(
+    client: TestClient, database: FakeDatabase
+) -> None:
+    database.assignments[("ada", "mcp-admin")] = "root"
 
     held: Final = client.get(_held_by("ada")).json()["roles"]
 
     assert [(role["name"], role["known"]) for role in held] == [(None, False)]
-    assert client.delete(f"{_held_by('ada')}/from-a-newer-release").status_code == 204
+    assert client.delete(f"{_held_by('ada')}/mcp-admin").status_code == 204
     assert database.assignments == {}
 
 
 @pytest.mark.parametrize(
     "path, refusal",
     [
-        (f"{_held_by('nobody')}/mcp-viewer", (404, "user-not-found")),
-        (f"{_held_by('ada')}/guardrail-editor", (404, "role-not-found")),
+        (_held_by("nobody") + "/{viewer}", (404, "user-not-found")),
+        (_held_by("ada") + "/mcp-viewer", (404, "role-not-found")),
     ],
 )
-def test_giving_names_what_is_missing(client: TestClient, path: str, refusal: tuple[int, str]) -> None:
-    assert problem(client.put(path)) == refusal
+def test_giving_names_what_is_missing(client: TestClient, viewer: str, path: str, refusal: tuple[int, str]) -> None:
+    assert problem(client.put(path.format(viewer=viewer))) == refusal
 
 
 def test_giving_needs_a_license_and_taking_away_does_not(
-    client: TestClient, database: FakeDatabase, monkeypatch: pytest.MonkeyPatch
+    client: TestClient, database: FakeDatabase, viewer: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database.assignments[("ada", "mcp-viewer")] = "root"
+    database.assignments[("ada", viewer)] = "root"
     monkeypatch.setattr(proxy_server, "premium_user", False)
 
-    assert problem(client.put(f"{_held_by('ada')}/mcp-admin")) == (403, "enterprise-license-required")
-    assert client.delete(f"{_held_by('ada')}/mcp-viewer").status_code == 204
+    assert problem(client.put(f"{_held_by('ada')}/{viewer}")) == (403, "enterprise-license-required")
+    assert client.delete(f"{_held_by('ada')}/{viewer}").status_code == 204
     assert database.assignments == {}
 
 
@@ -157,12 +182,12 @@ def _marked(flag: str) -> UserAPIKeyAuth:
     ids=["master_key", "jwt_scope", "jwt_scope_list", "custom_auth", "built_in_admin_without_a_row"],
 )
 def test_a_sign_in_that_makes_an_admin_now_manages_roles(
-    client: TestClient, database: FakeDatabase, caller: list[UserAPIKeyAuth], who: UserAPIKeyAuth
+    client: TestClient, database: FakeDatabase, caller: list[UserAPIKeyAuth], viewer: str, who: UserAPIKeyAuth
 ) -> None:
     caller[0] = who
 
-    assert client.put(f"{_held_by('ada')}/mcp-viewer").status_code == 204
-    assert list(database.assignments) == [("ada", "mcp-viewer")]
+    assert client.put(f"{_held_by('ada')}/{viewer}").status_code == 204
+    assert list(database.assignments) == [("ada", viewer)]
 
 
 @pytest.mark.parametrize("method, path, body", CALLS)
@@ -200,7 +225,7 @@ def test_the_routes_do_not_exist_while_roles_are_off(
     path: str,
     body: dict[str, object] | None,
 ) -> None:
-    monkeypatch.delenv("LITELLM_ENABLE_ROLES")
+    switch_roles(monkeypatch, None)
 
     response: Final = client.request(method, path, json=body)
 
