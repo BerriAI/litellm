@@ -4,7 +4,7 @@ FROM (
         SELECT
             CASE WHEN api_base = '' THEN litellm_model_name ELSE CONCAT(litellm_model_name, '-', api_base) END AS combined_model_api_base,
             exception_type,
-            COUNT(*) AS num_rate_limit_exceptions
+            COUNT(*) AS occurrences
         FROM "LiteLLM_ErrorLogs"
         WHERE
             "startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
@@ -14,8 +14,8 @@ FROM (
     )
     SELECT
         combined_model_api_base,
-        COUNT(*) AS total_exceptions,
-        json_object_agg(exception_type, num_rate_limit_exceptions) AS exception_counts
+        SUM(occurrences) AS total_exceptions,
+        json_object_agg(exception_type, occurrences) AS exception_counts
     FROM cte
     GROUP BY combined_model_api_base
     ORDER BY total_exceptions DESC

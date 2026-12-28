@@ -19129,12 +19129,6 @@ def _orderable(value: object) -> _Orderable:
     return require_attributes(value, _Orderable, "__lt__")
 
 
-def _without_openai_path(api_base: object) -> object:
-    if json_contains(api_base, "/openai/"):
-        return _split_once(api_base, "/openai/")[0]
-    return api_base
-
-
 def _byok_row_outside_caller_teams(model_info_dict: object, allowed_team_ids: AbstractSet[str] | None) -> bool:
     """Whether a team BYOK row belongs to a team the caller is not a member of.
 
@@ -20297,10 +20291,9 @@ async def model_metrics_slow_responses(
     )
     alerting_threshold = int(alerting_threshold)
 
-    db_response: Final = await database_rows.SpendLogRowsRepository(prisma_client).slow_model_responses(
+    return await database_rows.SpendLogRowsRepository(prisma_client).slow_model_responses(
         alerting_threshold, _selected_model_group, startTime, endTime, api_key, customer
     )
-    return [{**row, "api_base": _without_openai_path(row.get("api_base") or "")} for row in db_response]
 
 
 @router.get(

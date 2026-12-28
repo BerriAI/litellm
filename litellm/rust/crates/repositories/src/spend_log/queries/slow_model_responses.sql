@@ -1,7 +1,7 @@
 SELECT to_jsonb(result) AS "row!: crate::RawJson"
 FROM (
     SELECT
-        api_base,
+        split_part(COALESCE(api_base, ''), '/openai/', 1) AS api_base,
         COUNT(*) AS total_count,
         SUM(CASE
             WHEN ("endTime" - "startTime") >= (INTERVAL '1 SECOND' * CAST($1 AS INTEGER)) THEN 1
@@ -26,8 +26,7 @@ FROM (
                 ELSE TRUE
             END
         )
-    GROUP BY
-        api_base
+    GROUP BY 1
     ORDER BY
         slow_count DESC
 ) AS result

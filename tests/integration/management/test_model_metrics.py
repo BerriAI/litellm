@@ -134,7 +134,31 @@ def test_timing_averages_include_every_request_in_the_displayed_series(
         write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
 
 
-def test_error_totals_count_types_and_keep_occurrences_within_each_type(gateway: Gateway, metric_group: str) -> None:
+def test_slow_responses_count_each_visible_api_base_once(gateway: Gateway) -> None:
+    group: Final = uuid.uuid4().hex
+    try:
+        write_rows(
+            """INSERT INTO "LiteLLM_SpendLogs"
+                   (request_id, call_type, "startTime", "endTime", api_base, model_group, cache_hit)
+               SELECT name || id, 'completion', ts, ts + elapsed * interval '1 second', endpoint, name, 'False'
+               FROM (SELECT %s::text AS name, '2025-04-10 10:00'::timestamp AS ts) AS seed CROSS JOIN (VALUES
+                   ('a', 'https://slow.invalid/openai/a', 7200),
+                   ('b', 'https://slow.invalid/openai/b', 7200),
+                   ('c', 'https://slow.invalid/openai/b', 0),
+                   ('d', NULL, 0),
+                   ('e', '', 0)
+               ) AS sample(id, endpoint, elapsed)""",
+            (group,),
+        )
+        assert _metrics(gateway, group, "metrics/slow_responses") == [
+            {"api_base": "https://slow.invalid", "total_count": 3, "slow_count": 2},
+            {"api_base": "", "total_count": 2, "slow_count": 0},
+        ]
+    finally:
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
+
+
+def test_error_totals_count_every_failed_request_and_keep_counts_by_type(gateway: Gateway, metric_group: str) -> None:
     data: Final = object_value(_metrics(gateway, metric_group, "metrics/exceptions", api_key="b", customer="u"))
-    assert data["data"] == [{"model": "local", "total_exceptions": 2, "Timeout": 2, "Limited": 1}]
+    assert data["data"] == [{"model": "local", "total_exceptions": 3, "Timeout": 2, "Limited": 1}]
     assert data["exception_types"] in (["Timeout", "Limited"], ["Limited", "Timeout"])
