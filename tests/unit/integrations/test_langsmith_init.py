@@ -1221,6 +1221,8 @@ async def test_run_that_completes_a_batch_is_uploaded_when_a_follow_up_upload_se
         assert logger._follow_up_flush is not None, "the third run should start a follow-up upload"
         await logger._follow_up_flush
         await log("fourth")
+        assert logger._batch_completing_flush is not None, "the fourth run should start the upload of its batch"
+        await logger._batch_completing_flush
 
     try:
         await asyncio.wait_for(log_four_runs_with_the_third_during_the_first_upload(), timeout=5)
@@ -1232,3 +1234,59 @@ async def test_run_that_completes_a_batch_is_uploaded_when_a_follow_up_upload_se
         if logger._flush_task is not None:
             logger._flush_task.cancel()
             await asyncio.gather(logger._flush_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_run_that_completes_a_batch_sent_partly_early_returns_before_its_slow_upload_ends(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    upload_started: Final = asyncio.Queue[list[str]]()
+    held_uploads_may_finish: Final = (asyncio.Event(), asyncio.Event())
+
+    async def hold_the_first_and_third_upload(request: httpx.Request) -> httpx.Response:
+        names: Final = [run["name"] for run in json.loads(request.content)["post"]]
+        upload_started.put_nowait(names)
+        if names == ["a", "b"]:
+            await held_uploads_may_finish[0].wait()
+        if names == ["fourth"]:
+            await held_uploads_may_finish[1].wait()
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(
+        side_effect=hold_the_first_and_third_upload
+    )
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.batch_size = 2
+
+    logging_calls: Final[list[asyncio.Task[None]]] = []
+
+    def log(name: str) -> asyncio.Task[None]:
+        logging_calls.append(
+            asyncio.create_task(logger.async_log_success_event(_sync_event(name), None, datetime.now(), datetime.now()))
+        )
+        return logging_calls[-1]
+
+    async def fourth_run_returns_while_its_upload_is_held() -> None:
+        first_upload: Final = [log("a"), log("b")]
+        assert await upload_started.get() == ["a", "b"]
+        await log("third")
+        held_uploads_may_finish[0].set()
+        await asyncio.gather(*first_upload)
+        assert await upload_started.get() == ["third"]
+        await log("fourth")
+        assert await upload_started.get() == ["fourth"]
+        assert not held_uploads_may_finish[1].is_set(), "the fourth run returned while LangSmith had not answered"
+
+    try:
+        await asyncio.wait_for(fourth_run_returns_while_its_upload_is_held(), timeout=5)
+    finally:
+        for may_finish in held_uploads_may_finish:
+            may_finish.set()
+        if logger._flush_task is not None:
+            logger._flush_task.cancel()
+        uploads: Final = (logger._flush_task, logger._follow_up_flush, logger._batch_completing_flush)
+        await asyncio.gather(*logging_calls, *(task for task in uploads if task is not None), return_exceptions=True)
+
+    assert _sent_names(route) == [["a", "b"], ["third"], ["fourth"]]
