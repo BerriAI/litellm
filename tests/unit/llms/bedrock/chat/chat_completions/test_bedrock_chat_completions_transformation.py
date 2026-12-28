@@ -3176,3 +3176,22 @@ async def test_tools_with_reasoning_bridge_never_stores_when_the_deployment_drop
 
     assert [request.url.raw_path for request in requests] == [b"/openai/v1/responses"]
     assert json.loads(requests[0].content)["store"] is False
+
+
+@pytest.mark.parametrize("output_cap", [{"max_output_tokens": 8192}, {"extra_body": {"max_output_tokens": 8192}}])
+async def test_a_responses_output_cap_keeps_converse_so_it_cannot_exceed_the_reserved_max_tokens(
+    local_cost_map, fake_aws_env, output_cap
+):
+    requests, client = _async_recording_client(json=CONVERSE_JSON)
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        max_tokens=16,
+        client=client,
+        **output_cap,
+    )
+
+    assert [request.url.raw_path for request in requests] == [b"/model/global.openai.gpt-6-sol/converse"]
+    assert json.loads(requests[0].content)["inferenceConfig"]["maxTokens"] == 16

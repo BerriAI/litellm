@@ -1754,7 +1754,7 @@ _EXTRA_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 _RESPONSES_INPUTS_CHAT_HOOKS_NEVER_CHECK: Final = frozenset({"previous_response_id", "instructions", "prompt"})
 _EXTRA_BODY_KEYS_THE_RESPONSES_BRIDGE_CARRIES: Final = frozenset(
     {*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort", "reasoningSummary", "reasoning_summary"}
-    - {"tools", *_RESPONSES_INPUTS_CHAT_HOOKS_NEVER_CHECK}
+    - {"tools", "max_output_tokens", *_RESPONSES_INPUTS_CHAT_HOOKS_NEVER_CHECK}
 )
 _CHAT_PARAMS_THE_RESPONSES_BRIDGE_DROPS: Final = MappingProxyType(
     {
