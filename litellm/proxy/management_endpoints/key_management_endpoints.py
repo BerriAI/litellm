@@ -80,6 +80,7 @@ from litellm.models.credentials import CredentialItem
 from litellm.models.project import LiteLLM_ProjectTable
 from litellm.proxy._types import *
 from litellm.proxy._types import Litellm_EntityType, LiteLLM_VerificationToken, hash_token
+from litellm.proxy.agent_sessions.permissions import refuse_session_key_change
 from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module exports
     _delete_cache_key_object,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     can_team_access_model,
@@ -3906,6 +3907,7 @@ async def _get_and_validate_existing_key(
                 code=status.HTTP_404_NOT_FOUND,
             )
 
+        refuse_session_key_change(existing_key_row.key_type)
         return existing_key_row
 
     if key_alias is None:
@@ -3936,6 +3938,7 @@ async def _get_and_validate_existing_key(
             code=status.HTTP_400_BAD_REQUEST,
         )
 
+    refuse_session_key_change(rows[0].key_type)
     return rows[0]
 
 
@@ -4767,6 +4770,7 @@ async def _select_fleet_key(
     )
     if row is None:
         raise HTTPException(status_code=404, detail="Regional key not found.")
+    refuse_session_key_change(row.key_type)
     return LiteLLM_VerificationToken.model_validate(row, from_attributes=True)
 
 
@@ -5682,6 +5686,7 @@ async def bulk_update_team_keys(
             detail={"error": f"No keys found for team {data.team_id}"},
         )
 
+    refuse_session_key_change(*(row.key_type for row in existing_keys))
     existing_by_token: Final = {row.token: row for row in existing_keys}
     update_field_dict: Final = data.update_fields.model_dump(exclude_unset=True)
 
@@ -7752,6 +7757,7 @@ async def regenerate_key_fn(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Key {key} not found."},
             )
+        refuse_session_key_change(_key_in_db.key_type)
 
         _check_regenerate_guardrail_opt_out(
             data,
@@ -8040,6 +8046,7 @@ async def reset_key_spend_fn(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail={"error": f"Key {key} not found."},
             )
+        refuse_session_key_change(_key_in_db.key_type)
 
         current_spend: Final = _key_in_db.spend or 0.0
         reset_to: Final = _validate_reset_spend_value(data.reset_to, _key_in_db)
@@ -9188,6 +9195,7 @@ async def block_key(
             param="key",
             code=status.HTTP_404_NOT_FOUND,
         )
+    refuse_session_key_change(existing_record.key_type)
 
     record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).update(
         where={"token": hashed_token},
@@ -9305,6 +9313,7 @@ async def unblock_key(
             param="key",
             code=status.HTTP_404_NOT_FOUND,
         )
+    refuse_session_key_change(existing_record.key_type)
 
     record: Final = await _prisma_table(VerificationTokenRepository(prisma_client)).update(
         where={"token": hashed_token},

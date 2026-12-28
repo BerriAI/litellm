@@ -99,6 +99,7 @@ from litellm.proxy.agent_endpoints.auth.agent_caller import (
     load_agent_caller_user,
 )
 from litellm.proxy.agent_endpoints.auth.managed_authorization import managed_agent_policy
+from litellm.proxy.agent_sessions.permissions import applies_user_budget
 from litellm.proxy.auth.budget_throttle import (
     budget_throttle_percentage,
     should_throttle_budget_exceeded,
@@ -1732,7 +1733,7 @@ async def common_checks(
             if user_object is None:
                 return
             is_team_key: Final = team_object is not None and team_object.team_id is not None
-            if is_team_key and general_settings.get("apply_user_budget_to_team_keys") is not True:
+            if is_team_key and not applies_user_budget(valid_token, general_settings):
                 return
 
             await _user_multi_budget_check(user_object)
