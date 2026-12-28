@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi import status as http_status
 from fastapi.responses import PlainTextResponse
-from pydantic import ConfigDict, TypeAdapter, ValidationError, with_config
+from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 import litellm
@@ -24,7 +24,7 @@ from litellm.litellm_core_utils.core_helpers import (
     require_attributes,
     require_get,
 )
-from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_checks import can_key_call_resolved_model, get_key_object
 from litellm.proxy.auth.auth_utils import bearer_credential, enforce_request_key_ip_allowlist
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -1083,6 +1083,22 @@ async def proxy_realtime_calls(
     )
 
 
+ATTACH_REALTIME_CALLS_PERMISSION: Final = "attach_realtime_calls"
+
+
+class _KeyPermissions(BaseModel):
+    model_config = ConfigDict(frozen=True, from_attributes=True, extra="ignore")
+
+    permissions: Mapping[str, object] = {}
+
+
+def _may_attach_realtime_calls(caller: UserAPIKeyAuth) -> bool:
+    return (
+        caller.user_role == LitellmUserRoles.PROXY_ADMIN
+        or _KeyPermissions.model_validate(caller).permissions.get(ATTACH_REALTIME_CALLS_PERMISSION) is True
+    )
+
+
 def _attach_refusal(status_code: int, message: str, param: str | None = None) -> ProxyException:
     return ProxyException(
         message=message, type=openai_error_type_for_status(status_code), param=param, code=status_code
@@ -1163,8 +1179,8 @@ async def attach_realtime_call(
     type than the deployment answers 400, as does a model whose deployment is not on OpenAI or runs neither
     realtime voice nor translation calls, and a call the proxy already meters answers 409. It answers 400 too while
     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
-    The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
-    key, since any key allowed on the model that holds it can attach the call.
+    The proxy cannot check which OpenAI project created a call, so only a proxy admin key, or a key a proxy admin
+    gave `permissions: {"attach_realtime_calls": true}`, may attach one. Any other key answers 403.
     """
     from litellm.proxy.proxy_server import (
         add_litellm_data_to_request,  # pyright: ignore[reportUnknownVariableType]  # untyped dict params
@@ -1175,6 +1191,12 @@ async def attach_realtime_call(
         version,
     )
 
+    if not _may_attach_realtime_calls(user_api_key_dict):
+        raise _attach_refusal(
+            http_status.HTTP_403_FORBIDDEN,
+            "This key may not attach realtime calls. A proxy admin can allow it by setting "
+            f'permissions {{"{ATTACH_REALTIME_CALLS_PERMISSION}": true}} on the key',
+        )
     if _REALTIME_CALL_ID.fullmatch(call_id) is None:
         raise _attach_refusal(
             http_status.HTTP_400_BAD_REQUEST, "call_id must be a Realtime call id such as rtc_123", "call_id"

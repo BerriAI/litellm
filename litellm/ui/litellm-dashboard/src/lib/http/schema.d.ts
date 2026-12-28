@@ -16101,8 +16101,8 @@ export interface paths {
          *     type than the deployment answers 400, as does a model whose deployment is not on OpenAI or runs neither
          *     realtime voice nor translation calls, and a call the proxy already meters answers 409. It answers 400 too while
          *     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
-         *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
-         *     key, since any key allowed on the model that holds it can attach the call.
+         *     The proxy cannot check which OpenAI project created a call, so only a proxy admin key, or a key a proxy admin
+         *     gave `permissions: {"attach_realtime_calls": true}`, may attach one. Any other key answers 403.
          */
         post: operations["attach_realtime_call_realtime_calls__call_id__attach_post"];
         delete?: never;
@@ -24934,8 +24934,8 @@ export interface paths {
          *     type than the deployment answers 400, as does a model whose deployment is not on OpenAI or runs neither
          *     realtime voice nor translation calls, and a call the proxy already meters answers 409. It answers 400 too while
          *     `general_settings.meter_webrtc_calls` is false, since the proxy then cannot join calls.
-         *     The proxy cannot check which OpenAI project created a call, so keep the call id as secret as the ephemeral
-         *     key, since any key allowed on the model that holds it can attach the call.
+         *     The proxy cannot check which OpenAI project created a call, so only a proxy admin key, or a key a proxy admin
+         *     gave `permissions: {"attach_realtime_calls": true}`, may attach one. Any other key answers 403.
          */
         post: operations["attach_realtime_call_v1_realtime_calls__call_id__attach_post"];
         delete?: never;

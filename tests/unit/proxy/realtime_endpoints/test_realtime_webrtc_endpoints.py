@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping, json_loaded
 from litellm.litellm_core_utils.realtime_errors import close_after_upstream_handshake_refusal
 from litellm.litellm_core_utils.realtime_streaming import TRANSLATION_GUARDRAILS_UNSUPPORTED_MESSAGE
 from litellm.proxy._lazy_features import LAZY_FEATURES, attach_lazy_features, reserve_lazy_slot
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
@@ -3128,7 +3128,9 @@ def attach_proxy(proxy_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> FastAPI
     monkeypatch.setitem(
         proxy_app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash", models=["realtime-group"], permissions={"attach_realtime_calls": True}
+        ),
     )
     return proxy_app
 
@@ -3137,7 +3139,9 @@ def _caller_without_the_model(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -> 
     monkeypatch.setitem(
         app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["another-model"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash", models=["another-model"], permissions={"attach_realtime_calls": True}
+        ),
     )
 
 
@@ -3170,7 +3174,12 @@ async def test_an_attach_meters_the_call_on_a_sideband_for_the_calling_key_on_th
     monkeypatch.setitem(
         attach_proxy.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group"], metadata=dict(key_metadata)),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["realtime-group"],
+            metadata=dict(key_metadata),
+            permissions={"attach_realtime_calls": True},
+        ),
     )
     async with _running_calls() as calls:
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
@@ -3197,7 +3206,11 @@ async def test_an_attach_meters_a_translation_models_call_on_a_translation_sideb
     monkeypatch.setitem(
         attach_proxy.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["translate-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["translate-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
     async with _running_calls(runs="gpt-realtime-translate") as calls:
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "translate-group"})
@@ -3212,7 +3225,11 @@ def _caller_with_the_mini_model(monkeypatch: pytest.MonkeyPatch, app: FastAPI) -
     monkeypatch.setitem(
         app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group", "mini-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["realtime-group", "mini-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
 
 
@@ -3247,7 +3264,11 @@ async def test_an_attach_with_a_model_whose_deployment_runs_no_realtime_calls_an
     monkeypatch.setitem(
         attach_proxy.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["transcribe-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["transcribe-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
     async with _running_calls() as calls:
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "transcribe-group"})
@@ -3263,7 +3284,11 @@ async def test_an_attach_with_a_model_whose_deployment_is_not_on_openai_answers_
     monkeypatch.setitem(
         attach_proxy.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["azure-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["azure-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
     async with _running_calls() as calls:
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "azure-group"})
@@ -3287,7 +3312,11 @@ def _attach_proxy_with(
     monkeypatch.setitem(
         app.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["pinned-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["pinned-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
 
 
@@ -3367,7 +3396,11 @@ async def test_an_attach_with_a_model_the_cost_map_does_not_list_meters_the_call
     monkeypatch.setitem(
         attach_proxy.dependency_overrides,
         user_api_key_auth,
-        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["unlisted-group"]),
+        lambda: UserAPIKeyAuth(
+            token="caller-key-hash",
+            models=["unlisted-group"],
+            permissions={"attach_realtime_calls": True},
+        ),
     )
     async with _running_calls(runs="gpt-realtime-unlisted-snapshot") as calls:
         response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls), body={"model": "unlisted-group"})
@@ -3578,6 +3611,42 @@ async def test_an_attach_without_a_call_id_and_model_answers_400_before_anything
 
     assert (response.status_code, response.json()["error"]["type"]) == (400, "invalid_request_error")
     assert calls.opened == []
+
+
+@pytest.mark.parametrize(
+    "permissions",
+    [{}, {"attach_realtime_calls": False}, {"attach_realtime_calls": "true"}, {"impersonate": True}],
+    ids=["no-permissions", "permission-off", "permission-not-a-boolean", "another-permission"],
+)
+async def test_an_attach_from_a_key_no_proxy_admin_allowed_to_attach_is_refused_without_a_sideband(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch, permissions: dict[str, object]
+) -> None:
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="caller-key-hash", models=["realtime-group"], permissions=permissions),
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert response.status_code == 403, response.text
+    assert "attach_realtime_calls" in response.json()["error"]["message"]
+    assert calls.opened == []
+
+
+async def test_a_proxy_admin_key_attaches_a_call_without_the_attach_permission(
+    attach_proxy: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(
+        attach_proxy.dependency_overrides,
+        user_api_key_auth,
+        lambda: UserAPIKeyAuth(token="admin-key-hash", user_role=LitellmUserRoles.PROXY_ADMIN),
+    )
+    async with _running_calls() as calls:
+        response: Final = await _attach(monkeypatch, attach_proxy, _worker(calls))
+
+    assert response.status_code == 200, response.text
+    assert [opened[2] for opened in calls.opened] == ["admin-key-hash"]
 
 
 async def test_an_attach_for_a_key_that_cannot_call_the_model_is_refused_without_a_sideband(
