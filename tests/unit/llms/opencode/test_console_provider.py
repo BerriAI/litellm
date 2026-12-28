@@ -1685,7 +1685,7 @@ def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_r
     monkeypatch.setitem(
         litellm.model_cost,
         "opencode/fixture-chat",
-        {**litellm.model_cost["opencode/fixture-chat"], "supports_thinking_content_parts": True},
+        {**litellm.model_cost["opencode/fixture-chat"], "opencode_supports_thinking_content_parts": True},
     )
     with respx.mock(using="httpx") as transport:
         route: Final = transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(

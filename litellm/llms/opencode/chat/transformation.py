@@ -253,7 +253,7 @@ class OpenCodeChatConfig(_OpenCodeReportedCostMixin, OpenAILikeChatConfig):
         raw: Final[object] = super().transform_request(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # legacy OpenAI transformer accepts untyped mappings
             model,
             [_message_with_replayed_thinking(message) for message in messages]
-            if opencode_model_info(model, self.llm_provider).get("supports_thinking_content_parts") is True
+            if opencode_model_info(model, self.llm_provider).get("opencode_supports_thinking_content_parts") is True
             else list(messages),
             dict(optional_params),
             dict(litellm_params),
