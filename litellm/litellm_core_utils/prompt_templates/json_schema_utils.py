@@ -721,10 +721,9 @@ def _any_uncapped_subschema_holds_reference(schema: Mapping[str, object]) -> boo
     components: Final = _schema_at(schema, "components")
     named: Final = _named_schemas(None if components is None else _schema_at(components, "schemas"))
     levels: Final = partial(_schema_levels_through, subschemas=partial(_subschemas_safe_to_cap, root=schema))
-    walked: Final = chain.from_iterable(
-        islice(levels(body), _MAX_SCHEMA_NESTING) for body in (schema, *(body for _, body in named))
-    )
-    return any(_uncapped_subschema_holds_reference(node, schema) for level in walked for node in level)
+    bodies: Final = (schema, *(body for _, body in named))
+    walked: Final = chain.from_iterable(islice(levels(body), _MAX_SCHEMA_NESTING) for body in bodies)
+    return any(_uncapped_subschema_holds_reference(node, schema) for node in chain.from_iterable(walked))
 
 
 def _uncapped_subschema_holds_reference(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
