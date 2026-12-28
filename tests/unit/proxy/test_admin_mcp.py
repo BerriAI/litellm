@@ -26,6 +26,7 @@ from litellm.proxy.middleware.admission_control_middleware import (
     AdmissionControlStats,
 )
 from litellm.proxy.middleware.per_request_root_path_middleware import PerRequestRootPathMiddleware
+from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.redis.stores.auth_cache import AuthObject
 
 
@@ -765,7 +766,7 @@ async def test_user_info_explains_missing_admin_mcp_dependency(
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
-    from litellm_admin_mcp.catalog import OPERATIONS
+    from litellm_admin_mcp.catalog import OPERATIONS, discover
 
     paths: Final = proxy_server.app.openapi()["paths"]
     served: Final = {
@@ -774,6 +775,13 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     }
 
     assert served == {operation.name: operation.operation_id for operation in OPERATIONS}
+    discovered: Final = frozenset((op.method, op.path) for op in discover(paths).values())
+    for path, verbs in paths.items():
+        if path.startswith("/public/"):
+            continue
+        for verb, entry in verbs.items():
+            if verb in ("get", "post", "put", "patch", "delete") and entry.get("x-litellm-route-category") in ("management", "scim"):
+                assert (verb.upper(), path) in discovered
 
 
 @pytest.mark.asyncio
@@ -800,3 +808,22 @@ async def test_first_admin_mcp_discovery_respects_route_grants_on_a_cold_worker(
     assert response.status_code == 200, response.text
     tools: Final = response.json()["admin_mcp_permissions"]["tools"]
     assert {"create_mcp_server", "upload_skill", "list_guardrails", "scim_get_groups"}.intersection(tools) == visible
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+async def test_new_management_route_uses_the_same_discovery_and_resource_permissions() -> None:
+    app: Final = FastAPI()
+
+    @app.get("/widgets", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    @app.get("/hidden", include_in_schema=False, openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    @app.get("/inference", tags=["management"], openapi_extra=route_category(RouteCategory.INFERENCE))
+    async def widgets() -> str:
+        return "ok"
+
+    request: Final = Request({"type": "http", "method": "GET", "path": "/user/info", "headers": [], "app": app})
+    auth: Final = UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+    allowed: Final = await get_admin_mcp_permissions(auth, request, "get_widgets", "/widgets")
+    denied: Final = await get_admin_mcp_permissions(auth, request, "get_widgets", "/inference")
+    assert allowed.tools == ("get_widgets",)
+    assert allowed.action_allowed is True
+    assert denied.action_allowed is False

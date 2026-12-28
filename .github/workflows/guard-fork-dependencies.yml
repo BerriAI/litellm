@@ -10,6 +10,7 @@ on:
       - "pyproject.toml"
       - "litellm/proxy-extras/pyproject.toml"
       - "litellm/enterprise/pyproject.toml"
+      - "litellm/packaging/litellm-admin-mcp/pyproject.toml"
 
 permissions: {}
 
@@ -130,6 +131,8 @@ jobs:
           }
 
           check_deps base/pyproject.toml pr/pyproject.toml "pyproject.toml" || had_error=1
+          admin=litellm/packaging/litellm-admin-mcp/pyproject.toml
+          check_deps "base/$admin" "pr/$admin" "$admin" || had_error=1
           base_extras=base/litellm/proxy-extras/pyproject.toml
           [ -f "$base_extras" ] || base_extras=base/litellm-proxy-extras/pyproject.toml
           base_enterprise=base/litellm/enterprise/pyproject.toml

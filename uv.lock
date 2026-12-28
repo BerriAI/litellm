@@ -5484,7 +5484,7 @@ requires-dist = [
 provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", "saml", "semantic-router", "mlflow", "grpc", "stt-vertex-chirp", "stt-nvidia-riva", "google", "bedrock-realtime", "proxy-runtime"]
 
 [package.metadata.requires-dev]
-admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/f10e5be7940d90c9afde1b0a8b5d95cf0ba4884f.tar.gz" }]
+admin-mcp = [{ name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", editable = "litellm/packaging/litellm-admin-mcp" }]
 benchmarks = [
     { name = "a2a-sdk", specifier = "==1.1.0" },
     { name = "fastapi", specifier = ">=0.136.3,<1.0" },
@@ -5588,7 +5588,7 @@ proxy-dev = [
     { name = "backports-zstd", marker = "python_full_version < '3.14'", specifier = "==1.8.0" },
     { name = "httptools", specifier = ">=0.7.1,<0.8" },
     { name = "hypercorn", specifier = "==0.17.3" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/f10e5be7940d90c9afde1b0a8b5d95cf0ba4884f.tar.gz" },
+    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", editable = "litellm/packaging/litellm-admin-mcp" },
     { name = "meteorjson", specifier = ">=3.13.0,<4.0" },
     { name = "nemo-switchyard", specifier = "==0.4.0a1" },
     { name = "opentelemetry-api", specifier = "==1.45.2" },
@@ -5606,23 +5606,22 @@ proxy-dev = [
 [[package]]
 name = "litellm-admin-mcp"
 version = "0.1.0"
-source = { url = "https://github.com/BerriAI/liteadmin-mcp/archive/f10e5be7940d90c9afde1b0a8b5d95cf0ba4884f.tar.gz" }
+source = { editable = "litellm/packaging/litellm-admin-mcp" }
 dependencies = [
     { name = "httpx2" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "uvicorn" },
 ]
-sdist = { hash = "sha256:2a2a5df771b6a2115013fab2f56195b33a1cdcd9c2ce5b332bc6a78a8caf5260" }
 
 [package.metadata]
 requires-dist = [
-    { name = "aiohttp", marker = "extra == 'test'", specifier = "==3.14.3" },
+    { name = "aiohttp", marker = "extra == 'test'", specifier = ">=3.14.3,<4" },
     { name = "httpx2", specifier = "==2.13.0" },
     { name = "jsonschema", specifier = "==4.26.0" },
-    { name = "mcp", specifier = "==2.2.0" },
-    { name = "pytest", marker = "extra == 'test'", specifier = "==9.1.1" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = "==1.4.0" },
+    { name = "mcp", specifier = ">=2.3.0,<3" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=9.0.3,<10" },
+    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.3.0,<2" },
     { name = "uvicorn", specifier = ">=0.30,<1" },
 ]
 provides-extras = ["test"]

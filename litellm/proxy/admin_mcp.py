@@ -5,6 +5,7 @@ from collections.abc import AsyncGenerator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import unquote, urlsplit
 
@@ -29,7 +30,7 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
-from litellm.proxy.route_metadata import RouteCategory
+from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
     from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
@@ -166,8 +167,7 @@ async def get_admin_mcp_permissions(
 ) -> AdminMCPPermissions:
     try:
         from litellm_admin_mcp.catalog import (  # pyright: ignore[reportMissingTypeStubs]  # connector has no py.typed marker
-            BY_NAME,
-            OPERATIONS,
+            operation_for,
         )
     except ImportError as exc:
         raise HTTPException(
@@ -178,24 +178,36 @@ async def get_admin_mcp_permissions(
     if isinstance(app, FastAPI):
         await load_lazy_features(app, _ADMIN_FEATURES)
     routes: Final = dict(_admin_routes(request))
+    operations: Final = MappingProxyType(
+        {
+            operation.name: operation
+            for (method, path_format), route in routes.items()
+            if route.include_in_schema
+            and (
+                operation := operation_for(
+                    method, path_format, category_of(route), route.unique_id, route.summary or ""
+                )
+            )
+            is not None
+        }
+    )
     allowed: Final = tuple(
         operation.name
-        for operation in OPERATIONS
-        if (route := routes.get((operation.method, operation.path))) is not None
-        and _admin_tool_visible(auth, request, operation.method, route)
+        for operation in operations.values()
+        if _admin_tool_visible(auth, request, operation.method, (route := routes[(operation.method, operation.path)]))
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
     if tool is None:
         return AdminMCPPermissions(tools=allowed)
-    operation: Final = BY_NAME.get(tool)
-    if operation is None or tool not in allowed:
+    requested: Final = operations.get(tool)
+    if requested is None or tool not in allowed:
         return AdminMCPPermissions(tools=allowed, action_allowed=False)
     if path is None:
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
-    registered: Final = routes[(operation.method, operation.path)]
+    registered: Final = routes[(requested.method, requested.path)]
     decoded_path: Final = unquote(path)
     action_allowed: Final = registered.path_regex.fullmatch(decoded_path) is not None and _admin_route_allowed(
-        auth, request, operation.method, decoded_path
+        auth, request, requested.method, decoded_path
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
 

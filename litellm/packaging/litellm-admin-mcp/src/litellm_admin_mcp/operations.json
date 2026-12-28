@@ -1,0 +1,1064 @@
+[
+  {
+    "method": "POST",
+    "path": "/model/new",
+    "operation_id": "add_new_model_model_new_post",
+    "summary": "Add a model deployment",
+    "name": "add_model"
+  },
+  {
+    "method": "GET",
+    "path": "/v2/model/info",
+    "operation_id": "model_info_v2_v2_model_info_get",
+    "summary": "List and search model deployments",
+    "name": "list_models"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/model/info",
+    "operation_id": "model_info_v1_v1_model_info_get",
+    "summary": "View model deployments",
+    "name": "get_model"
+  },
+  {
+    "method": "POST",
+    "path": "/key/generate",
+    "operation_id": "generate_key_fn_key_generate_post",
+    "summary": "Create a virtual key with model access, budgets and rate limits",
+    "name": "create_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/service-account/generate",
+    "operation_id": "generate_service_account_key_fn_key_service_account_generate_post",
+    "summary": "Create a team-owned service account key",
+    "name": "create_service_account_key",
+    "category": "auth"
+  },
+  {
+    "method": "POST",
+    "path": "/key/update",
+    "operation_id": "update_key_fn_key_update_post",
+    "summary": "Update a virtual key and its access or spending limits",
+    "name": "update_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/bulk_update",
+    "operation_id": "bulk_update_keys_key_bulk_update_post",
+    "summary": "Bulk Update Keys",
+    "name": "bulk_update_keys"
+  },
+  {
+    "method": "POST",
+    "path": "/team/key/bulk_update",
+    "operation_id": "bulk_update_team_keys_team_key_bulk_update_post",
+    "summary": "Bulk Update Team Keys",
+    "name": "bulk_update_team_keys"
+  },
+  {
+    "method": "POST",
+    "path": "/key/delete",
+    "operation_id": "delete_key_fn_key_delete_post",
+    "summary": "Delete Key Fn",
+    "name": "delete_keys"
+  },
+  {
+    "method": "GET",
+    "path": "/key/info",
+    "operation_id": "info_key_fn_key_info_get",
+    "summary": "Inspect a virtual key, its scope, budget, expiry and configuration",
+    "name": "get_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/regenerate",
+    "operation_id": "regenerate_key_fn_key_regenerate_post",
+    "summary": "Rotate a virtual key using a body identifier",
+    "name": "regenerate_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/{key}/regenerate",
+    "operation_id": "regenerate_key_fn_key__key__regenerate_post",
+    "summary": "Rotate a virtual key using a path identifier",
+    "name": "regenerate_key_by_id"
+  },
+  {
+    "method": "POST",
+    "path": "/key/{key}/reset_spend",
+    "operation_id": "reset_key_spend_fn_key__key__reset_spend_post",
+    "summary": "Reset Key Spend Fn",
+    "name": "reset_key_spend"
+  },
+  {
+    "method": "GET",
+    "path": "/key/list",
+    "operation_id": "list_keys_key_list_get",
+    "summary": "List virtual keys with pagination, filters and optional full records",
+    "name": "list_keys"
+  },
+  {
+    "method": "GET",
+    "path": "/key/aliases",
+    "operation_id": "key_aliases_key_aliases_get",
+    "summary": "Key Aliases",
+    "name": "list_key_aliases"
+  },
+  {
+    "method": "POST",
+    "path": "/key/block",
+    "operation_id": "block_key_key_block_post",
+    "summary": "Block Key",
+    "name": "block_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/unblock",
+    "operation_id": "unblock_key_key_unblock_post",
+    "summary": "Unblock Key",
+    "name": "unblock_key"
+  },
+  {
+    "method": "POST",
+    "path": "/key/health",
+    "operation_id": "key_health_key_health_post",
+    "summary": "Check the caller credential; this can emit callback test logs",
+    "name": "check_key_health"
+  },
+  {
+    "method": "GET",
+    "path": "/user/info",
+    "operation_id": "user_info_user_info_get",
+    "summary": "Inspect user information; omitting user_id as an admin can include gateway-wide related keys and teams",
+    "name": "get_user"
+  },
+  {
+    "method": "GET",
+    "path": "/user/list",
+    "operation_id": "get_users_user_list_get",
+    "summary": "Get Users",
+    "name": "list_users"
+  },
+  {
+    "method": "GET",
+    "path": "/user/daily/activity",
+    "operation_id": "get_user_daily_activity_user_daily_activity_get",
+    "summary": "Get User Daily Activity",
+    "name": "get_user_activity"
+  },
+  {
+    "method": "POST",
+    "path": "/team/new",
+    "operation_id": "new_team_team_new_post",
+    "summary": "New Team",
+    "name": "create_team"
+  },
+  {
+    "method": "POST",
+    "path": "/team/update",
+    "operation_id": "update_team_team_update_post",
+    "summary": "Update Team",
+    "name": "update_team"
+  },
+  {
+    "method": "PATCH",
+    "path": "/team/{team_id}",
+    "operation_id": "patch_team_team__team_id__patch",
+    "summary": "Patch Team",
+    "name": "patch_team"
+  },
+  {
+    "method": "POST",
+    "path": "/team/member_add",
+    "operation_id": "team_member_add_team_member_add_post",
+    "summary": "Team Member Add",
+    "name": "add_team_member"
+  },
+  {
+    "method": "POST",
+    "path": "/team/member_delete",
+    "operation_id": "team_member_delete_team_member_delete_post",
+    "summary": "Team Member Delete",
+    "name": "remove_team_member"
+  },
+  {
+    "method": "POST",
+    "path": "/team/member_update",
+    "operation_id": "team_member_update_team_member_update_post",
+    "summary": "Team Member Update",
+    "name": "update_team_member"
+  },
+  {
+    "method": "POST",
+    "path": "/team/{team_id}/member/{user_id}/reset_spend",
+    "operation_id": "reset_team_member_spend_fn_team__team_id__member__user_id__reset_spend_post",
+    "summary": "Reset Team Member Spend Fn",
+    "name": "reset_team_member_spend"
+  },
+  {
+    "method": "POST",
+    "path": "/team/{team_id}/member/{user_id}/reset_budget",
+    "operation_id": "reset_team_member_budget_fn_team__team_id__member__user_id__reset_budget_post",
+    "summary": "Reset Team Member Budget Fn",
+    "name": "reset_team_member_budget"
+  },
+  {
+    "method": "POST",
+    "path": "/team/bulk_member_add",
+    "operation_id": "bulk_team_member_add_team_bulk_member_add_post",
+    "summary": "Bulk Team Member Add",
+    "name": "bulk_add_team_members"
+  },
+  {
+    "method": "POST",
+    "path": "/team/delete",
+    "operation_id": "delete_team_team_delete_post",
+    "summary": "Delete Team",
+    "name": "delete_teams"
+  },
+  {
+    "method": "GET",
+    "path": "/team/info",
+    "operation_id": "team_info_team_info_get",
+    "summary": "Team Info",
+    "name": "get_team"
+  },
+  {
+    "method": "GET",
+    "path": "/team/{team_id}/members/me",
+    "operation_id": "team_member_me_team__team_id__members_me_get",
+    "summary": "Inspect the caller membership in a selected team",
+    "name": "get_my_team_membership"
+  },
+  {
+    "method": "POST",
+    "path": "/team/block",
+    "operation_id": "block_team_team_block_post",
+    "summary": "Block Team",
+    "name": "block_team"
+  },
+  {
+    "method": "POST",
+    "path": "/team/unblock",
+    "operation_id": "unblock_team_team_unblock_post",
+    "summary": "Unblock Team",
+    "name": "unblock_team"
+  },
+  {
+    "method": "GET",
+    "path": "/team/metadata_schema",
+    "operation_id": "get_team_metadata_schema_team_metadata_schema_get",
+    "summary": "Get Team Metadata Schema",
+    "name": "get_team_metadata_schema"
+  },
+  {
+    "method": "GET",
+    "path": "/team/available",
+    "operation_id": "list_available_teams_team_available_get",
+    "summary": "List teams available in the caller membership scope",
+    "name": "list_available_teams"
+  },
+  {
+    "method": "GET",
+    "path": "/team/list",
+    "operation_id": "list_team_team_list_get",
+    "summary": "List Team",
+    "name": "list_teams"
+  },
+  {
+    "method": "POST",
+    "path": "/team/model/add",
+    "operation_id": "team_model_add_team_model_add_post",
+    "summary": "Team Model Add",
+    "name": "add_team_model"
+  },
+  {
+    "method": "POST",
+    "path": "/team/model/delete",
+    "operation_id": "team_model_delete_team_model_delete_post",
+    "summary": "Team Model Delete",
+    "name": "remove_team_model"
+  },
+  {
+    "method": "GET",
+    "path": "/team/permissions_list",
+    "operation_id": "team_member_permissions_team_permissions_list_get",
+    "summary": "Team Member Permissions",
+    "name": "list_team_permissions"
+  },
+  {
+    "method": "POST",
+    "path": "/team/permissions_update",
+    "operation_id": "update_team_member_permissions_team_permissions_update_post",
+    "summary": "Update Team Member Permissions",
+    "name": "update_team_permissions"
+  },
+  {
+    "method": "POST",
+    "path": "/team/permissions_bulk_update",
+    "operation_id": "bulk_update_team_member_permissions_team_permissions_bulk_update_post",
+    "summary": "Bulk Update Team Member Permissions",
+    "name": "bulk_update_team_permissions"
+  },
+  {
+    "method": "GET",
+    "path": "/team/daily/activity",
+    "operation_id": "get_team_daily_activity_team_daily_activity_get",
+    "summary": "Get Team Daily Activity",
+    "name": "get_team_activity"
+  },
+  {
+    "method": "GET",
+    "path": "/team/daily/activity/aggregated",
+    "operation_id": "get_team_daily_activity_aggregated_team_daily_activity_aggregated_get",
+    "summary": "Get Team Daily Activity Aggregated",
+    "name": "get_team_activity_aggregated"
+  },
+  {
+    "method": "GET",
+    "path": "/team/spend/by_user",
+    "operation_id": "get_team_spend_by_user_team_spend_by_user_get",
+    "summary": "Get Team Spend By User",
+    "name": "get_team_spend_by_user"
+  },
+  {
+    "method": "GET",
+    "path": "/organization/daily/activity",
+    "operation_id": "get_organization_daily_activity_organization_daily_activity_get",
+    "summary": "Get Organization Daily Activity",
+    "name": "get_organization_activity"
+  },
+  {
+    "method": "GET",
+    "path": "/organization/list",
+    "operation_id": "list_organization_organization_list_get",
+    "summary": "List Organization",
+    "name": "list_organizations"
+  },
+  {
+    "method": "GET",
+    "path": "/organization/info",
+    "operation_id": "info_organization_organization_info_get",
+    "summary": "Info Organization",
+    "name": "get_organization"
+  },
+  {
+    "method": "POST",
+    "path": "/organization/info",
+    "operation_id": "deprecated_info_organization_organization_info_post",
+    "summary": "Read organization details through the legacy POST endpoint",
+    "name": "get_organization_legacy",
+    "read_only_override": true
+  },
+  {
+    "method": "GET",
+    "path": "/global/spend/report",
+    "operation_id": "get_global_spend_report_global_spend_report_get",
+    "summary": "Get Global Spend Report",
+    "name": "get_spend_report"
+  },
+  {
+    "method": "GET",
+    "path": "/key/spend/report",
+    "operation_id": "get_key_spend_report_key_spend_report_get",
+    "summary": "Get Key Spend Report",
+    "name": "get_key_spend_report"
+  },
+  {
+    "method": "GET",
+    "path": "/team/spend/report",
+    "operation_id": "get_team_spend_report_team_spend_report_get",
+    "summary": "Get Team Spend Report",
+    "name": "get_team_spend_report"
+  },
+  {
+    "method": "GET",
+    "path": "/spend/logs/v2",
+    "operation_id": "ui_view_spend_logs_spend_logs_v2_get",
+    "summary": "Ui View Spend Logs",
+    "name": "list_request_logs_v2"
+  },
+  {
+    "method": "GET",
+    "path": "/spend/logs",
+    "operation_id": "view_spend_logs_spend_logs_get",
+    "summary": "View Spend Logs",
+    "name": "list_request_logs"
+  },
+  {
+    "method": "POST",
+    "path": "/team/{team_id}/callback",
+    "operation_id": "add_team_callbacks_team__team_id__callback_post",
+    "summary": "Add Team Callbacks",
+    "name": "add_team_callbacks"
+  },
+  {
+    "method": "GET",
+    "path": "/team/{team_id}/callback",
+    "operation_id": "get_team_callbacks_team__team_id__callback_get",
+    "summary": "Get Team Callbacks",
+    "name": "get_team_callbacks"
+  },
+  {
+    "method": "DELETE",
+    "path": "/team/{team_id}/callback/{callback_name}",
+    "operation_id": "delete_team_callback_team__team_id__callback__callback_name__delete",
+    "summary": "Delete Team Callback",
+    "name": "delete_team_callback"
+  },
+  {
+    "method": "POST",
+    "path": "/team/{team_id}/disable_logging",
+    "operation_id": "disable_team_logging_team__team_id__disable_logging_post",
+    "summary": "Disable Team Logging",
+    "name": "disable_team_logging"
+  },
+  {
+    "method": "POST",
+    "path": "/budget/new",
+    "operation_id": "new_budget_budget_new_post",
+    "summary": "New Budget",
+    "name": "create_budget"
+  },
+  {
+    "method": "POST",
+    "path": "/budget/update",
+    "operation_id": "update_budget_budget_update_post",
+    "summary": "Update Budget",
+    "name": "update_budget"
+  },
+  {
+    "method": "POST",
+    "path": "/budget/info",
+    "operation_id": "info_budget_budget_info_post",
+    "summary": "Read selected budget records",
+    "name": "get_budgets",
+    "read_only_override": true
+  },
+  {
+    "method": "GET",
+    "path": "/budget/settings",
+    "operation_id": "budget_settings_budget_settings_get",
+    "summary": "Budget Settings",
+    "name": "get_budget_settings"
+  },
+  {
+    "method": "GET",
+    "path": "/budget/list",
+    "operation_id": "list_budget_budget_list_get",
+    "summary": "List Budget",
+    "name": "list_budgets"
+  },
+  {
+    "method": "POST",
+    "path": "/budget/delete",
+    "operation_id": "delete_budget_budget_delete_post",
+    "summary": "Delete Budget",
+    "name": "delete_budget"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/server",
+    "operation_id": "fetch_all_mcp_servers_v1_mcp_server_get",
+    "summary": "List MCP servers available to the caller",
+    "name": "list_mcp_servers"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/server/{server_id}",
+    "operation_id": "fetch_mcp_server_v1_mcp_server__server_id__get",
+    "summary": "Inspect an MCP server by ID",
+    "name": "get_mcp_server"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/server",
+    "operation_id": "add_mcp_server_v1_mcp_server_post",
+    "summary": "Add an MCP server directly as a proxy admin",
+    "name": "create_mcp_server"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/server",
+    "operation_id": "edit_mcp_server_v1_mcp_server_put",
+    "summary": "Update an MCP server and its access settings",
+    "name": "update_mcp_server"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/mcp/server/{server_id}",
+    "operation_id": "remove_mcp_server_v1_mcp_server__server_id__delete",
+    "summary": "Remove an MCP server by ID",
+    "name": "delete_mcp_server"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/server/import",
+    "operation_id": "import_mcp_servers_v1_mcp_server_import_post",
+    "summary": "Import multiple MCP servers and check each result for partial failures",
+    "name": "import_mcp_servers"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/server/register",
+    "operation_id": "register_mcp_server_v1_mcp_server_register_post",
+    "summary": "Submit an MCP server for admin review as a team member with a team-scoped credential",
+    "name": "register_mcp_server"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/server/submissions",
+    "operation_id": "get_mcp_server_submissions_v1_mcp_server_submissions_get",
+    "summary": "List pending MCP server submissions for review",
+    "name": "list_mcp_server_submissions"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/server/{server_id}/approve",
+    "operation_id": "approve_mcp_server_submission_v1_mcp_server__server_id__approve_put",
+    "summary": "Approve a submitted MCP server",
+    "name": "approve_mcp_server"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/server/{server_id}/reject",
+    "operation_id": "reject_mcp_server_submission_v1_mcp_server__server_id__reject_put",
+    "summary": "Reject a submitted MCP server",
+    "name": "reject_mcp_server"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/discover",
+    "operation_id": "discover_mcp_servers_v1_mcp_discover_get",
+    "summary": "Discover MCP servers on the gateway",
+    "name": "discover_mcp_servers"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/server/health",
+    "operation_id": "health_check_servers_v1_mcp_server_health_get",
+    "summary": "Check MCP server health",
+    "name": "get_mcp_server_health"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/access_groups",
+    "operation_id": "get_mcp_access_groups_v1_mcp_access_groups_get",
+    "summary": "List MCP access groups",
+    "name": "list_mcp_access_groups"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/tools",
+    "operation_id": "get_mcp_tools_v1_mcp_tools_get",
+    "summary": "List available MCP tools",
+    "name": "list_mcp_tools"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/server/{server_id}/pin",
+    "operation_id": "pin_mcp_server_tools_v1_mcp_server__server_id__pin_post",
+    "summary": "Pin the current MCP tool list and schemas for all callers",
+    "name": "pin_mcp_server_tools"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/mcp/server/{server_id}/pin",
+    "operation_id": "unpin_mcp_server_tools_v1_mcp_server__server_id__pin_delete",
+    "summary": "Resume serving the live upstream MCP tool list",
+    "name": "unpin_mcp_server_tools"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/server/{server_id}/oauth-user-credential/status",
+    "operation_id": "get_mcp_oauth_user_credential_status_v1_mcp_server__server_id__oauth_user_credential_status_get",
+    "summary": "Check the caller's OAuth connection status for an MCP server",
+    "name": "get_mcp_oauth_status",
+    "category": "auth"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/user-credentials",
+    "operation_id": "list_mcp_user_credentials_v1_mcp_user_credentials_get",
+    "summary": "List the caller's connected MCP servers",
+    "name": "list_mcp_connections",
+    "category": "user_credentials"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/toolset",
+    "operation_id": "fetch_mcp_toolsets_v1_mcp_toolset_get",
+    "summary": "List available MCP toolsets",
+    "name": "list_mcp_toolsets"
+  },
+  {
+    "method": "GET",
+    "path": "/v1/mcp/toolset/{toolset_id}",
+    "operation_id": "fetch_mcp_toolset_v1_mcp_toolset__toolset_id__get",
+    "summary": "Inspect a named selection of MCP tools",
+    "name": "get_mcp_toolset"
+  },
+  {
+    "method": "POST",
+    "path": "/v1/mcp/toolset",
+    "operation_id": "add_mcp_toolset_v1_mcp_toolset_post",
+    "summary": "Create a named selection of MCP tools",
+    "name": "create_mcp_toolset"
+  },
+  {
+    "method": "PUT",
+    "path": "/v1/mcp/toolset",
+    "operation_id": "edit_mcp_toolset_v1_mcp_toolset_put",
+    "summary": "Edit an MCP toolset",
+    "name": "update_mcp_toolset"
+  },
+  {
+    "method": "DELETE",
+    "path": "/v1/mcp/toolset/{toolset_id}",
+    "operation_id": "remove_mcp_toolset_v1_mcp_toolset__toolset_id__delete",
+    "summary": "Delete an MCP toolset",
+    "name": "delete_mcp_toolset"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills",
+    "operation_id": "list_skills_skill_hub_skills_get",
+    "summary": "List skills visible to the caller in Skills Hub",
+    "name": "list_skills"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}",
+    "operation_id": "get_skill_skill_hub_skills__name__get",
+    "summary": "Inspect a skill and its registry metadata",
+    "name": "get_skill"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/upload",
+    "operation_id": "upload_skill_skill_hub_skills_upload_post",
+    "summary": "Add a skill from SKILL.md or a ZIP to Skills Hub for publication or review",
+    "name": "upload_skill",
+    "category": "file_upload"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/import",
+    "operation_id": "import_skill_skill_hub_skills_import_post",
+    "summary": "Import a skill from a supported repository or skill URL",
+    "name": "import_skill"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/scan",
+    "operation_id": "scan_draft_skill_skill_hub_skills_scan_post",
+    "summary": "Scan a draft skill from either a file or a source before publication",
+    "name": "scan_skill",
+    "category": "file_upload"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/skills/{name}",
+    "operation_id": "replace_skill_metadata_skill_hub_skills__name__put",
+    "summary": "Replace skill metadata",
+    "name": "update_skill"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/skills/{name}/upload",
+    "operation_id": "replace_skill_archive_skill_hub_skills__name__upload_put",
+    "summary": "Replace the files of an existing skill",
+    "name": "replace_skill_archive",
+    "category": "file_upload"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/{name}/refresh",
+    "operation_id": "refresh_skill_skill_hub_skills__name__refresh_post",
+    "summary": "Refresh a skill from its import source",
+    "name": "refresh_skill"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/{name}/publish",
+    "operation_id": "publish_skill_skill_hub_skills__name__publish_post",
+    "summary": "Publish a skill",
+    "name": "publish_skill"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/{name}/unpublish",
+    "operation_id": "unpublish_skill_skill_hub_skills__name__unpublish_post",
+    "summary": "Unpublish a skill",
+    "name": "unpublish_skill"
+  },
+  {
+    "method": "DELETE",
+    "path": "/skill-hub/skills/{name}",
+    "operation_id": "remove_skill_skill_hub_skills__name__delete",
+    "summary": "Delete a skill from Skills Hub",
+    "name": "delete_skill"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/content",
+    "operation_id": "skill_content_skill_hub_skills__name__content_get",
+    "summary": "Read the SKILL.md content of a skill",
+    "name": "get_skill_content"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/archive",
+    "operation_id": "download_skill_skill_hub_skills__name__archive_get",
+    "summary": "Download a skill ZIP as base64",
+    "name": "download_skill_archive"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{plugin_name}/downloads",
+    "operation_id": "get_plugin_downloads_skill_hub_skills__plugin_name__downloads_get",
+    "summary": "Inspect skill download activity",
+    "name": "get_skill_downloads"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/downloads/export",
+    "operation_id": "export_skill_downloads_skill_hub_skills__name__downloads_export_get",
+    "summary": "Export skill download activity as CSV",
+    "name": "export_skill_downloads"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/versions",
+    "operation_id": "list_skill_versions_skill_hub_skills__name__versions_get",
+    "summary": "List versions of a skill",
+    "name": "list_skill_versions"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/versions/{version_id}",
+    "operation_id": "get_skill_version_skill_hub_skills__name__versions__version_id__get",
+    "summary": "Inspect a skill version",
+    "name": "get_skill_version"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/skills/{name}/versions/{version_id}/archive",
+    "operation_id": "download_skill_version_skill_hub_skills__name__versions__version_id__archive_get",
+    "summary": "Download a skill version ZIP as base64",
+    "name": "download_skill_version"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/skills/{name}/versions/{version_id}/restore",
+    "operation_id": "restore_skill_version_skill_hub_skills__name__versions__version_id__restore_post",
+    "summary": "Restore a previous skill version",
+    "name": "restore_skill_version"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/submissions",
+    "operation_id": "list_submissions_skill_hub_submissions_get",
+    "summary": "List skill submissions visible to the caller",
+    "name": "list_skill_submissions"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/submissions/{submission_id}",
+    "operation_id": "get_submission_skill_hub_submissions__submission_id__get",
+    "summary": "Inspect a skill submission and its revision",
+    "name": "get_skill_submission"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/submissions/{submission_id}",
+    "operation_id": "edit_submission_skill_hub_submissions__submission_id__put",
+    "summary": "Edit a skill submission",
+    "name": "update_skill_submission"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/submissions/{submission_id}/upload",
+    "operation_id": "edit_submission_archive_skill_hub_submissions__submission_id__upload_put",
+    "summary": "Replace the files in a skill submission",
+    "name": "replace_skill_submission_archive",
+    "category": "file_upload"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/submissions/{submission_id}/archive",
+    "operation_id": "download_submission_skill_hub_submissions__submission_id__archive_get",
+    "summary": "Download a submitted skill ZIP as base64",
+    "name": "download_skill_submission"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/submissions/{submission_id}/scan",
+    "operation_id": "get_skill_scan_skill_hub_submissions__submission_id__scan_get",
+    "summary": "Read a skill submission scan report",
+    "name": "get_skill_submission_scan"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/submissions/{submission_id}/scan",
+    "operation_id": "start_skill_scan_skill_hub_submissions__submission_id__scan_post",
+    "summary": "Run a scan on a skill submission",
+    "name": "scan_skill_submission",
+    "category": "runs_caller_input"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/submissions/{submission_id}/approve",
+    "operation_id": "approve_submission_skill_hub_submissions__submission_id__approve_put",
+    "summary": "Approve a skill submission",
+    "name": "approve_skill_submission"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/submissions/{submission_id}/reject",
+    "operation_id": "reject_submission_skill_hub_submissions__submission_id__reject_put",
+    "summary": "Reject a skill submission",
+    "name": "reject_skill_submission"
+  },
+  {
+    "method": "PUT",
+    "path": "/skill-hub/submissions/{submission_id}/withdraw",
+    "operation_id": "withdraw_submission_skill_hub_submissions__submission_id__withdraw_put",
+    "summary": "Withdraw a skill submission",
+    "name": "withdraw_skill_submission"
+  },
+  {
+    "method": "GET",
+    "path": "/skill-hub/refresh-schedule",
+    "operation_id": "get_refresh_schedule_skill_hub_refresh_schedule_get",
+    "summary": "Inspect the skill refresh schedule",
+    "name": "get_skill_refresh_schedule"
+  },
+  {
+    "method": "POST",
+    "path": "/skill-hub/refresh-schedule",
+    "operation_id": "set_refresh_schedule_skill_hub_refresh_schedule_post",
+    "summary": "Configure the skill refresh schedule",
+    "name": "set_skill_refresh_schedule"
+  },
+  {
+    "method": "DELETE",
+    "path": "/skill-hub/refresh-schedule",
+    "operation_id": "cancel_refresh_schedule_skill_hub_refresh_schedule_delete",
+    "summary": "Remove the skill refresh schedule",
+    "name": "delete_skill_refresh_schedule"
+  },
+  {
+    "method": "GET",
+    "path": "/credentials",
+    "operation_id": "get_credentials_credentials_get",
+    "summary": "Get Credentials",
+    "name": "get_credentials"
+  },
+  {
+    "method": "GET",
+    "path": "/health/readiness",
+    "operation_id": "health_readiness_health_readiness_get",
+    "summary": "Health Readiness",
+    "name": "health_readiness",
+    "read_only_override": false
+  },
+  {
+    "method": "POST",
+    "path": "/team/key/bulk_generate",
+    "operation_id": "bulk_generate_team_keys_team_key_bulk_generate_post",
+    "summary": "Bulk Generate Team Keys",
+    "name": "bulk_generate_team_keys"
+  },
+  {
+    "method": "POST",
+    "path": "/user/new",
+    "operation_id": "new_user_user_new_post",
+    "summary": "New User",
+    "name": "create_user"
+  },
+  {
+    "method": "GET",
+    "path": "/user/daily/activity/export",
+    "operation_id": "get_user_daily_activity_export_user_daily_activity_export_get",
+    "summary": "Get User Daily Activity Export",
+    "name": "get_user_daily_activity_export"
+  },
+  {
+    "method": "PATCH",
+    "path": "/organization/update",
+    "operation_id": "update_organization_organization_update_patch",
+    "summary": "Update Organization",
+    "name": "update_organization"
+  },
+  {
+    "method": "POST",
+    "path": "/management/v1/users/bulk",
+    "operation_id": "bulk_create_users_route_management_v1_users_bulk_post",
+    "summary": "Bulk Create Users Route",
+    "name": "bulk_create_users"
+  },
+  {
+    "method": "DELETE",
+    "path": "/management/v1/roles/{role_id}",
+    "operation_id": "delete_role_management_v1_roles__role_id__delete",
+    "summary": "Delete Role",
+    "name": "delete_role"
+  },
+  {
+    "method": "GET",
+    "path": "/cache/ping",
+    "operation_id": "cache_ping_cache_ping_get",
+    "summary": "Cache Ping",
+    "name": "cache_ping",
+    "read_only_override": false
+  },
+  {
+    "method": "POST",
+    "path": "/cache/delete",
+    "operation_id": "cache_delete_cache_delete_post",
+    "summary": "Cache Delete",
+    "name": "cache_delete"
+  },
+  {
+    "method": "PATCH",
+    "path": "/model/{model_id}/update",
+    "operation_id": "patch_model_model__model_id__update_patch",
+    "summary": "Patch Model",
+    "name": "patch_model"
+  },
+  {
+    "method": "POST",
+    "path": "/model/block",
+    "operation_id": "block_model_model_block_post",
+    "summary": "Block Model",
+    "name": "block_model"
+  },
+  {
+    "method": "POST",
+    "path": "/model/unblock",
+    "operation_id": "unblock_model_model_unblock_post",
+    "summary": "Unblock Model",
+    "name": "unblock_model"
+  },
+  {
+    "method": "POST",
+    "path": "/model/delete",
+    "operation_id": "delete_model_model_delete_post",
+    "summary": "Delete Model",
+    "name": "delete_model"
+  },
+  {
+    "method": "POST",
+    "path": "/model/update",
+    "operation_id": "update_model_model_update_post",
+    "summary": "Update Model",
+    "name": "update_model"
+  },
+  {
+    "method": "GET",
+    "path": "/router/settings",
+    "operation_id": "get_router_settings_router_settings_get",
+    "summary": "Get Router Settings",
+    "name": "get_router_settings"
+  },
+  {
+    "method": "PATCH",
+    "path": "/router/settings",
+    "operation_id": "update_router_settings_router_settings_patch",
+    "summary": "Update only the supplied router settings; check get_router_settings for configuration ownership first",
+    "name": "update_router_settings",
+    "category": "dataplane_local"
+  },
+  {
+    "method": "GET",
+    "path": "/router/fields",
+    "operation_id": "get_router_fields_router_fields_get",
+    "summary": "Get Router Fields",
+    "name": "get_router_fields"
+  },
+  {
+    "method": "POST",
+    "path": "/fallback",
+    "operation_id": "create_fallback_fallback_post",
+    "summary": "Create or replace the ordered general, context window or content policy fallback chain for a model",
+    "name": "create_fallback"
+  },
+  {
+    "method": "GET",
+    "path": "/fallback/{model}",
+    "operation_id": "get_fallback_fallback__model__get",
+    "summary": "Get Fallback",
+    "name": "get_fallback"
+  },
+  {
+    "method": "DELETE",
+    "path": "/fallback/{model}",
+    "operation_id": "delete_fallback_fallback__model__delete",
+    "summary": "Delete Fallback",
+    "name": "delete_fallback"
+  },
+  {
+    "method": "GET",
+    "path": "/guardrails/list",
+    "operation_id": "list_guardrails_guardrails_list_get",
+    "summary": "List Guardrails",
+    "name": "list_guardrails"
+  },
+  {
+    "method": "GET",
+    "path": "/scim/v2/Groups",
+    "operation_id": "get_groups_scim_v2_Groups_get",
+    "summary": "Get Groups",
+    "name": "scim_get_groups",
+    "category": "scim"
+  },
+  {
+    "method": "POST",
+    "path": "/scim/v2/Users",
+    "operation_id": "create_user_scim_v2_Users_post",
+    "summary": "Create User",
+    "name": "scim_create_user",
+    "category": "scim"
+  },
+  {
+    "method": "POST",
+    "path": "/upload/logo",
+    "operation_id": "upload_logo_upload_logo_post",
+    "summary": "Upload Logo",
+    "name": "upload_logo",
+    "category": "file_upload"
+  },
+  {
+    "method": "POST",
+    "path": "/upload/ui_theme_asset",
+    "operation_id": "upload_ui_theme_asset_upload_ui_theme_asset_post",
+    "summary": "Upload Ui Theme Asset",
+    "name": "upload_ui_theme_asset",
+    "category": "file_upload"
+  },
+  {
+    "method": "POST",
+    "path": "/utils/dotprompt_json_converter",
+    "operation_id": "convert_prompt_file_to_json_utils_dotprompt_json_converter_post",
+    "summary": "Convert Prompt File To Json",
+    "name": "convert_prompt_file_to_json",
+    "category": "dataplane_local"
+  },
+  {
+    "method": "POST",
+    "path": "/claude-code/plugins/upload",
+    "operation_id": "upload_plugin_claude_code_plugins_upload_post",
+    "summary": "Upload Plugin",
+    "name": "upload_plugin",
+    "category": "file_upload"
+  },
+  {
+    "method": "GET",
+    "path": "/claude-code/plugins/{plugin_name}/archive/{digest}.zip",
+    "operation_id": "download_plugin_archive_claude_code_plugins__plugin_name__archive__digest__zip_get",
+    "summary": "Download Plugin Archive",
+    "name": "download_plugin_archive"
+  }
+]

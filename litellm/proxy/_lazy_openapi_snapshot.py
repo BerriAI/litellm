@@ -114,7 +114,9 @@ def _register_feature(app: "FastAPI", feat: "LazyFeature") -> str | None:
     import importlib
 
     try:
-        feat.register_fn(app, importlib.import_module(feat.module_path))
+        from litellm.proxy._lazy_features import register_feature_routes
+
+        register_feature_routes(app, feat, importlib.import_module(feat.module_path))
     except Exception as exc:
         sys.stderr.write(f"warning: skip {feat.name}: {exc}\n")
         return feat.name
