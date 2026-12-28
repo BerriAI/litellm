@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "INSERT INTO \"LiteLLM_WorkflowMessage\" (message_id, run_id, role, content, session_id, sequence_number, created_at)\nVALUES (gen_random_uuid(), $1, $2, $3, $4, $5::bigint::integer, NOW() AT TIME ZONE 'UTC')\nON CONFLICT DO NOTHING\nRETURNING message_id, run_id, role, content, sequence_number, session_id, created_at\n",
+  "query": "INSERT INTO \"LiteLLM_WorkflowEvent\" (event_id, run_id, event_type, step_name, data, sequence_number, created_at)\nVALUES (gen_random_uuid(), $1, $2, $3, $4, $5::bigint::integer, NOW() AT TIME ZONE 'UTC')\nRETURNING event_id, run_id, event_type, step_name, sequence_number,\n          data AS \"data: RawJson\", created_at\n",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "message_id",
+        "name": "event_id",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
-            "name": "message_id"
+            "table": "\"LiteLLM_WorkflowEvent\"",
+            "name": "event_id"
           }
         }
       },
@@ -20,30 +20,30 @@
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
+            "table": "\"LiteLLM_WorkflowEvent\"",
             "name": "run_id"
           }
         }
       },
       {
         "ordinal": 2,
-        "name": "role",
+        "name": "event_type",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
-            "name": "role"
+            "table": "\"LiteLLM_WorkflowEvent\"",
+            "name": "event_type"
           }
         }
       },
       {
         "ordinal": 3,
-        "name": "content",
+        "name": "step_name",
         "type_info": "Text",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
-            "name": "content"
+            "table": "\"LiteLLM_WorkflowEvent\"",
+            "name": "step_name"
           }
         }
       },
@@ -53,19 +53,19 @@
         "type_info": "Int4",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
+            "table": "\"LiteLLM_WorkflowEvent\"",
             "name": "sequence_number"
           }
         }
       },
       {
         "ordinal": 5,
-        "name": "session_id",
-        "type_info": "Text",
+        "name": "data: RawJson",
+        "type_info": "Jsonb",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
-            "name": "session_id"
+            "table": "\"LiteLLM_WorkflowEvent\"",
+            "name": "data"
           }
         }
       },
@@ -75,7 +75,7 @@
         "type_info": "Timestamp",
         "origin": {
           "Table": {
-            "table": "\"LiteLLM_WorkflowMessage\"",
+            "table": "\"LiteLLM_WorkflowEvent\"",
             "name": "created_at"
           }
         }
@@ -86,7 +86,7 @@
         "Text",
         "Text",
         "Text",
-        "Text",
+        "Jsonb",
         "Int8"
       ]
     },
@@ -100,5 +100,5 @@
       false
     ]
   },
-  "hash": "e946c877d9b8be9a976ac62fb1e920dfa6646d7638dd04cab93339828190abb9"
+  "hash": "3190accf1bb4388311f748892457c531f2f94320e6877e0a0d0f30a7ea7e720e"
 }

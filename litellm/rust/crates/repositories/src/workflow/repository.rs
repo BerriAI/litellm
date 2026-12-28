@@ -135,7 +135,7 @@ impl WorkflowRepository {
         step_name: &str,
         data: Option<&RawValue>,
         status: Option<&str>,
-    ) -> Result<Option<WorkflowEvent>, Error> {
+    ) -> Result<WorkflowEvent, Error> {
         const CALL: Call = Call {
             call_type: "create",
             table: Some("LiteLLM_WorkflowEvent"),
@@ -154,7 +154,7 @@ impl WorkflowRepository {
                         sequence_number,
                     )
                     .await?;
-                    if let (Some(_), Some(status)) = (&event, status) {
+                    if let Some(status) = status {
                         queries::set_status(tx.executor(), run_id, status).await?;
                     }
                     Ok(event)
@@ -169,7 +169,7 @@ impl WorkflowRepository {
         role: &str,
         content: &str,
         session_id: Option<&str>,
-    ) -> Result<Option<WorkflowMessage>, Error> {
+    ) -> Result<WorkflowMessage, Error> {
         const CALL: Call = Call {
             call_type: "create",
             table: Some("LiteLLM_WorkflowMessage"),

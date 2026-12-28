@@ -151,7 +151,7 @@ impl RustWorkflowRepository {
                     )
                     .await
                     .map_err(map_error)?;
-                super::json(row.as_ref())
+                litellm_host_python::json_dumps(&row)
             })?,
         )
     }
@@ -173,7 +173,7 @@ impl RustWorkflowRepository {
                     .append_message(&run_id, &role, &content, session_id.as_deref())
                     .await
                     .map_err(map_error)?;
-                super::json(row.as_ref())
+                litellm_host_python::json_dumps(&row)
             })?,
         )
     }

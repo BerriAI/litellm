@@ -10,7 +10,7 @@ from litellm.proxy import proxy_server
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.management_endpoints.workflow_management_endpoints import router
-from litellm.repositories import rust_database
+from litellm.repositories import rust_database, transactions
 from litellm.rust_bridge._rust import RustWorkflowRepository
 
 _BASE: Final = "/v1/workflows/runs"
@@ -83,21 +83,19 @@ class _Workflows:
         self.status = status or self.status
         return _run(self.owner, self.status)
 
-    def _append(self, what: str, status: str | None = None) -> str | None:
+    def _append(self, what: str, status: str | None = None) -> str:
         if self.failure:
             raise ConnectionError("unavailable")
         if self.conflicts > 0:
             self.conflicts -= 1
-            return None
+            raise transactions.UniqueViolation("Sequence already claimed")
         self.status = status or self.status
         return _entry(what, 5)
 
-    async def append_event(
-        self, run_id: str, event: str, step: str, data: str | None, status: str | None
-    ) -> str | None:
+    async def append_event(self, run_id: str, event: str, step: str, data: str | None, status: str | None) -> str:
         return self._append("events", status)
 
-    async def append_message(self, run_id: str, role: str, content: str, session: str | None) -> str | None:
+    async def append_message(self, run_id: str, role: str, content: str, session: str | None) -> str:
         return self._append("messages")
 
     async def events(self, run_id: str, limit: int) -> list[str]:

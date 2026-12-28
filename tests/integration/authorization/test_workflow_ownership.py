@@ -2,8 +2,11 @@ import hashlib
 from typing import Final
 
 import httpx
+import pytest
+from integration._support.auth_accounts import refused_writes
 from integration._support.client import JSON_OBJECT, Gateway, object_value, string_value
 from integration._support.database import read_rows, write_rows
+from psycopg import sql
 from pydantic import BaseModel, JsonValue
 
 _WORKFLOW_ROUTE: Final = ["/v1/workflows"]
@@ -61,6 +64,40 @@ def _route_refusal(response: httpx.Response, user_id: str) -> None:
             "code": "401",
         }
     }, response.text
+
+
+@pytest.mark.parametrize(
+    ("stream", "table", "body"),
+    [
+        ("events", "LiteLLM_WorkflowEvent", {"event_type": "step.started", "step_name": "first"}),
+        ("messages", "LiteLLM_WorkflowMessage", {"role": "user", "content": "first"}),
+    ],
+)
+def test_a_workflow_collision_rolls_back_the_append_and_does_not_consume_its_sequence(
+    gateway: Gateway, stream: str, table: str, body: dict[str, JsonValue]
+) -> None:
+    with gateway.scenario() as scenario:
+        user: Final = scenario.user(user_role="internal_user")
+        key: Final = scenario.key(user_id=user, allowed_routes=_WORKFLOW_ROUTE)
+        created: Final = gateway.request("POST", "/v1/workflows/runs", {"workflow_type": user}, key=key)
+        assert created.status_code == 200, created.text
+        run: Final = WorkflowRunResponse.model_validate_json(created.content)
+        scenario.cleanups.callback(_delete_workflow_rows, run.run_id)
+        path: Final = f"/v1/workflows/runs/{run.run_id}/{stream}"
+        initial: Final = _run_rows(run.run_id)
+        condition: Final = sql.SQL("NEW.run_id = {}").format(sql.Literal(run.run_id))
+        with refused_writes(table, condition, sqlstate="23505", message="Sequence already claimed"):
+            conflict: Final = gateway.request("POST", path, body, key=key)
+        assert conflict.status_code == 409, conflict.text
+        assert _run_rows(run.run_id) == initial
+        with refused_writes(table, condition, sqlstate="23514", message="Sequence already claimed"):
+            refused: Final = gateway.request("POST", path, body, key=key)
+        assert refused.status_code == 500, refused.text
+        assert _run_rows(run.run_id) == initial
+        accepted: Final = gateway.request("POST", path, body, key=key)
+        assert accepted.status_code == 200, accepted.text
+        assert JSON_OBJECT.validate_json(accepted.content)["sequence_number"] == 0
+        assert _run_rows(run.run_id)[0]["status"] == ("running" if stream == "events" else run.status)
 
 
 def test_workflow_runs_events_and_messages_are_key_owned(gateway: Gateway) -> None:

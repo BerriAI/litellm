@@ -90,19 +90,17 @@ class WorkflowRepository:
 
     async def append_event(
         self, run_id: str, event_type: str, step_name: str, data: Mapping[str, object] | None, status: str | None
-    ) -> WorkflowEvent | None:
+    ) -> WorkflowEvent:
         row: Final = await rust_database.required_repository(RustWorkflowRepository).append_event(
             run_id, event_type, step_name, _document(data), status
         )
-        return rust_database.decode(WorkflowEvent, row)
+        return WorkflowEvent.model_validate_json(row)
 
-    async def append_message(
-        self, run_id: str, role: str, content: str, session_id: str | None
-    ) -> WorkflowMessage | None:
+    async def append_message(self, run_id: str, role: str, content: str, session_id: str | None) -> WorkflowMessage:
         row: Final = await rust_database.required_repository(RustWorkflowRepository).append_message(
             run_id, role, content, session_id
         )
-        return rust_database.decode(WorkflowMessage, row)
+        return WorkflowMessage.model_validate_json(row)
 
     async def events(self, run_id: str, limit: int) -> tuple[WorkflowEvent, ...]:
         rows: Final = await rust_database.required_repository(RustWorkflowRepository).events(run_id, limit)

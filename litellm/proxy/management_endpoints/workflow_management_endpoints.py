@@ -26,6 +26,7 @@ from litellm.proxy._types import (
     user_api_key_has_admin_view,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.repositories import transactions
 from litellm.repositories.workflow_repository import WorkflowRepository, WorkflowRun
 from litellm.types.llms.base import LiteLLMBaseModel
 
@@ -250,17 +251,16 @@ async def append_workflow_event(
 
     new_status: Final = _EVENT_STATUS_MAP.get(data.event_type)
 
-    try:
-        for _ in range(_MAX_SEQUENCE_RETRIES):
-            if (
-                event := await WorkflowRepository().append_event(
-                    run_id, data.event_type, data.step_name, data.data, new_status
-                )
-            ) is not None:
-                return event
-    except Exception as e:
-        verbose_proxy_logger.exception("Error appending workflow event: %s", e)
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    for _ in range(_MAX_SEQUENCE_RETRIES):
+        try:
+            return await WorkflowRepository().append_event(
+                run_id, data.event_type, data.step_name, data.data, new_status
+            )
+        except transactions.UniqueViolation:
+            continue
+        except Exception as e:
+            verbose_proxy_logger.exception("Error appending workflow event: %s", e)
+            raise HTTPException(status_code=500, detail=str(e)) from e
     verbose_proxy_logger.error("Sequence number collision after %d retries for run %s", _MAX_SEQUENCE_RETRIES, run_id)
     raise HTTPException(status_code=409, detail="Concurrent write conflict — please retry")
 
@@ -312,15 +312,14 @@ async def append_workflow_message(
 
     await _require_run(run_id, user_api_key_dict)
 
-    try:
-        for _ in range(_MAX_SEQUENCE_RETRIES):
-            if (
-                message := await WorkflowRepository().append_message(run_id, data.role, data.content, data.session_id)
-            ) is not None:
-                return message
-    except Exception as e:
-        verbose_proxy_logger.exception("Error appending workflow message: %s", e)
-        raise HTTPException(status_code=500, detail=str(e)) from e
+    for _ in range(_MAX_SEQUENCE_RETRIES):
+        try:
+            return await WorkflowRepository().append_message(run_id, data.role, data.content, data.session_id)
+        except transactions.UniqueViolation:
+            continue
+        except Exception as e:
+            verbose_proxy_logger.exception("Error appending workflow message: %s", e)
+            raise HTTPException(status_code=500, detail=str(e)) from e
     verbose_proxy_logger.error("Sequence number collision after %d retries for run %s", _MAX_SEQUENCE_RETRIES, run_id)
     raise HTTPException(status_code=409, detail="Concurrent write conflict — please retry")
 

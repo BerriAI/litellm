@@ -156,7 +156,7 @@ pub(super) async fn append_event(
     step_name: &str,
     data: Option<&RawValue>,
     sequence_number: i64,
-) -> Result<Option<WorkflowEvent>, Error> {
+) -> Result<WorkflowEvent, Error> {
     Ok(sqlx::query_file_as!(
         WorkflowEvent,
         "src/workflow/queries/append_event.sql",
@@ -166,7 +166,7 @@ pub(super) async fn append_event(
         data.map(Json) as _,
         sequence_number
     )
-    .fetch_optional(executor)
+    .fetch_one(executor)
     .await?)
 }
 
@@ -177,7 +177,7 @@ pub(super) async fn append_message(
     content: &str,
     session_id: Option<&str>,
     sequence_number: i64,
-) -> Result<Option<WorkflowMessage>, Error> {
+) -> Result<WorkflowMessage, Error> {
     Ok(sqlx::query_file_as!(
         WorkflowMessage,
         "src/workflow/queries/append_message.sql",
@@ -187,7 +187,7 @@ pub(super) async fn append_message(
         session_id,
         sequence_number
     )
-    .fetch_optional(executor)
+    .fetch_one(executor)
     .await?)
 }
 
@@ -227,7 +227,7 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::{json, value::to_raw_value};
-    use sqlx::PgPool;
+    use sqlx::{Acquire, PgPool};
 
     use super::*;
     use crate::test_support::database_pool;
@@ -289,15 +289,19 @@ mod tests {
         let payload = to_raw_value(&json!({"value": [1, 2]}))?;
         let sequence = next_event(&mut *tx, id).await?;
         assert_eq!(sequence, 0);
-        let first = append_event(&mut *tx, id, "step.started", "prepare", None, sequence)
-            .await?
-            .ok_or("first insert lost")?;
+        let first = append_event(&mut *tx, id, "step.started", "prepare", None, sequence).await?;
         set_status(&mut *tx, id, "running").await?;
-        assert!(
-            append_event(&mut *tx, id, "other", "raced", None, sequence)
-                .await?
-                .is_none()
-        );
+        {
+            let mut conflict = tx.begin().await?;
+            let error = append_event(&mut *conflict, id, "other", "raced", None, sequence)
+                .await
+                .expect_err("duplicate sequence");
+            assert_eq!(
+                error.failure(),
+                Some(litellm_db::DbFailure::UniqueViolation)
+            );
+            conflict.rollback().await?;
+        }
         let second_sequence = next_event(&mut *tx, id).await?;
         assert_eq!(second_sequence, 1);
         let second = append_event(
@@ -308,18 +312,21 @@ mod tests {
             Some(&payload),
             second_sequence,
         )
-        .await?
-        .ok_or("second insert lost")?;
+        .await?;
         assert_eq!(events(&mut *tx, id, 1).await?, [first]);
         assert_eq!(next_message(&mut *tx, id).await?, 0);
-        let message = append_message(&mut *tx, id, "user", "hello", Some("session"), 0)
-            .await?
-            .ok_or("message missing")?;
-        assert!(
-            append_message(&mut *tx, id, "user", "raced", None, 0)
-                .await?
-                .is_none()
-        );
+        let message = append_message(&mut *tx, id, "user", "hello", Some("session"), 0).await?;
+        {
+            let mut conflict = tx.begin().await?;
+            let error = append_message(&mut *conflict, id, "user", "raced", None, 0)
+                .await
+                .expect_err("duplicate sequence");
+            assert_eq!(
+                error.failure(),
+                Some(litellm_db::DbFailure::UniqueViolation)
+            );
+            conflict.rollback().await?;
+        }
         assert_eq!(next_message(&mut *tx, id).await?, 1);
         assert_eq!(messages(&mut *tx, id, 10).await?, [message]);
         let detail = find(&mut *tx, id, true).await?.ok_or("run missing")?;
