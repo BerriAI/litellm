@@ -1,17 +1,21 @@
+import os
 import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
 import httpx
+import psycopg
 import pytest
 import yaml
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
+from psycopg import sql
 from pydantic import JsonValue
 
 CONCURRENT_CREATES: Final = 8
@@ -352,9 +356,7 @@ _STRICT_GROUP: Final = pytest.mark.xdist_group("strict_org_membership")
 
 
 @pytest.fixture(scope="module")
-def strict_membership_gateway(
-    session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory
-) -> Iterator[Gateway]:
+def strict_membership_gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
     """A second proxy with general_settings.strict_organization_membership on, sharing the worker's database."""
     directory: Final = tmp_path_factory.mktemp("strict-org-membership")
     with owned_proxy(
@@ -476,9 +478,7 @@ def test_strict_flag_off_leaves_team_admin_org_team_add_unchanged(gateway: Gatew
 
 
 @_STRICT_GROUP
-def test_strict_flag_leaves_a_standalone_team_add_working(
-    gateway: Gateway, strict_membership_gateway: Gateway
-) -> None:
+def test_strict_flag_leaves_a_standalone_team_add_working(gateway: Gateway, strict_membership_gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         standalone_team: Final = scenario.team()
         team_admin: Final = scenario.member(standalone_team, role="admin")
@@ -539,69 +539,108 @@ def test_strict_bulk_create_into_an_org_team_adds_the_org_membership(
         assert user_id in _org_member_ids(organization)
 
 
-@_STRICT_GROUP
-def test_strict_bulk_create_skips_the_team_when_the_org_add_fails(
-    gateway: Gateway, strict_membership_gateway: Gateway
-) -> None:
-    with gateway.scenario() as scenario:
-        standalone_team: Final = scenario.team()
-        user_id: Final = f"integration-{uuid.uuid4().hex}"
-        scenario.cleanups.callback(scenario.delete_user, user_id)
-        response: Final = strict_membership_gateway.request(
-            "POST",
-            "/management/v1/users/bulk",
-            {
-                "users": [
-                    {
-                        "user_id": user_id,
-                        "user_role": "internal_user",
-                        "auto_create_key": False,
-                        "teams": [standalone_team],
-                        "organizations": [f"org-does-not-exist-{uuid.uuid4().hex}"],
-                    }
-                ]
-            },
+@contextmanager
+def _refusing_organization_memberships_for(user_id: str) -> Iterator[None]:
+    name: Final = sql.Identifier(f"integration_refuse_org_membership_{uuid.uuid4().hex}")
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as connection:
+        _ = connection.execute(
+            sql.SQL(
+                "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN RAISE EXCEPTION 'integration refused this organization membership'; END $$"
+            ).format(name)
         )
-        assert response.status_code == 200, response.text
-        result: Final = object_value(response.json()["data"][0])
-        error: Final = string_value(result.get("error") or "")
-        assert "Failed to add user to organizations" in error, result
-        assert f"Skipped teams because the organization add failed: {standalone_team}" in error, result
-        assert result["teams"] == [], result
-        assert user_id not in _team_membership_user_ids(standalone_team)
+        _ = connection.execute(
+            sql.SQL(
+                'CREATE TRIGGER {} BEFORE INSERT ON "LiteLLM_OrganizationMembership" FOR EACH ROW '
+                "WHEN (NEW.user_id = {}) EXECUTE FUNCTION {}()"
+            ).format(name, sql.Literal(user_id), name)
+        )
+        try:
+            yield
+        finally:
+            _ = connection.execute(sql.SQL('DROP TRIGGER {} ON "LiteLLM_OrganizationMembership"').format(name))
+            _ = connection.execute(sql.SQL("DROP FUNCTION {}()").format(name))
+
+
+def _bulk_row(user_id: str, team_id: str, *organization_ids: str) -> dict[str, JsonValue]:
+    return {
+        "user_id": user_id,
+        "user_role": "internal_user",
+        "auto_create_key": True,
+        "team_id": team_id,
+        "organizations": list(organization_ids),
+    }
+
+
+def _bulk_create(gateway: Gateway, *rows: dict[str, JsonValue]) -> list[dict[str, JsonValue]]:
+    response: Final = gateway.request("POST", "/management/v1/users/bulk", {"users": list(rows)})
+    assert response.status_code == 200, response.text
+    return [object_value(result) for result in response.json()["data"]]
+
+
+def _key_teams(user_id: str) -> list[JsonValue]:
+    rows: Final = read_rows('SELECT team_id FROM "LiteLLM_VerificationToken" WHERE user_id = %s', (user_id,))
+    return [row["team_id"] for row in rows]
+
+
+def _user_exists(user_id: str) -> bool:
+    return read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,)) != []
 
 
 @_STRICT_GROUP
-def test_strict_bulk_create_key_drops_the_team_when_the_org_add_fails(
+def test_strict_bulk_create_refuses_only_the_row_that_names_an_unknown_organization(
     gateway: Gateway, strict_membership_gateway: Gateway
 ) -> None:
     with gateway.scenario() as scenario:
-        standalone_team: Final = scenario.team()
-        user_id: Final = f"integration-{uuid.uuid4().hex}"
-        scenario.cleanups.callback(scenario.delete_user, user_id)
-        response: Final = strict_membership_gateway.request(
-            "POST",
-            "/management/v1/users/bulk",
-            {
-                "users": [
-                    {
-                        "user_id": user_id,
-                        "user_role": "internal_user",
-                        "auto_create_key": True,
-                        "team_id": standalone_team,
-                        "organizations": [f"org-does-not-exist-{uuid.uuid4().hex}"],
-                    }
-                ]
-            },
+        team_org: Final = scenario.organization()
+        other_org: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=team_org)
+        refused_user: Final = f"integration-{uuid.uuid4().hex}"
+        created_user: Final = f"integration-{uuid.uuid4().hex}"
+        unknown_org: Final = f"org-does-not-exist-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [refused_user, created_user]})
+        refused, created = _bulk_create(
+            strict_membership_gateway,
+            _bulk_row(refused_user, team, unknown_org),
+            _bulk_row(created_user, team, other_org),
         )
-        assert response.status_code == 200, response.text
-        result: Final = object_value(response.json()["data"][0])
-        assert user_id not in _team_membership_user_ids(standalone_team)
-        key_rows: Final = read_rows(
-            'SELECT team_id FROM "LiteLLM_VerificationToken" WHERE token = %s',
-            (sha256(string_value(result["key"]).encode()).hexdigest(),),
-        )
-        assert key_rows == [{"team_id": None}]
+        assert (refused["success"], refused.get("key"), refused.get("error")) == (
+            False,
+            None,
+            f"Organization id={unknown_org} does not exist",
+        ), refused
+        assert not _user_exists(refused_user)
+        assert _key_teams(refused_user) == []
+        assert refused_user not in _team_membership_user_ids(team) | _org_member_ids(team_org)
+        assert (created["success"], created["teams"], created.get("error")) == (True, [team], None), created
+        assert _key_teams(created_user) == [team]
+        assert created_user in _team_membership_user_ids(team) & _org_member_ids(team_org) & _org_member_ids(other_org)
+
+
+@_STRICT_GROUP
+def test_strict_bulk_create_saves_no_user_whose_organization_membership_the_database_refuses(
+    gateway: Gateway, strict_membership_gateway: Gateway
+) -> None:
+    with gateway.scenario() as scenario:
+        organization: Final = scenario.organization()
+        team: Final = scenario.team(organization_id=organization)
+        refused_user: Final = f"integration-{uuid.uuid4().hex}"
+        created_user: Final = f"integration-{uuid.uuid4().hex}"
+        scenario.cleanups.callback(gateway.request, "POST", "/user/delete", {"user_ids": [refused_user, created_user]})
+        with _refusing_organization_memberships_for(refused_user):
+            refused, created = _bulk_create(
+                strict_membership_gateway, _bulk_row(refused_user, team), _bulk_row(created_user, team)
+            )
+        assert (refused["success"], refused.get("key")) == (False, None), refused
+        assert refused.get("error"), refused
+        assert not _user_exists(refused_user)
+        assert _key_teams(refused_user) == []
+        assert (created["success"], created["teams"], created.get("error")) == (True, [team], None), created
+        assert created_user in _team_membership_user_ids(team) & _org_member_ids(organization)
+        (resent,) = _bulk_create(strict_membership_gateway, _bulk_row(refused_user, team))
+        assert (resent["success"], resent["teams"], resent.get("error")) == (True, [team], None), resent
+        assert _key_teams(refused_user) == [team]
+        assert refused_user in _team_membership_user_ids(team) & _org_member_ids(organization)
 
 
 @_STRICT_GROUP
@@ -612,9 +651,7 @@ def test_strict_concurrent_adds_of_one_user_to_teams_of_one_org_all_succeed(
     with gateway.scenario() as scenario:
         organization: Final = scenario.organization()
         teams: Final = [scenario.team(organization_id=organization) for _ in range(6)]
-        newcomer: Final = (
-            scenario.user(user_role="internal_user") if user_exists else f"integration-{uuid.uuid4().hex}"
-        )
+        newcomer: Final = scenario.user(user_role="internal_user") if user_exists else f"integration-{uuid.uuid4().hex}"
         if not user_exists:
             scenario.cleanups.callback(scenario.delete_user, newcomer)
 
@@ -825,7 +862,10 @@ def test_strict_add_of_a_new_user_id_with_an_email_stores_the_same_user_row_as_w
             response: Final = proxy.request(
                 "POST",
                 "/team/member_add",
-                {"team_id": team, "member": {"role": "user", "user_id": user_id, "user_email": f"{user_id}@example.com"}},
+                {
+                    "team_id": team,
+                    "member": {"role": "user", "user_id": user_id, "user_email": f"{user_id}@example.com"},
+                },
             )
             assert response.status_code == 200, response.text
             return read_rows('SELECT user_email FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
