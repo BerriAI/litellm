@@ -1,7 +1,7 @@
 <h1 align="center">LiteLLM</h1>
 <p align="center">开源 AI Gateway 与统一 Python SDK，使用 OpenAI / Anthropic 兼容格式接入 100+ 大模型提供商。</p>
 <p align="center">
-  <a href="./README.md">English</a> | <b>简体中文</b> | <a href="./README_ja.md">日本語</a>
+  <a href="../README.md">English</a> | <b>简体中文</b> | <a href="./README_ja.md">日本語</a>
 </p>
 <h4 align="center">
   <a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">AI Gateway 文档</a> |
@@ -152,7 +152,7 @@ print(response.choices[0].message.content)
 
 ## 更多文档与社区
 
-- [完整英文 README](./README.md)
+- [完整英文 README](../README.md)
 - [Docker 快速部署指南](https://docs.litellm.ai/docs/proxy/docker_quick_start)
 - [Kubernetes / Helm 生产部署](https://docs.litellm.ai/docs/proxy/deploy/helm)
 - [Rust 快速路径与性能基准](https://docs.litellm.ai/docs/benchmarks)

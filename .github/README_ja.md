@@ -1,7 +1,7 @@
 <h1 align="center">LiteLLM</h1>
 <p align="center">100以上のLLMプロバイダーを OpenAI / Anthropic 互換APIで統合するオープンソース AI Gateway と Python SDK。</p>
 <p align="center">
-  <a href="./README.md">English</a> | <a href="./README_zh.md">简体中文</a> | <b>日本語</b>
+  <a href="../README.md">English</a> | <a href="./README_zh.md">简体中文</a> | <b>日本語</b>
 </p>
 <h4 align="center">
   <a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">AI Gateway ドキュメント</a> |
@@ -139,7 +139,7 @@ print(response.choices[0].message.content)
 
 ## 主要ドキュメント・リンク
 
-- [完全版 README（英語）](./README.md)
+- [完全版 README（英語）](../README.md)
 - [Docker クイックスタート](https://docs.litellm.ai/docs/proxy/docker_quick_start)
 - [Kubernetes / Helm デプロイガイド](https://docs.litellm.ai/docs/proxy/deploy/helm)
 - [Rust 高速パスとベンチマーク](https://docs.litellm.ai/docs/benchmarks)
