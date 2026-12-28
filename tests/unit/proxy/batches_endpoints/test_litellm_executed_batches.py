@@ -1199,6 +1199,8 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
             {"metadata": {"order": "row-1", "_litellm_itpm_reserved": -1000000, "_litellm_itpm_counter": "other"}},
             {"order": "row-1"},
         ),
+        ({"metadata": {"order": "row-1", "model_info": {"base_model": "other-model"}}}, {"order": "row-1"}),
+        ({"metadata": {"order": "row-1", "original_model_group": "other-group"}}, {"order": "row-1"}),
     ],
     ids=[
         "row-sets-metadata",
@@ -1206,6 +1208,8 @@ async def run_responses_row_through_a_router(body: Mapping[str, object], success
         "row-metadata-names-another-key",
         "row-metadata-as-json-string",
         "row-metadata-sets-internal-rate-limit-keys",
+        "row-metadata-sets-its-own-pricing-model",
+        "row-metadata-sets-router-bookkeeping",
     ],
 )
 async def test_responses_rows_send_the_provider_only_the_rows_own_metadata(
@@ -1333,6 +1337,40 @@ def responses_row(content: str, **body_extra: object) -> dict[str, object]:
         "url": "/v1/responses",
         "body": {"model": "row-model", "input": content, **body_extra},
     }
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "row", "router_method"),
+    [
+        ("/v1/chat/completions", chat_row("row-1", "hi"), "acompletion"),
+        ("/v1/responses", responses_row("hi"), "aresponses"),
+    ],
+    ids=["chat-row", "responses-row"],
+)
+@pytest.mark.parametrize(
+    ("key_metadata", "kept"), [({}, False), ({"allow_client_pricing_override": True}, True)], ids=["default", "allowed"]
+)
+async def test_rows_price_by_the_deployment_unless_the_key_allows_client_pricing(
+    endpoint: str,
+    row: Mapping[str, object],
+    router_method: str,
+    key_metadata: Mapping[str, object],
+    kept: bool,
+) -> None:
+    pricing_model: Final = {"base_model": "other-model"}
+    body: Final = row["body"]
+    assert isinstance(body, dict)
+    priced_row: Final = {**row, "body": {**body, **pricing_model, "litellm_metadata": {"model_info": pricing_model}}}
+    harness: Final = make_runner(
+        content=jsonl(priced_row), user=UserAPIKeyAuth(api_key="sk-batch-key", metadata=dict(key_metadata))
+    )
+    await harness.create_and_finish(endpoint)
+
+    call: Final = getattr(harness.router, router_method).await_args
+    assert ("base_model" in call.kwargs) is kept
+    assert ("model_info" in (as_str_mapping(call.kwargs.get("litellm_metadata")) or {})) is (
+        kept and endpoint == "/v1/chat/completions"
+    )
 
 
 async def test_responses_row_cannot_claim_another_keys_semantic_cache_scope() -> None:

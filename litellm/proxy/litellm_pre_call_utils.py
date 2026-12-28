@@ -1078,6 +1078,14 @@ def client_pricing_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> fro
     )
 
 
+def client_pricing_metadata_fields_stripped_for(user_api_key_dict: UserAPIKeyAuth) -> frozenset[str]:
+    return (
+        frozenset()
+        if _key_or_team_allows_client_pricing_override(user_api_key_dict)
+        else _CLIENT_PRICING_METADATA_FIELDS
+    )
+
+
 def _opts_out_of_message_redaction(fields: Mapping[str, object]) -> bool:
     return "turn_off_message_logging" in fields and _is_false_like(fields["turn_off_message_logging"])
 

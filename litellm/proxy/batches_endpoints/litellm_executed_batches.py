@@ -37,7 +37,10 @@ from litellm.proxy._types import ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import is_request_body_safe
 from litellm.proxy.common_utils.ai_tool_identity import is_system_tag
 from litellm.proxy.litellm_pre_call_utils import (
+    ROUTER_RESERVED_METADATA_FIELDS,
     LiteLLMProxyRequestSetup,
+    client_pricing_fields_stripped_for,
+    client_pricing_metadata_fields_stripped_for,
     metadata_variable_name_for_route,
     normalized_metadata_object,
 )
@@ -145,6 +148,20 @@ def _row_metadata_object(slot: str, value: object) -> Mapping[str, object]:
 
 def _without_internal_keys(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in fields.items() if not key.startswith(INTERNAL_KWARG_PREFIX)}
+
+
+def _without_fields(fields: Mapping[str, object], dropped: frozenset[str]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in dropped}
+
+
+def _without_client_pricing(body: Mapping[str, object], user: UserAPIKeyAuth) -> Mapping[str, object]:
+    claimed: Final = as_str_mapping(body.get("litellm_metadata"))
+    stripped_claim: Final = (
+        {}
+        if claimed is None
+        else {"litellm_metadata": _without_fields(claimed, client_pricing_metadata_fields_stripped_for(user))}
+    )
+    return {**_without_fields(body, client_pricing_fields_stripped_for(user)), **stripped_claim}
 
 
 def _caller_tags(fields: Mapping[str, object]) -> tuple[str, ...]:
@@ -720,11 +737,12 @@ class LiteLLMExecutedBatchRunner:
         return RowOutcome(custom_id=line.custom_id, status_code=200, body=body, succeeded=True)
 
     async def _dispatch(self, run: _BatchRun, line: BatchInputLine) -> Mapping[str, object]:
+        body: Final = _without_client_pricing(line.body, run.user_api_key_dict)
         params: Final = MappingProxyType(
             {
-                **_without_proxy_owned_metadata(line.body),
+                **_without_proxy_owned_metadata(body),
                 "model": run.model,
-                **self._proxy_metadata(run, line.body),
+                **self._proxy_metadata(run, body),
                 "disable_fallbacks": True,
             }
         )
@@ -734,7 +752,10 @@ class LiteLLMExecutedBatchRunner:
         if metadata_variable_name_for_route(run.endpoint) == "metadata":
             return {"metadata": self._row_metadata(run)}
         caller: Final = _row_metadata_object("litellm_metadata", body.get("litellm_metadata"))
-        own: Final = _without_internal_keys(_row_metadata_object("metadata", body.get("metadata")))
+        own: Final = _without_fields(
+            _without_internal_keys(_row_metadata_object("metadata", body.get("metadata"))),
+            ROUTER_RESERVED_METADATA_FIELDS | client_pricing_metadata_fields_stripped_for(run.user_api_key_dict),
+        )
         caller_fields: Final = _row_caller_fields(caller, own)
         row_tags: Final = _caller_tags(caller)
         routing_tags: Final = {ROUTING_REQUEST_TAGS_METADATA_KEY: list(row_tags)} if row_tags else {}
