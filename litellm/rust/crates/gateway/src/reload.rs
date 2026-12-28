@@ -389,7 +389,8 @@ impl Reading {
         differ
     }
 
-    /// Swaps `live` to the file with only `ui_settings` layered in, or to the file alone over
+    /// Swaps `live` to the file with only `ui_settings` layered in, and no saved
+    /// `coordination_redis` block since the Redis clients boot built are kept, or to the file alone over
     /// [`StoredConfig::UiSettingsUnread`] when they do not load, and stops reading, for a
     /// `store_model_in_db` boot found off once it could read the settings. Python decided the same
     /// at startup from its own read, so it serves no stored model and never reloads.
@@ -401,9 +402,13 @@ impl Reading {
         tracing::info!(
             "store_model_in_db is off, so the gateway serves the config file with only the UI settings and stops reading the stored config"
         );
-        let (config, stored) = match stored::ui_settings_only(
-            self.document.clone(),
+        let always_read = SettingsRows {
             ui_settings,
+            ..SettingsRows::default()
+        };
+        let (config, stored) = match stored::always_read_only(
+            self.document.clone(),
+            always_read,
             &*self.secrets,
         )
         .await
@@ -728,7 +733,7 @@ mod tests {
         current: Arc<Served>,
     ) -> Result<Served, Error> {
         let state = current.state.next(&config).await?;
-        let admit = Admit::new(&config, &state, stored);
+        let admit = Admit::new(&config, &state, stored, crate::Companion::Python);
         Ok(Served::new(state, Some(Arc::new(admit)), rust()))
     }
 
@@ -754,7 +759,12 @@ mod tests {
         let state = AppState::build(&loaded.config, &Environment::default())
             .await
             .unwrap();
-        let admit = Admit::new(&loaded.config, &state, loaded.stored);
+        let admit = Admit::new(
+            &loaded.config,
+            &state,
+            loaded.stored,
+            crate::Companion::Python,
+        );
         let live = Live::new(Served::new(state, Some(Arc::new(admit)), rust()));
         let reading = Reading {
             booted: booted_document(&document, served.as_ref()),
@@ -917,7 +927,7 @@ mod tests {
         );
     }
 
-    const FORWARD_HEADERS: &str = r#"{"forward_client_headers_to_llm_api": true}"#;
+    const FORWARD_HEADERS: &str = r#"{"forward_llm_provider_auth_headers": true}"#;
 
     #[rstest]
     #[tokio::test]
@@ -939,11 +949,28 @@ mod tests {
                 &[],
                 &[],
                 &[],
-                &["ui_settings.forward_client_headers_to_llm_api"]
+                &["ui_settings.forward_llm_provider_auth_headers"]
             )
         );
         assert_eq!(reloaded, Reloaded::Swapped);
         assert_eq!(refused_for(&live, "a").await, Some("settings"));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn forwarding_client_headers_turned_on_through_the_ui_stays_served() {
+        let (live, mut reading) = booted(&serving(&[("a", "key-1")])).await;
+        let now = Rows {
+            ui_settings: Ok(Some(r#"{"forward_client_headers_to_llm_api": true}"#)),
+            ..serving(&[("a", "key-1")])
+        };
+
+        let reloaded = reading.reload(&now, &live, &rebuild).await;
+
+        assert_eq!(
+            (reloaded, refused_for(&live, "a").await),
+            (Reloaded::Swapped, None)
+        );
     }
 
     #[rstest]
@@ -1317,7 +1344,7 @@ mod tests {
         )
         .unwrap();
         let resources = crate::Resources::build(&config).unwrap();
-        let (pools, database) = crate::db::connect(&config, &resources.secrets)
+        let (pools, database) = crate::db::connect(&config, &resources.secrets, None)
             .await
             .unwrap()
             .pools()

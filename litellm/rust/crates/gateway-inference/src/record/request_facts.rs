@@ -5,19 +5,21 @@ use std::{collections::BTreeMap, net::SocketAddr};
 
 use axum::{
     extract::{ConnectInfo, Request},
-    http::header::USER_AGENT,
+    http::{Extensions, HeaderMap, HeaderName, HeaderValue, header::USER_AGENT},
 };
 use litellm_gateway_auth_core::client_address::{Origin, peer_address};
 use litellm_python_compat::unicode::decode_latin1;
 
 const FORWARDED_FOR: &str = "x-forwarded-for";
 const CALL_ID: &str = "x-litellm-call-id";
+static CALL_ID_HEADER: HeaderName = HeaderName::from_static(CALL_ID);
 
-/// The `x-litellm-call-id` the client sent, before the gateway kept, replaced or added one, which
-/// the call id layer puts in the request's extensions. Python logs the headers as the client sent
-/// them, so the facts read this one in place of the header the request now carries.
+/// Every `x-litellm-call-id` value the client sent, in order, before the gateway kept, replaced or
+/// added one, which the call id layer puts in the request's extensions. Python logs and forwards
+/// the headers as the client sent them, so the facts read these in place of the header the
+/// request now carries.
 #[derive(Clone, Debug, Default)]
-pub struct SentCallId(pub Option<String>);
+pub struct SentCallId(pub Vec<HeaderValue>);
 
 /// The request facts Python's proxy stamps on a request's metadata in
 /// `add_litellm_data_to_request`, and the ones `get_standard_logging_object_payload` reads of
@@ -64,18 +66,27 @@ impl RequestFacts {
 
 /// The visible ASCII headers of `request` as its client sent them.
 fn sent_headers(request: &Request) -> Vec<(String, String)> {
-    let sent_call_id = request.extensions().get::<SentCallId>();
-    let headers = request
-        .headers()
-        .iter()
-        .filter(|(name, _)| sent_call_id.is_none() || name.as_str() != CALL_ID)
+    as_sent(request.headers(), request.extensions())
         .filter_map(|(name, value)| {
             Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned()))
-        });
-    let sent = sent_call_id
-        .and_then(|SentCallId(sent)| sent.clone())
-        .map(|value| (CALL_ID.to_owned(), value));
-    headers.chain(sent).collect()
+        })
+        .collect()
+}
+
+/// `headers` as the client sent them: the `x-litellm-call-id` the call id layer kept, replaced or
+/// added is swapped back for the ones the client sent, and dropped when it sent none.
+pub(crate) fn as_sent<'a>(
+    headers: &'a HeaderMap,
+    extensions: &'a Extensions,
+) -> impl Iterator<Item = (&'a HeaderName, &'a HeaderValue)> {
+    let sent = extensions.get::<SentCallId>();
+    headers
+        .iter()
+        .filter(move |(name, _)| sent.is_none() || *name != CALL_ID_HEADER)
+        .chain(
+            sent.into_iter()
+                .flat_map(|SentCallId(sent)| sent.iter().map(|value| (&CALL_ID_HEADER, value))),
+        )
 }
 
 /// `_get_request_ip_address`, which `add_litellm_data_to_request` stamps as the requester's
@@ -189,12 +200,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::sent_and_kept(Some("call-1"), Some("call-1"), Some("call-1"))]
-    #[case::added_by_the_gateway(None, Some("generated"), None)]
-    #[case::replaced_by_the_gateway(Some(""), Some("generated"), Some(""))]
-    #[case::read_without_the_layer(None, None, None)]
+    #[case::sent_and_kept(&["call-1"], Some("call-1"), Some("call-1"))]
+    #[case::added_by_the_gateway(&[], Some("generated"), None)]
+    #[case::replaced_by_the_gateway(&[""], Some("generated"), Some(""))]
+    #[case::repeated(&["first", "last"], Some("first"), Some("last"))]
+    #[case::read_without_the_layer(&[], None, None)]
     fn the_call_id_is_logged_as_the_client_sent_it(
-        #[case] sent: Option<&str>,
+        #[case] sent: &[&str],
         #[case] carried: Option<&str>,
         #[case] logged: Option<&str>,
     ) {
@@ -203,9 +215,9 @@ mod tests {
             request
                 .headers_mut()
                 .insert(CALL_ID, carried.parse().unwrap());
-            request
-                .extensions_mut()
-                .insert(SentCallId(sent.map(str::to_owned)));
+            request.extensions_mut().insert(SentCallId(
+                sent.iter().map(|value| value.parse().unwrap()).collect(),
+            ));
         }
         let custom = RequestFacts::of(&request, false)
             .requester_custom_headers

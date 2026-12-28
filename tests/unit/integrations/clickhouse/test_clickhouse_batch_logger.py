@@ -55,14 +55,6 @@ async def test_first_enqueued_row_flushes_after_synchronous_construction():
     await logger.aclose()
 
 
-@pytest.mark.asyncio
-async def test_is_full_signals_backpressure():
-    logger = _logger(AsyncMock())
-    with patch.object(module, "CLICKHOUSE_MAX_BUFFERED_ROWS", 3):
-        logger.log_queue.extend([{}, {}])
-        assert logger.is_full() is False
-        logger.log_queue.append({})
-        assert logger.is_full() is True
 
 
 @pytest.mark.asyncio

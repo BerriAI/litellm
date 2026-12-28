@@ -4,8 +4,10 @@
 //! `litellm-router-core` (pick, retries, fallbacks, cooldowns), runs the core route on each
 //! attempt, and tells the host's callback hooks what happened to the call (`hooks.rs`).
 
+mod base_model_billing;
 mod caching;
 mod checked;
+pub mod client_headers;
 mod error;
 mod group_usage;
 mod headers;
@@ -50,6 +52,7 @@ pub use headers::ExposedHeader;
 pub use hooks::{CallHooks, Charge, Ending, HookError, Refusal, ServedCall};
 pub use litellm_redis_store::RouterTiers;
 pub use litellm_standard_logging::CallType;
+pub use pricing::base_model;
 pub use rate_limited::{RateLimited, refused_before_body};
 pub use request::{JsonObject, MAX_BODY_BYTES, RequestId};
 pub use route_call_type::call_type;
@@ -79,6 +82,9 @@ pub struct Gateway<H> {
     /// `MAX_BASE64_LENGTH_FOR_LOGGING`, the longest base64 payload a call logs whole, 0 for no
     /// limit.
     max_base64_length_for_logging: usize,
+    /// `general_settings.forward_client_headers_to_llm_api is True`, which sends the client
+    /// headers [`client_headers::forwarded`] keeps on to the provider.
+    forward_client_headers_to_llm_api: bool,
 }
 
 impl<H: Host> Gateway<H> {
@@ -91,6 +97,30 @@ impl<H: Host> Gateway<H> {
             use_x_forwarded_for,
             ..self
         }
+    }
+
+    pub fn with_forward_client_headers_to_llm_api(self, forward: bool) -> Self {
+        Self {
+            forward_client_headers_to_llm_api: forward,
+            ..self
+        }
+    }
+
+    /// The client headers a call sends on to every provider it tries, read of the headers as the
+    /// client sent them.
+    fn forwarded_client_headers(
+        &self,
+        parts: &axum::http::request::Parts,
+    ) -> Option<serde_json::Map<String, serde_json::Value>> {
+        self.forward_client_headers_to_llm_api
+            .then(|| {
+                client_headers::forwarded(
+                    &record::as_sent(&parts.headers, &parts.extensions)
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                )
+            })
+            .flatten()
     }
 
     /// `configured` being the `MAX_BASE64_LENGTH_FOR_LOGGING` the environment sets, its default
@@ -111,6 +141,17 @@ impl<H: Host> Gateway<H> {
         Self {
             messages: self.messages.with_pricing(pricing.clone()),
             pricing,
+            ..self
+        }
+    }
+
+    /// Tells `exchanges` how long each HTTP exchange a route makes with a provider took.
+    pub fn with_exchange_observer(
+        self,
+        exchanges: Arc<dyn litellm_inference::outbound::ExchangeObserver>,
+    ) -> Self {
+        Self {
+            messages: self.messages.with_exchange_observer(exchanges),
             ..self
         }
     }
@@ -203,6 +244,7 @@ impl<H: Host> Gateway<H> {
             body_check: BodyCheck::new(&litellm_config::GeneralSettings::default()),
             use_x_forwarded_for: false,
             max_base64_length_for_logging: litellm_standard_logging::MAX_BASE64_LENGTH_FOR_LOGGING,
+            forward_client_headers_to_llm_api: false,
         })
     }
 }

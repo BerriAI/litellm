@@ -186,21 +186,6 @@ def reencrypt_value(value: object, key: str = "migrate") -> object:
     return encrypt_value_helper(decrypted)
 
 
-def reencrypt_selective_dict(data: dict[str, object], sensitive_keys: list[str]) -> dict[str, object]:
-    """Return a copy of ``data`` with only ``sensitive_keys`` re-encrypted.
-
-    Non-sensitive fields (e.g. ``base_url``, ``connection_id``) are left as-is.
-    Null/missing fields are skipped.
-    """
-    out: Final = dict(data)
-    for k in sensitive_keys:
-        v = out.get(k)
-        if v is None:
-            continue
-        out[k] = reencrypt_value(v, key=k)
-    return out
-
-
 def _assert_aes_gate_enabled() -> None:
     """Fail fast if the AES algorithm gate is not enabled.
 

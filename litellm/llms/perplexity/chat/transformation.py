@@ -17,6 +17,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
 )
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.llms.perplexity.responses.transformation import is_perplexity_agent_api_model
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -26,7 +27,12 @@ from litellm.types.llms.openai import (
     ChatCompletionTextObject,
 )
 from litellm.types.utils import ModelResponse, PromptTokensDetailsWrapper, Usage
-from litellm.utils import declared_value_factory, is_explicitly_disabled_factory
+from litellm.utils import (
+    ModelInfoLookupMiss,
+    declared_value_factory,
+    is_explicitly_disabled_factory,
+    lookup_catalog_model_info,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
@@ -48,12 +54,25 @@ _BASE_PARAMS: Final = (
 _TOOL_PARAMS: Final = ("tools", "tool_choice", "parallel_tool_calls")
 
 
-def _accepts_tools(model: str, provider: str | None) -> bool:
-    """Every Agent API (`mode: responses`) model takes function tools, so a row that leaves the flag unset
-    defaults to yes. An explicit `supports_function_calling: false` still wins, and Sonar chat rows stay off."""
+def _capability_model(model: str) -> str:
+    """The capability helpers strip one `perplexity/` before their lookup, which also eats the start of Perplexity's
+    own ids (`perplexity/glm-5.3`). When routing matched the row only under `perplexity/<model>`, hand the helpers
+    that id so their strip lands back on the one routing resolved."""
+    qualified: Final = f"perplexity/{model}"
+    routed: Final = lookup_catalog_model_info(model, "perplexity")
+    if isinstance(routed, ModelInfoLookupMiss):
+        return model
+    return qualified if routed.get("key") == qualified else model
+
+
+def _accepts_tools(model: str, provider: str | None, is_agent_api_model: bool) -> bool:
+    """Every Agent API model takes function tools, so a `mode: responses` row that leaves the flag unset, or an
+    Agent API id with no declared mode, defaults to yes. An explicit `supports_function_calling: false` still
+    wins, and Sonar chat rows stay off."""
     if litellm.supports_function_calling(model, provider):
         return True
-    return declared_value_factory(model, provider, "mode") == "responses" and not is_explicitly_disabled_factory(
+    mode: Final = declared_value_factory(model, provider, "mode")
+    return (mode == "responses" or (is_agent_api_model and mode is None)) and not is_explicitly_disabled_factory(
         model, provider, "supports_function_calling"
     )
 
@@ -122,11 +141,12 @@ class PerplexityChatConfig(OpenAIGPTConfig):
     def get_supported_openai_params(self, model: str) -> list[str]:
         """Ref: https://docs.perplexity.ai/api-reference/chat-completions"""
         provider: Final = self.custom_llm_provider
+        capability_model: Final = _capability_model(model)
         return [
             *_BASE_PARAMS,
-            *(("reasoning_effort",) if litellm.supports_reasoning(model, provider) else ()),
-            *(("web_search_options",) if litellm.supports_web_search(model, provider) else ()),
-            *(_TOOL_PARAMS if _accepts_tools(model, provider) else ()),
+            *(("reasoning_effort",) if litellm.supports_reasoning(capability_model, provider) else ()),
+            *(("web_search_options",) if litellm.supports_web_search(capability_model, provider) else ()),
+            *(_TOOL_PARAMS if _accepts_tools(capability_model, provider, is_perplexity_agent_api_model(model)) else ()),
         ]
 
     def transform_response(

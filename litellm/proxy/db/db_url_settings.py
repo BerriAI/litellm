@@ -231,7 +231,9 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
     bundle down to the server's root), and either one turns on
     ``sslaccept=strict`` (chain and hostname), matching libpq where a root
     cert makes ``require`` verify. Prisma params the operator pinned
-    themselves win; anything else is left untouched.
+    themselves win; anything else is left untouched. A ``verify-ca`` is also kept as
+    ``libpq_sslmode=verify-ca``, which Prisma discards and the Rust pool reads
+    to check the chain without the hostname, as libpq does.
     """
     parsed: Final = urllib.parse.urlsplit(url)
     pairs: Final = tuple(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True))
@@ -250,7 +252,8 @@ def translate_libpq_ssl_params(url: str, resolve_root_cert: RootCertResolver = p
         if key == "sslrootcert" and "sslcert" not in keys
     )
     strict: Final = () if "sslaccept" in keys else (("sslaccept", "strict"),)
-    query: Final = urllib.parse.urlencode(translated + root_cert + strict)
+    ca_only: Final = tuple(("libpq_sslmode", value) for key, value in pairs if (key, value) == ("sslmode", "verify-ca"))
+    query: Final = urllib.parse.urlencode(translated + root_cert + strict + ca_only)
     return urllib.parse.urlunsplit(parsed._replace(query=query))
 
 
@@ -325,7 +328,9 @@ def connection_params_from_url(url: str) -> Mapping[str, str | int | float]:
 # reader allowlist it may also carry ``options``: that is where the server-side
 # timeouts (statement, lock, idle-in-transaction) live, and a refresh that
 # dropped them would leave the replacement engine's sessions unbounded.
-TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"options"})
+TOKEN_REFRESH_PARAM_KEYS: Final[frozenset[str]] = (
+    CONNECTION_PARAM_KEYS | PRISMA_TLS_PARAM_KEYS | frozenset({"libpq_sslmode", "options"})
+)
 
 
 def token_refresh_params_from_url(url: str) -> Mapping[str, str | int | float]:

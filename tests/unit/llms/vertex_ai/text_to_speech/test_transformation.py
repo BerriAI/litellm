@@ -1,22 +1,24 @@
 import base64
 import io
+import json
 import math
 import struct
 import sys
 import wave
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Final
-import json
-from collections.abc import Iterator, Mapping
 from unittest.mock import MagicMock, Mock, patch
 
 import httpx
 import pytest
-import respx
 import responses
+import respx
 from pydantic import ValidationError
 
 import litellm
+from litellm.cost.entry import response_cost_calculator
+from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import OPENAI_TO_GEMINI_TTS_VOICES
 from litellm.llms.vertex_ai.text_to_speech.transformation import (
@@ -24,8 +26,6 @@ from litellm.llms.vertex_ai.text_to_speech.transformation import (
     VertexAITextToSpeechConfig,
     _fallback_gemini_tts_audio_duration,
 )
-from litellm.cost_calculator import response_cost_calculator
-from litellm.litellm_core_utils.audio_utils.utils import calculate_request_duration
 from litellm.types.utils import LlmProviders
 from litellm.utils import ProviderConfigManager
 
