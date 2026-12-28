@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from typing import Final
 
+import pytest
+
 import litellm
 
 SCRIPT: Final = """
@@ -37,6 +39,7 @@ def test_a_utf8_config_that_starts_with_a_byte_order_mark_loads_its_models_when_
     assert json.loads(result.stdout) == [{"model_name": "café-model"}, {"model_name": "included-model"}], result.stderr
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no /dev/stdin")
 def test_a_config_read_from_a_pipe_loads_its_models(tmp_path: Path) -> None:
     result: Final = subprocess.run(
         [sys.executable, "-I", "-c", SCRIPT, "/dev/stdin", str(Path(litellm.__file__).parents[1])],
