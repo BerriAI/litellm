@@ -87,10 +87,11 @@ def _configured_guardrails(
     request: Request,
 ) -> dict[str, object] | None:  # mutable-ok: pass_through_request takes its guardrails as a dict
     """The guardrails of the configured pass-through endpoint this request falls under, which the relay must still run."""
+    from litellm.proxy.auth.auth_utils import get_request_route
     from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
 
     configured: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
-        route=request.url.path, method=request.method
+        route=get_request_route(request), method=request.method
     )
     guardrails: Final = configured["passthrough_params"].get("guardrails") if configured else None
     if isinstance(guardrails, list):
