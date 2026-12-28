@@ -13,6 +13,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import calle
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # legacy relay returns an untyped response
 )
+from litellm.proxy.route_metadata import mark_provider_pass_through
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY
 from litellm.types.proxy.auth.special_headers import SpecialHeaders
 
@@ -126,3 +127,6 @@ async def cursor_cli_passthrough(
             response_owner=owner,
         )
     )
+
+
+mark_provider_pass_through(router)

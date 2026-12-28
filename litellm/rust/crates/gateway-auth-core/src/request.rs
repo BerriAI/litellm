@@ -42,6 +42,9 @@ pub struct Request<'a> {
     /// `RouteChecks.is_auth_enforced_pass_through_route(route, method)`, read from the host's
     /// registered pass-through endpoints.
     pub auth_enforced_pass_through: bool,
+    /// `RouteChecks.open_pass_through_routes(route, request)`: every route the deny lists are matched
+    /// against, empty unless the request runs an open pass-through handler.
+    pub open_pass_through_routes: ForwardedRoutes<'a>,
     pub forwarded_routes: ForwardedRoutes<'a>,
     pub is_info_route: bool,
     /// A configured pass-through endpoint on this route has `auth: false`.
@@ -85,6 +88,7 @@ impl<'a> Request<'a> {
             team_header: self.team_header,
             runs_inference_checks: self.runs_inference_checks,
             auth_enforced_pass_through: self.auth_enforced_pass_through,
+            open_pass_through_routes: self.open_pass_through_routes,
             forwarded_routes: self.forwarded_routes,
             now: self.now,
         }

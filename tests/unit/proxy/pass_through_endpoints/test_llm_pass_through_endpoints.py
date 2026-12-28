@@ -354,7 +354,7 @@ class TestVertexAIPassThroughHandler:
                     endpoint=endpoint,
                     request=mock_request,
                     fastapi_response=mock_response,
-                    user_api_key_dict={"api_key": "test-key"},
+                    user_api_key_dict=UserAPIKeyAuth(),
                 )
             except Exception as e:
                 print(f"Error: {e}")
@@ -448,7 +448,7 @@ class TestVertexAIPassThroughHandler:
                     endpoint=endpoint,
                     request=mock_request,
                     fastapi_response=mock_response,
-                    user_api_key_dict={"api_key": "test-key"},
+                    user_api_key_dict=UserAPIKeyAuth(),
                 )
             except Exception as e:
                 print(f"Error: {e}")
@@ -9339,7 +9339,7 @@ async def test_bedrock_count_tokens_error_forwards_provider_headers():
                 endpoint="v1/messages/count_tokens",
                 request=MagicMock(),
                 fastapi_response=MagicMock(),
-                user_api_key_dict=MagicMock(),
+                user_api_key_dict=UserAPIKeyAuth(),
                 request_body={"model": "anthropic.claude-haiku-4-5-20251001-v1:0"},
             )
 
@@ -9428,7 +9428,7 @@ async def _bedrock_native_count(
         endpoint=f"model/{_BEDROCK_COUNT_ALIAS}/count-tokens",
         request=request,
         fastapi_response=fastapi_response,
-        user_api_key_dict=caller or MagicMock(),
+        user_api_key_dict=caller or UserAPIKeyAuth(),
         request_body=dict(request_body),
     )
 
@@ -9947,7 +9947,7 @@ async def test_bedrock_native_count_tokens_for_a_bare_region_prefix_answers_bedr
             endpoint=f"model/{model}/count-tokens",
             request=request,
             fastapi_response=Response(),
-            user_api_key_dict=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(),
             request_body={"model": model, "messages": [{"role": "user", "content": "hi"}]},
         )
 
@@ -9977,7 +9977,7 @@ async def test_bedrock_native_count_tokens_without_a_model_logs_the_400_it_answe
             endpoint=f"model/{_BEDROCK_COUNT_ALIAS}/count-tokens",
             request=request,
             fastapi_response=Response(),
-            user_api_key_dict=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(),
             request_body={"messages": [{"role": "user", "content": "hi"}]},
         )
 
@@ -10011,7 +10011,7 @@ async def test_bedrock_native_count_tokens_without_a_model_answers_the_call_id_i
             endpoint=f"model/{_BEDROCK_COUNT_ALIAS}/count-tokens",
             request=request,
             fastapi_response=Response(),
-            user_api_key_dict=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(),
             request_body={"messages": [{"role": "user", "content": "hi"}]},
         )
 
@@ -10045,7 +10045,7 @@ async def test_bedrock_native_count_tokens_with_a_region_only_model_answers_the_
             endpoint="model/us/count-tokens",
             request=request,
             fastapi_response=Response(),
-            user_api_key_dict=MagicMock(),
+            user_api_key_dict=UserAPIKeyAuth(),
             request_body={"model": "us"},
         )
 

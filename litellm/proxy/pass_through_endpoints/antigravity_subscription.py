@@ -10,6 +10,7 @@ from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import calle
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     pass_through_request,  # pyright: ignore[reportUnknownVariableType]  # Legacy optional query and guardrail parameters are not used here.
 )
+from litellm.proxy.route_metadata import mark_provider_pass_through
 
 CODE_ASSIST_PREFIX: Final = "/antigravity/code-assist"
 _FORWARDED_HEADERS: Final = frozenset(("accept", "authorization", "content-type", "user-agent", "x-goog-api-client"))
@@ -88,3 +89,6 @@ async def code_assist_operation(operation: str, request: Request, auth: Annotate
     if operation in (".", ".."):
         raise HTTPException(404, "Unknown Code Assist operation.")
     return await _relay(request, auth, f"/v1internal/operations/{quote(operation, safe='')}")
+
+
+mark_provider_pass_through(router)

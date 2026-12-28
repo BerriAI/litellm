@@ -76,6 +76,7 @@ class AuthRequest:
     forwarded_routes: tuple[str, ...]
     is_info_route: bool
     now: float
+    open_pass_through_routes: tuple[str, ...] = ()
     pass_through_open: bool = False
     from_custom_auth: bool = False
     end_user_id: str | None = None
@@ -96,9 +97,13 @@ def request(
     headers: Mapping[str, str] | None = None,
     model: str | None = None,
     end_user_id: str | None = None,
+    open_pass_through_routes: tuple[str, ...] = (),
     pass_through_open: bool = False,
     from_custom_auth: bool = False,
 ) -> AuthRequest:
+    auth_enforced_pass_through: Final = RouteChecks.is_auth_enforced_pass_through_route(
+        route=route, method=method.upper() if isinstance(method, str) else None
+    )
     return AuthRequest(
         route=route,
         method=method,
@@ -108,12 +113,11 @@ def request(
         team_header=team_header(headers),
         is_llm_api_route=RouteChecks.is_llm_api_route(route=route),
         runs_inference_checks=RouteChecks.runs_inference_checks(route=route),
-        auth_enforced_pass_through=RouteChecks.is_auth_enforced_pass_through_route(
-            route=route, method=method.upper() if isinstance(method, str) else None
-        ),
+        auth_enforced_pass_through=auth_enforced_pass_through,
         forwarded_routes=RouteChecks.forwarded_pass_through_routes(route),
         is_info_route=RouteChecks.is_info_route(route=route),
         now=time.time(),
+        open_pass_through_routes=() if auth_enforced_pass_through else open_pass_through_routes,
         pass_through_open=pass_through_open,
         from_custom_auth=from_custom_auth,
     )

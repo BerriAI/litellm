@@ -62,6 +62,8 @@ pub(crate) struct RequestFacts {
     #[pyo3(attribute)]
     auth_enforced_pass_through: bool,
     #[pyo3(attribute)]
+    open_pass_through_routes: Vec<String>,
+    #[pyo3(attribute)]
     forwarded_routes: Vec<String>,
     #[pyo3(attribute)]
     is_info_route: bool,
@@ -85,6 +87,7 @@ impl RequestFacts {
             is_llm_api_route: self.is_llm_api_route,
             runs_inference_checks: self.runs_inference_checks,
             auth_enforced_pass_through: self.auth_enforced_pass_through,
+            open_pass_through_routes: ForwardedRoutes(&self.open_pass_through_routes),
             forwarded_routes: ForwardedRoutes(&self.forwarded_routes),
             is_info_route: self.is_info_route,
             pass_through_open: self.pass_through_open,

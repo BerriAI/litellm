@@ -1,8 +1,9 @@
 import posixpath
 import re
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from itertools import accumulate, chain
-from typing import Final, cast
+from types import MappingProxyType
+from typing import Final, Protocol, cast
 
 import httpx
 from fastapi import HTTPException, Request, status
@@ -23,6 +24,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+from litellm.proxy.common_utils.http_parsing_utils import safe_get_request_headers
 from litellm.rust_bridge._rust import (
     auth_allowed_routes_grant,
     auth_first_denied_route,
@@ -148,6 +150,7 @@ _GEMINI_V1_ACTION_TEMPLATES: Final = frozenset(
 
 
 _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES: Final = ("/watsonx", "/langfuse", "/fal_ai")
+_REWRITTEN_ON_FORWARD: Final = re.compile(r"[%?#:]|//|/\.")
 _MAX_PASS_THROUGH_PATH_DECODE_ROUNDS: Final = 8
 
 
@@ -163,8 +166,30 @@ def _url_path(path: str) -> str:
         return path
 
 
+def _path_after_origin(subpath: str) -> str:
+    """``subpath`` as a handler reads it: parsed as a URL, so a leading scheme or host is dropped."""
+    try:
+        return httpx.URL(subpath.removeprefix("/")).path
+    except httpx.InvalidURL:
+        return subpath
+
+
 def is_proxy_credential_pass_through_route(route: str) -> bool:
     return any(route == prefix or route.startswith(prefix + "/") for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES)
+
+
+class _MetadataHolder(Protocol):
+    @property
+    def metadata(self) -> Mapping[str, object] | None: ...
+
+
+class _KeyMetadataHolder(_MetadataHolder, Protocol):
+    @property
+    def team_metadata(self) -> Mapping[str, object] | None: ...
+
+
+def _key_and_team_metadata(valid_token: _KeyMetadataHolder) -> tuple[Mapping[str, object] | None, ...]:
+    return (valid_token.metadata, valid_token.team_metadata)
 
 
 def _allowed_passthrough_routes(metadata: Mapping[str, object] | None) -> object:
@@ -193,6 +218,10 @@ class RouteChecks:
         Check if management route is disabled and raise exception
         """
         RouteChecks.check_route_enabled(route)
+        if valid_token.user_role != LitellmUserRoles.PROXY_ADMIN:
+            RouteChecks.refuse_denied_pass_through(
+                route=route, request=request, metadata_sources=_key_and_team_metadata(valid_token)
+            )
         # Check if Virtual Key is allowed to call the route - Applies to all Roles
         RouteChecks.is_virtual_key_allowed_to_call_route(route=route, valid_token=valid_token, request=request)
         return True
@@ -914,16 +943,16 @@ class RouteChecks:
         return tuple(
             dict.fromkeys(
                 chain.from_iterable(
-                    RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    RouteChecks._provider_forwarded_routes(forwarded)
                     for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
                 )
             )
         )
 
     @staticmethod
-    def _proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
+    def _provider_forwarded_routes(route: str) -> tuple[str, ...]:
         """
-        ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
+        ``route`` as a built-in provider pass-through forwards it, percent-decoded then resolved, plus every
         further decoding of it, since the upstream may decode an escape the forwarder left in place.
         """
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
@@ -931,15 +960,20 @@ class RouteChecks:
         )
 
         prefix: Final = next(
-            (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
+            (prefix for prefix in LiteLLMRoutes.mapped_pass_through_routes.value if route.startswith(prefix + "/")),
+            None,
         )
-        if prefix is None:
+        if prefix is None or _REWRITTEN_ON_FORWARD.search(route, len(prefix)) is None:
             return (route,)
+        subpath: Final = route[len(prefix) :]
         decodings: Final = tuple(
-            accumulate(
-                range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
-                lambda subpath, _: _url_path(subpath),
-                initial=_url_path(route[len(prefix) :]),
+            chain.from_iterable(
+                accumulate(
+                    range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
+                    lambda path, _: _url_path(path),
+                    initial=_url_path(read),
+                )
+                for read in dict.fromkeys((subpath, _path_after_origin(subpath)))
             )
         )
         resolved: Final = tuple(
@@ -956,10 +990,47 @@ class RouteChecks:
         First ``denied_passthrough_routes`` entry across ``metadata_sources`` that matches ``route``.
         Unlike the allowlist (key list, else team list), every source's deny list applies.
         """
+        return RouteChecks._first_denied_route(
+            metadata_sources, lambda: RouteChecks.forwarded_pass_through_routes(route)
+        )
+
+    @staticmethod
+    def _first_denied_route(
+        metadata_sources: Iterable[Mapping[str, object] | None], routes: Callable[[], Sequence[str]]
+    ) -> str | None:
         denied_sources: Final = [(metadata or {}).get("denied_passthrough_routes") for metadata in metadata_sources]
         if not any(denied_sources):
             return None
-        return auth_first_denied_route(list(RouteChecks.forwarded_pass_through_routes(route)), denied_sources)
+        matched: Final = list(routes())
+        return auth_first_denied_route(matched, denied_sources) if matched else None
+
+    @staticmethod
+    def open_pass_through_routes(route: str, request: Request | None) -> tuple[str, ...]:
+        """
+        Every route a deny entry is matched against when ``request`` runs a pass-through handler, else none.
+        A built-in handler adds the other paths it serves the same upstream resource under.
+        """
+        from .auth_utils import (  # noqa: PLC0415  # auth_utils imports this module
+            request_dispatched_to_builtin_pass_through,
+            request_dispatched_to_pass_through_endpoint,
+        )
+
+        if not request_dispatched_to_builtin_pass_through(request):
+            dispatched: Final = request_dispatched_to_pass_through_endpoint(request)
+            return RouteChecks.forwarded_pass_through_routes(route) if dispatched else ()
+
+        return RouteChecks._with_equivalent_routes(
+            RouteChecks.forwarded_pass_through_routes(route), safe_get_request_headers(request)
+        )
+
+    @staticmethod
+    def _with_equivalent_routes(routes: Sequence[str], headers: Mapping[str, str]) -> tuple[str, ...]:
+        from litellm.proxy.pass_through_endpoints.equivalent_routes import (  # noqa: PLC0415  # imports the endpoints, which import this module
+            equivalent_routes,
+        )
+
+        equivalents: Final = chain.from_iterable(equivalent_routes(route, headers) for route in routes)
+        return tuple(dict.fromkeys((*routes, *equivalents)))
 
     @staticmethod
     def passthrough_route_denied_exception(route: str, denied_route: str) -> HTTPException:
@@ -979,6 +1050,32 @@ class RouteChecks:
         )
         if denied_route is not None:
             raise RouteChecks.passthrough_route_denied_exception(route=route, denied_route=denied_route)
+
+    @staticmethod
+    def refuse_denied_pass_through(
+        route: str, request: Request | None, metadata_sources: Iterable[Mapping[str, object] | None]
+    ) -> None:
+        denied_route: Final = RouteChecks._first_denied_route(
+            metadata_sources, lambda: RouteChecks.open_pass_through_routes(route, request)
+        )
+        if denied_route is not None:
+            raise RouteChecks.passthrough_route_denied_exception(route=route, denied_route=denied_route)
+
+    @staticmethod
+    def refuse_denied_upstream_route(upstream_route: str, route: str, valid_token: UserAPIKeyAuth) -> None:
+        """``refuse_denied_pass_through`` for a path the handler only knows once it has picked a deployment."""
+        if valid_token.user_role == LitellmUserRoles.PROXY_ADMIN:
+            return
+        denied_route: Final = RouteChecks._first_denied_route(
+            _key_and_team_metadata(valid_token),
+            lambda: RouteChecks._with_equivalent_routes((upstream_route,), MappingProxyType({})),
+        )
+        if denied_route is not None:
+            raise RouteChecks.passthrough_route_denied_exception(route=route, denied_route=denied_route)
+
+    @staticmethod
+    def refuse_pass_through_denied_by_team(route: str, request: Request | None, team: _MetadataHolder) -> None:
+        RouteChecks.refuse_denied_pass_through(route=route, request=request, metadata_sources=(team.metadata,))
 
     @staticmethod
     def jwt_team_routes_grant_pass_through(route: str, team_allowed_routes: Collection[str]) -> bool:

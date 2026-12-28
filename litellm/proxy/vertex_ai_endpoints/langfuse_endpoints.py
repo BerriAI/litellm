@@ -34,6 +34,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (
     create_pass_through_route,
 )
+from litellm.proxy.route_metadata import mark_provider_pass_through
 
 router: Final = APIRouter()
 default_vertex_config: Final = None
@@ -261,3 +262,6 @@ async def langfuse_proxy_route(
     )
 
     return received_value
+
+
+mark_provider_pass_through(router)

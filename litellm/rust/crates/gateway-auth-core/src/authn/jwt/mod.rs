@@ -61,6 +61,9 @@ pub struct JwtRequest<'a> {
     pub runs_inference_checks: bool,
     /// `RouteChecks.is_auth_enforced_pass_through_route(route, method)`
     pub auth_enforced_pass_through: bool,
+    /// `RouteChecks.open_pass_through_routes(route, request)`: every route the deny lists are matched
+    /// against, empty unless the request runs an open pass-through handler.
+    pub open_pass_through_routes: ForwardedRoutes<'a>,
     pub forwarded_routes: ForwardedRoutes<'a>,
     pub now: Timestamp,
 }

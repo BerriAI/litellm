@@ -1,9 +1,11 @@
 import copy
 import asyncio
+import base64
 import contextvars
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
@@ -21,7 +23,10 @@ import jwt
 import meteorjson
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi.routing import APIRoute
+from fastapi.testclient import TestClient
 from starlette.routing import Route
+from starlette.websockets import WebSocketDisconnect
 
 from litellm.redis.stores.connection import connect
 from litellm.redis.stores.spend_counters import SpendCounterStore
@@ -36,7 +41,7 @@ from tests.unit.proxy.rust_auth_stores import (
     install_rust_auth_stores,
 )
 from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
-from fastapi import HTTPException, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from starlette.datastructures import UploadFile
 
 import litellm
@@ -2057,10 +2062,17 @@ async def test_jwt_customer_budget_rate_limits_reach_enforcement(
     ],
 )
 async def test_customer_headers_follow_authenticated_policy(
-    monkeypatch: pytest.MonkeyPatch, rust_auth_stores: RustAuthStores,
-    jwt_proxy: Callable[[LiteLLM_JWTAuth], None], path: str, with_headers: bool, credential: str,
-    global_required: list[str], team_required: list[str] | None, key_required: list[str] | None,
-    partial_headers: list[tuple[bytes, bytes]], missing: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    jwt_proxy: Callable[[LiteLLM_JWTAuth], None],
+    path: str,
+    with_headers: bool,
+    credential: str,
+    global_required: list[str],
+    team_required: list[str] | None,
+    key_required: list[str] | None,
+    partial_headers: list[tuple[bytes, bytes]],
+    missing: str | None,
 ) -> None:
     from litellm.proxy._types import hash_token
 
@@ -2069,18 +2081,24 @@ async def test_customer_headers_follow_authenticated_policy(
     key: Final = "sk-required-customer-headers"
     key_hash: Final = hash_token(key)
     rust_auth_stores.key.rows[key_hash] = {
-        "token": key_hash, "team_id": "header-team", "metadata": {"required_customer_headers": key_required},
+        "token": key_hash,
+        "team_id": "header-team",
+        "metadata": {"required_customer_headers": key_required},
     }
     rust_auth_stores.team.rows["header-team"] = {
-        "team_id": "header-team", "metadata": {"required_customer_headers": team_required},
+        "team_id": "header-team",
+        "metadata": {"required_customer_headers": team_required},
     }
     rust_auth_stores.jwt_key_mapping.mappings.append(JwtMapping("sub", "header-client", key_hash))
     monkeypatch.delenv("JWT_ISSUER", raising=False)
     monkeypatch.delenv("JWT_AUDIENCE", raising=False)
     for name, value in {
-        "prisma_client": prisma_with_empty_config(), "premium_user": True,
-        "user_api_key_cache": UserApiKeyCache(), "master_key": "header-policy-master",
-        "user_custom_auth": None, "llm_router": None,
+        "prisma_client": prisma_with_empty_config(),
+        "premium_user": True,
+        "user_api_key_cache": UserApiKeyCache(),
+        "master_key": "header-policy-master",
+        "user_custom_auth": None,
+        "llm_router": None,
         "general_settings": {
             "enable_jwt_auth": credential.startswith("jwt"),
             "enable_oauth2_auth": credential == "introspection",
@@ -2092,21 +2110,33 @@ async def test_customer_headers_follow_authenticated_policy(
         },
     }.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
-    jwt_proxy(LiteLLM_JWTAuth(
-        virtual_key_claim_field="sub", team_id_jwt_field="cid", admin_jwt_scope="proxy-admin",
-        admin_allowed_routes=["llm_api_routes", "info_routes"],
-    ))
+    jwt_proxy(
+        LiteLLM_JWTAuth(
+            virtual_key_claim_field="sub",
+            team_id_jwt_field="cid",
+            admin_jwt_scope="proxy-admin",
+            admin_allowed_routes=["llm_api_routes", "info_routes"],
+        )
+    )
     bearer: Final = {
-        "key": key, "jwt-key": _signed_jwt({"sub": "header-client"}),
+        "key": key,
+        "jwt-key": _signed_jwt({"sub": "header-client"}),
         "jwt-team": _signed_jwt({"cid": "header-team"}),
         "jwt-admin": _signed_jwt({"scope": "proxy-admin"}),
-        "introspection": "opaque-token", "proxy": "opaque-token",
+        "introspection": "opaque-token",
+        "proxy": "opaque-token",
     }[credential]
     headers: Final = [(b"x-tenant-id", b"tenant"), (b"x-user-id", b"member")] if with_headers else partial_headers
-    request: Final = Request({
-        "type": "http", "method": "POST", "path": path, "query_string": b"", "client": ("127.0.0.1", 12345),
-        "headers": [(b"x-auth-team", b"header-team"), *headers],
-    })
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": path,
+            "query_string": b"",
+            "client": ("127.0.0.1", 12345),
+            "headers": [(b"x-auth-team", b"header-team"), *headers],
+        }
+    )
     request._body = b'{"model":"test-model","metadata":{"required_customer_headers":[]}}'
     monkeypatch.setenv("OAUTH_TOKEN_INFO_ENDPOINT", "https://identity.test/token-info")
     async with httpx.AsyncClient(
@@ -2116,7 +2146,8 @@ async def test_customer_headers_follow_authenticated_policy(
         if with_headers or missing is None:
             auth: Final = await user_api_key_auth(request=request, api_key=f"Bearer {bearer}")
             assert (auth.team_id, auth.customer_hierarchy) == (
-                None if credential == "jwt-admin" else "header-team", None,
+                None if credential == "jwt-admin" else "header-team",
+                None,
             )
             if credential == "introspection":
                 assert auth.api_key == hash_token(bearer)
@@ -11762,8 +11793,15 @@ async def test_managed_actor_cannot_access_provider_resource_routes(monkeypatch,
     ],
 )
 async def test_managed_agent_cannot_bypass_grants_with_server_default(
-    monkeypatch, rust_auth_stores: RustAuthStores, requested, route, settings, cli_model,
-    grant_default, body, allows_api_base,
+    monkeypatch,
+    rust_auth_stores: RustAuthStores,
+    requested,
+    route,
+    settings,
+    cli_model,
+    grant_default,
+    body,
+    allows_api_base,
 ):
     from litellm.proxy import proxy_server
     from litellm.proxy.auth.user_api_key_auth import _authorize_authenticated_request
@@ -11789,17 +11827,20 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
     database = prisma_with_empty_config()
     database.writer_db.litellm_agentstable.find_unique = AsyncMock(return_value=policy)
     rust_auth_stores.team.rows["agent-team"] = {"team_id": "agent-team", "models": ["test-model", "forbidden-model"]}
-    router: Final = litellm.Router(model_list=[
-        {
-            "model_name": f"private-{name}",
-            "model_info": {"team_id": "agent-team", "team_public_model_name": name},
-            "litellm_params": {
-                "model": "openai/test-model", "api_key": "unused",
-                "configurable_clientside_auth_params": ["api_base"] if allows_api_base else [],
-            },
-        }
-        for name in ("test-model", "forbidden-model")
-    ])
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": f"private-{name}",
+                "model_info": {"team_id": "agent-team", "team_public_model_name": name},
+                "litellm_params": {
+                    "model": "openai/test-model",
+                    "api_key": "unused",
+                    "configurable_clientside_auth_params": ["api_base"] if allows_api_base else [],
+                },
+            }
+            for name in ("test-model", "forbidden-model")
+        ]
+    )
     for name, value in {
         **_proxy_attrs_for_centralized_checks(),
         "prisma_client": database,
@@ -11825,10 +11866,7 @@ async def test_managed_agent_cannot_bypass_grants_with_server_default(
         new_callable=AsyncMock,
     ) as reserve:
         reserve.return_value = None
-        assert (
-            await _authorize_authenticated_request(auth, request, data, route, "persisted-key")
-            is None
-        )
+        assert await _authorize_authenticated_request(auth, request, data, route, "persisted-key") is None
     reserve.assert_awaited_once()
     assert reserve.call_args.kwargs["request_body"]["model"] == "forbidden-model"
 
@@ -12895,7 +12933,9 @@ async def test_cached_key_refused_before_the_body_keeps_its_status_when_team_cal
     "team_entry",
     (
         pytest.param({"team_id": "team-config", "success_callback": "langfuse"}, id="lone-callback-name"),
-        pytest.param({"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"),
+        pytest.param(
+            {"team_id": "team-config", "success_callback": ["langfuse"], "langfuse_hosst": "x"}, id="unknown-var"
+        ),
         pytest.param({"team_id": "team-config", "callback_vars": "x"}, id="callback-vars-not-an-object"),
         pytest.param({"success_callback": ["langfuse"]}, id="entry-without-team-id"),
     ),
@@ -13068,7 +13108,9 @@ async def test_preflight_logging_drops_unsafe_or_unparsable_bodies(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/configured-passthrough/infer"])
+@pytest.mark.parametrize(
+    "route", ["/v1/chat/completions", "/v1/responses", "/v1/messages", "/configured-passthrough/infer"]
+)
 @pytest.mark.parametrize("with_required_header", [False, True])
 async def test_a_request_missing_a_required_customer_header_registers_no_customer(
     monkeypatch: pytest.MonkeyPatch, route: str, with_required_header: bool
@@ -13098,7 +13140,10 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
             "method": "POST",
             "path": route,
             "query_string": b"",
-            "headers": [(b"x-tenant-id", b"new-customer"), *([(b"x-user-id", b"member")] if with_required_header else [])],
+            "headers": [
+                (b"x-tenant-id", b"new-customer"),
+                *([(b"x-user-id", b"member")] if with_required_header else []),
+            ],
         }
     )
     if route == "/configured-passthrough/infer":
@@ -13108,7 +13153,10 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     auth: Final = UserAPIKeyAuth(token="sk-test-master", user_role=LitellmUserRoles.PROXY_ADMIN)
 
     if with_required_header:
-        assert await _authorize_authenticated_request(auth, request, {"model": "test-model"}, route, "sk-test-master") is None
+        assert (
+            await _authorize_authenticated_request(auth, request, {"model": "test-model"}, route, "sk-test-master")
+            is None
+        )
         assert tuple(database.litellm_customerorganizationtable.rows) == ("new-customer",)
         return
     with pytest.raises(ProxyException) as rejected:
@@ -13116,6 +13164,7 @@ async def test_a_request_missing_a_required_customer_header_registers_no_custome
     assert rejected.value.code == "403"
     assert "Missing required customer header X-User-ID" in rejected.value.message
     assert tuple(database.litellm_customerorganizationtable.rows) == ()
+
 
 async def _oauth2_proxy_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -13402,3 +13451,564 @@ async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabl
         )
         is None
     )
+
+
+_BUILTIN_PASS_THROUGH_PREFIXES: Final = (
+    *LiteLLMRoutes.mapped_pass_through_routes.value,
+    "/eu_jev",
+    "/antigravity/code-assist/v1internal",
+)
+_CREDENTIAL_HEADERS: Final = {
+    "x-litellm-api-key": "caller",
+    "authorization": f"Basic {base64.b64encode(b'public:caller').decode()}",
+}
+
+
+@pytest.fixture(scope="module")
+def builtin_pass_through_app() -> FastAPI:
+    from litellm.proxy.pass_through_endpoints import (
+        antigravity_subscription,
+        codex_passthrough_endpoints,
+        cursor_cli_passthrough_endpoints,
+        llm_passthrough_endpoints,
+        openai_passthrough_endpoints,
+    )
+    from litellm.proxy.vertex_ai_endpoints import langfuse_endpoints
+
+    app: Final = FastAPI()
+    for module in (
+        antigravity_subscription,
+        codex_passthrough_endpoints,
+        cursor_cli_passthrough_endpoints,
+        openai_passthrough_endpoints,
+        llm_passthrough_endpoints,
+        langfuse_endpoints,
+    ):
+        app.include_router(module.router)
+    app.add_exception_handler(ProxyException, litellm.proxy.proxy_server.openai_exception_handler)
+    return app
+
+
+def _authenticate_as(monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth, **settings: object) -> None:
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return caller
+
+    attrs: Final = {
+        **_proxy_server_attrs_for_custom_auth(user_custom_auth=authenticate),
+        "prisma_client": None,
+        "general_settings": settings,
+    }
+    for name, value in attrs.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+
+
+def _denying(*denied: str, **fields: object) -> UserAPIKeyAuth:
+    return UserAPIKeyAuth(token="caller", metadata={"denied_passthrough_routes": list(denied)}, **fields)
+
+
+def _echoing_pass_through(prefix: str, mark: Callable[[Callable[..., object]], object]) -> TestClient:
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    app: Final = FastAPI()
+
+    async def handler(endpoint: str, _caller: UserAPIKeyAuth = Depends(user_api_key_auth)) -> str:
+        return endpoint
+
+    mark(handler)
+    app.add_api_route(f"{prefix}/{{endpoint:path}}", handler, methods=["POST"])
+    app.add_exception_handler(ProxyException, litellm.proxy.proxy_server.openai_exception_handler)
+    return TestClient(app)
+
+
+def _refusal(entry: str) -> str:
+    return f"Matched `{entry}` in `denied_passthrough_routes`"
+
+
+@pytest.mark.parametrize("prefix", _BUILTIN_PASS_THROUGH_PREFIXES)
+def test_a_deny_entry_refuses_every_handler_of_a_builtin_pass_through(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, prefix: str
+) -> None:
+    _authenticate_as(monkeypatch, _denying(f"{prefix}*"))
+    client: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False)
+    under_prefix: Final = {
+        (route.path, method)
+        for route in builtin_pass_through_app.routes
+        if isinstance(route, APIRoute) and re.match(rf"{re.escape(prefix)}(?:$|[/:])", route.path)
+        for method in route.methods - {"HEAD"}
+    }
+
+    refused: Final = {
+        (path, method): client.request(method, re.sub(r"\{[^}]+\}", "x", path), json={}, headers=_CREDENTIAL_HEADERS)
+        for path, method in under_prefix
+    }
+
+    assert refused or prefix == "/deepgram"
+    assert {call: response.status_code for call, response in refused.items()} == dict.fromkeys(under_prefix, 403)
+    assert all(_refusal(f"{prefix}*") in response.text for response in refused.values())
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/anthropic/v1/x/%2e%2e/models/m1",
+        "/anthropic//v1/models",
+        "/anthropic/v1/%256dodels",
+        "/anthropic/v1/x%252f..%252fmodels",
+        "/anthropic/%2e%2e/%2e%2e/v1/models",
+        "/anthropic/v1/models%3Fx",
+        "/anthropic/v1/models%23x",
+        "/anthropic/x:/v1/models",
+        "/anthropic/x%3A/v1/models",
+        "/anthropic/http://h/v1/models",
+        "/anthropic/http:%2F%2Fh/v1/models",
+        "/anthropic///h/v1/models",
+    ],
+)
+@pytest.mark.asyncio
+async def test_no_spelling_of_a_builtin_pass_through_path_avoids_the_deny_list(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, path: str
+) -> None:
+    _authenticate_as(monkeypatch, _denying("/anthropic/v1/models"))
+    transport: Final = httpx.ASGITransport(app=builtin_pass_through_app, raise_app_exceptions=False)
+
+    async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response: Final = await client.get(path, headers=_CREDENTIAL_HEADERS)
+
+    assert (response.status_code, _refusal("/anthropic/v1/models") in response.text) == (403, True)
+
+
+@pytest.mark.parametrize("on", ["key", "team"])
+@pytest.mark.parametrize("path", ["/openai/v1/models", "/openai_passthrough/v1/responses", "/deepgram/v1/listen"])
+def test_a_deny_entry_closes_a_builtin_pass_through_websocket(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, path: str, on: str
+) -> None:
+    denied: Final = {"denied_passthrough_routes": [path]}
+    _authenticate_as(
+        monkeypatch,
+        UserAPIKeyAuth(token="caller", metadata=denied) if on == "key" else UserAPIKeyAuth(team_metadata=denied),
+    )
+
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        TestClient(builtin_pass_through_app).websocket_connect(path, headers={"authorization": "Bearer caller"}),
+    ):
+        pass
+
+    assert closed.value.code == 1008
+
+
+def test_a_deny_entry_closes_the_vertex_live_websocket(monkeypatch: pytest.MonkeyPatch) -> None:
+    _authenticate_as(monkeypatch, _denying("/vertex_ai"))
+
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        TestClient(litellm.proxy.proxy_server.app).websocket_connect(
+            "/vertex_ai/live", headers={"authorization": "Bearer caller"}
+        ),
+    ):
+        pass
+
+    assert closed.value.code == 1008
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(_denying("/anthropic", allowed_routes=["/anthropic/*"]), id="allowed_routes"),
+        pytest.param(_denying("/anthropic", allowed_routes=["llm_api_routes"]), id="route_group"),
+        pytest.param(_denying("/anthropic", user_role=LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY), id="admin_viewer"),
+        pytest.param(_denying("/"), id="root_entry"),
+        pytest.param(
+            UserAPIKeyAuth(
+                metadata={"allowed_passthrough_routes": ["/anthropic"]},
+                team_metadata={"denied_passthrough_routes": ["/anthropic"]},
+            ),
+            id="team_deny_beats_key_allow",
+        ),
+    ],
+)
+def test_nothing_the_caller_holds_overrides_a_deny_entry(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, caller: UserAPIKeyAuth
+) -> None:
+    _authenticate_as(monkeypatch, caller)
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        "/anthropic/v1/messages", json={}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert (response.status_code, "in `denied_passthrough_routes`" in response.text) == (403, True)
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [
+        pytest.param(_denying("/anthropic", user_role=LitellmUserRoles.PROXY_ADMIN), id="proxy_admin"),
+        pytest.param(_denying("/openai", "/anthropic/v1/files"), id="other_routes_denied"),
+        pytest.param(UserAPIKeyAuth(token="caller"), id="nothing_denied"),
+    ],
+)
+def test_an_undenied_builtin_pass_through_call_is_let_through(
+    monkeypatch: pytest.MonkeyPatch, caller: UserAPIKeyAuth
+) -> None:
+    from litellm.proxy.route_metadata import provider_pass_through
+
+    _authenticate_as(monkeypatch, caller)
+
+    response: Final = _echoing_pass_through("/anthropic", provider_pass_through).post(
+        "/anthropic/v1/messages", json={}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert (response.status_code, response.json()) == (200, "v1/messages")
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/chat/completions",
+        "/openai/v1/responses",
+        "/openai/deployments/gpt/chat/completions",
+        "/cursor/chat/completions",
+    ],
+)
+def test_a_deny_entry_never_refuses_a_native_route(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    _authenticate_as(monkeypatch, _denying("/", "/openai", "/cursor", "/v1"))
+
+    response: Final = TestClient(litellm.proxy.proxy_server.app, raise_server_exceptions=False).post(
+        path, json={"model": "gpt"}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert response.status_code not in (401, 403, 404), response.text
+    assert "denied_passthrough_routes" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("role", "refused"), [(LitellmUserRoles.INTERNAL_USER, True), (LitellmUserRoles.PROXY_ADMIN, False)]
+)
+@pytest.mark.asyncio
+async def test_a_team_deny_list_applies_to_a_caller_whose_token_carries_only_the_team_id(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, refused: bool
+) -> None:
+    from litellm.proxy.auth.auth_checks import common_checks
+    from litellm.proxy.route_metadata import provider_pass_through
+    from litellm.proxy.utils import ProxyLogging
+
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", None)
+    route: Final = "/anthropic/v1/messages"
+    check: Final = common_checks(
+        request_body={},
+        team_object=LiteLLM_TeamTable(team_id="t1", metadata={"denied_passthrough_routes": ["/anthropic"]}),
+        user_object=LiteLLM_UserTable(user_id="u1", user_role=role.value),
+        end_user_object=None,
+        global_proxy_spend=None,
+        general_settings={},
+        route=route,
+        llm_router=None,
+        proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+        valid_token=UserAPIKeyAuth(team_id="t1"),
+        request=Request(
+            {
+                "type": "http",
+                "method": "POST",
+                "path": route,
+                "headers": [],
+                "query_string": b"",
+                "endpoint": provider_pass_through(lambda: None),
+            }
+        ),
+        skip_budget_checks=True,
+    )
+
+    if not refused:
+        assert await check is True
+        return
+    with pytest.raises(HTTPException) as denied:
+        await check
+    assert (denied.value.status_code, _refusal("/anthropic") in denied.value.detail) == (403, True)
+
+
+_TARGET_HEADER: Final = {"x-amz-target": "Transcribe.StartTranscriptionJob"}
+_VERTEX_MODEL: Final = "publishers/google/models/gemini-x:generateContent"
+_VERTEX_SCOPE: Final = "projects/p/locations/us-central1"
+
+
+@pytest.mark.parametrize(
+    ("denied", "path", "headers"),
+    [
+        ("/openai/v1/files", "/openai/files", {}),
+        ("/openai/files", "/openai/v1/files", {}),
+        ("/openai/v1/files", "/openai/%66iles", {}),
+        ("/openai_passthrough/v1/assistants", "/openai_passthrough/assistants/a1", {}),
+        (f"/vertex_ai/v1/{_VERTEX_MODEL}", f"/vertex_ai/{_VERTEX_MODEL}", {}),
+        (f"/vertex_ai/{_VERTEX_MODEL}", f"/vertex_ai/v1/{_VERTEX_MODEL}", {}),
+        (f"/vertex_ai/v1/{_VERTEX_SCOPE}/{_VERTEX_MODEL}", f"/vertex_ai/{_VERTEX_SCOPE}/{_VERTEX_MODEL}", {}),
+        (f"/vertex_ai/{_VERTEX_MODEL}", f"/vertex_ai/v1/{_VERTEX_SCOPE}/{_VERTEX_MODEL}", {}),
+        ("/vertex_ai/v1beta1/cachedContents", "/vertex_ai/cachedContents", {}),
+        (
+            "/vertex_ai/discovery/v1/collections/c",
+            f"/vertex_ai/discovery/{_VERTEX_SCOPE}/collections/c",
+            {},
+        ),
+        ("/vertex_ai", f"/vertex-ai/v1/{_VERTEX_MODEL}", {}),
+        ("/vertex-ai", f"/vertex_ai/v1/{_VERTEX_MODEL}", {}),
+        ("/vertex-ai", "/vertex_ai/discovery/v1/collections/c", {}),
+        ("/transcribe/StartTranscriptionJob", "/transcribe", _TARGET_HEADER),
+        (
+            "/comprehendmedical/DetectPHI",
+            "/comprehendmedical",
+            {"x-amz-target": "ComprehendMedical_20181030.DetectPHI"},
+        ),
+    ],
+)
+def test_a_deny_entry_covers_every_path_that_reaches_the_same_upstream_resource(
+    monkeypatch: pytest.MonkeyPatch,
+    builtin_pass_through_app: FastAPI,
+    denied: str,
+    path: str,
+    headers: Mapping[str, str],
+) -> None:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _authenticate_as(monkeypatch, _denying(denied))
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        path, json={}, headers={**_CREDENTIAL_HEADERS, **headers}
+    )
+
+    assert (response.status_code, _refusal(denied) in response.text) == (403, True), response.text
+
+
+@pytest.mark.parametrize("base", ("https://gw.example/openai/v1", "https://gw.example/v1/"))
+def test_a_versioned_openai_deny_entry_applies_behind_a_versioned_base_url(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, base: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_BASE", base)
+    _authenticate_as(monkeypatch, _denying("/openai/v1/files"))
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        "/openai/files", json={}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert (response.status_code, _refusal("/openai/v1/files") in response.text) == (403, True), response.text
+
+
+@pytest.mark.parametrize(
+    ("denied", "path"),
+    [
+        ("/deepgram/v1/listen", "/deepgram/listen"),
+        ("/deepgram/speak", "/deepgram/v1/speak"),
+        ("/openai/v1/realtime", "/openai/realtime"),
+    ],
+)
+def test_a_deny_entry_closes_every_spelling_of_a_websocket_path(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, denied: str, path: str
+) -> None:
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _authenticate_as(monkeypatch, _denying(denied))
+
+    with (
+        pytest.raises(WebSocketDisconnect) as closed,
+        TestClient(builtin_pass_through_app).websocket_connect(path, headers={"authorization": "Bearer caller"}),
+    ):
+        pass
+
+    assert closed.value.code == 1008
+
+
+@pytest.mark.parametrize(
+    ("denied", "path"),
+    [
+        ("/openai/v1/files", "/openai/v1/fine_tuning"),
+        ("/openai_passthrough", "/openai/v1/files"),
+        ("/vertex_ai/v1/publishers/google", "/vertex_ai/v1/publishers/anthropic"),
+        (f"/vertex_ai/v1/{_VERTEX_SCOPE}", "/vertex_ai/v1/projects/other/locations/us-central1/x"),
+        ("/azure", "/azure_ai/v1/x"),
+    ],
+)
+def test_a_deny_entry_leaves_other_resources_and_separate_prefixes_open(
+    monkeypatch: pytest.MonkeyPatch, denied: str, path: str
+) -> None:
+    from litellm.proxy.route_metadata import provider_pass_through
+
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _authenticate_as(monkeypatch, _denying(denied))
+    prefix, _, endpoint = path.removeprefix("/").partition("/")
+
+    response: Final = _echoing_pass_through(f"/{prefix}", provider_pass_through).post(
+        path, json={}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert (response.status_code, response.json()) == (200, endpoint)
+
+
+def test_a_configured_endpoint_on_a_provider_prefix_is_matched_only_on_its_own_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+
+    monkeypatch.delenv("OPENAI_API_BASE", raising=False)
+    _authenticate_as(monkeypatch, _denying("/openai/v1/files"))
+    client: Final = _echoing_pass_through(
+        "/openai", lambda handler: setattr(handler, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, True)
+    )
+
+    statuses: Final = tuple(
+        client.post(path, json={}, headers=_CREDENTIAL_HEADERS).status_code
+        for path in ("/openai/files", "/openai/v1/files")
+    )
+
+    assert statuses == (200, 403)
+
+
+def test_an_azure_deny_entry_covers_the_path_left_once_the_model_group_is_stripped(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI
+) -> None:
+    denied: Final = "/azure/openai/deployments/group/chat"
+    _authenticate_as(monkeypatch, _denying(denied))
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "group",
+                    "litellm_params": {"model": "azure/group", "api_base": "https://a.test", "api_key": "stand-in"},
+                }
+            ]
+        ),
+    )
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        "/azure/group/openai/deployments/group/chat/completions", json={}, headers=_CREDENTIAL_HEADERS
+    )
+
+    assert (response.status_code, _refusal(denied) in response.text) == (403, True), response.text
+
+
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+@pytest.mark.parametrize(
+    "denied",
+    [
+        "/vertex_ai/v1/projects/configured/locations/us-central1",
+        "/vertex-ai/publishers/google/models/gemini-x*",
+    ],
+)
+def test_a_vertex_deny_entry_covers_the_deployment_the_handler_resolves(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI, denied: str, role: LitellmUserRoles
+) -> None:
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    async def forwarded(*args: object, **kwargs: object) -> str:
+        return "forwarded"
+
+    async def minted(*args: object, **kwargs: object) -> tuple[str, str]:
+        return "google-token", "configured"
+
+    _authenticate_as(monkeypatch, _denying(denied, user_role=role))
+    monkeypatch.setattr(llm_passthrough_endpoints, "create_pass_through_route", lambda **_: forwarded)
+    monkeypatch.setattr("litellm.llms.vertex_ai.vertex_llm_base.VertexBase._ensure_access_token_async", minted)
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "group",
+                    "litellm_params": {
+                        "model": "vertex_ai/gemini-x",
+                        "vertex_project": "configured",
+                        "vertex_location": "us-central1",
+                        "use_in_pass_through": True,
+                    },
+                }
+            ]
+        ),
+    )
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        "/vertex_ai/publishers/google/models/group:generateContent",
+        json={},
+        headers=_CREDENTIAL_HEADERS,
+    )
+
+    if role == LitellmUserRoles.PROXY_ADMIN:
+        assert (response.status_code, response.json()) == (200, "forwarded")
+        return
+    assert (response.status_code, _refusal(denied) in response.text) == (403, True), response.text
+    assert "configured" not in response.text.replace(denied, "")
+
+
+def test_a_bedrock_deny_entry_covers_a_token_count_that_names_the_model_in_its_body(
+    monkeypatch: pytest.MonkeyPatch, builtin_pass_through_app: FastAPI
+) -> None:
+    denied: Final = "/bedrock/model/anthropic.claude-x"
+    _authenticate_as(monkeypatch, _denying(denied))
+
+    response: Final = TestClient(builtin_pass_through_app, raise_server_exceptions=False).post(
+        "/bedrock/v1/messages/count_tokens",
+        json={"model": "bedrock/anthropic.claude-x", "messages": [{"role": "user", "content": "hi"}]},
+        headers=_CREDENTIAL_HEADERS,
+    )
+
+    assert (response.status_code, _refusal(denied) in response.text) == (403, True), response.text
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["route_listed", "route_not_listed"])
+@pytest.mark.parametrize(
+    ("claims", "member_of"),
+    [
+        pytest.param({"groups": ["denying"]}, [], id="groups_claim"),
+        pytest.param({"team": "denying"}, [], id="single_claim"),
+        pytest.param({}, ["denying"], id="db_team"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("role", "status_code"),
+    [(LitellmUserRoles.INTERNAL_USER, 403), (LitellmUserRoles.PROXY_ADMIN, 200)],
+)
+def test_a_denying_team_refuses_a_jwt_caller_unless_its_user_row_is_a_proxy_admin(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    jwt_proxy: Callable[[LiteLLM_JWTAuth], None],
+    claims: Mapping[str, object],
+    member_of: Sequence[str],
+    listed: bool,
+    role: LitellmUserRoles,
+    status_code: int,
+) -> None:
+    from litellm.proxy.route_metadata import provider_pass_through
+
+    rust_auth_stores.team.rows["denying"] = {
+        "team_id": "denying",
+        "models": [],
+        "metadata": {"denied_passthrough_routes": ["/anthropic"]},
+    }
+    rust_auth_stores.user.rows["u1"] = {"user_id": "u1", "user_role": role.value, "teams": list(member_of)}
+    monkeypatch.delenv("JWT_ISSUER", raising=False)
+    monkeypatch.delenv("JWT_AUDIENCE", raising=False)
+    for name, value in {
+        "prisma_client": prisma_with_empty_config(),
+        "premium_user": True,
+        "user_api_key_cache": UserApiKeyCache(),
+        "master_key": "stand-in-master",
+        "user_custom_auth": None,
+        "llm_router": None,
+        "general_settings": {"enable_jwt_auth": True, "disable_budget_reservation": True},
+    }.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    jwt_proxy(
+        LiteLLM_JWTAuth(
+            user_id_jwt_field="sub",
+            team_ids_jwt_field="groups",
+            team_id_jwt_field="team" if "team" in claims else None,
+            fallback_to_db_teams=not claims,
+            team_allowed_routes=["/anthropic/*"] if listed else ["openai_routes"],
+        )
+    )
+
+    response: Final = _echoing_pass_through("/anthropic", provider_pass_through).post(
+        "/anthropic/v1/messages",
+        json={},
+        headers={"authorization": f"Bearer {_signed_jwt({'sub': 'u1', **claims})}"},
+    )
+
+    assert response.status_code == status_code, response.text
+    assert (_refusal("/anthropic") in response.text) is (status_code == 403)

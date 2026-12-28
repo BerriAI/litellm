@@ -1495,6 +1495,9 @@ async def common_checks(
     if team_object is not None and team_object.blocked is True:
         raise Exception(f"Team={team_object.team_id} is blocked. Update via `/team/unblock` if you're an admin.")
 
+    if team_object is not None and not is_user_proxy_admin(user_obj=user_object):
+        RouteChecks.refuse_pass_through_denied_by_team(route=route, request=request, team=team_object)
+
     # 2. If team can call model (or key's access_group_ids grant it)
     if _model and team_object:
         with tracer.trace("litellm.proxy.auth.common_checks.can_team_access_model"):

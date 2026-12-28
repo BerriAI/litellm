@@ -56,6 +56,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 )
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import pass_through_request
 from litellm.proxy.response_api_endpoints.endpoints import responses_api
+from litellm.proxy.route_metadata import mark_provider_pass_through
 from litellm.responses.additional_tools import with_additional_tools_hoisted
 from litellm.responses.litellm_completion_transformation.reasoning_items import is_other_provider_reasoning_item
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -812,3 +813,6 @@ async def codex_passthrough_route(
     if endpoint == "models":
         return await _catalog(request, user_api_key_dict, access, caller, headers, cache)
     return await _responses(request, fastapi_response, user_api_key_dict, access, caller, headers, cache)
+
+
+mark_provider_pass_through(router)

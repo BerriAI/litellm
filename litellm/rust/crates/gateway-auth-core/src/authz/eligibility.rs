@@ -1,4 +1,10 @@
-use crate::routes::passthrough::{PassthroughAccess, PassthroughGrants, PassthroughRequest};
+use crate::{
+    TeamDenial,
+    routes::passthrough::{
+        DeniedPassthrough, ForwardedRoutes, PassthroughAccess, PassthroughGrants,
+        PassthroughRequest,
+    },
+};
 
 /// The one place identity's team selection reads the route: whether a team may use it, and what
 /// the pass-through grants of a candidate team allow.
@@ -8,6 +14,8 @@ pub(crate) struct TeamEligibility<'a> {
     /// pass-through route, which the team's own grants gate instead.
     pub(crate) route_allowed: bool,
     pub(crate) passthrough: PassthroughRequest<'a>,
+    /// `RouteChecks.open_pass_through_routes(route, request)`
+    pub(crate) open_pass_through_routes: ForwardedRoutes<'a>,
 }
 
 /// What one of the token's teams contributes to `find_team_with_model_access`.
@@ -46,6 +54,23 @@ impl TeamEligibility<'_> {
             }
             (false, ..) => Verdict::NoAccess,
         }
+    }
+
+    /// Why a team's deny list refuses this open pass-through route. `RouteChecks` refuses the request
+    /// once a team that denies it is selected, unless the user is a proxy admin.
+    pub(crate) fn open_pass_through_denial(
+        &self,
+        grants: &PassthroughGrants,
+    ) -> Option<TeamDenial> {
+        if self.open_pass_through_routes.0.is_empty() {
+            return None;
+        }
+        DeniedPassthrough(grants.denied.as_slice())
+            .first_match(self.open_pass_through_routes)
+            .map(|denied_route| TeamDenial::PassthroughRouteDenied {
+                route: self.route().to_owned(),
+                denied_route: Some(denied_route.to_owned()),
+            })
     }
 
     /// A team the user belongs to that `_resolve_db_team_fallback` may fall back on whatever the

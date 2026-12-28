@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 
 use litellm_config::ClaimPath;
 
@@ -101,28 +101,87 @@ pub struct HeaderTeam {
     pub provisional: bool,
 }
 
+/// What team selection found: the team to act for, or, when every team it could read denies the open
+/// pass-through route and none was picked, the refusal owed to anyone but a proxy admin.
+pub(crate) struct Selection<T> {
+    pub(crate) team: Option<T>,
+    pub(crate) denial: Option<TeamDenial>,
+}
+
+impl<T> Selection<T> {
+    fn picked(team: T) -> Self {
+        Self {
+            team: Some(team),
+            denial: None,
+        }
+    }
+}
+
+/// The candidate teams that load, in order, with the ones whose deny list refuses an open
+/// pass-through route moved to the end, so a team that does not deny is preferred.
+struct Candidates<'a, H: AuthHost, I> {
+    host: &'a H,
+    team_ids: I,
+    upsert: bool,
+    eligibility: &'a TeamEligibility<'a>,
+    denying: VecDeque<HostTeam<H>>,
+    denial: Option<TeamDenial>,
+    undenied: bool,
+}
+
+impl<'a, H: AuthHost, I: Iterator<Item = &'a String>> Candidates<'a, H, I> {
+    fn new(host: &'a H, team_ids: I, upsert: bool, eligibility: &'a TeamEligibility<'a>) -> Self {
+        Self {
+            host,
+            team_ids,
+            upsert,
+            eligibility,
+            denying: VecDeque::new(),
+            denial: None,
+            undenied: false,
+        }
+    }
+
+    async fn next(&mut self) -> Result<Option<HostTeam<H>>, Error> {
+        for team_id in self.team_ids.by_ref() {
+            let Some(team) = self.host.team(team_id, self.upsert).await?.into_team() else {
+                continue;
+            };
+            let Some(denial) = self.eligibility.open_pass_through_denial(&team.passthrough) else {
+                self.undenied = true;
+                return Ok(Some(team));
+            };
+            self.denial.get_or_insert(denial);
+            self.denying.push_back(team);
+        }
+        Ok(self.denying.pop_front())
+    }
+
+    fn none_picked<T>(self) -> Selection<T> {
+        Selection {
+            team: None,
+            denial: self.denial.filter(|_| !self.undenied),
+        }
+    }
+}
+
 /// What one of the token's teams contributes to `find_team_with_model_access`.
 enum Verdict<R> {
-    /// The proxy has no such team, or could not hand it back.
-    Unresolved,
     /// Loaded, but it neither qualifies nor explains a denial.
     NoAccess,
     /// The route and pass-through grants allow it, the model does not.
     Fallback(Team<R>),
-    RouteDenied,
+    RouteDenied(String),
     PassthroughDenied(Option<String>),
     Selected(Team<R>),
 }
 
 async fn check_team<H: AuthHost>(
     host: &H,
-    team_id: &str,
+    team: HostTeam<H>,
     model: Option<&str>,
     eligibility: &TeamEligibility<'_>,
 ) -> Result<Verdict<TeamRow<H>>, Error> {
-    let Some(team) = host.team(team_id, false).await?.into_team() else {
-        return Ok(Verdict::Unresolved);
-    };
     if team.models.is_none() {
         return Ok(Verdict::NoAccess);
     }
@@ -136,7 +195,7 @@ async fn check_team<H: AuthHost>(
     Ok(match eligibility.verdict(&team.passthrough, has_model) {
         Eligibility::Selected => Verdict::Selected(team),
         Eligibility::Fallback => Verdict::Fallback(team),
-        Eligibility::RouteDenied => Verdict::RouteDenied,
+        Eligibility::RouteDenied => Verdict::RouteDenied(team.team_id),
         Eligibility::PassthroughDenied(denied_route) => Verdict::PassthroughDenied(denied_route),
         Eligibility::NoAccess => Verdict::NoAccess,
     })
@@ -152,32 +211,32 @@ pub(crate) async fn select_team<H: AuthHost>(
     model: Model<'_>,
     eligibility: &TeamEligibility<'_>,
     settings: TeamSettings,
-) -> Result<Option<HostTeam<H>>, Error> {
+) -> Result<Selection<HostTeam<H>>, Error> {
+    let mut candidates = Candidates::new(host, team_ids.iter(), false, eligibility);
     let route = eligibility.route();
     if team_ids.is_empty() {
         if settings.enforce_team_based_model_access && !settings.fallback_to_db_teams {
             return Err(TeamDenial::NoTeamsInToken.into());
         }
-        return Ok(None);
+        return Ok(candidates.none_picked());
     }
     let model = model.read()?.filter(|text| !text.is_empty());
     let mut any_resolved = false;
     let mut fallback = None;
     let mut route_denied = None;
     let mut passthrough_denied = None;
-    for team_id in team_ids {
-        let verdict = check_team(host, team_id, model, eligibility).await?;
-        any_resolved |= !matches!(verdict, Verdict::Unresolved);
-        match verdict {
-            Verdict::Selected(team) => return Ok(Some(team)),
+    while let Some(team) = candidates.next().await? {
+        any_resolved = true;
+        match check_team(host, team, model, eligibility).await? {
+            Verdict::Selected(team) => return Ok(Selection::picked(team)),
             Verdict::Fallback(team) => fallback = fallback.or(Some(team)),
-            Verdict::RouteDenied => route_denied = Some(team_id),
+            Verdict::RouteDenied(team_id) => route_denied = Some(team_id),
             Verdict::PassthroughDenied(denied_route) => passthrough_denied = Some(denied_route),
-            Verdict::Unresolved | Verdict::NoAccess => {}
+            Verdict::NoAccess => {}
         }
     }
     if let Some(team) = fallback {
-        return Ok(Some(team));
+        return Ok(Selection::picked(team));
     }
     if let Some(denied_route) = passthrough_denied {
         return Err(TeamDenial::PassthroughRouteDenied {
@@ -189,7 +248,7 @@ pub(crate) async fn select_team<H: AuthHost>(
     match model {
         Some(model) if any_resolved || !settings.team_claim_fallback => Err(match route_denied {
             Some(team_id) => TeamDenial::RouteNotAllowed {
-                team_id: team_id.clone(),
+                team_id,
                 model: model.to_owned(),
                 route: route.to_owned(),
             },
@@ -205,7 +264,7 @@ pub(crate) async fn select_team<H: AuthHost>(
         {
             Err(TeamDenial::NoTeamsInToken.into())
         }
-        _ => Ok(None),
+        _ => Ok(candidates.none_picked()),
     }
 }
 
@@ -404,17 +463,15 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
     eligibility: &TeamEligibility<'_>,
     upsert: bool,
     settings: TeamSettings,
-) -> Result<Option<Joined<H::Rows>>, Error> {
+) -> Result<Selection<Joined<H::Rows>>, Error> {
     let model = match user_team_ids.is_empty() {
         true => None,
         false => model.read()?.filter(|text| !text.is_empty()),
     };
     let mut any_resolved = false;
     let mut fallback = None;
-    for team_id in user_team_ids {
-        let Some(team) = host.team(team_id, upsert).await?.into_team() else {
-            continue;
-        };
+    let mut candidates = Candidates::new(host, user_team_ids.iter(), upsert, eligibility);
+    while let Some(team) = candidates.next().await? {
         any_resolved = true;
         if fallback.is_none() && eligibility.member_fallback(&team.passthrough) {
             fallback = Some(team.clone());
@@ -427,13 +484,13 @@ pub(crate) async fn db_team_fallback<H: AuthHost>(
         if !eligibility.route_allowed() {
             continue;
         }
-        return join(host, user_id, team).await.map(Some);
+        return join(host, user_id, team).await.map(Selection::picked);
     }
     if let Some(team) = fallback {
-        return join(host, user_id, team).await.map(Some);
+        return join(host, user_id, team).await.map(Selection::picked);
     }
     if !settings.enforce_team_based_model_access {
-        return Ok(None);
+        return Ok(candidates.none_picked());
     }
     Err(match model {
         Some(model) if any_resolved => TeamDenial::NoMemberTeamHasModel {
@@ -451,6 +508,8 @@ pub(crate) struct ClaimedTeam<H: AuthHost> {
     /// Its row, when resolving it read one.
     pub(crate) team: Option<HostTeam<H>>,
     pub(crate) header_team: Option<HeaderTeam>,
+    /// The refusal owed to anyone but a proxy admin when no claimed team was picked.
+    pub(crate) denial: Option<TeamDenial>,
     /// The token names no team, so one of the user's DB teams is picked later.
     pub(crate) db_fallback: bool,
     /// The claimed team `team_claim_fallback` deferred because `team_id_upsert` could not read or
@@ -518,13 +577,13 @@ pub(crate) async fn claimed_team<H: AuthHost>(
         }
         None => (rbac_team_id, None, None),
     };
-    let (team_id, team) = match team_id {
+    let (team_id, team, denial) = match team_id {
         None => {
-            let found =
+            let Selection { team, denial } =
                 select_team(host, &team_ids, request.model, eligibility, team_settings).await?;
-            (found.as_ref().map(|team| team.team_id.clone()), found)
+            (team.as_ref().map(|team| team.team_id.clone()), team, denial)
         }
-        Some(team_id) => (Some(team_id), team),
+        Some(team_id) => (Some(team_id), team, None),
     };
     let team = match team_id.as_deref() {
         Some(id) if team.is_none() && request.auth_enforced_pass_through => {
@@ -541,6 +600,7 @@ pub(crate) async fn claimed_team<H: AuthHost>(
         team_id,
         team,
         header_team,
+        denial,
         db_fallback,
         unreadable_claim,
         scope,
@@ -625,6 +685,10 @@ mod tests {
         team.map(|team| team.team_id)
     }
 
+    fn selected_id<R>(selected: Selection<Team<R>>) -> Option<String> {
+        id(selected.team)
+    }
+
     fn specific_id<R>(found: SpecificTeam<Team<R>>) -> SpecificTeam<String> {
         match found {
             SpecificTeam::Found(team) => SpecificTeam::Found(team.team_id),
@@ -633,8 +697,8 @@ mod tests {
         }
     }
 
-    fn joined_id(joined: Option<Joined<Labels>>) -> Option<String> {
-        joined.map(|joined| joined.team.team_id)
+    fn joined_id(selected: Selection<Joined<Labels>>) -> Option<String> {
+        selected.team.map(|joined| joined.team.team_id)
     }
 
     /// `ROUTE` as an `auth: true` pass-through endpoint that forwards it unchanged.
@@ -649,6 +713,7 @@ mod tests {
                 forwarded_routes: ForwardedRoutes(forwarded),
                 jwt_team_allowed_routes: None,
             },
+            open_pass_through_routes: ForwardedRoutes::default(),
         }
     }
 
@@ -696,7 +761,7 @@ mod tests {
             settings,
         )
         .await
-        .map(id)
+        .map(selected_id)
     }
 
     #[rstest]
@@ -743,7 +808,7 @@ mod tests {
             TeamSettings::default(),
         )
         .await
-        .map(id);
+        .map(selected_id);
         assert_eq!(picked, expected);
         assert!(host.calls().is_empty());
     }
