@@ -42,10 +42,10 @@ model_list:
       model: anthropic/claude-sonnet-4-6
       api_key: os.environ/ANTHROPIC_API_KEY
 
-  # AWS Bedrock (IAM ロールまたは AWS 認証情報を利用)
+  # AWS Bedrock (東京リージョンの推論プロファイルと IAM ロール / AWS 認証情報を利用)
   - model_name: bedrock-claude
     litellm_params:
-      model: bedrock/anthropic.claude-sonnet-4-5-20250929-v1:0
+      model: bedrock/jp.anthropic.claude-sonnet-4-6
       aws_region_name: ap-northeast-1
 
   # Azure OpenAI
