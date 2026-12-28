@@ -733,9 +733,13 @@ async def get_per_user_analytics(
             WHERE {tagged}
             GROUP BY dts.api_key, dts.user_id
         ),
+        shared_keys AS (
+            SELECT DISTINCT api_key FROM tag_usage WHERE COALESCE(user_id, '') = ''
+        ),
         user_totals AS (
             SELECT
                 {_USER_ID} AS user_id,
+                COUNT(shared_keys.api_key) > 0 AS used_a_shared_key,
                 SUM(dts.successful_requests) AS successful_requests,
                 SUM(dts.failed_requests) AS failed_requests,
                 SUM(dts.total_requests) AS total_requests,
@@ -743,10 +747,9 @@ async def get_per_user_analytics(
                 SUM(dts.spend) AS spend
             FROM key_totals dts
             {_KEY_OWNER_JOIN}
-            LEFT JOIN (SELECT DISTINCT api_key FROM tag_usage) tagged ON tagged.api_key = dts.api_key
+            LEFT JOIN shared_keys ON shared_keys.api_key = dts.api_key
             WHERE {_USER_ID} IS NOT NULL
             GROUP BY 1
-            HAVING COUNT(tagged.api_key) > 0
         ),
         top_tag AS (
             SELECT DISTINCT ON (user_id) user_id, tag
@@ -771,6 +774,7 @@ async def get_per_user_analytics(
         FROM user_totals ut
         LEFT JOIN "LiteLLM_UserTable" u ON u.user_id = ut.user_id
         LEFT JOIN top_tag tt ON tt.user_id = ut.user_id
+        WHERE tt.user_id IS NOT NULL OR ut.used_a_shared_key
         """
 
         db_response: Final = _PER_USER_ROWS.validate_python(await _query_raw(prisma_client, sql_query, *params))

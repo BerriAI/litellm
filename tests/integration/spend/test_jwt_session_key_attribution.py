@@ -905,6 +905,41 @@ def test_users_sharing_one_key_are_listed_with_their_own_totals_and_never_with_e
 
 
 @pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
+def test_a_user_without_tags_is_not_listed_because_someone_else_tagged_requests_on_the_same_key(
+    keyless_proxy: CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        alice: Final = scenario.user(user_role="internal_user")
+        bob: Final = scenario.user(user_role="internal_user")
+        other_model: Final = scenario.model()
+        team: Final = scenario.team(
+            models=[model, other_model],
+            members_with_roles=[{"role": "user", "user_id": user} for user in (alice, bob)],
+        )
+        shared_key: Final = f"partner-{uuid.uuid4().hex}"
+        untagged: Final = proxy.client.send(
+            httpx.Request(
+                "POST",
+                proxy.client.base_url.join("/v1/chat/completions"),
+                json={"model": model, "messages": [{"role": "user", "content": "no user agent"}]},
+                headers={"Authorization": f"Bearer {keyless_proxy.token(team, bob, shared_key)}"},
+            )
+        )
+        assert untagged.status_code == 200, untagged.text
+        eventually(
+            lambda: proxy.rows('SELECT user_id FROM "LiteLLM_DailyUserSpend" WHERE user_id = %s', (bob,)),
+            lambda rows: len(rows) == 1,
+            seconds=70,
+        )
+
+        _send_tagged(proxy, other_model, (keyless_proxy.token(team, alice, shared_key),))
+
+        assert _requests_by_user(proxy, frozenset({alice, bob}), {}) == {alice: 1}
+
+
+@pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
 def test_a_very_long_user_id_does_not_drop_the_daily_rows_flushed_with_it(keyless_proxy: CustomAuthProxy) -> None:
     proxy: Final = keyless_proxy.gateway
     with proxy.scenario() as scenario:
