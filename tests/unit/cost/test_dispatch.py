@@ -3,6 +3,7 @@ import base64
 import datetime
 import io
 import json
+import logging
 import math
 import os
 import threading
@@ -38,6 +39,7 @@ from litellm.cost.realtime.calculator import (
     handle_realtime_stream_cost_calculation,
 )
 from litellm.cost.shared.token_details import parse_prompt_tokens_details
+from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.fallback_generalizations import (
     get_fallback_generalization_rules,
@@ -10041,11 +10043,12 @@ def test_ocr_cost_bills_azure_document_intelligence_add_on_pages_at_their_cost_m
     ids=["add-ons", "query-fields", "both"],
 )
 def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
-    pricing: OCRPricing, expected: float
+    pricing: OCRPricing, expected: float, caplog: pytest.LogCaptureFixture
 ):
     from litellm.cost.ocr.calculator import ocr_cost
 
     assert UNMAPPED_OCR_MODEL not in litellm.model_cost
+    caplog.set_level(logging.WARNING, logger=verbose_logger.name)
     cost, _ = ocr_cost(
         model=UNMAPPED_OCR_MODEL,
         custom_llm_provider="azure_ai",
@@ -10053,6 +10056,7 @@ def test_ocr_cost_bills_add_on_pages_for_unmapped_model_priced_only_for_add_ons(
         model_info=pricing,
     )
     assert cost == pytest.approx(expected)
+    assert any("no ocr_cost_per_page is configured" in record.getMessage() for record in caplog.records)
 
 
 def test_completion_cost_ocr_bills_add_on_pages_at_request_level_pricing():

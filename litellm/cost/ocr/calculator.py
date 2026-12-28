@@ -90,15 +90,17 @@ def ocr_cost(
             return 0.0, 0.0
         raise ValueError("OCR response pages_processed is None")
 
-    if ocr_cost_per_page is None and not has_billable_annotation_pages and not add_on_pages_cost:
+    if ocr_cost_per_page is None and not has_billable_annotation_pages:
         verbose_logger.warning(
             "OCR cost: model=%s custom_llm_provider=%s reported "
-            "pages_processed=%s but no ocr_cost_per_page is configured; returning 0.0 cost.",
+            "pages_processed=%s but no ocr_cost_per_page is configured; returning %s cost for add-on pages only.",
             model,
             custom_llm_provider,
             pages_processed,
+            add_on_pages_cost,
         )
-        return 0.0, 0.0
+        if not add_on_pages_cost:
+            return 0.0, 0.0
 
     ocr_pages_cost: Final = (ocr_cost_per_page or 0.0) * (pages_processed or 0)
     annotation_pages_cost: Final = (annotation_rate or 0.0) * annotation_pages
