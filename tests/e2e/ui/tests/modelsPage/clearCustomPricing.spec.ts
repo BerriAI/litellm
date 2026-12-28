@@ -1,6 +1,7 @@
 import { test, expect } from "@playwright/test";
 import { ADMIN_STORAGE_PATH } from "../../constants";
 import { Role, users } from "../../fixtures/users";
+import { openModelDetail } from "../../helpers/models";
 
 /**
  * Regression: clearing the Input / Output / Cache Read / Cache Write Cost
@@ -63,17 +64,7 @@ test.describe("Clear custom pricing on a deployment", () => {
   });
 
   test("UI sends null for cleared pricing and backend removes the override", async ({ page }) => {
-    // Navigate to the model detail view.
-    await page.goto("/ui");
-    await page.getByText("Model Management").click();
-
-    // The Model ID cell is the drill-in control; the row itself is not clickable.
-    const modelIdCell = page.getByTestId(`model-id-${createdModelId}`);
-    await expect(modelIdCell).toBeVisible({ timeout: 15_000 });
-    await modelIdCell.click();
-    await expect(page.getByText("Back to Models").first()).toBeVisible({
-      timeout: 10_000,
-    });
+    await openModelDetail(page, { modelId: createdModelId!, modelName });
 
     // Sanity: the seeded pricing is shown in the detail view (77.7000 / 99.9000
     // per 1M tokens). The dashboard renders the per-token rate × 1e6.
@@ -87,7 +78,7 @@ test.describe("Clear custom pricing on a deployment", () => {
     // Both cache fields share the same placeholder ("Defaults to Input Cost if blank"),
     // so disambiguate via their labels.
     const cacheReadCost = page.getByLabel(/Cache Read Cost/);
-    const cacheWriteCost = page.getByLabel("Cache Write Cost (per 1M tokens)", { exact: true });
+    const cacheWriteCost = page.getByLabel(/^Cache Write Cost \(per 1M tokens\)/);
     await inputCost.waitFor({ timeout: 15_000 });
     for (const field of [inputCost, outputCost, cacheReadCost, cacheWriteCost]) {
       await field.click({ clickCount: 3 });
