@@ -2552,6 +2552,16 @@ model LiteLLM_AgentsAutomationCreator {
   @@index([poll_lease_expires_at], map: "idx_agents_automation_creator_poll_lease")
 }
 
+model LiteLLM_AgentsAutomationRun {
+  invocation_id String    @id
+  automation_id String
+  claimed_at    DateTime?
+  created_at    DateTime  @default(now())
+
+  @@index([automation_id], map: "idx_agents_automation_run_automation")
+  @@index([created_at], map: "idx_agents_automation_run_created_at")
+}
+
 model LiteLLM_Lens {
   reviews LiteLLM_LensReview[]
   id      String @id
