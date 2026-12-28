@@ -155,3 +155,6 @@ coverage-rust.xml
 # make lens-dev worker token, generated config and logs
 .lens-dev/
 .mypy_cache/
+
+# local e2e repro scaffolding (keys, logs, mock upstream)
+.e2e/

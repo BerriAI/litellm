@@ -135,6 +135,7 @@ from litellm.proxy.common_utils.user_api_key_cache import (
     MODEL_ACCESS_GROUP_REGISTRY_OVERFLOW_SENTINEL,
     NO_TEAM_MEMBERSHIP_SENTINEL,
     TAG_REGISTRY_OVERFLOW_SENTINEL,
+    CacheLease,
     UserApiKeyCache,
     get_management_object_ttl,
 )
@@ -3630,6 +3631,8 @@ async def cache_key_object(
     user_api_key_obj: UserAPIKeyAuth,
     user_api_key_cache: UserApiKeyCache,
     proxy_logging_obj: ProxyLogging | None,
+    *,
+    lease: CacheLease | None = None,
 ) -> None:
     key: Final = AuthObject.virtual_key(hashed_token)
 
@@ -3637,12 +3640,21 @@ async def cache_key_object(
     user_api_key_obj.last_refreshed_at = time.time()
 
     cached_key_obj: Final = copy_user_api_key_auth_for_cache(user_api_key_obj=user_api_key_obj)
-    await _cache_management_object(
-        key=key,
+    if lease is None:
+        await _cache_management_object(
+            key=key,
+            value=cached_key_obj,
+            user_api_key_cache=user_api_key_cache,
+            proxy_logging_obj=proxy_logging_obj,
+            model_type=UserAPIKeyAuth,
+        )
+        return
+    # The row may predate a /key/update that committed while we read it, so a refused write here
+    # (the eviction voided the lease) must not resurrect the stale object with a fresh TTL.
+    await user_api_key_cache.async_set_leased(
+        lease=lease,
         value=cached_key_obj,
-        user_api_key_cache=user_api_key_cache,
-        proxy_logging_obj=proxy_logging_obj,
-        model_type=UserAPIKeyAuth,
+        ttl=get_management_object_ttl(user_api_key_cache),
     )
 
 
@@ -4549,6 +4561,9 @@ async def load_key_object(
     as it is.
     """
     async with db_span("get_key_object", "LiteLLM_VerificationToken"):
+        # Taken before the read: a refill must not resurrect a row a /key/update evicted while we
+        # read it, and only a lease older than that eviction lets the write path refuse the stale row.
+        lease: Final = None if check_db_only else await user_api_key_cache.lease(AuthObject.virtual_key(hashed_token))
         found: Final = await bounded_db_lookup(
             _fetch_key(
                 hashed_token, prisma_client, proxy_logging_obj, use_writer=check_db_only or strict_cache_refill()
@@ -4571,6 +4586,7 @@ async def load_key_object(
             user_api_key_obj=key,
             user_api_key_cache=user_api_key_cache,
             proxy_logging_obj=proxy_logging_obj,
+            lease=lease,
         )
     return key
 

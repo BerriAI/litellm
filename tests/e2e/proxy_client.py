@@ -71,6 +71,7 @@ from models import (
     KeyInfo,
     KeyInfoParams,
     KeyInfoResponse,
+    KeyUpdateBody,
     LiteLLMParamsBody,
     LoadedCostMap,
     MemorySummaryResponse,
@@ -698,6 +699,15 @@ class ProxyClient:
                 response_type=KeyInfoResponse,
             )
         ).info
+
+    @step("Update the virtual key via /key/update")
+    def update_key(self, body: KeyUpdateBody) -> None:
+        _ = self.transport.post(
+            "/key/update",
+            headers=self.management_headers(),
+            json=body,
+            response_type=NoBody,
+        )
 
     @step("Read memory usage from /debug/memory/summary on every proxy replica")
     def memory_summary_everywhere(
