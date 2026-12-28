@@ -1239,7 +1239,7 @@ def resolve_team_callback_wiring(
     callback_vars: Final = callback_settings_obj.callback_vars
     success_callbacks: Final = callback_settings_obj.success_callback
     failure_callbacks: Final = callback_settings_obj.failure_callback
-    logging_kwargs: Final = (
+    logging_kwargs: Final[dict[str, object] | None] = (  # mutable-ok: Logging.__init__ arg
         None
         if not callback_vars
         else {
