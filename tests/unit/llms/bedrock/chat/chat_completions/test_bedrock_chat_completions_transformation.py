@@ -1889,6 +1889,36 @@ async def test_tools_with_reasoning_bridge_sends_a_tool_reference_result_as_its_
     assert tool_output["output"] == [{"type": "input_text", "text": "WebSearch"}]
 
 
+async def test_tools_with_reasoning_bridge_leaves_out_a_content_part_of_an_unknown_type_like_converse(
+    local_cost_map, fake_aws_env
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[
+            {"role": "user", "content": "weather in Paris"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "which day?"},
+                    {"type": "custom_note", "note": "unscanned-field-value"},
+                ],
+            },
+            {"role": "user", "content": "tomorrow"},
+        ],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        client=client,
+    )
+
+    assert requests[0].url.path.endswith("/v1/responses")
+    body = json.loads(requests[0].content)
+    assert [item["content"] for item in body["input"] if item.get("role") == "assistant"] == [
+        [{"type": "output_text", "text": "which day?"}]
+    ]
+    assert b"unscanned-field-value" not in requests[0].content
+
+
 @pytest.mark.parametrize("stream", [False, True], ids=["plain", "streamed"])
 async def test_tools_with_reasoning_bridge_returns_the_provider_response_headers(local_cost_map, fake_aws_env, stream):
     reply_kwargs: Final = (
