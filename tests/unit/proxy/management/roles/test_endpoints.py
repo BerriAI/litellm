@@ -63,7 +63,9 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]
 def test_a_person_reads_their_own_permissions(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, held: list[str]
 ) -> None:
-    monkeypatch.setattr(proxy_server, "prisma_client", FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}]))
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
+    )
     signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role, jwt_claims={"sub": "someone"})
 
     response: Final = TestClient(proxy_server.app).get(MINE)
@@ -84,7 +86,7 @@ def test_roles_that_cannot_be_read_add_nothing(
 def test_the_route_does_not_exist_while_roles_are_off(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database: Final = FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}])
+    database: Final = FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.delenv("LITELLM_ENABLE_ROLES")
 

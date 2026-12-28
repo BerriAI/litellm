@@ -460,6 +460,12 @@ def _is_replayed_as_reasoning(part: object, role: str) -> bool:
     return role == "assistant" and _is_thinking_part(part)
 
 
+def _is_reasoning_item_without_text(part: object) -> bool:
+    """A Responses API reasoning item replayed in message content, which has no content part to be sent as."""
+    fields: Final = as_str_mapping(part) or {}
+    return fields.get("type") == "reasoning" and not fields.get("text")
+
+
 def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
     content: Final = (as_str_mapping(msg) or {}).get("content")
     return tuple(part for part in as_object_list(content) or () if _is_thinking_part(part))
@@ -2348,7 +2354,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                elif (
+                    is_unrendered_block_without_text(item)
+                    or _is_replayed_as_reasoning(item, role)
+                    or _is_reasoning_item_without_text(item)
+                ):
                     verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
@@ -2625,20 +2635,6 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                 continue
 
         return result if result else None
-
-    def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
-        """Map responses API status to chat completion finish_reason"""
-        if not status:
-            return "stop"
-
-        status_mapping: Final = {
-            "completed": "stop",
-            "incomplete": "length",
-            "failed": "stop",
-            "cancelled": "stop",
-        }
-
-        return status_mapping.get(status, "stop")
 
 
 class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):

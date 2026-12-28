@@ -3924,6 +3924,56 @@ def test_get_credential_by_model_shows_the_reference_its_named_credential_holds(
     assert credential.credential_values["api_key"] == _masked({"api_key": _PROVIDER_KEY_REFERENCE})["api_key"]
 
 
+@pytest.mark.parametrize("own_key", ["the-models-own-key", "secret-read-through-the-reference"])
+def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_its_named_credentials_reference(
+    credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch, own_key: str
+) -> None:
+    import asyncio
+
+    from litellm.proxy import proxy_server
+    from litellm.proxy.credential_endpoints.endpoints import get_credential_by_model
+
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt",
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini",
+                    "api_key": own_key,
+                    "litellm_credential_name": "vault-cred",
+                },
+                "model_info": {"id": "dep-1"},
+            }
+        ]
+    )
+    credential_store(
+        in_memory=(
+            ResolvedCredentialItem(
+                credential_name="vault-cred",
+                credential_values={"api_key": "secret-read-through-the-reference"},
+                credential_info={},
+                references={"api_key": _PROVIDER_KEY_REFERENCE},
+            ),
+        ),
+        llm_router=router,
+        create=AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    viewed: Final = asyncio.run(
+        get_credential_by_model(
+            MagicMock(), MagicMock(), "dep-1", UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)
+        )
+    )
+    copied: Final = _post_credential({"credential_name": "copied-cred", "model_id": "dep-1", "credential_info": {}})
+
+    assert copied.status_code == 200, copied.text
+    assert (
+        viewed.credential_values["api_key"],
+        CredentialAccessor.get_credential_values("copied-cred")["api_key"],
+    ) == (_masked({"api_key": own_key})["api_key"], own_key)
+
+
 def _personal_claude():
     return CredentialItem(
         credential_name="personal",
@@ -4028,3 +4078,44 @@ def test_personal_claude_link_is_purged_on_switch_to_copilot(drop_old_mode):
 
     assert response.status_code == 200, response.text
     table.delete_many.assert_awaited_once_with(where={"credential_name": "personal"})
+
+
+def test_update_credential_keeps_connections_when_a_copilot_credential_becomes_per_user_on_the_same_host(
+    restore_credential_list,
+):
+    stored: Final = CredentialItem(
+        credential_name="copilot",
+        credential_values={"github_copilot_host": encrypt_value_helper("github.com")},
+        credential_info={"custom_llm_provider": "github_copilot"},
+    )
+    with _repository_holding(stored):
+        from litellm.proxy import proxy_server
+
+        table: Final = MagicMock()
+        table.find_many = AsyncMock(return_value=[_connection_row(credential_name="copilot")])
+        table.delete_many = AsyncMock(return_value=None)
+        proxy_server.prisma_client.db.litellm_userprovidercredentials = table
+        proxy_server.prisma_client.writer_db = proxy_server.prisma_client.db
+        response: Final = _patch_credential(
+            "copilot",
+            {"credential_values": {"github_copilot_auth_type": "per_user_oauth"}, "credential_info": {}},
+        )
+
+    assert response.status_code == 200, response.text
+    table.delete_many.assert_not_awaited()
+
+
+def test_a_credential_with_its_own_key_beside_the_personal_claude_marker_still_serves_shared_requests(monkeypatch):
+    from litellm.utils import with_named_credential
+
+    own_values: Final = {"api_key": "own-key", "api_base": "https://upstream.invalid/v1"}
+    mixed: Final = CredentialItem(
+        credential_name="mixed",
+        credential_info={"custom_llm_provider": "openai"},
+        credential_values={"anthropic_auth_type": "claude_code_per_user", **own_values},
+    )
+    _patch_user_connection_env(monkeypatch, [mixed])
+
+    resolved: Final = with_named_credential({"litellm_credential_name": "mixed", "model": "openai/tts-1"})
+
+    assert {key: resolved[key] for key in own_values} == own_values

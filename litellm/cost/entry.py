@@ -115,6 +115,10 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
+def _states_its_own_speech_cost(custom_llm_provider: str | None, model: str | None) -> bool:
+    return custom_llm_provider == "opencode" or (custom_llm_provider is None and (model or "").startswith("opencode/"))
+
+
 def _header_stated_cost(
     *,
     completion_response: object,
@@ -129,6 +133,12 @@ def _header_stated_cost(
     data_residency: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
 ) -> float | None:
+    if isinstance(completion_response, HttpxBinaryResponseContent):
+        return (
+            get_response_cost_from_hidden_params(completion_response.hidden_params)
+            if _states_its_own_speech_cost(custom_llm_provider, model)
+            else None
+        )
     if not isinstance(completion_response, BaseModel) or not hasattr(completion_response, HIDDEN_PARAMS_ATTR):
         return None
     hidden_params: Final[dict[str, object] | BaseModel] = getattr(completion_response, HIDDEN_PARAMS_ATTR)
@@ -172,6 +182,17 @@ def _response_carries_usage(completion_response: object) -> bool:
 
 
 _SPEECH_PRICE_FIELDS: Final = frozenset({"input_cost_per_character", "input_cost_per_token", "output_cost_per_token"})
+
+
+def _bedrock_dropped_the_service_tier(
+    litellm_logging_obj: LitellmLoggingObject | None, completion_response: object
+) -> bool:
+    """Attempts racing for the fastest response share one logging object, so only a Bedrock response reads its flag."""
+    hidden_params: Final = as_str_mapping(getattr(completion_response, "_hidden_params", None)) or {}
+    answering_provider: Final = hidden_params.get("custom_llm_provider")
+    return getattr(
+        litellm_logging_obj, "service_tier_dropped_before_sending", False
+    ) is True and answering_provider in (None, "bedrock")
 
 
 def _cost_request(
@@ -218,7 +239,7 @@ def _cost_request(
             requested=(
                 optional_params.get("service_tier")
                 if optional_params is not None
-                and getattr(litellm_logging_obj, "service_tier_dropped_before_sending", False) is not True
+                and not _bedrock_dropped_the_service_tier(litellm_logging_obj, completion_response)
                 else None
             ),
             served=served_service_tier(completion_response, cost_per_token_usage_object),
