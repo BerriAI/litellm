@@ -170,4 +170,7 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
     if blocked is None:
         return relayed
     refusal: Final = anthropic_error_sse_frame(status_code=400, raw_message=blocked)
-    return JSONResponse(refusal.json_body(relayed.headers.get("x-litellm-call-id")), status_code=400)
+    call_id: Final = relayed.headers.get("x-litellm-call-id")
+    return JSONResponse(
+        refusal.json_body(call_id), status_code=400, headers={"x-litellm-call-id": call_id} if call_id else None
+    )
