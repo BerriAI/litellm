@@ -309,6 +309,20 @@ def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) 
     )
 
 
+def gemini_image_size_tiers(model: str) -> tuple[str, ...]:
+    if not supports_gemini_image_size(model):
+        return ()
+    if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
+        return ("1K",)
+    return (
+        *(("512",) if _GEMINI_512_IMAGE_SIZE_MODEL in model else ()),
+        "1K",
+        "2K",
+        "4K",
+        *(("8K",) if _gemini_max_image_size(model) == "8K" else ()),
+    )
+
+
 def _map_dimensions_to_gemini_image_size(width: int, height: int, model: str, drop_params: bool) -> str:
     if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
         return "1K"

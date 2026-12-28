@@ -14,8 +14,8 @@ from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_ASPECT_RATIOS,
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
     gemini_image_aspect_ratios,
+    gemini_image_size_tiers,
     map_openai_size_to_gemini_image_config,
-    supports_gemini_image_size,
 )
 from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
@@ -25,8 +25,6 @@ _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _FLAT_IMAGE_SETTINGS: Final = MappingProxyType(
     {"aspectRatio": ("aspectRatio", "aspect_ratio"), "imageSize": ("imageSize", "image_size")}
 )
-# Google's 400 for an unknown imageSize lists the tiers or '<width>x<height>' as the accepted forms (2026-12-28)
-_GEMINI_IMAGE_SIZE_TIERS: Final = frozenset(("512", "1K", "2K", "4K", "8K"))
 _GEMINI_IMAGE_SIZE_DIMENSIONS: Final = re.compile(r"[1-9][0-9]*x[1-9][0-9]*")
 _OPENAI_IMAGE_PARAM_NO_OPS: Final = MappingProxyType(
     {"background": ("auto", "opaque"), "moderation": ("auto",), "output_compression": (100,)}
@@ -102,10 +100,9 @@ def _flat_image_settings(params: Mapping[str, object]) -> Mapping[str, object]:
 def _is_gemini_image_setting(field: str, value: object, model: str) -> bool:
     if field == "aspectRatio":
         return value in gemini_image_aspect_ratios(model)
-    return (
-        isinstance(value, str)
-        and (value in _GEMINI_IMAGE_SIZE_TIERS or _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None)
-        and supports_gemini_image_size(model)
+    tiers: Final = gemini_image_size_tiers(model)
+    return isinstance(value, str) and (
+        value.upper() in tiers or (bool(tiers) and _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None)
     )
 
 
