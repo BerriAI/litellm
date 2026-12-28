@@ -1,6 +1,10 @@
 package litellm
 
-import "encoding/json"
+import (
+	"bytes"
+	"encoding/json"
+	"strings"
+)
 
 // ProviderConfig holds the configuration for the LiteLLM provider.
 type ProviderConfig struct {
@@ -35,6 +39,15 @@ type ModelInfoPatch struct {
 type ModelInfoPatchFields struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
+}
+
+type ModelAccessGroupsPatch struct {
+	ModelInfo ModelAccessGroupsPatchFields `json:"model_info"`
+}
+
+type ModelAccessGroupsPatchFields struct {
+	ID           string   `json:"id"`
+	AccessGroups []string `json:"access_groups"`
 }
 
 // ModelRequest represents a request to create or update a model.
@@ -140,13 +153,57 @@ type LiteLLMParams struct {
 
 // ModelInfo represents information about a model.
 type ModelInfo struct {
-	ID          string `json:"id"`
-	DBModel     bool   `json:"db_model"`
-	BaseModel   string `json:"base_model,omitempty"`
-	Tier        string `json:"tier,omitempty"`
-	Mode        string `json:"mode"`
-	TeamID      string `json:"team_id,omitempty"`
-	DisplayName string `json:"display_name,omitempty"`
+	ID           string            `json:"id"`
+	DBModel      bool              `json:"db_model"`
+	BaseModel    string            `json:"base_model,omitempty"`
+	Tier         string            `json:"tier,omitempty"`
+	Mode         string            `json:"mode"`
+	TeamID       string            `json:"team_id,omitempty"`
+	DisplayName  string            `json:"display_name,omitempty"`
+	AccessGroups modelAccessGroups `json:"access_groups,omitempty"`
+}
+
+type modelAccessGroups []string
+
+// UnmarshalJSON reads the groups the proxy derives from the stored value: a list's items as text, or a text's characters.
+func (g *modelAccessGroups) UnmarshalJSON(data []byte) error {
+	*g = nil
+	var text string
+	if err := json.Unmarshal(data, &text); err == nil {
+		*g = strings.Split(text, "")
+		return nil
+	}
+	var items []json.RawMessage
+	if err := json.Unmarshal(data, &items); err != nil {
+		return nil
+	}
+	for _, item := range items {
+		group, err := accessGroupText(item)
+		if err != nil {
+			return err
+		}
+		*g = append(*g, group)
+	}
+	return nil
+}
+
+func accessGroupText(item json.RawMessage) (string, error) {
+	switch string(item) {
+	case "null":
+		return "None", nil
+	case "true":
+		return "True", nil
+	case "false":
+		return "False", nil
+	}
+	if item[0] == '"' {
+		var text string
+		err := json.Unmarshal(item, &text)
+		return text, err
+	}
+	var compact bytes.Buffer
+	err := json.Compact(&compact, item)
+	return compact.String(), err
 }
 
 // Key represents a LiteLLM API key.
@@ -220,6 +277,8 @@ type MCPServerRequest struct {
 	MCPInfo         *MCPInfo          `json:"mcp_info,omitempty"`
 	MCPAccessGroups []string          `json:"mcp_access_groups,omitempty"`
 	AllowedTools    []string          `json:"allowed_tools,omitempty"`
+	ExtraHeaders    []string          `json:"extra_headers,omitempty"`
+	AllowAllKeys    *bool             `json:"allow_all_keys,omitempty"`
 	Command         string            `json:"command,omitempty"`
 	Args            []string          `json:"args,omitempty"`
 	Env             map[string]string `json:"env,omitempty"`
@@ -277,6 +336,8 @@ type MCPServerResponse struct {
 	Teams            []map[string]string `json:"teams,omitempty"`
 	MCPAccessGroups  []string            `json:"mcp_access_groups,omitempty"`
 	AllowedTools     []string            `json:"allowed_tools,omitempty"`
+	ExtraHeaders     []string            `json:"extra_headers,omitempty"`
+	AllowAllKeys     bool                `json:"allow_all_keys,omitempty"`
 	MCPInfo          *MCPInfo            `json:"mcp_info,omitempty"`
 	Status           string              `json:"status,omitempty"`
 	LastHealthCheck  string              `json:"last_health_check,omitempty"`

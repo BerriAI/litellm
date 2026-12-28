@@ -219,6 +219,8 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "OllamaDecisionsConfig": (".llms.ollama.decisions.transformation", "OllamaDecisionsConfig"),
                 "LayaDecisionsConfig": (".llms.laya.decisions.transformation", "LayaDecisionsConfig"),
                 "BespokeDecisionsConfig": (".llms.bespoke.decisions.transformation", "BespokeDecisionsConfig"),
+                "EevoDecisionsConfig": (".llms.eevo.decisions.transformation", "EevoDecisionsConfig"),
+                "BiviaDecisionsConfig": (".llms.bivia.decisions.transformation", "BiviaDecisionsConfig"),
                 "EmpirioLabsDecisionsConfig": (
                     ".llms.empiriolabs.decisions.transformation",
                     "EmpirioLabsDecisionsConfig",
@@ -230,6 +232,14 @@ LAZY_ATTRIBUTES: Final[Mapping[str, Mapping[str, tuple[str, str]]]] = MappingPro
                 "VercelAIGatewayDecisionsConfig": (
                     ".llms.vercel_ai_gateway.decisions.transformation",
                     "VercelAIGatewayDecisionsConfig",
+                ),
+                "OpenCodeDecisionsConfig": (
+                    ".llms.opencode.decisions.transformation",
+                    "OpenCodeDecisionsConfig",
+                ),
+                "OpenCodeGoDecisionsConfig": (
+                    ".llms.opencode.decisions.transformation",
+                    "OpenCodeGoDecisionsConfig",
                 ),
                 "NvidiaNimRerankConfig": (".llms.nvidia_nim.rerank.transformation", "NvidiaNimRerankConfig"),
                 "NvidiaNimRankingConfig": (".llms.nvidia_nim.rerank.ranking_transformation", "NvidiaNimRankingConfig"),

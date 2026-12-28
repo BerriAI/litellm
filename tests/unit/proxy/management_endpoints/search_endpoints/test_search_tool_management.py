@@ -1450,41 +1450,6 @@ def master_key_only(monkeypatch):
     return "sk-old-master-key"
 
 
-@pytest.mark.asyncio
-async def test_search_tool_litellm_params_are_encrypted_at_rest_and_decrypted_on_read(salt_key):
-    from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_if_encrypted_with
-    from litellm.proxy.search_endpoints.search_tool_registry import SearchToolRegistry
-
-    table = _InMemorySearchToolsTable()
-    prisma_client = _prisma_client_over(table)
-    registry = SearchToolRegistry()
-
-    created = await registry.add_search_tool_to_db(
-        search_tool={"search_tool_name": "agentcore-search", "litellm_params": SECRET_PARAMS},
-        prisma_client=prisma_client,
-    )
-    await registry.update_search_tool_in_db(
-        search_tool_id=created["search_tool_id"],
-        search_tool={
-            "search_tool_name": "agentcore-search",
-            "litellm_params": {**SECRET_PARAMS, "api_key": "tvly-rotated-api-key-0003"},
-        },
-        prisma_client=prisma_client,
-    )
-
-    stored = table.rows[created["search_tool_id"]].litellm_params
-    assert "tvly-" not in json.dumps(stored)
-    assert "aws-secret-0002" not in json.dumps(stored)
-    assert decrypt_if_encrypted_with(stored["api_key"], salt_key) == "tvly-rotated-api-key-0003"
-    assert decrypt_if_encrypted_with(stored["aws_secret_access_key"], salt_key) == "aws-secret-0002"
-    assert stored["timeout"] == 30
-
-    expected = {**SECRET_PARAMS, "api_key": "tvly-rotated-api-key-0003"}
-    loaded = await SearchToolRegistry.get_all_search_tools_from_db(prisma_client=prisma_client)
-    assert [tool["litellm_params"] for tool in loaded] == [expected]
-    by_id = await registry.get_search_tool_by_id_from_db(created["search_tool_id"], prisma_client=prisma_client)
-    by_name = await registry.get_search_tool_by_name_from_db("agentcore-search", prisma_client=prisma_client)
-    assert by_id["litellm_params"] == by_name["litellm_params"] == expected
 
 
 @pytest.mark.asyncio

@@ -268,6 +268,7 @@ jobs:
               tests/unit/llms/test_polling_url_origin_match.py
               tests/unit/llms/test_predibase_transformation.py
               tests/unit/llms/test_subscription_accounts.py
+              tests/unit/llms/test_claude_subscription.py
               tests/unit/llms/a2a
               tests/unit/llms/aiml
               tests/unit/llms/aiohttp_openai
@@ -278,6 +279,7 @@ jobs:
               tests/unit/llms/base_llm
               tests/unit/llms/baseten
               tests/unit/llms/bigmodel
+              tests/unit/llms/bivia
               tests/unit/llms/black_forest_labs
               tests/unit/llms/brave
               tests/unit/llms/bytez
@@ -317,6 +319,7 @@ jobs:
               tests/unit/llms/duckduckgo
               tests/unit/llms/e2b
               tests/unit/llms/edenai
+              tests/unit/llms/eevo
               tests/unit/llms/elevenlabs
               tests/unit/llms/empiriolabs
               tests/unit/llms/exa_ai
