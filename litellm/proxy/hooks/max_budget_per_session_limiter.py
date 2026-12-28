@@ -254,18 +254,12 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
 
     def _get_session_id(self, data: Mapping[str, object], call_type: str) -> str | None:
         """Extract the session_id the call will be charged to: pass-through lets metadata win, other routes litellm_metadata."""
-        buckets: Final = (
-            ("metadata", "litellm_metadata")
+        metadata: Final = as_str_mapping(data.get("metadata")) or {}
+        litellm_metadata: Final = as_str_mapping(data.get("litellm_metadata")) or {}
+        return _charged_session(
+            {**litellm_metadata, **metadata}
             if call_type == CallTypes.pass_through.value
-            else ("litellm_metadata", "metadata")
-        )
-        return next(
-            (
-                session_id
-                for bucket in buckets
-                if (session_id := _charged_session(as_str_mapping(data.get(bucket)) or {})) is not None
-            ),
-            None,
+            else {**metadata, **litellm_metadata}
         )
 
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:

@@ -672,13 +672,15 @@ async def test_a_pass_through_call_is_refused_once_the_session_it_is_charged_to_
     assert "session-from-metadata" in str(exc_info.value.detail)
 
 
-async def _spend_then_ask_again(charged: dict[str, object], asked: dict[str, object]) -> None:
+async def _spend_then_ask_again(
+    charged: dict[str, object], asked: dict[str, object], call_type: str = "aresponses"
+) -> None:
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
     try:
         await handler.async_log_success_event(
             {
-                "call_type": "aresponses",
+                "call_type": call_type,
                 "response_cost": 1.5,
                 "litellm_params": {"metadata": {**charged, "agent_id": "agent-budget-123"}},
             },
@@ -690,7 +692,7 @@ async def _spend_then_ask_again(charged: dict[str, object], asked: dict[str, obj
             user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123"),
             cache=DualCache(),
             data=asked,
-            call_type="aresponses",
+            call_type=call_type,
         )
     finally:
         global_agent_registry.deregister_agent(agent_name="budget-agent")
@@ -727,3 +729,19 @@ async def test_an_empty_session_id_does_not_escape_the_cap(bucket: str):
         await _spend_then_ask_again(charged={"session_id": ""}, asked={bucket: {"session_id": ""}})
 
     assert exc_info.value.status_code == 429
+
+
+@pytest.mark.asyncio
+async def test_a_nested_requester_session_does_not_hide_the_session_pass_through_charges():
+    metadata: Final = {"requester_metadata": {"session_id": "never-charged"}}
+    litellm_metadata: Final = {"session_id": "charged-session"}
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _spend_then_ask_again(
+            charged={**litellm_metadata, **metadata},
+            asked={"metadata": metadata, "litellm_metadata": litellm_metadata},
+            call_type="pass_through_endpoint",
+        )
+
+    assert exc_info.value.status_code == 429
+    assert "charged-session" in str(exc_info.value.detail)
