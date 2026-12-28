@@ -8664,27 +8664,47 @@ def test_bedrock_changing_system_prompt_is_detected_on_both_branches_of_a_regene
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
-    opening: Final = {"role": "user", "content": "a question whose reply gets regenerated"}
+    shared: Final = [
+        {"role": "user", "content": "a conversation whose second reply gets regenerated"},
+        {"role": "assistant", "content": "first reply"},
+        {"role": "user", "content": "go on"},
+    ]
 
-    def continue_branch(reply: str, system: str) -> dict[str, object]:
+    def send(system: str, *later: dict[str, str]) -> dict[str, object]:
         return _bridged_transform_request(
-            "qa-native",
-            [
-                {"role": "system", "content": system},
-                opening,
-                {"role": "assistant", "content": reply},
-                {"role": "user", "content": "go on"},
-            ],
-            {"custom_llm_provider": "bedrock"},
+            "qa-native", [{"role": "system", "content": system}, *shared, *later], {"custom_llm_provider": "bedrock"}
         )
 
-    _ = _bridged_transform_request(
-        "qa-native", [{"role": "system", "content": "Request 1."}, opening], {"custom_llm_provider": "bedrock"}
-    )
+    _ = send("Request 1.")
     assert [
-        continue_branch(reply, system).get("instructions")
-        for reply, system in (("first reply", "Request 2."), ("regenerated reply", "Request 3."))
+        send(system, {"role": "assistant", "content": reply}, {"role": "user", "content": "and then?"}).get(
+            "instructions"
+        )
+        for reply, system in (("second reply", "Request 2."), ("regenerated second reply", "Request 3."))
     ] == ["Request 2.", "Request 3."]
+
+
+def test_bedrock_first_message_shared_by_chats_stops_marking_their_stable_system_prompts_as_changed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Second turns of chats whose first turn this worker never saw, all opening with the same message."""
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    opening: Final = {"role": "user", "content": "hi, the first message of many chats on this worker"}
+
+    def send(system: str, *later: dict[str, str]) -> dict[str, object]:
+        return _bridged_transform_request(
+            "qa-native", [{"role": "system", "content": system}, opening, *later], {"custom_llm_provider": "bedrock"}
+        )
+
+    _ = send("You serve tenant A.")
+    assert [
+        send(
+            f"You serve tenant {tenant}.",
+            {"role": "assistant", "content": f"Hello tenant {tenant}"},
+            {"role": "user", "content": "next"},
+        ).get("instructions")
+        for tenant in ("B", "C", "D")
+    ] == ["You serve tenant B.", None, None]
 
 
 def _payload_role(item: object) -> object:

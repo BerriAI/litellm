@@ -333,9 +333,10 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     Bedrock Runtime caches ``input`` as a prefix and never caches ``instructions``, so a stable system prompt
     is cached only at the start of ``input``, where one that changes every call stops the history after it
     from being read. The earlier request is the longest one this process has seen whose conversation is the
-    start of this one. Chats with different stable prompts can share such a start (the same first message), so
-    every prompt a start was sent with is remembered and only a prompt it never had counts as a change. The
-    same request transformed again gets the same answer.
+    start of this one. Chats with different stable prompts can share such a start, so every prompt a start was
+    sent with is remembered and only a prompt it never had counts as a change. Many chats open with the same
+    first message, so a start with no assistant reply counts only while it has had a single prompt, and a
+    second prompt marks it as shared. The same request transformed again gets the same answer.
     """
     leading_system_count: Final = next(
         (index for index, message in enumerate(messages) if message.get("role") != "system"),
@@ -344,6 +345,9 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     turns: Final = messages[leading_system_count:]
     if leading_system_count == 0 or not turns:
         return False
+    first_reply: Final = next(
+        (index for index, turn in enumerate(turns) if turn.get("role") == "assistant"), len(turns)
+    )
     system_prompt: Final = _digest([message.get("content") for message in messages[:leading_system_count]])
     prefixes: Final = tuple(
         accumulate((_digest(turn) for turn in turns), lambda so_far, turn: _digest_pair(so_far, turn))
@@ -351,12 +355,32 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     request: Final = prefixes[-1]
     with _seen_requests_lock:
         seen: Final = _seen_requests.pop(request, None) or {}
-        earlier: Final = next((prefix for prefix in reversed(prefixes[:-1]) if prefix in _seen_requests), None)
-        changed: Final = seen.get(system_prompt, earlier is not None and system_prompt not in _seen_requests[earlier])
-        _seen_requests[request] = dict(tuple({**seen, system_prompt: changed}.items())[-_TRACKED_PROMPTS_PER_REQUEST:])
+        earlier: Final = next(
+            (index for index in reversed(range(len(prefixes) - 1)) if prefixes[index] in _seen_requests), None
+        )
+        changed: Final = seen.get(
+            system_prompt,
+            earlier is not None and _is_new_to(prefixes[earlier], system_prompt, has_reply=earlier >= first_reply),
+        )
+        _seen_requests[request] = _with_prompt(seen, system_prompt, changed)
         if len(_seen_requests) > _TRACKED_REQUESTS:
             _seen_requests.popitem(last=False)
     return changed
+
+
+def _is_new_to(earlier: bytes, prompt: bytes, *, has_reply: bool) -> bool:
+    """Whether ``prompt`` counts as a change from the prompts ``earlier`` was sent with. Holds the lock."""
+    prompts: Final = _seen_requests[earlier]
+    if prompt in prompts:
+        return False
+    if has_reply:
+        return True
+    _seen_requests[earlier] = _with_prompt(prompts, prompt, False)
+    return len(prompts) == 1
+
+
+def _with_prompt(prompts: Mapping[bytes, bool], prompt: bytes, changed: bool) -> Mapping[bytes, bool]:
+    return dict(tuple({**prompts, prompt: changed}.items())[-_TRACKED_PROMPTS_PER_REQUEST:])
 
 
 def _digest_pair(left: bytes, right: bytes) -> bytes:
