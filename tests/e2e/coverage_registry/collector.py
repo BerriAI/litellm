@@ -180,8 +180,6 @@ _EXPRESSION_KEYWORDS = frozenset(
 )
 # Keywords whose parenthesised head is followed by a statement, not by an operator.
 _HEAD_KEYWORDS = frozenset({"if", "while", "for", "with"})
-# What a `{` follows when it opens a block although an expression could start there.
-_BLOCK_OPENERS = frozenset({"", "=>", ";", "{", "}", ")", "else", "do"})
 _LITERAL_KINDS = frozenset({"string", "regex"})
 
 
@@ -196,24 +194,23 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
     A `/` is a regex literal wherever an expression may start and a division
     otherwise, which is decided by the token before it and not by a list of lead
     characters: after an operator, an opening bracket, a keyword such as `return`
-    or `typeof`, the head of an `if`/`while`/`for`, the end of a block, or at the
-    start of the file it opens a regex; after a name, a number, a literal, `]`,
-    any other `)` or the end of an object literal it divides.
+    or `typeof`, the head of an `if`/`while`/`for`, a closing brace, or at the
+    start of the file it opens a regex; after a name, a number, a literal, `]` or
+    any other `)` it divides.
 
     Getting it wrong in either direction is unsafe, since a division read as a
     regex can swallow the opener of a comment or a string and leave its text
-    scanned as code, so the tokens that can be both are told apart the way the
-    language does it. `++` and `--` are postfix after a value on the same line.
-    `!` is TypeScript's postfix assertion only when it touches the value before
-    it, and a negation otherwise. `}` closes an object literal when its `{`
-    stood where an expression was expected, and a block when it followed `)`,
-    `=>`, `else`, another brace or a statement boundary."""
+    scanned as code, so the operators that can be both are told apart the way
+    the language does it: `++`, `--` and TypeScript's `!` assertion are postfix
+    after a value on the same line and prefix anywhere else. A `}` is always
+    taken as the end of a block, whatever opened it, because an object literal
+    is never a dividend in code that means anything while a statement may well
+    open with a regex after a function, class or `case` body."""
     position = 0
     previous = ""
     regex_may_start = True
-    adjacent = same_line = False
+    same_line = False
     heads: list[bool] = []
-    object_literals: list[bool] = []
     while position < len(source):
         regex = _REGEX_LITERAL.match(source, position) if regex_may_start else None
         match = regex or _SPEC_TOKEN.match(source, position)
@@ -224,7 +221,6 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
         position = match.end()
         yield kind, text
         if kind in ("space", "comment"):
-            adjacent = False
             same_line = same_line and "\n" not in text
             continue
         follows_value = not regex_may_start
@@ -236,19 +232,12 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
             regex_may_start = True
         elif text == ")":
             regex_may_start = heads.pop() if heads else False
-        elif text == "{":
-            object_literals.append(regex_may_start and previous not in _BLOCK_OPENERS)
-            regex_may_start = True
-        elif text == "}":
-            regex_may_start = not (object_literals.pop() if object_literals else False)
-        elif text in ("++", "--"):
+        elif text in ("++", "--") or (text == "!" and not source.startswith("=", position)):
             regex_may_start = not (follows_value and same_line)
-        elif text == "!" and not source.startswith("=", position):
-            regex_may_start = not (follows_value and adjacent)
         else:
             regex_may_start = kind == "punct" and text != "]"
         previous = text
-        adjacent = same_line = True
+        same_line = True
 
 
 def _masked(source: str, kinds: frozenset[str]) -> str:
