@@ -19,14 +19,18 @@ from openai.types.chat import ChatCompletionChunk
 import litellm
 from litellm._uuid import uuid
 from litellm.constants import NON_LLM_CONNECTION_TIMEOUT, RESPONSE_FORMAT_TOOL_NAME
+from litellm.exceptions import MidStreamFallbackError
+from litellm.litellm_core_utils.exception_mapping_utils import exception_type
 from litellm.litellm_core_utils.get_retry_from_policy import get_num_retries_from_retry_policy
 from litellm.litellm_core_utils.prompt_templates import image_handling
 from litellm.litellm_core_utils.prompt_templates.factory import anthropic_messages_pt
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator, _envelope_verdict, make_call, make_sync_call
 from litellm.llms.anthropic.common_utils import AnthropicError, anthropic_server_tool_call_params
+from litellm.llms.anthropic.messages.native.streaming_iterator import parse_anthropic_error_event
 from litellm.llms.base_llm.base_utils import response_format_schema, unwrap_response_format_envelope
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+from litellm.router_rust.invoke.streaming import _is_retriable_anthropic_status
 from litellm.types.llms.openai import (
     ChatCompletionToolCallChunk,
     ChatCompletionToolCallFunctionChunk,
@@ -4661,6 +4665,226 @@ def test_anthropic_streaming_invalid_key_maps_to_authentication_error() -> None:
     assert exc_info.value.status_code == 401
     assert exc_info.value.llm_provider == "anthropic"
     assert route.calls.last.request.headers["x-api-key"] == "bad-anthropic-key"
+
+
+def _raised_by_streaming_completion(response: httpx.Response) -> Exception:
+    with respx.mock:
+        respx.post("https://api.anthropic.com/v1/messages").mock(return_value=response)
+        with pytest.raises(Exception) as exc_info:  # noqa: PT011  # the caller compares the class it gets
+            for _ in litellm.completion(
+                model="anthropic/claude-haiku-4-5-20251001",
+                messages=[{"role": "user", "content": "Say hello"}],
+                stream=True,
+                api_key="test-anthropic-key",
+                max_retries=0,
+            ):
+                pass
+    return getattr(exc_info.value, "original_exception", None) or exc_info.value
+
+
+@pytest.mark.parametrize(
+    ("error_type", "http_status"),
+    [
+        ("invalid_request_error", 400),
+        ("authentication_error", 401),
+        ("billing_error", 402),
+        ("permission_error", 403),
+        ("not_found_error", 404),
+        ("conflict_error", 409),
+        ("request_too_large", 413),
+        ("rate_limit_error", 429),
+        ("api_error", 500),
+        ("overloaded_error", 529),
+    ],
+)
+def test_stream_error_frame_raises_what_the_same_error_raises_as_an_http_answer(
+    error_type: str, http_status: int
+) -> None:
+    error_body: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+    message_start: Final = {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-haiku-4-5-20251001",
+            "content": [],
+            "stop_reason": None,
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        },
+    }
+    frames: Final = (("message_start", message_start), ("error", error_body))
+    sse: Final = "".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames)
+
+    from_http_answer: Final = _raised_by_streaming_completion(httpx.Response(http_status, json=error_body))
+    from_frame: Final = _raised_by_streaming_completion(
+        httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+    )
+
+    assert type(from_frame) is type(from_http_answer)
+    assert getattr(from_frame, "status_code", None) == getattr(from_http_answer, "status_code", None)
+    assert "refused by upstream" in str(from_frame)
+
+
+def _mapped_frame_error(error_type: str, provider: str) -> Exception:
+    frame: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+    with pytest.raises(Exception) as exc_info:  # noqa: PT011  # the mapped class is what the caller compares
+        ModelResponseIterator(streaming_response=iter(()), sync_stream=True).chunk_parser(frame)
+    with pytest.raises(Exception) as mapped:  # noqa: PT011  # the mapped class is what the caller compares
+        exception_type(model="claude", original_exception=exc_info.value, custom_llm_provider=provider)
+    return mapped.value
+
+
+@pytest.mark.parametrize("provider", ["anthropic", "bedrock", "vertex_ai", "azure_ai"])
+def test_overloaded_stream_error_frame_stays_a_server_error_on_every_route_that_shares_the_parser(
+    provider: str,
+) -> None:
+    overloaded: Final = _mapped_frame_error("overloaded_error", provider)
+    server_error: Final = _mapped_frame_error("api_error", provider)
+
+    assert type(overloaded) is type(server_error)
+    assert getattr(overloaded, "status_code", None) == getattr(server_error, "status_code", None)
+
+
+@pytest.mark.parametrize("error_type", ["billing_error", "conflict_error", "request_too_large"])
+def test_stream_error_frame_status_leaves_the_native_messages_route_retrying_the_frame(error_type: str) -> None:
+    frame: Final = {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}
+
+    parsed: Final = parse_anthropic_error_event(frame)
+
+    assert parsed is not None
+    assert _is_retriable_anthropic_status(parsed[2])
+
+
+def _sse_answer(*frames: tuple[str, dict[str, object]]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        content="".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames).encode(),
+    )
+
+
+@pytest.mark.parametrize("error_type", ["invalid_request_error", "authentication_error", "billing_error"])
+@pytest.mark.asyncio
+async def test_client_type_stream_error_frame_on_a_responses_stream_is_served_by_the_fallback(
+    error_type: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    message_start: Final[tuple[str, dict[str, object]]] = (
+        "message_start",
+        {
+            "type": "message_start",
+            "message": {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-haiku-4-5-20251001",
+                "content": [],
+                "stop_reason": None,
+                "usage": {"input_tokens": 3, "output_tokens": 1},
+            },
+        },
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": "anthropic/claude-haiku-4-5-20251001",
+                    "api_key": "test-anthropic-key",
+                    "api_base": f"https://{name}.test",
+                },
+            }
+            for name in ("primary", "backup")
+        ],
+        fallbacks=[{"primary": ["backup"]}],
+        num_retries=0,
+    )
+
+    with respx.mock:
+        respx.post("https://primary.test/v1/messages").mock(
+            return_value=_sse_answer(
+                message_start,
+                ("error", {"type": "error", "error": {"type": error_type, "message": "refused by upstream"}}),
+            )
+        )
+        backup: Final = respx.post("https://backup.test/v1/messages").mock(
+            return_value=_sse_answer(
+                message_start,
+                (
+                    "content_block_start",
+                    {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+                ),
+                (
+                    "content_block_delta",
+                    {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "from backup"}},
+                ),
+                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
+                (
+                    "message_delta",
+                    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 2}},
+                ),
+                ("message_stop", {"type": "message_stop"}),
+            )
+        )
+        stream: Final = await router.aresponses(model="primary", input="Say hello", stream=True)
+        text: Final = "".join(
+            [event.delta async for event in stream if getattr(event, "type", "") == "response.output_text.delta"]
+        )
+
+    assert text == "from backup"
+    assert backup.call_count == 1
+
+
+def test_stream_error_frame_after_text_delivers_the_text_then_the_typed_error_without_resending() -> None:
+    frames: Final = (
+        (
+            "message_start",
+            {
+                "type": "message_start",
+                "message": {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-haiku-4-5-20251001",
+                    "content": [],
+                    "stop_reason": None,
+                    "usage": {"input_tokens": 3, "output_tokens": 1},
+                },
+            },
+        ),
+        (
+            "content_block_start",
+            {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        ),
+        (
+            "content_block_delta",
+            {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Partial"}},
+        ),
+        ("error", {"type": "error", "error": {"type": "rate_limit_error", "message": "refused by upstream"}}),
+    )
+    sse: Final = "".join(f"event: {event}\ndata: {json.dumps(payload)}\n\n" for event, payload in frames)
+    received: Final[list[str]] = []
+
+    with respx.mock:
+        route: Final = respx.post("https://api.anthropic.com/v1/messages").mock(
+            return_value=httpx.Response(200, headers={"content-type": "text/event-stream"}, content=sse.encode())
+        )
+        stream: Final = litellm.completion(
+            model="anthropic/claude-haiku-4-5-20251001",
+            messages=[{"role": "user", "content": "Say hello"}],
+            stream=True,
+            api_key="test-anthropic-key",
+            num_retries=2,
+        )
+        with pytest.raises(MidStreamFallbackError) as exc_info:
+            received.extend(chunk.choices[0].delta.content or "" for chunk in stream)
+
+    assert "".join(received) == "Partial"
+    assert type(exc_info.value.original_exception) is litellm.RateLimitError
+    assert exc_info.value.status_code == 429
+    assert exc_info.value.generated_content == "Partial"
+    assert route.call_count == 1, "a stream that already yielded text must not be sent again"
 
 
 def _message_stream_events(stop_reason: str, stop_details: dict | None) -> tuple[dict, ...]:
