@@ -4,6 +4,7 @@ from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
+import psycopg
 import pytest
 from psycopg import sql
 from pydantic import BaseModel
@@ -13,6 +14,7 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.transactions import ForeignKeyViolation, QueryFailure, UniqueViolation
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.auth_accounts import refused_writes
+from tests.integration._support.client import eventually
 from tests.integration._support.database import private_schema, read_rows, write_rows
 from tests.integration._support.database_relay import dropped_connection_relay, plaintext_database_url
 from tests.integration._support.prisma_clients import connected_proxy_database
@@ -22,6 +24,52 @@ from tests.integration._support.prisma_clients import connected_proxy_database
 def writer() -> Iterator[str]:
     with migrated_database() as url:
         yield url
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_blocked_query_rolls_back_the_whole_transaction_and_releases_the_writer(writer: str) -> None:
+    from litellm.repositories import transactions
+    from litellm.repositories.rows import ConfigRowsRepository
+
+    first, blocked = uuid.uuid4().hex, uuid.uuid4().hex
+    async with connected_proxy_database(writer, writer_connections=1) as client:
+        settings: Final = ConfigRowsRepository(client)
+        await settings.insert(blocked, "1")
+
+        async def change_both() -> None:
+            async with transactions.transaction(client, timeout_ms=30000) as tx:
+                changes: Final = ConfigRowsRepository(tx)
+                await changes.insert(first, "2")
+                await changes.update_rows_param_value_by_param_name(blocked, "3")
+
+        with psycopg.connect(writer) as holder:
+            holder.execute('SELECT 1 FROM "LiteLLM_Config" WHERE param_name = %s FOR UPDATE', (blocked,))
+
+            def waiting_for_row() -> bool:
+                return bool(
+                    read_rows(
+                        "SELECT 1 FROM pg_stat_activity WHERE %s::integer = ANY(pg_blocking_pids(pid))",
+                        (str(holder.info.backend_pid),),
+                        database_url=writer,
+                    )
+                )
+
+            task: Final = asyncio.create_task(change_both())
+            try:
+                await asyncio.to_thread(eventually, waiting_for_row, bool)
+            finally:
+                task.cancel()
+                holder.rollback()
+                await asyncio.gather(task, return_exceptions=True)
+            assert task.cancelled()
+
+        assert await settings.record_by_param_name(first, use_writer=True) is None
+        original: Final = await settings.record_by_param_name(blocked, use_writer=True)
+        assert original is not None and original.param_value == 1
+        with pytest.raises(UniqueViolation) as failure:
+            await settings.insert(blocked, "4")
+        assert failure.value.sqlstate == "23505"
+        assert failure.value.constraint
 
 
 @pytest.mark.asyncio

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::fork_gate::{ForkGate, Refused, RuntimeAlreadyStarted};
 use crate::{Error, Pythonized, panic_to_pyerr, release_gil};
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use litellm_error::Report;
 use pyo3::IntoPyObjectExt;
 use pyo3::exceptions::PyRuntimeError;
@@ -206,7 +206,10 @@ where
             settled,
             result.and_then(|value| value.into_bound_py_any(py)),
         ),
-        Poll::Pending => future_into_py(py, async move { future.await? }),
+        Poll::Pending => {
+            let pending: BoxFuture<'static, PyResult<_>> = future;
+            future_into_py(py, pending.map(Result::flatten))
+        }
     }
 }
 
@@ -552,6 +555,10 @@ asyncio.run(exercise())
         run_async_value(py, async move {
             match mode.as_str() {
                 "error" => Err(PyLookupError::new_err("inline failure")),
+                "pending_error" => {
+                    tokio::task::yield_now().await;
+                    Err(PyLookupError::new_err("deferred failure"))
+                }
                 "pending" => {
                     tokio::task::yield_now().await;
                     Ok(thread::current().id() == caller)
@@ -564,6 +571,7 @@ asyncio.run(exercise())
     #[rstest]
     #[case::ready("ready", "done and await future is True")]
     #[case::error("error", "done and await future is LookupError")]
+    #[case::pending_error("pending_error", "not done and await future is LookupError")]
     #[case::pending("pending", "not done and await future is False")]
     fn an_async_value_settles_inline_only_when_its_first_poll_completes(
         #[from(initialized_python)] python: &InitializedPython,
