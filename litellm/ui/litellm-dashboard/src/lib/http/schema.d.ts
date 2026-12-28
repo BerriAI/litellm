@@ -28733,7 +28733,6 @@ export interface components {
         };
         /** AdminNewMCPServerRequest */
         AdminNewMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -28752,6 +28751,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -40645,6 +40645,8 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            /** Auth Profiles */
+            auth_profiles?: components["schemas"]["ProfileView"][] | "unreadable" | null;
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -43731,6 +43733,11 @@ export interface components {
              */
             value: string;
         };
+        /**
+         * MCPAuth
+         * @enum {string}
+         */
+        MCPAuth: "none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate";
         /** MCPCatalogInstallRequest */
         MCPCatalogInstallRequest: {
             /**
@@ -45515,7 +45522,6 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -45534,6 +45540,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -48778,6 +48785,23 @@ export interface components {
                 number,
                 number
             ];
+        };
+        /**
+         * ProfileView
+         * @description A named account as answers show it: never a secret or a client id.
+         */
+        ProfileView: {
+            auth_type: components["schemas"]["MCPAuth"];
+            /** Id */
+            id: string;
+            /** Oauth2 Flow */
+            oauth2_flow?: "client_credentials" | null;
+            /** Scopes */
+            scopes?: string[] | null;
+            /** Token Endpoint Auth Method */
+            token_endpoint_auth_method?: ("client_secret_basic" | "client_secret_post") | null;
+            /** Token Url */
+            token_url?: string | null;
         };
         /** Prompt */
         Prompt: {
@@ -57218,7 +57242,6 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -57232,6 +57255,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */

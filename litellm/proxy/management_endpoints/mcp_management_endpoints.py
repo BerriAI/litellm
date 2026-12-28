@@ -217,7 +217,12 @@ if MCP_AVAILABLE:
     from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
     from litellm.proxy.management_helpers.utils import management_endpoint_wrapper
     from litellm.proxy.mcp_server.audit import audit_mcp_server, audit_mcp_toolset_change
-    from litellm.proxy.mcp_server.auth_profile_store import AccountsRefused, AccountsWrite, refuse_accounts
+    from litellm.proxy.mcp_server.auth_profile_store import (
+        AccountsRefused,
+        AccountsWrite,
+        refuse_accounts,
+        show_accounts,
+    )
     from litellm.proxy.mcp_server.contracts import TargetCatalog
     from litellm.proxy.mcp_server.db import (
         McpIdentifierConflict,
@@ -428,9 +433,7 @@ if MCP_AVAILABLE:
         )
         payload.oauth2_flow = "client_credentials" if has_m2m_shape else "authorization_code"
 
-    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields) - {
-        "additional_auth"
-    }
+    _VALID_MCP_REQUIRED_FIELDS: Final[frozenset[str]] = frozenset(NewMCPServerRequest.model_fields) - {"auth_profiles"}
 
     def _validate_mcp_required_fields(payload: NewMCPServerRequest) -> None:
         """Validate submission payload against admin-configured mcp_required_fields."""
@@ -1561,23 +1564,33 @@ if MCP_AVAILABLE:
 
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
-        if not _user_is_full_admin(user_api_key_dict):
-            todays: Final = _sanitize_mcp_server_list_for_non_admin(redacted_mcp_servers)
-            # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
-            filtered: Final = connected_app_view is True or any(
-                isinstance(value, str) and value.strip() for value in (team_id, user_id)
+        answer: Final = (
+            redacted_mcp_servers
+            if _user_is_full_admin(user_api_key_dict)
+            else await _non_admin_list(
+                redacted_mcp_servers,
+                user_api_key_dict,
+                # A filter asks what that team, user or connected app can call, and a role lets nobody call a server.
+                filtered=connected_app_view is True
+                or any(isinstance(value, str) and value.strip() for value in (team_id, user_id)),
             )
-            if filtered:
-                return todays
-            if not may(user_api_key_dict, Permission.MCP_SERVER_READ):
-                return await _marked_for_toolsets(todays, user_api_key_dict)
-            every: Final = _redact_mcp_credentials_list(
-                await global_mcp_server_manager.get_all_mcp_servers_unfiltered()
-            )
-            shown: Final = sorted(servers_shown(todays, every, held(user_api_key_dict)), key=_mcp_server_display_order)
-            return await _marked_for_toolsets(shown, user_api_key_dict)
+        )
+        return await show_accounts(
+            _byok_prisma_client, user_api_key_dict, answer, global_mcp_server_manager.config_mcp_servers
+        )
 
-        return redacted_mcp_servers
+    async def _non_admin_list(
+        servers: Sequence[LiteLLM_MCPServerTable], caller: UserAPIKeyAuth, *, filtered: bool
+    ) -> Sequence[LiteLLM_MCPServerTable]:
+        """What a caller who is not a proxy admin sees: today's view, widened by what a role may read."""
+        todays: Final = _sanitize_mcp_server_list_for_non_admin(servers)
+        if filtered:
+            return todays
+        if not may(caller, Permission.MCP_SERVER_READ):
+            return await _marked_for_toolsets(todays, caller)
+        every: Final = _redact_mcp_credentials_list(await global_mcp_server_manager.get_all_mcp_servers_unfiltered())
+        shown: Final = sorted(servers_shown(todays, every, held(caller)), key=_mcp_server_display_order)
+        return await _marked_for_toolsets(shown, caller)
 
     async def _marked_for_toolsets(
         servers: Sequence[LiteLLM_MCPServerTable], caller: UserAPIKeyAuth
@@ -1727,7 +1740,7 @@ if MCP_AVAILABLE:
                 },
             )
 
-        refuse_accounts(payload.additional_auth)
+        refuse_accounts(payload.auth_profiles)
 
         prisma_client: Final = get_prisma_client_or_throw("Database not connected. Connect a database to your proxy")
 
@@ -2319,9 +2332,15 @@ if MCP_AVAILABLE:
             return _sanitize_mcp_server_for_virtual_key(redacted)
         # only a full PROXY_ADMIN sees credential-bearing fields; everyone else
         # goes through the non-admin sanitizer
-        if not _user_is_full_admin(user_api_key_dict):
-            return _shown_to(redacted, user_api_key_dict, by_role=seen_by_role, today=True)
-        return redacted
+        answer: Final = (
+            redacted
+            if _user_is_full_admin(user_api_key_dict)
+            else _shown_to(redacted, user_api_key_dict, by_role=seen_by_role, today=True)
+        )
+        (shown,) = await show_accounts(
+            prisma_client, user_api_key_dict, (answer,), global_mcp_server_manager.config_mcp_servers
+        )
+        return shown
 
     @router.post(
         "/server",
@@ -2428,7 +2447,13 @@ if MCP_AVAILABLE:
                 "MCP server %s created but in-memory registry refresh failed: %s", new_mcp_server.server_id, e
             )
 
-        return _answer_after_write(new_mcp_server, user_api_key_dict)
+        created: Final = _answer_after_write(new_mcp_server, user_api_key_dict)
+        if accounts is None:
+            return created
+        (shown,) = await show_accounts(
+            prisma_client, user_api_key_dict, (created,), global_mcp_server_manager.config_mcp_servers
+        )
+        return shown
 
     @router.post(
         "/server/import",
@@ -2462,7 +2487,7 @@ if MCP_AVAILABLE:
         entries: Final = (
             payload.mcp_servers.values() if isinstance(payload.mcp_servers, Mapping) else payload.mcp_servers
         )
-        refuse_accounts(next((e.additional_auth for e in entries if e.additional_auth is not None), None))
+        refuse_accounts(next((e.auth_profiles for e in entries if e.auth_profiles is not None), None))
 
         return await _import_connectors(
             prisma_client,
@@ -2644,7 +2669,7 @@ if MCP_AVAILABLE:
                 },
             )
 
-        refuse_accounts(payload.additional_auth)
+        refuse_accounts(payload.auth_profiles)
 
         created_by: Final = user_api_key_dict.user_id or LITELLM_PROXY_ADMIN_NAME
         payload_with_credentials: Final = inherit_credentials_from_existing_server(payload)
@@ -3887,7 +3912,13 @@ if MCP_AVAILABLE:
                     exc,
                 )
 
-        return _answer_after_write(mcp_server_record_updated, user_api_key_dict)
+        (shown,) = await show_accounts(
+            prisma_client,
+            user_api_key_dict,
+            (_answer_after_write(mcp_server_record_updated, user_api_key_dict),),
+            global_mcp_server_manager.config_mcp_servers,
+        )
+        return shown
 
     def _answer_after_write(record: LiteLLM_MCPServerTable, caller: UserAPIKeyAuth) -> LiteLLM_MCPServerTable:
         redacted: Final = _redact_mcp_credentials(record)

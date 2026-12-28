@@ -28,9 +28,10 @@ if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, JsonValue])
+# The column is additional_auth; the API, YAML and code call it auth_profiles.
 # to_jsonb, so a database without the column reads as holding no accounts instead of failing
 _SELECT_STORED: Final = (
-    "SELECT server_id, to_jsonb(s) -> 'additional_auth' AS additional_auth, updated_at "
+    "SELECT server_id, to_jsonb(s) -> 'additional_auth' AS auth_profiles, updated_at "
     'FROM "LiteLLM_MCPServerTable" s '
     "WHERE server_id = ANY($1::text[]) AND to_jsonb(s) ->> 'additional_auth' IS NOT NULL"
 )
@@ -38,7 +39,7 @@ _SELECT_STORED: Final = (
 
 class _StoredColumn(TypedDict):
     server_id: ReadOnly[str]
-    additional_auth: ReadOnly[JsonValue]
+    auth_profiles: ReadOnly[JsonValue]
     updated_at: ReadOnly[datetime | None]
 
 
@@ -226,7 +227,7 @@ async def read_stored_auth_profiles(
     rows: Final = _STORED_COLUMNS.validate_python(await client.writer_db.query_raw(_SELECT_STORED, list(seen)))
     if any(_moved(seen[row["server_id"]], row["updated_at"]) for row in rows):
         raise _RowMoved
-    return MappingProxyType({row["server_id"]: row["additional_auth"] for row in rows})
+    return MappingProxyType({row["server_id"]: row["auth_profiles"] for row in rows})
 
 
 async def try_read_stored_auth_profiles(
@@ -258,10 +259,10 @@ def _credential_targets(server: MCPServer) -> tuple[str | None, str | None, str 
 
 def _kept_auth_profiles(previous: MCPServer | None, server: MCPServer) -> LoadedAuthProfiles:
     if previous is None or (
-        previous.additional_auth is not None and _credential_targets(previous) != _credential_targets(server)
+        previous.auth_profiles is not None and _credential_targets(previous) != _credential_targets(server)
     ):
         return LoadedAuthProfiles(None, unreadable=True)
-    return LoadedAuthProfiles(previous.additional_auth, previous.auth_profiles_unreadable)
+    return LoadedAuthProfiles(previous.auth_profiles, previous.auth_profiles_unreadable)
 
 
 def with_stored_auth_profiles(
@@ -276,6 +277,6 @@ def with_stored_auth_profiles(
         else load_auth_profiles(server.server_id, stored.get(server.server_id), signing_key=get_salt_key() or "")
     )
     profiles: Final = loaded.profiles
-    if server.additional_auth == profiles and server.auth_profiles_unreadable == loaded.unreadable:
+    if server.auth_profiles == profiles and server.auth_profiles_unreadable == loaded.unreadable:
         return server
-    return server.model_copy(update={"additional_auth": profiles, "auth_profiles_unreadable": loaded.unreadable})
+    return server.model_copy(update={"auth_profiles": profiles, "auth_profiles_unreadable": loaded.unreadable})

@@ -49,10 +49,10 @@ def store_profiles(
     """Write the column as a save does, without the code under test."""
     rows: Final = encrypt_auth_profiles(server_id, tuple(profiles), None, signing_key=signing_value)
     assert isinstance(rows, tuple), rows
-    write_additional_auth(server_id, json.dumps([dict(row) for row in rows]), touch=touch)
+    write_auth_profiles(server_id, json.dumps([dict(row) for row in rows]), touch=touch)
 
 
-def write_additional_auth(server_id: str, value: str, *, touch: bool = True) -> None:
+def write_auth_profiles(server_id: str, value: str, *, touch: bool = True) -> None:
     stamp: Final[LiteralString] = ", updated_at = NOW() AT TIME ZONE 'UTC'" if touch else ""
     write_rows(
         'UPDATE "LiteLLM_MCPServerTable" SET additional_auth = %s::jsonb' + stamp + " WHERE server_id = %s",

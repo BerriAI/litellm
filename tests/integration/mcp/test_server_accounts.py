@@ -1,4 +1,4 @@
-"""``additional_auth`` on POST and PUT /v1/mcp/server."""
+"""``auth_profiles`` on POST and PUT /v1/mcp/server, and what the server reads show of it."""
 
 import uuid
 from collections.abc import Iterator, Mapping
@@ -19,6 +19,7 @@ from integration._support.auth_accounts import (
     seed_accounts,
     tickets_server,
     use_cluster_database,
+    user_key,
     write_grants,
 )
 from integration._support.auth_profiles import (
@@ -27,8 +28,8 @@ from integration._support.auth_profiles import (
     machine_profile,
     stored_profiles,
 )
-from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
+from integration._support.database import read_rows, write_rows
 from integration._support.mcp import call_tool, mcp_peer, tool_calls
 from integration._support.oauth_server import oauth_server
 from integration._support.process import owned_proxy_process
@@ -39,6 +40,7 @@ from litellm.proxy.mcp_server.stored_auth_profiles import decrypt_auth_profiles
 
 _SERVERS: Final = "LiteLLM_MCPServerTable"
 _CONFIGURED: Final = "configured-tickets"
+_YAML_TOKEN_URL: Final = "https://issuer.invalid/token?tenant=yaml-query"
 
 
 @pytest.fixture(scope="module")
@@ -47,9 +49,12 @@ def cluster(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Cluster]:
         "url": "https://upstream.invalid/mcp",
         "transport": "http",
         "server_id": _CONFIGURED,
-        "additional_auth": [
+        "auth_profiles": [
             bearer_profile("yaml-build", "yaml-token"),
-            {**machine_profile("yaml-robot", client_secret="yaml-secret"), "client_id": "yaml-client"},
+            {
+                **machine_profile("yaml-robot", _YAML_TOKEN_URL, client_secret="yaml-secret"),
+                "client_id": "yaml-client",
+            },
         ],
     }
     with account_cluster(
@@ -68,6 +73,14 @@ def pod(cluster: Cluster, monkeypatch: pytest.MonkeyPatch) -> Gateway:
 def scenario(pod: Gateway) -> Iterator[Scenario]:
     with pod.scenario() as value:
         yield value
+
+
+def _view(identity: str, auth_type: str = "bearer_token", **settings: object) -> dict[str, object]:
+    return {"id": identity, "auth_type": auth_type, **settings}
+
+
+def _without_token_urls(views: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [{name: value for name, value in view.items() if name != "token_url"} for view in views]
 
 
 def _secrets(server_id: str) -> dict[str, tuple[str | None, ...]]:
@@ -98,10 +111,18 @@ def _put(pod: Gateway, server_id: str, **fields: JsonValue) -> dict[str, JsonVal
     return object_value(response.json())
 
 
+def _shown(pod: Gateway, server_id: str, key: str) -> tuple[object, object]:
+    one: Final = pod.request("GET", f"/v1/mcp/server/{server_id}", key=key)
+    every: Final = pod.request("GET", "/v1/mcp/server", key=key)
+    assert (one.status_code, every.status_code) == (200, 200), f"{one.text} {every.text}"
+    (entry,) = [item for item in list_value(every.json()) if object_value(item)["server_id"] == server_id]
+    return one.json().get("auth_profiles"), object_value(entry).get("auth_profiles")
+
+
 def test_create_with_accounts(pod: Gateway, scenario: Scenario) -> None:
     with mcp_peer() as peer, oauth_server() as issuer:
         server: Final = str(uuid.uuid4())
-        token_url: Final = issuer.issuer + "/token"
+        token_url: Final = issuer.issuer + "/token?tenant=stored-query"
         machine: Final = {
             **machine_profile("robot", token_url),
             "scopes": ["read"],
@@ -111,18 +132,86 @@ def test_create_with_accounts(pod: Gateway, scenario: Scenario) -> None:
             peer.url,
             server,
             description="as sent",
-            additional_auth=[bearer_profile("build", "build-token"), machine],
+            auth_profiles=[bearer_profile("build", "build-token"), machine],
         )
         created: Final = pod.request("POST", "/v1/mcp/server", body)
         scenario.cleanups.callback(pod.request, "DELETE", f"/v1/mcp/server/{server}")
         assert created.status_code == 201, created.text
-        assert "additional_auth" not in created.text
+        expected: Final = [
+            _view("build"),
+            _view(
+                "robot",
+                "oauth2",
+                oauth2_flow="client_credentials",
+                token_url=token_url,
+                scopes=["read"],
+                token_endpoint_auth_method="client_secret_basic",
+            ),
+        ]
+
+        assert created.json()["auth_profiles"] == expected
         for name in ("server_name", "alias", "transport", "url", "description"):
             assert created.json()[name] == body[name], name
         written: Final = str(stored_profiles(server))
         assert not any(secret in written for secret in ("build-token", "stub-secret", "stub-client"))
         secrets: Final = {"build": ("build-token",), "robot": ("stub-client", "stub-secret")}
         assert _secrets(server) == secrets
+        for shown in _shown(pod, server, pod.key):
+            assert shown == expected
+        for shown in _shown(pod, server, user_key(scenario, "proxy_admin_viewer")):
+            assert shown == _without_token_urls(expected)
+        member: Final = user_key(scenario, "internal_user", object_permission={"mcp_servers": [server]})
+        assert _shown(pod, server, member) == (None, None)
+
+        read_back: Final = _shown(pod, server, pod.key)[0]
+        assert isinstance(read_back, list)
+        assert _put(pod, server, auth_profiles=read_back)["auth_profiles"] == expected
+        assert _secrets(server) == secrets
+
+
+def test_yaml_server_accounts(pod: Gateway, scenario: Scenario) -> None:
+    expected: Final = [
+        _view("yaml-build"),
+        _view("yaml-robot", "oauth2", oauth2_flow="client_credentials", token_url=_YAML_TOKEN_URL),
+    ]
+    viewer: Final = user_key(scenario, "proxy_admin_viewer")
+    for key, seen in ((pod.key, expected), (viewer, _without_token_urls(expected))):
+        for shown in _shown(pod, _CONFIGURED, key):
+            assert shown == seen
+        answers: Final = tuple(
+            pod.request("GET", path, key=key).text for path in (f"/v1/mcp/server/{_CONFIGURED}", "/v1/mcp/server")
+        )
+        for answer in answers:
+            assert not any(value in answer for value in ("yaml-token", "yaml-secret", "yaml-client"))
+    member: Final = user_key(scenario, "internal_user", object_permission={"mcp_servers": [_CONFIGURED]})
+    virtual: Final = scenario.key(object_permission={"mcp_servers": [_CONFIGURED]})
+    for key in (member, virtual):
+        assert _shown(pod, _CONFIGURED, key) == (None, None)
+
+    write_rows(
+        "INSERT INTO \"LiteLLM_MCPServerTable\" (server_id, transport, url) VALUES (%s, 'http', %s)",
+        (_CONFIGURED, "https://upstream.invalid/mcp"),
+    )
+    scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_MCPServerTable" WHERE server_id = %s', (_CONFIGURED,))
+    assert _shown(pod, _CONFIGURED, pod.key) == (None, None)
+    seed_accounts(_CONFIGURED, "row")
+    assert _shown(pod, _CONFIGURED, pod.key) == ([_view("row")], [_view("row")])
+
+
+def test_an_edit_keeps_auth_profiles_it_leaves_out_and_an_empty_list_clears_them(
+    pod: Gateway, scenario: Scenario
+) -> None:
+    with tickets_server(scenario, "build") as tickets:
+        server: Final = tickets.server
+        key: Final = scenario.key(object_permission={"mcp_servers": [server]})
+        write_grants(key_holder(key), {server: "build"})
+        tickets.settles((pod,), key, bearer("build-token"))
+
+        assert _put(pod, server, description="edited")["auth_profiles"] == [_view("build")]
+        tickets.settles((pod,), key, bearer("build-token"))
+
+        assert _put(pod, server, auth_profiles=[])["auth_profiles"] == []
+        tickets.settles((pod,), key, (500, None))
 
 
 def test_update_meanings(pod: Gateway, scenario: Scenario) -> None:
@@ -130,34 +219,39 @@ def test_update_meanings(pod: Gateway, scenario: Scenario) -> None:
         server: Final = tickets.server
         before: Final = stored_profiles(server)
 
-        _put(pod, server, description="edited")
+        unchanged: Final = _put(pod, server, description="edited")
+        assert unchanged.get("auth_profiles") == [_view("keep"), _view("change"), _view("drop")]
         assert stored_profiles(server) == before
 
-        _put(
+        answer: Final = _put(
             pod,
             server,
-            additional_auth=[
+            auth_profiles=[
                 bearer_profile("keep", None),
                 bearer_profile("change", "changed-token"),
                 bearer_profile("add", "add-token"),
             ],
         )
+        assert answer["auth_profiles"] == [_view("keep"), _view("change"), _view("add")]
         assert _secrets(server) == {"keep": ("keep-token",), "change": ("changed-token",), "add": ("add-token",)}
 
         machine: Final = {**machine_profile("robot", issuer.issuer + "/token"), "scopes": ["read"]}
-        _put(pod, server, additional_auth=[bearer_profile("keep", None), machine])
+        _put(pod, server, auth_profiles=[bearer_profile("keep", None), machine])
+        read_back: Final = _shown(pod, server, pod.key)[0]
+        assert isinstance(read_back, list)
         secrets: Final = _secrets(server)
-        _put(pod, server, additional_auth=[bearer_profile("keep", None), {**machine, "client_secret": None}])
+        assert _put(pod, server, auth_profiles=read_back)["auth_profiles"] == read_back
         assert _secrets(server) == secrets
 
         for emptied in (None, []):
-            _put(pod, server, additional_auth=[bearer_profile("again", "again-token")])
+            _put(pod, server, auth_profiles=[bearer_profile("again", "again-token")])
             assert _secrets(server) == {"again": ("again-token",)}
-            _put(pod, server, additional_auth=emptied)
+            assert _put(pod, server, auth_profiles=emptied)["auth_profiles"] == []
+            assert _shown(pod, server, pod.key) == ([], [])
             assert stored_profiles(server) == []
 
     with tickets_server(scenario) as plain:
-        _put(pod, plain.server, additional_auth=[])
+        assert "auth_profiles" not in _put(pod, plain.server, auth_profiles=[])
         assert stored_profiles(plain.server) is None
 
 
@@ -181,9 +275,9 @@ def test_wrong_server_kind(pod: Gateway, scenario: Scenario, kind: Mapping[str, 
     posted: Final = pod.request(
         "POST",
         "/v1/mcp/server",
-        _body("https://upstream.invalid/mcp", created, **kind, additional_auth=accounts),
+        _body("https://upstream.invalid/mcp", created, **kind, auth_profiles=accounts),
     )
-    assert posted.status_code == 400 and "additional_auth" in posted.text, posted.text
+    assert posted.status_code == 400 and "auth_profiles" in posted.text, posted.text
     assert not rows_of_server(created)
 
     with tickets_server(scenario) as tickets:
@@ -191,12 +285,12 @@ def test_wrong_server_kind(pod: Gateway, scenario: Scenario, kind: Mapping[str, 
         turned: Final = pod.request(
             "PUT",
             "/v1/mcp/server",
-            {"server_id": tickets.server, "description": "edited", **kind, "additional_auth": accounts},
+            {"server_id": tickets.server, "description": "edited", **kind, "auth_profiles": accounts},
         )
-        assert turned.status_code == 400 and "additional_auth" in turned.text, turned.text
+        assert turned.status_code == 400 and "auth_profiles" in turned.text, turned.text
         assert rows_of_server(tickets.server) == before
     for missing in (f"unknown-{uuid.uuid4().hex}", _CONFIGURED):
-        absent = pod.request("PUT", "/v1/mcp/server", {"server_id": missing, "additional_auth": accounts})
+        absent = pod.request("PUT", "/v1/mcp/server", {"server_id": missing, "auth_profiles": accounts})
         assert absent.status_code == 404, absent.text
 
 
@@ -213,11 +307,11 @@ def test_accounts_keep_a_server_a_kind_that_takes_them(
         kept: Final = pod.request(
             "PUT", "/v1/mcp/server", {"server_id": holding.server, "description": "edited", **sent}
         )
-        assert kept.status_code == 400 and "additional_auth" in kept.text, kept.text
+        assert kept.status_code == 400 and "auth_profiles" in kept.text, kept.text
         assert rows_of_server(holding.server) == before
 
         _put(pod, plain.server, **sent)
-        _put(pod, holding.server, **sent, additional_auth=[])
+        _put(pod, holding.server, **sent, auth_profiles=[])
         assert stored_profiles(holding.server) == []
         _put(pod, holding.server, **sent)
 
@@ -250,8 +344,9 @@ def test_a_renamed_account_keeps_its_holders(pod: Gateway, scenario: Scenario) -
         write_grants(key_holder(key), {server: "Build"})
         tickets.settles((pod,), key, bearer("Build-token"))
 
-        _put(pod, server, additional_auth=[bearer_profile("build", None)])
+        renamed: Final = _put(pod, server, auth_profiles=[bearer_profile("build", None)])
 
+        assert renamed["auth_profiles"] == [_view("build")]
         assert _secrets(server) == {"build": ("Build-token",)}
         tickets.settles((pod,), key, bearer("Build-token"))
 
@@ -274,7 +369,7 @@ def test_a_new_key_uses_an_account_saved_through_the_api(
 ) -> None:
     with tickets_server(scenario) as tickets:
         server: Final = tickets.server
-        _put(pod, server, additional_auth=[account])
+        _put(pod, server, auth_profiles=[account])
         generated: Final = eventually(
             lambda: _generate(pod, server, "BUILD"), lambda answer: answer.status_code == 200, seconds=30
         )
@@ -322,14 +417,14 @@ def test_another_pod_makes_the_key_at_once(pod: Gateway, scenario: Scenario, clu
         tickets_server(scenario) as tickets,
         joined_pod(cluster, tmp_path, {"PROXY_CONFIG_RELOAD_INTERVAL_SECONDS": "3600"}) as other,
     ):
-        _put(pod, tickets.server, additional_auth=[bearer_profile("build", "build-token")])
+        _put(pod, tickets.server, auth_profiles=[bearer_profile("build", "build-token")])
         added: Final = _generate(other, tickets.server, "build")
         assert added.status_code == 200, added.text
         scenario.cleanups.callback(pod.request, "POST", "/key/delete", {"keys": [added.json()["key"]]})
 
         server: Final = str(uuid.uuid4())
         body: Final = _body(
-            "https://upstream.invalid/mcp", server, additional_auth=[bearer_profile("build", "build-token")]
+            "https://upstream.invalid/mcp", server, auth_profiles=[bearer_profile("build", "build-token")]
         )
         created: Final = pod.request("POST", "/v1/mcp/server", body)
         assert created.status_code == 201, created.text
@@ -341,7 +436,7 @@ def test_another_pod_makes_the_key_at_once(pod: Gateway, scenario: Scenario, clu
 
 def test_a_saved_account_gets_a_token_from_a_private_token_url(pod: Gateway, scenario: Scenario) -> None:
     with tickets_server(scenario) as tickets, oauth_server(mint=lambda _: "robot-token") as issuer:
-        _put(pod, tickets.server, additional_auth=[machine_profile("robot", issuer.issuer + "/token")])
+        _put(pod, tickets.server, auth_profiles=[machine_profile("robot", issuer.issuer + "/token")])
         generated: Final = _generate(pod, tickets.server, "robot")
         assert generated.status_code == 200, generated.text
         key: Final = string_value(generated.json()["key"])
@@ -356,7 +451,7 @@ def test_remove_in_use(pod: Gateway, scenario: Scenario) -> None:
         write_grants(key_holder(key), {server: "used"})
         tickets.settles((pod,), key, bearer("used-token"))
 
-        _put(pod, server, additional_auth=[])
+        _put(pod, server, auth_profiles=[])
         assert stored_profiles(server) == []
 
         assert grants_of(key_holder(key)) == {server: "used"}
@@ -381,7 +476,7 @@ def test_all_or_nothing(pod: Gateway, scenario: Scenario, failing: str) -> None:
         return sql.SQL("{} AND NEW.additional_auth IS NOT NULL").format(identity)
 
     with mcp_peer() as peer:
-        body: Final = _body(peer.url, created, additional_auth=accounts)
+        body: Final = _body(peer.url, created, auth_profiles=accounts)
         with refused_writes(_SERVERS, condition(created), at_commit=failing == "commit"):
             refused: Final = pod.request("POST", "/v1/mcp/server", body)
         assert refused.status_code >= 400, refused.text
@@ -393,7 +488,7 @@ def test_all_or_nothing(pod: Gateway, scenario: Scenario, failing: str) -> None:
     with tickets_server(scenario, "old") as tickets:
         server: Final = tickets.server
         before: Final = rows_of_server(server)
-        edit: Final[dict[str, JsonValue]] = {"server_id": server, "description": "edited", "additional_auth": accounts}
+        edit: Final[dict[str, JsonValue]] = {"server_id": server, "description": "edited", "auth_profiles": accounts}
         with refused_writes(_SERVERS, condition(server), at_commit=failing == "commit"):
             # As on main, a PUT that hits a database error drops its connection, so it must not be reused.
             rejected: Final = pod.request("PUT", "/v1/mcp/server", edit, headers={"Connection": "close"})
@@ -433,7 +528,7 @@ def test_requests_without_the_field(pod: Gateway, scenario: Scenario) -> None:
         for response, status in sent:
             assert response.status_code == status, response.text
         for response, _ in sent[3:]:
-            assert "additional_auth" not in response.text
+            assert "auth_profiles" not in response.text
         assert stored_profiles(server) == before
         key: Final = scenario.key(object_permission={"mcp_servers": [server]})
         assert call_tool(pod, key, server, f"{tickets.alias}-add", {"a": 2, "b": 3}).status_code == 200
@@ -453,12 +548,12 @@ def test_no_secret_leaves(pod: Gateway, scenario: Scenario, cluster: Cluster, tm
         candidate: Final = owned.gateway
         server: Final = str(uuid.uuid4())
         scenario.cleanups.callback(pod.request, "DELETE", f"/v1/mcp/server/{server}")
-        valid: Final = _body(peer.url, server, additional_auth=_secret_accounts())
+        valid: Final = _body(peer.url, server, auth_profiles=_secret_accounts())
         answers: Final = [
             candidate.request("POST", "/v1/mcp/server", valid),
             candidate.request("POST", "/v1/mcp/server", {**valid, "transport": "canary"}),
             *(
-                candidate.request("PUT", "/v1/mcp/server", {"server_id": server, "additional_auth": refused})
+                candidate.request("PUT", "/v1/mcp/server", {"server_id": server, "auth_profiles": refused})
                 for refused in (
                     _secret_accounts(token_url="not-a-url"),
                     _secret_accounts(id="build"),
@@ -466,15 +561,13 @@ def test_no_secret_leaves(pod: Gateway, scenario: Scenario, cluster: Cluster, tm
                     {"accounts": _secret_accounts()},
                 )
             ),
-            candidate.request("PUT", "/v1/mcp/server", {"server_id": server, "additional_auth": _secret_accounts()}),
+            candidate.request("PUT", "/v1/mcp/server", {"server_id": server, "auth_profiles": _secret_accounts()}),
             candidate.request("GET", f"/v1/mcp/server/{server}"),
         ]
         assert [answer.status_code for answer in answers] == [201, 422, 400, 400, 400, 400, 202, 200], [
             answer.text for answer in answers
         ]
-        assert [
-            row["id"] for row in TypeAdapter(list[dict[str, JsonValue]]).validate_python(stored_profiles(server))
-        ] == [
+        assert [object_value(entry)["id"] for entry in list_value(answers[-1].json()["auth_profiles"])] == [
             "build",
             "robot",
         ]
@@ -497,18 +590,41 @@ def test_accounts_only_edits(pod: Gateway, scenario: Scenario) -> None:
     with tickets_server(scenario) as tickets:
         server: Final = tickets.server
         before: Final = _updated_at(server)
-        _put(pod, server, additional_auth=[bearer_profile("build", "build-token")])
+        _put(pod, server, auth_profiles=[bearer_profile("build", "build-token")])
         assert _updated_at(server) != before
         assert _secrets(server) == {"build": ("build-token",)}
-        _put(pod, server, transport="stdio", command="python3", args=["-V"], additional_auth=None)
-        _put(pod, server, additional_auth=[])
+        turned: Final = _put(pod, server, transport="stdio", command="python3", args=["-V"], auth_profiles=None)
+        assert turned["auth_profiles"] == []
+        assert _put(pod, server, auth_profiles=[])["auth_profiles"] == []
         assert stored_profiles(server) == []
+
+
+def _renamed(table: str, column: str) -> tuple[str, str]:
+    alter: Final = f'ALTER TABLE "{table}" RENAME COLUMN'
+    return f"{alter} {column} TO {column}_away", f"{alter} {column}_away TO {column}"
+
+
+def test_unreadable_accounts_are_never_shown_as_none(pod: Gateway, scenario: Scenario) -> None:
+    with tickets_server(scenario, "used") as tickets:
+        server: Final = tickets.server
+        away_accounts, back_accounts = _renamed("LiteLLM_MCPServerTable", "additional_auth")
+        write_rows(away_accounts, ())
+        try:
+            every: Final = pod.request("GET", "/v1/mcp/server")
+        finally:
+            write_rows(back_accounts, ())
+        assert every.status_code == 200, every.text
+        shown: Final = {
+            object_value(entry)["server_id"]: object_value(entry).get("auth_profiles")
+            for entry in list_value(every.json())
+        }
+        assert shown[server] == "unreadable", every.text
 
 
 @pytest.mark.parametrize("path", ("/mcp-rest/test/connection", "/mcp-rest/test/tools/list"))
 def test_a_server_test_refuses_accounts(pod: Gateway, path: str) -> None:
     with mcp_peer() as peer:
-        body: Final = _body(peer.url, str(uuid.uuid4()), additional_auth=[bearer_profile("build", "build-token")])
+        body: Final = _body(peer.url, str(uuid.uuid4()), auth_profiles=[bearer_profile("build", "build-token")])
         refused: Final = pod.request("POST", path, body)
         assert refused.status_code == 400, refused.text
         assert "POST or PUT /v1/mcp/server" in refused.text and "build-token" not in refused.text
