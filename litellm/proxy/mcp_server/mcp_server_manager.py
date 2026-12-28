@@ -7156,6 +7156,8 @@ class MCPServerManager:
         guardrail_auth: UserAPIKeyAuth | None,
         guardrail_context: Mapping[str, object] | None,
         litellm_logging_obj: "LiteLLMLoggingObj | None",
+        *,
+        register_tool_names: bool = True,
     ) -> MCPTool | BlockedTool | None:
         """The definition the upstream lists now, or None when it does not list ``name``."""
         from litellm.proxy.mcp_server.catalog import prepare_tool_listing_headers
@@ -7177,6 +7179,7 @@ class MCPServerManager:
             ),
             record_listing=False,
             use_tool_list_cache=False,
+            register_tool_names=register_tool_names,
         )
         selected: Final = tuple(tool for tool in upstream if tool.name == name)
         if not selected:
@@ -7374,6 +7377,11 @@ class MCPServerManager:
         initial_data: Final = proxy_logging_obj.convert_mcp_to_llm_format(mcp_request_obj, pre_hook_kwargs)
 
         def guarded() -> bool:
+            if saved_tool is not None:
+                return proxy_logging_obj.request_has_pre_call_guardrails(
+                    {**initial_data, MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ())},
+                    GuardrailEventHooks.pre_mcp_call,
+                )
             return proxy_logging_obj.has_pre_call_guardrails(
                 TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
                 event_type=GuardrailEventHooks.pre_mcp_call,
@@ -7396,6 +7404,7 @@ class MCPServerManager:
                 guardrail_auth=checked_auth,
                 guardrail_context=guardrail_context,
                 litellm_logging_obj=litellm_logging_obj,
+                register_tool_names=saved_tool is None,
             )
 
         checked_tool: Final = await self._tool_for_hooks(name, server, saved_tool, listed_caller, guarded, fetch)

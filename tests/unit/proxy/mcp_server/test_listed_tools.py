@@ -387,6 +387,9 @@ class _Gateway:
     def upstream_answers(self, effect: object) -> None:
         self.fetch.side_effect = effect
 
+    def another_server_also_lists_search(self) -> None:
+        self.manager.tool_name_to_mcp_server_name_mapping["search"] = "listed later"
+
     def wait(self, seconds: float) -> None:
         self.clock.now += seconds
 
@@ -487,16 +490,31 @@ class TestToolsListSavesOnlyForAReader:
         assert gateway.remembers()
 
     @pytest.mark.asyncio
-    async def test_a_guardrail_that_picks_its_own_calls_is_told_and_cannot_fail_the_refresh(
+    async def test_a_guardrail_that_picks_calls_by_tool_name_is_told_the_saved_then_the_current_definition(
         self, gateway: _Gateway
     ) -> None:
         guardrail: Final = _PicksItsOwnCalls()
         _load(guardrail)
         await gateway.list()
         guardrail.judged.clear()
+        gateway.upstream(_tool(description="v2"))
+        await gateway.call()
         gateway.wait(_FRESH_SECONDS)
         await gateway.call()
-        assert guardrail.judged == ["v1"]
+        assert (guardrail.judged[0], guardrail.judged[-1]) == ("v1", "v2")
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_picks_calls_by_tool_name_does_not_hold_up_another_guardrails_refresh(
+        self, gateway: _Gateway
+    ) -> None:
+        other: Final = _RecordingGuardrail()
+        _load(_PicksItsOwnCalls())
+        _load(other)
+        await gateway.list()
+        gateway.upstream(_tool(description="v2"))
+        gateway.wait(_FRESH_SECONDS)
+        await gateway.call()
+        assert other.judged[-1] == "v2"
 
 
 class TestAGuardrailJudgesARecentDefinition:
@@ -599,6 +617,18 @@ class TestAGuardrailJudgesARecentDefinition:
         for _ in range(3):
             await gateway.call()
         assert (guardrail.judged[-3:], gateway.fetch.await_count) == (["v1"] * 3, 2)
+
+    @pytest.mark.asyncio
+    async def test_a_refresh_does_not_take_a_shared_tool_name_from_another_server(self, gateway: _Gateway) -> None:
+        guardrail: Final = _RecordingGuardrail()
+        _load(guardrail)
+        await gateway.list()
+        gateway.another_server_also_lists_search()
+        gateway.upstream(_tool(description="v2"))
+        gateway.wait(_FRESH_SECONDS)
+        await gateway.call()
+        assert guardrail.judged[-1] == "v2"
+        assert gateway.manager.tool_name_to_mcp_server_name_mapping["search"] == "listed later"
 
     @pytest.mark.asyncio
     async def test_a_call_cancelled_during_the_refresh_leaves_it_to_the_next_call(
