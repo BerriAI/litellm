@@ -11,7 +11,7 @@ from typing_extensions import assert_never
 
 import litellm
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, loads_json_object
-from litellm.litellm_core_utils.prompt_templates.common_utils import is_unrendered_block_without_text
+from litellm.litellm_core_utils.prompt_templates.common_utils import TOOL_ERROR_MARKER, is_unrendered_block_without_text
 from litellm.litellm_core_utils.prompt_templates.factory import sanitize_anthropic_tool_use_id
 from litellm.types.utils import TokenCountMessagesFormat
 
@@ -162,9 +162,6 @@ def tool_result_text_part(block: object) -> str | None:
 def tool_result_text_parts(tool_result: Mapping[str, object]) -> tuple[str, ...]:
     parts: Final = map(tool_result_text_part, _list_items(tool_result.get("content")))
     return tuple(part for part in parts if part is not None)
-
-
-TOOL_ERROR_MARKER: Final = "[tool error]"
 
 
 def tool_error_text(text: str) -> str:

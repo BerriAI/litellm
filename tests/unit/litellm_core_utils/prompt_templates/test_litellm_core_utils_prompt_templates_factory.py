@@ -12075,6 +12075,28 @@ def test_a_failed_tool_result_reaches_bedrock_claude_and_nova_with_status_error(
     assert "status" not in cast(Mapping[str, object], _bedrock_deploy_result(model, succeeded))
 
 
+_ONE_PIXEL_PNG: Final = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+def test_a_failed_tool_result_with_an_image_reaches_bedrock_claude_marked_in_text_without_status() -> None:
+    parts: Final = [
+        {"type": "text", "text": "screenshot of the failed deploy"},
+        {"type": "image_url", "image_url": {"url": _ONE_PIXEL_PNG}},
+    ]
+    failed: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=parts, is_error=True)
+    succeeded: Final = ChatCompletionToolMessage(role="tool", tool_call_id="call_deploy", content=parts)
+
+    model: Final = "converse/us.anthropic.claude-haiku-5-5"
+    failed_result: Final = cast(Mapping[str, object], _bedrock_deploy_result(model, failed))
+    succeeded_result: Final = cast(Mapping[str, object], _bedrock_deploy_result(model, succeeded))
+
+    assert "status" not in failed_result
+    assert failed_result["content"] == [{"text": "[tool error]"}, *cast(list[object], succeeded_result["content"])]
+
+
 @pytest.mark.parametrize(
     "model",
     [

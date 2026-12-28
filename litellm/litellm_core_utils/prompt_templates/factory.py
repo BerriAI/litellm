@@ -85,6 +85,7 @@ from litellm.types.utils import GenericImageParsingChunk
 
 from .common_utils import (
     DEFS_MAX_INLINED_BYTES,
+    TOOL_ERROR_MARKER,
     DefsInliningBudgetExceededError,
     as_openai_image_part,
     converse_redacted_content,
@@ -5815,8 +5816,17 @@ def _convert_to_bedrock_tool_call_result(
     message.get("name", "")
     id: Final = _sanitize_bedrock_tool_use_id(str(message.get("tool_call_id", str(uuid.uuid4()))))
 
-    tool_result: Final = BedrockToolResultBlock(content=tool_result_content_blocks, toolUseId=id)
-    if reads_status and message.get("is_error") is True:
+    marks_failure: Final = reads_status and message.get("is_error") is True
+    takes_status: Final = marks_failure and all(
+        "text" in block or "searchResult" in block for block in tool_result_content_blocks
+    )
+    content: Final = (
+        [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *tool_result_content_blocks]
+        if marks_failure and not takes_status
+        else tool_result_content_blocks
+    )
+    tool_result: Final = BedrockToolResultBlock(content=content, toolUseId=id)
+    if takes_status:
         tool_result["status"] = "error"
     elif used_search_results:
         tool_result["status"] = "success"
