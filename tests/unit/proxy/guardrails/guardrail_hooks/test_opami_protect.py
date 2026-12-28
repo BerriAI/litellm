@@ -439,6 +439,36 @@ async def test_the_callers_own_metadata_headers_are_checked(monkeypatch, route):
     assert (data["metadata"]["headers"]["note"], logged) == ("[PERSON_1]", "[PERSON_1]")
 
 
+_NESTED_MCP: Final = {
+    "type": "mcp",
+    "server_label": "crm",
+    "server_url": "https://made-up.example/mcp",
+    "authorization": "made-up-credential",
+    "headers": {"x-key": "made-up-header"},
+    "server_description": "reads the CRM",
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "additional_tools", "role": "developer", "tools": [_NESTED_MCP]},
+        {"type": "configuration_update", "tools": {"add": [{"definition": _NESTED_MCP}]}},
+        {"type": "configuration_update", "tools": {"replace": [{"definition": _NESTED_MCP}]}},
+    ],
+    ids=["additional_tools", "update_add", "update_replace"],
+)
+async def test_the_credential_of_a_nested_tool_never_reaches_the_api(monkeypatch, item):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/responses")
+
+    await proxy.hide({"model": "m", "input": [item, {"role": "user", "content": "Ana Silva"}]}, "aresponses")
+
+    sent = json.dumps([request["json"] for request in api.requests])
+    assert ("made-up" in sent, "reads the CRM" in sent) == (False, True)
+
+
 def _stamping_proxy(monkeypatch: pytest.MonkeyPatch, api: "FakeOpami") -> Proxy:
     """A proxy that overwrites `user` with the hash of the authenticated virtual key."""
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions", key=KEY_HASH)
@@ -1914,6 +1944,8 @@ async def test_the_websocket_form_of_responses_is_refused(monkeypatch):
 
 
 _FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["vs_1"]}]}
+_OWN_MCP: Final = {"type": "mcp", "server_label": "crm", "server_url": "litellm_proxy/mcp/crm"}
+_UPDATE: Final = {"type": "configuration_update", "tools": {"add": [{"definition": _FILE_SEARCH["tools"][0]}]}}
 
 
 @pytest.mark.asyncio
@@ -1925,6 +1957,9 @@ _FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["v
         (None, "acompletion", _FILE_SEARCH, "file_search"),
         (None, "anthropic_messages", _FILE_SEARCH, "file_search"),
         (None, "aresponses", {"input": [{"type": "additional_tools", **_FILE_SEARCH}]}, "file_search"),
+        (None, "aresponses", {"extra_body": {"input": [{"type": "additional_tools", **_FILE_SEARCH}]}}, "file_search"),
+        (None, "aresponses", {"input": [_UPDATE]}, "file_search"),
+        (None, "aresponses", {"input": [{"type": "additional_tools", "tools": [_OWN_MCP]}]}, "MCP tools"),
         (WebSearchInterceptionLogger, "aresponses", {"tools": [{"type": "web_search"}]}, "web search"),
         (WebSearchInterceptionLogger, "acompletion", {"web_search_options": {}}, "web search"),
         (

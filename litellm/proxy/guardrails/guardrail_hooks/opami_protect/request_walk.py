@@ -155,6 +155,8 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
         ),
         "mcp_server": _shape("name type !authorization_token !headers !url"),
         "function": _shape("name", {"provider_specific_fields": "provider"}),
+        "tool_update": _shape("", {"add": "tool_update_entry", "replace": "tool_update_entry"}),
+        "tool_update_entry": _shape("", {"definition": "tool", "reference": "tool"}),
         "options": _shape("effort format summary ttl type voice"),
         "text_options": _shape("verbosity", {"format": "format"}),
         "format": _shape("name type", {"json_schema": "format"}),
@@ -191,10 +193,12 @@ _TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
             "search_result_location url_citation",
             _shape("container_id file_id type"),
         ),
+        "additional_tools": _shape("id role type", {"tools": "tool"}),
         "base64": _shape("media_type type ^data"),
         "code_interpreter_call": _shape("container_id id status type", {"outputs": "part"}),
         "compaction": _shape("id type ~encrypted_content"),
         "computer_screenshot": _shape("file_id type ^image_url"),
+        "configuration_update": _shape("id type", {"tools": "tool_update"}),
         "content": _shape("type", {"content": "part"}),
         "document": _shape("type", {"cache_control": "options", "citations": "options", "source": "part"}),
         "file": _shape("file_id type", {"file": "file_reference"}),
@@ -565,9 +569,9 @@ def _has_key(value: object, names: Sequence[str], depth: int = 0) -> bool:
     return any(_has_key(entry, names, depth + 1) for entry in nested)
 
 
-async def _proxy_runs_a_tool(tools: object) -> bool:
+async def _proxy_runs_a_tool(tools: Sequence[Mapping[str, object]]) -> bool:
     """Whether LiteLLM itself would call one of these MCP tools and send the model its result."""
-    mcp: Final = tuple(tool for tool in map(as_object, as_array(tools) or ()) if tool and tool.get("type") == "mcp")
+    mcp: Final = tuple(tool for tool in tools if tool.get("type") == "mcp")
     if not mcp:
         return False
     from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
@@ -575,7 +579,20 @@ async def _proxy_runs_a_tool(tools: object) -> bool:
     return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp))
 
 
-def _run_by_this_proxy(payload: Mapping[str, object]) -> str | None:
+def _offered_tools(payload: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    """Every tool a request defines: in `tools`, and in the `input` items that add or replace tools."""
+    from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
+    from litellm.responses.additional_tools import additional_tools_in_input
+
+    listed: Final = (
+        *(as_array(payload.get("tools")) or ()),
+        *additional_tools_in_input(payload.get("input")),
+        *configuration_update_tool_definitions(payload.get("input")),
+    )
+    return tuple(filter(None, map(as_object, listed)))
+
+
+def _run_by_this_proxy(payload: Mapping[str, object], tools: Sequence[Mapping[str, object]]) -> str | None:
     """A tool of this request that LiteLLM itself would run, sending the model its result unchecked."""
     from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
     from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
@@ -585,11 +602,8 @@ def _run_by_this_proxy(payload: Mapping[str, object]) -> str | None:
         is_web_search_tool_responses,
     )
     from litellm.llms.litellm_proxy.skills.constants import LITELLM_SKILL_ID_PREFIX
-    from litellm.responses.additional_tools import additional_tools_in_input
 
     configured: Final = litellm.logging_callback_manager.callback_is_active
-    listed: Final = (*(as_array(payload.get("tools")) or ()), *additional_tools_in_input(payload.get("input")))
-    tools: Final = tuple(filter(None, map(as_object, listed)))
     types: Final = tuple(tool.get("type") for tool in tools)
     if "file_search" in types:
         return "the `file_search` tool"
@@ -635,9 +649,9 @@ async def refused_form(data: MutableRequest) -> str | None:
             return "it does not take `domain_secrets`, which are credentials"
         if _has_key(payload.get("data_sources"), _DATA_SOURCE_KEYS):
             return "it does not take `data_sources` with keys"
-        if ran := _run_by_this_proxy(payload):
+        if ran := _run_by_this_proxy(payload, tools := _offered_tools(payload)):
             return f"this proxy would run {ran} itself and send the model a result it cannot check"
-        if await _proxy_runs_a_tool(payload.get("tools")):
+        if await _proxy_runs_a_tool(tools):
             return "it cannot check the results of MCP tools this proxy runs itself"
     return None
 
