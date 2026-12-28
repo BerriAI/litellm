@@ -10,10 +10,6 @@ from litellm.repositories import rust_database
 from litellm.rust_bridge._rust import RustProxyModelRepository
 
 
-class ModelIdTaken(Exception):
-    """A stored deployment already has the id a new one was given."""
-
-
 async def _publish_written(model_id: str) -> None:
     from litellm.proxy.common_utils.config_sync_pubsub import publish_model_rows_written
 
@@ -42,7 +38,7 @@ class ProxyModelRepository:
         written_by: str,
     ) -> StoredProxyModel:
         """Stores a deployment whose ``litellm_params`` and ``model_info`` are JSON objects as text, the params already
-        encrypted. Raises ``ModelIdTaken`` when a stored one has its id."""
+        encrypted."""
         row: Final = await rust_database.required_repository(RustProxyModelRepository).insert(
             model_id=model_id,
             model_name=model_name,
@@ -51,8 +47,6 @@ class ProxyModelRepository:
             blocked=blocked,
             written_by=written_by,
         )
-        if row is None:
-            raise ModelIdTaken(f"A model with id {model_id} is already stored")
         await _publish_written(model_id)
         return StoredProxyModel.model_validate_json(row)
 

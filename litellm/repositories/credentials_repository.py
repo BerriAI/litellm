@@ -54,19 +54,16 @@ class CredentialsRepository:
         )
         return None if row is None else _to_model(row)
 
-    async def create(self, credential: CredentialItem, *, written_by: str) -> bool:
-        """Stores ``credential``. False when its name is taken."""
+    async def create(self, credential: CredentialItem, *, written_by: str) -> None:
         columns: Final = credential.model_dump(include={"credential_values", "credential_info"})
-        created: Final = await rust_database.required_repository(RustCredentialRepository).insert(
+        await rust_database.required_repository(RustCredentialRepository).insert(
             credential_name=credential.credential_name,
             display_name=credential.display_name,
             credential_values=json.dumps(columns["credential_values"]),
             credential_info=json.dumps(columns["credential_info"]),
             written_by=written_by,
         )
-        if created:
-            await _publish_change()
-        return created
+        await _publish_change()
 
     async def update_by_name(self, credential: CredentialItem, *, written_by: str) -> bool:
         """Replaces what the credential of that name holds. False when there is none."""

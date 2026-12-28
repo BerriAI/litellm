@@ -44,12 +44,11 @@ pub(super) async fn find_credential(
     .await?)
 }
 
-/// Whether `credential` was stored, which it is not when its name is taken.
 pub(super) async fn insert_credential(
     executor: impl PgExecutor<'_>,
     credential: &StoredCredential,
-) -> Result<bool, Error> {
-    let stored = sqlx::query_file!(
+) -> Result<(), Error> {
+    sqlx::query_file!(
         "src/credential/queries/insert_credential.sql",
         credential.credential_name,
         credential.display_name,
@@ -57,9 +56,9 @@ pub(super) async fn insert_credential(
         Json(&credential.credential_info) as _,
         credential.written_by
     )
-    .execute(executor)
+    .fetch_one(executor)
     .await?;
-    Ok(stored.rows_affected() > 0)
+    Ok(())
 }
 
 /// Whether a row had the name of `credential`, which replaces what that row held.
@@ -100,7 +99,7 @@ mod tests {
 
     use rstest::rstest;
     use serde_json::value::RawValue;
-    use sqlx::{PgPool, Postgres, Transaction};
+    use sqlx::{Acquire, PgPool, Postgres, Transaction};
 
     use super::{
         delete_credential, find_credential, find_credentials, insert_credential, update_credential,
@@ -297,10 +296,16 @@ mod tests {
         leave_utc(&mut tx).await?;
         clear_credentials(&mut tx).await?;
 
-        let first = insert_credential(&mut *tx, &credential("shared", "first")?).await?;
-        let second = insert_credential(&mut *tx, &credential("shared", "second")?).await?;
-
-        assert_eq!((first, second), (true, false));
+        insert_credential(&mut *tx, &credential("shared", "first")?).await?;
+        let mut conflict = tx.begin().await?;
+        let error = insert_credential(&mut *conflict, &credential("shared", "second")?)
+            .await
+            .expect_err("duplicate insert");
+        assert_eq!(
+            error.failure(),
+            Some(litellm_db::DbFailure::UniqueViolation)
+        );
+        conflict.rollback().await?;
         assert_eq!(
             rows(&mut tx).await?,
             serde_json::json!([{

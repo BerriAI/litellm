@@ -6,8 +6,10 @@ from typing import Final, Literal
 
 import pytest
 import yaml
+from psycopg import sql
 from pydantic import JsonValue
 
+from tests.integration._support.auth_accounts import refused_writes
 from tests.integration._support.client import JSON_OBJECT, Gateway
 from tests.integration._support.database import read_rows, scratch_database
 from tests.integration._support.database_relay import held_statement_relay, plaintext_database_url
@@ -72,6 +74,41 @@ def _stored_display_name(name: str, database_url: str) -> JsonValue:
         database_url=database_url,
     )
     return rows[0]["display_name"] if rows else None
+
+
+def test_recreating_a_credential_does_not_replace_the_first_value(gateway: Gateway) -> None:
+    name: Final = f"replayed-{uuid.uuid4().hex}"
+    with gateway.scenario() as scenario:
+        gateway.post("/credentials", _credential_body(name, "first"))
+        scenario.cleanups.callback(gateway.request, "DELETE", f"/credentials/{name}")
+        query: Final = (
+            'SELECT xmin::text AS version, display_name FROM "LiteLLM_CredentialsTable" WHERE credential_name = %s'
+        )
+        original: Final = gateway.rows(query, (name,))
+        assert len(original) == 1
+        duplicate: Final = gateway.request("POST", "/credentials", _credential_body(name, "second"))
+        assert duplicate.status_code == 409, duplicate.status_code
+        assert gateway.rows(query, (name,)) == original
+        assert _served_display_name(gateway, name) == "first"
+
+
+@pytest.mark.parametrize(
+    ("state", "message", "expected"), [("23505", "Name reserved", 409), ("23514", "Unique constraint", 500)]
+)
+def test_only_a_unique_violation_is_a_credential_conflict(
+    gateway: Gateway, state: str, message: str, expected: int
+) -> None:
+    name: Final = f"refused-{uuid.uuid4().hex}"
+    with refused_writes(
+        "LiteLLM_CredentialsTable",
+        sql.SQL("NEW.credential_name = {}").format(sql.Literal(name)),
+        sqlstate=state,
+        message=message,
+    ):
+        failed: Final = gateway.request("POST", "/credentials", _credential_body(name, "refused"))
+    assert gateway.rows('SELECT display_name FROM "LiteLLM_CredentialsTable" WHERE credential_name = %s', (name,)) == []
+    assert _served_display_name(gateway, name) is None
+    assert failed.status_code == expected, failed.status_code
 
 
 def _served_display_names_until_the_next_reload(proxy: Gateway, name: str) -> frozenset[JsonValue]:

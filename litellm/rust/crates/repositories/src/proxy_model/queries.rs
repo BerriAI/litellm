@@ -39,11 +39,10 @@ pub(super) async fn find_proxy_models(
     )
 }
 
-/// The row `model` was stored as, or `None` when its id is taken.
 pub(super) async fn insert_proxy_model(
     executor: impl PgExecutor<'_>,
     model: &NewProxyModel,
-) -> Result<Option<ProxyModel>, Error> {
+) -> Result<ProxyModel, Error> {
     Ok(sqlx::query_file_as!(
         ProxyModel,
         "src/proxy_model/queries/insert_proxy_model.sql",
@@ -54,7 +53,7 @@ pub(super) async fn insert_proxy_model(
         model.blocked,
         model.written_by
     )
-    .fetch_optional(executor)
+    .fetch_one(executor)
     .await?)
 }
 
@@ -433,7 +432,7 @@ mod tests {
     use chrono::NaiveDate;
     use rstest::rstest;
     use serde_json::{json, value::RawValue};
-    use sqlx::{PgPool, Postgres, Transaction};
+    use sqlx::{Acquire, PgPool, Postgres, Transaction};
 
     use super::{
         ProxyModel, find_proxy_models, insert_proxy_model, set_proxy_model_blocked,
@@ -604,11 +603,16 @@ mod tests {
         leave_utc(&mut tx).await?;
         clear_models(&mut tx).await?;
 
-        let created = insert_proxy_model(&mut *tx, &new_model("模型")?)
-            .await?
-            .ok_or("stored")?;
-        let taken = insert_proxy_model(&mut *tx, &new_model("other")?).await?;
-
+        let created = insert_proxy_model(&mut *tx, &new_model("模型")?).await?;
+        let mut conflict = tx.begin().await?;
+        let error = insert_proxy_model(&mut *conflict, &new_model("other")?)
+            .await
+            .expect_err("duplicate insert");
+        assert_eq!(
+            error.failure(),
+            Some(litellm_db::DbFailure::UniqueViolation)
+        );
+        conflict.rollback().await?;
         assert_eq!(
             stored(&created),
             (
@@ -622,7 +626,6 @@ mod tests {
         );
         assert_eq!(created.created_at, created.updated_at);
         assert!((chrono::Utc::now().naive_utc() - created.created_at).num_minutes() < 5);
-        assert_eq!(taken, None);
         assert_eq!(find_proxy_models(&mut *tx).await?, vec![created]);
         Ok(())
     }

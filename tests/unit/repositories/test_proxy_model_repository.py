@@ -6,7 +6,8 @@ from typing import Final
 
 import pytest
 
-from litellm.repositories.proxy_model_repository import ModelIdTaken, ProxyModelRepository
+from litellm.repositories import transactions
+from litellm.repositories.proxy_model_repository import ProxyModelRepository
 from tests.unit.proxy.rust_auth_stores import RustAuthStores, install_rust_auth_stores, proxy_model_row
 
 
@@ -86,7 +87,7 @@ async def test_each_write_tells_other_pods_which_model_changed_and_a_write_to_no
     blocked: Final = await repository.set_blocked("m-1", blocked=True, written_by="editor")
     informed: Final = await repository.set_model_info("m-1", {"access_groups": ["prod"]})
     after_writes: Final = tuple(published)
-    with pytest.raises(ModelIdTaken):
+    with pytest.raises(transactions.UniqueViolation):
         await repository.create(**columns)
     missing: Final = (
         await repository.set_blocked("absent", blocked=True, written_by="editor"),

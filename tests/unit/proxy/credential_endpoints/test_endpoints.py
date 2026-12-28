@@ -38,6 +38,7 @@ from litellm.proxy.credential_endpoints.endpoints import (
     update_credential,
 )
 from litellm.proxy.proxy_server import app
+from litellm.repositories import transactions
 from litellm.types.router import Deployment, LiteLLM_Params
 from litellm.types.utils import CredentialItem
 
@@ -131,7 +132,7 @@ def _repository_holding(stored: CredentialItem | None):
         ),
     ):
         repository.return_value.find_by_name = AsyncMock(return_value=stored)
-        repository.return_value.create = AsyncMock(return_value=True)
+        repository.return_value.create = AsyncMock(return_value=None)
         repository.return_value.update_by_name = AsyncMock(return_value=None)
         repository.return_value.delete_by_name = AsyncMock(return_value=stored)
         yield repository.return_value
@@ -1643,7 +1644,7 @@ def _create_credential(body: dict):
 
 def test_create_credential_answers_409_when_the_name_is_already_taken(credential_store):
     """Regression: the unique index used to surface as a Prisma 500 that callers string-matched."""
-    credential_store(create=AsyncMock(return_value=False))
+    credential_store(create=AsyncMock(side_effect=transactions.UniqueViolation("Name reserved")))
 
     response = _create_credential(
         {"credential_name": "aws_bedrock", "credential_values": {"aws_access_key_id": "new"}, "credential_info": {}},
@@ -1669,7 +1670,7 @@ def test_create_credential_still_answers_500_when_the_write_fails_for_another_re
 
 def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_store):
     find_by_name = AsyncMock()
-    credential_store(find_by_name=find_by_name, create=AsyncMock(return_value=True))
+    credential_store(find_by_name=find_by_name, create=AsyncMock(return_value=None))
 
     response = _create_credential(
         {"credential_name": "brand_new", "credential_values": {"aws_access_key_id": "new"}, "credential_info": {}},
@@ -1683,7 +1684,7 @@ def test_create_credential_still_answers_200_for_a_name_that_is_free(credential_
 def test_create_credential_stores_the_name_without_surrounding_whitespace(credential_store):
     """Regression for #46598: a padded name was stored verbatim, so the trimmed name a browser
     sends on delete and update never matched it."""
-    create: Final = AsyncMock(return_value=True)
+    create: Final = AsyncMock(return_value=None)
     credential_store(create=create)
 
     response: Final = _create_credential(
@@ -1702,7 +1703,7 @@ def test_create_credential_stores_the_name_without_surrounding_whitespace(creden
 
 @pytest.mark.parametrize("blank_name", ("", "   ", "\t\n"))
 def test_create_credential_rejects_a_blank_name(credential_store, blank_name):
-    create: Final = AsyncMock(return_value=True)
+    create: Final = AsyncMock(return_value=None)
     credential_store(create=create)
 
     response: Final = _create_credential(
@@ -3406,7 +3407,7 @@ class TestCredentialWritesHoldTheReconcileLock:
     async def test_create_credential_waits_for_an_in_flight_reload(
         self, monkeypatch: pytest.MonkeyPatch, credential_store: Callable[..., None]
     ) -> None:
-        credential_store(create=AsyncMock(return_value=True))
+        credential_store(create=AsyncMock(return_value=None))
 
         async def call_endpoint() -> dict[str, object]:
             return await create_credential(
@@ -3738,7 +3739,7 @@ def test_a_credential_saved_with_a_reference_serves_the_secret_and_reads_back_th
     credential_store: _InstallCredentialStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(_PROVIDER_KEY_ENV, "secret-read-through-the-reference")
-    credential_store(create=AsyncMock(return_value=True))
+    credential_store(create=AsyncMock(return_value=None))
 
     created = _post_credential(
         {
@@ -3801,7 +3802,7 @@ def test_only_a_proxy_admin_can_add_a_reference_to_a_credential(
         credential_name="plain-cred", credential_values={"api_key": "<API_KEY>"}, credential_info={}
     )
     update_by_name = AsyncMock(return_value=True)
-    create = AsyncMock(return_value=True)
+    create = AsyncMock(return_value=None)
     credential_store(
         find_by_name=AsyncMock(
             side_effect=lambda name, *, prefer_writer: _encrypted_row(served) if name == "plain-cred" else None
@@ -3922,7 +3923,7 @@ def test_a_model_that_sets_its_own_key_is_viewed_and_copied_with_that_key_not_it
             ),
         ),
         llm_router=router,
-        create=AsyncMock(return_value=True),
+        create=AsyncMock(return_value=None),
     )
     monkeypatch.setattr(proxy_server, "llm_router", router)
 

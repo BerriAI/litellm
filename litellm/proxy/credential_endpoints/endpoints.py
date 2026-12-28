@@ -70,6 +70,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
 )
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy
+from litellm.repositories import transactions
 from litellm.repositories.credentials_repository import CredentialsRepository
 from litellm.types.router import server_owned_wif_fields_named, server_owned_wif_fields_written
 from litellm.types.utils import CreateCredentialItem, CredentialItem
@@ -461,11 +462,12 @@ async def create_credential(
         encrypted_credential: Final = CredentialHelperUtils.encrypt_credential_values(processed_credential)
         loaded_credential: Final = await asyncio.to_thread(resolved_credential, processed_credential)
         async with DB_RECONCILE_LOCK:
-            created: Final = await CredentialsRepository().create(
-                encrypted_credential, written_by=_credential_author(user_api_key_dict)
-            )
-            if not created:
-                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name))
+            try:
+                await CredentialsRepository().create(
+                    encrypted_credential, written_by=_credential_author(user_api_key_dict)
+                )
+            except transactions.UniqueViolation as conflict:
+                raise HTTPException(status_code=409, detail=_credential_exists_detail(credential_name)) from conflict
 
             ## ADD TO LITELLM ##
             CredentialAccessor.upsert_credentials([loaded_credential])

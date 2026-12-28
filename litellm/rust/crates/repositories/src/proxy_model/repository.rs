@@ -69,11 +69,7 @@ impl ProxyModelRepository {
             .await
     }
 
-    /// Stores `model` and answers its row, or `None` when its id is taken.
-    pub async fn insert(
-        &self,
-        model: &NewProxyModel,
-    ) -> Result<Option<ProxyModel>, litellm_db::Error> {
+    pub async fn insert(&self, model: &NewProxyModel) -> Result<ProxyModel, litellm_db::Error> {
         self.database
             .run(CREATE_PROXY_MODEL, || {
                 self.database

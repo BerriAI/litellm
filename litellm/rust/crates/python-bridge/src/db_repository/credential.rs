@@ -67,7 +67,6 @@ impl RustCredentialRepository {
         )
     }
 
-    /// Whether the credential was stored, which it is not when its name is taken.
     #[pyo3(signature = (*, credential_name, display_name, credential_values, credential_info, written_by))]
     fn insert<'py>(
         &self,

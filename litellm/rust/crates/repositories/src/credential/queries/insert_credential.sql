@@ -20,4 +20,4 @@ VALUES (
     NOW() AT TIME ZONE 'UTC',
     $5
 )
-ON CONFLICT (credential_name) DO NOTHING
+RETURNING credential_name

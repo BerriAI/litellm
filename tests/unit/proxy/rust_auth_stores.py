@@ -52,6 +52,7 @@ from litellm.rust_bridge._rust import (
     RustTagRepository,
     RustTeamMembershipRepository,
     RustTeamRepository,
+    RustUniqueViolation,
     RustUserRepository,
 )
 
@@ -327,10 +328,10 @@ class FakeCredentialStore:
         credential_values: str,
         credential_info: str,
         written_by: str,
-    ) -> bool:
+    ) -> None:
         stored: Final = self._side(True)
         if any(row["credential_name"] == credential_name for row in stored):
-            return False
+            raise RustUniqueViolation("Credential name is taken")
         stored.append(
             {
                 "credential_name": credential_name,
@@ -340,7 +341,6 @@ class FakeCredentialStore:
                 "written_by": written_by,
             }
         )
-        return True
 
     async def update(
         self,
@@ -353,13 +353,14 @@ class FakeCredentialStore:
     ) -> bool:
         if not await self.delete(credential_name):
             return False
-        return await self.insert(
+        await self.insert(
             credential_name=credential_name,
             display_name=display_name,
             credential_values=credential_values,
             credential_info=credential_info,
             written_by=written_by,
         )
+        return True
 
     async def delete(self, credential_name: str) -> bool:
         stored: Final = self._side(True)
@@ -431,7 +432,7 @@ class FakeProxyModelStore:
         model_info: str,
         blocked: bool,
         written_by: str,
-    ) -> str | None:
+    ) -> str:
         columns: Final = {"model_id": model_id, "model_name": model_name, "blocked": blocked}
         await self._write_to_prisma_double(
             "create",
@@ -444,7 +445,7 @@ class FakeProxyModelStore:
             },
         )
         if any(row["model_id"] == model_id for row in self.rows):
-            return None
+            raise RustUniqueViolation("Model ID is taken")
         row: Final = {
             **proxy_model_row(model_id, created_by=written_by),
             **columns,

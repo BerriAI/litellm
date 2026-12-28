@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO \"LiteLLM_CredentialsTable\" (\n    credential_id,\n    credential_name,\n    display_name,\n    credential_values,\n    credential_info,\n    created_at,\n    created_by,\n    updated_at,\n    updated_by\n)\nVALUES (\n    gen_random_uuid(),\n    $1,\n    $2,\n    $3,\n    $4,\n    NOW() AT TIME ZONE 'UTC',\n    $5,\n    NOW() AT TIME ZONE 'UTC',\n    $5\n)\nRETURNING credential_name\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "credential_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_CredentialsTable\"",
+            "name": "credential_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Jsonb",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "bbc43c6aaeee178f99f8df2ce145439e3fc54a21eddd1aa1d443da9ac017a48d"
+}

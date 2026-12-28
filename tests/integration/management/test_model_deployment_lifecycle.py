@@ -19,8 +19,30 @@ from tests.integration._support.wire import Reply, Request, wire_server
 
 
 def _delete_model_if_present(gateway: Gateway, identity: str) -> None:
-    if gateway.request("GET", "/model/info", params={"litellm_model_id": identity}).status_code == 200:
+    stored: Final = 'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = %s'
+    if gateway.rows(stored, (identity,)):
         gateway.post("/model/delete", {"id": identity})
+    assert gateway.rows(stored, (identity,)) == []
+
+
+def test_duplicate_deployment_id_preserves_the_first_model(gateway: Gateway) -> None:
+    identity: Final = str(uuid.uuid4())
+    with gateway.scenario() as scenario:
+        original: Final = scenario.model(model_info={"id": identity})
+        duplicate: Final = gateway.request(
+            "POST",
+            "/model/new",
+            {
+                "model_name": f"duplicate-{identity}",
+                "litellm_params": {"model": f"openai/{original}", "api_base": f"{gateway.upstream_url}/v1"},
+                "model_info": {"id": identity},
+            },
+        )
+        assert gateway.rows('SELECT model_name FROM "LiteLLM_ProxyModelTable" WHERE model_id = %s', (identity,)) == [
+            {"model_name": original}
+        ]
+        assert duplicate.status_code == 500, duplicate.status_code
+        assert "Failed to add model to db" in duplicate.text
 
 
 def test_fleet_compare_matches_a_cleared_model_parameter(gateway: Gateway) -> None:

@@ -88,8 +88,7 @@ impl CredentialRepository {
             .await
     }
 
-    /// Stores `credential`, or nothing when its name is taken. Whether this call stored it.
-    pub async fn insert(&self, credential: &StoredCredential) -> Result<bool, litellm_db::Error> {
+    pub async fn insert(&self, credential: &StoredCredential) -> Result<(), litellm_db::Error> {
         self.database
             .run(CREATE_CREDENTIAL, || {
                 self.database

@@ -21,7 +21,7 @@ from litellm.models.credentials import CredentialItem
 from litellm.models.deployment_warning import AdminIgnore
 from litellm.models.team import LiteLLM_TeamTable
 from litellm.proxy.common_utils.encrypt_decrypt_utils import encrypt_value_helper
-from litellm.repositories import rust_database
+from litellm.repositories import rust_database, transactions
 from litellm.repositories.base_repository import BaseRepository
 from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import IN_LIST_CHUNK_SIZE
@@ -529,7 +529,6 @@ class TestModelRepository:
         models = await repo.find_all()
         assert len(models) == 2
 
-
     @pytest.mark.asyncio
     @patch(
         "litellm.proxy.common_utils.encrypt_decrypt_utils.decrypt_value_helper",
@@ -766,10 +765,6 @@ class TestTeamRepository:
         team = await repo.remove_member("team-1", "user2")
         assert "user2" not in team.members
 
-
-
-
-
     @pytest.mark.asyncio
     async def test_update_spend(self, repo):
         repo._prisma_client.db.litellm_teamtable._records["team-1"] = {
@@ -821,8 +816,6 @@ class TestTeamRepository:
         store.rosters_of_organization.assert_awaited_once_with("org-1", use_writer=True)
         assert roster.team_id == "team-1"
         assert tuple(member.user_id for member in roster.members_with_roles) == members
-
-
 
 
 class TestUserRepository:
@@ -889,9 +882,6 @@ class TestUserRepository:
         deleted = await repo.delete_user("user-1")
         assert deleted is not None
 
-
-
-
     @pytest.mark.asyncio
     async def test_update_spend(self, repo):
         repo._prisma_client.db.litellm_usertable._records["user-1"] = {
@@ -902,7 +892,6 @@ class TestUserRepository:
         }
         user = await repo.update_spend("user-1", 25.0)
         assert user.spend == 25.0
-
 
     @pytest.mark.asyncio
     async def test_find_by_emails_is_one_case_insensitive_query(self, repo):
@@ -929,7 +918,6 @@ class TestUserRepository:
         repo._prisma_client.db.litellm_usertable.find_many = AsyncMock()
         assert await repo.find_by_emails(()) == ()
         repo._prisma_client.db.litellm_usertable.find_many.assert_not_awaited()
-
 
     @pytest.mark.asyncio
     async def test_find_by_organization_id(self, repo):
@@ -959,11 +947,6 @@ class TestVerificationTokenRepository:
         client = MockPrismaClient()
         return VerificationTokenRepository(client)
 
-
-
-
-
-
     @pytest.mark.asyncio
     async def test_update_spend(self, repo):
         repo._prisma_client.db.litellm_verificationtoken._records["sk-test"] = {
@@ -972,7 +955,6 @@ class TestVerificationTokenRepository:
         }
         token = await repo.update_spend("sk-test", 15.0)
         assert token.spend == 15.0
-
 
     @pytest.mark.asyncio
     async def test_find_by_alias(self, repo):
@@ -983,7 +965,6 @@ class TestVerificationTokenRepository:
         token = await repo.find_by_alias("my-key")
         assert token is not None
 
-
     @pytest.mark.asyncio
     async def test_find_by_team_id(self, repo):
         repo._prisma_client.db.litellm_verificationtoken._records["sk-test"] = {
@@ -992,7 +973,6 @@ class TestVerificationTokenRepository:
         }
         tokens = await repo.find_by_team_id("team-1")
         assert len(tokens) == 1
-
 
 
 class TestOrganizationRepository:
@@ -1103,8 +1083,6 @@ class TestProjectRepository:
         client = MockPrismaClient()
         return ProjectRepository(client)
 
-
-
     @pytest.mark.asyncio
     async def test_update_project(self, repo):
         repo._prisma_client.db.litellm_projecttable._records["proj-1"] = {
@@ -1177,8 +1155,6 @@ class TestProjectRepository:
         assert len(projects) == 1
 
 
-
-
 class TestCredentialsRepository:
     @pytest.fixture
     def repo(self):
@@ -1245,20 +1221,20 @@ class TestCredentialsRepository:
         credential = CredentialItem(
             credential_name="my-key", credential_values={"api_key": "old", "n": None}, credential_info={}
         )
-        relabeled = credential.model_copy(update={"display_name": "Équipe 東京", "credential_values": {"api_key": "new"}})
+        relabeled = credential.model_copy(
+            update={"display_name": "Équipe 東京", "credential_values": {"api_key": "new"}}
+        )
 
-        outcomes = [
-            await repo.update_by_name(credential, written_by="admin"),
-            await repo.create(credential, written_by="admin"),
-            await repo.create(relabeled, written_by="admin"),
-        ]
-        created = await repo.find_by_name("my-key")
-        outcomes.append(await repo.update_by_name(relabeled, written_by="editor"))
-        updated = await repo.find_by_name("my-key")
-        outcomes.append(await repo.delete_by_name("my-key"))
-        outcomes.append(await repo.delete_by_name("my-key"))
+        assert not await repo.update_by_name(credential, written_by="admin")
+        await repo.create(credential, written_by="admin")
+        with pytest.raises(transactions.UniqueViolation):
+            await repo.create(relabeled, written_by="admin")
+        created: Final = await repo.find_by_name("my-key")
+        assert await repo.update_by_name(relabeled, written_by="editor")
+        updated: Final = await repo.find_by_name("my-key")
+        assert await repo.delete_by_name("my-key")
+        assert not await repo.delete_by_name("my-key")
 
-        assert outcomes == [False, True, False, True, True, False]
         assert created == credential
         assert updated == relabeled
         assert rust_auth_stores.credential.rows == []
@@ -1287,9 +1263,6 @@ class TestConfigRepository:
         param = await repo.set_param("test_param", {"key": "value"})
         assert param.param_name == "test_param"
         assert param.param_value == {"key": "value"}
-
-
-
 
 
 class TestDeploymentWarningIgnoreRepository:
@@ -1333,10 +1306,6 @@ class TestVerificationTokenRepositoryExtended:
         client = MockPrismaClient()
         return VerificationTokenRepository(client)
 
-
-
-
-
     @pytest.mark.asyncio
     async def test_find_by_id_maps_org_and_budget_columns(self, repo):
         """Reading a token must surface the organization_id column as org_id and
@@ -1350,7 +1319,6 @@ class TestVerificationTokenRepositoryExtended:
         assert token is not None
         assert token.org_id == "org-7"
         assert token.budget_id == "budget-7"
-
 
     @pytest.mark.asyncio
     async def test_to_model_with_json_fields(self, repo):
@@ -1693,7 +1661,6 @@ class TestDomainModelExtended:
 
         model = _SampleDomainModel.from_db_record(MockRecordWithModelDump())
         assert model.budget_id == "b2"
-
 
 
 class TestTeamRepositoryArchiveData:

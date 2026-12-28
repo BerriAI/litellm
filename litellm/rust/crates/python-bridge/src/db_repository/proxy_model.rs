@@ -35,7 +35,6 @@ impl RustProxyModelRepository {
         )
     }
 
-    /// The stored row, or `None` when `model_id` is taken.
     #[pyo3(signature = (*, model_id, model_name, litellm_params, model_info, blocked, written_by))]
     #[expect(
         clippy::too_many_arguments,
@@ -63,7 +62,9 @@ impl RustProxyModelRepository {
         crate::execution::run_async_value(
             py,
             crate::db::for_caller(py, async move {
-                super::json(repository.insert(&model).await.map_err(map_error)?.as_ref())
+                litellm_host_python::json_dumps(
+                    &repository.insert(&model).await.map_err(map_error)?,
+                )
             })?,
         )
     }

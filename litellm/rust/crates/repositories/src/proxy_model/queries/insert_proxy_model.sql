@@ -20,7 +20,6 @@ VALUES (
     NOW() AT TIME ZONE 'UTC',
     $6
 )
-ON CONFLICT (model_id) DO NOTHING
 RETURNING model_id,
           model_name,
           litellm_params AS "litellm_params: RawJson",
