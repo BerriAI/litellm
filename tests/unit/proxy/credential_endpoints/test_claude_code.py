@@ -236,3 +236,15 @@ def test_guardrail_block_after_keepalive_pings_reaches_claude_code_with_its_mess
         "type": "error",
         "error": {"type": "invalid_request_error", "message": "Blocked by policy"},
     }, response.text
+
+
+def test_guardrail_block_on_an_unstreamed_request_reaches_claude_code_as_an_anthropic_error(connected):
+    client, headers, _, _, upstream = connected
+    blocked = {"error": {"message": "Blocked by policy", "type": "content_filter", "guardrail_name": "pii"}}
+    upstream.return_value = Response(json.dumps(blocked), media_type="application/json")
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"})
+    assert response.status_code == 400, response.text
+    assert response.json() == {
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": "Blocked by policy"},
+    }, response.text

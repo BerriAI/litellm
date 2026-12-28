@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from fastapi import HTTPException, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import TypeAdapter
 
 import litellm
@@ -81,21 +82,30 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
         raise HTTPException(403, "Connect your own Claude Code client in User connections.")
 
 
+def _guardrail_block(produced: object) -> str | None:
+    """The message of a guardrail block, which the passthrough answers as a 200 JSON body Claude Code cannot read."""
+    from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
+
+    if not isinstance(produced, Response) or produced.status_code >= 400:
+        return None
+    parsed: Final = safe_json_loads_value(bytes(produced.body).decode("utf-8", "replace"))
+    error: Final = _INFO.validate_python(parsed).get("error") if isinstance(parsed, dict) else None
+    blocked: Final = _INFO.validate_python(error) if isinstance(error, dict) else {}
+    if blocked.get("type") != "content_filter":
+        return None
+    return str(blocked.get("message") or "Response blocked by guardrail")
+
+
 def _late_body_frames(produced: object) -> tuple[bytes, ...]:
     """Frame a body that arrives after keepalive pings: Claude Code only reads an error from an `event: error` frame."""
     from litellm.anthropic_interface.exceptions import anthropic_error_sse_frame
 
-    body: Final = bytes(produced.body).decode("utf-8", "replace") if isinstance(produced, Response) else ""
     if isinstance(produced, Response) and produced.status_code >= 400:
+        body: Final = bytes(produced.body).decode("utf-8", "replace")
         return (anthropic_error_sse_frame(status_code=produced.status_code, raw_message=body).encode(),)
-    from litellm.litellm_core_utils.safe_json_loads import safe_json_loads_value
-
-    parsed: Final = safe_json_loads_value(body)
-    error: Final = _INFO.validate_python(parsed).get("error") if isinstance(parsed, dict) else None
-    blocked: Final = _INFO.validate_python(error) if isinstance(error, dict) else {}
-    if blocked.get("type") == "content_filter":
-        message: Final = str(blocked.get("message") or "Response blocked by guardrail")
-        return (anthropic_error_sse_frame(status_code=400, raw_message=message).encode(),)
+    blocked: Final = _guardrail_block(produced)
+    if blocked is not None:
+        return (anthropic_error_sse_frame(status_code=400, raw_message=blocked).encode(),)
     unstreamed: Final = anthropic_error_sse_frame(
         status_code=502, raw_message="Anthropic answered a streamed request without an event stream."
     )
@@ -103,6 +113,7 @@ def _late_body_frames(produced: object) -> tuple[bytes, ...]:
 
 
 async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAuth) -> Response:
+    from litellm.anthropic_interface.exceptions import anthropic_error_sse_frame
     from litellm.proxy.common_request_processing import (
         ANTHROPIC_LATE_SSE_FRAMING,
         LateSseFraming,
@@ -139,7 +150,7 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
     upstream: Final = {key: value for key, value in headers.items() if key in _ALLOWED}
     setattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, True)
     stream: Final = await is_streaming_request_fn(request)
-    return await open_sse_before_first_byte(
+    relayed: Final = await open_sse_before_first_byte(
         pass_through_request(
             request=request,
             target=MESSAGES_URL if path == "v1/messages" else MESSAGES_URL + "/count_tokens",
@@ -155,3 +166,8 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
             failure=ANTHROPIC_LATE_SSE_FRAMING.failure, body=_late_body_frames, frames_error_status_streams=True
         ),
     )
+    blocked: Final = None if isinstance(relayed, StreamingResponse) else _guardrail_block(relayed)
+    if blocked is None:
+        return relayed
+    refusal: Final = anthropic_error_sse_frame(status_code=400, raw_message=blocked)
+    return JSONResponse(refusal.json_body(relayed.headers.get("x-litellm-call-id")), status_code=400)
