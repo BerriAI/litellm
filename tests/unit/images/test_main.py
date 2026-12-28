@@ -835,6 +835,43 @@ async def test_chatgpt_image_generation_with_routing_params_and_a_caller_token_n
     assert route.calls.last.request.headers["authorization"] == "Bearer caller-token"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_chatgpt_image_generation_keeps_a_deployment_login_on_its_own_host_when_the_caller_sends_a_key_and_base(
+    asynchronous: bool,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("CHATGPT_TOKEN_DIR", str(tmp_path / "host"))
+    monkeypatch.delenv("CHATGPT_AUTH_FILE", raising=False)
+    monkeypatch.delenv("CHATGPT_API_BASE", raising=False)
+    monkeypatch.delenv("OPENAI_CHATGPT_API_BASE", raising=False)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    login_file: Final = tmp_path / "deployment-auth.json"
+    login_file.write_text(
+        json.dumps({"access_token": "login-token", "account_id": "login-account", "expires_at": 4102444800})
+    )
+    login_host: Final = respx_mock.post("https://chatgpt.com/backend-api/codex/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    caller_host: Final = respx_mock.post("https://caller.example/v1/images/generations").mock(
+        return_value=httpx.Response(200, json={"created": 1700000000, "data": [{"b64_json": "aW1n"}]})
+    )
+    params: Final = {
+        "model": "chatgpt/gpt-image-2",
+        "prompt": "A blue circle",
+        "chatgpt_auth_file": str(login_file),
+        "api_key": "caller-token",
+        "api_base": "https://caller.example/v1",
+    }
+
+    await litellm.aimage_generation(**params) if asynchronous else litellm.image_generation(**params)
+
+    assert not caller_host.called
+    assert login_host.calls.last.request.headers["authorization"] == "Bearer login-token"
+
+
 def test_image_generation_without_a_model_or_provider_fails_before_calling_any_provider(
     respx_mock: respx.MockRouter,
 ) -> None:
