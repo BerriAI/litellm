@@ -135,8 +135,7 @@ impl Rule {
     }
 
     /// The web search tool fee. Anthropic, Vertex and Azure AI bill each reported request at the medium context
-    /// price. Bedrock bills per call at the requested context size, and a response reporting zero requests still
-    /// bills one. `Err` where Python would read the price off the served model's row instead
+    /// price. Bedrock bills each reported request at the requested context size. `Err` where Python would read the price off the served model's row instead
     pub(super) fn web_search_fee(self, quote: &Quote<'_>, usage: &TokenUsage) -> Result<Usd, Kind> {
         let Some(used) = usage.web_search else {
             return Ok(Usd::ZERO);
@@ -149,8 +148,7 @@ impl Rule {
         match self {
             Self::Bedrock { .. } => {
                 let size = used.context.unwrap_or(SearchContextSize::Medium);
-                let calls = used.requests.max(1);
-                Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(calls)))
+                Ok(rate(size).map_or(Usd::ZERO, |rate| rate * Quantity::Count(used.requests)))
             }
             Self::Anthropic | Self::Vertex | Self::AzureAi => {
                 let priced = [
@@ -246,7 +244,7 @@ mod tests {
     #[case::anthropic_zero_requests(Rule::Anthropic, search(0, None), 0.0)]
     #[case::bedrock_requested_size(Rule::Bedrock { geo: true }, search(3, Some(SearchContextSize::High)), 15.0)]
     #[case::bedrock_defaults_to_medium(Rule::Bedrock { geo: true }, search(3, None), 6.0)]
-    #[case::bedrock_bills_one_call_for_zero_requests(Rule::Bedrock { geo: false }, search(0, None), 2.0)]
+    #[case::bedrock_zero_requests(Rule::Bedrock { geo: false }, search(0, None), 0.0)]
     #[case::no_search(Rule::Anthropic, TokenUsage::default(), 0.0)]
     fn web_search_bills_by_provider(
         #[case] rule: Rule,

@@ -17,6 +17,8 @@ from typing_extensions import ReadOnly, TypedDict, Unpack
 
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes, Span
+from litellm.proxy.db.db_lookup_gate import DBLookupDeadlineExceeded
+from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
 _PRISMA_CLIENT_CRUD: Final = frozenset({"get_data", "update_data", "delete_data"})
 _DEFAULT_TABLE_BY_KWARG: Final[Mapping[str, str]] = MappingProxyType(
@@ -122,7 +124,7 @@ def log_db_metrics(func: Callable[..., Awaitable[_T]]):
 
     Handles logging DB success/failure to ServiceLogger(), which logs to Prometheus, OTEL, Datadog
 
-    When logging Failure it checks if the Exception is a PrismaError or an httpx.TransportError and then logs that as a DB Service Failure
+    When logging Failure it checks if the Exception is a PrismaError, an httpx.TransportError or a DBLookupDeadlineExceeded and then logs that as a DB Service Failure
 
     Args:
         func: The function to be decorated
@@ -185,11 +187,15 @@ def log_db_metrics(func: Callable[..., Awaitable[_T]]):
 def is_exception_related_to_db(e: Exception) -> bool:
     """
     Returns True if the exception is related to the DB
+
+    With allow_requests_on_db_unavailable on, the auth fallback already reports a lookup timeout as get_key_object
     """
 
     import httpx
     from prisma.errors import PrismaError
 
+    if isinstance(e, DBLookupDeadlineExceeded):
+        return not PrismaDBExceptionHandler.should_allow_request_on_db_unavailable()
     return isinstance(e, (PrismaError, httpx.TransportError))
 
 
