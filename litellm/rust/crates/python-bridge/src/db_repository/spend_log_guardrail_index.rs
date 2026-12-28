@@ -50,6 +50,40 @@ impl RustSpendLogGuardrailIndexRepository {
         )
     }
 
+    #[pyo3(signature = (guardrail_ids, policy_id, window, selection, *, use_writer=false))]
+    fn usage_action_page<'py>(
+        &self,
+        py: Python<'py>,
+        guardrail_ids: Option<Vec<String>>,
+        policy_id: Option<String>,
+        window: (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        selection: (String, i64, i64),
+        use_writer: bool,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                let row = repository
+                    .usage_action_page(
+                        guardrail_ids.as_deref(),
+                        policy_id.as_deref(),
+                        window,
+                        &selection.0,
+                        (selection.1, selection.2),
+                        super::side(use_writer),
+                    )
+                    .await
+                    .map_err(map_error)?;
+                Ok(row)
+            })?,
+        )
+    }
+
     #[pyo3(signature = (guardrail_ids, policy_id, start, end, *, use_writer=false))]
     fn usage_log_count<'py>(
         &self,

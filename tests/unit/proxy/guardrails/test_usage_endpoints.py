@@ -678,23 +678,12 @@ async def test_logs_reports_flagged_action_for_guardrail_flagged_status():
             end_date=END,
             user_api_key_dict=ADMIN,
         )
-        flagged_only = await guardrails_usage_logs(
-            guardrail_id="cc-flag",
-            policy_id=None,
-            page=1,
-            page_size=50,
-            action="flagged",
-            start_date=START,
-            end_date=END,
-            user_api_key_dict=ADMIN,
-        )
     assert [(log.id, log.action) for log in resp.logs] == [
         ("r-flag", "flagged"),
         ("r-pass", "passed"),
         ("r-block", "blocked"),
     ]
     assert resp.logs[0].reason == "{'action': 'flag', 'reason': 'audit hit'}"
-    assert [log.id for log in flagged_only.logs] == ["r-flag"]
 
 
 @pytest.mark.asyncio
@@ -856,33 +845,3 @@ async def test_logs_report_not_run_entries_as_not_run_not_passed():
             user_api_key_dict=ADMIN,
         )
     assert [log.action for log in resp.logs] == ["not_run"]
-
-
-@pytest.mark.asyncio
-async def test_logs_action_passed_filter_excludes_not_run_entries():
-    """LIT-6314: filtering the drill-down for passes must not return unscanned requests."""
-    index_row = MagicMock()
-    index_row.request_id = "req-nr"
-    index_row.guardrail_id = "db-1"
-    index_row.start_time = datetime(2026, 4, 22)
-    spend_log = MagicMock()
-    spend_log.request_id = "req-nr"
-    spend_log.model = "gpt-4o-mini"
-    spend_log.startTime = datetime(2026, 4, 22)
-    spend_log.metadata = {"guardrail_information": [{"guardrail_name": "db-1", "guardrail_status": "not_run"}]}
-    prisma = _prisma(find_unique=_db_row(), index_find_many=[index_row])
-    prisma.db.litellm_spendlogs.find_many = AsyncMock(return_value=[spend_log])
-    handler = _config_handler()
-    p1, p2 = _patches(prisma, handler)
-    with p1, p2:
-        resp = await guardrails_usage_logs(
-            guardrail_id="db-1",
-            policy_id=None,
-            page=1,
-            page_size=50,
-            action="passed",
-            start_date=START,
-            end_date=END,
-            user_api_key_dict=ADMIN,
-        )
-    assert resp.logs == []

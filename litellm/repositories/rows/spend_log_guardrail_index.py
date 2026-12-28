@@ -39,6 +39,29 @@ class SpendLogGuardrailIndexRowsRepository:
         )
         return [LiteLLM_SpendLogGuardrailIndex.model_validate_json(row) for row in stored]
 
+    async def usage_action_page(
+        self,
+        guardrail_ids: Sequence[str] | None,
+        policy_id: str | None,
+        start: datetime | None,
+        end: datetime | None,
+        action: str,
+        take: int,
+        skip: int,
+        *,
+        use_writer: bool = False,
+    ) -> tuple[Sequence[tuple[str, str]], int]:
+        return await self._repository.usage_action_page(
+            list(guardrail_ids) if guardrail_ids is not None else None,
+            policy_id,
+            (
+                rust_database.utc_instant(start) if start is not None else None,
+                rust_database.utc_instant(end) if end is not None else None,
+            ),
+            (action, take, skip),
+            use_writer=rust_database.read_from_writer(use_writer),
+        )
+
     async def usage_log_count(
         self,
         guardrail_ids: Sequence[str] | None,

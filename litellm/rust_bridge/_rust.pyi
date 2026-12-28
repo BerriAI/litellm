@@ -4214,6 +4214,15 @@ class RustSpendLogGuardrailIndexRepository:
         *,
         use_writer: bool = False,
     ) -> Future[list[str]]: ...
+    def usage_action_page(
+        self,
+        guardrail_ids: list[str] | None,
+        policy_id: str | None,
+        window: tuple[datetime | None, datetime | None],
+        selection: tuple[str, int, int],
+        *,
+        use_writer: bool = False,
+    ) -> Future[tuple[list[tuple[str, str]], int]]: ...
     def usage_log_count(
         self,
         guardrail_ids: list[str] | None,

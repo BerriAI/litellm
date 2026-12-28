@@ -713,15 +713,14 @@ def _decoded_metadata(metadata: object) -> object:
 
 
 def _usage_log_entry_from_row(
-    r: "prisma_models.LiteLLM_SpendLogGuardrailIndex",
+    guardrail_id: str,
     sl: "prisma_models.LiteLLM_SpendLogs",
-    action_filter: str | None,
-) -> UsageLogEntry | None:
+) -> UsageLogEntry:
     meta: Final = _decoded_metadata(sl.metadata)
     guardrail_info_list: Final[object] = require_get(meta or {}).get("guardrail_information") or []
     run_infos: Final = (require_get(gi) for gi in iter_items(guardrail_info_list))
     entry_for_guardrail: Final = max(
-        (gi for gi in run_infos if (gi.get("guardrail_id") or gi.get("guardrail_name")) == r.guardrail_id),
+        (gi for gi in run_infos if (gi.get("guardrail_id") or gi.get("guardrail_name")) == guardrail_id),
         key=lambda gi: _ACTION_SEVERITY[guardrail_status_to_action(gi.get("guardrail_status"))],
         default=None,
     )
@@ -741,11 +740,9 @@ def _usage_log_entry_from_row(
             reason_val = resp[:500]
         elif isinstance(resp, dict):
             reason_val = str(resp)[:500]
-    if action_filter and action_val != action_filter:
-        return None
     ts: Final = sl.startTime.isoformat() if hasattr(sl.startTime, "isoformat") else str(sl.startTime)
     return UsageLogEntry(
-        id=r.request_id,
+        id=sl.request_id,
         timestamp=ts,
         action=action_val,
         score=score_val,
@@ -815,6 +812,20 @@ def _input_snippet_for_log(sl: "prisma_models.LiteLLM_SpendLogs") -> str | None:
     return _proxy_request_snippet(decoded)
 
 
+async def _usage_log_entries(client: object, keys: Sequence[tuple[str, str]]) -> list[UsageLogEntry]:
+    if not keys:
+        return []
+    spend_logs: Final = await database_rows.SpendLogRowsRepository(client).records_by_request_id_in(
+        [request_id for request_id, _ in keys]
+    )
+    by_id: Final = {log.request_id: log for log in spend_logs}
+    return [
+        _usage_log_entry_from_row(guardrail_id, by_id[request_id])
+        for request_id, guardrail_id in keys
+        if request_id in by_id
+    ]
+
+
 @router.get(
     "/guardrails/usage/logs",
     tags=["Guardrails"],
@@ -855,35 +866,25 @@ async def guardrails_usage_logs(
 
         window_start: Final = _usage_log_bound(start_date, end=False)
         window_end: Final = _usage_log_bound(end_date, end=True)
-        index_rows: Sequence[
-            prisma_models.LiteLLM_SpendLogGuardrailIndex
-        ] = await database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client).usage_logs(
-            effective_guardrail_ids or None,
-            policy_id or None,
-            window_start,
-            window_end,
-            page_size + 1,
-            (page - 1) * page_size,
+        guardrails: Final = effective_guardrail_ids or None
+        offset: Final = (page - 1) * page_size
+        if action:
+            if action not in _ACTION_SEVERITY:
+                return UsageLogsResponse(logs=[], total=0, page=page, page_size=page_size)
+            async with transactions.transaction(prisma_client, mode="snapshot") as tx:
+                keys, count = await database_rows.SpendLogGuardrailIndexRowsRepository(tx).usage_action_page(
+                    guardrails, policy_id or None, window_start, window_end, action, page_size, offset
+                )
+                matches: Final = await _usage_log_entries(tx, keys)
+            return UsageLogsResponse(logs=matches, total=count, page=page, page_size=page_size)
+
+        index: Final = database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client)
+        index_rows: Final = await index.usage_logs(
+            guardrails, policy_id or None, window_start, window_end, page_size, offset
         )
-        total: Final[int] = await database_rows.SpendLogGuardrailIndexRowsRepository(prisma_client).usage_log_count(
-            effective_guardrail_ids or None, policy_id or None, window_start, window_end
-        )
-        request_ids: Final = [r.request_id for r in index_rows[:page_size]]
-        if not request_ids:
-            return UsageLogsResponse(logs=[], total=total, page=page, page_size=page_size)
-        spend_logs: Final[Sequence[prisma_models.LiteLLM_SpendLogs]] = await database_rows.SpendLogRowsRepository(
-            prisma_client
-        ).records_by_request_id_in(request_ids)
-        log_by_id: Final = {s.request_id: s for s in spend_logs}
-        logs_out: Final[list[UsageLogEntry]] = []
-        for r in index_rows[:page_size]:
-            sl = log_by_id.get(r.request_id)
-            if not sl:
-                continue
-            entry = _usage_log_entry_from_row(r, sl, action)
-            if entry is not None:
-                logs_out.append(entry)
-        return UsageLogsResponse(logs=logs_out, total=total, page=page, page_size=page_size)
+        total: Final = await index.usage_log_count(guardrails, policy_id or None, window_start, window_end)
+        logs: Final = await _usage_log_entries(prisma_client, tuple((r.request_id, r.guardrail_id) for r in index_rows))
+        return UsageLogsResponse(logs=logs, total=total, page=page, page_size=page_size)
     except Exception as e:
         from litellm.proxy.utils import handle_exception_on_proxy
 

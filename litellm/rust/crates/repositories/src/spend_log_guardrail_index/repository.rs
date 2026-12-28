@@ -42,6 +42,41 @@ impl SpendLogGuardrailIndexRepository {
             .await
     }
 
+    pub async fn usage_action_page(
+        &self,
+        guardrail_ids: Option<&[String]>,
+        policy_id: Option<&str>,
+        window: (
+            Option<chrono::DateTime<chrono::Utc>>,
+            Option<chrono::DateTime<chrono::Utc>>,
+        ),
+        action: &str,
+        page: (i64, i64),
+        side: crate::Side,
+    ) -> Result<(Vec<(String, String)>, i64), litellm_db::Error> {
+        const CALL: litellm_db::Call = litellm_db::Call {
+            call_type: "find_many",
+            table: Some("LiteLLM_SpendLogGuardrailIndex"),
+            operation: Some("find_many"),
+        };
+        self.database
+            .run(CALL, || {
+                self.database
+                    .query(side, crate::database::DefaultSchema::Public, async |db| {
+                        queries::usage_action_page(
+                            db,
+                            guardrail_ids,
+                            policy_id,
+                            window,
+                            action,
+                            page,
+                        )
+                        .await
+                    })
+            })
+            .await
+    }
+
     pub async fn usage_log_count(
         &self,
         guardrail_ids: Option<&[String]>,

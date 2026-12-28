@@ -84,3 +84,42 @@ def test_explicit_log_times_do_not_expand_to_day_boundaries_or_lose_microseconds
         )
         assert _ids(page) == tuple(marker + label for label in labels)
         assert page["total"] == len(labels)
+
+
+def test_guardrail_actions_filter_before_pagination_and_count(gateway: Gateway, marker: str) -> None:
+    for selector in ("guardrail_id", "policy_id"):
+        for page, labels in ((1, ("part",)), (2, ("start",)), (3, ())):
+            result: Final = gateway.get(
+                "/guardrails/usage/logs", {selector: marker, "action": "flagged", "page_size": "1", "page": str(page)}
+            )
+            assert _ids(result) == tuple(marker + label for label in labels)
+            assert result["total"] == 2
+
+
+def test_action_pages_match_the_displayed_verdict_for_each_run(gateway: Gateway, marker: str) -> None:
+    write_rows(
+        """UPDATE "LiteLLM_SpendLogs" SET metadata = CASE
+               WHEN request_id = model || 'prev' THEN to_jsonb('invalid'::text)
+               WHEN request_id = model || 'start' THEN to_jsonb(metadata::text)
+               ELSE jsonb_build_object('guardrail_information', jsonb_build_array(
+                   jsonb_build_object('guardrail_id', 'other', 'guardrail_status', 'blocked'),
+                   jsonb_build_object('guardrail_name', model, 'guardrail_status',
+                       CASE WHEN request_id = model || 'next' THEN 'not_run' ELSE 'success' END),
+                   jsonb_build_object('guardrail_id', model, 'guardrail_status', CASE
+                       WHEN request_id = model || 'whole' THEN 'guardrail_intervened'
+                       WHEN request_id = model || 'part' THEN 'guardrail_FLAGGED'
+                       WHEN request_id = model || 'last' THEN 'error'
+                       ELSE 'not_run' END, 'guardrail_response', 'review')))
+               END WHERE model = %s""",
+        (marker,),
+        database_url=gateway.database_url,
+    )
+    params: Final = {"guardrail_id": marker}
+    route: Final = "/guardrails/usage/logs"
+    rows: Final = tuple(object_value(row) for row in list_value(gateway.get(route, params)["logs"]))
+    assert tuple(row["action"] for row in rows) == ("not_run", "flagged", "flagged", "blocked", "flagged", "passed")
+    for action in ("blocked", "passed", "flagged", "not_run", "unknown"):
+        expected: Final = tuple(row for row in rows if row["action"] == action)
+        result: Final = gateway.get(route, {**params, "action": action})
+        assert tuple(list_value(result["logs"])) == expected
+        assert result["total"] == len(expected)
