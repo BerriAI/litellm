@@ -8950,15 +8950,17 @@ async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced
         release.wait(timeout=30)
         return httpx.Response(200, text=token)
 
-    async def join_once_the_retry_is_fetching(observer: Executor) -> None:
+    async def join_once_the_retry_is_fetching(observer: Executor) -> object:
         await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(observer, fetch_started.get), timeout=30)
-        joiner: Final = asyncio.ensure_future(_ping_vllm_through("async", "vllm-sa"))
+        joiner: Final = asyncio.ensure_future(
+            acredential_updates({"model": _VLLM_MODEL, "litellm_credential_name": "vllm-sa"})
+        )
         try:
             for _ in range(100):
                 await asyncio.sleep(0)
         finally:
             release.set()
-        await joiner
+        return (await joiner)["api_key"]
 
     with (
         ThreadPoolExecutor(max_workers=4) as workers,
@@ -8977,10 +8979,10 @@ async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced
             await _ping_vllm_through("async", "vllm-sa")
         finally:
             release.set()
-        await joined
+        joined_with: Final = await joined
         sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
 
-    assert (metadata.call_count, sent) == (2, [f"Bearer {token}", f"Bearer {token}"])
+    assert (metadata.call_count, joined_with, sent) == (2, token, [f"Bearer {token}"])
 
 
 @pytest.mark.asyncio
