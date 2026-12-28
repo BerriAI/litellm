@@ -714,6 +714,7 @@
         "supports_vision": true
     },
     "amazon.nova-lite-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 1.5e-08,
         "input_cost_per_token": 6e-08,
@@ -741,6 +742,7 @@
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 7.5e-08,
         "cache_read_input_token_cost_flex": 3.75e-08,
@@ -774,6 +776,7 @@
         "supports_vision": true
     },
     "amazon.nova-2-pro-preview-20251202-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 3.125e-07,
         "input_cost_per_token": 1.25e-06,
@@ -1030,6 +1033,7 @@
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 8.75e-09,
         "input_cost_per_token": 3.5e-08,
@@ -1051,6 +1055,7 @@
         "bedrock_provider_config": {
             "supports_tool_cache_point": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 6.25e-07,
         "cache_read_input_token_cost_flex": 3.125e-07,
@@ -1077,6 +1082,7 @@
         "supports_vision": true
     },
     "amazon.nova-pro-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 0.0,
         "cache_read_input_token_cost": 2e-07,
         "cache_read_input_token_cost_flex": 1e-07,
@@ -1377,6 +1383,7 @@
         "output_cost_per_token_batches": 7.5e-07
     },
     "anthropic.claude-3-5-haiku-20241022-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1e-06,
         "cache_creation_input_token_cost_batches": 5e-07,
         "cache_read_input_token_cost": 8e-08,
@@ -1407,6 +1414,7 @@
         }
     },
     "anthropic.claude-haiku-4-5-20251001-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.25e-06,
         "cache_creation_input_token_cost_above_1hr": 2e-06,
         "cache_read_input_token_cost": 1e-07,
@@ -1453,6 +1461,7 @@
         }
     },
     "anthropic.claude-haiku-4-5@20251001": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.25e-06,
         "cache_creation_input_token_cost_batches": 6.25e-07,
         "cache_creation_input_token_cost_above_1hr": 2e-06,
@@ -1499,6 +1508,7 @@
         }
     },
     "anthropic.claude-3-5-sonnet-20240620-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "input_cost_per_token": 3e-06,
         "input_cost_per_token_batches": 1.5e-06,
         "litellm_provider": "bedrock",
@@ -1530,6 +1540,7 @@
         }
     },
     "anthropic.claude-3-5-sonnet-20241022-v2:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_batches": 1.875e-06,
         "cache_read_input_token_cost": 3e-07,
@@ -1564,6 +1575,7 @@
         }
     },
     "anthropic.claude-3-7-sonnet-20240620-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 4.5e-06,
         "cache_creation_input_token_cost_batches": 2.25e-06,
         "cache_read_input_token_cost": 3.6e-07,
@@ -1596,6 +1608,7 @@
         }
     },
     "anthropic.claude-3-7-sonnet-20250219-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_batches": 1.875e-06,
         "cache_read_input_token_cost": 3e-07,
@@ -1631,6 +1644,7 @@
         }
     },
     "anthropic.claude-3-opus-20240229-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "input_cost_per_token": 1.5e-05,
         "input_cost_per_token_batches": 7.5e-06,
         "litellm_provider": "bedrock",
@@ -1679,6 +1693,7 @@
         "supports_tool_schema_defs": true
     },
     "anthropic.claude-opus-4-1-20250805-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.875e-05,
         "cache_creation_input_token_cost_batches": 9.375e-06,
         "cache_read_input_token_cost": 1.5e-06,
@@ -1728,6 +1743,7 @@
         }
     },
     "anthropic.claude-opus-4-20250514-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.875e-05,
         "cache_creation_input_token_cost_batches": 9.375e-06,
         "cache_read_input_token_cost": 1.5e-06,
@@ -1766,6 +1782,7 @@
         }
     },
     "anthropic.claude-opus-4-5-20251101-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 6.25e-06,
         "cache_creation_input_token_cost_batches": 3.125e-06,
         "cache_creation_input_token_cost_above_1hr": 1e-05,
@@ -1826,6 +1843,7 @@
         }
     },
     "anthropic.claude-opus-4-6-v1": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "supports_legacy_thinking": true,
         "cache_creation_input_token_cost": 6.25e-06,
@@ -2132,6 +2150,7 @@
     },
     "anthropic.claude-opus-4-7": {
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "cache_creation_input_token_cost": 6.25e-06,
         "cache_creation_input_token_cost_batches": 3.125e-06,
@@ -2197,6 +2216,7 @@
         }
     },
     "anthropic.claude-mythos-preview": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 3.4375e-05,
         "cache_creation_input_token_cost_batches": 1.71875e-05,
         "cache_creation_input_token_cost_above_1hr": 5.5e-05,
@@ -2496,6 +2516,7 @@
         }
     },
     "anthropic.claude-fable-5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_batches": 6.25e-06,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
@@ -2562,6 +2583,7 @@
         }
     },
     "anthropic.claude-fable-5-1": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1.25e-05,
         "cache_creation_input_token_cost_batches": 6.25e-06,
         "cache_creation_input_token_cost_above_1hr": 2e-05,
@@ -3018,6 +3040,7 @@
     },
     "anthropic.claude-opus-5": {
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "thinking_on_by_default": true,
         "supports_mid_conversation_system": true,
@@ -3082,6 +3105,7 @@
     },
     "anthropic.claude-opus-5-5": {
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 5e-06,
@@ -3793,6 +3817,7 @@
     },
     "anthropic.claude-opus-4-8": {
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "supports_mid_conversation_system": true,
         "cache_creation_input_token_cost": 6.25e-06,
@@ -4269,6 +4294,7 @@
     },
     "anthropic.claude-sonnet-5": {
         "bedrock_converse_supports_strict_tools": false,
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_batches": 1.25e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
@@ -4662,6 +4688,7 @@
         "token_count_model": {"model":"anthropic.claude-opus-4-8","litellm_provider":"bedrock_mantle","region":"ap-northeast-1"}
     },
     "anthropic.claude-sonnet-4-6": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_adaptive_thinking": true,
         "supports_legacy_thinking": true,
         "cache_creation_input_token_cost": 3.75e-06,
@@ -5016,6 +5043,7 @@
         }
     },
     "anthropic.claude-sonnet-4-20250514-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_read_input_token_cost": 3e-07,
         "deprecation_date": "2026-10-14",
@@ -5069,6 +5097,7 @@
         }
     },
     "anthropic.claude-sonnet-4-5-20250929-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 3.75e-06,
         "cache_creation_input_token_cost_above_1hr": 6e-06,
         "cache_creation_input_token_cost_above_1hr_above_200k_tokens": 1.2e-05,
@@ -53925,6 +53954,7 @@
         "source": "https://aws.amazon.com/bedrock/pricing/"
     },
     "meta.llama3-1-405b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53942,6 +53972,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-70b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53958,6 +53989,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-1-8b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama2-13b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53974,6 +54006,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-11b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama4-scout-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -53992,6 +54025,7 @@
         "supports_vision": true
     },
     "meta.llama3-2-1b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-1b-instruct.md",
@@ -54009,6 +54043,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-3b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama3-1-8b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-2-3b-instruct.md",
@@ -54026,6 +54061,7 @@
         "supports_tool_choice": false
     },
     "meta.llama3-2-90b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama4-maverick-17b-instruct-v1:0",
         "deprecation_date": "2026-07-07",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54044,6 +54080,7 @@
         "supports_vision": true
     },
     "meta.llama3-3-70b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "successor_model": "meta.llama2-70b-chat-v1",
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-lifecycle-legacy.html",
@@ -54090,6 +54127,7 @@
         "source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-3-8b-instruct.md"
     },
     "meta.llama4-maverick-17b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-maverick-17b-instruct.md",
         "input_cost_per_token": 2.4e-07,
@@ -54114,6 +54152,7 @@
         "supports_vision": true
     },
     "meta.llama4-scout-17b-instruct-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "deprecation_date": "2027-03-30",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-meta-llama-4-scout-17b-instruct.md",
         "input_cost_per_token": 1.7e-07,
@@ -95800,6 +95839,7 @@
         "supports_vision": true
     },
     "moonshotai.kimi-k3": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_regex_lookaround": false,
         "cache_creation_input_token_cost": 4.125e-06,
         "cache_creation_input_token_cost_batches": 2.0625e-06,
@@ -97144,6 +97184,7 @@
         "supports_speech_metadata": true
     },
     "anthropic.claude-mythos-5-1": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -97291,6 +97332,7 @@
         "token_count_model": {"model":"anthropic.claude-mythos-5","litellm_provider":"bedrock_mantle","region":"us-east-1"}
     },
     "us.anthropic.claude-mythos-5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "litellm_provider": "bedrock_converse",
         "max_input_tokens": 1000000,
         "max_output_tokens": 128000,
@@ -97954,6 +97996,7 @@
             "invoke_takes_openai_chat_body": false,
             "supports_invoke_prompt": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "input_cost_per_token": 2e-06,
         "cache_read_input_token_cost_batches": 0.0,
         "input_cost_per_token_batches": 1e-06,
@@ -97997,6 +98040,7 @@
         "source": "https://azure.microsoft.com/en-us/pricing/details/ai-foundry-models/mistral-ai/"
     },
     "anthropic.claude-sonnet-5-5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "supports_between_tools_thinking": true,
         "bedrock_converse_supports_strict_tools": false,
         "cache_creation_input_token_cost": 2.5e-06,
@@ -101680,6 +101724,7 @@
         "token_count_model": {"model":"anthropic.claude-haiku-5-5","litellm_provider":"bedrock_mantle","region":"us-gov-west-1"}
     },
     "anthropic.claude-haiku-5-5": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "input_cost_per_token_above_100k_tokens": 5e-07,
         "output_cost_per_token_above_100k_tokens": 2.5e-06,
         "cache_creation_input_token_cost_above_100k_tokens": 6.25e-07,
@@ -111994,6 +112039,7 @@
         "token_count_tokenizer": "kimi_k3"
     },
     "bedrock/us-gov-east-1/anthropic.claude-3-haiku-20240307-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "deprecation_date": "2026-09-10",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-3-haiku.md",
         "input_cost_per_token": 3e-07,
@@ -112053,6 +112099,7 @@
         "use_openai_responses_path": true
     },
     "bedrock/us-gov-west-1/anthropic.claude-3-haiku-20240307-v1:0": {
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "deprecation_date": "2026-09-10",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-anthropic-claude-3-haiku.md",
         "input_cost_per_token": 3e-07,
@@ -112312,6 +112359,7 @@
             "supports_converse_cache_point": false,
             "supports_regex_lookaround": false
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 5.5e-06,
         "cache_creation_input_token_cost_batches": 2.75e-06,
         "cache_creation_input_token_cost_flex": 2.75e-06,
@@ -112673,6 +112721,7 @@
     },
     "anthropic.claude-fable-5-2": {
         "bedrock_output_config_effort_ceiling": "xhigh",
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_batches": 5e-06,
         "cache_creation_input_token_cost_above_1hr": 1.6e-05,
@@ -112738,6 +112787,7 @@
     },
     "anthropic.claude-mythos-5-2": {
         "bedrock_output_config_effort_ceiling": "xhigh",
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 1e-05,
         "cache_creation_input_token_cost_batches": 5e-06,
         "cache_creation_input_token_cost_above_1hr": 1.6e-05,
@@ -156308,6 +156358,7 @@
         "anthropic_chat_model_config": {"cache_creation_input_token_cost_above_1hr":0.000008,"supports_adaptive_thinking":true,"supports_forced_tool_use":false,"supports_output_config":true,"supports_per_turn_effort":true,"thinking_always_on":true,"thinking_on_by_default":null},
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5-5","region":"us-east-1"}},
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 5e-06,
         "cache_creation_input_token_cost_above_1hr": 8e-06,
         "cache_read_input_token_cost": 2e-07,
@@ -156441,6 +156492,7 @@
         "bedrock_converse_supports_strict_tools": false,
         "bedrock_output_config_effort_ceiling": "xhigh",
         "bedrock_provider_config": {"converse_supports_strict_tools":false,"output_config_effort_ceiling":"xhigh","supports_parallel_tool_use_config":true,"supports_tool_schema_defs":true,"token_count_model":{"litellm_provider":"bedrock_mantle","model":"anthropic.claude-opus-5-5","region":"us-east-1"}},
+        "bedrock_supports_converse_tool_max_items_above_10000": true,
         "cache_creation_input_token_cost": 2.5e-06,
         "cache_creation_input_token_cost_above_1hr": 4e-06,
         "cache_read_input_token_cost": 1e-07,

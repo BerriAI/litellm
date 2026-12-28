@@ -1062,6 +1062,37 @@ class TestCapSchemaKeywords:
 
         assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) is schema
 
+    @pytest.mark.parametrize(
+        ("definitions", "ref"),
+        [
+            (lambda body: {"$defs": {"Long": body}}, "#/$defs/Long"),
+            (lambda body: {"definitions": {"Long": body}}, "#/definitions/Long"),
+            (lambda body: {"components": {"schemas": {"Long": body}}}, "#/components/schemas/Long"),
+        ],
+    )
+    def test_keeps_a_schema_as_sent_when_a_not_references_what_would_be_lowered(self, definitions, ref):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        schema: Final = {
+            "type": "object",
+            "properties": {"text": {"type": "string", "not": {"$ref": ref}}},
+            **definitions({"type": "string", "maxLength": 20_000}),
+        }
+
+        assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) == schema
+
+    def test_lowers_a_schema_with_a_property_named_not_that_is_a_reference(self):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        def schema(bound: int) -> dict[str, object]:
+            return {
+                "type": "object",
+                "properties": {"not": {"$ref": "#/$defs/Long"}},
+                "$defs": {"Long": {"type": "string", "maxLength": bound}},
+            }
+
+        assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
+
     def test_keeps_a_not_as_sent_when_its_schema_object_is_also_used_elsewhere(self):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
 
