@@ -46,7 +46,6 @@ import {
   longContextTiers,
 } from "./model-edit/customPricing";
 import { toModelEditFormValues } from "./model-edit/mapper";
-import { storedAccessGroupNames } from "@/utils/modelPermissions";
 
 const BASE_PRICING_FIELDS = Object.keys(BASE_PRICING_PARAMS) as (keyof typeof BASE_PRICING_PARAMS)[];
 import {
@@ -102,7 +101,6 @@ interface ModelInfoEditFormProps {
   onCancel: () => void;
   onSubmit: (values: ModelEditSubmitValues, isFieldTouched: (field: TouchedPricingField) => boolean) => Promise<void>;
   modelAccessGroups: string[] | null;
-  canEditAccessGroups: boolean;
   guardrailsList: string[];
   tagsList: Record<string, Tag>;
   credentialsList: CredentialItem[];
@@ -189,7 +187,6 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
   onCancel,
   onSubmit,
   modelAccessGroups,
-  canEditAccessGroups,
   guardrailsList,
   tagsList,
   credentialsList,
@@ -198,7 +195,6 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
 }) => {
   const { t } = useTranslation();
   const { premiumUser } = useAuthorized();
-  const storedAccessGroups = storedAccessGroupNames(localModelData.model_info?.access_groups);
   // Neither RHF's blur-based touchedFields nor its resettable dirtyFields matches antd's touched-on-change.
   const [{ has: isFieldTouched, mark: markTouched, clear: clearTouched }] = React.useState(createPricingTouches);
 
@@ -298,15 +294,13 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
     name: "model_access_group" | "guardrails" | "tags",
     options: { value: string; label: string }[],
     placeholder: string,
-    allowed?: string[],
   ) => (
     <FormField control={form.control} name={name}>
       {({ id, value, onChange }) => (
         <TagsInput
           id={id}
           value={(value as string[]) ?? []}
-          onValueChange={(next) => onChange(allowed ? next.filter((tag) => allowed.includes(tag)) : next)}
-          creatable={allowed === undefined}
+          onValueChange={onChange}
           options={options}
           placeholder={placeholder}
           tokenSeparators={[","]}
@@ -314,19 +308,6 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
       )}
     </FormField>
   );
-
-  const accessGroupsField = canEditAccessGroups
-    ? tagsField(
-        "model_access_group",
-        (modelAccessGroups ?? []).map((group) => ({ value: group, label: group })),
-        t("modelInfoEditForm.fields.modelAccessGroups.placeholder"),
-      )
-    : tagsField(
-        "model_access_group",
-        storedAccessGroups.map((group) => ({ value: group, label: group })),
-        "",
-        storedAccessGroups,
-      );
 
   return (
     <TooltipProvider>
@@ -507,7 +488,11 @@ const ModelInfoEditForm: React.FC<ModelInfoEditFormProps> = ({
             <div>
               <FieldLabel>{t("modelInfoEditForm.fields.modelAccessGroups.label")}</FieldLabel>
               {isEditing ? (
-                accessGroupsField
+                tagsField(
+                  "model_access_group",
+                  (modelAccessGroups ?? []).map((group) => ({ value: group, label: group })),
+                  t("modelInfoEditForm.fields.modelAccessGroups.placeholder"),
+                )
               ) : (
                 <Display>
                   <ChipList

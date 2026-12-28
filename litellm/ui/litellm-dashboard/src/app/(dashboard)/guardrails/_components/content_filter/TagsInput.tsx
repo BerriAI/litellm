@@ -32,7 +32,6 @@ interface TagsInputProps {
   loading?: boolean;
   disabled?: boolean;
   id?: string;
-  creatable?: boolean;
 }
 
 const splitOnSeparators = (raw: string, separators: string[]): string[] =>
@@ -54,7 +53,6 @@ export const TagsInput = ({
   loading = false,
   disabled = false,
   id,
-  creatable = true,
 }: TagsInputProps) => {
   const { t } = useTranslation();
   const anchor = useComboboxAnchor();
@@ -62,15 +60,14 @@ export const TagsInput = ({
 
   const selected = value.map((tag) => toOption(options, tag));
   const pending = query.trim();
-  const isCreatable = creatable && pending.length > 0 && !options.some((option) => option.value === pending);
+  const isCreatable = pending.length > 0 && !options.some((option) => option.value === pending);
   const items = isCreatable ? [{ label: pending, value: pending }, ...options] : options;
 
   const addTags = (tags: string[]) => {
     const additions = tags
       .map((tag) => tag.trim())
       .filter(Boolean)
-      .filter((tag, index, all) => all.indexOf(tag) === index && !value.includes(tag))
-      .filter((tag) => creatable || options.some((option) => option.value === tag));
+      .filter((tag, index, all) => all.indexOf(tag) === index && !value.includes(tag));
     if (additions.length > 0) onValueChange([...value, ...additions]);
   };
 

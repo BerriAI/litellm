@@ -800,44 +800,6 @@ describe("ModelInfoView", () => {
     });
   });
 
-  it.each([
-    { who: "a proxy admin", props: {}, sentGroups: ["group1"] },
-    { who: "a team admin", props: { userRole: "Internal User", userID: "u-team-admin" }, sentGroups: undefined },
-  ])("sends a team model's access groups on save only for $who", async ({ props, sentGroups }) => {
-    const user = userEvent.setup();
-    mockUseModelsInfo.mockReturnValue({
-      data: {
-        data: [
-          {
-            ...defaultModelData,
-            model_info: { ...defaultModelData.model_info, team_id: "team-1", access_groups: ["group1"] },
-          },
-        ],
-      },
-      isLoading: false,
-      error: null,
-    });
-    mockUseTeams.mockReturnValue({
-      data: [
-        {
-          team_id: "team-1",
-          team_alias: "alpha",
-          members_with_roles: [{ user_id: "u-team-admin", user_email: "t@test.com", role: "admin" }],
-        },
-      ],
-      isLoading: false,
-      error: null,
-    } as never);
-    render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} {...props} />, { wrapper });
-
-    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
-    await user.click(await screen.findByRole("button", { name: /save changes/i }));
-
-    await waitFor(() => expect(mockModelPatchUpdateCall).toHaveBeenCalled());
-    const sentModelInfo = mockModelPatchUpdateCall.mock.calls[0][1].model_info as Record<string, unknown>;
-    expect(sentModelInfo.access_groups).toEqual(sentGroups);
-  });
-
   it("should display tags section", async () => {
     render(<ModelInfoView {...DEFAULT_ADMIN_PROPS} />, { wrapper });
     await waitFor(() => {
@@ -1960,7 +1922,12 @@ describe("ModelInfoView", () => {
       const [cacheRead, cacheWrite] = screen.getAllByPlaceholderText("Defaults to Input Cost if blank");
       await user.type(cacheRead, "5");
       await user.type(cacheWrite, "9");
-      await user.type(screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"), "15");
+      await user.type(
+        screen.getByPlaceholderText(
+          "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        ),
+        "15",
+      );
 
       const payload = await save(user);
 
@@ -1999,7 +1966,9 @@ describe("ModelInfoView", () => {
         const user = userEvent.setup();
         await enterEditMode(user);
 
-        const oneHour = screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost");
+        const oneHour = screen.getByPlaceholderText(
+          "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+        );
         expect(oneHour).toHaveValue(6);
         await user.clear(oneHour);
 
@@ -2522,7 +2491,9 @@ describe("ModelInfoView", () => {
       screen.getByPlaceholderText("Enter input cost"),
       screen.getByPlaceholderText("Enter output cost"),
       ...screen.getAllByPlaceholderText("Defaults to Input Cost if blank"),
-      screen.getByPlaceholderText("Defaults to the cost map 1 hour rate, else Cache Write Cost"),
+      screen.getByPlaceholderText(
+        "Defaults to the cost map 1 hour rate, else derived from Input Cost and Cache Write Cost",
+      ),
     ];
 
     it("refuses a negative price on every pricing field and never calls the API", async () => {
