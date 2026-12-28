@@ -7153,6 +7153,16 @@ def test_team_bucket_validation_preserves_the_authenticated_model_opt_in(opted_i
         enforce_team_s3_bucket_allowlist(body, {}, router, _TEAM_A_METADATA, team_id="team-one")
 
 
+@pytest.mark.parametrize("admits", [False, True])
+def test_team_bucket_validation_admits_a_stored_credential_name_only_for_a_proxy_admin(admits: bool) -> None:
+    body: Final = {"model": "chat", "litellm_credential_name": "team-b-key"}
+    if admits:
+        enforce_team_s3_bucket_allowlist(body, {}, None, None, admits_stored_credential_name=True)
+        return
+    with pytest.raises(HTTPException, match="litellm_credential_name"):
+        enforce_team_s3_bucket_allowlist(body, {}, None, None)
+
+
 def _rejection_for_team(body: Mapping[str, object], team_metadata: Mapping[str, object] | None) -> HTTPException:
     with pytest.raises(HTTPException) as rejection:
         _enforce_for_team(body, team_metadata)

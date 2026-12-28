@@ -10590,13 +10590,10 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
     @staticmethod
     async def _call_rate_limited_on_gpt_a(
         processor: ProxyBaseLLMRequestProcessing, caller: ProxyUserAPIKeyAuth
-    ) -> list[Mapping[str, object]]:
+    ) -> None:
         from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 
-        attempts: Final[list[Mapping[str, object]]] = []
-
         async def rate_limit_gpt_a(**kwargs: object) -> tuple[dict[str, object], MagicMock]:
-            attempts.append(dict(processor.data))
             if processor.data.get("model") == "gpt-a":
                 raise ProxyRateLimitError(detail="RPM limit exceeded", headers={"retry-after": "30"})
             return processor.data, MagicMock()
@@ -10620,7 +10617,6 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
                 route_type="acompletion",
                 llm_router=router,
             )
-        return attempts
 
     @pytest.mark.parametrize(
         "caller",

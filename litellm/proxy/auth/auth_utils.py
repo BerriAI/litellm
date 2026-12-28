@@ -1549,6 +1549,7 @@ def enforce_team_s3_bucket_allowlist(
     team_metadata: Mapping[str, object] | None,
     *,
     team_id: str | None = None,
+    admits_stored_credential_name: bool = False,
 ) -> None:
     """Re-run the request body check that auth relaxed for bucket params, now admitting the caller team's buckets."""
     proxy_buckets: Final = _ClientSideStorageAllowlist.model_validate(general_settings).allowed_client_side_s3_buckets
@@ -1563,6 +1564,7 @@ def enforce_team_s3_bucket_allowlist(
             llm_router=llm_router,
             model=model if isinstance(model, str) else "",
             team_id=team_id,
+            admits_stored_credential_name=admits_stored_credential_name,
         )
     except ValueError as rejection:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=f"Authentication Error, {rejection}")
