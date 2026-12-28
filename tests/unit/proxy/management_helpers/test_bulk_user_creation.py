@@ -162,6 +162,8 @@ class _ObjectPermissionTable:
 
 
 class _OrganizationRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     organization_id: str
 
 
@@ -179,6 +181,8 @@ class _OrganizationTable:
 
 
 class _OrganizationMembershipRow(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
     user_id: str
     organization_id: str
     user_role: str
@@ -309,9 +313,9 @@ class _FakePrisma:
     @asynccontextmanager
     async def tx(self, *, timeout: timedelta = timedelta(seconds=5), max_wait: timedelta = timedelta(seconds=2)):
         self.tx_count += 1
-        tx = _Tx(self.writer_db)
-        users = dict(self.writer_db.litellm_usertable.rows)
-        organization_memberships = list(self.writer_db.litellm_organizationmembership.rows)
+        tx: Final = _Tx(self.writer_db)
+        users: Final = dict(self.writer_db.litellm_usertable.rows)
+        organization_memberships: Final = list(self.writer_db.litellm_organizationmembership.rows)
         try:
             if self.tx_duration > max_wait:
                 raise RuntimeError("no connection became free in time")
