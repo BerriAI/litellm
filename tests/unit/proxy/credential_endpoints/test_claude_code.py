@@ -170,6 +170,26 @@ def test_anthropic_error_after_keepalive_pings_reaches_claude_code_as_an_error_e
     assert json.loads(data.removeprefix("data: ")) == overloaded, response.text
 
 
+def test_unstreamed_success_after_keepalive_pings_reaches_claude_code_as_an_error_event(connected, monkeypatch):
+    client, headers, _, _, upstream = connected
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+
+    async def slow_upstream(**_: object) -> Response:
+        await asyncio.sleep(0.3)
+        return Response(json.dumps({"type": "message", "content": []}), media_type="application/json")
+
+    upstream.side_effect = slow_upstream
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})
+    frames = [frame for frame in response.text.split("\n\n") if frame and frame != ": ping"]
+    assert len(frames) == 1, response.text
+    event, data = frames[0].split("\n")
+    assert event == "event: error", response.text
+    assert json.loads(data.removeprefix("data: ")) == {
+        "type": "error",
+        "error": {"type": "api_error", "message": "Anthropic answered a streamed request without an event stream."},
+    }, response.text
+
+
 def test_personal_route_under_a_server_root_path_still_counts_as_client_oauth(monkeypatch):
     from starlette.requests import Request
 

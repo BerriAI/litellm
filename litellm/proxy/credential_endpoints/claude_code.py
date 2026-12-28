@@ -84,12 +84,14 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
 def _late_body_frames(produced: object) -> tuple[bytes, ...]:
     """Frame a body that arrives after keepalive pings: Claude Code only reads an error from an `event: error` frame."""
     from litellm.anthropic_interface.exceptions import anthropic_error_sse_frame
-    from litellm.proxy.common_request_processing import ANTHROPIC_LATE_SSE_FRAMING
 
-    if not isinstance(produced, Response) or produced.status_code < 400:
-        return ANTHROPIC_LATE_SSE_FRAMING.body(produced)
-    raw: Final = bytes(produced.body).decode("utf-8", "replace")
-    return (anthropic_error_sse_frame(status_code=produced.status_code, raw_message=raw).encode(),)
+    body: Final = bytes(produced.body).decode("utf-8", "replace") if isinstance(produced, Response) else ""
+    if isinstance(produced, Response) and produced.status_code >= 400:
+        return (anthropic_error_sse_frame(status_code=produced.status_code, raw_message=body).encode(),)
+    unstreamed: Final = anthropic_error_sse_frame(
+        status_code=502, raw_message="Anthropic answered a streamed request without an event stream."
+    )
+    return (unstreamed.encode(),)
 
 
 async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAuth) -> Response:
