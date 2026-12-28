@@ -7,8 +7,9 @@ import re
 from typing import Final, Literal, TypeAlias
 
 from litellm.rust_bridge._rust import auth_managed_route
+from litellm.types.proxy.services import SERVICES_ROUTE
 
-SessionRoute: TypeAlias = Literal["model", "video", "list_models", "mcp"]
+SessionRoute: TypeAlias = Literal["model", "video", "list_models", "mcp", "list_services"]
 
 _RESPONSES_HELPER_ROUTE: Final = re.compile(r"(?:/v1)?/responses/(?:compact|input_tokens)")
 _CREATE_VIDEO_ROUTES: Final = frozenset(("/videos", "/v1/videos"))
@@ -25,10 +26,13 @@ SESSION_KEY_ROUTES: Final = (
     "anthropic_routes",
     "google_routes",
     "mcp_inference_routes",
+    SERVICES_ROUTE,
 )
 
 
 def session_route(method: str, route: str) -> SessionRoute | None:
+    if method == "GET" and route == SERVICES_ROUTE:
+        return "list_services"
     if method == "POST" and _names_its_model(route):
         return "model"
     if _is_video_call(method, route):

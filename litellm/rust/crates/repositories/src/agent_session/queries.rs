@@ -7,7 +7,7 @@ use litellm_db::Error;
 use sqlx::{PgExecutor, types::Json};
 
 use super::repository::{NewAgentSession, PersonRef, SessionParties};
-use crate::utc_timestamp;
+use crate::{RawJson, utc_timestamp};
 
 /// How long a session runs unless it is renewed, and how long it can be renewed for.
 #[macro_rules_attribute::apply(crate::db_row)]
@@ -69,6 +69,13 @@ pub struct SessionStanding {
     pub person_in_team: bool,
     /// The session has neither ended nor expired
     pub session_live: bool,
+    /// The services the agent's own permissions and access groups name, empty when they name none
+    pub agent_services: Vec<String>,
+    pub team_services: Vec<String>,
+    /// The person's own limit, empty when they have none
+    pub person_services: Vec<String>,
+    /// The stored services both the agent and the team are given, of the names asked for
+    pub stored_services: RawJson,
 }
 
 pub(super) async fn insert_session(
@@ -85,6 +92,7 @@ pub(super) async fn insert_session(
         session.user_id,
         session.models,
         session.mcp_servers,
+        session.services,
         Json(session.metadata) as _,
         session.lifetime.as_secs_f64(),
         session.max_lifetime.as_secs_f64(),
@@ -155,6 +163,7 @@ pub(super) async fn find_session_standing(
     executor: impl PgExecutor<'_>,
     parties: SessionParties<'_>,
     session_id: Option<&str>,
+    services: Option<&[String]>,
 ) -> Result<SessionStanding, Error> {
     Ok(sqlx::query_file_as!(
         SessionStanding,
@@ -163,6 +172,7 @@ pub(super) async fn find_session_standing(
         parties.team_id,
         parties.user_id,
         session_id,
+        services as _,
     )
     .fetch_one(executor)
     .await?)
@@ -247,6 +257,7 @@ mod tests {
                 user_id: Some("user-a"),
                 models: &["claude-opus-5-6".to_owned()],
                 mcp_servers: &[],
+                services: &[],
                 metadata: &metadata,
                 lifetime: TEN_MINUTES,
                 max_lifetime: ONE_HOUR,
@@ -523,6 +534,7 @@ mod tests {
                 user_id,
             },
             None,
+            None,
         )
         .await?;
 
@@ -541,6 +553,94 @@ mod tests {
     }
 
     #[rstest]
+    #[case::every_shared_service(None, &["both", "off"])]
+    #[case::only_the_names_asked_for(Some(vec!["both".to_owned(), "agent-only".to_owned()]), &["both"])]
+    #[case::none_asked_for(Some(vec![]), &[])]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn standing_gives_the_services_both_the_agent_and_the_team_are_granted(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] asked: Option<Vec<String>>,
+        #[case] expected: &[&str],
+    ) -> Result<(), Box<dyn StdError>> {
+        let pool = database_pool?;
+        let mut tx = pool.begin().await?;
+        insert_parties(&mut tx).await?;
+        execute(
+            &mut tx,
+            r#"
+            WITH permission AS (
+                INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, services)
+                VALUES ('as-svc-agent', ARRAY[$1, 'agent-only']), ('as-svc-person', ARRAY[$1])
+            ), groups AS (
+                INSERT INTO "LiteLLM_AccessGroupTable"
+                    (access_group_id, access_group_name, access_service_names, updated_at)
+                VALUES ('as-svc-group', 'as-svc-group', ARRAY[$1, 'off', 'team-only'], NOW()),
+                       ('as-svc-agents', 'as-svc-agents', ARRAY['off'], NOW()),
+                       ('as-svc-unused', 'as-svc-unused', ARRAY['agent-only'], NOW())
+            ), agents AS (
+                UPDATE "LiteLLM_AgentsTable"
+                SET object_permission_id = 'as-svc-agent', access_group_ids = ARRAY['as-svc-agents']
+                WHERE agent_id = 'as-agent'
+            )
+            INSERT INTO "LiteLLM_ServiceTable" (service_id, name, type, settings, source, auth, enabled)
+            SELECT 'as-svc-' || name, name, 'http', '{}', 'default', '[]', name <> 'off'
+            FROM unnest(ARRAY[$1, 'off', 'agent-only', 'team-only']) AS name
+            "#,
+            "both",
+        )
+        .await?;
+        execute(
+            &mut tx,
+            r#"UPDATE "LiteLLM_TeamTable" SET access_group_ids = ARRAY['as-svc-group'] WHERE team_id = $1"#,
+            "as-team",
+        )
+        .await?;
+        execute(
+            &mut tx,
+            r#"UPDATE "LiteLLM_UserTable" SET object_permission_id = 'as-svc-person' WHERE user_id = $1"#,
+            "as-person",
+        )
+        .await?;
+
+        let standing = find_session_standing(
+            &mut *tx,
+            SessionParties {
+                agent_id: "as-agent",
+                team_id: "as-team",
+                user_id: Some("as-person"),
+            },
+            None,
+            asked.as_deref(),
+        )
+        .await?;
+
+        #[derive(serde::Deserialize)]
+        struct Named {
+            name: String,
+            enabled: bool,
+        }
+        let mut stored: Vec<Named> = serde_json::from_str(standing.stored_services.0.get())?;
+        stored.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            stored
+                .iter()
+                .map(|service| service.name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert!(
+            stored
+                .iter()
+                .all(|service| service.enabled == (service.name != "off"))
+        );
+        assert_eq!(standing.agent_services, ["both", "agent-only", "off"]);
+        assert_eq!(standing.team_services, ["both", "off", "team-only"]);
+        assert_eq!(standing.person_services, ["both"]);
+        Ok(())
+    }
+
+    #[rstest]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
     async fn standing_reads_a_session_as_live_until_it_expires_or_ends(
@@ -555,7 +655,7 @@ mod tests {
                 team_id: "t",
                 user_id: None,
             };
-            Ok(find_session_standing(&mut **tx, parties, Some(id))
+            Ok(find_session_standing(&mut **tx, parties, Some(id), None)
                 .await?
                 .session_live)
         }

@@ -178,6 +178,7 @@ class AgentObjectPermission(TypedDict, total=False):
     mcp_tool_permissions: dict[str, list[str]] | None
     models: list[str] | None
     agents: list[str] | None
+    services: ReadOnly[Sequence[str] | None]
 
 
 class AgentKillSwitchBearerAuth(LiteLLMBaseModel):

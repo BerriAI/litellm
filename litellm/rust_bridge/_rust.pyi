@@ -2531,6 +2531,7 @@ class RustAgentSessionRepository:
         user_id: str | None,
         models: Sequence[str],
         mcp_servers: Sequence[str],
+        services: Sequence[str],
         metadata: str,
         lifetime: timedelta,
         max_lifetime: timedelta,
@@ -2540,12 +2541,25 @@ class RustAgentSessionRepository:
     def end(self, session_id: str, reason: str) -> Future[None]: ...
     def end_expired(self, agent_id: str, limit: int) -> Future[None]: ...
     def find_standing(
-        self, agent_id: str, team_id: str, user_id: str | None, session_id: str | None
+        self,
+        agent_id: str,
+        team_id: str,
+        user_id: str | None,
+        session_id: str | None,
+        services: Sequence[str] | None,
     ) -> Future[str]: ...
     def find_up_to_two_people(
         self, kind: Literal["user_id", "sso_user_id", "email"], value: str
     ) -> Future[list[str]]: ...
     def find_logs(self, key_hash: str, limit: int) -> Future[list[str]]: ...
+
+@final
+class RustServiceRepository:
+    def __new__(cls, database: RustDatabase) -> RustServiceRepository: ...
+    def insert(self, service_id: str, service: Mapping[str, str | bool], created_by: str | None) -> Future[bool]: ...
+    def update(self, service: Mapping[str, str | bool], updated_by: str | None) -> Future[bool]: ...
+    def delete(self, name: str) -> Future[bool]: ...
+    def find(self, names: Sequence[str] | None) -> Future[list[str]]: ...
 
 @final
 class RustAccessGroupRepository:
@@ -2946,6 +2960,7 @@ __all__ = [
     "RustRouterCooldowns",
     "RustRouterUsage",
     "RustSend",
+    "RustServiceRepository",
     "RustSpendLog",
     "RustSpendLogRepository",
     "RustSpendLogRowBuilder",

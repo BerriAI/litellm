@@ -5,6 +5,7 @@ from typing import Annotated, Final, Literal, TypeAlias
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, JsonValue, StringConstraints, model_validator
 
 from litellm.litellm_core_utils.duration_parser import duration_in_seconds
+from litellm.types.proxy.services import ServiceAccess
 
 AGENT_SESSION_KEY_TYPE: Final = "agent_session"
 AGENT_SESSION_TOKEN_PREFIX: Final = "sk-agent-session-"
@@ -72,6 +73,7 @@ class AgentSessionGrant(BaseModel):
     user_id: str | None = None
     models: tuple[str, ...] = ()
     mcp_servers: tuple[str, ...] = ()
+    services: tuple[str, ...] = ()
 
 
 class OnBehalfOf(BaseModel):
@@ -103,6 +105,7 @@ class StartSessionRequest(BaseModel):
     on_behalf_of: OnBehalfOf | None = None
     models: tuple[ModelName, ...] = Field(default=(), max_length=200)
     mcp_servers: tuple[Name, ...] = Field(default=(), max_length=200)
+    services: tuple[Name, ...] = Field(default=(), max_length=200)
     ttl: SessionTtl = "10m"
     max_budget: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
     metadata: Mapping[str, JsonValue] = Field(default={}, max_length=50)
@@ -129,6 +132,7 @@ class StartSessionResponse(BaseModel):
     token: str = Field(repr=False)
     expires_at: datetime
     max_expires_at: datetime
+    services: tuple[ServiceAccess, ...] = ()
 
 
 class RenewSessionResponse(BaseModel):

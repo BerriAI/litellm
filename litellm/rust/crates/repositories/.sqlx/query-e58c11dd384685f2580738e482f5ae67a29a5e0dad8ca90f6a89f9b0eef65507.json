@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE \"LiteLLM_ServiceTable\"\nSET type = $2,\n    settings = $3,\n    source = $4,\n    auth = $5,\n    how_to_use = $6,\n    enabled = $7,\n    updated_at = NOW() AT TIME ZONE 'UTC',\n    updated_by = $8\nWHERE name = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Jsonb",
+        "Text",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e58c11dd384685f2580738e482f5ae67a29a5e0dad8ca90f6a89f9b0eef65507"
+}

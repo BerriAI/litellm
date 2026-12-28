@@ -1,6 +1,6 @@
 import secrets
 import uuid
-from collections.abc import Awaitable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Protocol, TypeAlias
@@ -28,6 +28,7 @@ from litellm.types.proxy.agent_sessions import (
     StartSessionRequest,
     StartSessionResponse,
 )
+from litellm.types.proxy.services import ServiceAccess
 
 _SWEEP_LIMIT: Final = 100
 _LOG_LIMIT: Final = 1000
@@ -67,6 +68,7 @@ class ActingFor:
     standing: SessionStanding
 
 
+DescribeServices: TypeAlias = Callable[[ActingFor, Sequence[str]], Awaitable[tuple[ServiceAccess, ...]]]
 PartyLoss: TypeAlias = tuple[SessionEndReason, str]
 
 
@@ -92,11 +94,12 @@ class AgentSessions:
     evict_keys: EvictKeys
 
     async def start(
-        self, caller: UserAPIKeyAuth, request: StartSessionRequest
+        self, caller: UserAPIKeyAuth, request: StartSessionRequest, describe_services: DescribeServices
     ) -> StartSessionResponse | SessionRefusal:
-        acting: Final = await self.acting_for(caller, request.team_id, request.on_behalf_of)
+        acting: Final = await self.acting_for(caller, request.team_id, request.on_behalf_of, request.services)
         if isinstance(acting, SessionRefusal):
             return acting
+        services: Final = await describe_services(acting, request.services)
         await self.repository.end_expired(acting.agent_id, _SWEEP_LIMIT)
         token: Final = f"{AGENT_SESSION_TOKEN_PREFIX}{secrets.token_urlsafe(32)}"
         session_id: Final = f"as_{uuid.uuid4().hex}"
@@ -108,6 +111,7 @@ class AgentSessions:
             user_id=acting.user_id,
             models=request.models,
             mcp_servers=request.mcp_servers,
+            services=request.services,
             metadata=request.metadata,
             lifetime=request.lifetime,
             max_lifetime=SESSION_MAX_LIFETIME,
@@ -119,6 +123,7 @@ class AgentSessions:
             user_id=acting.user_id,
             models=request.models,
             mcp_servers=request.mcp_servers,
+            services=request.services,
         )
         try:
             await self.create_key(
@@ -137,12 +142,14 @@ class AgentSessions:
             token=token,
             expires_at=period.expires_at,
             max_expires_at=period.max_expires_at,
+            services=services,
         )
 
     async def acting_for(
-        self, caller: UserAPIKeyAuth, team_id: str, on_behalf_of: OnBehalfOf | None
+        self, caller: UserAPIKeyAuth, team_id: str, on_behalf_of: OnBehalfOf | None, services: tuple[str, ...] | None
     ) -> ActingFor | SessionRefusal:
-        """Who the platform would act for, once it may, with the standing of all of them."""
+        """Who the platform would act for, once it may, with the standing of all of them. ``services`` limits which
+        stored services are read, and ``None`` reads every one they are granted."""
         kind: Final = caller_kind(caller)
         if not isinstance(kind, Platform):
             return SessionRefusal(
@@ -154,7 +161,7 @@ class AgentSessions:
         party: Final = await self._person(on_behalf_of)
         if isinstance(party, SessionRefusal):
             return party
-        standing: Final = await self.repository.find_standing(starter.agent_id, team_id, party.user_id, None)
+        standing: Final = await self.repository.find_standing(starter.agent_id, team_id, party.user_id, None, services)
         loss: Final = party_loss(standing, party.user_id)
         if loss is None:
             return ActingFor(starter.agent_id, team_id, party.user_id, standing)

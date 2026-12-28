@@ -1,4 +1,4 @@
-"""Who a key speaks for. Every route of agent sessions decides what a caller may do from this."""
+"""Who a key speaks for. Every route of agent sessions and services decides what a caller may do from this."""
 
 from dataclasses import dataclass
 from typing import Final, TypeAlias

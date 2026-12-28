@@ -10,6 +10,7 @@ mod priority;
 mod redis;
 mod response_cache;
 mod routes;
+mod service;
 mod settings;
 mod value;
 
@@ -37,6 +38,7 @@ pub use priority::{
 pub use redis::{CacheSettings, RedisSettings};
 pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
+pub use service::{KeySource, Placement, Service, ServiceKind, ServiceMethod, ServiceRule};
 pub use settings::{
     AccountingMode, ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings,
     RetentionPeriod, SpendSettings, StorageSize, TracingSettings, TracingStoreSettings,
@@ -70,6 +72,7 @@ pub struct Config {
     pub worker_registry: Box<[Object]>,
     pub agents: Box<[Object]>,
     pub agent_list: Box<[Object]>,
+    pub services: Box<[Service]>,
     pub policies: Object,
     pub policy_attachments: Box<[Object]>,
     pub include: Box<[String]>,

@@ -26,7 +26,8 @@ impl RustAgentSessionRepository {
         reason = "each is a keyword argument in Python"
     )]
     #[pyo3(signature = (
-        session_id, key_hash, *, agent_id, team_id, user_id, models, mcp_servers, metadata, lifetime, max_lifetime
+        session_id, key_hash, *, agent_id, team_id, user_id, models, mcp_servers, services, metadata, lifetime,
+        max_lifetime
     ))]
     fn insert<'py>(
         &self,
@@ -38,6 +39,7 @@ impl RustAgentSessionRepository {
         user_id: Option<String>,
         models: Vec<String>,
         mcp_servers: Vec<String>,
+        services: Vec<String>,
         metadata: String,
         lifetime: Duration,
         max_lifetime: Duration,
@@ -57,6 +59,7 @@ impl RustAgentSessionRepository {
                         user_id: user_id.as_deref(),
                         models: &models,
                         mcp_servers: &mcp_servers,
+                        services: &services,
                         metadata: &metadata,
                         lifetime,
                         max_lifetime,
@@ -149,6 +152,7 @@ impl RustAgentSessionRepository {
         team_id: String,
         user_id: Option<String>,
         session_id: Option<String>,
+        services: Option<Vec<String>>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         crate::execution::run_async_value(
@@ -160,7 +164,7 @@ impl RustAgentSessionRepository {
                     user_id: user_id.as_deref(),
                 };
                 let standing = repository
-                    .find_standing(parties, session_id.as_deref())
+                    .find_standing(parties, session_id.as_deref(), services.as_deref())
                     .await
                     .map_err(map_error)?;
                 litellm_host_python::json_dumps(&standing)

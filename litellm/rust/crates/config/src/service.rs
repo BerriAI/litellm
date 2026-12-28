@@ -1,0 +1,210 @@
+//! `services`: the APIs an agent session reaches through LiteLLM, which adds the key on the way.
+//! The proxy checks each entry when it starts, in `litellm/types/proxy/services.py`. Here a service
+//! is what was written, with the proxy's defaults.
+
+use litellm_python_compat::flags::lax_bool;
+use litellm_secret_value::SecretValue;
+use serde::{Deserialize, Deserializer, de::Error};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Service {
+    #[serde(default, rename = "type")]
+    pub kind: ServiceKind,
+    pub name: String,
+    pub url: SecretValue,
+    #[serde(default)]
+    pub extra_hosts: Box<[String]>,
+    #[serde(default = "read_only")]
+    pub allow: Box<[ServiceRule]>,
+    #[serde(default)]
+    pub source: KeySource,
+    pub auth: Box<[Placement]>,
+    #[serde(default)]
+    pub how_to_use: String,
+    #[serde(default = "enabled", deserialize_with = "flag")]
+    pub enabled: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceKind {
+    #[default]
+    Http,
+}
+
+/// Which secret manager holds the key.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySource {
+    #[default]
+    Default,
+}
+
+/// Requests a session may send. `*` stands for one path segment, or for everything below when it
+/// comes last.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRule {
+    pub methods: Box<[ServiceMethod]>,
+    pub paths: Box<[String]>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ServiceMethod {
+    Get,
+    Head,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Options,
+}
+
+/// Where a key goes in a request. `ref` names the secret that holds it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "in", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Placement {
+    Header {
+        name: String,
+        /// Written before the key with a space, like `Bearer`.
+        prefix: Option<String>,
+        r#ref: String,
+    },
+    /// Without a `username` the secret is `user:password`, or a user name with no password.
+    Basic {
+        username: Option<String>,
+        r#ref: String,
+    },
+    Query {
+        name: String,
+        r#ref: String,
+    },
+}
+
+fn read_only() -> Box<[ServiceRule]> {
+    Box::new([ServiceRule {
+        methods: Box::new([ServiceMethod::Get, ServiceMethod::Head]),
+        paths: Box::new(["/*".to_owned()]),
+    }])
+}
+
+const fn enabled() -> bool {
+    true
+}
+
+/// A flag by the one flag rule, where a word that is no flag is an error, so a service meant to be
+/// off is never read as on.
+fn flag<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    lax_bool(&litellm_python_compat::Value::deserialize(deserializer)?)
+        .ok_or_else(|| D::Error::custom("enabled is not a flag"))
+}
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::*;
+    use crate::{Config, Error};
+
+    fn service(fields: &str) -> Result<Service, Error> {
+        let yaml = format!(
+            "services: [{{name: stripe, url: 'https://api.stripe.com', \
+             auth: [{{in: header, name: Authorization, prefix: Bearer, ref: agent/stripe}}], {fields}}}]"
+        );
+        Config::from_yaml(&yaml).map(|config| config.services[0].clone())
+    }
+
+    fn placed(placement: &str) -> Result<Box<[Placement]>, Error> {
+        let yaml =
+            format!("services: [{{name: a, url: 'https://a.example.com', auth: [{placement}]}}]");
+        Config::from_yaml(&yaml).map(|config| config.services[0].auth.clone())
+    }
+
+    #[rstest]
+    fn a_service_that_leaves_the_rest_out_is_on_and_read_only() {
+        let service = service("").unwrap();
+        assert_eq!(service.name, "stripe");
+        assert_eq!(service.url.expose(), "https://api.stripe.com");
+        assert_eq!(service.kind, ServiceKind::Http);
+        assert_eq!(service.source, KeySource::Default);
+        assert!(service.enabled);
+        assert_eq!(
+            *service.allow,
+            [ServiceRule {
+                methods: Box::new([ServiceMethod::Get, ServiceMethod::Head]),
+                paths: Box::new(["/*".to_owned()]),
+            }]
+        );
+        assert_eq!(
+            *service.auth,
+            [Placement::Header {
+                name: "Authorization".to_owned(),
+                prefix: Some("Bearer".to_owned()),
+                r#ref: "agent/stripe".to_owned(),
+            }]
+        );
+    }
+
+    #[rstest]
+    fn a_written_rule_replaces_the_read_only_one() {
+        let service = service(
+            "type: http, source: default, how_to_use: Ask first, extra_hosts: [files.stripe.com], \
+             allow: [{methods: [POST, DELETE], paths: [/v1/refunds]}]",
+        )
+        .unwrap();
+        assert_eq!(service.how_to_use, "Ask first");
+        assert_eq!(*service.extra_hosts, ["files.stripe.com"]);
+        assert_eq!(
+            *service.allow,
+            [ServiceRule {
+                methods: Box::new([ServiceMethod::Post, ServiceMethod::Delete]),
+                paths: Box::new(["/v1/refunds".to_owned()]),
+            }]
+        );
+    }
+
+    #[rstest]
+    #[case::basic(
+        "{in: basic, username: api, ref: agent/key}",
+        Placement::Basic { username: Some("api".to_owned()), r#ref: "agent/key".to_owned() }
+    )]
+    #[case::basic_with_the_name_in_the_secret(
+        "{in: basic, ref: agent/key}",
+        Placement::Basic { username: None, r#ref: "agent/key".to_owned() }
+    )]
+    #[case::query(
+        "{in: query, name: api_key, ref: agent/key}",
+        Placement::Query { name: "api_key".to_owned(), r#ref: "agent/key".to_owned() }
+    )]
+    fn a_key_goes_where_the_config_says(#[case] written: &str, #[case] expected: Placement) {
+        assert_eq!(*placed(written).unwrap(), [expected]);
+    }
+
+    #[rstest]
+    #[case::off("false", false)]
+    #[case::off_as_text("'off'", false)]
+    #[case::on_as_text("'yes'", true)]
+    fn a_service_is_turned_off_by_the_one_flag_rule(#[case] written: &str, #[case] on: bool) {
+        assert_eq!(service(&format!("enabled: {written}")).unwrap().enabled, on);
+    }
+
+    #[rstest]
+    #[case::a_flag_that_is_no_flag("enabled: later")]
+    #[case::a_misspelled_key("alow: []")]
+    #[case::a_misspelled_key_in_a_rule("allow: [{methods: [GET], paths: [/a], aproval: required}]")]
+    #[case::an_unknown_method("allow: [{methods: [FETCH], paths: [/a]}]")]
+    #[case::an_unknown_type("type: ftp")]
+    fn a_mistake_that_would_loosen_a_service_is_refused(#[case] fields: &str) {
+        assert!(service(fields).is_err());
+    }
+
+    #[rstest]
+    #[case::an_unknown_place("{in: cookie, name: a, ref: b}")]
+    #[case::a_header_without_a_name("{in: header, ref: b}")]
+    #[case::no_secret("{in: query, name: a}")]
+    fn a_key_without_a_known_place_or_secret_is_refused(#[case] written: &str) {
+        assert!(placed(written).is_err());
+    }
+}

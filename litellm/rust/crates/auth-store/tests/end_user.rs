@@ -65,7 +65,7 @@ const FULL_ENTRY: &str = concat!(
     r#" "search_tools": ["search"], "mcp_tool_search_enabled": true,"#,
     r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
     r#" "skills": ["skill"],"#,
-    r#" "apps": null}}"#,
+    r#" "apps": null, "services": null}}"#,
 );
 const BARE_PERMISSION_ROW: &str = concat!(
     r#"{"user_id":"bare_permission","alias":null,"spend":0.0,"allowed_model_region":null,"#,
@@ -85,7 +85,7 @@ const BARE_PERMISSION_ENTRY: &str = concat!(
     r#" "blocked_tools": [], "search_tools": [], "mcp_tool_search_enabled": null,"#,
     r#" "mcp_tool_search_ranking": null, "mcp_tool_search_embedding_model": null,"#,
     r#" "skills": [],"#,
-    r#" "apps": null}}"#,
+    r#" "apps": null, "services": null}}"#,
 );
 
 struct EndUsers {

@@ -25,7 +25,7 @@ STANDING_KEPT_SECONDS: Final = 60
 STANDING_READ_SECONDS: Final = 3.0
 
 _ROUTE_REFUSED: Final = SessionRefusal(
-    "route_not_allowed", "An agent session can only call the models and MCP servers it was given"
+    "route_not_allowed", "An agent session can only call the models, MCP servers, and services it was given"
 )
 _POLICY_UNAVAILABLE: Final = SessionRefusal(
     "session_policy_unavailable", "LiteLLM can't check this agent session right now, try again"
@@ -97,7 +97,9 @@ class SessionGate:
     async def _standing(self, grant: AgentSessionGrant) -> SessionStanding | SessionRefusal:
         try:
             standing: Final = await asyncio.wait_for(
-                self.sessions.repository.find_standing(grant.agent_id, grant.team_id, grant.user_id, grant.session_id),
+                self.sessions.repository.find_standing(
+                    grant.agent_id, grant.team_id, grant.user_id, grant.session_id, grant.services
+                ),
                 self.read_seconds,
             )
         except Exception as error:
