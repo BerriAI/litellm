@@ -5,6 +5,7 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
+from integration._support.mcp import mcp_peer, register_mcp
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import JsonValue
 
@@ -123,3 +124,50 @@ def test_a_rescue_with_a_gateway_mcp_tool_still_bills_the_blocked_attempt_at_the
         assert float(str(own["spend"])) > 0
         assert (row["prompt_tokens"], row["completion_tokens"]) == (9 + 12, 7)
         assert float(str(row["spend"])) == pytest.approx(9 * 0.001 + float(str(own["spend"])))
+
+
+def _calls_the_tool_then_fails(request: Request) -> Reply:
+    if "/failing/" not in request.target:
+        return Reply(body=json.dumps({**_ANSWERED, "id": f"msg_{uuid.uuid4().hex}"}).encode())
+    if b"tool_result" in request.body:
+        return Reply(status=500, body=b'{"type":"error","error":{"type":"api_error","message":"down"}}')
+    tool: Final = json.loads(request.body)["tools"][0]["name"]
+    call: Final = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex}", "name": tool, "input": {"a": 2, "b": 3}}
+    reply: Final = {"id": f"msg_{uuid.uuid4().hex}", "content": [call], "stop_reason": "tool_use"}
+    return Reply(body=json.dumps({**_ANSWERED, **reply}).encode())
+
+
+def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_fallbacks_row_like_a_direct_request(
+    gateway: Gateway,
+) -> None:
+    with wire_server(_calls_the_tool_then_fails) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+        alias: Final = "math" + uuid.uuid4().hex[:8]
+        register_mcp(scenario, peer, alias)
+        failing: Final = scenario.model(
+            model="anthropic/claude-haiku-5-5", api_base=f"{wire.url}/failing", api_key="synthetic-anthropic-key"
+        )
+        answering, direct = (
+            scenario.model(model="anthropic/claude-haiku-5-5", api_base=wire.url, api_key="synthetic-anthropic-key")
+            for _ in range(2)
+        )
+        body: Final[dict[str, JsonValue]] = {
+            "max_tokens": 64,
+            "num_retries": 0,
+            "messages": [{"role": "user", "content": "add 2 and 3"}],
+            "tools": [
+                {
+                    "type": "mcp",
+                    "server_label": "litellm",
+                    "server_url": f"litellm_proxy/mcp/{alias}",
+                    "require_approval": "never",
+                }
+            ],
+        }
+        fallen_back: Final = gateway.request(
+            "POST", "/v1/messages", {**body, "model": failing, "fallbacks": [{failing: [answering]}]}
+        )
+        unfailed: Final = gateway.request("POST", "/v1/messages", {**body, "model": direct})
+        assert (fallen_back.status_code, unfailed.status_code) == (200, 200), fallen_back.text + unfailed.text
+        assert "tools/call" in str(peer.drain())
+
+        assert _row_of(answering) == _row_of(direct)
