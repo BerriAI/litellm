@@ -148,6 +148,27 @@ async def test_an_invalid_model_list_preserves_key_and_team_rows(writer: str, ki
 
 
 @pytest.mark.asyncio
+async def test_update_data_key_branch_stamps_settings_updated_at(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    original: Final = datetime(2017, 1, 1, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        await client.insert_data({"token": owner, "models": ["old"], "settings_updated_at": original}, "key")
+        token: Final = client.hash_token(owner)
+        before: Final = datetime.now(timezone.utc)
+        result: Final = await client.update_data(token=token, data={"models": ["second", "first"]})
+        after: Final = datetime.now(timezone.utc)
+
+    updated: Final = result["data"]["settings_updated_at"]
+    assert result["data"]["models"] == ["second", "first"]
+    assert isinstance(updated, datetime) and updated.utcoffset() == timedelta(0)
+    assert before.replace(microsecond=before.microsecond // 1000 * 1000) <= updated <= after
+    with psycopg.connect(writer) as observer:
+        assert observer.execute(
+            'SELECT models, settings_updated_at FROM "LiteLLM_VerificationToken" WHERE token = %s', (token,)
+        ).fetchall() == [(["second", "first"], updated.replace(tzinfo=None))]
+
+
+@pytest.mark.asyncio
 async def test_key_expiry_and_team_window_overrides_keep_the_requested_instant(writer: str) -> None:
     identity: Final = uuid.uuid4().hex
     instant: Final = "2020-01-01T05:00:00.123678+05:00"
