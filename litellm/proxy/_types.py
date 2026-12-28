@@ -3365,7 +3365,7 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     )
     mcp_user_permissions_mode: Literal["additive", "restrictive"] | None = Field(
         None,
-        description="How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin's key that has no team and no server list of its own sees every server.",
+        description="How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin's sign-in session, or key that has no team and no server list of its own, sees every server. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.",
     )
     require_key_mcp_access_defined: bool | None = Field(
         None,
