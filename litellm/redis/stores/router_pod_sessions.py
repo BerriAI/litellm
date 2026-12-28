@@ -261,7 +261,7 @@ class RouterPodSessionStore:
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
             selected: Final = (
-                pods[(pods.index(primary) + 1) % len(pods)]
+                pods[(pods.index(primary) + (1 if can_pin else retry)) % len(pods)]
                 if session is not None and retry > 0 and not moved
                 else primary
             )

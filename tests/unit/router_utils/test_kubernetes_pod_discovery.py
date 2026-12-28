@@ -35,6 +35,9 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS,
     KUBERNETES_POD_ROUTING_KEY,
+    REALTIME_SESSION_FAILURE_LOGGED_KEY,
+    REALTIME_SESSION_REFUSAL_KEY,
+    REALTIME_SESSION_SUCCESS_LOGGED_KEY,
     SESSION_ID_GENERATED_METADATA_KEY,
 )
 from litellm.exceptions import MidStreamFallbackError
@@ -3514,6 +3517,34 @@ async def test_messages_streams_rate_limited_on_every_pod_retry_on_another_deplo
     assert answers == [("ok", "message_stop")] * 3
 
 
+def _stream_opening_with_a_rate_limit_error(request: httpx.Request) -> httpx.Response:
+    error: Final = {"error": {"message": "rate limited", "type": "rate_limit_error", "code": 429}}
+    return httpx.Response(200, text=f"data: {json.dumps(error)}\n\n", headers=_SSE_HEADERS, request=request)
+
+
+@pytest.mark.asyncio
+async def test_a_stream_rate_limited_in_its_first_chunk_takes_its_only_retry_on_another_deployment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    _clear_proxy_environment(monkeypatch)
+    with respx.mock(assert_all_called=True) as respx_mock:
+        pod_route: Final = respx_mock.post(url__regex=_THREE_POD_CHAT_PATTERN).mock(
+            side_effect=_stream_opening_with_a_rate_limit_error
+        )
+        respx_mock.post(f"{_PLAIN_URL}/chat/completions").mock(side_effect=_plain_response)
+        router: Final = Router(
+            model_list=_pods_beside_a_rarely_picked_plain_deployment(),
+            num_retries=1,
+            cooldown_time=_POD_COOLDOWN_SECONDS,
+        )
+
+        answer: Final = await _answer(router, stream=True)
+
+    assert answer == "ok"
+    assert _hosts(pod_route) == ("10.0.0.1",)
+
+
 @pytest.mark.asyncio
 async def test_a_stream_broken_before_content_retries_on_a_healthy_pod_while_the_other_deployment_is_down(
     monkeypatch: pytest.MonkeyPatch,
@@ -3559,6 +3590,46 @@ async def test_pod_failing_its_calls_is_taken_out_and_one_failing_half_stays(
 
     assert hosts.count("10.0.0.2") == DEFAULT_FAILURE_THRESHOLD_MINIMUM_REQUESTS
     assert hosts.count("10.0.0.3") == _THIRD_POD_REQUESTS
+
+
+def _realtime_session_logging(session: int) -> Logging:
+    return Logging(
+        model="my-model",
+        messages=[],
+        stream=False,
+        call_type="_arealtime",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=f"realtime-session-{session}",
+        function_id="realtime-session",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pod_refusing_half_its_realtime_sessions_stays_in_rotation(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_async_three_pod_dns(monkeypatch)
+    hosts: Final[list[str]] = []
+    third_pod_sessions: Final = count()
+
+    async def session_on_a_pod(**kwargs: object) -> None:
+        host: Final = httpx.URL(str(kwargs["api_base"])).host
+        hosts.append(host)
+        session_logging: Final = kwargs["litellm_logging_obj"]
+        assert isinstance(session_logging, Logging)
+        if host == "10.0.0.3" and next(third_pod_sessions) % 2 == 1:
+            refusal: Final = litellm.InternalServerError(message="pod failed", llm_provider="openai", model="my-model")
+            session_logging.model_call_details.update(
+                {REALTIME_SESSION_FAILURE_LOGGED_KEY: True, REALTIME_SESSION_REFUSAL_KEY: refusal}
+            )
+        else:
+            session_logging.model_call_details[REALTIME_SESSION_SUCCESS_LOGGED_KEY] = True
+
+    monkeypatch.setattr(litellm, "_arealtime", session_on_a_pod)
+    router: Final = Router(model_list=[_deployment()], num_retries=0, cooldown_time=600)
+
+    for session in range(60):
+        await router._arealtime(model="gpu-model", litellm_logging_obj=_realtime_session_logging(session))
+
+    assert collections.Counter(hosts) == {"10.0.0.1": 20, "10.0.0.2": 20, "10.0.0.3": 20}
 
 
 @pytest.mark.asyncio

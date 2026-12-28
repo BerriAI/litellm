@@ -6155,6 +6155,9 @@ class _Driver:
             return {**failed, "recorded": not logs_failure and not self._records_blocked(failed, call, error, in_call)}
         # `_dispatch_stream_failure`: the stream logs its failure in a task of its own.
         reading_stream.report_first_chunk_failure(error)
+        if "pod" in failed:
+            # The retry loop reads the pod's cooldown as soon as this failure returns.
+            await reading_stream.failure_recorded()
         return {**failed, "recorded": True}
 
     async def _routed_attempt(
@@ -6258,13 +6261,18 @@ class _Driver:
         # The session re-pin the Python core's success callback runs; a wrapped stream runs it when it ends.
         if not served.get("deferred") and self._core.outcome_callbacks(call.kwargs, sync=False).get("success", True):
             await self._core.repin_after_success(stream.logged(), response)
-        await self._count_realtime_session(call, stream)
+        await self._count_realtime_session(call, stream, deployment)
         return served
 
-    async def _count_realtime_session(self, call: AttemptCall, stream: StreamAttempt) -> None:
+    async def _count_realtime_session(
+        self, call: AttemptCall, stream: StreamAttempt, deployment: Mapping[str, object]
+    ) -> None:
         session_deployment: Final = clean_realtime_session_deployment(call)
         if session_deployment is not None:
             await self._core.count_realtime_session_success(session_deployment)
+            await self._core.count_pod_success(
+                self._called_pod(deployment), self._core.outcome_callbacks(call.kwargs, sync=False)
+            )
         refusal: Final = realtime_session_refusal(call)
         if refusal is not None:
             await self._core.count_realtime_session_refusal(

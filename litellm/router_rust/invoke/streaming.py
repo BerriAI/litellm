@@ -396,7 +396,7 @@ class StreamAttempt:
         routing note when no real suspension came first. The attempt checked the logging object."""
         if self.first_read_error_counts_nothing and not is_stream_ttft_expiry(error):
             return
-        _record_in_background(
+        self.failure_recording = _record_in_background(
             self.core.report_stream_failure(self.failure_logged(error), self._callbacks(sync=False), sent=self.request)
         )
 

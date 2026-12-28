@@ -69,6 +69,20 @@ def test_local_placement_ignores_expired_candidate_leases_behind_unrelated_lease
     assert _reserve(store, "new", ("a", "b"), 0, "arriving").ip == "a"
 
 
+def test_full_local_store_retries_walk_every_pod_for_an_unpinned_session() -> None:
+    store: Final = RouterPodSessionStore(_Clock())
+    for index in range(_LOCAL_PIN_LIMIT):
+        assert store.release(_reserve(store, str(index), ("a",), 0, "fill")) is None
+
+    pods: Final = ("a", "b", "c")
+    assert [_reserve(store, "overflow", pods, retry, f"retry-{retry}", pool="other").ip for retry in range(4)] == [
+        "a",
+        "b",
+        "c",
+        "a",
+    ]
+
+
 def test_full_local_store_routes_overflow_without_evicting_or_pinning_it() -> None:
     clock: Final = _Clock()
     store: Final = RouterPodSessionStore(clock)
