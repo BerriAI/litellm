@@ -29,7 +29,6 @@ from integration._support.process import (
     CONFIGURATION,
     OwnedProxy,
     group_members,
-    owned_proxy,
     owned_proxy_process,
     pool_limit_for_prisma,
 )
@@ -1102,6 +1101,36 @@ def test_project_update_persists_real_state(gateway: Gateway) -> None:
         assert object_value(blocked.json()["error"])["type"] == "auth_error"
         gateway.post("/project/update", {"project_id": project, "blocked": False})
         assert object_value(gateway.chat(model, key=key)["usage"])["total_tokens"] == 40
+
+
+@pytest.mark.parametrize("encoded", (False, True))
+@pytest.mark.parametrize(("suffix", "shared"), (("budget_group_ids", True), ("budgetXgroupYids", False)))
+def test_project_update_only_copies_a_budget_named_in_a_budget_group_catalog(
+    gateway: Gateway, encoded: bool, suffix: str, shared: bool
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(models=[])
+        budget: Final = scenario.budget(max_budget=50)
+        copied: Final = scenario.cleanups.enter_context(ExitStack())
+        project: Final = scenario.project(team, budget_id=budget, models=[])
+        before: Final = _budget_rows(budget)
+        setting: Final = f"{uuid4().hex}_{suffix}"
+        value: Final = json.dumps([budget])
+        write_rows(
+            'INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES (%s, %s::jsonb)',
+            (setting, json.dumps(value) if encoded else value),
+        )
+        scenario.cleanups.callback(write_rows, 'DELETE FROM "LiteLLM_Config" WHERE param_name = %s', (setting,))
+
+        gateway.post("/project/update", {"project_id": project, "max_budget": 9})
+        edited: Final = _project_rows(project)[0]
+        stored: Final = string_value(edited["budget_id"])
+        if stored != budget:
+            copied.callback(scenario.delete_budget, stored)
+        assert (stored != budget) is shared
+        if shared:
+            assert _budget_rows(budget) == before
+        assert edited["max_budget"] == 9.0
 
 
 def test_project_update_copies_budget_row_shared_with_another_project(gateway: Gateway) -> None:

@@ -8,7 +8,7 @@ from typing import Final, Literal
 import httpx
 import pytest
 from integration._support.auth_accounts import refused_writes
-from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
+from integration._support.client import Gateway, Scenario, eventually, list_value, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import isolated_gateway
 from integration._support.wire import Reply, Request, wire_server
@@ -440,6 +440,23 @@ def _matching_and_nonmatching_keys(
             scenario.key(team_id=team, models=[model], key_alias=f"other-{prefix}-key"),
         )
     return scenario.key(models=[model, second_model]), None
+
+
+def test_policy_impact_counts_literal_key_prefix_and_exact_alias_together(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        stem: Final = f"integration-{uuid.uuid4().hex}"
+        prefix: Final = stem + "\\"
+        matched: Final = prefix + "A"
+        exact: Final = stem + "%_"
+        scenario.key(key_alias=matched)
+        scenario.key(key_alias=exact)
+        scenario.key(key_alias=stem + "A")
+        impact: Final = gateway.post(
+            "/policies/attachments/estimate-impact",
+            {"policy_name": stem, "keys": [prefix + "*", exact]},
+        )
+        assert impact["affected_keys_count"] == 2
+        assert {string_value(key) for key in list_value(impact["sample_keys"])} == {matched, exact}
 
 
 @pytest.mark.parametrize("spelling", ("models", "teams", "keys", "*"))

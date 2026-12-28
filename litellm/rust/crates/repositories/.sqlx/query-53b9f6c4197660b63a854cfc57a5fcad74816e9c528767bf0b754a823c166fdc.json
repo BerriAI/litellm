@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT EXISTS (\n    SELECT 1 FROM \"LiteLLM_TeamTable\" WHERE metadata->>'team_member_budget_id' = $1\n    UNION ALL SELECT 1 FROM \"LiteLLM_VerificationToken\" WHERE metadata->>'end_user_budget_id' = $1\n    UNION ALL SELECT 1 FROM \"LiteLLM_CustomerOrganizationTable\" WHERE $1 = ANY(budget_template_ids)\n    UNION ALL SELECT 1 FROM \"LiteLLM_Config\"\n        WHERE param_name LIKE '%budget!_group!_ids' ESCAPE '!' AND jsonb_exists(\n            CASE WHEN jsonb_typeof(param_value) = 'string' THEN (param_value #>> '{}')::jsonb ELSE param_value END, $1\n        )\n) AS referenced\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "53b9f6c4197660b63a854cfc57a5fcad74816e9c528767bf0b754a823c166fdc"
+}

@@ -18,6 +18,7 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from litellm.proxy.list_api.common import escape_like
 from litellm.proxy.policy_engine.attachment_registry import get_attachment_registry
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.repositories import rows as database_rows
@@ -164,7 +165,7 @@ async def _find_affected_keys_by_alias(
 
     keys: Final = await database_rows.KeyLookupRowsRepository(prisma_client).matching_aliases(
         tuple(p for p in key_patterns if not p.endswith("*")),
-        tuple(p[:-1] + "%" for p in key_patterns if p.endswith("*")),
+        tuple(escape_like(p[:-1]) + "%" for p in key_patterns if p.endswith("*")),
         MAX_POLICY_ESTIMATE_IMPACT_ROWS,
     )
     for key in keys:
