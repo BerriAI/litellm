@@ -96,6 +96,7 @@ locals {
     "/toolset/*",
     "/v1/realtime*", "/realtime*",
     "/health*", "/metrics", "/test*",
+    "/v1/interactions", "/v1/interactions/*",
   ]
 
   # Static UI asset prefixes — handled by the UI service, not the backend

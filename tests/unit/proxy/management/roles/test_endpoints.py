@@ -1,5 +1,7 @@
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from itertools import product
 from typing import Final
 
 import pytest
@@ -25,17 +27,26 @@ class FakeDatabase:
     def writer_db(self) -> "FakeDatabase":
         return self
 
-    async def query_raw(self, query: str, user_id: str) -> Sequence[Mapping[str, object]]:
-        self.reads.append(user_id)
+    @asynccontextmanager
+    async def tx(self, **limits: object) -> AsyncIterator["FakeDatabase"]:
+        yield self
+
+    async def execute_raw(self, query: str) -> int:
+        return 0
+
+    async def query_raw(self, query: str, user_ids: Sequence[str]) -> Sequence[Mapping[str, object]]:
+        self.reads.extend(user_ids)
         if self.failure is not None:
             raise self.failure
-        return self.rows
+        return [{**row, "user_id": user_id} for user_id, row in product(user_ids, self.rows)]
 
 
 @pytest.fixture
 def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]:
     monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
-    caller: Final = [UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER)]
+    caller: Final = [
+        UserAPIKeyAuth(user_id="someone", user_role=LitellmUserRoles.INTERNAL_USER, jwt_claims={"sub": "someone"})
+    ]
     proxy_server.app.dependency_overrides[user_api_key_auth] = lambda: caller[0]
     yield caller
     del proxy_server.app.dependency_overrides[user_api_key_auth]
@@ -52,8 +63,10 @@ def signed_in(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[UserAPIKeyAuth]]
 def test_a_person_reads_their_own_permissions(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles, held: list[str]
 ) -> None:
-    monkeypatch.setattr(proxy_server, "prisma_client", FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}]))
-    signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role)
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
+    )
+    signed_in[0] = UserAPIKeyAuth(user_id="someone", user_role=role, jwt_claims={"sub": "someone"})
 
     response: Final = TestClient(proxy_server.app).get(MINE)
 
@@ -73,7 +86,7 @@ def test_roles_that_cannot_be_read_add_nothing(
 def test_the_route_does_not_exist_while_roles_are_off(
     signed_in: list[UserAPIKeyAuth], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    database: Final = FakeDatabase([{"role_id": "mcp-viewer", "permissions": None}])
+    database: Final = FakeDatabase([{"role_id": "viewer", "permissions": ["mcp.server.read"]}])
     monkeypatch.setattr(proxy_server, "prisma_client", database)
     monkeypatch.delenv("LITELLM_ENABLE_ROLES")
 

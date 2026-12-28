@@ -98,7 +98,17 @@ class AnthropicMessagesResponse(TypedDict, total=False):
     model: str | None  # This represents the Model type from Anthropic
     role: Literal["assistant"] | None
     stop_reason: ReadOnly[
-        Literal["end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal", "compaction", "pause_turn"] | None
+        Literal[
+            "end_turn",
+            "max_tokens",
+            "stop_sequence",
+            "tool_use",
+            "refusal",
+            "compaction",
+            "pause_turn",
+            "schema_enforcement_failed",
+        ]
+        | None
     ]
     stop_details: NotRequired[ReadOnly[AnthropicStopDetails | None]]
     stop_sequence: str | None

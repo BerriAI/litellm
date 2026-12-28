@@ -25,6 +25,7 @@ from litellm.proxy.agent_endpoints.managed_identity import (
     raise_identity_failure,
 )
 from litellm.proxy.agent_endpoints.okta_identity import okta_issuers
+from litellm.proxy.common_utils.cache_invalidation_pubsub import evict_and_broadcast
 from litellm.proxy.common_utils.config_sync_pubsub import publish_config_change_for_object_type
 from litellm.proxy.management_helpers.access_group_member_sync import drop_agent_from_access_groups
 from litellm.proxy.management_helpers.access_group_team_sync import invalidate_access_group_caches
@@ -277,6 +278,15 @@ async def _once_committed(clear: _CacheClear) -> None:
         await clear()
     else:
         hold(clear)
+
+
+async def forget_when_committed(saved: AgentResponse, *cache_keys: str) -> None:
+    """Within ``announced_when_committed``, for a save this module did not make: drop what it leaves stale."""
+    from litellm.proxy.proxy_server import user_api_key_cache
+
+    await _evict_cached_bindings(saved.identity)
+    if cache_keys:
+        await _once_committed(lambda: evict_and_broadcast(cache_keys, user_api_key_cache))
 
 
 @contextlib.asynccontextmanager

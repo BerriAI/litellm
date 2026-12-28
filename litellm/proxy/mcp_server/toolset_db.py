@@ -66,9 +66,9 @@ class MCPToolsetTable(Protocol):
 
     async def find_many(self, where: Mapping[str, object]) -> Sequence[MCPToolsetRow]: ...
 
-    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> MCPToolsetRow: ...
+    async def update(self, where: Mapping[str, object], data: Mapping[str, object]) -> MCPToolsetRow | None: ...
 
-    async def delete(self, where: Mapping[str, object]) -> MCPToolsetRow: ...
+    async def delete(self, where: Mapping[str, object]) -> MCPToolsetRow | None: ...
 
 
 def _toolset_table(prisma_client: PrismaClient, *, use_writer: bool = False) -> MCPToolsetTable:
@@ -151,9 +151,11 @@ async def _update_with_snapshot(
     prisma_client: PrismaClient,
     toolset_id: str,
     changes: Mapping[str, object],
-    snapshot_before: Callable[[MCPToolset], None],
-) -> MCPToolsetRow | _SnapshotUnavailable:
-    """Locks the row first, so the snapshot is what this write replaced and not another writer's starting point."""
+    snapshot_before: Callable[[MCPToolset], None] | None,
+    check_before: Callable[[MCPToolset], None] | None,
+) -> MCPToolsetRow | _SnapshotUnavailable | None:
+    """Locks the row first, so the snapshot and the check see what this write replaces and not another writer's
+    starting point. With a check, a failure is raised and nothing is written."""
     where: Final = {"toolset_id": toolset_id}
     writing = False  # rebind-ok: the fallback is safe only until the first write attempt
     try:
@@ -164,11 +166,15 @@ async def _update_with_snapshot(
             )
             before: Final = await table.find_unique(where=where)
             if before is not None:
-                snapshot_before(_toolset_from_row(before))
+                stored: Final = _toolset_from_row(before)
+                if check_before is not None:
+                    check_before(stored)
+                if snapshot_before is not None:
+                    snapshot_before(stored)
             writing = True  # rebind-ok: an update or commit failure must propagate without a second write
             return await table.update(where=where, data=changes)
     except Exception as error:
-        if writing:
+        if writing or check_before is not None:
             raise
         return _SnapshotUnavailable(type(error).__name__)
 
@@ -179,6 +185,7 @@ async def update_mcp_toolset(
     touched_by: str,
     *,
     snapshot_before: Callable[[MCPToolset], None] | None = None,
+    check_before: Callable[[MCPToolset], None] | None = None,
 ) -> MCPToolset | None:
     """A partial update: absent keeps, null clears. A toolset always has a name and a
     tool list, so a null ``toolset_name`` or ``tools`` is a no-op rather than a clear;
@@ -193,10 +200,12 @@ async def update_mcp_toolset(
         updated_by=touched_by,
     )
     try:
-        if snapshot_before is not None:
-            saved: Final = await _update_with_snapshot(prisma_client, data.toolset_id, data_dict, snapshot_before)
+        if snapshot_before is not None or check_before is not None:
+            saved: Final = await _update_with_snapshot(
+                prisma_client, data.toolset_id, data_dict, snapshot_before, check_before
+            )
             if not isinstance(saved, _SnapshotUnavailable):
-                return _toolset_from_row(saved)
+                return _toolset_from_row(saved) if saved is not None else None
             verbose_proxy_logger.warning(
                 "Cannot snapshot MCP toolset %s for audit: %s", data.toolset_id, saved.error_type
             )
@@ -210,7 +219,7 @@ async def update_mcp_toolset(
         if isinstance(e, RecordNotFoundError):
             return None
         raise
-    return _toolset_from_row(row)
+    return _toolset_from_row(row) if row is not None else None
 
 
 async def delete_mcp_toolset(
@@ -225,4 +234,4 @@ async def delete_mcp_toolset(
         if isinstance(e, RecordNotFoundError):
             return None
         raise
-    return _toolset_from_row(row)
+    return _toolset_from_row(row) if row is not None else None

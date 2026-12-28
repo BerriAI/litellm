@@ -519,6 +519,19 @@ class TestAnthropicBetaHeadersFiltering:
 
         assert filtered == ["dangerous-tool-use-2026-09-03"]
 
+    @pytest.mark.parametrize("provider", ["bedrock", "bedrock_converse"])
+    def test_interleaved_thinking_forwarded_for_bedrock(self, provider: str) -> None:
+        """Bedrock InvokeModel (body `anthropic_beta`) and Converse (`additionalModelRequestFields.anthropic_beta`)
+        both accepted interleaved-thinking-2025-05-14 on us.anthropic.claude-haiku-4-5 when probed live on
+        2026-10-20. Dropping it made every request with `thinking.budget_tokens` above `max_tokens` fail with
+        "`max_tokens` must be greater than `thinking.budget_tokens`" on /v1/messages and /chat/completions"""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["interleaved-thinking-2025-05-14"],
+            provider=provider,
+        )
+
+        assert filtered == ["interleaved-thinking-2025-05-14"]
+
     @pytest.mark.parametrize("provider", ["anthropic", "vertex_ai", "bedrock"])
     def test_inline_tools_forwarded(self, provider: str) -> None:
         """inline-tools-2026-09-15 lets a `tool_addition` system message carry a new tool mid-conversation.
@@ -554,6 +567,21 @@ class TestAnthropicBetaHeadersFiltering:
         )
 
         assert filtered == []
+
+    @pytest.mark.parametrize(
+        "provider",
+        ["anthropic", "azure_ai", "bedrock", "bedrock_converse", "bedrock_mantle", "vertex_ai", "databricks"],
+    )
+    def test_thinking_display_titles_beta_reaches_the_platforms_that_serve_titles(self, provider: str) -> None:
+        """Live calls on 2026-12-22 to the Claude API, Azure AI Foundry, Bedrock InvokeModel, Bedrock Converse,
+        Vertex streamRawPredict, and Databricks on claude-sonnet-5-5, and to Bedrock Mantle on claude-opus-5-5,
+        streamed thinking titles with the beta and answered 400 to `thinking.display: "titles"` without it."""
+        filtered: Final = filter_and_transform_beta_headers(
+            beta_headers=["thinking-display-titles-2026-12-01"],
+            provider=provider,
+        )
+
+        assert filtered == ["thinking-display-titles-2026-12-01"]
 
     @pytest.mark.parametrize("provider", ["anthropic", "azure_ai", "vertex_ai"])
     def test_task_budgets_and_computer_use_betas_reach_every_platform(self, provider: str) -> None:

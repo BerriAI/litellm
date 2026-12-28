@@ -24,23 +24,27 @@ _REQUEST: Final = TypeAdapter[dict[str, object]](dict[str, object])
 # before a load balancer or client drops a connection that has sent nothing.
 FORWARDED_TOKEN_HOLD_SECONDS: Final = 10.0
 
+# The methods whose response is held until the upstream has judged a client-forwarded token.
+HELD_READ_METHODS: Final = frozenset({"prompts/get", "resources/read"})
+FORWARDED_TOKEN_METHODS: Final = HELD_READ_METHODS | {"tools/call"}
+
 LISTING_METHODS: Final = frozenset({"tools/list", "prompts/list", "resources/list", "resources/templates/list"})
 
 
-def _request_method(body: bytes) -> object:
+def request_method(body: bytes) -> str | None:
     try:
-        return _REQUEST.validate_json(body).get("method")
+        method: Final = _REQUEST.validate_json(body).get("method")
     except ValidationError:
         return None
+    return method if isinstance(method, str) else None
 
 
 def is_tool_call_request(body: bytes) -> bool:
-    return _request_method(body) == "tools/call"
+    return request_method(body) == "tools/call"
 
 
 def is_listing_request(body: bytes) -> bool:
-    method: Final = _request_method(body)
-    return isinstance(method, str) and method in LISTING_METHODS
+    return request_method(body) in LISTING_METHODS
 
 
 class OAuthScopeResponse:

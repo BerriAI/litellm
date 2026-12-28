@@ -5,7 +5,9 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.sign_in import signed_in
 
 MINE: Final = "/management/v1/users/me/permissions"
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
@@ -40,7 +42,7 @@ def test_a_role_given_or_taken_away_shows_in_the_next_call_on_every_proxy(
 ) -> None:
     first, second = two_proxies
     user_id: Final = scenario.user(user_role="internal_user")
-    key: Final = scenario.key(user_id=user_id)
+    key: Final = signed_in(first, scenario, user_id)
     role_id: Final = f"tuner-{uuid.uuid4().hex}"
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
     assert _mine(first, key) == (200, {"permissions": []})
@@ -48,7 +50,8 @@ def test_a_role_given_or_taken_away_shows_in_the_next_call_on_every_proxy(
     write_rows(CREATE_ROLE, (role_id, role_id, ["guardrail.test", "from.a.newer.release"], "admin", "admin"))
     scenario.cleanups.callback(write_rows, DELETE_ROLE, (role_id,))
     write_rows(ASSIGN, (user_id, role_id, "admin"))
-    write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Viewer"), "admin"))
+    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))  # an id no stored role has grants nothing
     held: Final = (200, {"permissions": ["guardrail.test", "mcp.server.read"]})
     assert (_mine(first, key), _mine(second, key)) == (held, held)
 
