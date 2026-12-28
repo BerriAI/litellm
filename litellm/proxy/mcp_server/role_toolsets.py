@@ -50,7 +50,7 @@ def _may_be_added(
     server_id: str, saved: Mapping[str, LiteLLM_MCPServerTable | None], configured: Mapping[str, MCPServer]
 ) -> bool:
     from_config: Final = configured.get(server_id)
-    if from_config is not None and (from_config.additional_auth or gateway_only(_as_saved(from_config))):
+    if from_config is not None and (from_config.auth_profiles or gateway_only(_as_saved(from_config))):
         return False
     if server_id not in saved:
         return from_config is not None

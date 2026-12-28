@@ -116,6 +116,16 @@ export const editableGroups = (
 export const roleMayApprove = (server: ServerSettings): boolean =>
   !actsAsGateway(server) && !CALLER_TOKEN_AUTH_TYPES.has(server.auth_type ?? "");
 
+/** A role can list a server that the holder's own access cannot check, and the health check then answers without it. */
+export const canTestConnection = (
+  serverId: string,
+  permissions: Permissions,
+  checked: readonly { readonly server_id: string }[] = [],
+): boolean =>
+  !hasPermission(permissions, "mcp.server.read") ||
+  hasPermission(permissions, "mcp.server.health.run") ||
+  checked.some((check) => check.server_id === serverId);
+
 export const mcpPageAccess = (
   role: string | null,
   permissions: Permissions,
@@ -132,8 +142,10 @@ export const mcpPageAccess = (
     canReadServers: isAdmin || hasPermission(permissions, "mcp.server.read"),
     canAddServer: rolesEnabled ? isFullAdmin || hasPermission(permissions, "mcp.server.create") : isAdmin,
     canReadSubmissions: isAdmin || hasPermission(permissions, "mcp.submission.read"),
-    canDecideSubmissions: isFullAdmin || hasPermission(permissions, "mcp.submission.decide"),
-    canWriteToolsets: isProxyAdminRole(userRole) || hasPermission(permissions, "mcp.toolset.write"),
+    canDecideSubmissions: isFullAdmin || hasPermission(permissions, "mcp.submission.approve"),
+    canCreateToolsets: isFullAdmin || hasPermission(permissions, "mcp.toolset.create"),
+    canUpdateToolsets: isFullAdmin || hasPermission(permissions, "mcp.toolset.update"),
+    canDeleteToolsets: isFullAdmin || hasPermission(permissions, "mcp.toolset.delete"),
     canViewActivity: isProxyAdminTierRole(userRole) || hasPermission(permissions, "mcp.logs.read"),
   } as const;
 };

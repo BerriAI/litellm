@@ -28,6 +28,7 @@ from litellm.proxy.auth.auth_checks import common_checks
 from litellm.proxy.auth.auth_utils import (
     _allow_model_level_clientside_configurable_parameters,
     _check_valid_ip,
+    _warn_ip_allowlist_trusts_loopback_forwarders,
     _get_customer_id_from_standard_headers,
     abbreviate_api_key,
     check_complete_credentials,
@@ -148,6 +149,49 @@ def test_general_allowed_ips_matches_addresses_and_ranges(
     )
 
     assert _check_valid_ip(allowlist, request, use_xff)[0] is permitted
+
+
+LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS is not"
+
+
+@pytest.mark.parametrize(
+    ("environ", "allowlist", "use_xff", "warnings_seen"),
+    [
+        ({}, ["192.0.2.7"], False, 1),
+        ({}, ["192.0.2.7"], None, 1),
+        ({}, ["192.0.2.7"], True, 0),
+        ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], False, 0),
+        ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], False, 0),
+        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 1),
+        ({}, None, False, 0),
+    ],
+)
+@pytest.mark.parametrize("check", ["general", "key"])
+def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trusted_by_default(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    check: str,
+    environ: Mapping[str, str],
+    allowlist: list[str] | None,
+    use_xff: bool | None,
+    warnings_seen: int,
+) -> None:
+    for name in ("FORWARDED_ALLOW_IPS", "UVICORN_FORWARDED_ALLOW_IPS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in environ.items():
+        monkeypatch.setenv(name, value)
+    _warn_ip_allowlist_trusts_loopback_forwarders.cache_clear()
+    request: Final = Request({"type": "http", "client": ("192.0.2.7", 8000), "headers": []})
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
+        for _ in range(3):
+            if check == "general":
+                assert _check_valid_ip(allowlist, request, use_xff)[0] is True
+            else:
+                assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
+
+    warnings: Final = [record for record in caplog.records if LOOPBACK_FORWARDER_WARNING in record.message]
+    assert len(warnings) == warnings_seen
 
 
 @pytest.mark.parametrize(
