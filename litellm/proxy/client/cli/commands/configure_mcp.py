@@ -101,7 +101,7 @@ _NAMES_OF_OTHER_GATEWAY_APIS: Final = frozenset(
         "watsonx",
     )
 )
-_DOCS_PAGE_NAMES: Final = frozenset(("scalar", "swagger"))
+_GATEWAY_PAGE_NAMES: Final = frozenset(("_next", "scalar", "swagger", "ui"))
 _STATIC_KEY_HEADERS: Final = frozenset((MCP_API_KEY_HEADER, "authorization"))
 _LITE_EXECUTABLES: Final = frozenset(("lite", "lite.exe"))
 _LITE_HELPER_ARGS: Final = ("auth", "print-token", MCP_HEADERS_FLAG)
@@ -183,8 +183,8 @@ def fetch_mcp_server_names(
     return tuple(name for name in names if name)
 
 
-def _docs_page_answers(url: str, post: Callable[..., requests.Response]) -> bool:
-    """The gateway's docs pages are static files, which refuse the POST every MCP call makes. The probe carries
+def _gateway_page_answers(url: str, post: Callable[..., requests.Response]) -> bool:
+    """The gateway's docs and dashboard pages are static files, which refuse the POST every MCP call makes. The probe carries
     no key."""
     try:
         return post(url, timeout=10).status_code == HTTPStatus.METHOD_NOT_ALLOWED
@@ -614,10 +614,10 @@ def configure_mcp_servers(
         if "/" not in name and (name in _MISROUTED_NAMES or not _MISROUTED_CHARACTERS.isdisjoint(name))
     )
     taken: Final = tuple(name for name in listed if name in _NAMES_OF_OTHER_GATEWAY_APIS)
-    docs_pages: Final = tuple(
+    gateway_pages: Final = tuple(
         name
         for name in listed
-        if name in _DOCS_PAGE_NAMES and _docs_page_answers(f"{gateway}/{quote(name, safe='')}/mcp", post)
+        if name in _GATEWAY_PAGE_NAMES and _gateway_page_answers(f"{gateway}/{quote(name, safe='')}/mcp", post)
     )
     if unroutable:
         click.echo(f"Skipped {', '.join(unroutable)}, since the gateway rejects non-admin keys on MCP names with '/'.")
@@ -625,9 +625,9 @@ def configure_mcp_servers(
         click.echo(f"Skipped {', '.join(misrouted)}, since the gateway would route that URL beyond that one server.")
     if taken:
         click.echo(f"Skipped {', '.join(taken)}, since the gateway serves another of its APIs at that URL.")
-    if docs_pages:
-        click.echo(f"Skipped {', '.join(docs_pages)}, since the gateway's docs pages answer at that URL.")
-    skipped: Final = frozenset((*unroutable, *misrouted, *taken, *docs_pages))
+    if gateway_pages:
+        click.echo(f"Skipped {', '.join(gateway_pages)}, since the gateway serves its own pages at that URL.")
+    skipped: Final = frozenset((*unroutable, *misrouted, *taken, *gateway_pages))
     urls: Final = {name: f"{gateway}/{quote(name, safe='')}/mcp" for name in listed if name not in skipped}
     plans: Final = _plans(urls, credential, codex_version, codex_login) if urls else ()
     _write(plans, commit)

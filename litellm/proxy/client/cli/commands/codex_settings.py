@@ -5,6 +5,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import reduce
+from itertools import dropwhile, takewhile
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final, Literal, TypeAlias
@@ -13,7 +14,7 @@ import tomlkit
 from pydantic import ConfigDict, ValidationError
 from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.exceptions import TOMLKitError
-from tomlkit.items import InlineTable, Table
+from tomlkit.items import Comment, InlineTable, Table, Whitespace
 from tomlkit.toml_document import TOMLDocument
 
 from litellm.litellm_core_utils.private_json import (
@@ -236,6 +237,19 @@ def _replanted(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: _without_layout(item) for key, item in fields.items()}
 
 
+def _comments_below(entry: object) -> str:
+    """Comments under an entry's last value belong to that entry in tomlkit, though the user wrote them above the
+    next table, so a rewritten entry carries them over."""
+    if not isinstance(entry, Table):
+        return ""
+    items: Final = tuple(item for _, item in entry.value.body)
+    if items and isinstance(items[-1], Table):
+        return _comments_below(items[-1])
+    below: Final = reversed(tuple(takewhile(lambda item: isinstance(item, (Comment, Whitespace)), reversed(items))))
+    comments: Final = "".join(item.as_string() for item in dropwhile(lambda item: isinstance(item, Whitespace), below))
+    return comments.rstrip()
+
+
 def _set_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
     existing: Final = document.as_string()
     if section not in document:
@@ -248,15 +262,21 @@ def _set_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mappi
     parent: Final = _table(_mapping(updated).get(section))
     if parent is None:
         return updated
-    for name, table in tables.items():
-        parent[name] = tomlkit.parse(tomlkit.dumps(MappingProxyType({"value": _replanted(table)})) + "\n").item("value")
-    return updated
+    for name, table in sorted(tables.items(), key=lambda entry: entry[0] not in parent):
+        written = (
+            tomlkit.dumps(MappingProxyType({"value": _replanted(table)}))
+            + "\n"
+            + _comments_below(_mapping(parent).get(name))
+        )
+        parent[name] = tomlkit.parse(written).item("value")
+    text: Final = updated.as_string()
+    return tomlkit.parse(text + "\n") if existing.endswith("\n") and not text.endswith("\n") else updated
 
 
 def with_codex_tables(document: TOMLDocument, section: str, tables: Mapping[str, Mapping[str, object]]) -> TOMLDocument:
     """Refuses a `section` tomlkit cannot update in place: an inline or dotted-key one, whose written text reads
-    back as something else, and one whose entry has its tables split around other tables, where the assignment
-    drops a sibling entry."""
+    back as something else, and one with an entry whose tables are split around other tables in a way that makes
+    the assignment drop a sibling entry or fail to find where the table goes."""
     refusal: Final = (
         f"Codex {section} is written in a form this cannot update in place; no settings were changed. "
         f"Write each entry as its own [{section}.<name>] table with its sub-tables right below it, then retry."

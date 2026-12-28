@@ -1,5 +1,7 @@
 import json
 import stat
+import sys
+import sysconfig
 from collections.abc import Callable
 from pathlib import Path
 from typing import Final
@@ -361,3 +363,13 @@ def test_a_section_write_that_cannot_land_leaves_the_settings_as_they_were_and_n
 
     assert settings.read_text() == 'model = "kept"\n'
     assert list(settings.parent.iterdir()) == [settings]
+
+
+def test_codex_is_looked_up_on_path_only_and_never_in_the_scripts_folder_of_the_python_running_lite(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    in_the_scripts_folder: Final = Path(sys.executable).name
+    assert (Path(sysconfig.get_path("scripts")) / in_the_scripts_folder).exists()
+    monkeypatch.setenv("PATH", str(tmp_path))
+
+    assert codex_settings_module.installed_codex(in_the_scripts_folder) is None

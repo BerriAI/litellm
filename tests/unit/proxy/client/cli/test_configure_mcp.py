@@ -1618,11 +1618,14 @@ class _EntryUrls:
         return self.answer(url)
 
 
-def _docs_pages_on(url: str) -> _Answer:
+_PAGE_NAMES: Final = ("scalar", "swagger", "ui", "_next")
+
+
+def _gateway_pages_on(url: str) -> _Answer:
     return _Answer(405)
 
 
-def _docs_pages_off(url: str) -> _Answer:
+def _gateway_pages_off(url: str) -> _Answer:
     return _Answer(401)
 
 
@@ -1633,12 +1636,12 @@ def _no_answer(url: str) -> _Answer:
 @pytest.mark.parametrize(
     ("answer", "written"),
     [
-        pytest.param(_docs_pages_on, ["docs"], id="docs pages on"),
-        pytest.param(_docs_pages_off, ["scalar", "swagger", "docs"], id="docs pages off"),
-        pytest.param(_no_answer, ["scalar", "swagger", "docs"], id="no answer"),
+        pytest.param(_gateway_pages_on, ["docs"], id="pages on"),
+        pytest.param(_gateway_pages_off, [*_PAGE_NAMES, "docs"], id="pages off"),
+        pytest.param(_no_answer, [*_PAGE_NAMES, "docs"], id="no answer"),
     ],
 )
-def test_a_server_named_after_a_docs_page_is_skipped_only_while_the_gateway_serves_that_page_at_its_url(
+def test_a_server_named_after_a_gateway_page_is_skipped_only_while_the_gateway_serves_that_page_at_its_url(
     tools: _Tools, capsys: pytest.CaptureFixture[str], answer: Callable[[str], _Answer], written: list[str]
 ) -> None:
     entry_urls: Final = _EntryUrls(answer)
@@ -1646,7 +1649,7 @@ def test_a_server_named_after_a_docs_page_is_skipped_only_while_the_gateway_serv
     configure_mcp_servers(
         _context(api_key=VIRTUAL_KEY),
         FakeSecretVault(),
-        get=_serving("scalar", "swagger", "docs"),
+        get=_serving(*_PAGE_NAMES, "docs"),
         post=entry_urls,
         codex_version=_codex_with_helpers,
         codex_login=_login_readable,
@@ -1654,8 +1657,8 @@ def test_a_server_named_after_a_docs_page_is_skipped_only_while_the_gateway_serv
 
     assert list(tools.claude_servers()) == written
     assert list(tools.codex_servers()) == written
-    assert entry_urls.sent == [(f"{GATEWAY}/{name}/mcp", {"timeout": 10}) for name in ("scalar", "swagger")]
-    note: Final = "Skipped scalar, swagger, since the gateway's docs pages answer at that URL."
+    assert entry_urls.sent == [(f"{GATEWAY}/{name}/mcp", {"timeout": 10}) for name in _PAGE_NAMES]
+    note: Final = f"Skipped {', '.join(_PAGE_NAMES)}, since the gateway serves its own pages at that URL."
     assert (note in capsys.readouterr().out) == (written == ["docs"])
 
 
@@ -1803,3 +1806,89 @@ def test_a_codex_file_that_is_not_utf8_is_refused_instead_of_being_rewritten_in_
 
     assert tools.codex.read_bytes() == before
     assert not tools.claude.exists()
+
+
+@pytest.mark.parametrize(
+    "after_the_entry",
+    [
+        pytest.param("\n# my notes on the next table\n" + _OTHER_TABLE, id="above another table"),
+        pytest.param("\n\n# my notes on github\n" + _OTHER_SERVER, id="above another server"),
+        pytest.param(_DOCS_TOOL_APPROVAL + "\n# my notes on the next table\n" + _OTHER_TABLE, id="below a sub-table"),
+        pytest.param("\n# a closing note\n", id="at the end of the file"),
+    ],
+)
+def test_a_comment_the_user_wrote_under_a_refreshed_codex_entry_stays_where_it_was(
+    tools: _Tools, after_the_entry: str
+) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n{after_the_entry}')
+
+    _refresh_docs_with_a_key()
+    first: Final = tools.codex.read_text()
+    _refresh_docs_with_a_key()
+
+    comment: Final = next(line for line in after_the_entry.splitlines() if line.startswith("#"))
+    following: Final = first.splitlines()[first.splitlines().index(comment) + 1 :]
+    assert following == after_the_entry.split(comment + "\n")[1].splitlines()
+    assert first.endswith("\n")
+    assert tools.codex.read_text() == first
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        pytest.param(_OTHER_TABLE + f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"', id="entry last with no newline"),
+        pytest.param(f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n' + _OTHER_TABLE, id="no blank line after the entry"),
+        pytest.param(
+            _OTHER_TABLE + f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n' + _DOCS_TOOL_APPROVAL,
+            id="entry with a sub-table",
+        ),
+    ],
+)
+def test_a_run_that_refreshes_one_codex_entry_and_adds_another_writes_what_a_rerun_writes(
+    tools: _Tools, before: str
+) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(before)
+
+    _refresh_docs_with_a_key(("jira", "docs"))
+    first: Final = tools.codex.read_bytes()
+    _refresh_docs_with_a_key(("jira", "docs"))
+
+    assert sorted(tools.codex_servers()) == ["docs", "jira"]
+    assert tools.codex.read_bytes() == first
+
+
+def test_a_codex_layout_the_toml_writer_cannot_place_a_table_in_is_refused_with_the_file_left_alone(
+    tools: _Tools,
+) -> None:
+    before: Final = "\n".join(
+        (
+            f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n',
+            _OTHER_TABLE,
+            f'[mcp_servers.jira]\nurl = "{GATEWAY}/jira/mcp"\n',
+            _DOCS_TOOL_APPROVAL,
+        )
+    )
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(before)
+
+    with pytest.raises(CodexSettingsError, match="cannot update in place"):
+        _refresh_docs_with_a_key(("docs", "jira"))
+
+    assert tools.codex.read_text() == before
+    assert not tools.claude.exists()
+
+
+def test_a_linked_settings_file_the_run_leaves_alone_draws_no_note_about_the_key(
+    tools: _Tools, linked_tools: _Tools, capsys: pytest.CaptureFixture[str]
+) -> None:
+    theirs: Final = {"mcpServers": {"docs": {"type": "http", "url": "https://elsewhere.example/mcp"}}}
+    linked_tools.claude.write_text(json.dumps(theirs))
+
+    _refresh_docs_with_a_key()
+
+    assert json.loads(linked_tools.claude.read_text()) == theirs
+    notes: Final = capsys.readouterr().err
+    assert notes.count("Note:") == 1
+    assert f"Note: {tools.codex} is a symlink to {linked_tools.codex}" in notes
