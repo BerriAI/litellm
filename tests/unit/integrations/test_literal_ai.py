@@ -109,12 +109,21 @@ class _HeldTimer:
         self.daemon = False
         self._function: Final = function
         self._args: Final = args
+        self._alive = False
 
     def start(self) -> None:
-        pass
+        self._alive = True
+
+    def is_alive(self) -> bool:
+        return self._alive
+
+    def lose_thread_in_fork(self) -> None:
+        """What os.fork does to a running timer in the child: the object is copied, its thread is not."""
+        self._alive = False
 
     def fire(self) -> None:
         self._function(*self._args)
+        self._alive = False
 
 
 @pytest.fixture(autouse=True)
@@ -281,6 +290,60 @@ def test_literal_ai_sync_logging_retries_a_failed_full_batch_when_no_further_cal
         timer.fire()
 
     assert uploaded == ["a"]
+    assert logger.log_queue == []
+
+
+def test_literal_ai_sync_logging_uploads_in_the_call_again_once_the_flush_timer_gets_an_upload_through(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", "1")
+    uploaded: Final[list[str]] = []
+    statuses: Final = iter([500])
+    logger: Final = LiteralAILogger(literalai_api_key="literal-key", flush_interval=float("inf"))
+
+    def record(request: httpx.Request) -> httpx.Response:
+        if next(statuses, 200) != 200:
+            return httpx.Response(500, json={})
+        step_id: Final = json.loads(request.content)["variables"]["id_0"]
+        if step_id == "queued-behind-failure":
+            logger.log_success_event(_logged_call({}, "logged-while-timer-drains"), None, START, START)
+            assert "logged-while-timer-drains" in uploaded
+        uploaded.append(step_id)
+        return httpx.Response(200, json={})
+
+    logger.sync_http_handler.client = httpx.Client(transport=httpx.MockTransport(record))
+    logger.log_success_event(_logged_call({}, "failed"), None, START, START)
+    logger.log_success_event(_logged_call({}, "queued-behind-failure"), None, START, START)
+    assert uploaded == []
+
+    held_timers[0].fire()
+
+    assert uploaded == ["failed", "logged-while-timer-drains", "queued-behind-failure"]
+    assert logger.log_queue == []
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "statuses"),
+    [
+        pytest.param("100", [], id="partial-batch-waiting-for-the-timer"),
+        pytest.param("1", [500], id="failed-upload-waiting-for-the-timer"),
+    ],
+)
+def test_literal_ai_sync_logging_uploads_from_a_worker_forked_while_a_flush_timer_was_waiting(
+    monkeypatch: pytest.MonkeyPatch, held_timers: list[_HeldTimer], batch_size: str, statuses: Sequence[int]
+) -> None:
+    monkeypatch.setenv("LITERAL_BATCH_SIZE", batch_size)
+    uploaded: Final[list[str]] = []
+    logger: Final = _recording_logger(uploaded, statuses=statuses)
+    logger.log_success_event(_logged_call({}, "before-fork"), None, START, START)
+    assert uploaded == []
+    held_timers[0].lose_thread_in_fork()
+
+    logger.log_success_event(_logged_call({}, "in-worker"), None, START, START)
+    assert len(held_timers) == 2
+    held_timers[1].fire()
+
+    assert uploaded == ["before-fork", "in-worker"]
     assert logger.log_queue == []
 
 
