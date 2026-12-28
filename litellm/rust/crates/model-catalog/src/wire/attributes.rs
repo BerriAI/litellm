@@ -507,6 +507,8 @@ pub enum TokenCountToolTemplate {
     Grok41,
     #[serde(rename = "grok-4.3")]
     Grok43,
+    #[serde(rename = "grok-4.3-mantle")]
+    Grok43Mantle,
 }
 
 /// A Gemini `imageConfig.imageSize` tier.
@@ -934,6 +936,7 @@ mod tests {
     #[case::unknown_responses_thinking_switch("token_count_responses_thinking_switches", json!(["enabled"]), false)]
     #[case::grok_4_1_tool_template("token_count_tool_template", json!("grok-4.1"), true)]
     #[case::tool_template("token_count_tool_template", json!("grok-4.3"), true)]
+    #[case::mantle_tool_template("token_count_tool_template", json!("grok-4.3-mantle"), true)]
     #[case::unknown_tool_template("token_count_tool_template", json!("grok-9"), false)]
     fn each_attribute_reads_its_own_type(
         #[case] key: &str,
