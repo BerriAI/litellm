@@ -407,7 +407,9 @@ def supported_decisions_providers() -> tuple[str, ...]:
 
 def _decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig | None:
     provider: Final = next((member for member in LlmProviders if member.value == custom_llm_provider), None)
-    return None if provider is None else ProviderConfigManager.get_provider_decisions_config(model, provider)
+    if provider is None:
+        return ProviderConfigManager.get_custom_provider_decisions_config(model, custom_llm_provider)
+    return ProviderConfigManager.get_provider_decisions_config(model, provider)
 
 
 def get_decisions_provider_config(model: str, custom_llm_provider: str) -> BaseDecisionsConfig:
