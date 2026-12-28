@@ -2602,15 +2602,18 @@ async def _auto_add_team_members_to_organization(
 
 
 async def _find_organization_for_team_change(
-    organization_id: str, prisma_client: PrismaClient, *, use_writer: bool = False
+    organization_id: str, prisma_client: PrismaClient
 ) -> "prisma_models.LiteLLM_OrganizationTable | None":
-    found: Final = await _org_db(prisma_client, use_writer=use_writer).find_unique(
-        where={"organization_id": organization_id},
-        include={"litellm_budget_table": True, "members": True, "teams": True},
-    )
-    if found is not None or use_writer or not isinstance(prisma_client.db, RoutingPrismaWrapper):
+    async def find(*, use_writer: bool) -> "prisma_models.LiteLLM_OrganizationTable | None":
+        return await _org_db(prisma_client, use_writer=use_writer).find_unique(
+            where={"organization_id": organization_id},
+            include={"litellm_budget_table": True, "members": True, "teams": True},
+        )
+
+    found: Final = await find(use_writer=False)
+    if found is not None or not isinstance(prisma_client.db, RoutingPrismaWrapper):
         return found
-    return await _find_organization_for_team_change(organization_id, prisma_client, use_writer=True)
+    return await find(use_writer=True)
 
 
 async def fetch_and_validate_organization(

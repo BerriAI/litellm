@@ -2568,6 +2568,22 @@ async def test_get_org_object_finds_an_org_the_replica_lacks_when_asked_to_reche
 
 
 @pytest.mark.asyncio
+async def test_get_org_object_does_not_report_an_org_missing_when_the_writer_cannot_answer(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    writer: Final = MagicMock()
+    writer.litellm_organizationtable.find_unique = AsyncMock(side_effect=ConnectionRefusedError("writer is down"))
+
+    with pytest.raises(ConnectionRefusedError, match="writer is down"):
+        await get_org_object(
+            org_id="new-org",
+            prisma_client=MagicMock(db=RoutingPrismaWrapper(writer=writer, reader=MagicMock()), writer_db=writer),
+            user_api_key_cache=UserApiKeyCache(),
+            recheck_writer_on_miss=True,
+        )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("has_replica", "recheck"), [(True, False), (False, True)], ids=["authorizing-a-request", "no-replica"]
 )
