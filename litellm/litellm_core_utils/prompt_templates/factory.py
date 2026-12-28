@@ -5816,10 +5816,8 @@ def _convert_to_bedrock_tool_call_result(
     message.get("name", "")
     id: Final = _sanitize_bedrock_tool_use_id(str(message.get("tool_call_id", str(uuid.uuid4()))))
 
-    marks_failure: Final = reads_status and message.get("is_error") is True
-    takes_status: Final = marks_failure and all(
-        "text" in block or "searchResult" in block for block in tool_result_content_blocks
-    )
+    marks_failure: Final = reads_status and message.get("is_error") is True and not used_search_results
+    takes_status: Final = marks_failure and all("text" in block for block in tool_result_content_blocks)
     content: Final = (
         [BedrockToolResultContentBlock(text=TOOL_ERROR_MARKER), *tool_result_content_blocks]
         if marks_failure and not takes_status

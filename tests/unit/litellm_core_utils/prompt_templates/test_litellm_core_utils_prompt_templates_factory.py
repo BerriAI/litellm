@@ -12097,6 +12097,25 @@ def test_a_failed_tool_result_with_an_image_reaches_bedrock_claude_marked_in_tex
     assert failed_result["content"] == [{"text": "[tool error]"}, *cast(list[object], succeeded_result["content"])]
 
 
+def test_a_failed_tool_result_with_search_results_reaches_bedrock_claude_like_a_succeeded_one() -> None:
+    search_results: Final = [
+        {"source": "kb://refunds", "title": "Refund policy", "content": [{"text": "Index was partial."}]}
+    ]
+    succeeded: Final = {
+        "role": "tool",
+        "tool_call_id": "call_deploy",
+        "content": "search timed out",
+        "search_results": search_results,
+    }
+    failed: Final = {**succeeded, "is_error": True}
+
+    model: Final = "converse/us.anthropic.claude-haiku-5-5"
+
+    assert _bedrock_deploy_result(model, cast(ChatCompletionToolMessage, failed)) == _bedrock_deploy_result(
+        model, cast(ChatCompletionToolMessage, succeeded)
+    )
+
+
 @pytest.mark.parametrize(
     "model",
     [
