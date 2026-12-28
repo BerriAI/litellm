@@ -478,6 +478,19 @@ describe("Loading the list", () => {
     expect(await screen.findByText("You no longer have access")).toBeVisible();
     expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
   });
+
+  it("closes the accounts panel when access is lost, so the message is not behind it", async () => {
+    const server = serve({ listed: many });
+    open();
+    await rowOf("a");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Cloud accounts" }));
+    await user.click(await screen.findByRole("button", { name: /^Actions for / }));
+    server.answer = () => failure("unavailable", 401);
+    await user.click(await screen.findByRole("menuitem", { name: "Scan now" }));
+    expect(await screen.findByText("You no longer have access")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
 });
 
 describe("A refresh that fails", () => {

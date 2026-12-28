@@ -12,6 +12,7 @@ const finance: Source = {
   region: null,
   project: "finance",
   name: "Finance",
+  credential_name: "azure-discovery",
   scope: "contoso/finance",
   state: "active",
   revision: 4,

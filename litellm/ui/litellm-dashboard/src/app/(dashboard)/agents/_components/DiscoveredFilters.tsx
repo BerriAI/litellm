@@ -14,7 +14,6 @@ export type Filter = (typeof FILTERS)[number];
 
 const ALL = "all";
 
-/** What each filter is called, and its choices by value. */
 export function filterChoices(sources: readonly Source[], t: TFunction) {
   const providers = Object.entries(CLOUDS).filter(([provider]) => sources.some((s) => s.provider === provider));
   return {
@@ -37,10 +36,9 @@ export function filterChoices(sources: readonly Source[], t: TFunction) {
   } satisfies Record<Filter, { label: string; options: Record<string, string> }>;
 }
 
-/** The name of a filter's value, such as an account's name for its id. */
 export function filterName(choices: ReturnType<typeof filterChoices>, id: string, value: unknown): string {
   const options: Record<string, string> = FILTERS.flatMap((f) => (f === id ? [choices[f].options] : []))[0] ?? {};
-  return options[String(value)] ?? String(value);
+  return Object.hasOwn(options, String(value)) ? options[String(value)] : String(value);
 }
 
 interface Props {

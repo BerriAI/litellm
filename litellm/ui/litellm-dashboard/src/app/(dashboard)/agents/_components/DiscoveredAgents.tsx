@@ -128,7 +128,6 @@ function Outdated({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-/** Scans every active account now, and says why when a scan is refused or has to wait. */
 function useScanAll(sources: readonly Source[], discovery: Discovery) {
   const { t } = useTranslation();
   const active = sources.filter((s) => s.state === "active");
@@ -147,13 +146,12 @@ function useScanAll(sources: readonly Source[], discovery: Discovery) {
   return { scanAll: possible ? () => void scan() : undefined, scanning: sources.some(discovery.isSyncing) };
 }
 
-/** The accounts a scan could not read, so a short list is never mistaken for a complete one. */
 function ScanProblems({ failed, onOpen }: { failed: readonly { name: string; reason: string }[]; onOpen: () => void }) {
   const { t } = useTranslation();
   if (!failed.length) return null;
   const [{ name, reason }] = failed;
   return (
-    <Alert variant="error">
+    <Alert variant="error" className="has-data-[slot=alert-action]:pr-40">
       <TriangleAlert />
       <AlertTitle>
         {failed.length === 1
@@ -208,12 +206,10 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
     const byId = new Map(sources.map((s) => [s.source_id, s]));
     const named = (list ?? [])
       .map((agent) => ({ agent, source: byId.get(agent.source_id) }))
-      .filter(
-        ({ agent, source }) =>
-          (removed || keeps(status, isUnmatched(agent) ? "unmatched" : matchOf(agent))) &&
-          keeps(cloud, source?.provider) &&
-          keeps(account, agent.source_id),
-      );
+      .filter(({ agent, source }) => {
+        const inStatus = removed || keeps(status, isUnmatched(agent) ? "unmatched" : matchOf(agent));
+        return inStatus && keeps(cloud, source?.provider) && keeps(account, agent.source_id);
+      });
     // Sorting is stable, so agents that tie on the sorted column stay in name order.
     return filterBySearchTerm(named, url.search, ({ agent, source }) => [
       agent.name,
@@ -332,13 +328,15 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
           </>
         )}
       />
-      <DiscoveredAccounts
-        open={accountsOpen}
-        onOpenChange={setAccountsOpen}
-        sources={sources}
-        discovery={discovery}
-        controls={controls}
-      />
+      {health && (
+        <DiscoveredAccounts
+          open={accountsOpen}
+          onOpenChange={setAccountsOpen}
+          sources={sources}
+          discovery={discovery}
+          controls={controls}
+        />
+      )}
       {adding && (
         <AddDiscoveredAgentDialog
           {...adding}
