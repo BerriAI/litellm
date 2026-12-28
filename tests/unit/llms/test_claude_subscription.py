@@ -597,7 +597,9 @@ def test_saved_subscription_credential_controls_anthropic_auth(monkeypatch: pyte
             max_tokens=16,
         )
         assert upstream.calls.last.request.headers.get_list("authorization") == [f"Bearer {TOKEN}"]
-        assert "anthropic_auth_type" not in json.loads(upstream.calls.last.request.content)
+        body: Final = json.loads(upstream.calls.last.request.content)
+        assert body["system"] == [subscription_billing_attribution()]
+        assert "anthropic_auth_type" not in body
         assert litellm.completion_cost(completion_response=response) == 0
         assert response._hidden_params["custom_llm_provider"] == "anthropic"
 
