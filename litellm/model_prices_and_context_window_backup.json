@@ -21894,6 +21894,26 @@
         "input_cost_per_image_token": 4.7e-07,
         "source": "https://cohere.com/pricing"
     },
+    "cohere/embed-v5.0-fast": {
+        "input_cost_per_token": 8e-08,
+        "litellm_provider": "cohere",
+        "max_input_tokens": 128000,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "output_vector_size": 2048,
+        "supports_embedding_image_input": true,
+        "source": "https://cohere.com/pricing"
+    },
+    "cohere/embed-v5.0-pro": {
+        "input_cost_per_token": 1.2e-07,
+        "litellm_provider": "cohere",
+        "max_input_tokens": 128000,
+        "mode": "embedding",
+        "output_cost_per_token": 0.0,
+        "output_vector_size": 2048,
+        "supports_embedding_image_input": true,
+        "source": "https://cohere.com/pricing"
+    },
     "cohere/embed-v5.0-pro": {
         "input_cost_per_token": 1.2e-07,
         "litellm_provider": "cohere",
@@ -55937,6 +55957,31 @@
         "supports_response_schema": true,
         "supports_tool_choice": true
     },
+    "mistral/glm-5-latest-short": {
+        "cache_read_input_token_cost": 1.4e-07,
+        "cache_read_input_token_cost_batches": 7e-08,
+        "input_cost_per_token": 1.4e-06,
+        "input_cost_per_token_batches": 7e-07,
+        "litellm_provider": "mistral",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 131072,
+        "mode": "chat",
+        "output_cost_per_token": 4.4e-06,
+        "output_cost_per_token_batches": 2.2e-06,
+        "reasoning_effort_levels": [
+            "low",
+            "high",
+            "max"
+        ],
+        "source": "https://docs.mistral.ai/models/zai-glm-5-3",
+        "supports_assistant_prefill": true,
+        "supports_function_calling": true,
+        "supports_logprobs": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true
+    },
     "mistral/glm-5-2": {
         "successor_model": "mistral/zai-glm-5-3",
         "cache_read_input_token_cost": 1.4e-07,
@@ -87452,6 +87497,21 @@
             "/v1/audio/transcriptions"
         ]
     },
+    "xai/grok-tts": {
+        "input_cost_per_character": 1.5e-05,
+        "litellm_provider": "xai",
+        "mode": "audio_speech",
+        "supported_endpoints": [
+            "/v1/audio/speech"
+        ],
+        "supported_modalities": [
+            "text"
+        ],
+        "supported_output_modalities": [
+            "audio"
+        ],
+        "source": "https://docs.x.ai/developers/models/text-to-speech"
+    },
     "low/1024-x-1024/grok-imagine-image-2.0": {
         "input_cost_per_image": 0.04,
         "litellm_provider": "xai",
@@ -103674,12 +103734,12 @@
         "token_count_tool_template": "grok-4.3",
         "max_input_tokens": 500000,
         "max_output_tokens": 500000,
-        "mode": "chat",
+        "mode": "responses",
         "output_cost_per_token": 6e-06,
         "output_cost_per_token_above_200k_tokens": 1.2e-05,
         "source": "https://raw.githubusercontent.com/github/docs/main/data/tables/copilot/models-and-pricing.yml",
         "supported_endpoints": [
-            "/v1/chat/completions"
+            "/v1/responses"
         ],
         "supports_function_calling": true,
         "supports_parallel_function_calling": true,
