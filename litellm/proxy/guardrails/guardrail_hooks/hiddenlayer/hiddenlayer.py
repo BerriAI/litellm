@@ -192,7 +192,7 @@ def _scannable_file_data(file_data: str) -> str | None:
     header, separator, payload = file_data.partition(",")
     media_type, *parameters = header.lower().removeprefix("data:").split(";")
     if not separator or not header.lower().startswith("data:") or "base64" not in parameters:
-        return file_data
+        return _with_bare_base64_text(file_data)
     if not media_type.strip().startswith("text/"):
         return None
     try:
@@ -200,6 +200,16 @@ def _scannable_file_data(file_data: str) -> str | None:
     except ValueError:
         return file_data
     return _decoded_text(decoded, _charset(parameters))
+
+
+def _with_bare_base64_text(file_data: str) -> str:
+    """A value with no data URL header carries no media type, so it is scanned as sent, followed by its
+    text when it is also base64 of UTF-8 text, which a provider may decode and read."""
+    try:
+        text: Final = base64.b64decode("".join(file_data.split()), validate=True).decode("utf-8")
+    except ValueError:
+        return file_data
+    return f"{file_data}\n{text}" if text else file_data
 
 
 def _charset(parameters: Sequence[str]) -> str:
