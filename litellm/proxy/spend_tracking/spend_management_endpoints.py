@@ -3446,13 +3446,17 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
         ) from error
 
 
-class _NoTrailingSlashRoute(APIRoute):
-    """Leaves a URL ending in a slash unmatched, so the router still redirects it to the URL without one."""
+class _SlashRequestIdRoute(APIRoute):
+    """Leaves unmatched the URLs the router has always redirected, the bare list URL and a single segment plus slash."""
 
     def matches(self, scope: Scope) -> tuple[Match, Scope]:
-        if scope["type"] == "http" and scope["path"].endswith("/"):
+        match, child_scope = super().matches(scope)
+        if match is Match.NONE:
+            return match, child_scope
+        request_id: Final = str(child_scope["path_params"]["request_id"])
+        if (not request_id or request_id.endswith("/")) and "/" not in request_id[:-1]:
             return Match.NONE, {}
-        return super().matches(scope)
+        return match, child_scope
 
 
 @router.get(
@@ -3553,7 +3557,7 @@ router.add_api_route(
     tags=["Budget & Spend Tracking"],
     dependencies=[Depends(user_api_key_auth)],
     include_in_schema=False,
-    route_class_override=_NoTrailingSlashRoute,
+    route_class_override=_SlashRequestIdRoute,
 )
 
 

@@ -8824,12 +8824,38 @@ def test_ui_view_request_response_opens_request_id_containing_slashes(
         app.dependency_overrides.pop(ps.user_api_key_auth, None)
 
 
+@pytest.mark.parametrize("path_id", ["resp%2F3fef%2F", "resp/3fef/"])
+def test_ui_view_request_response_opens_slash_ending_request_id_not_its_shorter_neighbor(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, path_id: str
+) -> None:
+    monkeypatch.setattr(
+        "litellm.proxy.proxy_server.prisma_client",
+        _SpendLogsWithoutCallIdIndex(
+            [
+                _payload_row("resp/3fef", "call-1", "user_a", "shorter prompt"),
+                _payload_row("resp/3fef/", "call-2", "user_a", "slash-ending prompt"),
+            ]
+        ),
+    )
+    monkeypatch.setattr(
+        litellm.logging_callback_manager, "get_active_additional_logging_utils_from_custom_logger", lambda: []
+    )
+    app.dependency_overrides[ps.user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_role=LitellmUserRoles.PROXY_ADMIN, user_id="user_a"
+    )
+    try:
+        response: Final = client.get(f"/spend/logs/ui/{path_id}", follow_redirects=False)
+        assert response.status_code == 200, response.text
+        assert response.json()["messages"] == [{"role": "user", "content": "slash-ending prompt"}]
+    finally:
+        app.dependency_overrides.pop(ps.user_api_key_auth, None)
+
+
 @pytest.mark.parametrize(
     ("path", "redirect_target"),
     [
         ("/spend/logs/ui/?start_date=2026-01-01", "/spend/logs/ui?start_date=2026-01-01"),
         ("/spend/logs/ui/call-1/", "/spend/logs/ui/call-1"),
-        ("/spend/logs/ui/resp/3fef/e14e/", "/spend/logs/ui/resp/3fef/e14e"),
     ],
 )
 def test_ui_view_request_response_still_redirects_trailing_slash_before_auth(
