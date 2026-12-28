@@ -37,6 +37,7 @@ function AccountMenu({ source, discovery, controls }: RowProps & { controls: Con
   const result = discovery.syncResult(source.source_id);
   const syncing = discovery.isSyncing(source);
   const stopped = discovery.health?.stopped ?? false;
+  const unavailable = stopped || paused;
   const refused = problem ?? (result && "refused" in result ? result.refused : undefined);
   const later = result && "eligible" in result && !syncing ? result.eligible : undefined;
   const note = refused
@@ -61,7 +62,7 @@ function AccountMenu({ source, discovery, controls }: RowProps & { controls: Con
           <MoreHorizontal className="size-4" />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="w-44">
-          <DropdownMenuItem disabled={stopped || paused || syncing || busy} onClick={scan}>
+          <DropdownMenuItem disabled={unavailable || syncing || busy} onClick={scan}>
             <RefreshCw />
             {t("agents.discovery.sync")}
           </DropdownMenuItem>
