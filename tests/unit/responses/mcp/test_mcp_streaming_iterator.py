@@ -244,9 +244,9 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
     A model that keeps calling tools every round must not loop forever —
     auto-execution stops at the configured round cap, and the follow-up made
     at the cap drops "tools" from the request so the model is forced to
-    answer in text instead of the stream just hanging. That follow-up also
-    ends with a note that the cap was hit, so the model reports what its tool
-    calls did instead of writing more tool calls as text.
+    answer in text instead of the stream just hanging. The last tool result
+    of that follow-up also ends with a note that the cap was hit, so the model
+    reports what its tool calls did instead of writing more tool calls as text.
     """
     call_tool = _mock_mcp_environment(monkeypatch)
 
@@ -273,12 +273,16 @@ async def test_tool_call_rounds_are_capped(monkeypatch, max_agentic_loops, expec
     # Every follow-up before the cap still offered tools; only the capped one drops them.
     for call in aresponses_mock.call_args_list[:-1]:
         assert "tools" in call.kwargs
-        assert ROUND_CAP_NOTE not in call.kwargs["input"], "the cap note was sent before the cap was hit"
+        assert ROUND_CAP_NOTE not in str(call.kwargs["input"]), "the cap note was sent before the cap was hit"
     assert "tools" not in aresponses_mock.call_args_list[-1].kwargs
 
     capped_input: Final = aresponses_mock.call_args_list[-1].kwargs["input"]
-    assert capped_input[-1] == ROUND_CAP_NOTE, capped_input[-1]
-    assert capped_input.count(ROUND_CAP_NOTE) == 1, capped_input
+    assert capped_input[-1]["type"] == "function_call_output", capped_input[-1]
+    assert capped_input[-1]["output"].endswith(ROUND_CAP_NOTE), capped_input[-1]
+    assert str(capped_input).count(ROUND_CAP_NOTE) == 1, capped_input
+    assert [item.get("content") for item in capped_input if isinstance(item, dict) and item.get("role") == "user"] == [
+        "what is berriai/litellm?"
+    ], "a guardrail reading the last user message must still read what the user wrote"
     assert _follow_up_tool_history(capped_input) == tuple(
         chain.from_iterable(
             (("function_call", f"call_{i}"), ("function_call_output", f"call_{i}")) for i in range(1, expected_cap + 1)

@@ -3,7 +3,6 @@ from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import httpx
 from openai.types.responses import ResponseFunctionWebSearch
-from openai.types.responses.easy_input_message_param import EasyInputMessageParam
 from typing_extensions import ReadOnly
 from typing_extensions import TypedDict as ExtraItemsTypedDict
 
@@ -56,20 +55,17 @@ else:
     MCPTool = Any
 
 MAX_MCP_TOOL_CALL_ROUNDS: Final = 5
-ROUND_CAP_NOTE: Final = EasyInputMessageParam(
-    type="message",
-    role="user",
-    content=(
-        "Automated notice from the gateway, not written by the user, and it applies to the next reply only. "
-        "The tool call limit for that reply has been reached, so no more tools can run in it. "
-        "Do not call tools and do not write tool calls as text. "
-        "Answer now, using only the tool results above, and keep any output format the earlier instructions asked for. "
-        "If any requested step was not run, say that the tool call limit was reached, "
-        "report what each completed tool call returned, including anything it created or changed "
-        "and any call that failed, and name the requested steps that were not run. "
-        "If every requested step was completed, give the same answer you would have given without this notice "
-        "and do not mention the limit."
-    ),
+ROUND_CAP_NOTE: Final = (
+    "Automated notice from the gateway, not part of the tool result and not written by the user. "
+    "It applies to the next reply only. "
+    "The tool call limit for that reply has been reached, so no more tools can run in it. "
+    "Do not call tools and do not write tool calls as text. "
+    "Answer now, using only the tool results above, and keep any output format the earlier instructions asked for. "
+    "If any requested step was not run, say that the tool call limit was reached, "
+    "report what each completed tool call returned, including anything it created or changed "
+    "and any call that failed, and name the requested steps that were not run. "
+    "If every requested step was completed, give the same answer you would have given without this notice "
+    "and do not mention the limit."
 )
 
 
@@ -80,6 +76,21 @@ class _FollowUpRequest(ExtraItemsTypedDict, total=False, extra_items=object):
 
 class _KeptToolChoice(TypedDict, total=False):
     tool_choice: ReadOnly[object]
+
+
+def _with_round_cap_note(history: ResponseInputParam) -> ResponseInputParam:
+    """
+    The follow-up input with the cap note at the end of the last tool result.
+
+    The note rides in the tool result and never in a message of its own, so a guardrail that scans the
+    last user message still scans what the user wrote.
+    """
+    last_item: Final = history[-1] if history else None
+    if not isinstance(last_item, dict) or last_item.get("type") != "function_call_output":
+        return history
+    return cast(  # cast-ok: the last item is rebuilt with the same keys
+        "ResponseInputParam", [*history[:-1], {**last_item, "output": f"{last_item.get('output')}\n\n{ROUND_CAP_NOTE}"}]
+    )
 
 
 def _output_items(response: ResponsesAPIResponse) -> Sequence[object]:
@@ -1120,7 +1131,9 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 **_FollowUpRequest(
                     **follow_up_params,
                     **kept_tool_choice,
-                    input=[*self._follow_up_history, ROUND_CAP_NOTE] if round_cap_reached else self._follow_up_history,
+                    input=_with_round_cap_note(self._follow_up_history)
+                    if round_cap_reached
+                    else self._follow_up_history,
                     stream=True,
                 )
             )
