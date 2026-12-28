@@ -322,6 +322,8 @@ async def update_cost_discount_config(
             "status": "success",
             "values": cost_discount_config,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         verbose_proxy_logger.error("Error updating cost discount config: %s", e)
         raise HTTPException(
@@ -566,6 +568,8 @@ async def update_block_requests_for_models_without_pricing(
         verbose_proxy_logger.info("Updated block_requests_for_models_without_pricing: %s", request.enabled)
 
         return BlockUnpricedModelsResponse(enabled=request.enabled)
+    except HTTPException:
+        raise
     except Exception as e:  # noqa: BLE001  # any config persistence failure must surface as a 500 response, not a crash
         verbose_proxy_logger.error("Error updating block_requests_for_models_without_pricing: %s", e)
         raise HTTPException(

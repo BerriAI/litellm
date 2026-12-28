@@ -11,6 +11,7 @@ from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
@@ -1465,3 +1466,34 @@ class TestCostEstimateRequestTokenSubsets:
 
         assert response.status_code == 422
         assert "cannot exceed input_tokens" in response.text
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "setting", "unchanged"),
+    [
+        ("/config/cost_discount_config", {"openai": 0.01}, "cost_discount_config", {}),
+        ("/config/block_requests_for_models_without_pricing", {"enabled": True}, "block_requests_for_models_without_pricing", False),
+    ],
+    ids=["cost-discount", "block-unpriced-models"],
+)
+def test_a_settings_save_the_proxy_is_too_busy_for_answers_a_retryable_503(path, body, setting, unchanged):
+    busy = HTTPException(
+        status_code=503,
+        detail="Other saves to litellm_settings are still running on this proxy, so this one was not saved. Retry it",
+        headers={"Retry-After": "1"},
+    )
+    mock_proxy_config = AsyncMock()
+    mock_proxy_config.get_config = AsyncMock(return_value={"litellm_settings": {}})
+    mock_proxy_config.save_config = AsyncMock(side_effect=busy)
+
+    with (
+        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
+        patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
+        patch("litellm.proxy.proxy_server.store_model_in_db", True),
+        patch.object(litellm, setting, unchanged),
+    ):
+        response = client.patch(path, json=body, headers={"Authorization": "Bearer sk-9876"})
+
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
+        assert getattr(litellm, setting) == unchanged

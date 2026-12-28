@@ -6788,7 +6788,7 @@ class ProxyConfig:
             }
         )
         self._section_write_locks: Final[Mapping[str, asyncio.Lock]] = MappingProxyType(
-            {section: asyncio.Lock() for section in get_args(Section)}
+            {section: asyncio.Lock() for section in self._settings_stores}
         )
 
     def _load_yaml_settings_stores(self, config: Mapping[str, object]) -> None:
