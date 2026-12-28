@@ -1473,13 +1473,27 @@ async def test_chat_n_follows_a_bare_fallback_key_past_every_provider_prefix(
 
 
 @pytest.mark.asyncio
-async def test_chat_n_judges_a_long_fallback_list_in_well_under_a_second() -> None:
-    router: Final = Router(model_list=[_ANTHROPIC_CATCH_ALL, {"model_name": "openai-backup", **_OPENAI}])
-    wildcard_only: Final = [f"anthropic/catch-all-only-{index}" for index in range(80)]
+@pytest.mark.parametrize(
+    "fallbacks",
+    [
+        pytest.param([f"anthropic/catch-all-only-{index}" for index in range(4800)], id="thousands-of-names"),
+        pytest.param(
+            [
+                {"claude": ["anthropic/chain-0"]},
+                *({f"anthropic/chain-{index}": [f"anthropic/chain-{index + 1}"]} for index in range(2400)),
+            ],
+            id="a-long-chain-of-keyed-entries",
+        ),
+    ],
+)
+async def test_chat_n_keeps_every_choice_quickly_for_more_fallback_groups_than_it_judges(
+    fallbacks: list[object],
+) -> None:
+    router: Final = Router(model_list=[_ANTHROPIC_CATCH_ALL])
     started: Final = time.perf_counter()
 
-    assert await _reserved_chat_choices(router, "claude", {"fallbacks": [*wildcard_only, "openai-backup"]}) == 3
-    assert time.perf_counter() - started < 5
+    assert await _reserved_chat_choices(router, "claude", {"fallbacks": fallbacks}) == 3
+    assert time.perf_counter() - started < 2
 
 
 async def _reserved_chat_choices(

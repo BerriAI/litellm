@@ -4616,11 +4616,13 @@ def _fallback_target_groups(
     return _fallback_closure(indexed, frozenset((model_group,)))
 
 
-def _fallback_closure(indexed: Sequence[_FallbackIndex], starts: frozenset[str]) -> frozenset[str]:
+def _fallback_closure(
+    indexed: Sequence[_FallbackIndex], starts: frozenset[str], stop_after: int | None = None
+) -> frozenset[str]:
     seen: Final[set[str]] = set()  # mutable-ok: BFS visited set
     frontier: Final[list[str]] = list(starts)  # mutable-ok: BFS work list
     fired_fuzzy: Final[set[tuple[int, int]]] = set()  # mutable-ok: fired (list, entry) indexes
-    while frontier:
+    while frontier and (stop_after is None or len(seen) <= stop_after):
         group = frontier.pop()
         for target in _fallback_edges(indexed, group, fired_fuzzy):
             if target not in seen and target not in starts:
@@ -4630,15 +4632,18 @@ def _fallback_closure(indexed: Sequence[_FallbackIndex], starts: frozenset[str])
 
 
 def reachable_fallback_groups(
-    llm_router: litellm.Router, data: Mapping[str, object], model_groups: Iterable[str]
+    llm_router: litellm.Router, data: Mapping[str, object], model_groups: Iterable[str], stop_after: int
 ) -> frozenset[str]:
+    """Fallback groups routing can reach from ``model_groups``, cut short once more than ``stop_after`` turn up."""
     if data.get("disable_fallbacks") is True:
         return frozenset()
     override: Final = as_str_mapping(data.get("router_settings_override"))
     fallback_lists: Final = _fallback_lists(data, llm_router, override, None)
     named: Final = frozenset(filter(None, map(_fallback_target_name, itertools.chain.from_iterable(fallback_lists))))
+    if len(named) > stop_after:
+        return named
     indexed: Final = tuple(map(_index_fallback_list, fallback_lists))
-    return named | _fallback_closure(indexed, frozenset((*model_groups, *named)))
+    return named | _fallback_closure(indexed, frozenset((*model_groups, *named)), stop_after)
 
 
 def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str, object]) -> bool:

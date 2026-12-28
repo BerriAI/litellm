@@ -574,6 +574,9 @@ def group_returns_every_output(
     )
 
 
+_MOST_GROUPS_JUDGED: Final = 32
+
+
 def resolve_returned_outputs(
     router: "Router | None",
     model: str,
@@ -593,6 +596,8 @@ def resolve_returned_outputs(
     alias_maps: Final = (router.registry().aliases(), override.get("model_group_alias"))  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
     named: Final = frozenset((model, *_sensitive_data_route_targets()))
     groups: Final = _reachable_groups(router, request, team_id, alias_maps, named)
+    if len(groups) > _MOST_GROUPS_JUDGED:
+        return True
     registry: Final = router.registry()
     if team_id is None and is_proxy_admin_request(request):
         unlisted: Final = groups - frozenset(registry.names(kind="group_set"))
@@ -657,10 +662,11 @@ def _with_next_hops(
     hops: Final = frozenset(
         itertools.chain(
             itertools.chain.from_iterable(_next_groups(router, team_id, alias_maps, group) for group in frontier),
-            reachable_fallback_groups(router, request, frontier),
+            reachable_fallback_groups(router, request, frontier, stop_after=_MOST_GROUPS_JUDGED),
         )
     )
-    return seen | hops, hops - seen
+    reached: Final = seen | hops
+    return reached, hops - seen if len(reached) <= _MOST_GROUPS_JUDGED else frozenset()
 
 
 def _next_groups(router: "Router", team_id: str | None, alias_maps: Sequence[object], group: str) -> Iterator[str]:
