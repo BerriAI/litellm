@@ -15,6 +15,22 @@ from litellm.types.utils import Usage
 _NO_HIDDEN_PARAMS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
+def azure_billed_usage(usage: Usage) -> Usage:
+    """``usage`` without the reasoning tokens Azure leaves out of ``completion_tokens``, as it does for Grok.
+
+    Azure's output meter counts ``completion_tokens`` only. Reasoning that is part of them can never outnumber them,
+    and a streamed call's rebuilt ``total_tokens`` no longer shows the difference, so the two counts decide.
+    """
+    details: Final = usage.completion_tokens_details
+    if details is None or (details.reasoning_tokens or 0) <= usage.completion_tokens:
+        return usage
+    return usage.model_copy(
+        update=MappingProxyType(
+            {"completion_tokens_details": details.model_copy(update=MappingProxyType({"reasoning_tokens": 0}))}
+        )
+    )
+
+
 def cost_per_token(
     model: str,
     usage: Usage,
@@ -35,7 +51,7 @@ def cost_per_token(
     ## This properly handles: text tokens, audio tokens, cached tokens, reasoning tokens, etc.
     return generic_cost_per_token(
         model=model,
-        usage=usage,
+        usage=azure_billed_usage(usage),
         custom_llm_provider="azure",
         service_tier=service_tier,
     )

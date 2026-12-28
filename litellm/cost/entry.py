@@ -12,6 +12,7 @@ from typing_extensions import assert_never
 from litellm.cost.chat.providers.anthropic_refusal import (
     is_unbilled_anthropic_refusal,
 )
+from litellm.cost.chat.providers.azure import azure_billed_usage
 from litellm.cost.chat.token_route import token_cost
 from litellm.cost.image.route import image_cost
 from litellm.cost.realtime.calculator import (
@@ -512,7 +513,12 @@ def completion_cost(
         if ws_tier_cost is not None:
             return ws_tier_cost
 
-    provider_usage_object: Final = get_usage_object(completion_response=completion_response)
+    reported_usage: Final = get_usage_object(completion_response=completion_response)
+    provider_usage_object: Final = (
+        azure_billed_usage(reported_usage)
+        if routed_provider == "azure" and reported_usage is not None
+        else reported_usage
+    )
     if is_unbilled_anthropic_refusal(completion_response, model, routed_provider, provider_usage_object):
         return 0.0
 
