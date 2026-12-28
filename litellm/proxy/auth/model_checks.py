@@ -1612,7 +1612,7 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
-def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+def catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
     try:
         return get_catalog_model_info(model, custom_llm_provider)
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
@@ -1621,7 +1621,7 @@ def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mappin
 
 def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
-    return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+    return catalog_entry(model) or catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
 _OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
