@@ -976,7 +976,7 @@ class TestOpencodeModelSync:
         assert _default_of(opencode_model_sync_env, "get") is requests.get
 
 
-_OPENCODE_COMMANDS = frozenset(
+_OPENCODE_COMMANDS: Final = frozenset(
     {
         ("run",),
         ("mini",),
@@ -996,7 +996,7 @@ _OPENCODE_COMMANDS = frozenset(
         ("upgrade",),
     }
 )
-_OPENCODE_2_4_STANDALONE = _OPENCODE_COMMANDS - {
+_OPENCODE_2_4_STANDALONE: Final = _OPENCODE_COMMANDS - {
     ("debug", "paths"),
     ("service", "status"),
     ("service", "stop"),
@@ -1005,9 +1005,9 @@ _OPENCODE_2_4_STANDALONE = _OPENCODE_COMMANDS - {
     ("acp",),
     ("upgrade",),
 }
-_OPENCODE_2_1_STANDALONE = _OPENCODE_2_4_STANDALONE - {("debug", "config"), ("debug", "agents"), ("machine", "list")}
+_OPENCODE_2_1_STANDALONE: Final = _OPENCODE_2_4_STANDALONE - {("debug", "config"), ("debug", "agents"), ("machine", "list")}
 
-_OPENCODE_1_HELP = """opencode [project]
+_OPENCODE_1_HELP: Final = """opencode [project]
 
 Options:
   --print-logs  print logs to stderr                                   [boolean]
@@ -1015,15 +1015,15 @@ Options:
 """
 
 
-_OPENCODE_2_4_COLORED_RUN_HELP = (
+_OPENCODE_2_4_COLORED_RUN_HELP: Final = (
     "\x1b[1mUSAGE\x1b[0m\n  \x1b[36mopencode run [flags] [<message...>]\x1b[0m\n\n\x1b[1mFLAGS\x1b[0m\n"
     "  \x1b[32m--standalone\x1b[0m    Run with a private server instead of the background service\n"
 )
 
 
 def _opencode_2_help(command: tuple[str, ...], standalone: bool) -> str:
-    usage = " ".join(("opencode", *command)) if command else "opencode <subcommand>"
-    flag = "  --standalone      Run with a private server instead of the background service\n" if standalone else ""
+    usage: Final = " ".join(("opencode", *command)) if command else "opencode <subcommand>"
+    flag: Final = "  --standalone      Run with a private server instead of the background service\n" if standalone else ""
     return (
         f"USAGE\n  {usage} [flags] [<directory>]\n\nFLAGS\n{flag}"
         "  --print-logs      Print logs to stderr (server logs require --standalone)\n"
@@ -1056,9 +1056,9 @@ class _FakeOpencode:
             return subprocess.CompletedProcess(command, 0, self.service_env, "")
         if tuple(command[1:]) == ("service", "status"):
             return subprocess.CompletedProcess(command, 0, self.service_status, "")
-        words = tuple(command[1:-1])
-        resolved = next((words[:depth] for depth in (2, 1) if words[:depth] in _OPENCODE_COMMANDS), ())
-        stdout = self.stdout if self.stdout is not None else _opencode_2_help(resolved, resolved in self.takes_standalone)
+        words: Final = tuple(command[1:-1])
+        resolved: Final = next((words[:depth] for depth in (2, 1) if words[:depth] in _OPENCODE_COMMANDS), ())
+        stdout: Final = self.stdout if self.stdout is not None else _opencode_2_help(resolved, resolved in self.takes_standalone)
         return subprocess.CompletedProcess(command, self.returncode, stdout, "")
 
 
@@ -1132,12 +1132,12 @@ class TestOpencodePrivateServer:
         ],
     )
     def test_the_probe_asks_for_the_help_of_the_command_being_launched(self, args, probed):
-        run = _FakeOpencode()
+        run: Final = _FakeOpencode()
         _private_server(args, run=run)
         assert run.calls[0][0] == ("/usr/local/bin/opencode", *probed, "--help")
 
     def test_a_command_whose_own_help_lacks_the_flag_launches_unchanged(self):
-        older = _FakeOpencode(takes_standalone=_OPENCODE_2_1_STANDALONE)
+        older: Final = _FakeOpencode(takes_standalone=_OPENCODE_2_1_STANDALONE)
         assert _private_server(["debug", "config"], run=older) == ("debug", "config")
         assert _private_server(["run", "hi"], run=older) == ("run", "--standalone", "hi")
 
@@ -1185,7 +1185,7 @@ class TestOpencodePrivateServer:
         assert _private_server(args, run=_FakeOpencode(service_status=service_status)) == tuple(args)
 
     def test_a_session_launch_gets_a_private_server_while_a_service_runs(self):
-        run = _FakeOpencode(service_status="http://127.0.0.1:4096\n")
+        run: Final = _FakeOpencode(service_status="http://127.0.0.1:4096\n")
         assert _private_server(["run", "hi"], run=run) == ("run", "--standalone", "hi")
 
     def test_a_service_status_that_fails_warns_and_launches_unchanged(self) -> None:
@@ -1194,7 +1194,7 @@ class TestOpencodePrivateServer:
                 return subprocess.CompletedProcess(command, 1, "", "")
             return _FakeOpencode()(command, **kwargs)
 
-        warnings: list[str] = []
+        warnings: Final[list[str]] = []
         assert _private_server(["session", "list"], run=status_fails, warn=warnings.append) == ("session", "list")
         assert len(warnings) == 1
         assert "service is running" in warnings[0]
@@ -1214,7 +1214,7 @@ class TestOpencodePrivateServer:
         ],
     )
     def test_a_server_choice_the_user_typed_wins_without_a_probe(self, args):
-        run = _FakeOpencode()
+        run: Final = _FakeOpencode()
         assert _private_server(args, run=run) == tuple(args)
         assert run.calls == []
 
@@ -1223,25 +1223,25 @@ class TestOpencodePrivateServer:
         assert _private_server(["run", "hi"], run=_FakeOpencode(stdout=printed)) == ("run", "hi")
 
     def test_a_help_colored_by_force_color_still_gets_the_flag(self) -> None:
-        run = _FakeOpencode(stdout=_OPENCODE_2_4_COLORED_RUN_HELP)
+        run: Final = _FakeOpencode(stdout=_OPENCODE_2_4_COLORED_RUN_HELP)
         assert _private_server(["run", "hi"], run=run) == ("run", "--standalone", "hi")
 
     def test_a_help_listing_the_flag_without_a_readable_usage_line_warns(self) -> None:
-        warnings: list[str] = []
-        run = _FakeOpencode(stdout="FLAGS\n  --standalone    Run with a private server\n")
+        warnings: Final[list[str]] = []
+        run: Final = _FakeOpencode(stdout="FLAGS\n  --standalone    Run with a private server\n")
         assert _private_server(["run", "hi"], run=run, warn=warnings.append) == ("run", "hi")
         assert len(warnings) == 1
         assert "USAGE" in warnings[0]
 
     def test_a_private_server_gets_the_env_set_on_the_service(self) -> None:
-        run = _FakeOpencode(service_env='{"ANTHROPIC_API_KEY": "sk-ant-service"}')
-        launch = _private_launch(["run", "hi"], run=run)
+        run: Final = _FakeOpencode(service_env='{"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>"}')
+        launch: Final = _private_launch(["run", "hi"], run=run)
         assert launch.args == ("run", "--standalone", "hi")
-        assert launch.service_env == {"ANTHROPIC_API_KEY": "sk-ant-service"}
+        assert launch.service_env == {"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>"}
 
     def test_a_private_server_keeps_the_launch_state_folder_like_the_service_does(self) -> None:
-        run = _FakeOpencode(service_env='{"ANTHROPIC_API_KEY": "sk-ant-service", "XDG_STATE_HOME": "/srv/state"}')
-        assert _private_launch(["run", "hi"], run=run).service_env == {"ANTHROPIC_API_KEY": "sk-ant-service"}
+        run: Final = _FakeOpencode(service_env='{"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>", "XDG_STATE_HOME": "/srv/state"}')
+        assert _private_launch(["run", "hi"], run=run).service_env == {"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>"}
 
     @pytest.mark.parametrize(
         ("args", "printed"),
@@ -1252,17 +1252,17 @@ class TestOpencodePrivateServer:
         ],
     )
     def test_a_launch_left_on_the_shared_service_adds_no_service_env(self, args, printed) -> None:
-        run = _FakeOpencode(stdout=printed, service_env='{"ANTHROPIC_API_KEY": "sk-ant-service"}')
+        run: Final = _FakeOpencode(stdout=printed, service_env='{"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>"}')
         assert _private_launch(args, run=run).service_env == {}
 
-    @pytest.mark.parametrize("printed", ["not json sk-ant-service", '{"ANTHROPIC_API_KEY": 1}', '["sk-ant-service"]'])
+    @pytest.mark.parametrize("printed", ["not json <SERVICE_ANTHROPIC_KEY>", '{"ANTHROPIC_API_KEY": 1}', '["<SERVICE_ANTHROPIC_KEY>"]'])
     def test_an_unreadable_service_env_warns_without_echoing_it_and_still_launches_privately(self, printed) -> None:
-        warnings: list[str] = []
-        launch = _private_launch(["models"], run=_FakeOpencode(service_env=printed), warn=warnings.append)
+        warnings: Final[list[str]] = []
+        launch: Final = _private_launch(["models"], run=_FakeOpencode(service_env=printed), warn=warnings.append)
         assert launch == OpencodeLaunch(("models", "--standalone"), {})
         assert len(warnings) == 1
         assert "service set env" in warnings[0]
-        assert "sk-ant-service" not in warnings[0]
+        assert "<SERVICE_ANTHROPIC_KEY>" not in warnings[0]
 
     @pytest.mark.parametrize(
         ("run", "reason"),
@@ -1274,7 +1274,7 @@ class TestOpencodePrivateServer:
         ],
     )
     def test_a_probe_that_fails_warns_and_launches_unchanged(self, run, reason):
-        warnings = []
+        warnings: Final = []
         assert _private_server(["models"], run=run, warn=warnings.append) == ("models",)
         assert len(warnings) == 1
         assert "--standalone" in warnings[0]
@@ -1284,33 +1284,33 @@ class TestOpencodePrivateServer:
         def time_out(command: Sequence[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             raise subprocess.TimeoutExpired(command, 10)
 
-        warnings: list[str] = []
-        launched = _private_server(["run", "ship the q3 numbers"], run=time_out, warn=warnings.append)
+        warnings: Final[list[str]] = []
+        launched: Final = _private_server(["run", "ship the q3 numbers"], run=time_out, warn=warnings.append)
         assert launched == ("run", "ship the q3 numbers")
         assert len(warnings) == 1
         assert "ship the q3 numbers" not in warnings[0]
 
     def test_the_probe_runs_with_the_launch_env(self):
-        run = _FakeOpencode()
+        run: Final = _FakeOpencode()
         with_opencode_private_server("/usr/local/bin/opencode", [], {"PATH": "/opt/node/bin"}, run=run)
         assert run.calls[0][1]["env"] == {"PATH": "/opt/node/bin"}
         assert run.calls[0][1]["stdin"] is subprocess.DEVNULL
 
     def test_other_agents_are_never_probed(self):
-        run = _FakeOpencode()
-        launch = with_opencode_private_server("/usr/local/bin/codex", ["exec", "hi"], {}, run=run)
+        run: Final = _FakeOpencode()
+        launch: Final = with_opencode_private_server("/usr/local/bin/codex", ["exec", "hi"], {}, run=run)
         assert launch == OpencodeLaunch(("exec", "hi"), {})
         assert run.calls == []
 
     def test_a_windows_npm_shim_is_probed_through_cmd(self):
-        calls = []
+        calls: Final = []
 
         def run(command, **kwargs):
             calls.append(command)
-            printed = "{}" if command.endswith('"service" "get" "env""') else _opencode_2_help(("models",), True)
+            printed: Final = "{}" if command.endswith('"service" "get" "env""') else _opencode_2_help(("models",), True)
             return subprocess.CompletedProcess(command, 0, printed, "")
 
-        launch = with_opencode_private_server("C:/npm/opencode.cmd", ["models"], {}, run=run, warn=_unexpected_warning)
+        launch: Final = with_opencode_private_server("C:/npm/opencode.cmd", ["models"], {}, run=run, warn=_unexpected_warning)
         assert launch.args == ("models", "--standalone")
         assert isinstance(calls[0], str)
         assert calls[0].startswith("cmd.exe /d /e:on /v:off /s /c ")
@@ -2865,11 +2865,11 @@ class TestRunAgent:
         assert "model_catalog_json" not in json.dumps(calls["env"])
 
     def test_opencode_2_launches_a_session_on_a_private_server(self):
-        calls = {}
-        run = _FakeOpencode()
+        calls: Final = {}
+        run: Final = _FakeOpencode()
         run_agent(
             "http://localhost:4000",
-            "sk-key",
+            "<API_KEY>",
             ["opencode", "run", "fix the tests"],
             base_env={"PATH": "/opt/node/bin"},
             sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'},
@@ -2882,15 +2882,15 @@ class TestRunAgent:
         assert run.calls[0][0] == ("/opt/node/bin/opencode", "run", "fix the tests", "--help")
         assert run.calls[0][1]["env"] == {"PATH": "/opt/node/bin"}
         assert calls["env"]["OPENCODE_CONFIG_CONTENT"] == '{"provider":{}}'
-        assert calls["env"]["OPENAI_API_KEY"] == "sk-key"
+        assert calls["env"]["OPENAI_API_KEY"] == "<API_KEY>"
 
     def test_the_service_env_fills_in_under_the_shell_and_lite_env(self) -> None:
-        calls: dict[str, object] = {}
-        service_env = {"ANTHROPIC_API_KEY": "sk-ant-service", "OPENAI_API_KEY": "sk-service", "HOME": "/srv"}
-        run = _FakeOpencode(service_env=json.dumps(service_env))
+        calls: Final[dict[str, object]] = {}
+        service_env: Final = {"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>", "OPENAI_API_KEY": "<SERVICE_OPENAI_KEY>", "HOME": "/srv"}
+        run: Final = _FakeOpencode(service_env=json.dumps(service_env))
         run_agent(
             "http://localhost:4000",
-            "sk-key",
+            "<API_KEY>",
             ["opencode"],
             base_env={"PATH": "/opt/node/bin", "HOME": "/home/me"},
             sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'},
@@ -2903,8 +2903,8 @@ class TestRunAgent:
         assert calls["env"] == {
             "PATH": "/opt/node/bin",
             "HOME": "/home/me",
-            "ANTHROPIC_API_KEY": "sk-ant-service",
-            "OPENAI_API_KEY": "sk-key",
+            "ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>",
+            "OPENAI_API_KEY": "<API_KEY>",
             "OPENAI_BASE_URL": "http://localhost:4000/v1",
             "OPENCODE_CONFIG_CONTENT": '{"provider":{}}',
         }
@@ -2931,8 +2931,8 @@ class TestRunAgent:
         assert launches == ['{"skills":{},"provider":{}}', '{"skills":{}}']
 
     def test_a_model_list_too_large_to_pass_on_relaunches_on_the_same_private_server(self) -> None:
-        launches: list[tuple[tuple[str, ...], dict[str, str]]] = []
-        warnings: list[str] = []
+        launches: Final[list[tuple[tuple[str, ...], dict[str, str]]]] = []
+        warnings: Final[list[str]] = []
 
         def launcher(path: str, args: Sequence[str], env: Mapping[str, str]) -> None:
             launches.append((tuple(args), dict(env)))
@@ -2941,13 +2941,13 @@ class TestRunAgent:
 
         run_agent(
             "http://localhost:4000",
-            "sk-key",
+            "<API_KEY>",
             ["opencode", "run", "hi"],
             base_env={"PATH": "/opt/node/bin"},
             sync_models=lambda *a: {"OPENCODE_CONFIG_CONTENT": '{"provider":{}}'},
             private_server=functools.partial(
                 with_opencode_private_server,
-                run=_FakeOpencode(service_env=json.dumps({"ANTHROPIC_API_KEY": "sk-ant-service"})),
+                run=_FakeOpencode(service_env=json.dumps({"ANTHROPIC_API_KEY": "<SERVICE_ANTHROPIC_KEY>"})),
                 warn=_unexpected_warning,
             ),
             which=lambda name: "/opt/node/bin/opencode",
@@ -2957,8 +2957,8 @@ class TestRunAgent:
         )
         assert [args for args, _ in launches] == [("opencode", "run", "--standalone", "hi")] * 2
         assert "OPENCODE_CONFIG_CONTENT" not in launches[1][1]
-        assert launches[1][1]["ANTHROPIC_API_KEY"] == "sk-ant-service"
-        assert launches[1][1]["OPENAI_API_KEY"] == "sk-key"
+        assert launches[1][1]["ANTHROPIC_API_KEY"] == "<SERVICE_ANTHROPIC_KEY>"
+        assert launches[1][1]["OPENAI_API_KEY"] == "<API_KEY>"
         assert len(warnings) == 1
 
     def test_synced_model_config_reaches_the_agent_alongside_profile_env(self):
