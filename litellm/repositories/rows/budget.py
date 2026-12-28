@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import rust_database
+from litellm.repositories import client_values, rust_database
 from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustBudgetRepository
 
@@ -244,65 +244,8 @@ class BudgetRowsRepository:
         from prisma.models import LiteLLM_BudgetTable
 
         stored: Final = await self._repository.upsert_budget(
-            encode_fields(
-                insert_values,
-                (
-                    "rollover_max_budget",
-                    "budget_id",
-                    "name",
-                    "max_budget",
-                    "soft_budget",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "model_max_budget",
-                    "model_tpm_limit",
-                    "model_rpm_limit",
-                    "budget_duration",
-                    "budget_limits",
-                    "cap_policy",
-                    "budget_reset_at",
-                    "budget_reset_count",
-                    "allowed_models",
-                    "temp_budget_increase",
-                    "temp_budget_expiry",
-                    "created_at",
-                    "created_by",
-                    "updated_at",
-                    "updated_by",
-                ),
-                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
-            ),
-            encode_fields(
-                changes,
-                (
-                    "rollover_max_budget",
-                    "name",
-                    "max_budget",
-                    "soft_budget",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "model_max_budget",
-                    "model_tpm_limit",
-                    "model_rpm_limit",
-                    "budget_duration",
-                    "budget_limits",
-                    "cap_policy",
-                    "budget_reset_at",
-                    "budget_reset_count",
-                    "allowed_models",
-                    "temp_budget_increase",
-                    "temp_budget_expiry",
-                    "created_at",
-                    "created_by",
-                    "updated_at",
-                    "updated_by",
-                ),
-                ("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
-            ),
+            encode_fields(insert_values, client_values.BUDGET.create_fields, client_values.BUDGET.json_fields),
+            encode_fields(changes, client_values.BUDGET.update_fields, client_values.BUDGET.json_fields),
         )
         return LiteLLM_BudgetTable.model_validate_json(stored)
 

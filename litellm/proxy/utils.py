@@ -8289,16 +8289,16 @@ class PrismaClient:
                 token, client_values.KEY.assignments(patch, creating=False)
             )
             return
-        key: Final = "team_id" if table_name == "team" else "budget_id" if table_name == "budget" else "user_id"
-        columns: Final = client_values.BATCH_FIELDS.get(table_name)
-        record: Final = columns.assignments(data_json, creating=True) if columns is not None else data_json
+        columns: Final = client_values.BATCH_FIELDS[table_name]
+        record: Final = columns.assignments(data_json, creating=True)
+        key: Final = columns.identity
         changes: Final = without_identity(record, key, _lookup_id(record.get(key), key))
         if table_name == "user":
             await database_rows.UserRowsRepository(batcher).upsert_user(record, changes)
         elif table_name == "enduser":
-            await database_rows.EndUserRowsRepository(batcher).upsert_end_user(data_json, changes)
+            await database_rows.EndUserRowsRepository(batcher).upsert_end_user(record, changes)
         elif table_name == "budget":
-            await database_rows.BudgetRowsRepository(batcher).upsert_budget(data_json, changes)
+            await database_rows.BudgetRowsRepository(batcher).upsert_budget(record, changes)
         elif table_name == "team":
             await database_rows.TeamRowsRepository(batcher).upsert_team(record, changes)
 
@@ -8451,9 +8451,9 @@ class PrismaClient:
                     await invalidate_config_param(k)
                 verbose_proxy_logger.info("Data Inserted into Config Table")
             elif table_name == "spend":
-                db_data = self.jsonify_object(data=data)
+                spend_values: Final = client_values.SPEND.assignments(self.jsonify_object(data=data), creating=True)
                 new_spend_row: Final = await insert_or_read(
-                    lambda: database_rows.SpendLogRowsRepository(self).insert_request_if_new(db_data),
+                    lambda: database_rows.SpendLogRowsRepository(self).insert_request_if_new(spend_values),
                     lambda: database_rows.SpendLogRowsRepository(self).record_by_request_id(
                         _lookup_id(data["request_id"], "request_id"), use_writer=True
                     ),
@@ -8461,9 +8461,13 @@ class PrismaClient:
                 verbose_proxy_logger.info("Data Inserted into Spend Table")
                 return new_spend_row
             elif table_name == "user_notification":
-                db_data = self.jsonify_object(data=data)
+                user_notification_values: Final = client_values.USER_NOTIFICATION.assignments(
+                    self.jsonify_object(data=data), creating=True
+                )
                 new_user_notification_row: Final = await insert_or_read(
-                    lambda: database_rows.UserNotificationsRowsRepository(self).insert_request_if_new(db_data),
+                    lambda: database_rows.UserNotificationsRowsRepository(self).insert_request_if_new(
+                        user_notification_values
+                    ),
                     lambda: database_rows.UserNotificationsRowsRepository(self).record_by_request_id(
                         _lookup_id(data["request_id"], "request_id"), use_writer=True
                     ),

@@ -569,6 +569,116 @@ async def test_user_upsert_and_spend_listing_preserve_missing_aliases_and_null_r
         assert (await client.get_generic_data(key="user_email", value=email, table_name="users")).user_id == owner
 
 
+class _BudgetBatchItem(BaseModel, frozen=True):
+    budget_id: str
+    created_by: str
+    updated_by: str
+    budget_reset_at: str
+    allowed_models: tuple[str | int, ...]
+
+
+class _EndUserBatchItem(BaseModel, frozen=True):
+    user_id: str
+    blocked: bool | str
+
+
+@pytest.mark.asyncio
+async def test_invalid_model_in_a_budget_batch_rolls_back_earlier_writes(writer: str) -> None:
+    from prisma.errors import DataError
+
+    first: Final = _BudgetBatchItem(
+        budget_id=uuid.uuid4().hex,
+        created_by="owner",
+        updated_by="owner",
+        budget_reset_at="2020-01-01T04:00:00.654789+04:00",
+        allowed_models=("one",),
+    )
+    last: Final = first.model_copy(update={"budget_id": uuid.uuid4().hex, "allowed_models": (7,)})
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(DataError):
+            await client.update_data(query_type="update_many", table_name="budget", data_list=[first, last])
+        assert not read_rows(
+            'SELECT budget_id FROM "LiteLLM_BudgetTable" WHERE budget_id IN (%s, %s)',
+            (first.budget_id, last.budget_id),
+            database_url=writer,
+        )
+        await client.update_data(query_type="update_many", table_name="budget", data_list=[first])
+    assert read_rows(
+        'SELECT to_jsonb(budget_reset_at) AS reset_at, allowed_models FROM "LiteLLM_BudgetTable" WHERE budget_id = %s',
+        (first.budget_id,),
+        database_url=writer,
+    ) == [{"reset_at": "2020-01-01T00:00:00.655", "allowed_models": ["one"]}]
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_end_user_flag_cannot_commit_an_earlier_unblock(writer: str) -> None:
+    from prisma.errors import FieldNotFoundError
+
+    owner: Final = _EndUserBatchItem(user_id=uuid.uuid4().hex, blocked=True)
+    other: Final = _EndUserBatchItem(user_id=uuid.uuid4().hex, blocked="false")
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(query_type="update_many", table_name="enduser", data_list=[owner])
+        with pytest.raises(FieldNotFoundError):
+            await client.update_data(
+                query_type="update_many",
+                table_name="enduser",
+                data_list=[owner.model_copy(update={"blocked": False}), other],
+            )
+    assert read_rows(
+        'SELECT user_id, blocked FROM "LiteLLM_EndUserTable" WHERE user_id IN (%s, %s)',
+        (owner.user_id, other.user_id),
+        database_url=writer,
+    ) == [owner.model_dump()]
+
+
+@pytest.mark.asyncio
+async def test_a_notification_with_a_missing_model_is_rejected_before_it_is_visible(writer: str) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    request: Final = uuid.uuid4().hex
+    note: Final = {"request_id": request, "user_id": request, "status": "pending", "justification": "access"}
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(MissingRequiredValueError):
+            await client.insert_data({**note, "models": [None]}, "user_notification")
+        assert not read_rows(
+            'SELECT request_id FROM "LiteLLM_UserNotifications" WHERE request_id = %s', (request,), database_url=writer
+        )
+        kept: Final = await client.insert_data({**note, "models": ["one"]}, "user_notification")
+    assert kept.models == ["one"]
+
+
+@pytest.mark.asyncio
+async def test_spend_inserts_preserve_the_instant_and_validate_a_duplicate_request(writer: str) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    request: Final = uuid.uuid4().hex
+    common: Final = {"request_id": request, "call_type": "completion", "endTime": "2020-01-01T01:00:00Z"}
+    async with connected_proxy_database(writer) as client:
+        await client.insert_data({**common, "startTime": "2020-01-01T03:00:00+03:00", "total_tokens": 3.75}, "spend")
+        with pytest.raises(MissingRequiredValueError):
+            await client.insert_data(common, "spend")
+    assert read_rows(
+        'SELECT to_jsonb("startTime") AS started, total_tokens FROM "LiteLLM_SpendLogs" WHERE request_id = %s',
+        (request,),
+        database_url=writer,
+    ) == [{"started": "2020-01-01T00:00:00", "total_tokens": 3}]
+
+
+@pytest.mark.asyncio
+async def test_invalid_spend_cannot_create_a_charge(writer: str) -> None:
+    from prisma.errors import FieldNotFoundError
+
+    request: Final = uuid.uuid4().hex
+    now: Final = datetime.now(timezone.utc)
+    payload: Final = {"request_id": request, "call_type": "completion", "startTime": now, "endTime": now}
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(FieldNotFoundError):
+            await client.insert_data({**payload, "spend": "1.5"}, "spend")
+    assert not read_rows(
+        'SELECT request_id FROM "LiteLLM_SpendLogs" WHERE request_id = %s', (request,), database_url=writer
+    )
+
+
 class _UserBatchItem(BaseModel, frozen=True):
     user_id: str
     sso_user_id: str

@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import rust_database
+from litellm.repositories import client_values, rust_database
 from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustUserNotificationsRepository
 
@@ -23,7 +23,7 @@ class UserNotificationsRowsRepository:
         from prisma.models import LiteLLM_UserNotifications
 
         stored: Final = await self._repository.insert_request_if_new(
-            encode_fields(values, ("request_id", "user_id", "models", "justification", "status"))
+            encode_fields(values, client_values.USER_NOTIFICATION.create_fields)
         )
         return rust_database.decode(LiteLLM_UserNotifications, stored)
 

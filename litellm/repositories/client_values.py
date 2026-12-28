@@ -26,6 +26,7 @@ class WriteFields:
     arrays: tuple[str, ...]
     json_fields: tuple[str, ...]
     required: tuple[str, ...]
+    on_create: tuple[str, ...] = ()
 
     @property
     def update_fields(self) -> tuple[str, ...]:
@@ -47,8 +48,10 @@ class WriteFields:
     def assignments(self, values: Mapping[str, object], *, creating: bool) -> dict[str, object]:
         from prisma.errors import FieldNotFoundError, MissingRequiredValueError
 
-        if creating and self.identity not in values:
-            raise MissingRequiredValueError({}, message=f"A value is required for {self.identity}")
+        if creating:
+            for field in (self.identity, *self.on_create):
+                if field not in values:
+                    raise MissingRequiredValueError({}, message=f"A value is required for {field}")
         unknown: Final = frozenset(values).difference(self.create_fields)
         if unknown:
             raise FieldNotFoundError({}, message=f"Unknown field {min(unknown)}")
@@ -174,7 +177,97 @@ TEAM: Final = WriteFields(
 )
 
 
-BATCH_FIELDS: Final = MappingProxyType({"team": TEAM, "user": USER})
+SPEND: Final = WriteFields(
+    identity="request_id",
+    text=(
+        "call_type",
+        "api_key",
+        "model",
+        "model_id",
+        "model_group",
+        "custom_llm_provider",
+        "api_base",
+        "user",
+        "cache_hit",
+        "cache_key",
+        "team_id",
+        "organization_id",
+        "end_user",
+        "requester_ip_address",
+        "session_id",
+        "status",
+        "mcp_namespaced_tool_name",
+        "billing_agent_id",
+        "agent_id",
+        "litellm_call_id",
+    ),
+    floats=("spend",),
+    integers=("total_tokens", "prompt_tokens", "completion_tokens", "request_duration_ms"),
+    bigints=(),
+    flags=(),
+    times=("startTime", "endTime", "completionStartTime", "created_at", "updated_at"),
+    arrays=(),
+    json_fields=("metadata", "request_tags", "messages", "response", "proxy_server_request"),
+    required=(
+        "request_id",
+        "call_type",
+        "api_key",
+        "spend",
+        "total_tokens",
+        "prompt_tokens",
+        "completion_tokens",
+        "startTime",
+        "endTime",
+        "model",
+        "created_at",
+        "updated_at",
+    ),
+    on_create=("call_type", "startTime", "endTime"),
+)
+
+USER_NOTIFICATION: Final = WriteFields(
+    identity="request_id",
+    text=("user_id", "justification", "status"),
+    floats=(),
+    integers=(),
+    bigints=(),
+    flags=(),
+    times=(),
+    arrays=("models",),
+    json_fields=(),
+    required=("request_id", "user_id", "justification", "status"),
+    on_create=("user_id", "justification", "status"),
+)
+
+BUDGET: Final = WriteFields(
+    identity="budget_id",
+    text=("name", "budget_duration", "cap_policy", "created_by", "updated_by"),
+    floats=("rollover_max_budget", "max_budget", "soft_budget", "temp_budget_increase"),
+    integers=("max_parallel_requests", "budget_reset_count"),
+    bigints=("tpm_limit", "rpm_limit", "tpd_limit"),
+    flags=(),
+    times=("budget_reset_at", "temp_budget_expiry", "created_at", "updated_at"),
+    arrays=("allowed_models",),
+    json_fields=("model_max_budget", "model_tpm_limit", "model_rpm_limit", "budget_limits"),
+    required=("budget_id", "budget_reset_count", "created_at", "created_by", "updated_at", "updated_by"),
+    on_create=("created_by", "updated_by"),
+)
+
+END_USER: Final = WriteFields(
+    identity="user_id",
+    text=("alias", "spend_reset_window", "allowed_model_region", "default_model", "budget_id", "object_permission_id"),
+    floats=("spend",),
+    integers=(),
+    bigints=(),
+    flags=("blocked",),
+    times=(),
+    arrays=("models",),
+    json_fields=(),
+    required=("user_id", "spend", "blocked"),
+)
+
+
+BATCH_FIELDS: Final = MappingProxyType({"team": TEAM, "user": USER, "enduser": END_USER, "budget": BUDGET})
 
 
 def team_assignments(values: Mapping[str, object], *, creating: bool) -> dict[str, object]:

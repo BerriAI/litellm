@@ -1,7 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import rust_database
+from litellm.repositories import client_values, rust_database
 from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustEndUserRepository
 
@@ -125,35 +125,8 @@ class EndUserRowsRepository:
         from prisma.models import LiteLLM_EndUserTable
 
         stored: Final = await self._repository.upsert_end_user(
-            encode_fields(
-                insert_values,
-                (
-                    "user_id",
-                    "alias",
-                    "spend",
-                    "spend_reset_window",
-                    "allowed_model_region",
-                    "default_model",
-                    "models",
-                    "budget_id",
-                    "object_permission_id",
-                    "blocked",
-                ),
-            ),
-            encode_fields(
-                changes,
-                (
-                    "alias",
-                    "spend",
-                    "spend_reset_window",
-                    "allowed_model_region",
-                    "default_model",
-                    "models",
-                    "budget_id",
-                    "object_permission_id",
-                    "blocked",
-                ),
-            ),
+            encode_fields(insert_values, client_values.END_USER.create_fields),
+            encode_fields(changes, client_values.END_USER.update_fields),
         )
         return LiteLLM_EndUserTable.model_validate_json(stored)
 
@@ -171,21 +144,7 @@ class EndUserRowsRepository:
         from prisma.models import LiteLLM_EndUserTable
 
         stored: Final = await self._repository.create_end_user(
-            encode_fields(
-                values,
-                (
-                    "user_id",
-                    "alias",
-                    "spend",
-                    "spend_reset_window",
-                    "allowed_model_region",
-                    "default_model",
-                    "models",
-                    "budget_id",
-                    "object_permission_id",
-                    "blocked",
-                ),
-            )
+            encode_fields(values, client_values.END_USER.create_fields)
         )
         return LiteLLM_EndUserTable.model_validate_json(stored)
 
@@ -194,20 +153,7 @@ class EndUserRowsRepository:
 
         stored: Final = await self._repository.change_end_user(
             user_id,
-            encode_fields(
-                changes,
-                (
-                    "alias",
-                    "spend",
-                    "spend_reset_window",
-                    "allowed_model_region",
-                    "default_model",
-                    "models",
-                    "budget_id",
-                    "object_permission_id",
-                    "blocked",
-                ),
-            ),
+            encode_fields(changes, client_values.END_USER.update_fields),
         )
         return rust_database.decode(LiteLLM_EndUserTable, stored)
 
