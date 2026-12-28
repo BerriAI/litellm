@@ -13389,3 +13389,108 @@ def test_advisor_iteration_is_billed_for_its_own_counts_whatever_else_the_entry_
         )
 
     assert cost({**advisor, "iterations": [nested]}) == cost(advisor) > 0
+
+
+_THINKING_BEFORE_TEXT: Final = {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-1"}
+_THINKING_AFTER_TEXT: Final = {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-2"}
+_REDACTED_AFTER_TEXT: Final = {"type": "redacted_thinking", "data": "redacted-after-the-plan"}
+_INVENTORY_CALL: Final = {
+    "type": "tool_use",
+    "id": "toolu_linz",
+    "name": "get_inventory",
+    "input": {"warehouse": "Linz"},
+}
+
+
+@pytest.mark.parametrize(
+    "written, expected_offsets",
+    [
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                {"type": "text", "text": "I will check Linz first. "},
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, 25],
+            id="thinking-text-thinking-text",
+        ),
+        pytest.param(
+            (
+                {"type": "text", "text": "Let me plan. "},
+                _REDACTED_AFTER_TEXT,
+                _THINKING_AFTER_TEXT,
+                _INVENTORY_CALL,
+            ),
+            [13, 13],
+            id="text-then-two-blocks",
+        ),
+        pytest.param(
+            (
+                _THINKING_BEFORE_TEXT,
+                _THINKING_AFTER_TEXT,
+                {"type": "text", "text": "Checking Linz now."},
+                _INVENTORY_CALL,
+            ),
+            [None, None],
+            id="no-thinking-after-text",
+        ),
+    ],
+)
+def test_a_turn_goes_back_to_anthropic_with_thinking_and_text_where_claude_wrote_them(
+    written: tuple[dict[str, object], ...], expected_offsets: list[int | None]
+) -> None:
+    text, _, thinking_blocks, _, tool_calls, _, _, _ = AnthropicConfig().extract_response_content(
+        {"content": copy.deepcopy(list(written))}
+    )
+    assistant: Final = {
+        "role": "assistant",
+        "content": text,
+        "thinking_blocks": thinking_blocks,
+        "tool_calls": tool_calls,
+    }
+    history: Final = [
+        {"role": "user", "content": "Check a warehouse"},
+        json.loads(json.dumps(assistant)),
+        {"role": "tool", "tool_call_id": "toolu_linz", "content": "42 units"},
+    ]
+
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert [block.get("text_offset") for block in thinking_blocks or []] == expected_offsets
+    assert replayed[1]["content"] == list(written)
+
+
+def test_json_tool_answer_after_prose_and_thinking_stays_one_parseable_message() -> None:
+    from litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig
+
+    answer: Final = {"city": "Paris", "population": 2}
+    response: Final = AnthropicConfig().transform_parsed_response(
+        completion_response={
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "model": "claude-opus-5-6",
+            "content": [
+                {"type": "text", "text": "Here you go."},
+                {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"},
+                {"type": "tool_use", "id": "toolu_1", "name": "json_tool_call", "input": answer},
+            ],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 5},
+        },
+        raw_response=httpx.Response(200, headers={}),
+        model_response=ModelResponse(),
+        json_mode=True,
+    )
+
+    output: Final = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(
+        request_input="Which city?", responses_api_request={}, chat_completion_response=response
+    ).output
+
+    assert response.choices[0].message.thinking_blocks == [
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-one"}
+    ]
+    assert [item.type for item in output] == ["reasoning", "message"]
+    assert json.loads(output[1].content[0].text) == answer

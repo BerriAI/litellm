@@ -83,6 +83,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     EMPTY_TEXT_PLACEHOLDER,
     continues_empty_user_turns,
     is_empty_user_message,
+    text_split_at_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import (
     is_anthropic_tool_search_use,
@@ -257,6 +258,31 @@ RESPONSES_TOOL_TYPES_WITHOUT_CHAT_FORM: Final = frozenset({"computer_use", "imag
 _INCOMPLETE_REASON_BY_FINISH_REASON: Final[Mapping[str, Literal["max_output_tokens", "content_filter"]]] = (
     MappingProxyType({"length": "max_output_tokens", "content_filter": "content_filter", "refusal": "content_filter"})
 )
+
+
+def annotations_within_text(
+    annotations: Sequence[GenericResponseOutputItemContentAnnotation], start: int, end: int | None
+) -> Sequence[GenericResponseOutputItemContentAnnotation]:
+    """
+    The annotations of a turn's whole text that start inside ``[start, end)``,
+    counted from ``start`` and cut off at ``end``. ``end`` is ``None`` for the
+    last text, which also keeps the annotations that have no position.
+    """
+    return [
+        annotation.model_copy(
+            update={
+                "start_index": annotation.start_index - start,
+                "end_index": None
+                if annotation.end_index is None
+                else (annotation.end_index if end is None else min(annotation.end_index, end)) - start,
+            }
+        )
+        if annotation.start_index is not None
+        else annotation
+        for annotation in annotations
+        if (end is None if annotation.start_index is None else start <= annotation.start_index)
+        and (end is None or annotation.start_index is None or annotation.start_index < end)
+    ]
 
 
 class _EchoedResponsesRequestParams(TypedDict, total=False):
@@ -1310,6 +1336,19 @@ def target_fills_empty_user_turns(model: str, custom_llm_provider: str | None, b
     return chat_config_builds_anthropic_request(chat_config) and is_explicitly_disabled_factory(
         model, custom_llm_provider, "supports_assistant_prefill"
     )
+
+
+def routes_to_snowflake(model: str, custom_llm_provider: str | None) -> bool:
+    from litellm.exceptions import BadRequestError
+    from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
+
+    try:
+        return (
+            resolve_model_and_provider_for_metadata(model=model, custom_llm_provider=custom_llm_provider)[1]
+            == "snowflake"
+        )
+    except BadRequestError:
+        return False
 
 
 def target_refuses_blank_text(model: str, custom_llm_provider: str | None) -> bool:
@@ -2540,12 +2579,17 @@ class LiteLLMCompletionResponsesConfig:
                     tuple[ChatCompletionThinkingBlock | ChatCompletionRedactedThinkingBlock, ...] | None,
                 ]
             ],
+            continues_into_client_tool_calls: bool,
         ) -> None:
             pending_texts: Final = tuple(text for text, _ in pending_items if text)
             pending_blocks: Final = tuple(chain.from_iterable(blocks or () for _, blocks in pending_items))
             own_blocks: Final = _thinking_blocks(msg) or ()
             blocks: Final = pending_blocks + own_blocks
-            keeps_every_block: Final = _calls_only_client_tools(msg) or len(blocks) <= _server_tool_steps(msg) + 1
+            keeps_every_block: Final = (
+                _calls_only_client_tools(msg)
+                or continues_into_client_tool_calls
+                or len(blocks) <= _server_tool_steps(msg) + 1
+            )
             if pending_texts:
                 existing_text: Final = _reasoning_text(msg)
                 combined: Final = "\n".join(pending_texts + ((existing_text,) if existing_text else ()))
@@ -2587,7 +2631,49 @@ class LiteLLMCompletionResponsesConfig:
             ]
         ] = []
 
-        for msg in messages:
+        def _run_ends_in_client_tool_calls(run_from_next_message_does: bool, index: int) -> bool:
+            if index + 1 < len(messages) and _role(messages[index + 1]) == "assistant":
+                return run_from_next_message_does
+            return _calls_only_client_tools(messages[index])
+
+        runs_end_in_client_tool_calls: Final[tuple[bool, ...]] = tuple(
+            accumulate(reversed(range(len(messages))), _run_ends_in_client_tool_calls, initial=False)
+        )[:0:-1]
+
+        def _continues_into_client_tool_calls(index: int) -> bool:
+            """
+            Claude can write thinking after text in one turn, which reaches here as
+            a text message, then reasoning, then the message with the tool calls.
+            Every thinking block of such a turn is replayed, as the tool calls need.
+            """
+            return (
+                _thinking_follows_in_turn(index)
+                and not _tool_calls(messages[index])
+                and runs_end_in_client_tool_calls[index]
+            )
+
+        def _thinking_follows_in_turn(index: int) -> bool:
+            following: Final = messages[index + 1] if index + 1 < len(messages) else None
+            return _role(following) == "assistant" and _thinking_blocks(following) is not None
+
+        def _is_blank_text_between_thinking(index: int, msg: object) -> bool:
+            content: Final = _content(msg)
+            texts: Final = (
+                (content,)
+                if isinstance(content, str)
+                else tuple(
+                    message_field(part, "text") if message_field(part, "type") == "text" else None
+                    for part in parts_of(content)
+                )
+            )
+            return (
+                _thinking_follows_in_turn(index)
+                and _thinking_blocks(msg) is not None
+                and not _tool_calls(msg)
+                and all(isinstance(text, str) and not text.strip() for text in texts)
+            )
+
+        for index, msg in enumerate(messages):
             if (
                 _role(msg) == "assistant"
                 and _content(msg) is None
@@ -2598,8 +2684,15 @@ class LiteLLMCompletionResponsesConfig:
                 continue
 
             if _role(msg) == "assistant":
-                _apply_pending(msg, pending)
+                _apply_pending(msg, pending, _continues_into_client_tool_calls(index))
                 pending = []
+                if _is_blank_text_between_thinking(index, msg):
+                    merged.append(
+                        LiteLLMCompletionResponsesConfig._reasoning_only_assistant_message(
+                            _reasoning_text(msg), _thinking_blocks(msg) or ()
+                        )
+                    )
+                    continue
             elif pending:
                 # Not followed by an assistant message — keep the reasoning
                 # standalone instead of dropping it.
@@ -4337,16 +4430,22 @@ class LiteLLMCompletionResponsesConfig:
         ] = []
 
         responses_output.extend(LiteLLMCompletionResponsesConfig._extract_compaction_output_items(choices))
-        responses_output.extend(
-            LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
+        reasoning_items: Final = LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(
+            chat_completion_response, choices
         )
+        message_items: Final = LiteLLMCompletionResponsesConfig._extract_message_output_items(
+            chat_completion_response, choices
+        )
+        written_order: Final = LiteLLMCompletionResponsesConfig._reasoning_and_text_in_written_order(
+            choices, reasoning_items, message_items
+        )
+        leading_reasoning: Final = sum(1 for item in (written_order or ())[:1] if item.type == "reasoning")
+        responses_output.extend(reasoning_items if written_order is None else written_order[:leading_reasoning])
         responses_output.extend(
             with_requested_web_search_action(call, request_input, earlier_searches)
             for call in LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
         )
-        responses_output.extend(
-            LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
-        )
+        responses_output.extend(message_items if written_order is None else written_order[leading_reasoning:])
         responses_output.extend(
             LiteLLMCompletionResponsesConfig.transform_chat_completion_tools_to_responses_tools(
                 chat_completion_response=chat_completion_response,
@@ -4488,6 +4587,105 @@ class LiteLLMCompletionResponsesConfig:
                         )
                     ]
         return []
+
+    @staticmethod
+    def _reasoning_and_text_in_written_order(
+        choices: Sequence[Choices],
+        reasoning_items: Sequence[GenericResponseOutputItem],
+        message_items: Sequence[GenericResponseOutputItem | OutputImageGenerationCall],
+    ) -> tuple[GenericResponseOutputItem, ...] | None:
+        """
+        A model can write thinking, text, thinking, text in one turn, and each
+        thinking block is signed over what came before it. Such a turn becomes
+        one reasoning item per run of thinking blocks and one message item per
+        text, in the order written, so a client that sends the output back
+        returns every block to its place. A block written after text keeps
+        ``text_offset`` as 0, since its text sits in the message items before it,
+        which tells the request builders it does not open the turn. ``None`` when
+        no thinking follows text.
+        """
+        match reasoning_items, message_items:
+            case [reasoning], [
+                GenericResponseOutputItem(content=[OutputText() as output_text, *other_parts]) as message
+            ]:
+                pass
+            case _:
+                return None
+        chat_message: Final = choices[0].message
+        written: Final = text_split_at_thinking_blocks(
+            chat_message.content, getattr(chat_message, "thinking_blocks", None)
+        )
+        if written is None:
+            return None
+        texts: Final = tuple(text for text, _ in written if text)
+        text_counts: Final = tuple(accumulate(1 if text else 0 for text, _ in written))
+        blocks_by_text_count: Final = MappingProxyType(
+            {
+                texts_before: tuple(block for _, (_, block) in run if block is not None)
+                for texts_before, run in groupby(zip(text_counts, written), key=lambda counted: counted[0])
+            }
+        )
+        runs: Final = tuple(
+            tuple(
+                {
+                    **{key: value for key, value in block.items() if key != "text_offset"},
+                    **({"text_offset": 0} if texts_before else {}),
+                }
+                for block in blocks_by_text_count.get(texts_before, ())
+            )
+            for texts_before in range(len(texts) + 1)
+        )
+        first_run: Final = next(index for index, run in enumerate(runs) if run)
+        parts_after_last_thinking: Final = bool(other_parts) and not written[-1][0]
+        late_results: Final = decode_late_hosted_tool_results(getattr(reasoning, "encrypted_content", None))
+        reasoning_by_run: Final = tuple(
+            reasoning.model_copy(
+                update={
+                    "id": reasoning.id if index == first_run else mint_reasoning_item_id(),
+                    "content": [
+                        OutputText(type="output_text", text=text, annotations=[])
+                        for text in ("".join(str(block.get("thinking") or "") for block in run),)
+                        if text
+                    ],
+                    "encrypted_content": encode_thinking_blocks(run, late_results if index == first_run else ()),
+                }
+            )
+            for index, run in enumerate(runs)
+        )
+        text_ends: Final = tuple(accumulate(map(len, texts)))
+        messages: Final = tuple(
+            message.model_copy(
+                update={
+                    "id": message.id if index == 0 else f"msg_{uuid.uuid4()}",
+                    "content": [
+                        OutputText(
+                            type="output_text",
+                            text=text,
+                            annotations=[
+                                *annotations_within_text(
+                                    output_text.annotations or (),
+                                    text_ends[index - 1] if index else 0,
+                                    text_ends[index] if index < len(texts) - 1 else None,
+                                )
+                            ],
+                        ),
+                        *(other_parts if index == len(texts) - 1 and not parts_after_last_thinking else ()),
+                    ],
+                }
+            )
+            for index, text in enumerate(texts)
+        )
+        return (
+            *chain.from_iterable(
+                (*messages[max(index - 1, 0) : index], *((reasoning_by_run[index],) if run else ()))
+                for index, run in enumerate(runs)
+            ),
+            *(
+                (message.model_copy(update={"id": f"msg_{uuid.uuid4()}", "content": [*other_parts]}),)
+                if parts_after_last_thinking
+                else ()
+            ),
+        )
 
     @staticmethod
     def _extract_image_generation_output_items(

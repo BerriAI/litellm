@@ -4,7 +4,7 @@ import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from itertools import chain
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1030,7 +1030,7 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
     assert message["content"] == "Paris"
     assert message["thinking_blocks"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a", "index": 0},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b", "index": 1, "text_offset": len("Paris")},
     ]
 
     next_turn: Final = {
@@ -1050,8 +1050,8 @@ def test_streamed_thinking_blocks_accumulate_in_the_openai_sdk_and_replay_withou
 
     assert replayed[1]["content"] == [
         {"type": "thinking", "thinking": "Step 1. Step 2.", "signature": "sig-a"},
-        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
         {"type": "text", "text": "Paris"},
+        {"type": "thinking", "thinking": "Step 3.", "signature": "sig-b"},
     ]
 
 
@@ -5085,3 +5085,236 @@ async def test_anthropic_chat_retries_once_with_renamed_tool_call_ids_when_the_u
 
     assert [_sent_tool_use_ids(call.request)[0] for call in route.calls] == sent_ids
     assert [_sent_tool_use_ids(call.request)[1] for call in route.calls] == sent_ids
+
+
+_WRITTEN_WITH_THINKING_AFTER_TEXT: Final = (
+    {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+    {"type": "text", "text": "I will check Linz first. "},
+    {"type": "thinking", "thinking": "Linz or Graz? Linz.", "signature": "sig-over-the-plan"},
+    {"type": "text", "text": "Checking Linz now."},
+    {"type": "tool_use", "id": "toolu_linz", "name": "get_inventory", "input": {"warehouse": "Linz"}},
+)
+
+
+def _anthropic_stream_events(written: tuple[dict[str, object], ...]) -> tuple[dict[str, object], ...]:
+    def block_events(index: int, block: dict[str, object]) -> tuple[dict[str, object], ...]:
+        match block:
+            case {"type": "thinking", "thinking": thinking, "signature": signature}:
+                start = {"type": "thinking", "thinking": "", "signature": ""}
+                deltas = (
+                    {"type": "thinking_delta", "thinking": thinking},
+                    {"type": "signature_delta", "signature": signature},
+                )
+            case {"type": "text", "text": text}:
+                start = {"type": "text", "text": ""}
+                deltas = ({"type": "text_delta", "text": text},)
+            case {"type": "tool_use", "input": tool_input}:
+                start = {**block, "input": {}}
+                deltas = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)},)
+            case _:
+                raise AssertionError(block)
+        return (
+            {"type": "content_block_start", "index": index, "content_block": start},
+            *({"type": "content_block_delta", "index": index, "delta": delta} for delta in deltas),
+            {"type": "content_block_stop", "index": index},
+        )
+
+    return (
+        *chain.from_iterable(block_events(index, block) for index, block in enumerate(written)),
+        {
+            "type": "message_delta",
+            "delta": {"stop_reason": "tool_use", "stop_sequence": None},
+            "usage": {"output_tokens": 30},
+        },
+        {"type": "message_stop"},
+    )
+
+
+def test_streamed_thinking_written_after_text_goes_back_where_claude_wrote_it():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    chunks: Final = [
+        iterator.chunk_parser(event) for event in _anthropic_stream_events(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+    ]
+    user_message: Final = {"role": "user", "content": "Check a warehouse"}
+
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[user_message]).choices[0].message
+    history: Final = json.loads(
+        json.dumps(
+            [user_message, assistant.model_dump(), {"role": "tool", "tool_call_id": "toolu_linz", "content": "42"}]
+        )
+    )
+    replayed: Final = anthropic_messages_pt(messages=history, model="claude-opus-5-6", llm_provider="anthropic")
+
+    assert assistant.thinking_blocks == [
+        {"type": "thinking", "thinking": "Which warehouse first?", "signature": "sig-over-nothing"},
+        {
+            "type": "thinking",
+            "thinking": "Linz or Graz? Linz.",
+            "signature": "sig-over-the-plan",
+            "text_offset": len("I will check Linz first. "),
+        },
+    ]
+    assert replayed[1]["content"] == list(_WRITTEN_WITH_THINKING_AFTER_TEXT)
+
+
+def test_streamed_thinking_written_before_all_text_carries_no_text_offset():
+    iterator: Final = ModelResponseIterator(streaming_response=MagicMock(), sync_stream=True, json_mode=False)
+    written: Final = (
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[0],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[2],
+        _WRITTEN_WITH_THINKING_AFTER_TEXT[3],
+    )
+    chunks: Final = [iterator.chunk_parser(event) for event in _anthropic_stream_events(written)]
+
+    streamed_blocks: Final = [
+        block for chunk in chunks for block in (chunk.choices[0].delta.get("thinking_blocks") or [])
+    ]
+    assistant: Final = litellm.stream_chunk_builder(chunks=chunks, messages=[]).choices[0].message
+
+    assert [block for block in streamed_blocks if "text_offset" in block] == []
+    assert assistant.thinking_blocks == [written[0], written[1]]
+
+
+def _json_mode_chunks(tool: Mapping[str, object], partial_json: str) -> list[ModelResponseStream]:
+    iterator: Final = ModelResponseIterator(
+        streaming_response=None,
+        sync_stream=True,
+        json_mode=True,
+        response_format_schema=response_format_schema({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+    events: Final = (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-one"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Here you go."}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "thinking_delta", "thinking": "Paris."}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "signature_delta", "signature": "sig-two"}},
+        {"type": "content_block_stop", "index": 2},
+        {"type": "content_block_start", "index": 3, "content_block": {"type": "tool_use", "id": "toolu_1", **tool}},
+        {
+            "type": "content_block_delta",
+            "index": 3,
+            "delta": {"type": "input_json_delta", "partial_json": partial_json},
+        },
+        {"type": "content_block_stop", "index": 3},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}, "usage": {"output_tokens": 5}},
+    )
+    return [iterator.chunk_parser(event) for event in events]
+
+
+def _replayed_assistant_content(chunks: Sequence[ModelResponseStream]) -> object:
+    message: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[]).choices[0].message
+    turn: Final = json.loads(message.model_dump_json(exclude_none=True))
+    return anthropic_messages_pt([{"role": "user", "content": "q"}, turn], "claude-opus-5-6", "anthropic")[1]["content"]
+
+
+def test_streamed_json_answer_that_replaces_held_prose_is_replayed_in_one_piece() -> None:
+    chunks: Final = _json_mode_chunks({"name": "json_tool_call", "input": {}}, '{"city": "Paris"}')
+
+    replayed: Final = _replayed_assistant_content(chunks)
+
+    assert [part["type"] for part in replayed] == ["thinking", "thinking", "text"]
+    assert json.loads(replayed[2]["text"]) == {"city": "Paris"}
+
+
+def _replayed_without_provider_specific_fields(chunks: Sequence[ModelResponseStream]) -> object:
+    """What a client sends back when it keeps only content, tool_calls and thinking_blocks."""
+    message: Final = litellm.stream_chunk_builder(chunks=list(chunks), messages=[]).choices[0].message
+    turn: Final = json.loads(message.model_dump_json(exclude_none=True, exclude={"provider_specific_fields"}))
+    return anthropic_messages_pt([{"role": "user", "content": "q"}, turn], "claude-opus-5-6", "anthropic")[1]["content"]
+
+
+def test_streamed_prose_released_before_a_caller_tool_keeps_its_place_without_provider_specific_fields() -> None:
+    chunks: Final = _json_mode_chunks({"name": "lookup", "input": {}}, '{"sku": 7}')
+
+    replayed: Final = _replayed_without_provider_specific_fields(chunks)
+
+    assert replayed[:3] == [
+        {"type": "thinking", "thinking": "", "signature": "sig-one"},
+        {"type": "text", "text": "Here you go."},
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-two"},
+    ]
+    assert [part["type"] for part in replayed[3:]] == ["tool_use"]
+    assert chunks[-1].choices[0].delta.thinking_blocks == [
+        {"type": "thinking", "thinking": "", "index": 1, "text_offset": 12}
+    ]
+
+
+def test_a_stream_cut_after_a_caller_tool_started_sends_the_place_of_the_thinking_once() -> None:
+    events: Final = (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Here you go."}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "signature_delta", "signature": "sig"}},
+        {"type": "content_block_stop", "index": 1},
+        {
+            "type": "content_block_start",
+            "index": 2,
+            "content_block": {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+        },
+    )
+    iterator: Final = ModelResponseIterator(
+        streaming_response=iter([f"data: {json.dumps(event)}" for event in events]),
+        sync_stream=True,
+        json_mode=True,
+        response_format_schema=response_format_schema({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+
+    chunks: Final = list(iterator)
+
+    fragments: Final = [getattr(chunk.choices[0].delta, "thinking_blocks", None) for chunk in chunks]
+    assert [fragment for fragment in fragments if fragment] == [
+        [{"type": "thinking", "thinking": "", "signature": "sig", "index": 0}],
+        [{"type": "thinking", "thinking": "", "index": 0, "text_offset": 12}],
+    ]
+    assert chunks[-1].choices[0].delta.provider_specific_fields == {"thinking_text_offsets": [12]}
+    assert "".join(chunk.choices[0].delta.content or "" for chunk in chunks) == "Here you go."
+
+
+def test_prose_released_by_a_cut_stream_keeps_the_place_of_the_thinking_after_it() -> None:
+    iterator: Final = ModelResponseIterator(
+        streaming_response=None,
+        sync_stream=True,
+        json_mode=True,
+        response_format_schema=response_format_schema({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+    events: Final = (
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "sig-one"}},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Here you go."}},
+        {"type": "content_block_stop", "index": 1},
+        {"type": "content_block_start", "index": 2, "content_block": {"type": "thinking", "thinking": ""}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "thinking_delta", "thinking": "Paris."}},
+        {"type": "content_block_delta", "index": 2, "delta": {"type": "signature_delta", "signature": "sig-two"}},
+        {"type": "content_block_stop", "index": 2},
+    )
+    chunks: Final = [*(iterator.chunk_parser(event) for event in events), iterator.cut_stream_chunk()]
+
+    assert chunks[-1].choices[0].delta.thinking_blocks == [
+        {"type": "thinking", "thinking": "", "index": 1, "text_offset": 12}
+    ]
+
+    assert _replayed_without_provider_specific_fields([chunk for chunk in chunks if chunk is not None]) == [
+        {"type": "thinking", "thinking": "", "signature": "sig-one"},
+        {"type": "text", "text": "Here you go."},
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-two"},
+    ]
+
+
+def test_streamed_prose_released_before_a_caller_tool_is_replayed_where_it_was_written() -> None:
+    chunks: Final = _json_mode_chunks({"name": "lookup", "input": {}}, '{"sku": 7}')
+
+    replayed: Final = _replayed_assistant_content(chunks)
+
+    assert replayed[:3] == [
+        {"type": "thinking", "thinking": "", "signature": "sig-one"},
+        {"type": "text", "text": "Here you go."},
+        {"type": "thinking", "thinking": "Paris.", "signature": "sig-two"},
+    ]
+    assert [part["type"] for part in replayed[3:]] == ["tool_use"]
