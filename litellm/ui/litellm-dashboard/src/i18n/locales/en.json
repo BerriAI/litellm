@@ -767,6 +767,7 @@
         "actions": "Actions"
       },
       "noneFound": "None found",
+      "model": "Model",
       "possible": "Possible",
       "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
@@ -22794,7 +22795,8 @@
         "unknown": "Not available",
         "licenseNeeded": "Adding a role needs an enterprise license.",
         "unsupportedId": "Roles cannot be managed for this user ID.",
-        "name": "Role Name"
+        "name": "Role Name",
+        "noneToGive": "No roles exist yet. Create one in the Roles tab under Internal Users."
       }
     },
     "editView": {
@@ -22846,11 +22848,9 @@
       "trusted": "Trusted",
       "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
       "loading": "Loading roles",
-      "builtIn": "Built in",
       "delete": "Delete",
       "columns": {
         "role": "Role",
-        "type": "Type",
         "permissions": "Permissions",
         "actions": "Actions"
       },
@@ -22879,10 +22879,11 @@
         "reload": "Reload Role",
         "cancel": "Cancel",
         "save": "Save",
-        "selected": "{{selected}} of {{total}}"
+        "selected": "{{selected}} of {{total}}",
+        "startFrom": "Start from",
+        "blank": "Blank"
       },
       "title": "Roles",
-      "custom": "Custom",
       "actions": "Open actions for {{name}}",
       "view": "View",
       "newer": "Added by a newer LiteLLM version",
@@ -22896,7 +22897,7 @@
       },
       "empty": {
         "title": "No roles yet",
-        "body": "Roles you can give to people appear here."
+        "body": "A role is a set of permissions that lets someone who is not a proxy admin do specific admin tasks."
       }
     }
   },

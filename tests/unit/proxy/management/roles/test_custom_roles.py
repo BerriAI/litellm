@@ -43,10 +43,10 @@ def _create(client: TestClient, name: str = "Tuner", *permissions: str) -> dict[
 def test_a_role_is_created_listed_changed_and_deleted(client: TestClient, store: FakeDatabase) -> None:
     role: Final = _create(client, "  Tuner  ", "guardrail.read", "guardrail.test")
     path: Final = f"{ROLES}/{role['role_id']}"
-    listed: Final = [each for each in client.get(ROLES).json()["roles"] if not each["built_in"]]
+    listed: Final = client.get(ROLES).json()["roles"]
     changed: Final = client.put(path, json={"name": "Reader", "permissions": ["guardrail.read"], "version": 1}).json()
 
-    assert (role["name"], role["version"], role["built_in"]) == ("Tuner", 1, False)
+    assert (role["name"], role["version"]) == ("Tuner", 1)
     assert listed == [role]
     assert (changed["name"], changed["permissions"], changed["version"]) == ("Reader", ["guardrail.read"], 2)
     assert (client.delete(path).status_code, store.roles) == (204, {})
@@ -61,14 +61,10 @@ def test_each_refusal(client: TestClient, store: FakeDatabase) -> None:
     store.assignments[("ada", str(role["role_id"]))] = "root"
 
     assert problem(client.post(ROLES, json=new)) == (409, "role-name-taken")
-    assert problem(client.post(ROLES, json={**new, "name": "mcp ADMIN"})) == (409, "role-name-taken")
     assert problem(client.post(ROLES, json={"name": "New", "permissions": ["x.y"]})) == (400, "unknown-permission")
     assert problem(client.put(path, json={**update, "name": "Other"})) == (409, "role-name-taken")
-    assert problem(client.put(path, json={**update, "name": "mcp ADMIN"})) == (409, "role-name-taken")
     assert problem(client.put(path, json={**update, "version": 9})) == (409, "role-changed")
     assert problem(client.put(f"{ROLES}/nothing", json=update)) == (404, "role-not-found")
-    assert problem(client.put(f"{ROLES}/mcp-admin", json=update)) == (400, "built-in-role")
-    assert problem(client.delete(f"{ROLES}/mcp-admin")) == (400, "built-in-role")
     assert problem(client.delete(path)) == (409, "role-in-use")
     assert problem(client.delete(f"{ROLES}/nothing")) == (404, "role-not-found")
     assert sorted(str(row["name"]) for row in store.roles.values()) == ["Other", "Tuner"]

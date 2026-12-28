@@ -656,3 +656,56 @@ def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
             if not (rule.route is catalog.Route.MESSAGES and rule.rollout is Rollout.RUST_REQUIRED)
         ),
     )
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("declared_window", [None, 512])
+async def test_tier_served_by_a_wildcard_deployment_uses_only_its_declared_limits_when_its_model_has_no_cost_map_row(
+    respx_mock: respx.MockRouter, declared_window: int | None,
+) -> None:
+    compactor: Final = respx_mock.post("https://compact.test/v1/messages").mock(return_value=native_reply())
+    answer: Final = respx_mock.route(method="POST", host="answer.test").mock(
+        side_effect=partial(answer_reply, expected_model="unmapped-q4")
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {tier: "openai/unmapped-q4" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                        **(
+                            {}
+                            if declared_window is None
+                            else {"context_compaction": {"model": "large", "max_tokens": 512}}
+                        ),
+                        "enable_context_window_escalation": False,
+                        "max_tokens_from_tier_model": False,
+                    },
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://answer.test/v1", "api_key": "answer-test"},
+                "model_info": {"max_input_tokens": declared_window, "max_output_tokens": 64},
+            },
+            {
+                "model_name": "large",
+                "litellm_params": {
+                    "model": "anthropic/summary-fixture", "api_base": "https://compact.test", "api_key": "compact-test",
+                },
+                "model_info": {"max_input_tokens": 32000, "max_output_tokens": 4096},
+            },
+        ],
+        num_retries=0,
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+
+    response: Final = await router.acompletion(model="auto", max_tokens=64, num_retries=0, **history("chat"))
+
+    assert response.choices[0].message.content == "MAPLE-47"
+    sent: Final = answer.calls[0].request.content.decode()
+    assert (compactor.call_count, answer.call_count, "Background detail" in sent) == (
+        (0, 1, True) if declared_window is None else (1, 1, False)
+    )

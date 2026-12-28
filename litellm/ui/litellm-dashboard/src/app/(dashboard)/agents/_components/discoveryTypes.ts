@@ -1,7 +1,11 @@
 // The fields the discovered view reads from the discovery API, until schema.d.ts carries them.
 
 export type Registration = {
-  readonly agents: readonly { readonly name: string; readonly version: string | null }[];
+  readonly agents: readonly {
+    readonly name: string;
+    readonly version: string | null;
+    readonly kind: "agent" | "model";
+  }[];
 } & (
   | { readonly status: "registered" | "not_registered"; readonly reason: null }
   | { readonly status: "unknown"; readonly reason: "lookup_unavailable" | "unresolved_registration" | "stale_source" }
