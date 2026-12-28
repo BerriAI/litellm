@@ -15,7 +15,8 @@ export const toolsFromRole = async ({ serverId, headers, includeDisabled }: Omit
       params: { path: { server_id: serverId }, query: { include_disabled_tools: includeDisabled } },
       headers,
     });
-    return { tools: data?.tools ?? [], error: null, message: null };
+    // Seeing a tool this way does not mean the person may call it.
+    return { tools: data?.tools ?? [], error: null, message: null, fromRole: true };
   } catch (error) {
     const status = error instanceof ApiError ? error.status : undefined;
     return { tools: [], error: "unexpected_error", message: error instanceof Error ? error.message : "", status };

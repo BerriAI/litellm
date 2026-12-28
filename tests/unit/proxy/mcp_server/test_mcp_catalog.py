@@ -116,7 +116,7 @@ def test_only_a_vendor_hosted_http_server_is_added_by_name(changes: dict[str, ob
         ({"client_id": "customer-app"}, None),
         (
             {
-                "additional_auth": (
+                "auth_profiles": (
                     {
                         "id": "build",
                         "auth_type": "oauth2",

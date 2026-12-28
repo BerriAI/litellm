@@ -75,9 +75,7 @@ class _OperationScope:
 
 def _auth_profile_secrets_digest(server: MCPServer) -> Mapping[str, str]:
     return (
-        {"additional_auth_secrets_digest": profile_secrets_digest(server.additional_auth)}
-        if server.additional_auth
-        else {}
+        {"auth_profiles_secrets_digest": profile_secrets_digest(server.auth_profiles)} if server.auth_profiles else {}
     )
 
 
