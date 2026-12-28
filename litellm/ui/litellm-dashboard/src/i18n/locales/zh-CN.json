@@ -10335,7 +10335,9 @@
         "memberBudget": "· {{spend}} / ${{budget}}（团队成员）",
         "ofBudget": "/ ${{budget}}",
         "meterValue": "{{spend}} / ${{budget}}",
-        "memberSpend": "团队成员费用 {{spend}}"
+        "memberSpend": "团队成员费用 {{spend}}",
+        "windowBudget": "· {{spend}} / ${{budget}}（每 {{duration}}）",
+        "windowLimit": "· ${{budget}}（每 {{duration}}）"
       },
       "userPopoverCell": {
         "userAlias": "用户别名",

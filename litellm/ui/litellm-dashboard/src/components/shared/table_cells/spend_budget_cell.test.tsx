@@ -53,6 +53,36 @@ describe("SpendBudgetCell", () => {
     expect(indicator(container)?.className).toContain("bg-destructive");
   });
 
+  it("meters the budget_limits window closest to its limit instead of showing Unlimited", () => {
+    render(
+      <SpendBudgetCell
+        spend={12}
+        maxBudget={null}
+        budgetWindows={[
+          { scope: "Key", name: "ci-key", maxBudget: 5, spend: 1, budgetDuration: "1d" },
+          { scope: "Key", name: "ci-key", maxBudget: 10, spend: 12, budgetDuration: "30d" },
+        ]}
+      />,
+    );
+    expect(screen.queryByText("· Unlimited")).not.toBeInTheDocument();
+    expect(screen.getByText("· $12.0000 of $10 per 30d")).toBeInTheDocument();
+    const meter = screen.getByRole("meter");
+    expect(meter).toHaveAttribute("aria-valuemax", "10");
+    expect(meter).toHaveAttribute("aria-valuetext", "$12.0000 of $10");
+  });
+
+  it("shows a budget_limits window limit without a meter when its spend is not reported", () => {
+    render(
+      <SpendBudgetCell
+        spend={0}
+        maxBudget={null}
+        budgetWindows={[{ scope: "Key", name: "ci-key", maxBudget: 10, spend: null, budgetDuration: "30d" }]}
+      />,
+    );
+    expect(screen.getByText("· $10 per 30d")).toBeInTheDocument();
+    expect(screen.queryByRole("meter")).not.toBeInTheDocument();
+  });
+
   it("never meters key spend against an inherited team/org budget", () => {
     const gates = [{ scope: "Team" as const, alias: "Team A", maxBudget: 200, budgetDuration: "30d" }];
     render(<SpendBudgetCell spend={10} maxBudget={null} inheritedGates={gates} />);

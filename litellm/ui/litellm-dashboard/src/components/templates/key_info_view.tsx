@@ -620,6 +620,11 @@ export default function KeyInfoView({
   );
   const budgetDisplay = (() => {
     if (hasOwnBudget) return `$${formatNumberWithCommas(currentKeyData.max_budget, 2)}`;
+    if (currentKeyData.budget_limits?.length) {
+      return currentKeyData.budget_limits
+        .map((window) => `$${formatNumberWithCommas(window.max_budget, 2)} / ${window.budget_duration}`)
+        .join(", ");
+    }
     if (memberGate)
       return t("keyDetail.keyInfoView.budget.teamMemberBudget", {
         budget: formatNumberWithCommas(memberGate.maxBudget, 2),

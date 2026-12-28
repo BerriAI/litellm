@@ -559,6 +559,24 @@ it("renders KeyInfoView when the URL has ?key= for a key on the current page, wi
   expect(screen.getByTestId("pagination-range")).toBeInTheDocument();
 });
 
+it("loads window spend from /key/info for a listed key limited by budget_limits, which /key/list leaves out", async () => {
+  const windows = [{ budget_duration: "30d", max_budget: 10, reset_at: "2026-12-01T00:00:00Z" }];
+  mockUseKeys.mockReturnValue(keysResult([{ ...mockKey, max_budget: null, budget_limits: windows }]));
+  mockUseKeyInfo.mockReturnValue(
+    keyInfoResult({
+      ...mockKey,
+      max_budget: null,
+      budget_limits: windows,
+      budget_limits_usage: { "30d": { current_spend: 4 } },
+    }),
+  );
+
+  renderWithProviders(<VirtualKeysTable />, { searchParams: { key: mockKey.token } });
+
+  expect(await screen.findByTestId("key-can-still-spend")).toHaveTextContent("$4.00 of $10.00 used");
+  expect(mockUseKeyInfo).toHaveBeenLastCalledWith(mockKey.token, { enabled: true });
+});
+
 it("repoints ?key= to the rotated hash once the regenerate dialog is dismissed", async () => {
   const user = userEvent.setup();
   vi.mocked(regenerateKeyCall).mockResolvedValue({
@@ -651,6 +669,29 @@ describe("Budget Reset column", () => {
     renderWithProviders(<VirtualKeysTable />);
 
     expect(await screen.findByText("Nov 1, 00:00:00 UTC")).toBeInTheDocument();
+  });
+
+  it("shows the window budget and its soonest reset for a key limited only by budget_limits", async () => {
+    mockUseKeys.mockReturnValue(
+      keysResult([
+        {
+          ...mockKey,
+          max_budget: null,
+          budget_reset_at: null,
+          budget_limits: [
+            { budget_duration: "30d", max_budget: 10, reset_at: "2026-12-01T00:00:00Z" },
+            { budget_duration: "1d", max_budget: 5, reset_at: "2026-11-02T00:00:00Z" },
+          ],
+          budget_limits_usage: { "30d": { current_spend: 4 }, "1d": { current_spend: 4 } },
+        },
+      ]),
+    );
+
+    renderWithProviders(<VirtualKeysTable />);
+
+    expect(await screen.findByText("· $4.0000 of $5 per 1d")).toBeInTheDocument();
+    expect(screen.queryByText("· Unlimited")).not.toBeInTheDocument();
+    expect(screen.getByText("Nov 2, 00:00:00 UTC")).toBeInTheDocument();
   });
 });
 

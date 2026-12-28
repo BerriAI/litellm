@@ -22,7 +22,7 @@ import type { KeyResponse } from "@/components/key_team_helpers/key_list";
 import { formatBudgetResetTime } from "@/utils/budgetUtils";
 
 import { AccessCard } from "./AccessCard";
-import { ownerText, resetSentence, SCOPE_KEYS } from "./budgetText";
+import { keyBudgetResetAt, ownerText, resetSentence, SCOPE_KEYS } from "./budgetText";
 import { usedUpBudget } from "./canStillSpend";
 import { formatMoney } from "./formatters";
 import { GuardrailsCard } from "./GuardrailsCard";
@@ -122,7 +122,7 @@ export function KeyOverview(props: KeyOverviewProps) {
         budgetDuration={keyData.budget_duration || null}
         budgetResetAt={keyData.budget_reset_at || null}
         createdAt={keyData.created_at || null}
-        hasOwnBudget={keyData.max_budget != null}
+        hasOwnBudget={keyData.max_budget != null || (keyData.budget_limits?.length ?? 0) > 0}
         budgets={budgets}
         keyThrottlesOnBudget={keyThrottlesOnBudget}
         alerts={budgetAlertRowsFromMetadata(metadata, KEY_MAX_BUDGET_ALERT_EMAILS_KEY)}
@@ -186,7 +186,7 @@ function UsedUpAlert({
 }) {
   const { t, i18n } = useTranslation();
   const scope = SCOPE_KEYS[budget.scope];
-  const reset = resetSentence(budget, formatBudgetResetTime(budgetResetAt, t, i18n.language));
+  const reset = resetSentence(budget, formatBudgetResetTime(keyBudgetResetAt(budget, budgetResetAt), t, i18n.language));
   const owner = ownerText(budget, true);
   return (
     <Alert variant="error">

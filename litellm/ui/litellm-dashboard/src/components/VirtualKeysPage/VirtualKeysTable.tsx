@@ -245,10 +245,18 @@ export function VirtualKeysTable({ headerActions }: VirtualKeysTableProps) {
     () => keyList.find((key) => key.token === selectedKeyId),
     [keyList, selectedKeyId],
   );
+  const listLacksWindowSpend =
+    (selectedKeyFromList?.budget_limits?.length ?? 0) > 0 && selectedKeyFromList?.budget_limits_usage == null;
   const { data: fetchedSelectedKey, isError: selectedKeyLoadFailed } = useKeyInfo(selectedKeyId, {
-    enabled: !selectedKeyFromList,
+    enabled: !selectedKeyFromList || listLacksWindowSpend,
   });
-  const selectedKey = selectedKeyFromList ?? fetchedSelectedKey;
+  const selectedKey = useMemo(
+    () =>
+      selectedKeyFromList && listLacksWindowSpend
+        ? { ...selectedKeyFromList, budget_limits_usage: fetchedSelectedKey?.budget_limits_usage }
+        : selectedKeyFromList ?? fetchedSelectedKey,
+    [selectedKeyFromList, listLacksWindowSpend, fetchedSelectedKey],
+  );
 
   const teamOptions = useMemo(
     () =>

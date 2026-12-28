@@ -10646,7 +10646,9 @@
         "memberBudget": "· {{spend}} of ${{budget}} (team member)",
         "ofBudget": "of ${{budget}}",
         "meterValue": "{{spend}} of ${{budget}}",
-        "memberSpend": "team member spend {{spend}}"
+        "memberSpend": "team member spend {{spend}}",
+        "windowBudget": "· {{spend}} of ${{budget}} per {{duration}}",
+        "windowLimit": "· ${{budget}} per {{duration}}"
       },
       "userPopoverCell": {
         "userAlias": "User Alias",
