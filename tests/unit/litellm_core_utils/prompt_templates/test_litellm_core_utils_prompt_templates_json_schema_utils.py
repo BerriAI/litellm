@@ -1023,3 +1023,53 @@ class TestWithSanitizedSchemaAt:
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import with_sanitized_schema_at
 
         assert with_sanitized_schema_at(container, ("json_schema", "schema"), self._drop) is container
+
+
+_CAPPED_KEYWORDS: Final = frozenset({"maxItems", "maxLength"})
+
+
+def _bounded_schema(bound: int) -> dict[str, object]:
+    text: Final = {"type": "string", "minLength": 1, "maxLength": bound}
+    return {
+        "type": "object",
+        "properties": {
+            "text": text,
+            "tags": {"type": "array", "items": text, "maxItems": bound},
+            "note": {"anyOf": [text, {"type": "null"}]},
+            "maxLength": {"type": "integer", "default": {"maxLength": 20_000}, "examples": [{"maxItems": 20_000}]},
+            "short": {"type": "string", "maxLength": 200},
+        },
+        "additionalProperties": text,
+        "$defs": {"maxItems": text},
+        "components": {"schemas": {"Shared": text}},
+    }
+
+
+class TestCapSchemaKeywords:
+    @pytest.mark.parametrize("bound", [10_001, 20_000, 20_000.0])
+    def test_lowers_the_keywords_in_every_schema_position_and_keeps_names_and_data(self, bound):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        schema: Final = _bounded_schema(bound)
+
+        assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) == _bounded_schema(10_000)
+        assert schema == _bounded_schema(bound)
+
+    def test_returns_the_same_object_when_nothing_is_above_the_maximum(self):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        schema: Final = _bounded_schema(10_000)
+
+        assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) is schema
+
+    def test_keeps_a_not_as_sent_when_its_schema_object_is_also_used_elsewhere(self):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        shared: Final = {"type": "string", "maxLength": 20_000}
+        schema: Final = {"type": "object", "properties": {"text": shared, "other": {"not": shared}}}
+
+        assert cap_schema_keywords(schema, _CAPPED_KEYWORDS, 10_000) == {
+            "type": "object",
+            "properties": {"text": {"type": "string", "maxLength": 10_000}, "other": {"not": shared}},
+        }
+        assert shared == {"type": "string", "maxLength": 20_000}

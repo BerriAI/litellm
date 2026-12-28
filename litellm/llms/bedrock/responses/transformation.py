@@ -41,6 +41,7 @@ from types import MappingProxyType
 from typing import Final
 
 import httpx
+from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
@@ -64,6 +65,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_reasoning_effort_disabled,
     bedrock_supports_openai_responses,
     strip_bedrock_runtime_route_suffix,
+    with_schema_size_limits_bedrock_accepts,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.responses.additional_tools import additional_tools_in_input
@@ -72,6 +74,8 @@ from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import LlmProviders
+
+_REQUEST_BODY: Final = TypeAdapter(dict[str, object])
 
 BEDROCK_RUNTIME_OPENAI_RESPONSES_PATH: Final = "/openai/v1/responses"
 BEDROCK_RUNTIME_OPENAI_BASE_SUFFIXES: Final = (
@@ -528,12 +532,26 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
                 "Bedrock Runtime Responses API: rewrote Codex input item type(s) %s that the endpoint rejects.",
                 rewritten_types,
             )
-        return super().transform_responses_api_request(
-            model=_without_chat_completions_route(model),
-            input=normalized_input,
-            response_api_optional_request_params=_without_web_search_the_region_rejects(
-                response_api_optional_request_params, source_region, droppable_web_search, normalized_input
-            ),
-            litellm_params=litellm_params,
-            headers=headers,
+        request: Final = _REQUEST_BODY.validate_python(
+            super().transform_responses_api_request(
+                model=_without_chat_completions_route(model),
+                input=normalized_input,
+                response_api_optional_request_params=_without_web_search_the_region_rejects(
+                    response_api_optional_request_params, source_region, droppable_web_search, normalized_input
+                ),
+                litellm_params=litellm_params,
+                headers=headers,
+            )
+        )
+        return dict(with_schema_size_limits_bedrock_accepts(request, model))
+
+    def transform_extra_body(
+        self,
+        extra_body: Mapping[str, object],
+        request: Mapping[str, object],
+        model: str,
+        litellm_params: GenericLiteLLMParams,
+    ) -> Mapping[str, object]:
+        return with_schema_size_limits_bedrock_accepts(
+            super().transform_extra_body(extra_body, request, model, litellm_params), model
         )

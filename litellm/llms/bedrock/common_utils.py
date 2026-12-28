@@ -57,9 +57,12 @@ from litellm.litellm_core_utils.get_model_cost_map import GetModelCostMap
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
+    cap_schema_keywords,
     schema_property_count,
+    with_sanitized_schema_at,
 )
 from litellm.litellm_core_utils.reasoning_effort_strength import REASONING_EFFORT_STRENGTH_ORDER
+from litellm.litellm_core_utils.untyped import is_list
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.anthropic.common_utils import AnthropicModelInfo
 from litellm.llms.base_llm.anthropic_messages.transformation import (
@@ -68,6 +71,7 @@ from litellm.llms.base_llm.anthropic_messages.transformation import (
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.bedrock.request_metadata import bedrock_request_metadata_is_owned
+from litellm.responses.additional_tools import ADDITIONAL_TOOLS_INPUT_ITEM_TYPE
 from litellm.secret_managers.main import get_secret, get_secret_str
 from litellm.types.llms.anthropic import ANTHROPIC_BETA_HEADER_VALUES
 from litellm.types.llms.bedrock import AWS_AUTH_PARAM_KEYS, AwsAuthParams
@@ -647,6 +651,85 @@ def _response_format_json_schema(response_format: object) -> Mapping[str, object
 
 
 BEDROCK_NATIVE_OUTPUT_MAX_PROPERTIES: Final = 64
+
+BEDROCK_SCHEMA_MAX_SIZE_LIMIT: Final = 10_000
+_CONVERSE_FAMILIES_TAKING_ANY_MAX_ITEMS: Final = ("anthropic.", "amazon.nova", "meta.llama")
+
+_with_size_limits_strict_output_accepts: Final = functools.partial(
+    cap_schema_keywords, keywords=frozenset({"maxItems", "maxLength"}), maximum=BEDROCK_SCHEMA_MAX_SIZE_LIMIT
+)
+_with_size_limits_tool_accepts: Final = functools.partial(
+    cap_schema_keywords, keywords=frozenset({"maxItems"}), maximum=BEDROCK_SCHEMA_MAX_SIZE_LIMIT
+)
+
+
+def _output_format_bedrock_accepts(output_format: Mapping[str, object]) -> Mapping[str, object]:
+    if output_format.get("strict") is not True:
+        return output_format
+    return with_sanitized_schema_at(output_format, ("schema",), _with_size_limits_strict_output_accepts)
+
+
+def _with_rewritten_entries(
+    container: Mapping[str, object], key: str, rewrite: Callable[[Mapping[str, object]], Mapping[str, object]]
+) -> Mapping[str, object]:
+    entries: Final = container.get(key)
+    if not is_list(entries):
+        return container
+    rewritten: Final = [rewrite(entry) if _is_str_keyed_dict(entry) else entry for entry in entries]
+    if all(new is old for new, old in zip(rewritten, entries, strict=True)):
+        return container
+    return {**container, key: rewritten}
+
+
+def _tool_bedrock_accepts(tool: Mapping[str, object]) -> Mapping[str, object]:
+    chat: Final = with_sanitized_schema_at(tool, ("function", "parameters"), _with_size_limits_tool_accepts)
+    responses: Final = with_sanitized_schema_at(chat, ("parameters",), _with_size_limits_tool_accepts)
+    return _with_rewritten_entries(responses, "tools", _tool_bedrock_accepts)
+
+
+def _input_item_bedrock_accepts(item: Mapping[str, object]) -> Mapping[str, object]:
+    if item.get("type") != ADDITIONAL_TOOLS_INPUT_ITEM_TYPE:
+        return item
+    return _with_rewritten_entries(item, "tools", _tool_bedrock_accepts)
+
+
+def _warn_schema_size_limit_lowered(model: str | None) -> None:
+    verbose_logger.warning(
+        "Bedrock refuses some schema size limits above %s, so maxLength or maxItems was lowered to it for model=%s",
+        BEDROCK_SCHEMA_MAX_SIZE_LIMIT,
+        model,
+    )
+
+
+def with_schema_size_limits_bedrock_accepts(params: Mapping[str, object], model: str) -> Mapping[str, object]:
+    """Lower the ``maxLength`` and ``maxItems`` above 10000 that Bedrock's OpenAI-compatible endpoints answer 400 to.
+
+    Checked live on 2026-12-28 on bedrock-mantle and bedrock-runtime: a strict ``response_format`` or ``text.format``
+    schema may hold neither, a tool schema may not hold ``maxItems``, strict or not, and a non-strict output schema may
+    hold both. ``minLength`` and ``minItems`` are left for Bedrock to refuse, since lowering those would allow answers
+    the caller ruled out.
+    """
+    chat: Final = with_sanitized_schema_at(params, ("response_format", "json_schema"), _output_format_bedrock_accepts)
+    outputs: Final = with_sanitized_schema_at(chat, ("text", "format"), _output_format_bedrock_accepts)
+    tools: Final = _with_rewritten_entries(outputs, "tools", _tool_bedrock_accepts)
+    accepted: Final = _with_rewritten_entries(tools, "input", _input_item_bedrock_accepts)
+    if accepted is not params:
+        _warn_schema_size_limit_lowered(model)
+    return accepted
+
+
+def converse_tool_schema_bedrock_accepts(schema: Mapping[str, object], model: str | None) -> Mapping[str, object]:
+    """Lower the ``maxItems`` above 10000 that Converse answers 400 to in a tool schema.
+
+    Checked live on 2026-12-28: GPT, gpt-oss, Grok, Qwen, DeepSeek, GLM, MiniMax, Gemma, Nemotron, and Ergo refuse it,
+    while the families excluded here take it.
+    """
+    if model is not None and get_bedrock_base_model(model).startswith(_CONVERSE_FAMILIES_TAKING_ANY_MAX_ITEMS):
+        return schema
+    accepted: Final = _with_size_limits_tool_accepts(schema)
+    if accepted is not schema:
+        _warn_schema_size_limit_lowered(model)
+    return accepted
 
 
 def _bedrock_batch_native_output_enabled(model: str, model_info: Mapping[str, object] | None) -> bool:

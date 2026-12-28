@@ -390,6 +390,18 @@ def drop_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str])
     return _schema_without_keywords(schema, keywords, drop_referencing_nots=True)
 
 
+def cap_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str], maximum: int) -> Mapping[str, object]:
+    """Lower each of ``keywords`` above ``maximum`` to ``maximum`` in every schema position.
+
+    The walk is the one :func:`drop_schema_keywords` does, so names and data that only look like a keyword stay. A
+    ``not`` subschema is kept as sent, since a lower bound under it would allow values the caller ruled out. The input
+    is never mutated, and the same object comes back when nothing was above ``maximum``.
+    """
+    rewrite: Final = partial(_node_with_capped_keywords, keywords=keywords, maximum=maximum)
+    rebuild: Final = partial(_schema_rebuilt, rewrite=rewrite, subschemas=_subschemas_outside_not)
+    return _with_component_schemas_rebuilt(rebuild(schema), rebuild)
+
+
 def _schema_without_keywords(
     schema: Mapping[str, object], keywords: frozenset[str], drop_referencing_nots: bool
 ) -> Mapping[str, object]:
@@ -626,6 +638,23 @@ def _node_without_keywords(
         if key not in dropped
     }
     return node if len(kept) == len(node) and all(kept[key] is node[key] for key in kept) else kept
+
+
+def _node_with_capped_keywords(
+    node: Mapping[str, object],
+    rebuilt: Mapping[int, Mapping[str, object]],
+    keywords: frozenset[str],
+    maximum: int,
+) -> Mapping[str, object]:
+    capped: Final = {
+        key: value
+        if key == "not"
+        else maximum
+        if key in keywords and isinstance(value, (int, float)) and value > maximum
+        else _keyword_value_rebuilt(key, value, rebuilt, _rejects_no_regex)
+        for key, value in node.items()
+    }
+    return node if all(capped[key] is node[key] for key in capped) else capped
 
 
 def _not_holds_reference(node: Mapping[str, object]) -> bool:

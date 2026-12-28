@@ -28,7 +28,7 @@ from litellm.llms.bedrock.common_utils import (
     bedrock_runtime_chat_completions_is_default,
     get_bedrock_chat_config,
 )
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 APPLICATION_INFERENCE_PROFILE_ARN = "arn:aws:bedrock:us-west-2:123412341234:application-inference-profile/a1b2c3"
 
@@ -2460,3 +2460,61 @@ def test_native_chat_completions_refuses_ultrafast_for_models_not_priced_for_it(
             )
         assert error.value.status_code == 400
         assert "ultrafast" not in error.value.message.split("one of")[1]
+
+
+def _sized_schema(max_length: int, max_items: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "maxLength": max_length},
+            "tags": {"type": "array", "items": {"type": "string", "maxLength": max_length}, "maxItems": max_items},
+        },
+        "required": ["text", "tags"],
+        "additionalProperties": False,
+    }
+
+
+def _json_schema_response_format(bound: int, strict: Mapping[str, bool]) -> dict[str, object]:
+    return {"type": "json_schema", "json_schema": {"name": "reply", "schema": _sized_schema(bound, bound), **strict}}
+
+
+_STRICT_SETTINGS_AND_SENT_BOUNDS: Final = (({"strict": True}, 10_000), ({"strict": False}, 20_000), ({}, 20_000))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("strict", "sent_bound"), _STRICT_SETTINGS_AND_SENT_BOUNDS)
+@pytest.mark.parametrize("through_extra_body", [False, True])
+@pytest.mark.parametrize("is_async", [False, True])
+async def test_native_chat_lowers_only_the_schema_size_limits_bedrock_refuses(
+    local_cost_map: object,
+    fake_aws_env: object,
+    is_async: bool,
+    through_extra_body: bool,
+    strict: dict[str, bool],
+    sent_bound: int,
+) -> None:
+    requests: Final[list[httpx.Request]] = []
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json=_chat_completion_json("ok", "us.xai.grok-4.7"))
+
+    transport: Final = httpx.MockTransport(reply)
+    output: Final = {"response_format": _json_schema_response_format(20_000, strict)}
+    tool: Final = {"name": "save", "parameters": _sized_schema(20_000, 20_000), **strict}
+    call: Final = {
+        "model": "bedrock/us.xai.grok-4.7",
+        "messages": [{"role": "user", "content": "hello"}],
+        "tools": [{"type": "function", "function": tool}],
+        **({"extra_body": output} if through_extra_body else output),
+    }
+    if is_async:
+        await litellm.acompletion(client=AsyncHTTPHandler(client=httpx.AsyncClient(transport=transport)), **call)
+    else:
+        litellm.completion(client=HTTPHandler(client=httpx.Client(transport=transport)), **call)
+
+    (request,) = requests
+    assert request.url.path == "/openai/v1/chat/completions"
+    sent: Final = json.loads(request.content)
+    assert sent["response_format"] == _json_schema_response_format(sent_bound, strict)
+    assert sent["tools"][0]["function"]["parameters"] == _sized_schema(20_000, 10_000)

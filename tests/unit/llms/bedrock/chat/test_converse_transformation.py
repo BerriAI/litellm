@@ -16390,3 +16390,38 @@ def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model:
     assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
     assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
     assert BedrockModelInfo.get_bedrock_route(model) == "converse"
+
+
+@pytest.mark.parametrize(
+    ("model", "sent_max_items"),
+    [
+        ("us.openai.gpt-6.2-sol", 10_000),
+        ("openai.gpt-oss-120b-1:0", 10_000),
+        ("qwen.qwen3-coder-next", 10_000),
+        ("us.anthropic.claude-sonnet-5-5", 20_000),
+        ("us.amazon.nova-lite-v1:0", 20_000),
+        ("us.meta.llama3-3-70b-instruct-v1:0", 20_000),
+    ],
+)
+def test_converse_lowers_a_tool_max_items_only_for_the_families_that_refuse_it(model: str, sent_max_items: int) -> None:
+    def schema(max_items: int) -> dict[str, object]:
+        return {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "maxLength": 20_000},
+                "tags": {"type": "array", "items": {"type": "string"}, "maxItems": max_items},
+            },
+            "required": ["text", "tags"],
+        }
+
+    tools: Final = [{"type": "function", "function": {"name": "reply", "parameters": schema(20_000)}}]
+    request: Final = AmazonConverseConfig()._transform_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"tools": tools},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"] == schema(sent_max_items)
+    assert tools[0]["function"]["parameters"] == schema(20_000)

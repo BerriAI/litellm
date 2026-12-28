@@ -8,11 +8,14 @@ gate, the URL construction for both paths, and the shared Bearer auth.
 """
 
 import copy
+import json
 import logging
+from collections.abc import Mapping
 from typing import Final
 
 import httpx
 import pytest
+import respx
 from botocore.auth import SigV4Auth
 from botocore.awsrequest import AWSRequest
 from botocore.credentials import Credentials
@@ -2225,3 +2228,47 @@ class TestStoredResponseLifecycle:
         )
         assert request.headers["authorization"] == " ".join(("Bearer", api_key))
         assert "x-amz-date" not in request.headers
+
+
+def _sized_schema(max_length: int, max_items: int) -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "maxLength": max_length},
+            "tags": {"type": "array", "items": {"type": "string", "maxLength": max_length}, "maxItems": max_items},
+        },
+        "required": ["text", "tags"],
+        "additionalProperties": False,
+    }
+
+
+def _json_schema_text(bound: int, strict: Mapping[str, bool]) -> dict[str, object]:
+    return {"format": {"type": "json_schema", "name": "reply", "schema": _sized_schema(bound, bound), **strict}}
+
+
+_STRICT_SETTINGS_AND_SENT_BOUNDS: Final = (({"strict": True}, 10_000), ({"strict": False}, 20_000), ({}, 20_000))
+
+
+@pytest.mark.parametrize(("strict", "sent_bound"), _STRICT_SETTINGS_AND_SENT_BOUNDS)
+@pytest.mark.parametrize("through_extra_body", [False, True])
+@pytest.mark.parametrize("model", ["openai.gpt-6.2-sol", "openai.gpt-oss-120b", "google.gemma-4-31b"])
+def test_mantle_responses_lowers_only_the_schema_size_limits_bedrock_refuses(
+    respx_mock: respx.MockRouter, model: str, through_extra_body: bool, strict: dict[str, bool], sent_bound: int
+) -> None:
+    route: Final = respx_mock.post(url__regex=r"https://bedrock-mantle\.us-east-1\.api\.aws/.*responses").respond(
+        json={"id": "resp_test", "object": "response", "created_at": 1, "status": "completed", "output": []}
+    )
+    output: Final = {"text": _json_schema_text(20_000, strict)}
+
+    litellm.responses(
+        model=f"bedrock_mantle/{model}",
+        input="hello",
+        tools=[{"type": "function", "name": "save", "parameters": _sized_schema(20_000, 20_000), **strict}],
+        aws_region_name="us-east-1",
+        api_key="synthetic-mantle-token",
+        **({"extra_body": output} if through_extra_body else output),
+    )
+
+    sent: Final = json.loads(route.calls.last.request.content)
+    assert sent["text"] == _json_schema_text(sent_bound, strict)
+    assert sent["tools"][0]["parameters"] == _sized_schema(20_000, 10_000)

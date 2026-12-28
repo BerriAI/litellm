@@ -7506,6 +7506,7 @@ def _bedrock_tools_pt(
     from litellm.llms.bedrock.common_utils import (
         bedrock_converse_resolves_tool_schema_defs,
         bedrock_converse_supports_strict_tools,
+        converse_tool_schema_bedrock_accepts,
         normalize_json_schema_custom_types_to_object,
     )
 
@@ -7573,6 +7574,7 @@ def _bedrock_tools_pt(
                 llm_provider="bedrock",
             ) from e
         inlined_bytes += tool_inlined_bytes
+        parameters = dict(converse_tool_schema_bedrock_accepts(parameters, model))
         normalize_json_schema_custom_types_to_object(parameters)
         if not (isinstance(root_type := parameters.get("type"), str) and root_type in _valid_json_schema_root_types):
             parameters["type"] = "object"
