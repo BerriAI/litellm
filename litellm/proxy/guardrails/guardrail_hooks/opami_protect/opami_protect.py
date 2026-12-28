@@ -508,6 +508,11 @@ class OpamiProtectGuardrail(CustomGuardrail):
         )
         if not _hides_before_every_call(event_hook):
             raise ValueError("Opami Protect hides nothing without `pre_call`: set `mode` to [pre_call, post_call].")
+        if isinstance(event_hook, Mode) and not (event_hook.default and all(event_hook.tags.values())):
+            verbose_proxy_logger.warning(
+                "Opami Protect: requests that no tag of `mode` gives a mode are not protected; "
+                "set `default` to [pre_call, post_call]."
+            )
 
     @classmethod
     def get_supported_event_hooks(cls) -> list[GuardrailEventHooks]:  # mutable-ok: parent's signature

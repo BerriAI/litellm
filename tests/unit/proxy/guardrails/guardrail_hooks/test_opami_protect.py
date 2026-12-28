@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 import litellm
+from litellm._logging import verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -302,10 +303,22 @@ def test_another_guardrail_with_a_bad_setting_is_still_skipped(monkeypatch):
     assert litellm.callbacks == []
 
 
-def test_tags_that_all_hide_before_the_call_are_taken(monkeypatch):
-    mode = {"tags": {"eu": ["pre_call", "post_call"]}, "default": "pre_call"}
+@pytest.mark.parametrize(
+    "mode, warned",
+    [
+        ({"tags": {"eu": ["pre_call", "post_call"]}, "default": "pre_call"}, False),
+        ({"tags": {"eu": "pre_call"}}, True),
+        ({"tags": {"eu": "pre_call", "us": []}, "default": "pre_call"}, True),
+    ],
+    ids=["every_request", "no_default", "empty_tag"],
+)
+def test_a_mode_by_tag_that_leaves_requests_unprotected_starts_with_a_warning(monkeypatch, mode, warned):
+    warnings: list[str] = []
+    monkeypatch.setattr(verbose_proxy_logger, "warning", lambda message, *args: warnings.append(message))
 
-    assert _register(monkeypatch, api_key="<API_KEY>", mode=mode).api_base
+    _register(monkeypatch, api_key="<API_KEY>", mode=mode)
+
+    assert any("not protected" in message for message in warnings) is warned
 
 
 def test_a_mode_that_would_hide_nothing_is_refused_at_startup():
