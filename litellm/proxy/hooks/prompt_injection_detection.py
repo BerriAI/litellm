@@ -15,7 +15,7 @@ from typing import Final, Literal
 from fastapi import HTTPException
 
 import litellm
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import sanitize_verbose_output, verbose_proxy_logger
 from litellm.caching.caching import DualCache
 from litellm.constants import (
     DEFAULT_PROMPT_INJECTION_SIMILARITY_THRESHOLD,
@@ -84,7 +84,7 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             verbose_proxy_logger.debug(print_statement)
 
         if litellm.set_verbose is True:
-            print(print_statement)  # noqa: T201
+            print(sanitize_verbose_output(print_statement))  # noqa: T201
 
     def update_environment(self, router: Router | None = None) -> None:
         self.llm_router = router

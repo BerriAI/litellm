@@ -147,6 +147,18 @@ def redact_secrets(value: str) -> str:
     return redact_string(value)
 
 
+def sanitize_verbose_output(value: object) -> str:
+    if isinstance(value, Mapping):
+        value = dict(value)
+    redacted: Final = redact_internal_details_from_client_value(value)
+    text: Final = redact_secrets(str(redacted))
+    return re.sub(
+        r"[\x00-\x1f\x7f-\x9f\u2028\u2029]",
+        lambda char: f"\\x{ord(char.group()):02x}" if ord(char.group()) <= 0xFF else f"\\u{ord(char.group()):04x}",
+        text,
+    )
+
+
 def redact_internal_details_from_client_message(value: str) -> str:
     """Public API: redact_secrets() plus filesystem paths, internal hostnames, and an
     embedded traceback, for a string about to leave the process in an HTTP response."""
@@ -1386,8 +1398,8 @@ def print_verbose(print_statement: object, *args: object) -> None:
     try:
         if not set_verbose:
             return
-        message: Final = str(print_statement) % args if args else str(print_statement)
-        print(redact_secrets(message))  # noqa: T201
+        message: Final = str(print_statement) % args if args else print_statement
+        print(sanitize_verbose_output(message))  # noqa: T201
     except Exception:
         pass
 
