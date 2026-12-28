@@ -146,13 +146,12 @@ function useScanAll(sources: readonly Source[], discovery: Discovery) {
   return { scanAll: possible ? () => void scan() : undefined, scanning: sources.some(discovery.isSyncing) };
 }
 
-/** The accounts a scan could not read, so a short list is never mistaken for a complete one. */
 function ScanProblems({ failed, onOpen }: { failed: readonly { name: string; reason: string }[]; onOpen: () => void }) {
   const { t } = useTranslation();
   if (!failed.length) return null;
   const [{ name, reason }] = failed;
   return (
-    <Alert variant="error">
+    <Alert variant="error" className="has-data-[slot=alert-action]:pr-40">
       <TriangleAlert />
       <AlertTitle>
         {failed.length === 1
@@ -315,13 +314,15 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
           </>
         )}
       />
-      <DiscoveredAccounts
-        open={accountsOpen}
-        onOpenChange={setAccountsOpen}
-        sources={sources}
-        discovery={discovery}
-        controls={controls}
-      />
+      {health && (
+        <DiscoveredAccounts
+          open={accountsOpen}
+          onOpenChange={setAccountsOpen}
+          sources={sources}
+          discovery={discovery}
+          controls={controls}
+        />
+      )}
       {adding && (
         <AddAgentForm
           visible
