@@ -18,7 +18,7 @@ import jwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
-from integration._support.client import Gateway, eventually, gateway_from_environment, object_value
+from integration._support.client import Gateway, eventually, gateway_from_environment, list_value, object_value
 from integration._support.mcp import mcp_peer, register_mcp
 from integration._support.process import owned_proxy
 from integration._support.wire import Reply, Request, Wire, wire_server
@@ -713,6 +713,94 @@ def test_per_user_analytics_lists_each_user_without_a_key_under_their_own_user_i
         assert _per_user_analytics(proxy, frozenset(sent), {"tag_filters": "User-Agent: jwtcli"}) == expected
         assert _per_user_analytics(proxy, frozenset({hashed_user_id}), {}) == {}
         assert _per_user_analytics(proxy, frozenset({hashed_user_id}), {"tag_filters": "User-Agent: jwtcli"}) == {}
+
+
+def test_a_user_with_a_key_and_keyless_requests_is_one_active_user_with_the_combined_usage(
+    keyless_proxy: JwtProxy | CustomAuthProxy,
+) -> None:
+    proxy: Final = keyless_proxy.gateway
+    with proxy.scenario() as scenario:
+        model: Final = scenario.model()
+        key_user: Final = scenario.user(user_role="internal_user")
+        both_user: Final = scenario.user(user_role="internal_user")
+        keyless_user: Final = scenario.user(user_role="internal_user")
+        hashed_key_user: Final = scenario.user(user_id=secrets.token_hex(300), user_role="internal_user")
+        users: Final = (key_user, both_user, keyless_user, hashed_key_user)
+        team: Final = scenario.team(
+            models=[model], members_with_roles=[{"role": "user", "user_id": user} for user in users]
+        )
+        virtual_keys: Final = {
+            user: scenario.key(team_id=team, user_id=user, models=[model]) for user in (key_user, both_user)
+        }
+        credentials: Final = (
+            *(
+                keyless_proxy.token(team, user, key) if isinstance(keyless_proxy, CustomAuthProxy) else key
+                for user, key in virtual_keys.items()
+            ),
+            *(
+                keyless_proxy.token(team, user)
+                for user in (both_user, both_user, keyless_user, keyless_user, hashed_key_user)
+            ),
+        )
+        agent: Final = f"activecli{uuid.uuid4().hex}"
+        tag: Final = f"User-Agent: {agent}"
+        sent: Final = [
+            proxy.request(
+                "POST",
+                "/v1/chat/completions",
+                {"model": model, "messages": [{"role": "user", "content": f"active user {uuid.uuid4().hex}"}]},
+                key=credential,
+                headers={"User-Agent": f"{agent}/1.2.3"},
+            )
+            for credential in credentials
+        ]
+        assert [response.status_code for response in sent] == [200] * 7, [response.text for response in sent]
+        requests_by_key: Final = eventually(
+            lambda: {
+                row["api_key"]: row["requests"]
+                for row in proxy.rows(
+                    'SELECT api_key, sum(api_requests)::int AS requests FROM "LiteLLM_DailyTagSpend" '
+                    "WHERE tag = %s GROUP BY api_key",
+                    (tag,),
+                )
+            },
+            lambda found: sum(found.values()) == 7,
+            seconds=70,
+            return_last_on_timeout=True,
+        )
+        assert requests_by_key == {
+            sha256(virtual_keys[key_user].encode()).hexdigest(): 1,
+            sha256(virtual_keys[both_user].encode()).hexdigest(): 1,
+            f"jwt-session-{both_user}": 2,
+            f"jwt-session-{keyless_user}": 2,
+            f"jwt-session-sha256:{sha256(hashed_key_user.encode()).hexdigest()}": 1,
+        }
+
+        listed: Final = _per_user_analytics(proxy, frozenset(users), {"tag_filters": tag})
+        assert {user: object_value(row)["total_requests"] for user, row in listed.items()} == {
+            key_user: 1,
+            both_user: 3,
+            keyless_user: 2,
+        }
+        assert {
+            path: [
+                object_value(row)["active_users"]
+                for row in list_value(proxy.get(path, {"tag_filters": tag})["results"])
+            ]
+            for path in ("/tag/dau", "/tag/wau", "/tag/mau")
+        } == {"/tag/dau": [3], "/tag/wau": [3], "/tag/mau": [3]}
+        today: Final = datetime.now(UTC)
+        summary: Final = proxy.get(
+            "/tag/summary",
+            {
+                "start_date": (today - timedelta(days=1)).strftime("%Y-%m-%d"),
+                "end_date": (today + timedelta(days=1)).strftime("%Y-%m-%d"),
+                "tag_filters": tag,
+            },
+        )
+        assert [
+            (row["unique_users"], row["total_requests"]) for row in map(object_value, list_value(summary["results"]))
+        ] == [(3, 7)]
 
 
 @pytest.mark.parametrize("keyless_proxy", ["custom_auth"], indirect=True)
