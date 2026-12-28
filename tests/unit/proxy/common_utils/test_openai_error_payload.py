@@ -434,9 +434,10 @@ def test_a_database_outage_answers_503_so_callers_retry_instead_of_fixing_their_
     assert (wrapped.code, wrapped.type) == ("503", "no_db_connection")
 
 
-def _rust_database_failure(kind: str, *, unavailable: bool) -> RustDatabaseFailure:
+def _rust_database_failure(kind: str, *, unavailable: bool, sqlstate: str | None = None) -> RustDatabaseFailure:
     failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
     failure.kind = kind
+    failure.sqlstate = sqlstate
     failure.unavailable = unavailable
     return failure
 
@@ -445,7 +446,7 @@ def _rust_database_failure(kind: str, *, unavailable: bool) -> RustDatabaseFailu
     ("failure", "expected"),
     [
         (_rust_database_failure("unreachable", unavailable=True), ("503", "no_db_connection")),
-        (_rust_database_failure("read_only", unavailable=False), ("503", "no_db_connection")),
+        (_rust_database_failure("read_only", unavailable=False, sqlstate="25006"), ("503", "no_db_connection")),
         (_rust_database_failure("other", unavailable=False), ("400", "invalid_request_error")),
     ],
     ids=["unreachable", "read_only_after_a_failover", "rejected_query"],
