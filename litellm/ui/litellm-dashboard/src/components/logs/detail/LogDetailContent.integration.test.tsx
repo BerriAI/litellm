@@ -449,6 +449,29 @@ describe("LogDetailContent", () => {
     expect(screen.getByText("Response data not available")).toBeInTheDocument();
   });
 
+  it("should show a failed call's stored response next to its error in the JSON view", async () => {
+    const user = userEvent.setup();
+    render(
+      <LogDetailContent
+        logEntry={createLogEntry({
+          call_type: "call_mcp_tool",
+          response: { content: [{ type: "text", text: "order 4417 is locked by the warehouse" }], is_error: true },
+          metadata: {
+            status: "failure",
+            error_information: { error_message: "The MCP tool returned an error", error_class: "MCPToolResultError" },
+          },
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: "JSON", exact: true }));
+    await user.click(screen.getByRole("tab", { name: "Response", exact: true }));
+
+    const responsePanel = screen.getByRole("tabpanel", { name: "Response" });
+    expect(within(responsePanel).getByText(/order 4417 is locked by the warehouse/)).toBeInTheDocument();
+    expect(within(responsePanel).getByText(/MCPToolResultError/)).toBeInTheDocument();
+  });
+
   it("should display Metadata section when metadata has keys", () => {
     render(
       <LogDetailContent

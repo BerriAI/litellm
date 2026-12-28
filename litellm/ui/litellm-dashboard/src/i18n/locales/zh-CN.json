@@ -376,6 +376,7 @@
     "changes": {
       "differences": "变更内容",
       "previous": "变更前",
+      "noValue": "无值",
       "notSet": "未设置",
       "proposedValue": "提案值",
       "destination": "目标地址",
@@ -507,7 +508,8 @@
         "skills": "技能",
         "options": "其他模型设置",
         "headers": "要发送的请求头",
-        "forward": "要转发的请求头"
+        "forward": "要转发的请求头",
+        "temperature": "温度"
       },
       "submit": "提交审核",
       "propose": "提议修改",
@@ -524,16 +526,15 @@
       "title": "已发现",
       "registered": "已注册",
       "search": "搜索智能体或账户",
-      "views": {
+      "filters": {
+        "status": "状态",
+        "cloud": "云",
         "all": "全部",
-        "unmatched": "未匹配",
-        "removed": "已移除"
+        "added": "已添加",
+        "removed": "已从云端移除"
       },
-      "accounts": "账户",
-      "accountsFailed_one": "账户，{{count}} 个失败",
-      "accountsFailed_other": "账户，{{count}} 个失败",
-      "sync": "同步",
-      "syncAccount": "同步 {{name}}",
+      "accounts": "云账户",
+      "sync": "立即扫描",
       "pause": "暂停",
       "resume": "恢复",
       "scanning": "扫描",
@@ -546,17 +547,22 @@
         "lastSeen": "上次发现",
         "actions": "操作"
       },
-      "noneFound": "未找到",
-      "possible": "可能",
+      "model": "模型",
       "unchecked": "无法检查",
       "versioned": "{{name}}（版本 {{version}}）",
       "listSeparator": "、",
       "add": "添加",
       "addAgent": "添加 {{name}}",
       "actionsFor": "{{name}} 的操作",
-      "copyId": "复制 ID",
-      "copied": "ID 已复制",
       "openAgent": "打开智能体",
+      "added": "已添加 {{name}}",
+      "nameTaken": "已存在名为 {{name}} 的智能体",
+      "typesUnavailable": "无法加载智能体类型",
+      "name": "名称",
+      "callKey": "凭据（可选）",
+      "callKeyHint": "LiteLLM 用它调用此智能体。如果跳过，LiteLLM 将使用服务器自己的 {{cloud}} 访问权限。",
+      "mayBe": "LiteLLM 中可能已有此智能体：{{names}}。",
+      "moreOptions": "更多选项",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -564,29 +570,29 @@
         "days": "{{count}} 天前"
       },
       "status": {
-        "synced": "{{ago}}已同步",
-        "syncing": "正在同步",
+        "synced": "{{ago}}已扫描",
+        "syncing": "正在扫描",
         "paused": "已暂停",
-        "neverSynced": "尚未同步",
-        "cancelled": "同步已取消",
+        "neverSynced": "尚未扫描",
+        "cancelled": "扫描已取消",
         "throttled": "请求受限，{{time}} 重试",
         "autoPaused": {
           "limit": "已暂停：智能体过多",
-          "crash": "已暂停：同步反复崩溃"
+          "crash": "已暂停：扫描反复崩溃"
         }
       },
       "failure": {
         "denied": "访问被拒绝",
         "throttled": "请求受限",
-        "timeout": "同步超时",
+        "timeout": "扫描超时",
         "invalid": "无法读取云端响应",
         "scope": "未找到账户或项目",
         "limit": "智能体过多",
-        "crash": "同步崩溃",
+        "crash": "扫描崩溃",
         "internal": "网关错误",
         "transient": "云服务不可用"
       },
-      "queued": "将于 {{time}} 同步",
+      "queued": "将于 {{time}} 扫描",
       "errors": {
         "invalid_input": "网关拒绝了请求",
         "scanning_stopped": "扫描已关闭",
@@ -603,12 +609,23 @@
         "noAccountsHint": "通过 API 连接一个账户。",
         "docs": "查看文档",
         "noAgents": "未发现智能体",
-        "allMatched": "所有智能体均已匹配",
+        "allMatched": "所有智能体都已在 LiteLLM 中",
         "noRemoved": "没有已移除的智能体",
         "noMatch": "没有匹配的智能体",
         "scanning": "正在扫描你的账户",
         "scanFailed": "无法扫描你的账户"
-      }
+      },
+      "notAdded": "未添加",
+      "accountsHint": "LiteLLM 会扫描这些账户中的智能体。",
+      "problem": {
+        "one": "无法扫描 {{name}}",
+        "many": "无法扫描 {{count}} 个账户",
+        "denied": "访问被拒绝。请检查凭据 {{credential}} 是否有权列出智能体。",
+        "view": "查看账户"
+      },
+      "addTitle": "添加智能体",
+      "from": "来自 {{account}} 的 {{name}}",
+      "callKeyPlaceholder": "选择凭据"
     },
     "killSwitchConfig": {
       "authTypes": {
@@ -3303,6 +3320,7 @@
           "organization": "组织预算",
           "user": "用户预算"
         },
+        "windowScope": "{{scope}}（每 {{duration}}）",
         "throttlesInstead": "{{scope}}，限流而非拦截",
         "throttled": "已限流",
         "blocking": "正在拦截请求",
@@ -6082,7 +6100,8 @@
         "title": "确认删除",
         "message": "确定要删除 IP 地址 <ip/> 吗？",
         "confirm": "是",
-        "close": "关闭"
+        "close": "关闭",
+        "lastIpWarning": "这是最后一个允许的 IP 地址。删除后，所有 IP 地址都可以访问代理。"
       },
       "uiAccessControlModal": {
         "title": "UI 访问控制设置"
@@ -10218,7 +10237,8 @@
         "user": "用户"
       },
       "memberAlias": "{{team}} 中的 {{member}}",
-      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算：",
+      "introWithKeyBudget": "此密钥的费用还计入以下预算："
     },
     "appliedBudgets": {
       "title": "适用的预算",
@@ -10329,7 +10349,9 @@
         "memberBudget": "· {{spend}} / ${{budget}}（团队成员）",
         "ofBudget": "/ ${{budget}}",
         "meterValue": "{{spend}} / ${{budget}}",
-        "memberSpend": "团队成员费用 {{spend}}"
+        "memberSpend": "团队成员费用 {{spend}}",
+        "windowBudget": "· {{spend}} / ${{budget}}（每 {{duration}}）",
+        "windowLimit": "· ${{budget}}（每 {{duration}}）"
       },
       "userPopoverCell": {
         "userAlias": "用户别名",
@@ -14053,7 +14075,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
+      "roleNotice": "你的角色涵盖其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
         "noChanges": "没有需要保存的更改",
@@ -14496,7 +14518,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
-      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
+      "permissionsUnavailable": "无法加载您的权限。某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {
@@ -15457,6 +15479,7 @@
       "authRequired": "需要身份认证",
       "authenticateToView": "认证后查看可用工具",
       "authenticateUpstream": "通过上游提供商认证后查看可用工具",
+      "viewOnly": "你可以查看此工具，但不能调用。调用它需要有此服务器的访问权限。",
       "authorize": "授权",
       "searchPlaceholder": "搜索工具…",
       "loading": "正在加载工具…",
@@ -18068,6 +18091,8 @@
         "memberRemoveFailed": "移除团队成员失败，请重试",
         "settingsUpdated": "团队设置已更新",
         "invalidSecretManagerJson": "密钥管理器设置不是有效的 JSON，请检查格式",
+        "reenterMaskedSecret": "此修改会发送已遮蔽的密钥管理器凭据。请重新输入该凭据后再保存",
+        "nullMetadataValue": "无法为此团队保存元数据中新增的 null。请移除该字段或填写一个值",
         "invalidPerModelEstimatesJson": "各模型预计输出 Token 配置不是有效的 JSON，请检查格式",
         "adminEditingDisabledTitle": "此代理不允许团队管理员编辑团队设置",
         "adminEditingDisabledDescription": "请联系代理管理员，在“设置 > UI > 团队管理员可编辑字段”中启用可编辑项。"
@@ -20361,8 +20386,8 @@
       "cacheWriteCost": "缓存写入成本（每百万 Token）",
       "cacheWriteCostHint": "留空时使用输入成本，未设置缓存写入费率时，后端回退到 input_cost_per_token。",
       "cacheWriteCost1h": "缓存写入成本（1 小时，每百万 Token）",
-      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则使用缓存写入成本。",
-      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
+      "cacheWriteCost1hHint": "TTL 为 1 小时的提示词缓存写入费率，即 Anthropic 的 cache_control ttl 1h。留空时，已知模型使用定价表中的 1 小时费率，否则取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。",
+      "cacheWriteCost1hPlaceholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
       "costPerSecond": "每秒成本",
       "useInPassThrough": "用于透传路由",
       "useInPassThroughHint": "允许在透传路由中使用这些凭据。<docs>了解更多</docs>",
@@ -21529,8 +21554,8 @@
       },
       "cacheWriteCost1h": {
         "label": "缓存写入成本（1 小时，每百万 Token）",
-        "placeholder": "默认使用定价表中的 1 小时费率，否则使用缓存写入成本",
-        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型使用缓存写入成本。"
+        "placeholder": "默认使用定价表中的 1 小时费率，否则根据输入成本和缓存写入成本计算",
+        "description": "TTL 为 1 小时的提示词缓存写入单价。保存时留空，已知模型使用成本表中的 1 小时单价，其他模型取输入成本的两倍与缓存写入成本的 1.6 倍中较高的一个，缓存写入成本为 0 时则为 0。"
       },
       "apiBase": {
         "label": "API 基础地址",
@@ -22380,7 +22405,8 @@
         "unknown": "不可用",
         "licenseNeeded": "添加角色需要企业许可证。",
         "unsupportedId": "无法为此用户 ID 管理角色。",
-        "name": "角色名称"
+        "name": "角色名称",
+        "noneToGive": "尚无任何角色。请在“内部用户”下的“角色”选项卡中创建。"
       }
     },
     "editView": {
@@ -22429,14 +22455,12 @@
     "roles": {
       "gone": "此角色已不存在。",
       "intro": "可在用户页面分配的权限组合。仅在用户处于登录状态时生效，绝不通过 API 密钥生效。",
-      "trusted": "高信任",
-      "trustedHint": "高信任权限可实际控制网关，请谨慎授予。",
+      "sensitive": "敏感",
+      "sensitiveHint": "敏感权限可实际控制网关，请谨慎授予。",
       "loading": "正在加载角色",
-      "builtIn": "内置",
       "delete": "删除",
       "columns": {
         "role": "角色",
-        "type": "类型",
         "permissions": "权限",
         "actions": "操作"
       },
@@ -22465,13 +22489,13 @@
         "reload": "重新加载角色",
         "cancel": "取消",
         "save": "保存",
-        "selected": "已选 {{selected}} / {{total}}"
+        "selected": "已选 {{selected}} / {{total}}",
+        "startFrom": "起始模板",
+        "blank": "空白"
       },
       "title": "角色",
-      "custom": "自定义",
       "actions": "打开 {{name}} 的操作菜单",
       "view": "查看",
-      "newer": "由更新版本的 LiteLLM 添加",
       "areas": {
         "servers": "MCP 服务器",
         "toolsets": "工具集",
@@ -22482,7 +22506,7 @@
       },
       "empty": {
         "title": "暂无角色",
-        "body": "可分配给用户的角色会显示在这里。"
+        "body": "角色是一组权限，让非代理管理员的用户执行特定的管理任务。"
       }
     }
   },
