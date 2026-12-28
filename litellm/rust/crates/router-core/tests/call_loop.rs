@@ -2468,6 +2468,60 @@ async fn a_request_over_the_first_order_tiers_itpm_goes_to_the_next_tier_uncount
     assert_eq!(host.selected(), ["p1", "p2"]);
 }
 
+fn a_tier_of_two_then_one() -> RouterConfig {
+    serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1a", "order": 1}, "model_info": {"id": "p1a"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1b", "order": 1}, "model_info": {"id": "p1b"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2}, "model_info": {"id": "p2"}},
+        ]
+    }))
+    .unwrap()
+}
+
+#[rstest]
+#[case::fallbacks_on(request())]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() })]
+#[tokio::test]
+async fn a_request_over_one_deployments_itpm_stays_in_its_order_tier_when_another_deployment_there_fits(
+    #[case] call: RouterRequest,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm()],
+    ));
+    let router = router(a_tier_of_two_then_one(), json!({}), host.clone());
+    let response = router.call(Op::from("acompletion"), call).await.unwrap();
+    let selected = host.selected();
+    assert_eq!(selected.len(), 2);
+    assert_ne!(selected[0], selected[1]);
+    assert!(selected.iter().all(|id| id != "p2"), "{selected:?}");
+    assert_eq!(response.deployment_id, selected[1]);
+}
+
+#[tokio::test]
+async fn a_next_order_tier_that_fails_with_fallbacks_disabled_answers_with_its_own_error() {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm(), server_error()],
+    ));
+    let router = router(tiers(true), json!({"num_retries": 0}), host.clone());
+    let refused = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                disable_fallbacks: true,
+                ..request()
+            },
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.status == Some(500)),
+        "{refused:?}"
+    );
+    assert_eq!(host.selected(), ["p1", "p2"]);
+}
+
 #[tokio::test]
 async fn a_plain_rate_limit_on_the_first_order_tier_with_fallbacks_disabled_stays_refused() {
     let host = Arc::new(ScriptedHost::failing("primary", vec![plain_rate_limit()]));

@@ -3403,6 +3403,32 @@ async def test_an_image_too_big_for_the_first_order_tier_goes_to_the_next_tier(
     assert image.call_count == 1
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
+async def test_an_image_too_big_for_one_deployment_of_an_order_tier_stays_in_that_tier(
+    request_settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    image_bytes: Final = base64.b64decode(_png_data_uri(2048, 1024).split(",", 1)[1])
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            _weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    messages: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]}]
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(model="tiers", messages=messages, **request_settings)
+
+    assert answer.choices[0].message.content == "first-tier-roomy"
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra

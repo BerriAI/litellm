@@ -678,7 +678,7 @@ impl<H: RouterHost> Call<'_, H> {
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
         level.target.failover_excluded =
             failed_in_order_levels(&level, level.target.routed.as_deref());
-        let failover = if order_path {
+        let failover = if order_path && !over_this_deployment {
             None
         } else {
             match self
@@ -724,29 +724,22 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         }
-        if order_path && over_this_deployment {
-            let tiers: Vec<Next> = targets
-                .iter()
-                .flatten()
-                .filter(|next| matches!(next, Next::Order(..) | Next::OrderPeers(..)))
-                .cloned()
-                .collect();
-            if !tiers.is_empty() {
-                match self.run_fallbacks(&mut level, tiers, true).await {
-                    Ok(response) => return Ok(response),
-                    Err(raised) if fallbacks_off => return Err(raised.unwrap_or(error)),
-                    Err(Some(raised))
-                        if ends_call(&raised) || level.chain.guardrail_blocked_a_retry =>
-                    {
-                        return Err(raised);
-                    }
-                    Err(_) => {}
-                }
-            }
-        }
         if fallbacks_off {
             return Err(error);
         }
+        // The re-pick already walked every deployment of the group's order tiers that was left.
+        let targets = if order_path && over_this_deployment {
+            targets
+                .map(|targets| {
+                    targets
+                        .into_iter()
+                        .filter(|next| !matches!(next, Next::Order(..) | Next::OrderPeers(..)))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|targets| !targets.is_empty())
+        } else {
+            targets
+        };
         let Some(targets) = targets else {
             self.host.observe(&RouterEvent::FallbacksFailed {
                 level: at.level,
