@@ -433,7 +433,7 @@ def _router_with_access_groups(team_id: str | None, access_groups: list[str]) ->
         model_list=[
             {
                 "model_name": "holder",
-                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-your-key"},
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "<API_KEY>"},
                 "model_info": {"id": "holder", "access_groups": access_groups, **({"team_id": team_id} if team_id else {})},
             }
         ]
@@ -1107,15 +1107,51 @@ class TestModelManagementAuthChecks:
             is True
         )
 
-    @pytest.mark.parametrize("team_id", [None, "test_team"])
-    def test_non_admin_cannot_add_a_group_without_a_team_or_a_router(self, team_id: str | None):
+    def test_non_admin_cannot_add_a_group_to_a_model_without_a_team(self):
         with pytest.raises(ProxyException) as exc_info:
             ModelManagementAuthChecks.can_user_add_access_groups(
-                model_info=ModelInfo(id="m", team_id=team_id, access_groups=["brand-new"]),
+                model_info=ModelInfo(id="m", access_groups=["brand-new"]),
                 user_api_key_dict=self.team_admin_user,
-                llm_router=None if team_id else _router_with_access_groups(None, []),
+                llm_router=_router_with_access_groups(None, []),
             )
         assert exc_info.value.code == "403"
+
+    def test_team_admin_may_add_a_new_group_before_the_proxy_has_a_router(self):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["brand-new"]),
+                user_api_key_dict=self.team_admin_user,
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize(
+        ("holder_info", "added"),
+        [
+            ({"access_groups": ["shared"]}, "shared"),
+            ('{"team_id": "another_team", "access_groups": ["shared"]}', "shared"),
+            ({"access_groups": "ab"}, "a"),
+            ({"access_groups": [7]}, "7"),
+        ],
+    )
+    def test_team_admin_cannot_add_a_group_a_saved_model_outside_the_team_is_in(self, holder_info: object, added: str):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=[added]),
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=(holder_info,),
+            )
+        assert exc_info.value.code == "403"
+
+    def test_team_admin_may_add_a_group_only_their_teams_saved_models_are_in(self):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["team-only"]),
+                user_api_key_dict=self.team_admin_user,
+                stored_model_infos=({"team_id": "test_team", "access_groups": ["team-only"]},),
+            )
+            is True
+        )
 
     @pytest.mark.asyncio
     async def test_add_new_model_refuses_a_team_admins_access_groups_before_writing(self):
@@ -1125,6 +1161,9 @@ class TestModelManagementAuthChecks:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
+        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
+            return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
+        )
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
@@ -1165,8 +1204,10 @@ class TestModelManagementAuthChecks:
             litellm_params=LiteLLM_Params(model="openai/gpt-5.4-nano"),
             model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a"]},
         )
+        mock_prisma = MagicMock()
+        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
         with (
-            patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
