@@ -45916,7 +45916,7 @@
         "cache_creation_input_audio_token_cost": 3e-07,
         "cache_read_input_token_cost": 3e-07,
         "cache_read_input_token_cost_batches": 1.5e-07,
-        "deprecation_date": "2027-01-20",
+        "deprecation_date": "2026-05-07",
         "deprecation_source": "https://developers.openai.com/api/docs/deprecations",
         "input_cost_per_audio_token": 1e-05,
         "input_cost_per_token": 6e-07,
@@ -70737,6 +70737,8 @@
         "output_cost_per_token_batches": 1.25e-07
     },
     "vertex_ai/xai/grok-4.1-fast-non-reasoning": {
+        "deprecation_date": "2026-08-20",
+        "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes#July_08_2026",
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_batches": 2.5e-08,
         "input_cost_per_token": 2e-07,
@@ -70757,6 +70759,8 @@
         "supports_web_search": true
     },
     "vertex_ai/xai/grok-4.1-fast-reasoning": {
+        "deprecation_date": "2026-08-20",
+        "deprecation_source": "https://docs.cloud.google.com/gemini-enterprise-agent-platform/release-notes#July_08_2026",
         "cache_read_input_token_cost": 5e-08,
         "cache_read_input_token_cost_batches": 2.5e-08,
         "input_cost_per_token": 2e-07,
@@ -155478,15 +155482,15 @@
         "supports_vision": true
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": {
-        "cache_read_input_token_cost": 1.2e-09,
-        "input_cost_per_token": 6e-08,
+        "cache_read_input_token_cost": 1.5e-09,
+        "input_cost_per_token": 7.5e-08,
         "litellm_provider": "together_ai",
         "token_count_thinking_framing": 23,
         "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
@@ -162244,6 +162248,7 @@
         "cache_read_input_token_cost": 7e-08,
         "supports_function_calling": true,
         "supports_reasoning": true,
+        "opencode_supports_thinking_content_parts": true,
         "reasoning_effort_levels": [
             "none",
             "high"
@@ -163105,5 +163110,22 @@
             "image"
         ],
         "source": "https://opencode.ai/inference/v1/models"
+    },
+    "fireworks_ai/accounts/fireworks/routers/glm-5p4-spot": {
+        "cache_read_input_token_cost": 1.3e-07,
+        "input_cost_per_token": 7e-07,
+        "litellm_provider": "fireworks_ai",
+        "max_input_tokens": 1048576,
+        "max_output_tokens": 128000,
+        "mode": "chat",
+        "output_cost_per_token": 2.2e-06,
+        "source": "https://api.fireworks.ai/v1/serverless/models?format=nested",
+        "supports_function_calling": true,
+        "supports_mid_conversation_system": true,
+        "supports_prompt_caching": true,
+        "supports_reasoning": true,
+        "supports_response_schema": true,
+        "supports_tool_choice": true,
+        "supports_vision": true
     }
 }

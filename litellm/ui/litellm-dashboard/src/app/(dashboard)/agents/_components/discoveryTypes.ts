@@ -30,6 +30,7 @@ export interface Source {
   readonly region: string | null;
   readonly project: string | null;
   readonly name: string;
+  readonly credential_name: string;
   readonly revision: number;
   readonly scope: string;
   readonly state: "active" | "paused" | "retired";

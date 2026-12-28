@@ -275,6 +275,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -12594,7 +12595,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}
@@ -16512,7 +16513,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -18645,6 +18645,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -23352,6 +23353,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }
