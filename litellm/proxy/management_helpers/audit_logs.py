@@ -59,7 +59,9 @@ _STDOUT_AUDIT_LOG_CALLBACK: Final = "stdout"
 _STDOUT_AUDIT_LOG_QUEUE_SIZE: Final = 10_000
 _STDOUT_AUDIT_LOG_EXIT_DRAIN_SECONDS: Final = 2.0
 _STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS: Final = frozenset({"password", "secret"})
-_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS))
+_STDOUT_AUDIT_LOG_REDACTOR: Final = SensitiveDataMasker(
+    sensitive_patterns=set(_STDOUT_AUDIT_LOG_SENSITIVE_PATTERNS), split_camel_case=True
+)
 
 
 def _write_fd(fd: int, line: str) -> None:
