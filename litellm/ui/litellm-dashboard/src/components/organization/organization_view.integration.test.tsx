@@ -11,6 +11,7 @@ import { organizationMemberAddCall, userFilterUICall } from "../networking";
 import { useOrganization } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { useUserLookup } from "@/app/(dashboard)/hooks/users/useUsers";
 import i18n from "@/i18n/i18n";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 
 vi.mock("next/navigation", () => ({
@@ -237,11 +238,26 @@ test("labels the default and available roles in Add Organization Member", async 
   expect(screen.getByRole("option", { name: /^Internal User Viewer/ })).toBeInTheDocument();
 });
 
-test("shows the proxy's own error when adding a member is refused", async () => {
+const alreadyMember = new ApiError("User is already a member of this organization", 400, {
+  error: { type: "organization_member_already_in_organization", code: "400" },
+});
+
+test.each([
+  { name: "the proxy's own error when a member is refused", error: alreadyMember, shown: alreadyMember },
+  {
+    name: "the generic error when the proxy fails",
+    error: new ApiError("Internal Server Error, connection lost", 500, {}),
+    shown: "Failed to add organization member",
+  },
+  {
+    name: "the generic error when the proxy is unreachable",
+    error: new TypeError("Failed to fetch"),
+    shown: "Failed to add organization member",
+  },
+])("shows $name on adding a member", async ({ error, shown }) => {
   mockUseOrganization.mockReturnValue({ data: mockOrg, isLoading: false } as ReturnType<typeof useOrganization>);
   vi.mocked(userFilterUICall).mockResolvedValueOnce([{ user_id: "u-1", user_email: "picked@example.com" }] as never);
-  const refusal = JSON.stringify({ error: { type: "organization_member_already_in_organization", code: "400" } });
-  vi.mocked(organizationMemberAddCall).mockRejectedValueOnce(new Error(refusal));
+  vi.mocked(organizationMemberAddCall).mockRejectedValueOnce(error);
   const user = userEvent.setup();
   renderWithProviders(renderOrgView({ is_proxy_admin: true }), { searchParams: "?org=org_123&org_tab=members" });
 
@@ -251,7 +267,7 @@ test("shows the proxy's own error when adding a member is refused", async () => 
   await user.click(await screen.findByRole("option", { name: "picked@example.com" }, { timeout: 3000 }));
   await user.click(dialog.getByRole("button", { name: /add member/i }));
 
-  await waitFor(() => expect(toast.fromError).toHaveBeenCalledWith(refusal));
+  await waitFor(() => expect(toast.fromError).toHaveBeenLastCalledWith(shown));
 });
 
 test("keeps the members pager on its page when an admin opens a member's edit dialog", async () => {

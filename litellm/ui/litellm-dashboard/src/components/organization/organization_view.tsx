@@ -20,6 +20,7 @@ import { useTranslation } from "react-i18next";
 import DeleteResourceModal from "../common_components/DeleteResourceModal";
 import MemberTable, { type MemberTableColumn } from "../common_components/MemberTable";
 import UserSearchModal from "../common_components/user_search_modal";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import {
   Member,
@@ -88,7 +89,8 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
       setIsAddMemberModalVisible(false);
       queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     } catch (error) {
-      toast.fromError(error instanceof Error ? error.message : t("organizations.view.toasts.memberAddFailed"));
+      const isRefusal = error instanceof ApiError && error.status >= 400 && error.status < 500;
+      toast.fromError(isRefusal ? error : t("organizations.view.toasts.memberAddFailed"));
       console.error("Error adding organization member:", error);
     }
   };
