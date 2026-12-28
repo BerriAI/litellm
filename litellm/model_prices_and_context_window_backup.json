@@ -100838,6 +100838,7 @@
         "supports_vision": false
     },
     "global.zai.glm-5.3": {
+        "bedrock_supports_converse_unsigned_reasoning_replay": true,
         "cache_creation_input_token_cost": 2.1e-06,
         "cache_creation_input_token_cost_batches": 1.05e-06,
         "cache_creation_input_token_cost_flex": 1.05e-06,
@@ -100870,12 +100871,16 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "bedrock/glm-latest": {
         "alias_of": "global.zai.glm-5.4"
     },
     "us.zai.glm-5.3": {
+        "bedrock_supports_converse_unsigned_reasoning_replay": true,
         "cache_creation_input_token_cost": 2.31e-06,
         "cache_creation_input_token_cost_batches": 1.155e-06,
         "cache_creation_input_token_cost_flex": 1.155e-06,
@@ -100908,7 +100913,10 @@
         "supports_response_schema": true,
         "supports_system_messages": true,
         "supports_tool_choice": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "amazon.nova-2-5-sonic": {
         "input_cost_per_audio_token": 3e-06,
@@ -152791,6 +152799,7 @@
         "source": "https://fal.ai/models/kandinsky/video-sr/v2"
     },
     "global.zai.glm-5.4": {
+        "bedrock_supports_converse_unsigned_reasoning_replay": true,
         "cache_creation_input_token_cost": 1.75e-06,
         "cache_creation_input_token_cost_batches": 8.75e-07,
         "cache_creation_input_token_cost_flex": 8.75e-07,
@@ -152821,9 +152830,13 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "us.zai.glm-5.4": {
+        "bedrock_supports_converse_unsigned_reasoning_replay": true,
         "cache_creation_input_token_cost": 1.925e-06,
         "cache_creation_input_token_cost_batches": 9.625e-07,
         "cache_creation_input_token_cost_flex": 9.625e-07,
@@ -152854,7 +152867,10 @@
         "supports_system_messages": true,
         "supports_tool_choice": true,
         "supports_video_input": true,
-        "supports_vision": true
+        "supports_vision": true,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "fal_ai/alibaba/happy-wan/text-to-video": {
         "litellm_provider": "fal_ai",

@@ -1135,6 +1135,10 @@ async def _converse_assistant_content(
         "bedrock/us-east-2/us.moonshotai.kimi-k3.1",
         "in.moonshotai.kimi-k3",
         "arn:aws:bedrock:us-east-2:123456789012:inference-profile/us.moonshotai.kimi-k3.1",
+        "global.zai.glm-5.3",
+        "us.zai.glm-5.3",
+        "global.zai.glm-5.4",
+        "us.zai.glm-5.4",
     ],
 )
 async def test_bedrock_converse_replays_unsigned_reasoning_as_reasoning_to_models_that_take_it_back(
@@ -1171,6 +1175,7 @@ async def test_bedrock_converse_replays_unsigned_reasoning_ahead_of_a_tool_call(
         "us.meta.llama4-maverick-17b-instruct-v1:0",
         "us.anthropic.claude-sonnet-4-6",
         "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123",
+        "zai.glm-5",
     ],
 )
 async def test_bedrock_converse_keeps_replaying_unsigned_reasoning_as_text_to_models_that_reject_it(
