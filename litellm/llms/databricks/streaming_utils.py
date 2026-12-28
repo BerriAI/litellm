@@ -2,6 +2,7 @@ import json
 from collections.abc import Mapping
 from typing import Final
 
+import httpx
 from pydantic import ConfigDict, TypeAdapter
 
 import litellm
@@ -41,8 +42,17 @@ def _raise_on_error_frame(chunk: Mapping[str, object]) -> None:
 
 
 class ModelResponseIterator:
-    def __init__(self, streaming_response, sync_stream: bool):
+    def __init__(self, streaming_response, sync_stream: bool, http_response: httpx.Response | None = None):
         self.streaming_response = streaming_response
+        self.http_response: Final = http_response
+
+    async def aclose(self) -> None:
+        if self.http_response is not None:
+            await self.http_response.aclose()
+
+    def close(self) -> None:
+        if self.http_response is not None:
+            self.http_response.close()
 
     def chunk_parser(self, chunk: dict) -> GenericStreamingChunk:
         try:

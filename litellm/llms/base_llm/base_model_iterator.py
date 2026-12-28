@@ -1,4 +1,3 @@
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -142,11 +141,29 @@ def raise_on_upstream_abort(chunk: object) -> None:
         raise upstream_abort_error()
 
 
+UPSTREAM_ERROR_WITHOUT_MESSAGE: Final = "The provider streamed an error event without a message"
+
+
 @dataclass(frozen=True, slots=True)
 class StreamErrorFrame:
     status_code: int
     message: str
     body: Mapping[str, object] | None
+    usage: Mapping[str, object] | None = None
+
+
+class _FrameUsage(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    prompt_tokens: int
+    completion_tokens: int
+    total_tokens: int | None = None
+
+
+def _frame_usage(usage: object) -> Mapping[str, object] | None:
+    try:
+        return MappingProxyType(_FrameUsage.model_validate(usage).model_dump(exclude_none=True))
+    except ValidationError:
+        return None
 
 
 class InBodyStreamError(Exception):
@@ -187,13 +204,15 @@ def stream_error_frame(chunk: Mapping[str, object]) -> StreamErrorFrame | None:
     if not error:
         return None
     error_object: Final = as_str_mapping(error)
+    usage: Final = _frame_usage(chunk.get("usage"))
     if error_object is None:
-        return StreamErrorFrame(status_code=500, message=str(error), body=None)
+        return StreamErrorFrame(status_code=500, message=str(error), body=None, usage=usage)
     message: Final = error_object.get("message")
     return StreamErrorFrame(
         status_code=_error_status_code(error_object),
-        message=message if isinstance(message, str) else json.dumps(error),
+        message=message if isinstance(message, str) else UPSTREAM_ERROR_WITHOUT_MESSAGE,
         body=error_object,
+        usage=usage,
     )
 
 

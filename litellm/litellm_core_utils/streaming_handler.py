@@ -3231,6 +3231,7 @@ class CustomStreamWrapper:
         except Exception as e:
             surfaced_error: Final = first_output_miss_or(self._surfaced_error(e))
             traceback_exception: Final = traceback.format_exc()
+            self._keep_error_frame_usage(e)
             self._record_partial_usage_for_failure()
             # LOG FAILURE - handle streaming failure logging in the _next_ object, remove `handle_failure` once it's deprecated
             if not is_resent_failure(surfaced_error):
@@ -3483,6 +3484,7 @@ class CustomStreamWrapper:
         self._handle_stream_fallback_error(surfaced_error)
 
     async def _dispatch_stream_failure(self, e: Exception, traceback_exception: str) -> None:
+        self._keep_error_frame_usage(e)
         try:
             if litellm.disable_token_counter is True and self.chunks:
                 await finish_even_if_cancelled(asyncify(self._record_partial_usage_for_failure)())
@@ -3554,6 +3556,13 @@ class CustomStreamWrapper:
             return None
         cost: Final[object] = self.logging_obj.model_call_details.get("response_cost")
         return recorded, cost if isinstance(cost, float) else 0.0
+
+    def _keep_error_frame_usage(self, error: BaseException) -> None:
+        cause: Final = error.__cause__
+        if isinstance(cause, InBodyStreamError) and cause.frame.usage is not None:
+            self.chunks.append(
+                ModelResponseStream(choices=[], model=self.model, usage=_usage_from_payload(cause.frame.usage))
+            )
 
     def _record_partial_usage_for_failure(self) -> None:
         """

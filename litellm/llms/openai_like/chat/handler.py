@@ -66,7 +66,7 @@ async def make_call(
         completion_stream = MockResponseIterator(model_response=model_response)
     else:
         completion_stream = ModelResponseIterator(
-            streaming_response=aiter_sse_lines(response.aiter_text()), sync_stream=False
+            streaming_response=aiter_sse_lines(response.aiter_text()), sync_stream=False, http_response=response
         )
     # LOGGING
     logging_obj.post_call(
@@ -106,7 +106,7 @@ def make_sync_call(
         completion_stream = MockResponseIterator(model_response=model_response)
     else:
         completion_stream = ModelResponseIterator(
-            streaming_response=iter_sse_lines(response.iter_text()), sync_stream=True
+            streaming_response=iter_sse_lines(response.iter_text()), sync_stream=True, http_response=response
         )
 
     # LOGGING
