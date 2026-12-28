@@ -126,6 +126,8 @@ attributes! {
     openai_chat_model_config: OpenaiChatModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
     openai_provider_config: OpenaiProviderCostMapConfig,
+    /// Whether OpenCode takes a replayed reasoning turn as thinking content parts for this model.
+    opencode_supports_thinking_content_parts: bool,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -733,6 +735,8 @@ mod tests {
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
+    #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
