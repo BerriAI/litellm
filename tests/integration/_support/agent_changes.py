@@ -399,7 +399,7 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
     gateway: Final = booted.at("on")
     marker: Final = "protected-" + uuid.uuid4().hex[:12]
     name: Final = "agent-" + uuid.uuid4().hex
-    with psycopg.connect(booted.database, autocommit=True) as db:
+    with psycopg.connect(booted.database, autocommit=True) as db, ExitStack() as accounts:
         before: Final = {
             table: frozenset(
                 row[0]
@@ -410,12 +410,19 @@ def world(booted: Fleet, *, owner_is_admin: bool = False) -> Iterator[World]:
             for table, key, _ in _TABLES.values()
         }
 
+        def remove_user(user_id: str) -> None:
+            db.execute('DELETE FROM "LiteLLM_VerificationToken" WHERE user_id = %s', (user_id,))
+            db.execute('DELETE FROM "LiteLLM_TeamMembership" WHERE user_id = %s', (user_id,))
+            db.execute('DELETE FROM "LiteLLM_UserTable" WHERE user_id = %s', (user_id,))
+
         def user(role: str) -> str:
-            return string_value(
+            identity: Final = string_value(
                 gateway.post(
                     "/user/new", {"user_id": f"person-{uuid.uuid4().hex}", "user_role": role, "auto_create_key": False}
                 )["user_id"]
             )
+            accounts.callback(remove_user, identity)
+            return identity
 
         def key(**fields: JsonValue) -> str:
             return string_value(gateway.post("/key/generate", fields)["key"])
