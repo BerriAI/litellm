@@ -91,6 +91,7 @@ class LDAPSyncSettings(BaseModel):
     max_run_seconds: int = Field(default=600, ge=1, le=86400)
     dry_run: bool = False
     allow_empty_groups: bool = False
+    disabled_user_filter: str | None = None
     bind_dn: str | None = None
     bind_password: SecretStr | None = None
     ca_cert_path: str | None = None
@@ -132,6 +133,13 @@ class LDAPSyncSettings(BaseModel):
     def validate_attribute(cls, value: str) -> str:
         if not value or not value[0].isalpha() or not all(char.isalnum() or char == "-" for char in value):
             raise ValueError("LDAP attributes must be plain attribute names")
+        return value
+
+    @field_validator("disabled_user_filter")
+    @classmethod
+    def validate_disabled_user_filter(cls, value: str | None) -> str | None:
+        if value is not None and not (value.startswith("(") and value.endswith(")")):
+            raise ValueError("disabled_user_filter must be a parenthesized LDAP filter")
         return value
 
     @model_validator(mode="after")

@@ -18,7 +18,6 @@ The price vocabulary (meter, band, channel, `When`, `Billing`) is explained in [
 - The stored breakdown rates carry every residency, FedRAMP, regional, geo and speed uplift the call names whatever the provider, while each total carries only its provider's (`llm_cost_calc/utils.py` `_cost_map_billed_rates`)
 - Bedrock applies geo only to a row it looked up by name, never to a registered or caller-given row, and never applies speed (`cost_calculator.py` `cost_per_token` bedrock branch, `llms/bedrock/cost_calculation.py`)
 - Bedrock raises on a geo value that is not a number and moves on to the next candidate, since nothing catches it (`llms/bedrock/cost_calculation.py`)
-- Bedrock bills one web search at the requested context size when the usage reports zero search requests (`tool_call_cost_tracking.py` `_billable_web_search_calls`)
 - A row without an input or output rate bills that direction at 0.0 instead of moving on to the next candidate (`utils.py` `_get_model_info_helper` defaults), listed in `Receipt::defaulted_to_zero`
 - With `requested_model_info_override` the stored breakdown and the web search fee read the catalog row the candidate names, not the override that priced the total (`cost_calculator.py` `completion_cost`, `tool_call_cost_tracking.py` `_resolve_model_info`)
 - Prompt-caching savings leave out the geo and speed uplifts the total carries (`llm_cost_calc/utils.py` `calculate_prompt_caching_savings`)

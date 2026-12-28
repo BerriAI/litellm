@@ -9,7 +9,7 @@ import pytest
 import yaml
 from integration._support.client import Gateway
 from integration._support.mcp import McpPeer, paginated_mcp_peer
-from integration._support.process import owned_proxy
+from integration._support.process import owned_proxy, owned_proxy_process
 from mcp import ClientSession, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, DiscoverResult, PaginatedRequestParams
@@ -22,9 +22,9 @@ MASTER_KEY: Final = "pagination-master-stub"
 
 @asynccontextmanager
 async def catalog_session(
-    gateway: Gateway, protocol: str = "2025-11-25", path: str = "/mcp/"
+    gateway: Gateway, protocol: str = "2025-11-25", path: str = "/mcp/", headers: Mapping[str, str] | None = None
 ) -> AsyncIterator[ClientSession]:
-    async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key}) as client:
+    async with httpx.AsyncClient(headers={"Authorization": "Bearer " + gateway.key, **(headers or {})}) as client:
         async with streamable_http_client(
             str(gateway.client.base_url).rstrip("/") + path, http_client=client
         ) as streams:
@@ -303,6 +303,62 @@ def test_cursor_rejects_changed_replica_configuration_before_dispatch(tmp_path: 
             owned_proxy(seed, tmp_path / "b", second_environment, config=second_config, **options) as b,
         ):
             asyncio.run(exercise(a, b, peer))
+
+
+@pytest.mark.parametrize(
+    ("changed", "failed_checks"),
+    [("caller_scope", "caller_scope"), ("snapshot", "snapshot"), ("server_ids", "snapshot, server_ids")],
+)
+def test_rejected_cursor_logs_the_failed_checks_without_credentials(
+    tmp_path: Path, changed: str, failed_checks: str
+) -> None:
+    credential: Final = "upstream-credential-never-logged"
+
+    async def exercise(a: Gateway, b: Gateway) -> str:
+        async with catalog_session(a) as session:
+            cursor: Final = (await session.list_tools()).next_cursor
+        assert cursor
+        headers: Final = {"x-mcp-auth": credential} if changed == "caller_scope" else None
+        async with catalog_session(b, headers=headers) as session:
+            with pytest.raises(MCPError, match="Pagination scope or snapshot changed; start a fresh listing"):
+                await session.list_tools(params=PaginatedRequestParams(cursor=cursor))
+        return cursor
+
+    with paginated_mcp_peer() as peer, httpx.Client() as client:
+        seed: Final = Gateway(client, MASTER_KEY, peer.url)
+        config: Final = config_file(tmp_path, peer.url)
+        second_config: Final = tmp_path / "second-proxy.yaml"
+        values: Final = yaml.safe_load(config.read_text())
+        if changed == "snapshot":
+            values["mcp_servers"]["pages"]["description"] = "changed registry definition"
+        if changed == "server_ids":
+            values["mcp_servers"]["spare"] = {"url": peer.url, "transport": "http"}
+        second_config.write_text(yaml.safe_dump(values))
+        environment: Final = {
+            "STORE_MODEL_IN_DB": "False",
+            "DISABLE_SCHEMA_UPDATE": "true",
+            "LITELLM_SALT_KEY": "shared-pagination-test",
+        }
+        with (
+            owned_proxy(
+                seed, tmp_path / "a", environment, config=config, database_setup=(), remove_environment=REMOVE_DATABASE
+            ) as a,
+            owned_proxy_process(
+                seed,
+                tmp_path / "b",
+                environment,
+                config=second_config,
+                database_setup=(),
+                remove_environment=REMOVE_DATABASE,
+            ) as b,
+        ):
+            cursor: Final = asyncio.run(exercise(a, b.gateway))
+            log: Final = b.log.read_text()
+
+    rejections: Final = tuple(line for line in log.splitlines() if "pagination cursor rejected" in line)
+    assert len(rejections) == 1, log[-4000:]
+    assert f"failed checks: {failed_checks};" in rejections[0]
+    assert not any(secret in rejections[0] for secret in (credential, MASTER_KEY, cursor))
 
 
 def test_pages_preserve_supported_protocol_versions(tmp_path: Path) -> None:

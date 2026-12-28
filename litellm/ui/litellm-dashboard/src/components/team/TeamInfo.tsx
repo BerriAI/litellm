@@ -119,6 +119,7 @@ import {
   mcpServersForIdentifier,
   resolveEffectiveMcpServers,
   type EffectiveMcpServer,
+  mcpNamedAccessGroups,
 } from "../mcp_server_management/effectiveMcpServers";
 import type { MCPServer } from "../mcp_tools/types";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
@@ -1561,6 +1562,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     info.access_group_details,
     (grant) => grant.mcp_server_ids,
   );
+  const toolGrantingAccessGroups = mcpNamedAccessGroups(info.access_group_ids ?? [], allAccessGroups);
   const inheritedAgents = computeInheritedGrants(
     info.access_group_agent_ids,
     info.access_group_details,
@@ -1905,6 +1907,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           <ObjectPermissionsView
             objectPermission={info.object_permission}
             inheritedMcpServers={inheritedMcpServers}
+            toolGrantingAccessGroups={toolGrantingAccessGroups}
             inheritedAgents={inheritedAgents}
             inheritedSkills={inheritedSkills}
             inheritedVectorStores={inheritedVectorStores}
@@ -2989,6 +2992,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               <ObjectPermissionsView
                 objectPermission={info.object_permission}
                 inheritedMcpServers={inheritedMcpServers}
+                toolGrantingAccessGroups={toolGrantingAccessGroups}
                 inheritedAgents={inheritedAgents}
                 inheritedSkills={inheritedSkills}
                 inheritedVectorStores={inheritedVectorStores}

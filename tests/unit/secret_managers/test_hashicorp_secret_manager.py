@@ -17,10 +17,15 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm.proxy.proxy_server
 from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
+from litellm.secret_managers.main import read_fresh_secret_from_manager, read_secret_from_manager
+from litellm.types.secret_managers.main import KeyManagementSettings
 
 VAULT_ADDR: Final = "http://vault.test:8200"
 LOGIN_RESPONSE: Final = {"auth": {"client_token": "hvs.login-token", "lease_duration": 3600}}
 SECRET_RESPONSE: Final = {"data": {"data": {"key": "sk-from-vault", "password": "pw-from-vault"}}}
+PRIMARY_RESPONSE: Final = {
+    "data": {"data": {"api_key": "decoy", "FIRST_KEY": "first-value", "WANTED_KEY": "wanted-value"}}
+}
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 NAMESPACE_ENV_VARS: Final = ("HCP_VAULT_NAMESPACE", "HCP_VAULT_LOGIN_NAMESPACE", "HCP_VAULT_SECRET_NAMESPACE")
@@ -179,6 +184,60 @@ async def test_hcp_vault_data_key_names_the_field_read_and_written_unless_team_s
     )
     await manager.async_write_secret("DB_CREDS", "value-mock")
     assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"password": "value-mock"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_primary_secret_name_reads_each_reference_from_its_own_field_of_the_global_primary_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(
+        monkeypatch,
+        {
+            "HCP_VAULT_SECRET_NAMESPACE": "teams/team-a",
+            "HCP_VAULT_PATH_PREFIX": "litellm",
+            "HCP_VAULT_DATA_KEY": "api_key",
+        },
+    )
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    primary_route: Final = respx.get(f"{VAULT_ADDR}/v1/teams/team-a/secret/data/litellm/provider-keys").respond(
+        json=PRIMARY_RESPONSE
+    )
+    team_params: Final = {"secret_manager_settings": {"namespace": "teams/team-b", "mount": "kv", "data": "api_key"}}
+    fields: Final = PRIMARY_RESPONSE["data"]["data"]
+
+    wanted: Final = manager.sync_read_secret("WANTED_KEY", primary_secret_name="provider-keys")
+    first: Final = await manager.async_read_secret(
+        "FIRST_KEY", optional_params=team_params, primary_secret_name="provider-keys"
+    )
+    absent: Final = manager.sync_read_secret("ABSENT_KEY", primary_secret_name="provider-keys")
+
+    assert (wanted, first, absent) == (fields["WANTED_KEY"], fields["FIRST_KEY"], None)
+    assert primary_route.call_count == 1
+
+
+@respx.mock
+def test_a_fresh_read_of_a_reference_in_the_primary_secret_sees_the_rotated_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(primary_secret_name="provider-keys"))
+    _ = _build_manager(monkeypatch, {})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/secret/data/provider-keys").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"data": {"REDIS_PASSWORD": "before-rotation"}}}),
+            httpx.Response(200, json={"data": {"data": {"REDIS_PASSWORD": "after-rotation"}}}),
+        ]
+    )
+
+    first: Final = read_secret_from_manager("REDIS_PASSWORD")
+    cached: Final = read_secret_from_manager("REDIS_PASSWORD")
+    fresh: Final = read_fresh_secret_from_manager("REDIS_PASSWORD")
+
+    assert (first, cached, fresh, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)
 
 
 @pytest.mark.asyncio
