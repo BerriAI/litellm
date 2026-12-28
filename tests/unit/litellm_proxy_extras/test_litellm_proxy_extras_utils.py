@@ -2064,7 +2064,30 @@ class TestStripPrismaQueryParamsClientIdentity:
         assert key.public_key() == identity.client_public_key
         assert pairs["sslpassword"] != "p12-pass"
 
-    @pytest.mark.skipif(sys.platform != "linux", reason="only Linux has in-memory files libpq can open by path")
+    def test_a_python_without_memfd_create_writes_the_files_to_a_folder(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+        folder: Final = tmp_path / "folder"
+        folder.mkdir()
+        monkeypatch.delattr(os, "memfd_create", raising=False)
+
+        pairs: Final = dict(
+            with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12)), ("sslpassword", "p12-pass")),
+                (("sslmode", "require"),),
+                folders=(str(folder),),
+            )
+        )
+
+        assert Path(pairs["sslkey"]).parent.parent == folder
+        key: Final = load_pem_private_key(Path(pairs["sslkey"]).read_bytes(), pairs["sslpassword"].encode())
+        assert key.public_key() == identity.client_public_key
+
+    @pytest.mark.skipif(
+        sys.platform != "linux" or not hasattr(os, "memfd_create"),
+        reason="only a Linux Python with os.memfd_create makes in-memory files libpq can open by path",
+    )
     def test_on_linux_the_converted_files_live_in_memory_and_no_folder_holds_them(self, tmp_path: Path) -> None:
         identity: Final = _client_identity(tmp_path, "p12-pass")
         folder: Final = tmp_path / "folder"

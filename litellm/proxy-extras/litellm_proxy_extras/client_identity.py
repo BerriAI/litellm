@@ -97,7 +97,7 @@ def _convert(
 
 
 def _memory_files(cert_pem: bytes, key_pem: bytes) -> tuple[str, str] | None:
-    if sys.platform != "linux" or not Path("/proc/self/fd").is_dir():
+    if sys.platform != "linux" or not hasattr(os, "memfd_create") or not Path("/proc/self/fd").is_dir():
         return None
     try:
         return _memory_file(cert_pem), _memory_file(key_pem)
