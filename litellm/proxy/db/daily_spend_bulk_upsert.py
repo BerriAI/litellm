@@ -34,6 +34,9 @@ class DailySpendTable:
     name: str
     entity_id_column: str
     carries_request_id: bool = False
+    # The user is not part of the unique key, because pods of an older release name that key
+    # in their upserts. A row that several users share therefore records no user at all.
+    carries_user_id: bool = False
     parent_id_columns: tuple[str, ...] = ()
     # The customer table arbitrates on a bounded hash of its identity (model group
     # included) stored in ``id``, so three long customer ids never exceed an index entry
@@ -63,6 +66,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             name="LiteLLM_DailyTagSpend",
             entity_id_column="tag",
             carries_request_id=True,
+            carries_user_id=True,
         ),
     }
 )
@@ -181,6 +185,14 @@ def hashed_row_id(table: DailySpendTable, key: tuple[str, ...]) -> str:
     return sha256(dumps(pairs, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+def _only_user_id(rows: Sequence[SpendRow]) -> str | None:
+    """The one user behind the rows, '' when they have none or several, None when no row says."""
+    recorded: Final = frozenset(_as_text(row["user_id"]) for row in rows if row.get("user_id") is not None)
+    if not recorded:
+        return None
+    return next(iter(recorded)) if len(recorded) == 1 else ""
+
+
 def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
     if len(group) == 1:
         return group[0]
@@ -196,6 +208,7 @@ def _merge(table: DailySpendTable, group: Sequence[SpendRow]) -> SpendRow:
             if table.records_cache_cost
             else {}
         ),
+        **({"user_id": _only_user_id(group)} if table.carries_user_id else {}),
     }
 
 
@@ -236,6 +249,7 @@ def _row_params(
             else ()
         ),
         *((None if request_id is None else _as_text(request_id),) if table.carries_request_id else ()),
+        *((_only_user_id((transaction,)),) if table.carries_user_id else ()),
     )
 
 
@@ -250,6 +264,7 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
         *_SPEND_COLUMNS,
         *(("cache_cost", "priced_cache_tokens") if table.records_cache_cost else ()),
         *(("request_id",) if table.carries_request_id else ()),
+        *(("user_id",) if table.carries_user_id else ()),
     )
 
 
@@ -284,12 +299,19 @@ def build_bulk_upsert(
         if table.carries_request_id
         else ""
     )
+    user_id_update: Final = (
+        f', "user_id" = CASE WHEN EXCLUDED."user_id" IS NULL THEN {quoted_table}."user_id" '
+        f'WHEN COALESCE({quoted_table}."user_id", EXCLUDED."user_id") = EXCLUDED."user_id" '
+        "THEN EXCLUDED.\"user_id\" ELSE '' END"
+        if table.carries_user_id
+        else ""
+    )
     conflict_columns: Final = ("id",) if table.hashed_identity else (*_identity_columns(table), *defaulted_key_columns)
     sql: Final = (
         f'INSERT INTO {quoted_table} ({_quoted(columns)}, "updated_at")\n'
         f"VALUES {rows}\n"
         f"ON CONFLICT ({_quoted(conflict_columns)}) DO UPDATE SET\n"
-        f"  {increments}{request_id_update},\n"
+        f"  {increments}{request_id_update}{user_id_update},\n"
         f"  \"updated_at\" = (NOW() AT TIME ZONE 'UTC')"
     )
     return sql, tuple(value for key, transaction in batch for value in _row_params(table, key, transaction))

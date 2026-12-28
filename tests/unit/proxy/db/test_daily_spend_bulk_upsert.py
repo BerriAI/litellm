@@ -95,10 +95,10 @@ def test_one_statement_carries_every_row_in_the_batch():
 
     assert sql.count("INSERT INTO") == 1
     assert len(re.findall(r"ON CONFLICT", sql)) == 1
-    # 27 bound columns per row plus the inlined updated_at, so the row count is what
+    # 28 bound columns per row plus the inlined updated_at, so the row count is what
     # separates one multi-row statement from a hundred single-row ones.
-    assert len(params) == 100 * 27
-    assert "$2600::text" in sql
+    assert len(params) == 100 * 28
+    assert "$2800::text" in sql
     assert sql.count("(NOW() AT TIME ZONE 'UTC')") == 100 + 1
 
 
@@ -156,6 +156,26 @@ def test_request_id_is_preserved_when_a_later_batch_carries_none():
 
     assert '"request_id" = COALESCE(EXCLUDED."request_id", "LiteLLM_DailyTagSpend"."request_id")' in sql
     assert None in params
+
+
+@pytest.mark.parametrize(
+    ("user_ids", "stored"),
+    [
+        (("alice", "alice"), "alice"),
+        (("alice", "bob"), ""),
+        (("alice", ""), ""),
+        (("alice", None), "alice"),
+        ((None, None), None),
+        (("", ""), ""),
+    ],
+)
+def test_a_tag_row_names_a_user_only_when_every_request_on_it_is_theirs(user_ids, stored):
+    merged = merge_by_conflict_key(TAG_TABLE, tuple(tag_txn(user_id=user_id) for user_id in user_ids))
+
+    assert [(row["user_id"], row["api_requests"]) for _, row in merged] == [(stored, 2)]
+    sql, params = build_bulk_upsert(TAG_TABLE, merged)
+    columns = sql.split("(", 1)[1].split(")", 1)[0].replace('"', "").split(", ")
+    assert params[columns.index("user_id")] == stored
 
 
 def test_non_tag_tables_carry_no_request_id_column():

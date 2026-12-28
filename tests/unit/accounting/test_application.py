@@ -3,6 +3,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Final
 
+import pytest
+
 from litellm.accounting.delivery_projection import project_deliveries
 from litellm.accounting.projection import Contribution
 from litellm.proxy.common_utils.customer_usage import CUSTOMER_USAGE_METADATA_KEY, CustomerUsageAttribution
@@ -31,6 +33,38 @@ def contribution(alias: str, provider: str, spend: float) -> Contribution:
         }
     )
     return next(item for item in project_deliveries((delivery,)) if item.table == "LiteLLM_DailyCustomerMemberSpend")
+
+
+@pytest.mark.parametrize(
+    ("users", "stored"), [(("alice", "alice"), "alice"), (("alice", "bob"), ""), (("u" * 3000,), "u" * 3000)]
+)
+def test_a_daily_tag_row_stores_the_user_unless_its_key_served_several(users: tuple[str, ...], stored: str) -> None:
+    deliveries: Final = tuple(
+        DeliveryProjection(
+            {
+                "request_id": f"request-{index}",
+                "startTime": datetime(2026, 1, 1, tzinfo=timezone.utc).isoformat(),
+                "api_key": "one-key",
+                "model": "model",
+                "model_group": "model",
+                "custom_llm_provider": "provider",
+                "user": user,
+                "request_tags": ["User-Agent: cli"],
+                "status": "success",
+                "spend": 1.0,
+                "metadata": {},
+            }
+        )
+        for index, user in enumerate(users)
+    )
+    merged: Final = merge_by_conflict_key(
+        DAILY_SPEND_TABLES["tag"],
+        tuple(_row(item) for item in project_deliveries(deliveries) if item.table == "LiteLLM_DailyTagSpend"),
+    )
+
+    assert [(row["user_id"], row["api_requests"], row["spend"]) for _, row in merged] == [
+        (stored, len(users), len(users))
+    ]
 
 
 def _number(value: object) -> float:
