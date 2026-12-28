@@ -89,9 +89,9 @@ const OrganizationInfoView: React.FC<OrganizationInfoProps> = ({
       setIsAddMemberModalVisible(false);
       queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     } catch (error) {
-      const isRefusal =
-        error instanceof ApiError && error.status >= 400 && error.status < 500 && typeof error.body === "object";
-      toast.fromError(isRefusal ? error : t("organizations.view.toasts.memberAddFailed"));
+      const isRefusal = error instanceof ApiError && Math.floor(error.status / 100) === 4;
+      const hasReason = isRefusal && typeof error.body === "object";
+      toast.fromError(hasReason ? error : t("organizations.view.toasts.memberAddFailed"));
       console.error("Error adding organization member:", error);
     }
   };
