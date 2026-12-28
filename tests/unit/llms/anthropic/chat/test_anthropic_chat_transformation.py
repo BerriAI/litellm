@@ -7479,7 +7479,7 @@ def test_is_anthropic_usage_object_rejects_responses_api_usage():
         ("claude-fable-6-1", None),
         ("claude-opus-5-5", None),
         ("claude-sonnet-5-5", {"type": "between_tools"}),
-        ("claude-sonnet-5-6", {"type": "between_tools"}),
+        ("claude-sonnet-5-6", None),
         ("claude-opus-5", {"type": "disabled"}),
         ("claude-sonnet-5", {"type": "disabled"}),
         ("claude-opus-4-8", {"type": "disabled"}),

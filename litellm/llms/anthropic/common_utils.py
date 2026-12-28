@@ -2,6 +2,7 @@
 This file contains common utils for anthropic calls.
 """
 
+import base64
 import copy
 import json
 import os
@@ -228,6 +229,7 @@ OBJECT_LIST_ADAPTER: Final = TypeAdapter(list[object])
 _SERVER_TOOL_CALLS_ADAPTER: Final = TypeAdapter(tuple[ChatCompletionAssistantToolCall, ...])
 _SERVER_TOOL_CALL_ADAPTER: Final = TypeAdapter(ChatCompletionAssistantToolCall)
 _SERVER_CALL_FIELD_KEYS: Final = ("server_tool_calls", "web_search_calls")
+_SERVER_STATE_FIELD_KEYS: Final = ("server_tool_calls", "tool_results", "container")
 _WEB_SEARCH_CALL_ADAPTER: Final = TypeAdapter(ResponseFunctionWebSearch)
 _TOOL_CALL_FIELDS_ADAPTER: Final = TypeAdapter(Mapping[str, object])
 _DECODED_JSON: Final = TypeAdapter(object)
@@ -252,6 +254,42 @@ def is_claude_tool_target(custom_llm_provider: str | None, model: str) -> bool:
 
 def is_claude_model_target(custom_llm_provider: str | None, model: str) -> bool:
     return "claude" in model.lower() and is_claude_tool_target(custom_llm_provider, model)
+
+
+_SIGNED_MODEL_NAME_RE: Final = re.compile(rb"\x32([\x07-\x7f])(claude-[a-zA-Z0-9.@-]+)")
+
+
+def _decoded_signature(thinking_block: object) -> bytes | None:
+    signature: Final = message_field(thinking_block, "signature") or message_field(thinking_block, "data")
+    if not isinstance(signature, str):
+        return None
+    try:
+        return base64.b64decode(signature)
+    except ValueError:
+        return None
+
+
+def thinking_block_writer(thinking_block: object) -> str | None:
+    """
+    Claude signs a thinking block with a protobuf message whose field 6 is the
+    name of the model that wrote it, stored as a length byte then the name.
+    Newer models encrypt that part, so their blocks give ``None``.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    name: Final = None if signed is None else _SIGNED_MODEL_NAME_RE.search(signed)
+    return None if name is None else name[2][: name[1][0]].decode()
+
+
+_SIGNED_NARRATION_KIND: Final = b"\x42\x09narration"
+
+
+def is_narration_block(thinking_block: object) -> bool:
+    """
+    Field 8 of the signature is the kind of block. Claude 5.6 writes a
+    ``narration`` block straight after a ``thinking`` one, with no step between.
+    """
+    signed: Final = _decoded_signature(thinking_block)
+    return signed is not None and _SIGNED_NARRATION_KIND in signed
 
 
 _UNSIGNED_THINKING_DOMAINS: Final = (
@@ -1347,10 +1385,11 @@ class AnthropicModelInfo(BaseLLMModelInfo):
         model does not resolve under that provider or the resolved entry has no
         opinion on ``key``.
         """
+        from litellm.litellm_core_utils.get_llm_provider_logic import resolve_model_and_provider_for_metadata
         from litellm.utils import get_model_info_helper
 
         try:
-            resolved_model, resolved_provider, _, _ = litellm.get_llm_provider(
+            resolved_model, resolved_provider = resolve_model_and_provider_for_metadata(
                 model=model, custom_llm_provider=custom_llm_provider
             )
             value: Final = get_model_info_helper(model=resolved_model, custom_llm_provider=resolved_provider).get(key)
@@ -3082,6 +3121,11 @@ def tool_calls_with_server_tool_calls(
         if (call := _client_message_tool_call(tool_call)) is not None
     )
     return (*anthropic_server_tool_calls(message), *client_tool_calls)
+
+
+def carries_anthropic_server_state(holder: object) -> bool:
+    fields: Final = validated_object_mapping(message_field(holder, "provider_specific_fields")) or {}
+    return any(fields.get(key) for key in _SERVER_STATE_FIELD_KEYS)
 
 
 def anthropic_server_call_fields(holder: object) -> Mapping[str, object]:
