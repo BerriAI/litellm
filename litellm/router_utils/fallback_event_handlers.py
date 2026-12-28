@@ -58,7 +58,7 @@ class AttemptedFallbackTargets:
         self._skip_reasons.setdefault(target, reason)
 
 
-def _stripped_model_groups(model_group: str) -> frozenset[str]:
+def provider_stripped_model_groups(model_group: str) -> frozenset[str]:
     """
     Handles wildcard routing scenario
 
@@ -249,7 +249,7 @@ def get_fallback_model_group(
     fallback_model_group: list[str] | None = None
     fallback_keys: Final = tuple(next(iter(item)) for item in fallbacks if isinstance(item, dict) and item)
     prefixed_model_group: Final = _provider_prefixed_model_group(model_group, fallback_keys)
-    stripped_model_groups: Final = _stripped_model_groups(model_group)
+    stripped_model_groups: Final = provider_stripped_model_groups(model_group)
     ## check for specific model group-specific fallbacks
     for idx, item in enumerate(fallbacks):
         if isinstance(item, dict):

@@ -427,6 +427,12 @@ async def _with_outputs_a_reachable_route_returns(
     )
     routed: Final = {
         **request_body,
+        "metadata": {**(as_str_mapping(request_body.get("metadata")) or {}), "user_api_key_auth": valid_token},
+        **(
+            {"litellm_metadata": as_str_mapping(request_body.get("litellm_metadata")) or {}}
+            if "litellm_metadata" in request_body
+            else {}
+        ),
         **({} if router_settings is None else {"router_settings_override": router_settings}),
         **({"disable_fallbacks": key_disables_fallbacks} if isinstance(key_disables_fallbacks, bool) else {}),
     }

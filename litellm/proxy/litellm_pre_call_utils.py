@@ -4563,14 +4563,14 @@ def _fallback_edges(
     and its provider-stripped suffix, plus the router matcher run over the fuzzy
     entries that have not fired yet (tracked in ``fired_fuzzy`` by
     ``(list_index, entry_index)``), so each entry's targets are expanded once."""
-    from litellm.router_api import fallback_chain
+    from litellm.router_api import fallback_chain, provider_stripped_fallback_keys
 
-    stripped: Final = model_group.split("/", 1)[1] if "/" in model_group else None
+    stripped: Final = frozenset(model_group.split("/", 1)[1:]) | provider_stripped_fallback_keys(model_group)
     targets: Final[set[str]] = set()  # mutable-ok: accumulates fallback targets
     for list_index, (exact, fuzzy) in enumerate(indexed_lists):
         targets.update(exact.get(model_group, ()))
-        if stripped is not None:
-            targets.update(exact.get(stripped, ()))
+        for stripped_group in stripped:
+            targets.update(exact.get(stripped_group, ()))
         pending = tuple(index for index in range(len(fuzzy)) if (list_index, index) not in fired_fuzzy)
         if not pending:
             continue
@@ -4613,32 +4613,32 @@ def _fallback_target_groups(
         _index_fallback_list(fallback_list)
         for fallback_list in _fallback_lists(data, llm_router, router_settings, team_router_settings)
     )
+    return _fallback_closure(indexed, frozenset((model_group,)))
+
+
+def _fallback_closure(indexed: Sequence[_FallbackIndex], starts: frozenset[str]) -> frozenset[str]:
     seen: Final[set[str]] = set()  # mutable-ok: BFS visited set
-    frontier: Final[list[str]] = [model_group]  # mutable-ok: BFS work list
+    frontier: Final[list[str]] = list(starts)  # mutable-ok: BFS work list
     fired_fuzzy: Final[set[tuple[int, int]]] = set()  # mutable-ok: fired (list, entry) indexes
     while frontier:
         group = frontier.pop()
         for target in _fallback_edges(indexed, group, fired_fuzzy):
-            if target not in seen and target != model_group:
+            if target not in seen and target not in starts:
                 seen.add(target)
                 frontier.append(target)
     return frozenset(seen)
 
 
 def reachable_fallback_groups(
-    llm_router: litellm.Router, data: Mapping[str, object], model_group: str
+    llm_router: litellm.Router, data: Mapping[str, object], model_groups: Iterable[str]
 ) -> frozenset[str]:
     if data.get("disable_fallbacks") is True:
         return frozenset()
     override: Final = as_str_mapping(data.get("router_settings_override"))
-    entries: Final = itertools.chain.from_iterable(_fallback_lists(data, llm_router, override, None))
-    named: Final = frozenset(filter(None, map(_fallback_target_name, entries)))
-    return frozenset(
-        itertools.chain(
-            named,
-            *(_fallback_target_groups(llm_router, data, override, None, group) for group in (model_group, *named)),
-        )
-    )
+    fallback_lists: Final = _fallback_lists(data, llm_router, override, None)
+    named: Final = frozenset(filter(None, map(_fallback_target_name, itertools.chain.from_iterable(fallback_lists))))
+    indexed: Final = tuple(map(_index_fallback_list, fallback_lists))
+    return named | _fallback_closure(indexed, frozenset((*model_groups, *named)))
 
 
 def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str, object]) -> bool:
@@ -4650,15 +4650,24 @@ def fallback_targets_carry_params(llm_router: litellm.Router, data: Mapping[str,
 
 
 def _names_a_target_with_its_own_params(value: object) -> bool:
-    entries: Final = as_object_list(value)
-    if entries is not None:
-        return any(map(_names_a_target_with_its_own_params, entries))
+    if as_object_list(value) is not None:
+        return True
     entry: Final = as_str_mapping(value)
     if entry is None:
         return False
     if "model" in entry:
         return len(entry) > 1
-    return any(map(_names_a_target_with_its_own_params, entry.values()))
+    return any(map(_lists_a_target_with_its_own_params, entry.values()))
+
+
+def _lists_a_target_with_its_own_params(value: object) -> bool:
+    targets: Final = as_object_list(value)
+    return any(map(_carries_its_own_params, (value,) if targets is None else targets))
+
+
+def _carries_its_own_params(target: object) -> bool:
+    fields: Final = as_str_mapping(target)
+    return fields is not None and any(name != "model" for name in fields)
 
 
 def _per_user_credential_names_for_groups(

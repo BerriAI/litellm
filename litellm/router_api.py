@@ -358,6 +358,13 @@ def fallbacks_disabled(request_kwargs: Mapping[str, object]) -> bool:
     return fallbacks_disabled_for_request(kwargs=request_kwargs)
 
 
+def provider_stripped_fallback_keys(model_group: str) -> frozenset[str]:
+    """The fallback keys ``model_group`` matches once a provider prefix is stripped, every copy of it included."""
+    from litellm.router_utils.fallback_event_handlers import provider_stripped_model_groups
+
+    return provider_stripped_model_groups(model_group)
+
+
 def references_provider_scoped_resource(request_kwargs: Mapping[str, object]) -> bool:
     """Whether the request names a file, batch or fine-tuning job that only its own provider knows."""
     from litellm.router_utils.fallback_event_handlers import PROVIDER_SCOPED_RESOURCE_KEYS

@@ -144,7 +144,7 @@ if TYPE_CHECKING:
     )
     from litellm.types.agents import AgentResponse
     from litellm.types.responses.streaming_websocket import ResponsesWsFrameQuotaSettlement
-    from litellm.types.router import Deployment, GenericLiteLLMParams
+    from litellm.types.router import Deployment, GenericLiteLLMParams, LiteLLM_Params
 
     Span = _Span
     InternalUsageCache = _InternalUsageCache
@@ -409,9 +409,10 @@ _ROUTE_CHANGING_FIELDS: Final = (
     "custom_llm_provider",
     "user_config",
     "litellm_credential_name",
+    "specific_deployment",
     *_COMPLETION_REROUTE_FIELDS,
 )
-_CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", *_COMPLETION_REROUTE_FIELDS)
+_CALL_TIME_REROUTE_FIELDS: Final = ("fallbacks", "silent_model", *_COMPLETION_REROUTE_FIELDS)
 
 
 def forwards_every_choice(params: Mapping[str, object]) -> bool:
@@ -436,8 +437,10 @@ def _returns_every_chat_choice(model: str, litellm_params: "GenericLiteLLMParams
 
     if forwards_every_choice(_REQUEST_RATE_LIMIT_DATA.validate_python(litellm_params.model_extra or {})):
         return True
+    extra: Final = litellm_params.model_extra or {}
+    base_url: Final = extra.get("base_url")
     resolved_model, provider = resolve_model_and_provider_for_metadata(
-        model, litellm_params.custom_llm_provider, litellm_params.api_base
+        model, litellm_params.custom_llm_provider, base_url if isinstance(base_url, str) else litellm_params.api_base
     )
     supported: Final = _SUPPORTED_PARAMS.validate_python(
         litellm.get_supported_openai_params(model=resolved_model, custom_llm_provider=provider)
@@ -467,6 +470,7 @@ _ROUTE_FIELDS: Final = (
     "model",
     "custom_llm_provider",
     "api_base",
+    "base_url",
     "base_model",
     "allowed_openai_params",
     "extra_body",
@@ -476,6 +480,7 @@ _ROUTE_FIELDS: Final = (
     "azure",
     "mock_response",
     "mock_tool_calls",
+    "silent_model",
 )
 
 
@@ -502,9 +507,9 @@ def _as_called(params: Mapping[str, object]) -> Mapping[str, object] | None:
 
 
 def _as_listed_and_as_called(
-    entry: "Mapping[str, object] | Deployment",
+    entry: "Mapping[str, object] | Deployment", defaults: Mapping[str, object]
 ) -> tuple[Mapping[str, object] | None, ...]:
-    listed: Final = _route_params(entry)
+    listed: Final = {**_route_params(entry), **defaults}
     return (listed, _as_called(listed))
 
 
@@ -525,10 +530,17 @@ def _custom_handler_types() -> tuple[tuple[str, type], ...]:
 
 @functools.lru_cache(maxsize=4096)
 def _route_returns_every_output_cached(route: _Route, outputs: RequestedOutputs) -> bool:
+    litellm_params: Final = _validated_route_params(route.params)
+    return litellm_params is None or _route_returns_every_output(litellm_params.model, litellm_params, outputs)
+
+
+def _validated_route_params(params: Mapping[str, object]) -> "LiteLLM_Params | None":
     from litellm.types.router import LiteLLM_Params
 
-    litellm_params: Final = LiteLLM_Params.model_validate(route.params)
-    return _route_returns_every_output(litellm_params.model, litellm_params, outputs)
+    try:
+        return LiteLLM_Params.model_validate(params)
+    except ValidationError:
+        return None
 
 
 def group_returns_every_output(
@@ -552,7 +564,7 @@ def group_returns_every_output(
         else registry.deployment(model)
     )
     serving: Final = (named,) if named is not None else tuple(registry.deployments(model, team_id=team_id) or ())
-    called: Final = tuple(itertools.chain.from_iterable(_as_listed_and_as_called(entry) for entry in serving))
+    called: Final = tuple(itertools.chain.from_iterable(_as_listed_and_as_called(entry, defaults) for entry in serving))
     if not called or None in called:
         return True
     routes: Final = MappingProxyType({_route_key(params): params for params in called if params is not None})
@@ -570,6 +582,7 @@ def resolve_returned_outputs(
     outputs: RequestedOutputs,
 ) -> bool:
     from litellm.integrations.custom_guardrail import get_session_id_from_request_data
+    from litellm.litellm_core_utils.routing_common_utils import is_proxy_admin_request
     from litellm.proxy.litellm_pre_call_utils import fallback_targets_carry_params
 
     if router is None or "," in model or keeps_every_output(request, outputs):
@@ -580,6 +593,11 @@ def resolve_returned_outputs(
     alias_maps: Final = (router.registry().aliases(), override.get("model_group_alias"))  # pyright: ignore[reportUnknownMemberType]  # registry().aliases() is the untyped model_group_alias dict
     named: Final = frozenset((model, *_sensitive_data_route_targets()))
     groups: Final = _reachable_groups(router, request, team_id, alias_maps, named)
+    registry: Final = router.registry()
+    if team_id is None and is_proxy_admin_request(request):
+        unlisted: Final = groups - frozenset(registry.names(kind="group_set"))
+        if not unlisted.isdisjoint(registry.names(kind="team_public")):
+            return True
     served: Final = sorted(
         group for group in groups if _alias_target(alias_maps, group) is None or _serves(router, group, team_id)
     )
@@ -633,23 +651,23 @@ def _with_next_hops(
     alias_maps: Sequence[object],
     state: tuple[frozenset[str], frozenset[str]],
 ) -> tuple[frozenset[str], frozenset[str]]:
+    from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
+
     seen, frontier = state
     hops: Final = frozenset(
-        itertools.chain.from_iterable(_next_groups(router, request, team_id, alias_maps, group) for group in frontier)
+        itertools.chain(
+            itertools.chain.from_iterable(_next_groups(router, team_id, alias_maps, group) for group in frontier),
+            reachable_fallback_groups(router, request, frontier),
+        )
     )
     return seen | hops, hops - seen
 
 
-def _next_groups(
-    router: "Router", request: Mapping[str, object], team_id: str | None, alias_maps: Sequence[object], group: str
-) -> Iterator[str]:
-    from litellm.proxy.litellm_pre_call_utils import reachable_fallback_groups
-
+def _next_groups(router: "Router", team_id: str | None, alias_maps: Sequence[object], group: str) -> Iterator[str]:
     target: Final = _alias_target(alias_maps, group)
     if target is not None:
         yield target
     yield from map(_group_of, router.registry().deployments(group, team_id=team_id) or ())
-    yield from reachable_fallback_groups(router, request, group)
 
 
 def _group_of(entry: "Mapping[str, object] | Deployment") -> str:

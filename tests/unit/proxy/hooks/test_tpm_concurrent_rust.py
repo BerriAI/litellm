@@ -20,10 +20,11 @@ import copy
 import io
 import json
 import math
+import time
 import tracemalloc
 from collections.abc import AsyncIterator, Mapping, Sequence
 from dataclasses import dataclass, field
-from functools import partial
+from functools import partial, reduce
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -991,7 +992,9 @@ async def test_generate_content_reserves_only_the_candidates_its_deployments_ret
         else []
     )
     contents: Final = [{"role": "user", "parts": [{"text": "Hello"}, *image_parts]}]
-    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": "genai-group", "contents": contents}, call_type)
+    input_tokens, _ = estimate_input_and_output_tokens(
+        handler, {"model": "genai-group", "contents": contents}, call_type
+    )
     data: Final = {
         "model": "genai-group",
         "contents": contents,
@@ -1011,7 +1014,9 @@ async def test_generate_content_reserves_only_the_candidates_its_deployments_ret
     assert data[config_field] == {"maxOutputTokens": 50, candidate_count_field: 3}
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-haiku-5-5", "vertex_ai/gemini-3.8-flash", "an-alias-no-router-knows"])
+@pytest.mark.parametrize(
+    "model", ["anthropic/claude-haiku-5-5", "vertex_ai/gemini-3.8-flash", "an-alias-no-router-knows"]
+)
 def test_a_model_no_deployment_lists_keeps_every_candidate(model: str) -> None:
     router: Final = Router(model_list=[{"model_name": "other-group", "litellm_params": {"model": "openai/gpt-5.5"}}])
 
@@ -1031,7 +1036,9 @@ async def _reserved_output_candidates(router: Router, model: str, request: Mappi
         returned_outputs_resolver=partial(resolve_returned_outputs, router),
     )
     contents: Final = [{"role": "user", "parts": [{"text": "Hello"}]}]
-    input_tokens, _ = estimate_input_and_output_tokens(handler, {"model": model, "contents": contents}, "agenerate_content")
+    input_tokens, _ = estimate_input_and_output_tokens(
+        handler, {"model": model, "contents": contents}, "agenerate_content"
+    )
     await handler.async_pre_call_hook(
         user_api_key_dict=UserAPIKeyAuth(api_key=hash_token("sk-genai-fallbacks"), tpm_limit=1_000_000),
         cache=cache,
@@ -1099,6 +1106,9 @@ async def test_generate_content_reserves_every_candidate_a_fallback_can_return(
 
 _OPENAI: Final = {"litellm_params": {"model": "openai/gpt-5.5", "api_key": "k"}}
 _MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "api_key": "k"}}
+_BARE_CLAUDE: Final = {"litellm_params": {"model": "claude-haiku-5-5", "api_key": "k"}}
+_HOST_THAT_RETURNS_N: Final = "https://api.together.xyz/v1"
+_DEEPLY_NESTED_FALLBACKS: Final = reduce(lambda nested, _: [nested], range(1000), "openai-backup")
 
 
 @pytest.mark.asyncio
@@ -1220,6 +1230,44 @@ _MISTRAL: Final = {"litellm_params": {"model": "mistral/mistral-large-latest", "
             3,
             id="a-mocked-deployment-beside-a-real-one",
         ),
+        pytest.param(
+            (_MISTRAL,),
+            {},
+            {"fallbacks": [{"chat-group": [{"deployment_id": "chat-deployment"}]}]},
+            3,
+            id="request-fallback-target-names-a-deployment",
+        ),
+        pytest.param(
+            (_MISTRAL,),
+            {"fallbacks": [{"chat-group": [{"mock_response": "hi"}]}]},
+            {},
+            3,
+            id="router-fallback-target-mocks-the-response",
+        ),
+        pytest.param((_MISTRAL,), {}, {"specific_deployment": True}, 3, id="request-asks-for-a-specific-deployment"),
+        pytest.param((_MISTRAL,), {}, {"fallbacks": _DEEPLY_NESTED_FALLBACKS}, 3, id="request-nests-its-fallbacks"),
+        pytest.param(
+            ({"litellm_params": {**_MISTRAL["litellm_params"], "silent_model": "openai-backup"}},),
+            {},
+            {},
+            3,
+            id="deployment-mirrors-to-a-silent-model",
+        ),
+        pytest.param((_BARE_CLAUDE,), {}, {}, 1, id="bare-claude-name"),
+        pytest.param(
+            ({"litellm_params": {**_BARE_CLAUDE["litellm_params"], "base_url": _HOST_THAT_RETURNS_N}},),
+            {},
+            {},
+            3,
+            id="deployment-base-url-names-a-host-that-returns-n",
+        ),
+        pytest.param(
+            (_BARE_CLAUDE,),
+            {"default_litellm_params": {"api_base": _HOST_THAT_RETURNS_N}},
+            {},
+            3,
+            id="router-defaults-name-a-host-that-returns-n",
+        ),
     ],
 )
 async def test_chat_n_reserves_only_the_choices_its_deployments_return(
@@ -1285,6 +1333,9 @@ async def test_generate_content_naming_a_deployment_reserves_the_candidates_that
 _OPENAI_CREDENTIAL: Final = CredentialItem(
     credential_name="openai-credential", credential_values={"custom_llm_provider": "openai"}, credential_info={}
 )
+_UNREADABLE_CREDENTIAL: Final = CredentialItem(
+    credential_name="unreadable-credential", credential_values={"api_base": 123}, credential_info={}
+)
 
 
 @pytest.mark.asyncio
@@ -1305,6 +1356,13 @@ _OPENAI_CREDENTIAL: Final = CredentialItem(
             [],
             3,
             id="model-alias-map-sends-vertex-to-claude",
+        ),
+        pytest.param(
+            {**_CLAUDE["litellm_params"], "litellm_credential_name": "unreadable-credential"},
+            {},
+            [_UNREADABLE_CREDENTIAL],
+            3,
+            id="claude-with-a-credential-the-check-cannot-read",
         ),
     ],
 )
@@ -1368,6 +1426,60 @@ async def test_generate_content_keeps_every_candidate_for_a_strategy_router_grou
         await _reserved_output_candidates(router, "smart-router", {"messages": [{"role": "user", "content": "Hello"}]})
         == 3
     )
+
+
+_TEAM_FAST: Final = {
+    "model_name": "team-fast-deployment",
+    **_OPENAI,
+    "model_info": {"team_id": "team-1", "team_public_model_name": "team-fast"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_role", "team_id", "returned_choices"),
+    [
+        pytest.param("proxy_admin", None, 3, id="admin-without-a-team"),
+        pytest.param("internal_user", None, 1, id="user-without-a-team-gets-the-catch-all"),
+        pytest.param("internal_user", "team-1", 3, id="member-of-the-team"),
+    ],
+)
+async def test_chat_n_reserves_the_choices_of_a_team_model_an_admin_without_a_team_names(
+    user_role: str, team_id: str | None, returned_choices: int
+) -> None:
+    router: Final = Router(model_list=[_TEAM_FAST, _ANTHROPIC_CATCH_ALL])
+    caller: Final = UserAPIKeyAuth(user_role=user_role, team_id=team_id)
+
+    assert (
+        await _reserved_chat_choices(router, "team-fast", {"metadata": {"user_api_key_auth": caller}}, team_id)
+        == returned_choices
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ["anthropic/claude-broken", "anthropic/anthropic/claude-broken"])
+@pytest.mark.parametrize(
+    ("fallbacks", "returned_choices"),
+    [pytest.param([{"claude-broken": ["openai-backup"]}], 3, id="bare-fallback-key"), pytest.param([], 1, id="none")],
+)
+async def test_chat_n_follows_a_bare_fallback_key_past_every_provider_prefix(
+    model: str, fallbacks: list[object], returned_choices: int
+) -> None:
+    router: Final = Router(
+        model_list=[_ANTHROPIC_CATCH_ALL, {"model_name": "openai-backup", **_OPENAI}], fallbacks=fallbacks
+    )
+
+    assert await _reserved_chat_choices(router, model) == returned_choices
+
+
+@pytest.mark.asyncio
+async def test_chat_n_judges_a_long_fallback_list_in_well_under_a_second() -> None:
+    router: Final = Router(model_list=[_ANTHROPIC_CATCH_ALL, {"model_name": "openai-backup", **_OPENAI}])
+    wildcard_only: Final = [f"anthropic/catch-all-only-{index}" for index in range(80)]
+    started: Final = time.perf_counter()
+
+    assert await _reserved_chat_choices(router, "claude", {"fallbacks": [*wildcard_only, "openai-backup"]}) == 3
+    assert time.perf_counter() - started < 5
 
 
 async def _reserved_chat_choices(
@@ -1522,7 +1634,10 @@ _TEAM_CLAUDE: Final = {
     [
         pytest.param(
             _STRICT_CLAUDE_AND_GPT,
-            {"fallbacks": [{"claude-strict": ["openai-group"]}], "model_group_alias": {"alias-strict": "claude-strict"}},
+            {
+                "fallbacks": [{"claude-strict": ["openai-group"]}],
+                "model_group_alias": {"alias-strict": "claude-strict"},
+            },
             "alias-strict",
             {},
             None,
@@ -1606,7 +1721,13 @@ _TEAM_CLAUDE: Final = {
             id="deployment-names-a-prompt",
         ),
         pytest.param(
-            _STRICT_CLAUDE_AND_GPT, {}, "claude-strict", {"prompt_id": "house-prompt"}, None, 3, id="request-names-a-prompt"
+            _STRICT_CLAUDE_AND_GPT,
+            {},
+            "claude-strict",
+            {"prompt_id": "house-prompt"},
+            None,
+            3,
+            id="request-names-a-prompt",
         ),
         pytest.param(
             _STRICT_CLAUDE_AND_GPT,
