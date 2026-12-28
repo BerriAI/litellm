@@ -121,6 +121,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello",
@@ -208,6 +209,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -489,6 +491,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello",
@@ -892,6 +895,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -1040,6 +1044,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -1422,6 +1427,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -1544,6 +1550,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -1926,6 +1933,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -2048,6 +2056,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -2430,6 +2439,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -2552,6 +2562,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -2934,6 +2945,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -3058,6 +3070,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -3440,6 +3453,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -3562,6 +3576,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello «world»",
@@ -3944,6 +3959,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -5386,6 +5402,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "model": "gpt-4o",
     "model_group": "",
     "model_id": "",
@@ -5689,6 +5706,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",
@@ -5794,6 +5812,7 @@
     },
     "id": "<live>",
     "litellm_call_id": "<live>",
+    "litellm_version": "<live>",
     "messages": [
      {
       "content": "hello",
@@ -5881,6 +5900,7 @@
     "litellm_call_id",
     "trace_id",
     "session_id",
+    "litellm_version",
     "call_type",
     "cache_hit",
     "stream",

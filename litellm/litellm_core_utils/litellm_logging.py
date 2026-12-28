@@ -49,6 +49,7 @@ from litellm._logging import (
     verbose_logger,
 )
 from litellm._uuid import uuid
+from litellm._version import version as litellm_version
 from litellm.batches.batch_utils import RecordedBatchCost, handle_completed_batch
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import LLMCachingHandler
@@ -10614,6 +10615,7 @@ def get_standard_logging_object_payload(
                 logging_obj=logging_obj,
                 litellm_params=litellm_params,
             ),
+            litellm_version=litellm_version,
             call_type=call_type or "",
             cache_hit=cache_hit,
             stream=stream,
