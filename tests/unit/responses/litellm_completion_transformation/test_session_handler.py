@@ -3903,3 +3903,38 @@ def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replay
 
     assistants: Final = [message for message in history if message["role"] == "assistant"]
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
+
+
+@pytest.mark.parametrize(
+    ("stored_output", "replayed_content"),
+    [
+        (
+            [
+                {"type": "input_text", "text": "Recording attached"},
+                {"type": "input_audio", "file_id": "file-abc123", "format": {"type": "wav"}},
+            ],
+            "Recording attached",
+        ),
+        (
+            [{"type": "input_audio", "file_id": "file-abc123"}],
+            '[{"type": "input_audio", "file_id": "file-abc123"}]',
+        ),
+        (
+            {"type": "input_audio", "file_id": "file-abc123"},
+            '{"type": "input_audio", "file_id": "file-abc123"}',
+        ),
+    ],
+)
+def test_stored_tool_output_holding_an_uploaded_audio_id_is_replayed_without_a_file_part(
+    stored_output: object, replayed_content: str
+) -> None:
+    """Claude and Groq answer 400 to a file part, so a text-only follow-up must not resend the saved audio as one."""
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={},
+        proxy_server_request_dict={
+            "input": [{"type": "function_call_output", "call_id": "call_recording", "output": stored_output}]
+        },
+        chat_completion_message_history=[],
+    )
+
+    assert history == [{"role": "tool", "content": replayed_content, "tool_call_id": "call_recording"}], history

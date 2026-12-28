@@ -738,6 +738,31 @@ def _input_named_as_declared(stored_input: object, declared_names: frozenset[str
     return [_input_item_named_as_declared(item, declared_names) for item in items]
 
 
+def _is_an_uploaded_audio_reference(part: object) -> bool:
+    fields: Final = as_str_mapping(part)
+    return fields is not None and fields.get("type") == "input_audio" and "input_audio" not in fields
+
+
+def _tool_output_without_uploaded_audio(item: object) -> object:
+    fields: Final = as_str_mapping(item)
+    if fields is None or fields.get("type") != "function_call_output":
+        return item
+    output: Final = fields.get("output")
+    parts: Final = as_object_list(output)
+    if parts is None:
+        return {**fields, "output": json.dumps(output)} if _is_an_uploaded_audio_reference(output) else item
+    kept: Final = [part for part in parts if not _is_an_uploaded_audio_reference(part)]
+    if len(kept) == len(parts):
+        return item
+    return {**fields, "output": kept or json.dumps(output)}
+
+
+def _input_without_uploaded_audio_in_tool_outputs(stored_input: object) -> object:
+    """A stored turn replays to whichever model answers the follow-up, and most reject an uploaded audio id."""
+    items: Final = as_object_list(stored_input)
+    return stored_input if items is None else [_tool_output_without_uploaded_audio(item) for item in items]
+
+
 def _stored_instructions(proxy_server_request: Mapping[str, object] | None) -> str | None:
     instructions: Final = None if proxy_server_request is None else proxy_server_request.get("instructions")
     return instructions if isinstance(instructions, str) and instructions else None
@@ -1066,8 +1091,8 @@ class ResponsesSessionHandler:
         # Add Input messages for this Spend Log
         ############################################################
         if proxy_server_request_dict:
-            _response_input_param: Final = _input_named_as_declared(
-                _stored_input(proxy_server_request_dict), declared_tool_names
+            _response_input_param: Final = _input_without_uploaded_audio_in_tool_outputs(
+                _input_named_as_declared(_stored_input(proxy_server_request_dict), declared_tool_names)
             )
             if isinstance(_response_input_param, (str, list)):
                 response_input_param = _response_input_param
