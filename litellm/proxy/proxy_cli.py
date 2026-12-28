@@ -1932,6 +1932,7 @@ def run_server(
                 unsupported_db_scheme_message,
             )
             from litellm.proxy.db.rust_spend_log_writer import spend_log_writer_runs_in_rust
+            from litellm.proxy.management.roles.feature_flag import roles_enabled
 
             for _db_env in ("DATABASE_URL", "DIRECT_URL"):
                 _candidate_url = os.getenv(_db_env)
@@ -1972,7 +1973,8 @@ def run_server(
                     "DATABASE_URL",
                     connection_url_params["connection_limit"],
                     rust_writer_reserve(
-                        spend_log_writer_runs_in_rust(_GENERAL_SETTINGS.validate_python(general_settings))
+                        spend_log_writer_runs_in_rust(_GENERAL_SETTINGS.validate_python(general_settings)),
+                        role_reads=roles_enabled(),
                     ),
                 )
                 reader_budget: Final = (

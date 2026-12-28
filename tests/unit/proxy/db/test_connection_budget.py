@@ -65,6 +65,17 @@ def test_without_the_ledger_the_base_writer_reserve_stands() -> None:
     assert rust_writer_reserve(False) == RUST_RESERVED_CONNECTIONS
 
 
+def test_embedded_and_standalone_workers_budget_the_same_role_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DATABASE_URL", "postgresql://db/app")
+    monkeypatch.setenv("DATABASE_URL_READ_REPLICA", "postgresql://reader/app")
+    standalone: Final = rust_connections({}, rust_spend_log_writer=True, role_reads=True)
+    assert standalone == RustConnections(7, 2)
+    with with_configured_connection_budget(10, rust_spend_log_writer=True, role_reads=True):
+        assert rust_connections(os.environ, rust_spend_log_writer=True, role_reads=True) == standalone
+        assert os.environ["DATABASE_URL"].endswith("?connection_limit=3")
+        assert os.environ["DATABASE_URL_READ_REPLICA"].endswith("?connection_limit=8")
+
+
 @pytest.mark.parametrize(
     ("total", "python", "rust"),
     [(2, 1, 1), (4, 1, 3), (5, 1, 4), (10, 6, 4)],

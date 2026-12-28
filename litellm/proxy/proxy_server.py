@@ -890,6 +890,7 @@ from litellm.proxy.litellm_pre_call_utils import (
 from litellm.proxy.logging_endpoints.callback_logs_endpoints import (
     rust_control_plane_router,
 )
+from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management_endpoints.auto_router_endpoints import (
     router as auto_router_management_router,
 )
@@ -1815,6 +1816,7 @@ async def _own_database(resources: AsyncExitStack, client: PrismaClient | None) 
     connections: Final = rust_connections(
         os.environ,
         rust_spend_log_writer=spend_log_writer_runs_in_rust(general_settings_view()),
+        role_reads=roles_enabled(),
     )
     database: Final = await database_runtime.Database.open(
         client,
@@ -2029,6 +2031,7 @@ async def _proxy_lifespan(app: FastAPI, resources: AsyncExitStack) -> AsyncGener
             with_configured_connection_budget(
                 settings.get("database_connection_pool_limit"),
                 rust_spend_log_writer=spend_log_writer_runs_in_rust(settings),
+                role_reads=roles_enabled(),
             )
         )
     resources.callback(capture_spend_logs_ledger_setting(settings))

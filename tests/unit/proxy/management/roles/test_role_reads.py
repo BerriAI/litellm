@@ -10,6 +10,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from litellm.proxy.db.connection_budget import RUST_WRITER_CONNECTIONS_ENV_VAR
 from litellm.proxy.management.roles import role_reads
 from litellm.repositories.role_repository import RoleRepository
 
@@ -141,15 +142,20 @@ def test_whatever_the_order_everyone_gets_their_own_roles_read_after_they_asked(
     asyncio.run(run())
 
 
-def test_three_statements_run_and_the_rest_wait_as_one_batch() -> None:
+@pytest.mark.parametrize(("writers", "parallel"), [(1, 1), (2, 1), (3, 2), (4, 3), (10, 3)])
+def test_role_batches_leave_room_for_auth_when_the_writer_pool_can_spare_it(
+    monkeypatch: pytest.MonkeyPatch, writers: int, parallel: int
+) -> None:
+    monkeypatch.setenv(RUST_WRITER_CONNECTIONS_ENV_VAR, str(writers))
+
     async def run() -> list[int]:
         database: Final = _Database()
         callers: Final = [await _ask(database, USERS[n % 5]) for n in range(10)]
         running: Final = [len(statement.people) for statement in database.waiting()]
         await database.answer_all(callers)
-        return [*running, *(len(statement.people) for statement in database.sent[3:])]
+        return [*running, *(len(statement.people) for statement in database.sent[len(running) :])]
 
-    assert asyncio.run(run()) == [1, 1, 1, 5]
+    assert asyncio.run(run()) == [*([1] * parallel), len(USERS)]
 
 
 def test_a_role_removed_before_the_call_is_not_granted_by_a_read_already_in_flight() -> None:

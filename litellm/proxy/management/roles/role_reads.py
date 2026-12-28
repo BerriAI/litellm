@@ -6,15 +6,17 @@ closes, and only then sends its statement.
 
 import asyncio
 import contextvars
+import os
 from datetime import timedelta
 from typing import Final, TypeAlias
 
 from litellm.constants import PROXY_DB_LOOKUP_DEADLINE_SECONDS
 from litellm.models.role import HeldRole
+from litellm.proxy.db.connection_budget import MAX_ROLE_READS, role_read_limit
 from litellm.proxy.db.db_lookup_gate import LoopBoundSemaphore
 from litellm.repositories.role_repository import HeldByUser, RoleRepository
 
-_PLACES: Final = LoopBoundSemaphore(3)
+_PLACES: Final = tuple(LoopBoundSemaphore(count) for count in range(1, MAX_ROLE_READS + 1))
 _LIMIT: Final = timedelta(seconds=PROXY_DB_LOOKUP_DEADLINE_SECONDS)
 # The wait for a connection and then the statement may each take _LIMIT. A read still out after both is on a dead one.
 _PLACE_SECONDS: Final = 2 * _LIMIT.total_seconds()
@@ -23,7 +25,7 @@ _FORMING: Final[dict[asyncio.AbstractEventLoop, _Batch]] = {}  # mutable-ok: the
 
 
 async def _read(repository: RoleRepository, people: set[str]) -> HeldByUser:  # mutable-ok: callers still join
-    async with _PLACES.current():
+    async with _PLACES[role_read_limit(os.environ) - 1].current():
         del _FORMING[asyncio.get_running_loop()]
         read: Final = asyncio.ensure_future(repository.held_roles(tuple(people), _LIMIT))
         try:

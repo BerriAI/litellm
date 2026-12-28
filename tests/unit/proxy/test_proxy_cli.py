@@ -4179,6 +4179,23 @@ def test_the_ledger_carves_two_more_rust_writer_connections_out_of_the_writer_li
     assert expected_line in capsys.readouterr().out
 
 
+@pytest.mark.parametrize(("limit", "ledger", "writers"), [(10, False, 5), (10, True, 7), (3, False, 2)])
+def test_role_reads_share_the_writer_limit_without_taking_the_auth_or_ledger_reserve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: int, ledger: bool, writers: int
+) -> None:
+    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
+    config: Final = tmp_path / "config.yaml"
+    general: Final = {"database_connection_pool_limit": limit, "use_spend_logs_ledger": ledger}
+    config.write_text(yaml.dump({"model_list": [], "general_settings": general}))
+    captured: Final = _CAPTURED_URLS.validate_python(
+        _run_server_and_capture_urls(str(config), read_replica_url="postgresql://db/t?connection_limit=10")
+    )
+    writer: Final = urlparse.parse_qs(urlparse.urlparse(captured["DATABASE_URL"]).query)
+    assert writer["connection_limit"] == [str(limit - writers)]
+    assert captured[RUST_WRITER_CONNECTIONS_ENV_VAR] == str(writers)
+    assert captured[RUST_READER_CONNECTIONS_ENV_VAR] == "2"
+
+
 class TestReadReplicaConnectionParams:
     """The reader is a second Prisma client with its own pool. Without the
     configured params on DATABASE_URL_READ_REPLICA it sizes itself from Prisma's
