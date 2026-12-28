@@ -3,13 +3,20 @@ from litellm.proxy.mcp_server import operations as mcp_operations
 """Unit tests for MCP OAuth passthrough tool-fetch behavior."""
 
 import asyncio
+import contextlib
+import json
 import logging
 import sys
+import uuid
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
 import httpx
+import httpx2
 import pytest
+from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from mcp.types import ListToolsResult
 from mcp.types import Tool as MCPTool
 
@@ -1011,3 +1018,476 @@ async def test_managed_reauth_denial_replaces_the_pending_tool_response_with_the
         'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"'
     )
     assert body["body"] == b'{"detail":"Unauthorized"}'
+
+
+@pytest.mark.asyncio
+async def test_a_rejected_forwarded_token_challenges_the_tool_call_with_the_gateway_resource() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny(MCPUpstreamAuthError(401, 'Bearer error="invalid_token"', "docs_server_name", client_reauth=True))
+    await asyncio.sleep(0)
+    send.assert_not_awaited()
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    start, _ = [call.args[0] for call in send.await_args_list]
+    assert start["status"] == 401
+    assert dict(start["headers"])[b"www-authenticate"].decode() == (
+        'Bearer resource_metadata="https://gateway.example/.well-known/oauth-protected-resource/docs/mcp"'
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_gate_for_several_servers_ignores_a_rejected_forwarded_token() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/mcp")
+    started: Final = await _pending_listing_response(gate, send)
+
+    gate.deny(MCPUpstreamAuthError(401, None, "docs", client_reauth=True))
+    assert gate.pending
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    assert [call.args[0]["status"] for call in send.await_args_list] == [200]
+
+
+@pytest.mark.asyncio
+async def test_a_slow_tool_call_is_answered_200_once_the_hold_runs_out() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(
+        send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs", forwarded_token_hold_seconds=0.01
+    )
+
+    await asyncio.wait_for(gate({"type": "http.response.start", "status": 200, "headers": []}), 1)
+    gate.deny(MCPUpstreamAuthError(401, None, "docs", client_reauth=True))
+
+    assert [call.args[0]["status"] for call in send.await_args_list] == [200]
+
+
+@pytest.mark.asyncio
+async def test_a_gate_with_no_hold_limit_waits_for_the_verdict() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(
+        send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs", forwarded_token_hold_seconds=None
+    )
+    started: Final = await _pending_listing_response(gate, send)
+
+    await asyncio.sleep(0.05)
+    send.assert_not_awaited()
+    gate.allow()
+    await asyncio.wait_for(started, 1)
+
+    assert send.await_args_list[0].args[0]["status"] == 200
+
+
+@pytest.mark.asyncio
+async def test_a_noted_rejection_is_still_challenged_when_the_hold_runs_out() -> None:
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(
+        send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs", forwarded_token_hold_seconds=0.01
+    )
+    gate.deny(MCPUpstreamAuthError(401, None, "docs", client_reauth=True))
+
+    await asyncio.wait_for(gate({"type": "http.response.start", "status": 200, "headers": []}), 1)
+
+    assert send.await_args_list[0].args[0]["status"] == 401
+
+
+_READS: Final = ("prompts/get", "resources/read")
+_FORWARDING_MODES: Final = (MCPAuth.oauth_delegate, MCPAuth.true_passthrough)
+_HTTP_TRANSPORTS: Final = (MCPTransport.http, MCPTransport.sse)
+_LEGACY: Final = "2025-06-18"
+_MODERN: Final = "2026-07-28"
+_RESULTS: Final = {
+    "initialize": {
+        "protocolVersion": _LEGACY,
+        "capabilities": {"prompts": {}, "resources": {}},
+        "serverInfo": {"name": "reads", "version": "1"},
+    },
+    "tools/list": {"tools": []},
+    "resources/list": {"resources": []},
+    "resources/templates/list": {"resourceTemplates": []},
+    "prompts/get": {"messages": [{"role": "user", "content": {"type": "text", "text": "prompt-ok"}}]},
+    "resources/read": {"contents": [{"uri": "test://doc", "text": "resource-ok"}]},
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadUpstream:
+    url: str
+    revoked: asyncio.Event
+    finish_read: asyncio.Event
+    read_statuses: list[int]
+    read_errors: list[int]
+
+
+def _read_upstream(monkeypatch: pytest.MonkeyPatch) -> _ReadUpstream:
+    """An in-process upstream: 401 to everything once ``revoked``; ``read_statuses``/``read_errors`` fail only reads."""
+    revoked: Final = asyncio.Event()
+    finish_read: Final = asyncio.Event()
+    finish_read.set()
+    read_statuses: Final[list[int]] = []
+    read_errors: Final[list[int]] = []
+
+    async def respond(request: httpx2.Request) -> httpx2.Response:
+        if revoked.is_set():
+            return httpx2.Response(401, headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
+        if request.method != "POST":
+            return httpx2.Response(405)
+        body: Final = json.loads(request.content)
+        if "id" not in body:
+            return httpx2.Response(202)
+        envelope: Final = {"jsonrpc": "2.0", "id": body["id"]}
+        if body["method"] in _READS:
+            await finish_read.wait()
+            if read_statuses:
+                return httpx2.Response(read_statuses[0])
+            if read_errors:
+                return httpx2.Response(200, json={**envelope, "error": {"code": read_errors[0], "message": "refused"}})
+        return httpx2.Response(200, json={**envelope, "result": _RESULTS[body["method"]]})
+
+    monkeypatch.setattr(mcp_operations.global_mcp_server_manager, "_upstream_transport", httpx2.MockTransport(respond))
+    url: Final = f"https://{uuid.uuid4().hex}.example/mcp"
+    return _ReadUpstream(url, revoked, finish_read, read_statuses, read_errors)
+
+
+def _register(monkeypatch: pytest.MonkeyPatch, auth_type: MCPAuth, **settings: object) -> str:
+    name: Final = "rd" + uuid.uuid4().hex[:8]
+    server: Final = MCPServer(
+        server_id=name,
+        name=name,
+        server_name=name,
+        alias=name,
+        auth_type=auth_type,
+        allow_all_keys=True,
+        **{"transport": MCPTransport.http, **settings},
+    )
+    monkeypatch.setitem(mcp_operations.global_mcp_server_manager.registry, name, server)
+    return name
+
+
+@contextlib.asynccontextmanager
+async def _gateway(monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[httpx2.AsyncClient]:
+    """The real streamable HTTP handler, with session managers owned by this test's event loop."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.mcp_server import server as mcp_server
+    from litellm.proxy.mcp_server.capabilities import MCP_LEGACY_VERSIONS
+
+    monkeypatch.setitem(proxy_server.general_settings, "mcp_advertised_versions", [*MCP_LEGACY_VERSIONS, _MODERN])
+    stateless: Final = StreamableHTTPSessionManager(mcp_server.server, stateless=True)
+    stateful: Final = StreamableHTTPSessionManager(mcp_server.server, stateless=False)
+    monkeypatch.setattr(mcp_server, "session_manager_stateless", stateless)
+    monkeypatch.setattr(mcp_server, "session_manager_stateful", stateful)
+    monkeypatch.setattr(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True)
+    async with stateless.run(), stateful.run():
+        transport: Final = httpx2.ASGITransport(app=mcp_server.handle_streamable_http_mcp)
+        async with httpx2.AsyncClient(transport=transport, base_url="http://gateway.example", timeout=20) as client:
+            yield client
+
+
+def _caller_headers(session: str | None = None) -> dict[str, str]:
+    return {
+        "Authorization": "Bearer " + uuid.uuid4().hex,
+        "x-litellm-api-key": uuid.uuid4().hex,
+        "Accept": "application/json, text/event-stream",
+        **({"mcp-session-id": session} if session else {}),
+    }
+
+
+def _read_params(method: str, server: str) -> dict[str, object]:
+    return {"name": f"{server}-greet"} if method == "prompts/get" else {"uri": "test://doc"}
+
+
+async def _open_session(client: httpx2.AsyncClient, path: str, headers: dict[str, str]) -> str:
+    opened: Final = await client.post(
+        path,
+        headers=headers,
+        json={
+            "jsonrpc": "2.0",
+            "id": 0,
+            "method": "initialize",
+            "params": {"protocolVersion": _LEGACY, "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}},
+        },
+    )
+    assert opened.status_code == 200, opened.text
+    session: Final = opened.headers["mcp-session-id"]
+    await client.post(
+        path,
+        headers={**headers, "mcp-session-id": session},
+        json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+    )
+    return session
+
+
+async def _read(
+    client: httpx2.AsyncClient,
+    path: str,
+    method: str,
+    params: dict[str, object],
+    protocol: str = _LEGACY,
+    headers: dict[str, str] | None = None,
+) -> httpx2.Response:
+    modern: Final = {
+        "MCP-Protocol-Version": _MODERN,
+        "Mcp-Method": method,
+        "Mcp-Name": str(params.get("name", params.get("uri"))),
+    }
+    meta: Final = {
+        "io.modelcontextprotocol/protocolVersion": _MODERN,
+        "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    return await client.post(
+        path,
+        headers={**(headers or _caller_headers()), **(modern if protocol == _MODERN else {})},
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": {**params, "_meta": meta} if protocol == _MODERN else params,
+        },
+    )
+
+
+def _assert_read_challenge(response: httpx2.Response, server: str) -> None:
+    assert response.status_code == 401, (response.status_code, response.text)
+    assert response.headers["www-authenticate"] == (
+        f'Bearer resource_metadata="http://gateway.example/.well-known/oauth-protected-resource/{server}/mcp"'
+    )
+
+
+def _assert_error_body(response: httpx2.Response, status: int = 200) -> None:
+    assert response.status_code == status and '"error"' in response.text, (response.status_code, response.text)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("in_session", [False, True], ids=["sessionless", "session"])
+@pytest.mark.parametrize("transport", _HTTP_TRANSPORTS)
+@pytest.mark.parametrize("auth_type", _FORWARDING_MODES)
+@pytest.mark.parametrize("method", _READS)
+async def test_a_rejected_credential_on_a_read_answers_401(
+    monkeypatch: pytest.MonkeyPatch, method: str, auth_type: MCPAuth, transport: MCPTransport, in_session: bool
+) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    name: Final = _register(monkeypatch, auth_type, url=upstream.url, transport=transport)
+    async with _gateway(monkeypatch) as client:
+        path: Final = f"/{name}/mcp"
+        headers: Final = _caller_headers()
+        session: Final = await _open_session(client, path, headers) if in_session else None
+        sent: Final = {**headers, **({"mcp-session-id": session} if session else {})}
+        upstream.revoked.set()
+
+        refused: Final = await _read(client, path, method, _read_params(method, name), headers=sent)
+
+    _assert_read_challenge(refused, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+async def test_a_rejected_credential_on_a_modern_read_answers_401(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch) as client:
+        path: Final = f"/{name}/mcp"
+        params: Final = _read_params(method, name)
+        accepted: Final = await _read(client, path, method, params, _MODERN)
+        upstream.revoked.set()
+        refused: Final = await _read(client, path, method, params, _MODERN)
+
+    assert accepted.status_code == 200 and "-ok" in accepted.text, accepted.text
+    _assert_read_challenge(refused, name)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("padding", [0, 8192], ids=["small", "large"])
+@pytest.mark.parametrize("method", _READS)
+async def test_an_accepted_read_returns_its_result(monkeypatch: pytest.MonkeyPatch, method: str, padding: int) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch) as client:
+        params: Final = {**_read_params(method, name), "_meta": {"padding": "x" * padding}}
+        response: Final = await _read(client, f"/{name}/mcp", method, params)
+
+    assert response.status_code == 200 and "-ok" in response.text, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("protocol", "status", "code", "answered"),
+    [
+        (_LEGACY, 403, None, 200),
+        (_LEGACY, 500, None, 200),
+        (_LEGACY, None, -32602, 200),
+        (_MODERN, 403, None, 200),
+        (_MODERN, 500, None, 200),
+        (_MODERN, None, -32602, 400),
+        (_MODERN, None, -32601, 404),
+    ],
+)
+@pytest.mark.parametrize("method", _READS)
+async def test_other_read_failures_keep_their_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    protocol: str,
+    status: int | None,
+    code: int | None,
+    answered: int,
+) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.read_statuses.extend(() if status is None else (status,))
+    upstream.read_errors.extend(() if code is None else (code,))
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch) as client:
+        response: Final = await _read(client, f"/{name}/mcp", method, _read_params(method, name), protocol)
+
+    _assert_error_body(response, answered)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+@pytest.mark.parametrize(
+    ("auth_type", "settings"),
+    [
+        (MCPAuth.oauth_delegate, {"static_headers": {"Authorization": "Bearer " + uuid.uuid4().hex}}),
+        (MCPAuth.bearer_token, {"authentication_token": uuid.uuid4().hex}),
+        (MCPAuth.oauth_delegate, {"spec_path": "/openapi.json"}),
+    ],
+    ids=["static-authorization", "gateway-credential", "openapi"],
+)
+async def test_reads_without_a_client_credential_keep_their_answer(
+    monkeypatch: pytest.MonkeyPatch, method: str, auth_type: MCPAuth, settings: dict[str, object]
+) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.revoked.set()
+    name: Final = _register(monkeypatch, auth_type, url=upstream.url, **settings)
+    async with _gateway(monkeypatch) as client:
+        response: Final = await _read(client, f"/{name}/mcp", method, _read_params(method, name))
+
+    _assert_error_body(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+async def test_a_large_read_of_an_openapi_server_keeps_its_answer(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    """The routing peek cuts this body off before its method, so the server is held as for a tool call."""
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.revoked.set()
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url, spec_path="/openapi.json")
+    async with _gateway(monkeypatch) as client:
+        params: Final = {**_read_params(method, name), "_meta": {"padding": "x" * 8192}}
+        body: Final = {"jsonrpc": "2.0", "id": 1, "params": params, "method": method}
+        response: Final = await client.post(f"/{name}/mcp", headers=_caller_headers(), json=body)
+
+    _assert_error_body(response)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+async def test_an_accepted_upstream_status_releases_a_held_read(method: str) -> None:
+    """Without waiting for the upstream to finish the result, well inside the 10 s limit."""
+    from litellm.proxy.mcp_server.legacy_callbacks import record_upstream_tool_authorization
+
+    send: Final = AsyncMock()
+    gate: Final = OAuthScopeResponse(send, "https://gateway.example", "/docs/mcp", forwarded_token_server="docs")
+    started: Final = await _pending_listing_response(gate, send)
+    accepted: Final = httpx2.Response(
+        200,
+        headers={"content-type": "text/event-stream"},
+        request=httpx2.Request("POST", "https://upstream.example/mcp", json={"method": method}),
+    )
+
+    await record_upstream_tool_authorization(accepted, pending=gate)
+    await asyncio.wait_for(started, 1)
+
+    assert send.await_args_list[0].args[0]["status"] == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+async def test_a_read_naming_several_servers_keeps_its_answer(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.revoked.set()
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    bystander: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch) as client:
+        response: Final = await _read(client, f"/mcp/{name},{bystander}", method, _read_params(method, name))
+
+    _assert_error_body(response)
+
+
+async def _status_while_the_read_is_pending(
+    path: str, method: str, params: dict[str, object], release: Callable[[], object]
+) -> list[int]:
+    """Drive the ASGI handler directly: the response must start while the upstream still holds the read."""
+    from litellm.proxy.mcp_server.server import handle_streamable_http_mcp
+
+    started: Final = asyncio.Event()
+    statuses: Final[list[int]] = []
+    body: Final = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode()
+    chunks: Final = iter([{"type": "http.request", "body": body, "more_body": False}])
+
+    async def receive() -> dict[str, object]:
+        chunk: Final = next(chunks, None)
+        if chunk is None:
+            await asyncio.Event().wait()
+        return chunk
+
+    async def send(message: dict[str, object]) -> None:
+        if message["type"] == "http.response.start":
+            statuses.append(message["status"])
+            started.set()
+
+    headers: Final = {**_caller_headers(), "Content-Type": "application/json"}
+    scope: Final = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "query_string": b"",
+        "headers": [(key.lower().encode(), value.encode()) for key, value in headers.items()],
+        "client": ("127.0.0.1", 1),
+        "server": ("gateway.example", 80),
+        "scheme": "http",
+    }
+    handling: Final = asyncio.create_task(handle_streamable_http_mcp(scope, receive, send))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+    finally:
+        release()
+    await asyncio.wait_for(handling, 10)
+    return statuses
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", _READS)
+async def test_a_slow_read_starts_its_response(monkeypatch: pytest.MonkeyPatch, method: str) -> None:
+    monkeypatch.setattr("litellm.proxy.mcp_server.server.FORWARDED_TOKEN_HOLD_SECONDS", 0)
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.finish_read.clear()
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch):
+        statuses: Final = await _status_while_the_read_is_pending(
+            f"/{name}/mcp", method, _read_params(method, name), upstream.finish_read.set
+        )
+
+    assert statuses == [200]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method_last", [False, True], ids=["method-first", "method-last"])
+@pytest.mark.parametrize("method", _READS)
+async def test_a_large_read_is_still_challenged(
+    monkeypatch: pytest.MonkeyPatch, method: str, method_last: bool
+) -> None:
+    upstream: Final = _read_upstream(monkeypatch)
+    upstream.revoked.set()
+    name: Final = _register(monkeypatch, MCPAuth.oauth_delegate, url=upstream.url)
+    async with _gateway(monkeypatch) as client:
+        params: Final = {**_read_params(method, name), "_meta": {"padding": "x" * 8192}}
+        fields: Final = (("jsonrpc", "2.0"), ("id", 1), ("method", method), ("params", params))
+        body: Final = dict((*fields[:2], fields[3], fields[2]) if method_last else fields)
+
+        response: Final = await client.post(f"/{name}/mcp", headers=_caller_headers(), json=body)
+
+    _assert_read_challenge(response, name)

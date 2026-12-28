@@ -26,7 +26,7 @@ from litellm.cost.shared.web_search_requests import (
 )
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none, billed_usage_cost
 from litellm.rust_bridge._rust import RustReceipt
-from litellm.types.utils import StandardBuiltInToolsParams, Usage
+from litellm.types.utils import LlmProviders, StandardBuiltInToolsParams, Usage
 from litellm.utils import ModelResponse
 
 if TYPE_CHECKING:
@@ -51,6 +51,12 @@ def _reports_web_search_another_way(completion_response: object, usage: Usage, c
     return details is not None and getattr(details, "web_search_requests", None) is not None
 
 
+def _bedrock_reports_a_negative_web_search_count(usage: Usage, custom_llm_provider: str) -> bool:
+    """A negative count is no reported count, so ``completion_cost`` bills Bedrock's per-call search the old way."""
+    reported: Final = get_web_search_requests_from_usage(usage)
+    return custom_llm_provider == LlmProviders.BEDROCK.value and isinstance(reported, int) and reported < 0
+
+
 def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> int | None:
     """The web search count the Rust core bills: the usage's, else a raw Messages response's."""
     reported: Final = get_web_search_requests_from_usage(usage)
@@ -59,14 +65,37 @@ def _web_search_requests_for_rust(completion_response: object, usage: Usage) -> 
     return get_anthropic_web_search_requests_from_response(completion_response)
 
 
+_RUST_NON_TOKEN_RATE_FIELDS: Final = frozenset(
+    {
+        "cost_per_second",
+        "input_cost_per_second",
+        "output_cost_per_second",
+        "input_cost_per_query",
+        "input_cost_per_text_message",
+        "tiered_pricing",
+    }
+)
+
+
+def _is_rust_rate_field(field: str) -> bool:
+    """``is_rate_field`` of the Rust catalog, which leaves a row priced only per character to the model's catalog row."""
+    return field in _RUST_NON_TOKEN_RATE_FIELDS or ("cost_per" in field and "token" in field)
+
+
 def rust_priced_request_cost(request: CostRequest) -> float | None:
     """``rust_priced_cost`` of a ``completion_cost`` request, or ``None`` when the caller or the deployment set the
     prices or the pricing provider, which Python prices."""
+    deployment_row: Final = request.deployment_model_info
+    unpriced_deployment: Final = (
+        deployment_row is not None
+        and request.model_info_override is deployment_row
+        and not any(value is not None and _is_rust_rate_field(field) for field, value in deployment_row.items())
+    )
     python_priced: Final = (
         request.pricing_provider_override,
         request.custom_cost_per_token,
         request.custom_cost_per_second,
-        request.model_info_override,
+        None if unpriced_deployment else request.model_info_override,
     )
     if any(setting is not None for setting in python_priced):
         return None
@@ -79,7 +108,7 @@ def rust_priced_request_cost(request: CostRequest) -> float | None:
         region_name=request.region_name,
         base_model=request.base_model,
         custom_pricing=request.custom_pricing,
-        router_model_id=request.router_model_id,
+        router_model_id=None if unpriced_deployment else request.router_model_id,
         invoked_model_id=request.invoked_model_id,
         service_tier=request.service_tier,
         data_residency=request.data_residency,
@@ -133,6 +162,8 @@ def rust_priced_cost(
     if not (hidden_region is None or isinstance(hidden_region, str)):
         return None
     if _reports_web_search_another_way(response, usage, custom_llm_provider):
+        return None
+    if _bedrock_reports_a_negative_web_search_count(usage, custom_llm_provider):
         return None
     if advisor_iterations(usage):
         return None

@@ -89,8 +89,9 @@ def test_in_sync_files_pass_for_humans_and_bots() -> None:
 
 DECISIONS_MODEL: Final = "azure_ai/decisions/Microsoft-Decision-1"
 INPUT_ONLY_OUTPUT_PRICE_FAILURE: Final = (
-    "mode decisions rows bill input only; output_cost_per_token must be 0 unless the vendor prices "
-    "output tokens for this model (add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
+    "after merging into the base branch this row has mode decisions, which bills input only; "
+    "output_cost_per_token must be 0 unless the vendor prices output tokens for this model "
+    "(add the source to DECISIONS_OUTPUT_PRICE_SOURCES)"
 )
 
 
@@ -123,6 +124,33 @@ def test_decisions_output_price_source_allowlist_passes() -> None:
     source: Final = 'https://vendor.example/pricing "Output tokens are charged per token."'
 
     assert _failures(head, decisions_output_price_sources={DECISIONS_MODEL: source}) == ()
+
+
+def test_a_branch_cut_before_a_mode_rename_cannot_ship_an_output_price_on_the_renamed_decisions_row() -> None:
+    base: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="evaluation", output_cost_per_token=0.0)})
+    head: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="evaluation", output_cost_per_token=4.2e-08)})
+    merged: Final = _snapshot({**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)})
+
+    assert _failures(head, bot=False, base=base, merged=merged) == (
+        f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",
+    )
+
+
+def test_a_decisions_output_price_already_on_the_base_branch_fails_the_next_cost_map_pr() -> None:
+    repriced: Final = {**BASE_MAP, "openrouter/b": _entry(3e-06)}
+    priced_on_main: Final = _entry(mode="decisions", output_cost_per_token=4.2e-08)
+    merged: Final = _snapshot({**repriced, DECISIONS_MODEL: priced_on_main})
+
+    assert _failures(_snapshot(repriced), bot=False, merged=merged) == (
+        f"{DECISIONS_MODEL}: {INPUT_ONLY_OUTPUT_PRICE_FAILURE}",
+    )
+
+
+def test_an_output_price_main_zeroed_on_a_row_the_pr_left_alone_passes() -> None:
+    priced: Final = {**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=4.2e-08)}
+    zeroed: Final = {**BASE_MAP, DECISIONS_MODEL: _entry(mode="decisions", output_cost_per_token=0.0)}
+
+    assert _failures(_snapshot(priced), bot=False, base=_snapshot(priced), merged=_snapshot(zeroed)) == ()
 
 
 def test_bot_may_add_and_reprice_models() -> None:

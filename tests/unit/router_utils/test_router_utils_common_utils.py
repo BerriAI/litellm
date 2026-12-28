@@ -662,6 +662,23 @@ def test_format_fallback_outcome_uses_plural_for_multiple_over_budget_skips() ->
     assert "Fallback to paid-one, paid-two was skipped because the caller is over budget for them." in message
 
 
+def test_format_fallback_outcome_names_every_group_skipped_for_its_configured_mode() -> None:
+    message: Final = format_fallback_outcome_message(
+        "document-ocr",
+        ("chat-one", "chat-two", "reachable"),
+        "boom",
+        skipped=(
+            SkippedFallbackTarget("chat-one", FallbackSkipReason.MODE_INCOMPATIBLE),
+            SkippedFallbackTarget("chat-two", FallbackSkipReason.MODE_INCOMPATIBLE),
+        ),
+    )
+
+    assert message.endswith(
+        "Fallback to reachable also failed: boom "
+        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type."
+    )
+
+
 def test_format_fallback_outcome_preserves_attempted_failure_wording_without_skips() -> None:
     assert (
         format_fallback_outcome_message("primary", ("fallback",), "detail")
