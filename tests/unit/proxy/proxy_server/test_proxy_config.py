@@ -5384,6 +5384,25 @@ async def test_an_admin_save_writes_config_yaml_in_a_folder_it_cannot_create_fil
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write a read-only file")
+async def test_an_admin_save_leaves_a_read_only_config_yaml_unchanged(
+    worker_serving_a_saved_open_pass_through, monkeypatch
+):
+    from litellm.proxy import proxy_server
+
+    proxy_config, config_file = worker_serving_a_saved_open_pass_through
+    monkeypatch.setattr(proxy_server, "user_config_file_path", config_file)
+    loaded = await proxy_config.get_config(config_file_path=config_file)
+    previous = Path(config_file).read_text()
+    Path(config_file).chmod(0o444)
+
+    with pytest.raises(PermissionError):
+        await proxy_config.save_config(new_config={**loaded, "litellm_settings": {"drop_params": False}})
+
+    assert Path(config_file).read_text() == previous
+
+
+@pytest.mark.asyncio
 async def test_an_admin_save_keeps_a_symlinked_config_yaml_a_symlink_with_its_file_mode(
     worker_serving_a_saved_open_pass_through, monkeypatch
 ):

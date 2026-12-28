@@ -11,8 +11,8 @@ import os
 import random
 import re
 import secrets
-import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -6385,26 +6385,41 @@ def _root_general_settings(config_file_path: str) -> Mapping[str, object] | None
 def _write_config_file(config_file_path: str, config: Mapping[str, object]) -> None:
     target: Final = os.path.realpath(config_file_path)
     rendered: Final = yaml.dump(dict(config), default_flow_style=False)
+    if _replaced_with(target, rendered):
+        return
+    with open(target, "w") as config_file:
+        config_file.write(rendered)
+
+
+def _replaced_with(target: str, contents: str) -> bool:
+    current: Final = os.stat(target) if os.path.exists(target) else None
+    if current is not None and not os.access(target, os.W_OK):
+        return False
     try:
-        _replace_file(target, rendered)
+        with tempfile.NamedTemporaryFile(
+            "w", dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp", delete=False
+        ) as staged:
+            staged.write(contents)
+    except OSError as staging_error:
+        verbose_proxy_logger.debug(
+            "Writing %s in place, since no file can be staged beside it: %s", target, staging_error
+        )
+        return False
+    try:
+        if current is not None:
+            _match_owner_and_mode(staged.name, current)
+        os.replace(staged.name, target)
     except OSError as replace_error:
         verbose_proxy_logger.debug("Writing %s in place, since it cannot be replaced: %s", target, replace_error)
-        with open(target, "w") as config_file:
-            config_file.write(rendered)
-
-
-def _replace_file(target: str, contents: str) -> None:
-    with tempfile.NamedTemporaryFile(
-        "w", dir=os.path.dirname(target), prefix=f".{os.path.basename(target)}.", suffix=".tmp", delete=False
-    ) as staged:
-        staged.write(contents)
-    try:
-        if os.path.exists(target):
-            shutil.copymode(target, staged.name)
-        os.replace(staged.name, target)
-    except OSError:
         os.unlink(staged.name)
-        raise
+        return False
+    return True
+
+
+def _match_owner_and_mode(path: str, original: os.stat_result) -> None:
+    os.chmod(path, stat.S_IMODE(original.st_mode))
+    if hasattr(os, "chown"):
+        os.chown(path, original.st_uid, original.st_gid)
 
 
 def _with_only_file_pass_through_endpoints(
