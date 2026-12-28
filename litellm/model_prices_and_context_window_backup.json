@@ -157372,6 +157372,7 @@
         "use_openai_responses_path": true
     },
     "us.openai.gpt-6.2-cyber": {
+        "bedrock_converse_reasoning_signer": "oai",
         "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
         "cache_creation_input_token_cost": 5.5e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 0.00011,
@@ -157412,6 +157413,7 @@
         "supports_xhigh_reasoning_effort": true
     },
     "global.openai.gpt-6.2-cyber": {
+        "bedrock_converse_reasoning_signer": "oai",
         "bedrock_provider_config": {"supports_converse_tool_result_images":false,"supports_openai_prompt_cache_breakpoint":true,"supports_runtime_chat_completions_response_format":true},
         "cache_creation_input_token_cost": 5e-05,
         "cache_creation_input_token_cost_above_272k_tokens": 0.0001,
