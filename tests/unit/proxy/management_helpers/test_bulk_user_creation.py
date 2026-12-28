@@ -9,6 +9,7 @@ from prisma.errors import UniqueViolationError
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 import litellm
+import litellm.proxy.proxy_server as proxy_server
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import LiteLLM_TeamTable, LitellmUserRoles, Member, UserAPIKeyAuth
 from litellm.proxy.list_api.common import ManagementProblem
@@ -215,6 +216,11 @@ class _License:
     def is_over_limit(self, total_users: int) -> bool:
         self.seen.append(total_users)
         return self.max_users is not None and total_users > self.max_users
+
+
+class _OrgMembershipTable:
+    async def find_many(self, where: dict[str, object]) -> list[object]:
+        return []
 
 
 def _team(team_id: str, members: list[Member] | None = None) -> LiteLLM_TeamTable:
@@ -705,3 +711,44 @@ async def test_bulk_create_keeps_accepting_the_disable_flag_from_an_org_admin() 
     assert [r.key for r in response.data] == ["test-u1-token"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("strict", "expected_error", "expected_roster", "user_created"),
+    [
+        (
+            True,
+            "Call not allowed. Adding a member to a team in organization org-a requires a proxy admin or an "
+            "org admin of that organization. team_id=t-a",
+            ["team-admin"],
+            False,
+        ),
+        (False, None, ["team-admin", "u1"], True),
+    ],
+    ids=["flag_on", "flag_off"],
+)
+async def test_bulk_create_refuses_a_team_admin_adding_to_an_organization_team_only_under_strict_membership(
+    monkeypatch: pytest.MonkeyPatch,
+    strict: bool,
+    expected_error: str | None,
+    expected_roster: list[str],
+    user_created: bool,
+) -> None:
+    team: Final = LiteLLM_TeamTable(
+        team_id="t-a", organization_id="org-a", members_with_roles=[Member(user_id="team-admin", role="admin")]
+    )
+    prisma: Final = _FakePrisma(teams=[team])
+    prisma.db.litellm_organizationmembership = _OrgMembershipTable()
+    prisma.writer_db = prisma.db
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", strict)
+
+    response: Final = await _run(
+        prisma,
+        [{"user_id": "u1", "teams": ["t-a"]}],
+        caller=UserAPIKeyAuth(user_id="team-admin", user_role=LitellmUserRoles.INTERNAL_USER),
+    )
+
+    assert (
+        response.data[0].error,
+        [member.user_id for member in prisma.db.litellm_teamtable.rows["t-a"].members_with_roles],
+        "u1" in prisma.db.litellm_usertable.rows,
+    ) == (expected_error, expected_roster, user_created)
