@@ -8619,12 +8619,9 @@ def _as_text_blocks(system: str) -> list[dict[str, object]]:
     ("systems", "expected_in_input"),
     [
         (("Be brief.", "Be brief.", "Be brief.", "Be brief."), (True, True, True, True)),
-        (("Request 1.", "Request 2.", "Request 3.", "Request 4."), (True, True, False, False)),
-        (("Request 1.", "Request 2.", "Request 2.", "Request 2."), (True, True, True, True)),
-        (
-            ("Tenant A.", "Tenant A.", "Tenant B.", "Tenant A.", "Tenant B.", "Tenant A."),
-            (True, True, False, True, True, True),
-        ),
+        (("Request 1.", "Request 2.", "Request 3.", "Request 4."), (True, False, False, False)),
+        (("Request 1.", "Request 2.", "Request 2.", "Request 2."), (True, False, True, True)),
+        (("Mode A.", "Mode B.", "Mode A.", "Mode B."), (True, False, False, False)),
     ],
 )
 def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cached_input_prefix(
@@ -8645,6 +8642,22 @@ def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cache
         _payload_role(cast(list[object], request["input"])[0])  # cast-ok: the bridge builds input as a list
         for request in requests
     ] == ["system" if in_input else "user" for in_input in expected_in_input]
+
+
+def test_bedrock_chats_that_share_their_history_keep_their_own_stable_system_prompts_in_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    requests: Final = [
+        _bedrock_turn(system, turn, "the same opening question in both chats")
+        for turn in range(1, 5)
+        for system in ("You serve tenant A.", "You serve tenant B.")
+    ]
+    assert [request.get("instructions") for request in requests] == [None] * 8
+    assert {
+        _payload_role(cast(list[object], request["input"])[0])  # cast-ok: the bridge builds input as a list
+        for request in requests
+    } == {"system"}
 
 
 def _payload_role(item: object) -> object:

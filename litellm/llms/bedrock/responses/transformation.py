@@ -41,7 +41,7 @@ import re
 import threading
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass
+from itertools import accumulate
 from types import MappingProxyType
 from typing import Final
 
@@ -315,20 +315,12 @@ def _without_web_search_the_region_rejects(
     )
 
 
-_TRACKED_CONVERSATIONS: Final = 10_000
-_TRACKED_PROMPTS_PER_CONVERSATION: Final = 8
+_TRACKED_REQUESTS: Final = 10_000
+_TRACKED_PROMPTS_PER_REQUEST: Final = 8
 
-
-@dataclass(frozen=True)
-class _SeenConversation:
-    message_count: int
-    system_prompt: bytes
-    changed: bool
-    known_system_prompts: tuple[bytes, ...]
-
-
-_seen_conversations: Final[OrderedDict[bytes, _SeenConversation]] = OrderedDict()  # mutable-ok: lock-guarded
-_seen_conversations_lock: Final = threading.Lock()
+# For the conversation up to some message, each system prompt it was sent with and whether that prompt had changed.
+_seen_requests: Final[OrderedDict[bytes, Mapping[bytes, bool]]] = OrderedDict()  # mutable-ok: lock-guarded
+_seen_requests_lock: Final = threading.Lock()
 
 
 def _digest(value: object) -> bytes:
@@ -336,43 +328,41 @@ def _digest(value: object) -> bytes:
 
 
 def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
-    """Whether this conversation arrives with a leading system prompt this process has not seen it use before.
+    """Whether the earlier request this one continues was sent with a different leading system prompt.
 
     Bedrock Runtime caches ``input`` as a prefix and never caches ``instructions``, so a stable system prompt
     is cached only at the start of ``input``, where one that changes every call stops the history after it
-    from being read. A conversation is its first non-system message plus the first assistant reply. Two chats
-    that open the same way with different stable prompts share an entry, so every prompt an entry has used is
-    remembered and only a new one counts as a change. A request of the same length with the same prompt is the
-    same turn transformed again, so it gets the same answer.
+    from being read. The earlier request is the longest one this process has seen whose conversation is the
+    start of this one. Chats with different stable prompts can share such a start (the same first message), so
+    every prompt a start was sent with is remembered and only a prompt it never had counts as a change. The
+    same request transformed again gets the same answer.
     """
     leading_system_count: Final = next(
         (index for index, message in enumerate(messages) if message.get("role") != "system"),
         len(messages),
     )
     turns: Final = messages[leading_system_count:]
-    first_reply: Final = next((message for message in turns[1:] if message.get("role") == "assistant"), None)
-    if leading_system_count == 0 or first_reply is None:
+    if leading_system_count == 0 or not turns:
         return False
-    conversation: Final = _digest([turns[0], first_reply])
     system_prompt: Final = _digest([message.get("content") for message in messages[:leading_system_count]])
-    with _seen_conversations_lock:
-        seen: Final = _seen_conversations.pop(conversation, None)
-        if seen is not None and seen.message_count == len(messages) and seen.system_prompt == system_prompt:
-            _seen_conversations[conversation] = seen
-            return seen.changed
-        known: Final = seen.known_system_prompts if seen is not None else ()
-        changed: Final = bool(known) and system_prompt not in known
-        _seen_conversations[conversation] = _SeenConversation(
-            message_count=len(messages),
-            system_prompt=system_prompt,
-            changed=changed,
-            known_system_prompts=(*(prompt for prompt in known if prompt != system_prompt), system_prompt)[
-                -_TRACKED_PROMPTS_PER_CONVERSATION:
-            ],
-        )
-        if len(_seen_conversations) > _TRACKED_CONVERSATIONS:
-            _seen_conversations.popitem(last=False)
+    prefixes: Final = tuple(
+        accumulate((_digest(turn) for turn in turns), lambda so_far, turn: _digest_pair(so_far, turn))
+    )
+    request: Final = prefixes[-1]
+    with _seen_requests_lock:
+        seen: Final = _seen_requests.pop(request, None) or {}
+        earlier: Final = next((prefix for prefix in reversed(prefixes[:-1]) if prefix in _seen_requests), None)
+        changed: Final = seen.get(system_prompt, earlier is not None and system_prompt not in _seen_requests[earlier])
+        if earlier is not None and len(_seen_requests[earlier]) == 1:
+            del _seen_requests[earlier]
+        _seen_requests[request] = dict(tuple({**seen, system_prompt: changed}.items())[-_TRACKED_PROMPTS_PER_REQUEST:])
+        if len(_seen_requests) > _TRACKED_REQUESTS:
+            _seen_requests.popitem(last=False)
     return changed
+
+
+def _digest_pair(left: bytes, right: bytes) -> bytes:
+    return hashlib.sha256(left + right).digest()
 
 
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
