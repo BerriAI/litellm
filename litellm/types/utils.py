@@ -581,7 +581,6 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
-    bedrock_supports_converse_tool_max_items_above_10000: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
     bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
@@ -5072,6 +5071,7 @@ class LlmProviders(str, Enum):
     OPENINFER = "openinfer"
     INFERENCEAPIS = "inferenceapis"
     CYSUO = "cysuo"
+    KIE = "kie"
     HOSTINGER_ROUTER = "hostinger_router"
     ZEROGPU = "zerogpu"
     DARKBLOOM = "darkbloom"

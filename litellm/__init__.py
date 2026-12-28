@@ -742,6 +742,7 @@ moonshot_models: Set[str] = set()
 publicai_models: Set[str] = set()
 darkbloom_models: Set[str] = set()
 cysuo_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
+kie_models: Final[set[str]] = set()  # mutable-ok: price reloads update the provider registry in place
 openinfer_models: Final[Set[str]] = set()
 kyma_models: Final[set[str]] = set()  # mutable-ok: populated when the shared model catalog loads
 streamlake_models: Final[Set[str]] = set()
@@ -940,6 +941,8 @@ def _provider_model_sets() -> Mapping[str, set[str]]:  # mutable-ok: live provid
             "publicai": publicai_models,
             "darkbloom": darkbloom_models,
             "cysuo": cysuo_models,
+        "kie": kie_models,
+            "kie": kie_models,
             "openinfer": openinfer_models,
             "kyma": kyma_models,
             "streamlake": streamlake_models,
@@ -1291,6 +1294,7 @@ def _known_models() -> frozenset[str]:
         | publicai_models
         | darkbloom_models
         | cysuo_models
+        | kie_models
         | openinfer_models
         | kyma_models
         | streamlake_models
@@ -1447,6 +1451,7 @@ def _build_models_by_provider() -> dict[str, Collection[str]]:
         "publicai": publicai_models,
         "darkbloom": darkbloom_models,
         "cysuo": cysuo_models,
+        "kie": kie_models,
         "openinfer": openinfer_models,
         "kyma": kyma_models,
         "streamlake": streamlake_models,

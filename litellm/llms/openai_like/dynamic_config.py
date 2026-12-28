@@ -558,6 +558,11 @@ def create_responses_config_class(provider: SimpleProviderConfig) -> "type[OpenA
         ) -> dict[str, object]:
             if provider.special_handling.get("force_store_false"):
                 response_api_optional_request_params["store"] = False
+            if (
+                provider.special_handling_for(model).get("explicit_responses_stream_false")
+                and "stream" not in response_api_optional_request_params
+            ):
+                response_api_optional_request_params["stream"] = False
             return super().transform_responses_api_request(
                 model=model,
                 input=input,
