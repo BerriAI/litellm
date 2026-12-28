@@ -1447,3 +1447,20 @@ class TestIsCliTokenFreshWithExpiresAt:
         from litellm.litellm_core_utils.cli_token_utils import is_cli_token_fresh
 
         assert is_cli_token_fresh({"expires_at": "soon", "timestamp": time.time()}) is True
+
+
+def test_importing_cli_token_utils_does_not_import_filelock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
+    module_path: Final = Path(__file__).resolve().parents[3] / "litellm" / "litellm_core_utils" / "cli_token_utils.py"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delitem(sys.modules, "filelock", raising=False)
+    spec: Final = importlib.util.spec_from_file_location("_cli_token_utils_lazy_import", module_path)
+    assert spec is not None and spec.loader is not None
+    module: Final = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, spec.name, module)
+    spec.loader.exec_module(module)
+
+    assert "filelock" not in sys.modules
+    assert module.read_cli_token() is None
+    assert "filelock" not in sys.modules

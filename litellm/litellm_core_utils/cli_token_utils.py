@@ -20,9 +20,8 @@ from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Final, TypeAlias
+from typing import TYPE_CHECKING, Final, TypeAlias
 
-from filelock import FileLock, Timeout
 from pydantic import ConfigDict, ValidationError
 
 from litellm.litellm_core_utils.cli_keyring import (
@@ -49,6 +48,9 @@ from litellm.litellm_core_utils.private_json import (
     write_private_json,
 )
 from litellm.types.llms.base_model import LiteLLMBaseModel
+
+if TYPE_CHECKING:
+    from filelock import FileLock
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,8 +162,10 @@ def get_cli_token_file_path() -> str:
     return str(config_dir / "token.json")
 
 
-def cli_token_lock() -> FileLock:
+def cli_token_lock() -> "FileLock":
     """Lock metadata and keychain operations beside the directory so read-only stores still allow logout."""
+    from filelock import FileLock
+
     directory: Final = Path(get_cli_token_file_path()).parent
     directory.parent.mkdir(parents=True, exist_ok=True)
     path: Final = directory.with_name(f"{directory.name}-token.lock")
@@ -177,6 +181,8 @@ def load_cli_token(*, vault: SecretVault = SYSTEM_KEYRING) -> CliTokenRecord | N
 def read_cli_token(*, vault: SecretVault = SYSTEM_KEYRING) -> CliTokenRecord | CredentialNotLoaded | None:
     if not Path(get_cli_token_file_path()).exists():
         return None
+    from filelock import Timeout
+
     try:
         with cli_token_lock():
             return _load_cli_token(vault)
@@ -200,6 +206,8 @@ def _load_cli_token(vault: SecretVault) -> CliTokenRecord | None:
 
 
 def save_cli_token(record: CliTokenRecord, *, vault: SecretVault = SYSTEM_KEYRING) -> SecretSave:
+    from filelock import Timeout
+
     try:
         with cli_token_lock():
             return _save_cli_token(record, vault)
@@ -294,6 +302,8 @@ def _keep_the_secret_in_the_file(record: CliTokenRecord, outcome: SecretWrite) -
 
 
 def clear_cli_token(*, vault: SecretVault = SYSTEM_KEYRING) -> SecretClear:
+    from filelock import Timeout
+
     try:
         with cli_token_lock():
             return _clear_cli_token(vault)
@@ -491,6 +501,8 @@ def get_litellm_gateway_api_key(
         >>>         base_url="https://your-proxy.com/v1"
         >>>     )
     """
+    from filelock import Timeout
+
     try:
         with cli_token_lock():
             record: Final = _read_token_file()
