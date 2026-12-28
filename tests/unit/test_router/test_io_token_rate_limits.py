@@ -3486,6 +3486,33 @@ def test_a_sync_call_sends_an_image_too_big_for_the_first_order_tier_to_the_next
     assert answer.choices[0].message.content == "second-tier"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
+async def test_an_image_too_big_for_its_order_tier_goes_to_the_next_when_the_tiers_other_deployment_is_refused(
+    sync: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    short_window: Final = _weighted_deployment("tiers", "short-window", weight=1, itpm=1_000_000, order=1)
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            {**short_window, "model_info": {"id": uuid4().hex, "max_input_tokens": 5}},
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        enable_pre_call_checks=True,
+        num_retries=0,
+    )
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await _complete(router, messages, {"disable_fallbacks": True}, sync=sync)
+
+    assert answer.choices[0].message.content == "second-tier"  # pyright: ignore[reportAttributeAccessIssue]  # a completion
+
+
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:
     answer: Final = await router.acompletion(
         model="limited", messages=[{"role": "user", "content": "hi"}], mock_response="hi", **extra

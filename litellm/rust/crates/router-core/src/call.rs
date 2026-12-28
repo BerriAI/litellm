@@ -736,11 +736,8 @@ impl<H: RouterHost> Call<'_, H> {
         let max_fallbacks = request
             .max_fallbacks
             .unwrap_or(snapshot.settings.max_fallbacks);
-        if re_picked_group.is_none()
-            && order_path
-            && over_this_deployment
-            && (fallbacks_off || at.depth >= max_fallbacks)
-        {
+        let counted_fallbacks_off = fallbacks_off || at.depth >= max_fallbacks;
+        if order_path && over_this_deployment && counted_fallbacks_off {
             let tiers: Vec<Next> = targets
                 .iter()
                 .flatten()
@@ -750,25 +747,14 @@ impl<H: RouterHost> Call<'_, H> {
             if !tiers.is_empty() {
                 match self.run_fallbacks(&mut level, tiers, true).await {
                     Ok(response) => return Ok(response),
-                    Err(raised) => re_picked_group = Some(raised),
+                    Err(Some(raised)) => re_picked_group = Some(Some(raised)),
+                    // The re-pick already tried every tier left.
+                    Err(None) => {}
                 }
             }
         }
-        // The re-pick or the tier walk tried every deployment of the group that was left.
-        let targets = if re_picked_group.is_some() {
-            targets
-                .map(|targets| {
-                    targets
-                        .into_iter()
-                        .filter(|next| !matches!(next, Next::Order(..) | Next::OrderPeers(..)))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|targets| !targets.is_empty())
-        } else {
-            targets
-        };
         if let Some(raised) = re_picked_group
-            && (fallbacks_off || targets.is_none() || at.depth >= max_fallbacks)
+            && counted_fallbacks_off
         {
             self.host.observe(&RouterEvent::OrderChainFailed {
                 level: at.level,
@@ -1208,7 +1194,13 @@ impl<H: RouterHost> Call<'_, H> {
         if !excluded.iter().any(|id| id == failed_id) {
             excluded.push(failed_id.to_owned());
         }
-        let members = listed_members(snapshot, request, &target.group);
+        // The group a pre-routing hook picked, so the re-pick does not run the hook again.
+        let group = if over_this_deployment {
+            target.routed.as_deref().unwrap_or(&target.group)
+        } else {
+            &target.group
+        };
+        let members = listed_members(snapshot, request, group);
         let skip_batch_only = skips_batch_only(request, &members);
         let ids: Vec<String> = members
             .iter()
@@ -1223,7 +1215,7 @@ impl<H: RouterHost> Call<'_, H> {
         let remaining = ids
             .iter()
             .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
-        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
+        Ok(remaining.then(|| Next::Failover(group.to_owned(), excluded.into())))
     }
 
     /// The order tiers the level's first pick passed on its way to the one it served, that one
