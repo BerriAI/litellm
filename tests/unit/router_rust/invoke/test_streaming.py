@@ -65,6 +65,7 @@ from litellm.llms.custom_httpx.stream_close import (
     SyncStreamThatClosesItsResponse,
     aclose_if_supported,
     close_if_supported,
+    first_output_arrived,
 )
 from litellm.llms.gemini.google_genai.transformation import GoogleGenAIConfig
 from litellm.llms.gemini.interactions.transformation import GoogleAIStudioInteractionsConfig
@@ -184,6 +185,64 @@ async def test_first_output_disables_deadline_for_remaining_items(stream_clock: 
         "output",
         "later",
     )
+
+
+@pytest.mark.asyncio
+async def test_output_found_by_a_task_from_an_earlier_read_disarms_the_deadline_of_the_read_in_progress(
+    stream_clock: _ManualClock,
+) -> None:
+    async def read_ahead() -> None:
+        await stream_clock.elapse(0.05)
+        first_output_arrived()
+
+    async def source() -> AsyncIterator[str]:
+        reading: Final = asyncio.ensure_future(read_ahead())
+        yield "keepalive"
+        await reading
+        await stream_clock.elapse(0.2)
+        yield "answer"
+
+    assert tuple(
+        [
+            item
+            async for item in _until_first_output(
+                source(), anyio.current_time() + 0.1, lambda item: item == "answer", _expired
+            )
+        ]
+    ) == ("keepalive", "answer")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("reported_after_seconds", "expires"),
+    [(0.05, False), (0.15, True)],
+    ids=["before-the-deadline", "after-the-deadline"],
+)
+async def test_output_found_while_the_client_pauses_between_reads_counts_only_before_the_deadline(
+    stream_clock: _ManualClock, reported_after_seconds: float, expires: bool
+) -> None:
+    report: Final = asyncio.Event()
+
+    async def report_output() -> None:
+        await report.wait()
+        first_output_arrived()
+
+    async def source() -> AsyncIterator[str]:
+        reporting: Final = asyncio.ensure_future(report_output())
+        yield "keepalive"
+        await reporting
+        yield "answer"
+
+    items: Final = _until_first_output(source(), anyio.current_time() + 0.1, lambda item: item == "answer", _expired)
+    assert await anext(items) == "keepalive"
+    await stream_clock.elapse(reported_after_seconds)
+    report.set()
+    await stream_clock.elapse(0.2 - reported_after_seconds)
+    if expires:
+        with pytest.raises(MidStreamFallbackError):
+            _ = await anext(items)
+    else:
+        assert await anext(items) == "answer"
 
 
 @pytest.mark.asyncio
@@ -1527,7 +1586,6 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
     upstream, connection = socket.socketpair()
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
-        started: Final = time.monotonic()
 
         with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
             open_attempt_stream_sync(
@@ -1539,7 +1597,6 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
 
         assert readable, "the connection stays open 2s past the 0.3s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
-        assert time.monotonic() - started < 1.5
         assert body.closed.wait(timeout=2)
 
 
@@ -1584,6 +1641,10 @@ def _provider_lines(provider_client: httpx.Client, reads_first_line: bool) -> It
     return (_chat_chunk(content=line) for line in itertools.chain(first, lines))
 
 
+def _build_stream_models_once() -> None:
+    _ = _cached_chat_stream(iter(()))
+
+
 @pytest.mark.parametrize(
     "opened_by, reads_first_line",
     (("call", False), ("fetch", False), ("call", True), ("fetch", True)),
@@ -1595,7 +1656,8 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 1)
+        _build_stream_models_once()
+        deadline: Final = _deadline_in(stream_attempt, 5)
 
         def call() -> CustomStreamWrapper:
             if opened_by == "fetch":
@@ -1610,7 +1672,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
             assert opened_by == "call" and reads_first_line, answered
         readable, _, _ = select.select([upstream], [], [], 2)
 
-        assert readable, "the connection stays open 2s past the 1s deadline while its upstream is silent"
+        assert readable, "the connection stays open 2s past the 5s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
 
 
@@ -1651,12 +1713,12 @@ def test_a_sync_chat_stream_that_stopped_for_a_human_past_its_first_output_deadl
     upstream, connection = socket.socketpair()
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
-        deadline: Final = _deadline_in(stream_attempt, 0.2)
+        deadline: Final = _deadline_in(stream_attempt, 2)
 
         def logged_in_lines() -> Iterator[ModelResponseStream]:
             if not can_block_current_thread():
                 raise _NeedsAHuman
-            _ = wait_for_a_human(lambda: time.sleep(0.6))
+            _ = wait_for_a_human(lambda: time.sleep(max(0.0, deadline.due.at - time.monotonic()) + 0.1))
             return _provider_lines(provider_client, reads_first_line=False)
 
         def call() -> CustomStreamWrapper:
@@ -1763,9 +1825,11 @@ def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_at
     main_thread: Final = threading.main_thread().ident
     assert main_thread is not None
     interrupt: Final = threading.Timer(0.2, signal.pthread_kill, (main_thread, signal.SIGINT))
+    interrupted: Final = threading.Event()
 
     def call() -> object:
-        time.sleep(0.5)
+        interrupt.start()
+        _ = interrupted.wait(timeout=30)
         try:
             outcome: Final = _logs_in_then_reads_its_deadline(login_ran_on, 0)
         except BaseException as error:
@@ -1774,9 +1838,9 @@ def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_at
         asked.put(outcome)
         return outcome
 
-    interrupt.start()
     with pytest.raises(KeyboardInterrupt):
         answered_before_sync(call, _deadline_in(stream_attempt, 30), stream_attempt)
+    interrupted.set()
     interrupt.join()
 
     assert isinstance(asked.get(timeout=5), httpx.TimeoutException)

@@ -257,16 +257,7 @@ class RoleRepository:
         return RoleWriteRefusal.IN_USE if await self.get(role_id) else RoleWriteRefusal.NOT_FOUND
 
     @_reporting_a_missing_user
-    async def assign_built_in(
-        self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
-    ) -> Assignment:
-        async with self._locking_write() as transaction:
-            return await _give(transaction, user_id, role_id, assigned_by, built_in_admins)
-
-    @_reporting_a_missing_user
-    async def assign_custom(
-        self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]
-    ) -> Assignment:
+    async def assign(self, user_id: str, role_id: str, assigned_by: str, built_in_admins: Sequence[str]) -> Assignment:
         async with self._locking_write() as transaction:
             await _lock(transaction, _ROLE_LOCK, role_id)
             if not await transaction.query_raw(_GET, role_id):

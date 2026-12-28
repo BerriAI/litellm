@@ -65,6 +65,8 @@ attributes! {
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
+    bedrock_supports_converse_tool_max_items_above_10000: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -124,6 +126,8 @@ attributes! {
     openai_chat_model_config: OpenaiChatModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
     openai_provider_config: OpenaiProviderCostMapConfig,
+    /// Whether OpenCode takes a replayed reasoning turn as thinking content parts for this model.
+    opencode_supports_thinking_content_parts: bool,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -369,6 +373,7 @@ provider_config! {
         supports_compaction: bool,
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
+        supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,
         supports_converse_unsigned_reasoning_replay: bool,
@@ -496,6 +501,10 @@ pub enum TokenCountThinkingSwitch {
     ChatTemplateThinking,
     #[serde(rename = "chat_template_kwargs.enable_thinking")]
     ChatTemplateEnableThinking,
+    #[serde(rename = "chat_template_args.thinking")]
+    ChatTemplateArgsThinking,
+    #[serde(rename = "chat_template_args.enable_thinking")]
+    ChatTemplateArgsEnableThinking,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -713,6 +722,9 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
+    #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
+    #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
     #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
     #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
@@ -723,6 +735,8 @@ mod tests {
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
+    #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
@@ -963,6 +977,14 @@ mod tests {
     #[case::chat_template_enable_thinking(
         "chat_template_kwargs.enable_thinking",
         TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    #[case::chat_template_args_thinking(
+        "chat_template_args.thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsThinking
+    )]
+    #[case::chat_template_args_enable_thinking(
+        "chat_template_args.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsEnableThinking
     )]
     fn each_thinking_switch_reads_and_writes_its_field_name(
         #[case] name: &str,

@@ -20,7 +20,7 @@ const userRoleKeys = createQueryKeys("userRoles");
 
 const fetchRoles = async (): Promise<RoleList> => {
   const { data } = await backgroundFetchClient.GET("/management/v1/roles");
-  return data ?? { roles: [], permissions: [] };
+  return data ?? { roles: [], templates: [], permissions: [] };
 };
 
 export const useRoles = () => useQuery({ queryKey: roleKeys.lists(), queryFn: fetchRoles });

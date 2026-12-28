@@ -6,6 +6,7 @@ GitHub Issue: #17487
 """
 
 import datetime
+import re
 from collections.abc import Mapping, Sequence
 from datetime import timezone
 from typing import Final
@@ -430,47 +431,37 @@ async def test_spend_logs_ui_out_of_range_page_keeps_total(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_get_spend_by_team_binds_optional_team_filter():
-    """
-    get_spend_by_team must bind team_id as query parameter $3 behind an
-    `IS NULL OR` predicate: a provided team_id narrows the result to that team,
-    a None team_id short-circuits the filter and returns every team. Regression
-    guard for LIT-4125 (the team query previously carried no team_id predicate).
-    """
-    mock_prisma = MagicMock()
-    mock_query_raw = AsyncMock(return_value=[])
+@pytest.mark.parametrize(
+    ("team_id", "customer_id"),
+    [(None, None), ("team_x", None), (None, "customer_x"), ("team_x", "customer_x")],
+    ids=["no filter", "team", "customer", "team and customer"],
+)
+async def test_get_spend_by_team_leaves_an_unset_filter_out_of_the_query(
+    team_id: str | None, customer_id: str | None
+) -> None:
+    """Postgres cannot drop a `$n IS NULL OR` filter from a reused plan, so repeated unfiltered reports slowed down"""
+    mock_prisma: Final = MagicMock()
+    mock_query_raw: Final = AsyncMock(return_value=[])
     statement_timeout_reads(mock_prisma, mock_query_raw)
-
-    start_date = datetime.datetime(2024, 1, 1, tzinfo=timezone.utc)
-    end_date = datetime.datetime(2024, 1, 31, tzinfo=timezone.utc)
+    start_date: Final = datetime.datetime(2024, 1, 1, tzinfo=timezone.utc)
+    end_date: Final = datetime.datetime(2024, 1, 31, tzinfo=timezone.utc)
 
     await get_spend_by_team(
-        start_date=start_date,
-        end_date=end_date,
-        team_id="test_team",
-        prisma_client=mock_prisma,
+        start_date=start_date, end_date=end_date, team_id=team_id, prisma_client=mock_prisma, customer_id=customer_id
     )
 
-    assert mock_query_raw.called, "query_raw should have been called"
-    sql = mock_query_raw.call_args[0][0]
-    params = mock_query_raw.call_args[0][1:]
-
-    # team_id is bound as parameter $3 (not string-interpolated) and referenced in WHERE
-    assert "sl.team_id = $3" in sql, f"WHERE must filter on team_id. SQL was:\n{sql}"
-    assert "$3::text IS NULL OR" in sql, (
-        f"the team filter must be optional via an IS NULL short-circuit. SQL was:\n{sql}"
-    )
-    assert params[2] == "test_team", "team_id must be forwarded as the third query param"
-
-    # None team_id still forwards param $3 (as None) so the predicate no-ops
-    mock_query_raw.reset_mock()
-    await get_spend_by_team(
-        start_date=start_date,
-        end_date=end_date,
-        team_id=None,
-        prisma_client=mock_prisma,
-    )
-    assert mock_query_raw.call_args[0][1:][2] is None
+    sql, *params = mock_query_raw.call_args[0]
+    where: Final = sql.split("WHERE")[1].split("GROUP BY")[0]
+    assert ("sl.team_id" in where, "sl.end_user" in where) == (team_id is not None, customer_id is not None), where
+    assert "IS NULL" not in where, where
+    assert set(re.findall(r"\$(\d+)", sql)) == {str(index) for index in range(1, len(params) + 1)}, sql
+    assert params == [start_date, end_date, *(value for value in (team_id, customer_id) if value is not None)]
+    bound: Final = {
+        column: params[int(index) - 1] for column, index in re.findall(r"(sl\.team_id|sl\.end_user) = \$(\d+)", where)
+    }
+    assert bound == {
+        column: value for column, value in (("sl.team_id", team_id), ("sl.end_user", customer_id)) if value is not None
+    }
 
 
 @pytest.mark.asyncio
@@ -537,9 +528,9 @@ async def test_global_spend_report_filters_every_grouping_by_team_and_customer(
     )
 
     sql, *params = _spend_log_reads(mock_prisma).call_args[0]
-    assert params[2:] == [team_id, customer_id]
-    assert "sl.team_id = $3" in sql
-    assert "sl.end_user = $4" in sql
+    assert params[2:] == [team_id or customer_id]
+    assert ("sl.team_id = $3" in sql, "sl.end_user = $3" in sql) == (team_id is not None, customer_id is not None)
+    assert "IS NULL OR" not in sql and "$4" not in sql
 
 
 @pytest.mark.asyncio
@@ -550,7 +541,7 @@ async def test_global_spend_report_filters_every_grouping_by_team_and_customer(
 )
 @pytest.mark.parametrize(
     ("team_id", "customer_id", "expected"),
-    [("team_x", None, ["team_x", None]), ("", "customer_x", [None, "customer_x"]), (None, "", [None, None])],
+    [("team_x", None, ["team_x"]), ("", "customer_x", ["customer_x"]), (None, "", [])],
     ids=["team", "blank team", "blank customer"],
 )
 async def test_global_spend_report_narrows_every_scope_and_ignores_blank_filters(
@@ -581,9 +572,10 @@ async def test_global_spend_report_narrows_every_scope_and_ignores_blank_filters
     )
 
     sql, *params = _spend_log_reads(mock_prisma).call_args[0]
-    assert params[-2:] == expected
-    assert f"sl.team_id = ${len(params) - 1}" in sql
-    assert f"sl.end_user = ${len(params)}" in sql
+    assert params[2 + len(scope) :] == expected
+    assert ("sl.team_id = $" in sql, "sl.end_user = $" in sql) == (bool(team_id), bool(customer_id))
+    assert f"${len(params)}" in sql and f"${len(params) + 1}" not in sql
+    assert "IS NULL OR" not in sql
 
 
 @pytest.mark.asyncio

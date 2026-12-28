@@ -326,7 +326,8 @@ def _safe_get(obj: object, key: str, default: object = None) -> object:
 
 
 def _first_reported(usage: object, *keys: str) -> object:
-    return next((value for value in (_safe_get(usage, key) for key in keys) if value is not None), None)
+    reported: Final = [value for value in (_safe_get(usage, key) for key in keys) if value is not None]
+    return next((value for value in reported if value), reported[0] if reported else None)
 
 
 def _anthropic_cache_tokens(usage: object) -> int:
