@@ -256,9 +256,6 @@ def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: objec
     return network is not None and client_address in network
 
 
-_FORWARDER_TRUST_ENV_VARS: Final = ("FORWARDED_ALLOW_IPS", "UVICORN_FORWARDED_ALLOW_IPS")
-
-
 @cache
 def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
     verbose_proxy_logger.warning(
@@ -272,7 +269,7 @@ def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
 def warn_if_ip_allowlist_trusts_loopback_forwarders(
     environ: Mapping[str, str], use_x_forwarded_for: bool | None
 ) -> None:
-    if use_x_forwarded_for is not True and not any(name in environ for name in _FORWARDER_TRUST_ENV_VARS):
+    if use_x_forwarded_for is not True and "FORWARDED_ALLOW_IPS" not in environ:
         _warn_ip_allowlist_trusts_loopback_forwarders()
 
 

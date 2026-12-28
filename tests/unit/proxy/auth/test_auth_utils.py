@@ -162,7 +162,7 @@ LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS 
         ({}, ["192.0.2.7"], True, 0),
         ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], False, 0),
         ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], False, 0),
-        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 0),
+        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 1),
         ({}, None, False, 0),
     ],
 )
