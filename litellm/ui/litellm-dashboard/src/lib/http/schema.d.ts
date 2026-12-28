@@ -16576,7 +16576,11 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        /**
+         * Update Router Settings
+         * @description Update saved router settings as a proxy admin. Omitted settings stay unchanged.
+         */
+        patch: operations["update_router_settings_router_settings_patch"];
         trace?: never;
     };
     "/routes": {
@@ -52315,6 +52319,11 @@ export interface components {
                 [key: string]: "config" | "db" | "env" | "default" | "unset";
             };
         };
+        /** RouterSettingsUpdateRequest */
+        RouterSettingsUpdateRequest: {
+            /** @description Router settings to merge into the saved configuration */
+            router_settings: components["schemas"]["UpdateRouterConfig"];
+        };
         /**
          * RoutingGroup
          * @description A group of models that share a routing strategy.
@@ -85369,6 +85378,41 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RouterSettingsResponse"];
+                };
+            };
+        };
+    };
+    update_router_settings_router_settings_patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouterSettingsUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: string;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
