@@ -819,6 +819,18 @@ async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:
     return int(row.reload_revision or 0)
 
 
+async def _replace_under_lock(
+    prisma_client: PrismaClient,
+    server_id: str,
+    data: "prisma_db_types.LiteLLM_MCPServerTableUpdateInput",
+) -> "tuple[prisma_db_models.LiteLLM_MCPServerTable | None, prisma_db_models.LiteLLM_MCPServerTable | None]":
+    """The row this write replaced, read under its lock, and the row it wrote."""
+    async with _conditional_write_transaction(prisma_client) as tx:
+        await _lock_mcp_server(tx, server_id)
+        servers: Final = database_rows.McpServerRowsRepository(tx)
+        return await servers.record_by_server_id(server_id), await servers.change_server(server_id, data)
+
+
 async def _db_update_mcp_server_row(
     prisma_client: PrismaClient,
     server_id: str,
@@ -826,18 +838,11 @@ async def _db_update_mcp_server_row(
     audit: ServerChange | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable":
     """With ``audit``, the replaced row is read under its lock, so it is what this write changed."""
-
-    async def write() -> (
-        "tuple[prisma_db_models.LiteLLM_MCPServerTable | None, prisma_db_models.LiteLLM_MCPServerTable | None]"
-    ):
-        if audit is None:
-            return None, await database_rows.McpServerRowsRepository(prisma_client).change_server(server_id, data)
-        async with _conditional_write_transaction(prisma_client) as tx:
-            await _lock_mcp_server(tx, server_id)
-            servers: Final = database_rows.McpServerRowsRepository(tx)
-            return await servers.record_by_server_id(server_id), await servers.change_server(server_id, data)
-
-    replaced, row = await write()
+    replaced, row = (
+        (None, await database_rows.McpServerRowsRepository(prisma_client).change_server(server_id, data))
+        if audit is None
+        else await _replace_under_lock(prisma_client, server_id, data)
+    )
     if row is None:
         raise ValueError(f"MCP server not found, passed server_id={server_id}")
     await publish_config_change_for_object_type(MCPServerRepository.table_name)
@@ -1489,9 +1494,7 @@ async def update_mcp_server(
     # A url change re-points the server at a potentially different upstream, so any discovered or
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
-    old_issuer: Final = (
-        (_blank_to_none(getattr(existing, "issuer", None)) or _blank_to_none(discovered_issuer)) if existing else None
-    )
+    old_issuer: Final = (_blank_to_none(existing.issuer) or _blank_to_none(discovered_issuer)) if existing else None
     issuer_changed: Final = bool(
         issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
     )

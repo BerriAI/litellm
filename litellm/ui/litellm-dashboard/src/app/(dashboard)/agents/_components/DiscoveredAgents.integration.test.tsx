@@ -20,6 +20,7 @@ const aws = {
   region: "us-east-1",
   project: null,
   name: "AWS Production",
+  credential_name: "aws-production",
   scope: "111122223333/us-east-1",
   state: "active",
   revision: 1,
@@ -42,6 +43,7 @@ const azure = {
   region: null,
   project: "finance",
   name: "Azure Finance",
+  credential_name: "azure-finance",
   scope: "contoso/finance",
 };
 const vertex = {
@@ -52,6 +54,7 @@ const vertex = {
   region: "us-central1",
   project: "contoso-ml",
   name: "Vertex Support",
+  credential_name: "vertex-support",
   scope: "contoso-ml/us-central1",
 };
 const never = { ...aws, result: null, successful_finish: null, attempted: null };
@@ -196,7 +199,16 @@ const names = () =>
     .slice(1)
     .map((row) => within(row).getAllByRole("cell")[0].textContent);
 const button = (name: string | RegExp) => screen.findByRole("button", { name });
-const segment = (name: RegExp) => screen.getByRole("button", { name });
+const filterBy = async (...picks: [filter: string, option: string][]) => {
+  const user = userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
+  await user.click(screen.getByRole("button", { name: "Filters" }));
+  for (const [filter, option] of picks) {
+    await user.click(await screen.findByRole("combobox", { name: filter }));
+    await user.click(await screen.findByRole("option", { name: option }));
+  }
+  await user.click(screen.getByTestId("filter-drawer-apply"));
+};
+const refresh = () => userEvent.setup().click(screen.getByRole("button", { name: "Refresh" }));
 
 afterEach(async () => {
   await i18n.changeLanguage("en");
@@ -217,10 +229,10 @@ describe("Discovered agents table", () => {
     });
     open();
     expect(within(await rowOf("billing_assistant")).getByRole("button", { name: "billing-assistant" })).toBeVisible();
-    expect(await rowOf("forecaster")).toHaveTextContent("forecaster-bluePossible");
-    expect(await rowOf("fraud_review")).toHaveTextContent("None found");
+    expect(await rowOf("forecaster")).toHaveTextContent("Not added");
+    expect(await rowOf("fraud_review")).toHaveTextContent("Not added");
     expect(await rowOf("returns")).toHaveTextContent("Couldn't check");
-    expect(await rowOf("old_scan")).toHaveTextContent("None found");
+    expect(await rowOf("old_scan")).toHaveTextContent("Not added");
     expect(await rowOf("twins")).toHaveTextContent("first-twin+2");
     expect(screen.queryByText(/not registered/i)).not.toBeInTheDocument();
   });
@@ -237,26 +249,19 @@ describe("Discovered agents table", () => {
     open();
     await rowOf("fraud_review");
     expect(screen.getAllByRole("button", { name: /^Add / }).map((b) => b.getAttribute("aria-label"))).toEqual([
-      "Add fraud_review",
       "Add forecaster",
+      "Add fraud_review",
     ]);
   });
 
-  it("opens a matched agent from its name and from the row menu, and copies the cloud ID", async () => {
+  it("opens a matched agent from its name", async () => {
     serve({ listed: [agent("billing_assistant", { registration: matched("billing-assistant") })] });
     const { onOpenAgent } = open();
-    const user = userEvent.setup();
-    await user.click(await button("billing-assistant"));
-    await user.click(screen.getByRole("button", { name: "Actions for billing_assistant" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Open agent" }));
-    expect(onOpenAgent.mock.calls).toEqual([["agent-1"], ["agent-1"]]);
-    await user.click(screen.getByRole("button", { name: "Actions for billing_assistant" }));
-    await user.click(await screen.findByRole("menuitem", { name: "Copy ID" }));
-    await waitFor(() => expect(toast.success).toHaveBeenCalledWith("ID copied"));
-    expect(await navigator.clipboard.readText()).toBe("id-billing_assistant");
+    await userEvent.setup().click(await button("billing-assistant"));
+    expect(onOpenAgent.mock.calls).toEqual([["agent-1"]]);
   });
 
-  it("puts agents with no match first, then possible ones, then matched ones, each by name", async () => {
+  it("puts agents that are not added first, then matched ones, each by name", async () => {
     serve({
       listed: [
         agent("a_matched", { registration: matched("billing-assistant") }),
@@ -267,7 +272,7 @@ describe("Discovered agents table", () => {
     });
     open();
     await rowOf("z_none");
-    expect(names()).toEqual(["c_none", "z_none", "b_possible", "a_matched"]);
+    expect(names()).toEqual(["b_possible", "c_none", "z_none", "a_matched"]);
     await userEvent.setup().click(screen.getByRole("button", { name: "Agent" }));
     await waitFor(() => expect(names()).toEqual(["a_matched", "b_possible", "c_none", "z_none"]));
   });
@@ -279,7 +284,7 @@ describe("Discovered agents table", () => {
     });
     open();
     await rowOf("travel");
-    const search = screen.getByRole("textbox", { name: "Search agents or accounts" });
+    const search = screen.getByPlaceholderText("Search agents or accounts");
     for (const [term, found] of [
       ["fraud", ["fraud_review"]],
       ["asst_42", ["travel"]],
@@ -290,42 +295,23 @@ describe("Discovered agents table", () => {
     }
     fireEvent.change(search, { target: { value: "nothing-like-it" } });
     expect(await screen.findByText("No matching agents")).toBeVisible();
-    await userEvent.setup().click(screen.getByRole("button", { name: "Clear search" }));
+    fireEvent.change(search, { target: { value: "" } });
     await waitFor(() => expect(names()).toEqual(["fraud_review", "travel"]));
   });
 
-  it("counts all and unmatched agents and reads removed ones only when asked", async () => {
-    const server = serve({
-      listed: [agent("fraud_review"), agent("billing_assistant", { registration: matched("billing-assistant") })],
-      missing: [agent("retired_bot", { missing_since: "2026-01-02T00:00:00Z" })],
-    });
-    open();
-    await rowOf("fraud_review");
-    expect(segment(/^All/)).toHaveTextContent("All2");
-    expect(segment(/^Unmatched/)).toHaveTextContent("Unmatched1");
-    expect(segment(/^Removed/)).toHaveTextContent(/^Removed$/);
-    const inventoryReads = () => server.requests.filter((r) => r === "GET /inventory").length;
-    expect(inventoryReads()).toBe(1);
-    const user = userEvent.setup();
-    await user.click(segment(/^Unmatched/));
-    await waitFor(() => expect(names()).toEqual(["fraud_review"]));
-    await user.click(segment(/^Removed/));
-    expect(await rowOf("retired_bot")).toBeVisible();
-    expect(screen.queryByRole("button", { name: /^Add / })).not.toBeInTheDocument();
-  });
-
   it.each([
-    ["unmatched", [agent("done", { registration: matched("billing-assistant") })], "Every agent is matched"],
+    ["unmatched", [agent("done", { registration: matched("billing-assistant") })], "Every agent is in LiteLLM"],
     [
       "unmatched",
       [agent("unsure", { registration: registration("unknown", "lookup_unavailable") })],
-      "No agents found",
+      "No matching agents",
     ],
+    ["matched", [agent("fresh")], "No matching agents"],
     ["removed", [], "No removed agents"],
-    ["all", [], "No agents found"],
-  ])("says what an empty %s view means", async (view, listed, words) => {
+    ["", [], "No agents found"],
+  ])("says what an empty list means when the status filter is %j", async (status, listed, words) => {
     serve({ listed });
-    open({ searchParams: view === "all" ? "" : `?discovered_filter_view=${view}` });
+    open({ searchParams: status && `?discovered_filter_status=${status}` });
     expect(await screen.findByText(words)).toBeVisible();
   });
 
@@ -336,6 +322,59 @@ describe("Discovered agents table", () => {
     expect(names()).toHaveLength(25);
     await userEvent.setup().click(screen.getByRole("button", { name: /next page/i }));
     await waitFor(() => expect(names()).toEqual(["agent-25"]));
+  });
+});
+
+describe("Filtering", () => {
+  const listed = [
+    agent("aws_added", { registration: matched("billing-assistant") }),
+    agent("aws_new"),
+    agent("azure_new", { source_id: "azure" }),
+  ];
+
+  it.each([
+    ["Status", "Not added", ["aws_new", "azure_new"]],
+    ["Status", "Added", ["aws_added"]],
+    ["Cloud", "Azure", ["azure_new"]],
+    ["Account", "AWS Production", ["aws_new", "aws_added"]],
+  ])("narrows the list by %s: %s", async (filter, option, found) => {
+    serve({ sources: [aws, azure], listed });
+    open();
+    await rowOf("aws_new");
+    await filterBy([filter, option]);
+    await waitFor(() => expect(names()).toEqual(found));
+  });
+
+  it("combines filters and drops one when its chip is removed", async () => {
+    serve({ sources: [aws, azure], listed });
+    open();
+    await rowOf("aws_new");
+    await filterBy(["Status", "Not added"], ["Cloud", "Azure"]);
+    await waitFor(() => expect(names()).toEqual(["azure_new"]));
+    expect(screen.getByTestId("filter-chip-status")).toHaveTextContent("Status:Not added");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Remove Cloud filter" }));
+    await waitFor(() => expect(names()).toEqual(["aws_new", "azure_new"]));
+    expect(screen.queryByTestId("filter-chip-cloud")).not.toBeInTheDocument();
+  });
+
+  it("restores filters from the URL", async () => {
+    serve({ sources: [aws, azure], listed });
+    open({ searchParams: "?discovered_filter_status=unmatched&discovered_filter_account=aws" });
+    await rowOf("aws_new");
+    expect(names()).toEqual(["aws_new"]);
+    expect(screen.getByTestId("filter-chip-account")).toHaveTextContent("Account:AWS Production");
+  });
+
+  it("reads removed agents only when asked and offers no Add for them", async () => {
+    const server = serve({ listed, missing: [agent("retired_bot", { missing_since: "2026-01-02T00:00:00Z" })] });
+    open();
+    await rowOf("aws_new");
+    const inventoryReads = () => server.requests.filter((r) => r === "GET /inventory").length;
+    expect(inventoryReads()).toBe(1);
+    await filterBy(["Status", "Removed from cloud"]);
+    expect(await rowOf("retired_bot")).toBeVisible();
+    expect(names()).toEqual(["retired_bot"]);
+    expect(screen.queryByRole("button", { name: /^Add / })).not.toBeInTheDocument();
   });
 });
 
@@ -353,18 +392,16 @@ describe("Loading the list", () => {
     open();
     await waitFor(() => expect(server.requests.filter((r) => r === "GET /inventory")).toHaveLength(2));
     expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
-    expect(segment(/^All/)).toHaveTextContent(/^All$/);
     await act(async () => release());
     await rowOf("c");
     expect(names()).toEqual(["a", "b", "c"]);
-    expect(segment(/^All/)).toHaveTextContent("All3");
   });
 
   it("reads every API page", async () => {
     serve({ listed: many, pageSize: 2 });
     open();
     await rowOf("c");
-    expect(segment(/^All/)).toHaveTextContent("All3");
+    expect(names()).toEqual(["a", "b", "c"]);
   });
 
   it("starts over without saying so when the inventory changes halfway", async () => {
@@ -415,9 +452,22 @@ describe("Loading the list", () => {
     open();
     await rowOf("a");
     server.answer = () => Response.json({ detail: "no" }, { status });
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await refresh();
     expect(await screen.findByText("You no longer have access")).toBeVisible();
     expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
+  });
+
+  it("closes the accounts panel when access is lost, so the message is not behind it", async () => {
+    const server = serve({ listed: many });
+    open();
+    await rowOf("a");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Cloud accounts" }));
+    await user.click(await screen.findByRole("button", { name: /^Actions for / }));
+    server.answer = () => failure("unavailable", 401);
+    await user.click(await screen.findByRole("menuitem", { name: "Scan now" }));
+    expect(await screen.findByText("You no longer have access")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
 
@@ -469,7 +519,7 @@ describe("Before there is anything to show", () => {
     open();
     expect(await screen.findByText("Couldn't scan your accounts")).toBeVisible();
     const table = screen.getByRole("table");
-    await userEvent.setup().click(within(table).getByRole("button", { name: "Accounts" }));
+    await userEvent.setup().click(within(table).getByRole("button", { name: "Cloud accounts" }));
     expect(within(await screen.findByRole("dialog")).getByText("Access denied")).toBeVisible();
   });
 
@@ -481,11 +531,11 @@ describe("Before there is anything to show", () => {
 });
 
 describe("Scanning from the table", () => {
-  it("syncs every active account", async () => {
+  it("scans every active account on refresh", async () => {
     const server = serve({ sources: [aws, { ...azure, state: "paused" }, vertex], listed: [agent("a")] });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await refresh();
     await waitFor(() =>
       expect(server.requests.filter((r) => r.endsWith("/sync"))).toEqual([
         "POST /sources/aws/sync",
@@ -498,18 +548,18 @@ describe("Scanning from the table", () => {
     ["scanning_stopped", "Scanning is off"],
     ["source_inactive", "This account is paused"],
     ["unavailable", "Can't reach the gateway"],
-  ])("says why a sync was refused with %s", async (code, words) => {
+  ])("says why a scan was refused with %s", async (code, words) => {
     serve({
       listed: [agent("a")],
       answer: (method, path) => (path.endsWith("/sync") ? failure(code, 409) : undefined),
     });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await refresh();
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(words));
   });
 
-  it("says when a sync will happen if the cloud asked to wait", async () => {
+  it("says when a scan will happen if the cloud asked to wait", async () => {
     const later = new Date(Date.now() + 600_000).toISOString();
     serve({
       listed: [agent("a")],
@@ -517,8 +567,8 @@ describe("Scanning from the table", () => {
     });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
-    const words = `Will sync at ${new Date(later).toLocaleTimeString()}`;
+    await refresh();
+    const words = `Will scan at ${new Date(later).toLocaleTimeString()}`;
     await waitFor(() => expect(toast.info).toHaveBeenCalledWith(words));
   });
 
@@ -526,20 +576,21 @@ describe("Scanning from the table", () => {
     serve({ stopped: true, listed: [agent("a")] });
     open();
     expect(await screen.findByRole("alert")).toHaveTextContent("Scanning is off");
-    expect(screen.getByRole("button", { name: "Sync" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("button", { name: "Refresh" })).not.toBeInTheDocument();
     await userEvent.setup().click(screen.getByRole("button", { name: "Turn on" }));
     await waitFor(() => expect(screen.queryByText("Scanning is off")).not.toBeInTheDocument());
+    expect(screen.getByRole("button", { name: "Refresh" })).toBeEnabled();
   });
 
   it("gives a read-only administrator no way to change anything", async () => {
     serve({ stopped: true, listed: [agent("a")] });
     open({ canWrite: false });
     await rowOf("a");
-    expect(screen.queryByRole("button", { name: /^(Sync|Turn on|Add )/ })).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole("button", { name: "Accounts" }));
+    expect(screen.queryByRole("button", { name: /^(Refresh|Turn on|Add )/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Cloud accounts" }));
     const panel = await screen.findByRole("dialog");
     expect(within(panel).queryByRole("switch")).not.toBeInTheDocument();
-    expect(within(panel).queryByRole("button", { name: /Sync|Pause|Resume/ })).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /Actions for|Scan now|Pause|Resume/ })).not.toBeInTheDocument();
   });
 
   it("is worded in Chinese", async () => {
@@ -548,8 +599,44 @@ describe("Scanning from the table", () => {
     serve({ listed: [agent("a")] });
     open();
     await rowOf("a");
-    expect(screen.getByRole("button", { name: "同步" })).toBeVisible();
-    expect(screen.getByRole("textbox", { name: "搜索智能体或账户" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "刷新" })).toBeVisible();
+    expect(screen.getByPlaceholderText("搜索智能体或账户")).toBeVisible();
+  });
+});
+
+describe("Accounts that could not be read", () => {
+  const broken = (over: object, error: string) => ({ ...over, result: "failed", error, stale: "failed" });
+
+  it.each([
+    ["one account", [broken(aws, "timeout"), azure], ["Couldn't scan AWS Production", "Scan timed out"]],
+    [
+      "a denied account",
+      [broken(aws, "denied")],
+      ["Access denied. Check that the aws-production credential can list agents."],
+    ],
+    [
+      "several accounts",
+      [broken(aws, "denied"), broken(azure, "timeout"), vertex],
+      ["Couldn't scan 2 accounts", "AWS Production, Azure Finance"],
+    ],
+  ])("are named in an alert for %s, which opens the accounts", async (_, sources, words) => {
+    serve({ sources, listed: [agent("a")] });
+    open();
+    const alert = await screen.findByRole("alert");
+    for (const text of words) expect(alert).toHaveTextContent(text);
+    await userEvent.setup().click(within(alert).getByRole("button", { name: "View accounts" }));
+    expect(await screen.findByRole("dialog", { name: "Cloud accounts" })).toBeVisible();
+  });
+
+  it("drops the alert once nothing is failing", async () => {
+    const server = serve({ sources: [broken(aws, "timeout")], listed: [agent("a")] });
+    open();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't scan AWS Production");
+    server.sources = [aws];
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 60_000);
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    clock.mockRestore();
   });
 });
 

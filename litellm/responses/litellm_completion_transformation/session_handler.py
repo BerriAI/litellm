@@ -361,12 +361,64 @@ def _repeats_a_shown_copy(
     )
 
 
+def _stored_answer(spend_log: Mapping[str, object]) -> object:
+    """What identifies the answer a row holds: its output item ids, or its choices when it stored a chat completion."""
+    stored_response: Final = as_str_mapping(_stored_response(spend_log))
+    return _output_item_ids(spend_log) or (None if stored_response is None else stored_response.get("choices"))
+
+
+def _served_the_answer_of(cache_hit: Mapping[str, object], silent_copy: Mapping[str, object]) -> bool:
+    """A cache key can hold another answer once its entry expires, so the served answer must be the copy's own."""
+    answer: Final = _stored_answer(silent_copy)
+    return (
+        bool(answer)
+        and cache_hit.get("cache_key") == silent_copy.get("cache_key")
+        and (_stored_answer(cache_hit) == answer)
+    )
+
+
+def _continues_from(spend_log: Mapping[str, object], request_id: object) -> bool:
+    return request_id in (_stored_previous_response_ids(spend_log) or ())
+
+
+def _in_the_order_the_caller_saw(spend_logs: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
+    """A silent_model copy ran when the request it mirrors did, but the caller saw its answer when a cache hit served
+    it, so it replays at the last such hit before a turn continued from it, after the turns sent in between."""
+    cache_hits: Final = tuple(
+        (index, spend_log) for index, spend_log in enumerate(spend_logs) if _is_a_cache_hit(spend_log)
+    )
+
+    def seen_at(index: int, silent_copy: Mapping[str, object]) -> int:
+        first_continuation: Final = next(
+            (
+                later
+                for later, spend_log in enumerate(spend_logs)
+                if later > index and _continues_from(spend_log, silent_copy.get("request_id"))
+            ),
+            len(spend_logs),
+        )
+        served_before_it: Final = (
+            served_at
+            for served_at, cache_hit in cache_hits
+            if served_at < first_continuation and _served_the_answer_of(cache_hit, silent_copy)
+        )
+        return max((index, *served_before_it))
+
+    positions: Final = (
+        seen_at(index, spend_log) if _is_a_silent_model_copy(spend_log) else index
+        for index, spend_log in enumerate(spend_logs)
+    )
+    return [spend_log for _, spend_log in sorted(zip(positions, spend_logs), key=lambda placed: placed[0])]
+
+
 def _conversation_turns(
     spend_logs: Sequence[Mapping[str, object]], referenced_request_ids: Iterable[str] = ()
 ) -> tuple[Mapping[str, object], ...]:
     shown_to_the_caller: Final = _request_ids_shown_to_the_caller(spend_logs, referenced_request_ids)
     shown_turns: Final = tuple(
-        spend_log for spend_log in spend_logs if _is_a_conversation_turn(spend_log, shown_to_the_caller)
+        spend_log
+        for spend_log in _in_the_order_the_caller_saw(spend_logs)
+        if _is_a_conversation_turn(spend_log, shown_to_the_caller)
     )
     shown_copies: Final = tuple(filter(_is_a_silent_model_copy, shown_turns))
     mirrored_call_ids: Final = frozenset(map(_mirrored_call_id, shown_copies)) - {None}

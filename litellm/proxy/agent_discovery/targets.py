@@ -249,7 +249,6 @@ async def registrations(db: DiscoveryRowsRepository) -> Targets | None:
     rows: Final = await db.registrations()
     if rows is None:
         return None
-    # One read for every listed agent.
     credentials: Final = _saved_credentials()
     # The registry uses the first configured name unless the database owns it.
     configured: Final = {
