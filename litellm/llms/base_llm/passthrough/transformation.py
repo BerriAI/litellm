@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Final, Protocol, TypeAlias
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from litellm.types.llms.base import LiteLLMBaseModel
-from litellm.types.utils import CallTypes
+from litellm.types.utils import CallTypes, CallTypesLiteral
 
 from ..base_utils import BaseLLMModelInfo
 
@@ -85,13 +85,40 @@ class RelayShape:
     path_suffix: str
     call_type: CallTypes
     parse: Callable[[Mapping[str, object]], LoggedRelayResponse]
+    admitted_request: Callable[[Mapping[str, object]], Mapping[str, object]] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RelayAdmission:
+    call_type: CallTypesLiteral
+    request: Mapping[str, object]
+
+
+_CALL_TYPE: Final[TypeAdapter[CallTypesLiteral]] = TypeAdapter(CallTypesLiteral)
+
+
+def default_relay_admission(request_data: Mapping[str, object]) -> RelayAdmission:
+    return RelayAdmission("allm_passthrough_route", request_data)
+
+
+def relay_shape(shapes: Sequence[RelayShape], endpoint: str) -> RelayShape | None:
+    relayed_path: Final = f"/{endpoint.strip('/')}"
+    return next((candidate for candidate in shapes if relayed_path.endswith(candidate.path_suffix)), None)
+
+
+def relay_admission(
+    shapes: Sequence[RelayShape], endpoint: str, request_data: Mapping[str, object]
+) -> RelayAdmission | None:
+    shape: Final = relay_shape(shapes, endpoint)
+    if shape is None or shape.admitted_request is None:
+        return None
+    return RelayAdmission(_CALL_TYPE.validate_python(shape.call_type.value), shape.admitted_request(request_data))
 
 
 def logged_relay_shape(
     shapes: Sequence[RelayShape], httpx_response: Response, logging_obj: LiteLLMLoggingObj, endpoint: str
 ) -> LoggedRelayResponse | None:
-    relayed_path: Final = f"/{endpoint.strip('/')}"
-    shape: Final = next((candidate for candidate in shapes if relayed_path.endswith(candidate.path_suffix)), None)
+    shape: Final = relay_shape(shapes, endpoint)
     body: Final = relayed_json_object(httpx_response) if shape else None
     if shape is None or body is None:
         return None

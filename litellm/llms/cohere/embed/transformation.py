@@ -15,11 +15,12 @@ import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence, Sized
 from enum import Enum
 from itertools import chain, starmap
+from types import MappingProxyType
 from typing import Final, Protocol, TypeAlias, cast
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 import litellm
 from litellm import COHERE_DEFAULT_EMBEDDING_INPUT_TYPE
@@ -157,6 +158,55 @@ def cohere_embedding_response(
         model=model,
         data=list(_response_rows(cohere_body.embeddings, row_shape)),
         usage=_cohere_embed_usage(cohere_body.meta.billed_units, input_texts, encoding, image_billing),
+    )
+
+
+class _CohereImageUrl(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    url: str
+
+
+class _CohereContentPart(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    text: str | None = None
+    image_url: _CohereImageUrl | None = None
+
+
+class _CohereEmbedInput(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    content: tuple[_CohereContentPart, ...] = ()
+
+
+class _CohereEmbedInputs(BaseModel):
+    model_config = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    texts: tuple[str, ...] = ()
+    images: tuple[str, ...] = ()
+    inputs: tuple[_CohereEmbedInput, ...] = ()
+    input_type: str | None = None
+
+
+def _content_values(embed_input: _CohereEmbedInput) -> Iterator[str]:
+    for part in embed_input.content:
+        if part.text is not None:
+            yield part.text
+        if part.image_url is not None:
+            yield part.image_url.url
+
+
+def embedding_request_from_cohere(body: Mapping[str, object]) -> Mapping[str, object]:
+    try:
+        native: Final = _CohereEmbedInputs.model_validate(body)
+    except ValidationError:
+        return MappingProxyType({"input": []})
+    return MappingProxyType(
+        {
+            "input": [*native.texts, *native.images, *chain.from_iterable(map(_content_values, native.inputs))],
+            **({"input_type": native.input_type} if native.input_type is not None else {}),
+        }
     )
 
 
