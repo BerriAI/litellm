@@ -515,7 +515,7 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
         """
         supports_vision_value: Final = self._get_model_cost_capability_exact(model=model, capability="supports_vision")
         for message in messages:
-            if message["role"] == "user":
+            if message["role"] == "user" or message["role"] == "tool":
                 _message_content = message.get("content")
                 if _message_content is not None and isinstance(_message_content, list):
                     for content in _message_content:
@@ -533,7 +533,11 @@ class FireworksAIConfig(FireworksAIMixin, OpenAIGPTConfig):
                                 model=model,
                                 llm_provider="fireworks_ai",
                             )
-                        if content.get("type") == "image_url" and supports_vision_value is False:
+                        if (
+                            message["role"] == "user"
+                            and content.get("type") == "image_url"
+                            and supports_vision_value is False
+                        ):
                             raise litellm.BadRequestError(
                                 message=(
                                     f"Fireworks AI model {model} does not support "

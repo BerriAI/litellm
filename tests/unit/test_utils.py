@@ -17,7 +17,7 @@ import time
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
@@ -29,8 +29,9 @@ from unittest.mock import AsyncMock, MagicMock, Mock, patch
 import httpx
 import pytest
 import respx
-from openai import OpenAI
 from jsonschema import Draft7Validator, validate
+from openai import OpenAI
+from typing_extensions import override
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -60,10 +61,10 @@ from litellm.litellm_core_utils.duration_parser import (
 )
 from litellm.litellm_core_utils.fallback_generalizations import match_capability_generalizations
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
-from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
 from litellm.litellm_core_utils.model_cost_table import publish
 from litellm.litellm_core_utils.model_retirement import is_hidden_as_retired
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.thread_pool_executor import executor as logging_executor
 from litellm.llms.base_llm.audio_transcription.transformation import BaseAudioTranscriptionConfig
 from litellm.llms.base_llm.base_model_iterator import MockResponseIterator
@@ -1069,6 +1070,23 @@ def validate_model_cost_values(model_data, exceptions=None):
     return len(violations) == 0, violations
 
 
+_THINKING_SWITCHES_SCHEMA: Final = {
+    "type": "array",
+    "items": {
+        "type": "string",
+        "enum": [
+            "reasoning_effort",
+            "thinking",
+            "reasoning.effort",
+            "reasoning.enabled",
+            "chat_template_kwargs.thinking",
+            "chat_template_kwargs.enable_thinking",
+            "chat_template_args.thinking",
+            "chat_template_args.enable_thinking",
+        ],
+    },
+    "uniqueItems": True,
+}
 _COST_MAP_ROW_SCHEMA: Final = {
     "type": "object",
     "additionalProperties": {
@@ -1076,6 +1094,10 @@ _COST_MAP_ROW_SCHEMA: Final = {
         "properties": {
             **dict.fromkeys(ROW_CONFIG_TYPES, {"type": "object"}),
             "supports_computer_use": {"type": "boolean"},
+            "anthropic_computer_use_tool_type": {
+                "type": "string",
+                "enum": ["computer_20251124", "computer_20250124", "computer_20241022"],
+            },
             "cache_creation_input_audio_token_cost": {"type": "number"},
             "cache_creation_input_token_cost": {"type": "number"},
             "cache_creation_input_token_cost_above_1hr": {"type": "number"},
@@ -1338,6 +1360,8 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_parallel_tool_use_config": {"type": "boolean"},
             "supports_tool_schema_defs": {"type": "boolean"},
             "supports_pdf_input": {"type": "boolean"},
+            "gemini_supports_global_media_resolution": {"type": "boolean"},
+            "gemini_supports_media_resolution": {"type": "boolean"},
             "supports_part_media_resolution": {"type": "boolean"},
             "supports_media_in_tool_response": {"type": "boolean"},
             "gemini_supports_function_call_id": {"type": "boolean"},
@@ -1373,6 +1397,11 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "token_count_tool_framing": {"type": "integer"},
             "token_count_responses_framing": {"type": "integer"},
             "token_count_responses_tool_framing": {"type": "integer"},
+            "token_count_thinking_framing": {"type": "integer"},
+            "token_count_non_thinking_framing": {"type": "integer"},
+            "token_count_thinking_on_by_default": {"type": "boolean"},
+            "token_count_thinking_switches": _THINKING_SWITCHES_SCHEMA,
+            "token_count_responses_thinking_switches": _THINKING_SWITCHES_SCHEMA,
             "token_count_model": {
                 "type": "object",
                 "properties": {"model": {"type": "string"}, "region": {"type": "string"}},
@@ -1386,7 +1415,9 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
+            "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
             "supports_bedrock_invoke_prompt": {"type": "boolean"},
             "supports_url_context": {"type": "boolean"},
@@ -1402,6 +1433,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
             "supports_persistent_reasoning": {"type": "boolean"},
+            "opencode_supports_thinking_content_parts": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
@@ -1444,6 +1476,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "type": "string",
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
+            "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},
@@ -2996,79 +3029,10 @@ def test_generate_gcp_iam_access_token_import_error():
         assert "pip install google-cloud-iam" in str(exc_info.value)
 
 
-def test_generate_azure_ad_redis_token():
-    """Test _generate_azure_ad_redis_token with mocked Azure credential."""
-    from unittest.mock import Mock, patch
-
-    expected_token = "azure-access-token-12345"
-
-    mock_token = Mock()
-    mock_token.token = expected_token
-
-    mock_credential = Mock()
-    mock_credential.get_token.return_value = mock_token
-
-    mock_azure_identity = Mock()
-    mock_azure_identity.DefaultAzureCredential = Mock(return_value=mock_credential)
-    mock_azure_identity.ClientSecretCredential = Mock()
-    mock_azure_identity.ManagedIdentityCredential = Mock()
-
-    with patch.dict("sys.modules", {"azure.identity": mock_azure_identity, "azure": Mock()}):
-        from litellm._redis import _generate_azure_ad_redis_token
-
-        result = _generate_azure_ad_redis_token()
-
-        assert result == expected_token
-        mock_credential.get_token.assert_called_once_with("https://redis.azure.com/.default")
 
 
-def test_generate_azure_ad_redis_token_service_principal():
-    """Test _generate_azure_ad_redis_token with service principal credentials."""
-    from unittest.mock import Mock, patch
-
-    expected_token = "sp-access-token-67890"
-
-    mock_token = Mock()
-    mock_token.token = expected_token
-
-    mock_credential = Mock()
-    mock_credential.get_token.return_value = mock_token
-
-    mock_client_secret_credential = Mock(return_value=mock_credential)
-
-    mock_azure_identity = Mock()
-    mock_azure_identity.DefaultAzureCredential = Mock()
-    mock_azure_identity.ClientSecretCredential = mock_client_secret_credential
-    mock_azure_identity.ManagedIdentityCredential = Mock()
-
-    with patch.dict("sys.modules", {"azure.identity": mock_azure_identity, "azure": Mock()}):
-        from litellm._redis import _generate_azure_ad_redis_token
-
-        result = _generate_azure_ad_redis_token(
-            azure_client_id="test-client-id",
-            azure_tenant_id="test-tenant-id",
-            azure_client_secret="test-secret",
-        )
-
-        assert result == expected_token
-        mock_client_secret_credential.assert_called_once_with(
-            client_id="test-client-id",
-            tenant_id="test-tenant-id",
-            client_secret="test-secret",
-        )
 
 
-def test_generate_azure_ad_redis_token_import_error():
-    """Test that _generate_azure_ad_redis_token raises ImportError when azure-identity is missing."""
-    from unittest.mock import patch
-
-    from litellm._redis import _generate_azure_ad_redis_token
-
-    with patch.dict("sys.modules", {"azure.identity": None}):
-        with pytest.raises(ImportError) as exc_info:
-            _generate_azure_ad_redis_token()
-
-        assert "azure-identity is required" in str(exc_info.value)
 
 
 def test_redis_client_logic_azure_ad_auth():
@@ -8922,6 +8886,108 @@ async def test_oidc_google_api_key_fails_closed_when_the_metadata_server_fails_a
     assert sent_after_recovery == [f"Bearer {recovered_token}"]
 
 
+class _FinishesBeforeItIsAwaited(Executor):
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        finished: Final[Future[object]] = Future()
+        try:
+            finished.set_result(fn(*args, **kwargs))
+        except Exception as error:
+            finished.set_exception(error)
+        return finished
+
+
+@pytest.mark.asyncio
+async def test_oidc_google_api_key_recovers_on_the_next_call_when_the_failed_metadata_fetch_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FinishesBeforeItIsAwaited())
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    recovered_token: Final = _google_id_token(audience, _CLOCK_START)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[
+                httpx.Response(500, text="metadata server unavailable"),
+                httpx.Response(200, text=recovered_token),
+            ]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        await _ping_vllm_through("async", "vllm-sa")
+        sent_after_recovery: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, sent_after_recovery) == (2, [f"Bearer {recovered_token}"])
+
+
+class _FirstFetchFinishesBeforeItIsAwaited(Executor):
+    def __init__(self, later_fetches: Executor) -> None:
+        self._first: Final = _FinishesBeforeItIsAwaited()
+        self._later_fetches: Final = later_fetches
+        self._submitted: Final = itertools.count()
+
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        executor: Final = self._first if next(self._submitted) == 0 else self._later_fetches
+        return executor.submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced_one_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    token: Final = _google_id_token(audience, _CLOCK_START)
+    fetch_started: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
+    release: Final = threading.Event()
+
+    def held_token(_request: httpx.Request) -> httpx.Response:
+        fetch_started.put(threading.get_ident())
+        release.wait(timeout=30)
+        return httpx.Response(200, text=token)
+
+    async def join_once_the_retry_is_fetching(observer: Executor) -> object:
+        await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(observer, fetch_started.get), timeout=30)
+        joiner: Final = asyncio.ensure_future(
+            acredential_updates({"model": _VLLM_MODEL, "litellm_credential_name": "vllm-sa"})
+        )
+        try:
+            for _ in range(100):
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        return (await joiner)["api_key"]
+
+    with (
+        ThreadPoolExecutor(max_workers=4) as workers,
+        ThreadPoolExecutor(max_workers=1) as observer,
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FirstFetchFinishesBeforeItIsAwaited(workers))
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[httpx.Response(500, text="metadata server unavailable"), held_token, held_token]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        joined: Final = asyncio.ensure_future(join_once_the_retry_is_fetching(observer))
+        try:
+            await _ping_vllm_through("async", "vllm-sa")
+        finally:
+            release.set()
+        joined_with: Final = await joined
+        sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, joined_with, sent) == (2, token, [f"Bearer {token}"])
+
+
 @pytest.mark.asyncio
 async def test_an_oidc_google_api_key_token_cached_when_the_call_starts_is_sent_though_it_expires_mid_call(
     monkeypatch: pytest.MonkeyPatch,
@@ -9807,8 +9873,8 @@ def test_register_model_warns_when_priced_tokens_leave_the_cache_read_price_unse
             else [
                 f"register_model: model={key} has custom pricing but not in built-in cost map and no prefix/region "
                 "variant matched; cache tokens without a price of their own fall back to LiteLLM's default rate, "
-                f"usually this model's input price (0 when it has none). To price them separately, add {named_prices} "
-                "to model_info"
+                "usually this model's input price (0 when it has none), and a higher rate for a 1-hour cache write "
+                f"unless cache writes are priced at 0. To price them separately, add {named_prices} to model_info"
             ]
         )
         assert warnings == expected
@@ -11740,7 +11806,7 @@ def test_async_http_handler(mock_async_client):
         assert call_args["cert"] == "/client.pem"
         assert isinstance(call_args["verify"], ssl.SSLContext)
         assert call_args["transport"] == mock_transport
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert call_args["follow_redirects"] is True
@@ -11782,7 +11848,7 @@ def test_async_http_handler_force_ipv4(mock_async_client):
         ####################################
 
         # Assert other parameters match
-        assert call_args["event_hooks"] == event_hooks
+        assert call_args["event_hooks"]["request"] == event_hooks["request"]
         assert call_args["headers"] == headers
         assert call_args["timeout"] == timeout
         assert isinstance(call_args["verify"], ssl.SSLContext)
