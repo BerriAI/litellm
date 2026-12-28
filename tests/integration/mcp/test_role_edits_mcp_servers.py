@@ -13,12 +13,12 @@ from integration._support.client import Gateway, Scenario, eventually, object_va
 from integration._support.database import read_rows, write_rows
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
+from integration._support.roles import roles_on
 
 ASSIGN: Final = 'INSERT INTO "LiteLLM_RoleAssignment" (user_id, role_id, assigned_by) VALUES (%s, %s, %s)'
 CREATE_ROLE: Final = (
     'INSERT INTO "LiteLLM_Role" (role_id, name, permissions, created_by, updated_by) VALUES (%s, %s, %s, %s, %s)'
 )
-ROLES_ON: Final = {"LITELLM_ENABLE_ROLES": "true"}
 LIMITS: Final = "mcp.server.limits.update"
 METADATA: Final = "mcp.server.metadata.update"
 READ: Final = "mcp.server.read"
@@ -41,10 +41,18 @@ INFO: Final = {
 def two_proxies(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Gateway, ...]]:
     with (
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("first"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("first"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as first,
         owned_proxy(
-            session_gateway, tmp_path_factory.mktemp("second"), ROLES_ON, state=OwnedState.SHARED_WITH_WORKER
+            session_gateway,
+            tmp_path_factory.mktemp("second"),
+            {},
+            config=roles_on(tmp_path_factory.mktemp("config")),
+            state=OwnedState.SHARED_WITH_WORKER,
         ) as second,
     ):
         yield first, second

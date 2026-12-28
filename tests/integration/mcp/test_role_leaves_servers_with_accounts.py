@@ -18,7 +18,6 @@ from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import read_rows, write_rows
 from integration._support.mcp_roles import (
     ADMIN_ONLY,
-    ROLES_ON,
     holder,
     person,
     saved_server,
@@ -26,13 +25,14 @@ from integration._support.mcp_roles import (
     two_role_proxies,
 )
 from integration._support.process import OwnedState, owned_proxy
+from integration._support.roles import roles_on
 
 CREATE: Final = "mcp.server.create"
 CONNECTION: Final = "mcp.server.connection.update"
 LIMITS: Final = "mcp.server.limits.update"
 DELETE: Final = "mcp.server.delete"
-TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.write")
-REVIEW: Final = ("mcp.submission.read", "mcp.submission.decide")
+TOOLSETS: Final = ("mcp.toolset.read", "mcp.toolset.create", "mcp.toolset.update", "mcp.toolset.delete")
+REVIEW: Final = ("mcp.submission.read", "mcp.submission.approve")
 CHANGED_MEANWHILE: Final = "This server changed while you were editing it. Reload it and try again."
 CHANGED_SUBMISSION: Final = "This submission was changed or decided already. Reload it and try again."
 STATIC: Final = {"id": "build", "auth_type": "bearer_token"}
@@ -274,7 +274,9 @@ def test_a_role_adds_no_tool_of_a_config_server_with_accounts(
     config: Final = tmp_path / "config.yaml"
     config.write_text(yaml.safe_dump({**defaults, "mcp_servers": servers}))
 
-    with owned_proxy(session_gateway, tmp_path, ROLES_ON, config=config, state=OwnedState.SHARED_WITH_WORKER) as proxy:
+    with owned_proxy(
+        session_gateway, tmp_path, {}, config=roles_on(tmp_path, config), state=OwnedState.SHARED_WITH_WORKER
+    ) as proxy:
         key: Final = holder(scenario, *TOOLSETS)
         refused: Final = _add_to_toolset(proxy, scenario, key, "with-account")
         allowed: Final = _add_to_toolset(proxy, scenario, key, "without-account")

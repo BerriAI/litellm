@@ -1,4 +1,4 @@
-"""What `mcp.submission.read` shows of a submitted MCP server and `mcp.submission.decide` may do with it."""
+"""What `mcp.submission.read` shows of a submitted MCP server and `mcp.submission.approve` may do with it."""
 
 import uuid
 from collections.abc import Iterator
@@ -20,7 +20,7 @@ from integration._support.mcp_roles import (
 from integration._support.sign_in import signed_in
 
 READ: Final = "mcp.submission.read"
-DECIDE: Final = "mcp.submission.decide"
+APPROVE: Final = "mcp.submission.approve"
 SETTINGS: Final = "mcp.server.config.read"
 CHANGED: Final = {"detail": {"error": "This submission was changed or decided already. Reload it and try again."}}
 URL: Final = "https://example.com/mcp"
@@ -81,7 +81,7 @@ def test_a_reviewer_approves_a_plain_submission_they_were_shown(
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
 
     waiting: Final = _listed(second, reviewer, server_id)
     status, decided = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
@@ -111,7 +111,7 @@ def test_a_sign_in_draft_left_with_the_same_name_does_not_stop_a_reviewer(
     server_id: Final = _submitted(first, scenario)
     (row,) = stored_rows(server_id)
     _other_row(scenario, f"draft-{uuid.uuid4().hex}", str(row["server_name"]), "draft")
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
 
     waiting: Final = _listed(second, reviewer, server_id)
     status, decided = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
@@ -126,7 +126,7 @@ def test_a_saved_server_with_an_empty_id_does_not_stop_a_reviewer(
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
     _other_row(scenario, "", f"unnamed_{uuid.uuid4().hex[:12]}", "rejected")
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
 
     waiting: Final = _listed(second, reviewer, server_id)
     status, decided = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
@@ -145,7 +145,7 @@ def test_a_reviewer_cannot_approve_what_they_were_not_shown(
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario, **fields)
-    reviewer: Final = holder(scenario, READ, DECIDE, SETTINGS)
+    reviewer: Final = holder(scenario, READ, APPROVE, SETTINGS)
     waiting: Final = _listed(second, reviewer, server_id)
 
     approve: Final = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
@@ -166,7 +166,7 @@ def test_a_key_in_the_path_is_a_proxy_admins_to_approve(
     address: Final = f"https://example.com/api/mcp/s/{opaque}/mcp"
     server_id: Final = _submitted(first, scenario, url=address)
     turned_down: Final = _submitted(first, scenario, url=address)
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
 
     waiting: Final = _listed(second, reviewer, server_id)
     approve: Final = _decide(second, reviewer, server_id, "approve", waiting["updated_at"])
@@ -204,7 +204,7 @@ def test_a_view_only_admin_without_a_role_gets_the_answer_of_a_proxy_without_rol
 def test_a_decision_needs_the_time_the_reviewer_saw(scenario: Scenario, two_proxies: tuple[Gateway, Gateway]) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
     seen: Final = _listed(second, reviewer, server_id)["updated_at"]
 
     without: Final = _decide(second, reviewer, server_id, "approve", None)
@@ -228,7 +228,7 @@ def test_a_decision_needs_the_time_the_reviewer_saw(scenario: Scenario, two_prox
 def test_two_reviewers_at_once_make_one_decision(scenario: Scenario, two_proxies: tuple[Gateway, Gateway]) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
-    reviewers: Final = (holder(scenario, READ, DECIDE), holder(scenario, READ, DECIDE))
+    reviewers: Final = (holder(scenario, READ, APPROVE), holder(scenario, READ, APPROVE))
     seen: Final = _listed(second, reviewers[0], server_id)["updated_at"]
 
     with ThreadPoolExecutor(max_workers=2) as both:
@@ -246,7 +246,7 @@ def test_two_reviewers_at_once_make_one_decision(scenario: Scenario, two_proxies
 
 def test_nobody_decides_their_own_submission(scenario: Scenario, two_proxies: tuple[Gateway, Gateway]) -> None:
     first, second = two_proxies
-    user_id: Final = person(scenario, READ, DECIDE)
+    user_id: Final = person(scenario, READ, APPROVE)
     server_id: Final = _submitted(first, scenario, user_id)
     signed: Final = signed_in(scenario.gateway, scenario, user_id)
     team_only: Final = scenario.key(team_id=scenario.team())
@@ -258,7 +258,7 @@ def test_nobody_decides_their_own_submission(scenario: Scenario, two_proxies: tu
     no_user: Final = _decide(second, team_only, server_id, "approve", seen)
     nameless: Final = _submitted(first, scenario)
     write_rows('UPDATE "LiteLLM_MCPServerTable" SET submitted_by = NULL WHERE server_id = %s', (nameless,))
-    unknown: Final = _decide(second, holder(scenario, READ, DECIDE), nameless, "approve", seen)
+    unknown: Final = _decide(second, holder(scenario, READ, APPROVE), nameless, "approve", seen)
 
     assert approve == (403, ADMIN_ONLY) and reject == (403, ADMIN_ONLY)
     assert second_key[0] == 403 and no_user[0] == 403
@@ -276,7 +276,7 @@ def test_more_than_a_plain_server_is_a_proxy_admins_to_approve(
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario, **fields)
-    reviewer: Final = holder(scenario, READ, DECIDE, SETTINGS, "mcp.server.connection.update")
+    reviewer: Final = holder(scenario, READ, APPROVE, SETTINGS, "mcp.server.connection.update")
     seen: Final = _listed(second, reviewer, server_id)["updated_at"]
 
     approve: Final = _decide(second, reviewer, server_id, "approve", seen)
@@ -292,7 +292,7 @@ def test_deciding_without_read_is_refused(scenario: Scenario, two_proxies: tuple
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
     seen: Final = _listed(first, first.key, server_id)["updated_at"]
-    reviewer: Final = holder(scenario, DECIDE)
+    reviewer: Final = holder(scenario, APPROVE)
 
     answers: Final = [_decide(second, reviewer, server_id, verb, seen) for verb in ("approve", "reject")]
 
@@ -319,7 +319,7 @@ def test_a_caller_without_a_role_is_refused_the_queue_and_a_decision(
 def test_a_bad_decision_is_refused(scenario: Scenario, two_proxies: tuple[Gateway, Gateway]) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
 
     unknown: Final = [_decide(second, reviewer, "no-such-server", verb, None)[0] for verb in ("approve", "reject")]
     bodiless: Final = second.request("PUT", f"/v1/mcp/server/{server_id}/reject", key=reviewer)
@@ -371,7 +371,7 @@ def test_a_server_that_something_already_names_is_a_proxy_admins_to_approve(
     _grant(first, scenario, way, server_id)
     seen: Final = _listed(first, first.key, server_id)["updated_at"]
 
-    approve: Final = _decide(second, holder(scenario, READ, DECIDE), server_id, "approve", seen)
+    approve: Final = _decide(second, holder(scenario, READ, APPROVE), server_id, "approve", seen)
 
     assert approve == (403, ADMIN_ONLY)
     assert _state(server_id) == "pending_review"
@@ -386,7 +386,7 @@ def test_an_approved_server_is_served_by_both_proxies(scenario: Scenario, two_pr
         before: Final = listed_tools(second, own)
         seen: Final = _listed(second, first.key, server_id)["updated_at"]
 
-        status, decided = _decide(second, holder(scenario, READ, DECIDE), server_id, "approve", seen)
+        status, decided = _decide(second, holder(scenario, READ, APPROVE), server_id, "approve", seen)
 
         assert status == 200, decided
         assert server_id not in str(before)
@@ -403,7 +403,7 @@ def test_deleting_a_waiting_submission_takes_what_rejecting_it_does(
 
     refused: Final = second.request("DELETE", path, key=holder(scenario, "mcp.server.delete"))
     waiting: Final = _state(server_id)
-    deleted: Final = second.request("DELETE", path, key=holder(scenario, "mcp.server.delete", READ, DECIDE))
+    deleted: Final = second.request("DELETE", path, key=holder(scenario, "mcp.server.delete", READ, APPROVE))
 
     assert (refused.status_code, waiting) == (403, "pending_review"), refused.text
     assert deleted.status_code == 202, deleted.text
@@ -435,7 +435,7 @@ def test_a_change_that_follows_the_decision_is_not_reported_as_the_reviewers(
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario, description="as seen")
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
     seen: Final = _listed(second, reviewer, server_id)["updated_at"]
     later: Final = (
         f"""UPDATE "LiteLLM_MCPServerTable" SET description = 'changed later' WHERE server_id = '{server_id}'"""
@@ -454,7 +454,7 @@ def test_a_decision_that_cannot_be_read_back_is_not_made(
 ) -> None:
     first, second = two_proxies
     server_id: Final = _submitted(first, scenario)
-    reviewer: Final = holder(scenario, READ, DECIDE)
+    reviewer: Final = holder(scenario, READ, APPROVE)
     seen: Final = _listed(second, reviewer, server_id)["updated_at"]
     gone: Final = f"""DELETE FROM "LiteLLM_MCPServerTable" WHERE server_id = '{server_id}'"""
 

@@ -515,7 +515,7 @@ class UISettingsResponse(SettingsResponse):
     # A control plane forwards change request calls only to a dataplane that reports this. One that reports it
     # also refuses such a call itself once the switch is off, where an older one hands it to a pass-through.
     change_requests_own_route_only: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
-    enable_roles: SkipJsonSchema[bool] = Field(default_factory=bool, exclude_if=_disabled)
+    enable_roles: bool = Field(default=False, description="Beta. Whether `general_settings.enable_roles` is on")
     supports_similarity_threshold: bool = Field(
         default=False, description="Whether the active response cache supports similarity thresholds"
     )
