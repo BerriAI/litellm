@@ -3,8 +3,10 @@ CRUD endpoints for storing reusable credentials.
 """
 
 import asyncio
+import base64
 import re
 import secrets
+import ssl
 import time
 import unicodedata
 from collections.abc import Mapping
@@ -70,6 +72,7 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import (
     decrypt_value_helper,
     encrypt_value_helper,
 )
+from litellm.proxy.common_utils.fips import fips_mode_active
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.route_metadata import RouteCategory, route_category
 from litellm.proxy.utils import handle_exception_on_proxy, hash_token, jsonify_object
@@ -689,6 +692,12 @@ def _per_user_credential_names() -> tuple[str, ...]:
     )
 
 
+def _new_grant_token() -> str:
+    if fips_mode_active():
+        return base64.urlsafe_b64encode(ssl.RAND_bytes(32)).rstrip(b"=").decode()
+    return secrets.token_urlsafe(32)
+
+
 @router.post(
     "/credentials/{credential_name:path}/user_connection",
     openapi_extra={
@@ -719,7 +728,7 @@ async def connect_claude_code(
         raise HTTPException(400, "This operation takes no user ID, credentials, or parameters.")
     if prisma_client is None:
         raise HTTPException(503, "Connection storage is unavailable.")
-    token: Final = secrets.token_urlsafe(32)
+    token: Final = _new_grant_token()
     await upsert_user_provider_credential(
         prisma_client,
         user_id,

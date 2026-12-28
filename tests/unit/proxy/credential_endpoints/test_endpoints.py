@@ -3965,6 +3965,26 @@ def test_claude_connection_is_personal_and_never_accepts_provider_secrets(monkey
     table.delete_many.assert_awaited_once_with(where={"credential_name": "personal", "user_id": "user-b"})
 
 
+def test_claude_grant_randomness_comes_from_the_openssl_provider_in_fips_mode(monkeypatch):
+    _patch_user_connection_env(monkeypatch, [_claude_route()])
+    drawn: list[int] = []
+
+    def provider_bytes(count: int) -> bytes:
+        drawn.append(count)
+        return bytes(range(count))
+
+    def bypasses_the_module(*_: object) -> str:
+        raise AssertionError("secrets bypasses the validated module")
+
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.fips_mode_active", lambda: True)
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.ssl.RAND_bytes", provider_bytes)
+    monkeypatch.setattr("litellm.proxy.credential_endpoints.endpoints.secrets.token_urlsafe", bypasses_the_module)
+    response = _call_as("POST", "/credentials/personal/user_connection", json_body={}, auth=_as_user())
+    assert response.status_code == 200, response.text
+    assert drawn == [32]
+    assert response.json()["connection_token"] == "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+
+
 @pytest.mark.parametrize("field", ["api_key", "api_base", "github_copilot_auth_type"])
 def test_personal_claude_route_rejects_shared_credentials(monkeypatch, field):
     item = _claude_route()

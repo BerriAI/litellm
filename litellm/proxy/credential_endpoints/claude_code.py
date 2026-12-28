@@ -8,6 +8,7 @@ from typing import Final
 from fastapi import HTTPException, Request, Response
 from pydantic import TypeAdapter
 
+import litellm
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.llms.claude_subscription import MESSAGES_URL
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
@@ -81,6 +82,7 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
 
 
 async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAuth) -> Response:
+    from litellm.proxy.common_request_processing import ANTHROPIC_LATE_SSE_FRAMING, open_sse_before_first_byte
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         caller_headers_without_litellm_secrets,
         is_streaming_request_fn,
@@ -111,13 +113,18 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
         raise HTTPException(401, "Sign in with your subscription in Claude Code and remove API key overrides.")
     upstream: Final = {key: value for key, value in headers.items() if key in _ALLOWED}
     setattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, True)
-    return await pass_through_request(
-        request=request,
-        target=MESSAGES_URL if path == "v1/messages" else MESSAGES_URL + "/count_tokens",
-        custom_headers={},
-        upstream_headers_filter=lambda _: upstream,
-        user_api_key_dict=auth,
-        stream=await is_streaming_request_fn(request),
-        custom_llm_provider="anthropic",
-        follow_redirects=False,
+    stream: Final = await is_streaming_request_fn(request)
+    return await open_sse_before_first_byte(
+        pass_through_request(
+            request=request,
+            target=MESSAGES_URL if path == "v1/messages" else MESSAGES_URL + "/count_tokens",
+            custom_headers={},
+            upstream_headers_filter=lambda _: upstream,
+            user_api_key_dict=auth,
+            stream=stream,
+            custom_llm_provider="anthropic",
+            follow_redirects=False,
+        ),
+        ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds if stream else None,
+        late_framing=ANTHROPIC_LATE_SSE_FRAMING,
     )

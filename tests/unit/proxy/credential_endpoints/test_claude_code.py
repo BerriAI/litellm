@@ -1,9 +1,11 @@
+import asyncio
 import secrets
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from fastapi import Response
+from fastapi.responses import StreamingResponse
 from fastapi.testclient import TestClient
 
 import litellm
@@ -113,3 +115,34 @@ def test_no_fallback_with_override_revocation_or_unsupported_route(connected):
     table.find_unique.return_value = None
     assert client.post(_AREA, headers=headers, json={}).status_code == 403
     upstream.assert_not_awaited()
+
+
+def test_streamed_personal_request_gets_keepalive_pings_while_anthropic_withholds_headers(connected, monkeypatch):
+    client, headers, _, _, upstream = connected
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+
+    async def anthropic_events():
+        yield b"event: message_stop\n\n"
+
+    async def slow_upstream(**_: object) -> StreamingResponse:
+        await asyncio.sleep(0.3)
+        return StreamingResponse(anthropic_events(), media_type="text/event-stream")
+
+    upstream.side_effect = slow_upstream
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})
+    assert response.status_code == 200, response.text
+    assert response.text.startswith(": ping\n\n"), response.text
+    assert response.text.endswith("event: message_stop\n\n"), response.text
+
+
+def test_unstreamed_personal_request_never_gets_keepalive_pings(connected, monkeypatch):
+    client, headers, _, _, upstream = connected
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+
+    async def slow_upstream(**_: object) -> Response:
+        await asyncio.sleep(0.3)
+        return Response(content=b'{"type":"message"}', media_type="application/json")
+
+    upstream.side_effect = slow_upstream
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"})
+    assert response.text == '{"type":"message"}'
