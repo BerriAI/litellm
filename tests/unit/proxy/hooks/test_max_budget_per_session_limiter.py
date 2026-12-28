@@ -673,9 +673,17 @@ async def test_a_pass_through_call_is_refused_once_the_session_it_is_charged_to_
 
 
 @pytest.mark.asyncio
-async def test_an_empty_litellm_metadata_session_does_not_put_other_sessions_under_one_cap():
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"metadata": {"session_id": "a-new-session"}, "litellm_metadata": {"session_id": ""}},
+        {"litellm_metadata": {"session_id": ""}},
+        {"metadata": {"session_id": ""}},
+    ],
+    ids=["body names a session", "litellm_metadata only", "metadata only"],
+)
+async def test_calls_with_an_empty_session_id_do_not_share_a_budget(data: dict[str, object]):
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-    auth: Final = UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123")
 
     global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
     try:
@@ -690,20 +698,13 @@ async def test_an_empty_litellm_metadata_session_does_not_put_other_sessions_und
             None,
         )
         allowed: Final = await handler.async_pre_call_hook(
-            user_api_key_dict=auth,
+            user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123"),
             cache=DualCache(),
-            data={"metadata": {"session_id": "a-new-session"}, "litellm_metadata": {"session_id": ""}},
+            data=data,
             call_type="aresponses",
         )
-        with pytest.raises(HTTPException) as exc_info:
-            await handler.async_pre_call_hook(
-                user_api_key_dict=auth,
-                cache=DualCache(),
-                data={"litellm_metadata": {"session_id": ""}},
-                call_type="aresponses",
-            )
     finally:
         global_agent_registry.deregister_agent(agent_name="budget-agent")
 
     assert allowed is None
-    assert exc_info.value.status_code == 429
+    assert await handler._get_current_spend(handler._make_cache_key("")) == 0
