@@ -431,6 +431,33 @@ def get_session_id_from_request_data(request_data: Mapping[str, object]) -> str 
     return None
 
 
+_ROUTE_HAS_NO_DURING_CALL_STEP: Final[contextvars.ContextVar[bool]] = contextvars.ContextVar(
+    "guardrail_route_has_no_during_call_step", default=False
+)
+
+
+@contextlib.contextmanager
+def route_without_during_call_step() -> Generator[None]:
+    token: Final = _ROUTE_HAS_NO_DURING_CALL_STEP.set(True)
+    try:
+        yield
+    finally:
+        _ROUTE_HAS_NO_DURING_CALL_STEP.reset(token)
+
+
+_RunsByTag: TypeAlias = Callable[[Mapping[str, object], Mode, GuardrailEventHooks], bool | None]
+
+
+def _header_tag_moved_check_to_during_call(data: object, mode: Mode, runs_by_tag: _RunsByTag) -> bool:
+    """Whether only a tag read from the request headers moves a guardrail from pre_call to during_call."""
+    request: Final[Mapping[str, object]] = _str_keyed_dict(data) or MappingProxyType({})
+    without_headers: Final[Mapping[str, object]] = {**request, "proxy_server_request": {}}
+    return bool(
+        runs_by_tag(request, mode, GuardrailEventHooks.during_call)
+        and runs_by_tag(without_headers, mode, GuardrailEventHooks.pre_call)
+    )
+
+
 _REALTIME_STREAMING_HOOKS: Final = frozenset({GuardrailEventHooks.realtime_input_transcription})
 
 
@@ -1788,7 +1815,16 @@ class CustomGuardrail(CustomLogger):
                 )
             result = EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag(data, self.event_hook, event_type)
             if result is not None:
-                return bool(cast(object, result)) and self.stream_scope_allows(data, event_type)  # cast-ok: helper
+                runs: Final = bool(cast(object, result)) or (  # cast-ok: helper
+                    event_type is GuardrailEventHooks.pre_call
+                    and _ROUTE_HAS_NO_DURING_CALL_STEP.get()
+                    and _header_tag_moved_check_to_during_call(
+                        data,
+                        self.event_hook,
+                        cast(_RunsByTag, EnterpriseCustomGuardrailHelper._should_run_if_mode_by_tag),  # cast-ok: helper
+                    )
+                )
+                return runs and self.stream_scope_allows(data, event_type)
         return self.stream_scope_allows(data, event_type)
 
     def runs_on_mcp_events(self, events: Iterable[GuardrailEventHooks]) -> bool:

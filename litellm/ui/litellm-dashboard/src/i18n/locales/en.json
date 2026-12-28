@@ -744,16 +744,15 @@
       "title": "Discovered",
       "registered": "Registered",
       "search": "Search agents or accounts",
-      "views": {
+      "filters": {
+        "status": "Status",
+        "cloud": "Cloud",
         "all": "All",
-        "unmatched": "Unmatched",
-        "removed": "Removed"
+        "added": "Added",
+        "removed": "Removed from cloud"
       },
-      "accounts": "Accounts",
-      "accountsFailed_one": "Accounts, {{count}} failed",
-      "accountsFailed_other": "Accounts, {{count}} failed",
-      "sync": "Sync",
-      "syncAccount": "Sync {{name}}",
+      "accounts": "Cloud accounts",
+      "sync": "Scan now",
       "pause": "Pause",
       "resume": "Resume",
       "scanning": "Scanning",
@@ -766,17 +765,13 @@
         "lastSeen": "Last seen",
         "actions": "Actions"
       },
-      "noneFound": "None found",
-      "possible": "Possible",
+      "model": "Model",
       "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
       "listSeparator": ", ",
       "add": "Add",
       "addAgent": "Add {{name}}",
       "actionsFor": "Actions for {{name}}",
-      "copyId": "Copy ID",
-      "copied": "ID copied",
-      "openAgent": "Open agent",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -784,29 +779,29 @@
         "days": "{{count}} d ago"
       },
       "status": {
-        "synced": "Synced {{ago}}",
-        "syncing": "Syncing",
+        "synced": "Scanned {{ago}}",
+        "syncing": "Scanning",
         "paused": "Paused",
-        "neverSynced": "Not synced yet",
-        "cancelled": "Sync cancelled",
+        "neverSynced": "Not scanned yet",
+        "cancelled": "Scan cancelled",
         "throttled": "Rate limited, retrying at {{time}}",
         "autoPaused": {
           "limit": "Paused: too many agents",
-          "crash": "Paused: sync keeps crashing"
+          "crash": "Paused: scan keeps crashing"
         }
       },
       "failure": {
         "denied": "Access denied",
         "throttled": "Rate limited",
-        "timeout": "Sync timed out",
+        "timeout": "Scan timed out",
         "invalid": "Unreadable reply from the cloud",
         "scope": "Account or project not found",
         "limit": "Too many agents",
-        "crash": "Sync crashed",
+        "crash": "Scan crashed",
         "internal": "Gateway error",
         "transient": "Cloud unavailable"
       },
-      "queued": "Will sync at {{time}}",
+      "queued": "Will scan at {{time}}",
       "errors": {
         "invalid_input": "The gateway rejected the request",
         "scanning_stopped": "Scanning is off",
@@ -823,11 +818,19 @@
         "noAccountsHint": "Connect one with the API.",
         "docs": "Read the docs",
         "noAgents": "No agents found",
-        "allMatched": "Every agent is matched",
+        "allMatched": "Every agent is in LiteLLM",
         "noRemoved": "No removed agents",
         "noMatch": "No matching agents",
         "scanning": "Scanning your accounts",
         "scanFailed": "Couldn't scan your accounts"
+      },
+      "notAdded": "Not added",
+      "accountsHint": "LiteLLM scans these accounts for agents.",
+      "problem": {
+        "one": "Couldn't scan {{name}}",
+        "many": "Couldn't scan {{count}} accounts",
+        "denied": "Access denied. Check that the {{credential}} credential can list agents.",
+        "view": "View accounts"
       }
     },
     "killSwitchConfig": {
@@ -6382,7 +6385,8 @@
         "title": "Confirm Delete",
         "message": "Are you sure you want to delete the IP address: <ip/>?",
         "confirm": "Yes",
-        "close": "Close"
+        "close": "Close",
+        "lastIpWarning": "This is the last allowed IP address. Deleting it lets every IP address reach the proxy."
       },
       "uiAccessControlModal": {
         "title": "UI Access Control Settings"
@@ -22794,7 +22798,8 @@
         "unknown": "Not available",
         "licenseNeeded": "Adding a role needs an enterprise license.",
         "unsupportedId": "Roles cannot be managed for this user ID.",
-        "name": "Role Name"
+        "name": "Role Name",
+        "noneToGive": "No roles exist yet. Create one in the Roles tab under Internal Users."
       }
     },
     "editView": {
@@ -22846,11 +22851,9 @@
       "trusted": "Trusted",
       "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
       "loading": "Loading roles",
-      "builtIn": "Built in",
       "delete": "Delete",
       "columns": {
         "role": "Role",
-        "type": "Type",
         "permissions": "Permissions",
         "actions": "Actions"
       },
@@ -22879,13 +22882,13 @@
         "reload": "Reload Role",
         "cancel": "Cancel",
         "save": "Save",
-        "selected": "{{selected}} of {{total}}"
+        "selected": "{{selected}} of {{total}}",
+        "startFrom": "Start from",
+        "blank": "Blank"
       },
       "title": "Roles",
-      "custom": "Custom",
       "actions": "Open actions for {{name}}",
       "view": "View",
-      "newer": "Added by a newer LiteLLM version",
       "areas": {
         "servers": "MCP servers",
         "toolsets": "Toolsets",
@@ -22896,7 +22899,7 @@
       },
       "empty": {
         "title": "No roles yet",
-        "body": "Roles you can give to people appear here."
+        "body": "A role is a set of permissions that lets someone who is not a proxy admin do specific admin tasks."
       }
     }
   },

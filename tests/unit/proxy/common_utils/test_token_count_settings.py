@@ -358,6 +358,8 @@ _EVERY_THINKING_SWITCH: Final = frozenset(
         "reasoning.enabled",
         "chat_template_kwargs.thinking",
         "chat_template_kwargs.enable_thinking",
+        "chat_template_args.thinking",
+        "chat_template_args.enable_thinking",
     }
 )
 
