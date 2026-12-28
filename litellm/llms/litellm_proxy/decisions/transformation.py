@@ -1,5 +1,6 @@
+import asyncio
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from itertools import chain, pairwise, repeat
 from types import MappingProxyType
@@ -18,7 +19,7 @@ from litellm.llms.base_llm.decisions.transformation import (
     systemone_image,
 )
 from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
-from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError
+from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError, get_async_httpx_client
 from litellm.llms.openai.decisions.transformation import (
     OpenAIDecisionsConfig,
     ir_to_openai_request,
@@ -37,6 +38,7 @@ from litellm.types.decisions import (
     OpenAIDecisionResponse,
     UnsupportedDecisionsRequest,
 )
+from litellm.types.utils import LlmProviders
 
 _RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
 _COST_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(float)
@@ -65,7 +67,20 @@ class _ProbeCache(Protocol):
     def set_cache(self, key: str, value: str, *, ttl: float, replace_ttl: bool) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class _CheckInFlight:
+    loop: asyncio.AbstractEventLoop
+    task: "asyncio.Task[bool]"
+
+
+class _CheckCache(Protocol):
+    def get_cache(self, key: str) -> object: ...
+
+    def set_cache(self, key: str, value: _CheckInFlight, *, ttl: float) -> None: ...
+
+
 _NEXT_HOPS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
+_CHECKS_IN_FLIGHT: Final[_CheckCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
@@ -161,10 +176,14 @@ def _liveness_next_hop(response: httpx.Response) -> _NextHop:
     return _NextHop.LITELLM_PROXY if _says_alive(response) else _NextHop.OTHER_SERVER
 
 
+def _liveness_url(api_root: str) -> str:
+    return join_api_base(api_root, _LIVENESS_PATH)
+
+
 def _probed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
     try:
         response: Final = litellm.module_level_client.get(
-            join_api_base(api_root, _LIVENESS_PATH),
+            _liveness_url(api_root),
             headers=dict(headers),
             follow_redirects=False,
             timeout=_LIVENESS_TIMEOUT_SECONDS,
@@ -177,24 +196,71 @@ def _probed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
     return _liveness_next_hop(response)
 
 
-def _remember(cache: _ProbeCache, api_root: str, next_hop: _NextHop, ttl: float) -> None:
+async def _aprobed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
+    try:
+        response: Final = await get_async_httpx_client(llm_provider=LlmProviders.LITELLM_PROXY).get(
+            _liveness_url(api_root),
+            headers=dict(headers),
+            follow_redirects=False,
+            timeout=_LIVENESS_TIMEOUT_SECONDS,
+            max_response_bytes=_LIVENESS_MAX_BYTES,
+        )
+    except HTTPResponseLimitError:
+        return _NextHop.OTHER_SERVER
+    except (httpx.HTTPError, ValueError):
+        return _NextHop.UNANSWERED
+    return _liveness_next_hop(response)
+
+
+def _api_root(api_base: str) -> str:
+    return api_base.rstrip("/").removesuffix("/v1")
+
+
+def _remembered(cache: _ProbeCache, api_root: str, next_hop: _NextHop) -> bool:
+    ttl: Final = _UNANSWERED_TTL_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_TTL_SECONDS
     cache.set_cache(api_root, next_hop.value, ttl=ttl, replace_ttl=True)
+    return next_hop is _NextHop.LITELLM_PROXY
+
+
+def _cached_answer(cache: _ProbeCache, api_root: str) -> bool | None:
+    cached: Final = cache.get_cache(api_root)
+    return _NextHop(cached) is _NextHop.LITELLM_PROXY if isinstance(cached, str) else None
 
 
 def _is_litellm_proxy(api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _NEXT_HOPS) -> bool:
-    api_root: Final = api_base.rstrip("/").removesuffix("/v1")
-    cached: Final = cache.get_cache(api_root)
-    if isinstance(cached, str):
-        return _NextHop(cached) is _NextHop.LITELLM_PROXY
-    _remember(cache, api_root, _NextHop.UNANSWERED, _LIVENESS_TIMEOUT_SECONDS + 1)
-    next_hop: Final = _probed_next_hop(api_root, headers)
-    _remember(
-        cache,
-        api_root,
-        next_hop,
-        _UNANSWERED_TTL_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_TTL_SECONDS,
-    )
-    return next_hop is _NextHop.LITELLM_PROXY
+    api_root: Final = _api_root(api_base)
+    cached: Final = _cached_answer(cache, api_root)
+    return cached if cached is not None else _remembered(cache, api_root, _probed_next_hop(api_root, headers))
+
+
+async def _checked_and_remembered(cache: _ProbeCache, api_root: str, headers: Mapping[str, str]) -> bool:
+    return _remembered(cache, api_root, await _aprobed_next_hop(api_root, headers))
+
+
+def _shared_check(checks: _CheckCache, api_root: str, loop: asyncio.AbstractEventLoop) -> "asyncio.Task[bool] | None":
+    in_flight: Final = checks.get_cache(api_root)
+    if isinstance(in_flight, _CheckInFlight) and in_flight.loop is loop and not in_flight.task.done():
+        return in_flight.task
+    return None
+
+
+async def _ais_litellm_proxy(
+    api_base: str,
+    headers: Mapping[str, str],
+    cache: _ProbeCache = _NEXT_HOPS,
+    checks: _CheckCache = _CHECKS_IN_FLIGHT,
+) -> bool:
+    api_root: Final = _api_root(api_base)
+    cached: Final = _cached_answer(cache, api_root)
+    if cached is not None:
+        return cached
+    loop: Final = asyncio.get_running_loop()
+    shared: Final = _shared_check(checks, api_root, loop)
+    if shared is not None:
+        return await asyncio.shield(shared)
+    task: Final = loop.create_task(_checked_and_remembered(cache, api_root, headers))
+    checks.set_cache(api_root, _CheckInFlight(loop=loop, task=task), ttl=_LIVENESS_TIMEOUT_SECONDS + 1)
+    return await asyncio.shield(task)
 
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
@@ -233,6 +299,21 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
         return _is_litellm_proxy(
             api_base,
             self.validate_environment(headers=headers, model=model, api_key=api_key, litellm_params=litellm_params),
+        )
+
+    async def aforwards_global_drop_params(
+        self,
+        model: str,
+        api_base: str,
+        api_key: str | None,
+        headers: Mapping[str, str],
+        litellm_params: Mapping[str, object],
+    ) -> bool:
+        return await _ais_litellm_proxy(
+            api_base,
+            await self.avalidate_environment(
+                headers=headers, model=model, api_key=api_key, litellm_params=litellm_params
+            ),
         )
 
     def supports_box_questions(

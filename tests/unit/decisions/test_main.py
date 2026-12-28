@@ -962,31 +962,81 @@ def test_a_hung_next_server_costs_a_call_at_most_five_seconds(respx_mock: respx.
     assert probe.calls.last.request.extensions["timeout"] == httpx.Timeout(5.0).as_dict()
 
 
-def test_calls_arriving_while_the_next_server_is_being_checked_do_not_check_it_again(
-    respx_mock: respx.MockRouter,
+@pytest.mark.asyncio
+async def test_calls_arriving_together_all_send_drop_params_after_one_shared_check(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
     root: Final = _unique_proxy_root()
-    cache: Final = InMemoryCache(max_size_in_memory=10)
-    probing: Final = threading.Event()
-    release: Final = threading.Event()
 
-    def slow_liveness(request: httpx.Request) -> httpx.Response:
-        probing.set()
-        release.wait(timeout=10)
+    async def slow_liveness(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.2)
         return httpx.Response(200, json="I'm alive!", request=request)
 
     probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=slow_liveness)
-    first_caller: Final = threading.Thread(target=_is_litellm_proxy, args=(root, {}, cache))
-    first_caller.start()
-    probing.wait(timeout=10)
+    route: Final = respx_mock.post(f"{root}/v1/systemone").respond(json=_RESPONSE)
 
-    during_the_check: Final = _is_litellm_proxy(root, {}, cache)
+    await asyncio.gather(
+        *(
+            litellm.asystemone(
+                model="litellm_proxy/gemini/gemini-decision-1",
+                state="review",
+                questions=_QUESTIONS,
+                safety_identifier="end-user-1",
+                api_base=root,
+                api_key="proxy-key",
+            )
+            for _ in range(20)
+        )
+    )
+
+    assert [json.loads(call.request.content).get("drop_params") for call in route.calls] == [True] * 20
+    assert probe.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_a_hung_next_server_check_holds_no_worker_thread_from_other_decisions_calls(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    root: Final = _unique_proxy_root()
+    release: Final = asyncio.Event()
+
+    async def hung_liveness(request: httpx.Request) -> httpx.Response:
+        await release.wait()
+        return httpx.Response(503, request=request)
+
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=hung_liveness)
+    hop: Final = respx_mock.post(f"{root}/v1/systemone").respond(json=_RESPONSE)
+    other: Final = respx_mock.post("https://api.openai.com/v1/decisions").respond(json=_OPENAI_PREDICATE_RESPONSE)
+    hop_calls: Final = [
+        asyncio.ensure_future(
+            litellm.asystemone(
+                model="litellm_proxy/gemini/gemini-decision-1",
+                state="review",
+                questions=_QUESTIONS,
+                api_base=root,
+                api_key="proxy-key",
+            )
+        )
+        for _ in range(40)
+    ]
+    await asyncio.sleep(0.5)
+
+    await asyncio.wait_for(
+        litellm.adecisions(
+            model="openai/gpt-6-luna",
+            input="review",
+            questions=[{"type": "predicate", "name": "is_defect", "instructions": "Is this a defect?"}],
+            api_key="openai-test-key",
+        ),
+        timeout=5,
+    )
     release.set()
-    first_caller.join(timeout=10)
-    after_the_check: Final = _is_litellm_proxy(root, {}, cache)
+    await asyncio.gather(*hop_calls)
 
-    assert during_the_check is False
-    assert after_the_check is True
+    assert other.called
+    assert all("drop_params" not in json.loads(call.request.content) for call in hop.calls)
     assert probe.call_count == 1
 
 

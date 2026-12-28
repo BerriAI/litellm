@@ -565,20 +565,6 @@ def _drops_params(kwargs: Mapping[str, object]) -> bool:
     return litellm.drop_params is True or _caller_drops_params(kwargs)
 
 
-def _sends_drop_params(
-    provider_config: BaseDecisionsConfig,
-    model: str,
-    api_base: str,
-    api_key: str | None,
-    headers: Mapping[str, str],
-    kwargs: Mapping[str, object],
-) -> bool:
-    return _caller_drops_params(kwargs) or (
-        litellm.drop_params is True
-        and provider_config.forwards_global_drop_params(model, api_base, api_key, headers, kwargs)
-    )
-
-
 def _request_safety_identifier(
     safety_identifier: object, provider_config: BaseDecisionsConfig, kwargs: Mapping[str, object]
 ) -> str | None:
@@ -1098,9 +1084,7 @@ def prepare_call(
             _ir_request(
                 request,
                 request_safety_identifier,
-                _sends_drop_params(
-                    provider_config, canonical_model, resolved_api_base, resolved_api_key, headers, kwargs
-                ),
+                _caller_drops_params(kwargs),
                 _dropped_request_image_positions(sent_fields, _drops_params(kwargs)),
                 MappingProxyType(
                     {**_sent_provider_fields(kwargs, provider_config.provider_request_fields), **provider_documents}
@@ -1469,8 +1453,38 @@ def _map_upstream_exception(error: Exception, call: DecisionsCall) -> Exception:
             )
 
 
+def _asks_next_hop_about_drop_params(call: DecisionsCall) -> bool:
+    return litellm.drop_params is True and not call.ir_request.drop_params
+
+
+def _with_drop_params_sent(call: DecisionsCall, sent: bool) -> DecisionsCall:
+    return replace(call, ir_request=replace(call.ir_request, drop_params=True)) if sent else call
+
+
+def _with_global_drop_params(call: DecisionsCall) -> DecisionsCall:
+    if not _asks_next_hop_about_drop_params(call):
+        return call
+    return _with_drop_params_sent(
+        call,
+        call.provider_config.forwards_global_drop_params(
+            call.model, call.api_base, call.api_key, call.headers, call.litellm_params
+        ),
+    )
+
+
+async def _awith_global_drop_params(call: DecisionsCall) -> DecisionsCall:
+    if not _asks_next_hop_about_drop_params(call):
+        return call
+    return _with_drop_params_sent(
+        call,
+        await call.provider_config.aforwards_global_drop_params(
+            call.model, call.api_base, call.api_key, call.headers, call.litellm_params
+        ),
+    )
+
+
 async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(call)
+    supported: Final = _checked_images(await _awith_global_drop_params(call))
     inlined: Final = _checked_inlined_images(await _async_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:
@@ -1494,7 +1508,7 @@ async def asend(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionRespon
 
 
 def send(call: DecisionsCall) -> DecisionsResponse | OpenAIDecisionResponse:
-    supported: Final = _checked_images(call)
+    supported: Final = _checked_images(_with_global_drop_params(call))
     inlined: Final = _checked_inlined_images(_with_remote_images_inlined(supported))
     body: Final = _request_body(inlined)
     try:

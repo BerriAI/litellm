@@ -826,6 +826,16 @@ class BaseDecisionsConfig(ABC):
     ) -> bool:
         return False
 
+    async def aforwards_global_drop_params(
+        self,
+        model: str,
+        api_base: str,
+        api_key: str | None,
+        headers: Mapping[str, str],
+        litellm_params: Mapping[str, object],
+    ) -> bool:
+        return False
+
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:
         return next((value for value in (get_secret_str(name) for name in names) if value), None)
