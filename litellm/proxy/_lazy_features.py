@@ -152,6 +152,12 @@ LAZY_FEATURES: Final[tuple[LazyFeature, ...]] = (
         path_prefixes=("/policies/resolve", "/policies/attachments/estimate-impact"),
     ),
     LazyFeature(
+        name="agent_discovery",
+        route_category=RouteCategory.MANAGEMENT,
+        module_path="litellm.proxy.agent_discovery.api",
+        path_prefixes=("/v1/agents/discovery/",),
+    ),
+    LazyFeature(
         name="agents",
         route_category=RouteCategory.MANAGEMENT,
         module_path="litellm.proxy.agent_endpoints.endpoints",

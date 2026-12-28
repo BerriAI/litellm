@@ -11,12 +11,18 @@ from litellm.proxy.agent_discovery.api import router
 from litellm.proxy.agent_discovery.database import Store
 from litellm.proxy.agent_discovery.records import Conflict, Unavailable, Unconfigured
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+from tests.unit.proxy.agent_endpoints.discovery_switch import switch_discovery
 
 SOURCE: Final = "/v1/agents/discovery/sources/00000000-0000-4000-8000-000000000001"
 
 
 async def no_credential(name: str) -> None:
     return None
+
+
+@pytest.fixture(autouse=True)
+def discovery_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_discovery(monkeypatch, True)
 
 
 def client(role: LitellmUserRoles, failure: Exception) -> TestClient:
