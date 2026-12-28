@@ -1260,10 +1260,13 @@ async def test_run_that_completes_a_batch_sent_partly_early_returns_before_its_s
     logger.async_httpx_client = AsyncHTTPHandler()
     logger.batch_size = 2
 
+    logging_calls: Final[list[asyncio.Task[None]]] = []
+
     def log(name: str) -> asyncio.Task[None]:
-        return asyncio.create_task(
-            logger.async_log_success_event(_sync_event(name), None, datetime.now(), datetime.now())
+        logging_calls.append(
+            asyncio.create_task(logger.async_log_success_event(_sync_event(name), None, datetime.now(), datetime.now()))
         )
+        return logging_calls[-1]
 
     async def fourth_run_returns_while_its_upload_is_held() -> None:
         first_upload: Final = [log("a"), log("b")]
@@ -1283,6 +1286,7 @@ async def test_run_that_completes_a_batch_sent_partly_early_returns_before_its_s
             may_finish.set()
         if logger._flush_task is not None:
             logger._flush_task.cancel()
-        await asyncio.gather(*(asyncio.all_tasks() - {asyncio.current_task()}), return_exceptions=True)
+        uploads: Final = (logger._flush_task, logger._follow_up_flush, logger._batch_completing_flush)
+        await asyncio.gather(*logging_calls, *(task for task in uploads if task is not None), return_exceptions=True)
 
     assert _sent_names(route) == [["a", "b"], ["third"], ["fourth"]]
