@@ -115,6 +115,10 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLoggingObject
 
 
+def _states_its_own_speech_cost(custom_llm_provider: str | None, model: str | None) -> bool:
+    return custom_llm_provider == "opencode" or (custom_llm_provider is None and (model or "").startswith("opencode/"))
+
+
 def _header_stated_cost(
     *,
     completion_response: object,
@@ -129,6 +133,12 @@ def _header_stated_cost(
     data_residency: str | None,
     litellm_logging_obj: LitellmLoggingObject | None,
 ) -> float | None:
+    if isinstance(completion_response, HttpxBinaryResponseContent):
+        return (
+            get_response_cost_from_hidden_params(completion_response.hidden_params)
+            if _states_its_own_speech_cost(custom_llm_provider, model)
+            else None
+        )
     if not isinstance(completion_response, BaseModel) or not hasattr(completion_response, HIDDEN_PARAMS_ATTR):
         return None
     hidden_params: Final[dict[str, object] | BaseModel] = getattr(completion_response, HIDDEN_PARAMS_ATTR)

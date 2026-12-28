@@ -256,6 +256,23 @@ def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: objec
     return network is not None and client_address in network
 
 
+@cache
+def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
+    verbose_proxy_logger.warning(
+        "allowed_ips is set and FORWARDED_ALLOW_IPS is not, so uvicorn and gunicorn take the client address from "
+        "X-Forwarded-For on connections from 127.0.0.1, and anything that connects from this host can pick the "
+        "address allowed_ips sees. Set FORWARDED_ALLOW_IPS=127.0.0.1,::1 if a reverse proxy on this host fronts "
+        "LiteLLM, or set it to an empty value to trust no forwarder."
+    )
+
+
+def warn_if_ip_allowlist_trusts_loopback_forwarders(
+    environ: Mapping[str, str], use_x_forwarded_for: bool | None
+) -> None:
+    if use_x_forwarded_for is not True and "FORWARDED_ALLOW_IPS" not in environ:
+        _warn_ip_allowlist_trusts_loopback_forwarders()
+
+
 def enforce_key_ip_allowlist(
     allowed_ips: Sequence[str] | None,
     request: Request,
@@ -264,6 +281,7 @@ def enforce_key_ip_allowlist(
     if not allowed_ips:
         return
 
+    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
         client_address: Final = _parse_client_address(client_ip)
@@ -295,6 +313,7 @@ def _check_valid_ip(
     if allowed_ips is None:  # if not set, assume true
         return True, None
 
+    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 

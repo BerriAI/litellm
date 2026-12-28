@@ -581,6 +581,7 @@ class CostMapCapabilityInfo(TypedDict, total=False):
     supports_bedrock_chat_completions_minimal_reasoning_effort: ReadOnly[bool | None]
     supports_bedrock_converse_reasoning_effort_block: ReadOnly[bool | None]
     supports_bedrock_converse_tool_result_images: ReadOnly[bool | None]
+    bedrock_supports_converse_tool_max_items_above_10000: ReadOnly[bool | None]
     bedrock_supports_converse_ultrafast_service_tier: ReadOnly[bool | None]
     bedrock_supports_converse_unsigned_reasoning_replay: ReadOnly[bool | None]
     supports_bedrock_invoke_messages: ReadOnly[bool | None]
@@ -1344,6 +1345,10 @@ class ChoiceLogprobs(OpenAIObject):
     def __getitem__(self, key: str):
         # Allow dictionary-style access to attributes
         return getattr(self, key)
+
+
+class RebuiltStreamLogprobs(ChoiceLogprobs, frozen=True):
+    """Logprobs joined from a stream's chunks, which describe the provider's text and not a rewritten copy of it"""
 
 
 def _sdk_logprobs_as_dict(logprobs: object) -> object:
@@ -4969,6 +4974,7 @@ class LlmProviders(str, Enum):
     V0 = "v0"
     VISPARK = "vispark"
     MORPH = "morph"
+    OPENCODE = "opencode"
     OPENCODE_GO = "opencode_go"
     LAMBDA_AI = "lambda_ai"
     INCEPTION = "inception"

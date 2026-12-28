@@ -304,6 +304,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     RawRequestTypedDict,
+    RebuiltStreamLogprobs,
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
@@ -329,6 +330,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 from litellm.utils import (
     get_base_model_from_metadata,
+    get_base_model_info_for_call,
     get_model_info_for_call,
     model_info_lookup_api_key,
     print_verbose,
@@ -1250,6 +1252,22 @@ def _guardrail_masked_logged_messages(run: _GuardrailHookRun) -> bool:
 def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
     content: Final = run.hook_input.content
     return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
+
+
+def _masked_reply_without_stream_logprobs(run: _GuardrailHookRun) -> object:
+    """A stream's rebuilt logprobs spell the reply as the model sent it, so they leave the log with the text a
+    guardrail masked."""
+    unmasked: Final = run.hook_input.unhooked_result
+    masked: Final = run.result
+    if not (
+        isinstance(masked, ModelResponse)
+        and isinstance(unmasked, ModelResponse)
+        and any(isinstance(getattr(choice, "logprobs", None), RebuiltStreamLogprobs) for choice in unmasked.choices)
+    ):
+        return masked
+    return masked.model_copy(
+        update={"choices": [choice.model_copy(update={"logprobs": None}) for choice in masked.choices]}
+    )
 
 
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
@@ -3202,8 +3220,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if run.hook_input.content is None:
             return run.details, run.result
         masked_reply: Final = _guardrail_masked_reply(run)
-        hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
-        logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
+        hooked_result: Final = (
+            _masked_reply_without_stream_logprobs(run) if masked_reply else run.hook_input.unhooked_result
+        )
+        logged_reply: Final = self._loggable_reply(hooked_result) if masked_reply else None
         logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)
         payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
         if payload is None or (not logged_messages and logged_reply is None):
@@ -3995,17 +4015,8 @@ class Logging(LiteLLMLoggingBaseClass):
         if isinstance(result, ModelResponse) or not isinstance(result, (BaseModel, dict)):
             return None
         try:
-            import httpx
-
             completion_response = result.model_dump(by_alias=True) if isinstance(result, BaseModel) else dict(result)
-            return litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-                completion_response=completion_response,
-                model_response=ModelResponse(),
-                model=self.model or "",
-                logging_obj=self,
-                raw_response=httpx.Response(status_code=200, headers={}),
-                keeps_requested_audio_format=True,
-            )
+            return self._generate_content_model_response(completion_response)
         except Exception as e:  # noqa: BLE001 - cost normalization must never break the response path
             verbose_logger.debug("generate_content response cost normalization failed: %s", e)
             return None
@@ -7871,24 +7882,34 @@ class Logging(LiteLLMLoggingBaseClass):
         """
         Handles logging for Google GenAI generate content responses.
         """
-        import httpx
-
         httpx_response: Final[Response | None] = self.model_call_details.get("httpx_response", None)
         if httpx_response is None:
             raise ValueError("Google GenAI Generate Content: httpx_response is None")
-        decoded_body: Final = _DECODED_BODY.validate_python(httpx_response.json())
-        result = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
-            completion_response=require_attributes(decoded_body, dict[str, object], "get"),
-            model_response=litellm.ModelResponse(),
-            model=self.model,
+        return self._generate_content_model_response(
+            require_attributes(_DECODED_BODY.validate_python(httpx_response.json()), dict[str, object], "get")
+        )
+
+    def _generate_content_model_response(
+        self,
+        body: dict[str, object],  # mutable-ok: the Gemini transformation takes a dict
+    ) -> ModelResponse:
+        import httpx
+
+        model_response: Final = litellm.VertexGeminiConfig().transform_google_generate_content_to_openai_model_response(
+            completion_response=body,
+            model_response=ModelResponse(),
+            model=self.model or "",
             logging_obj=self,
-            raw_response=httpx.Response(
-                status_code=200,
-                headers={},
-            ),
+            raw_response=httpx.Response(status_code=200, headers={}),
             keeps_requested_audio_format=True,
         )
-        return result
+        set_response_cost_in_hidden_params(
+            model_response,
+            native_messages_reported_cost(
+                body.get("usageMetadata"), self.model_call_details.get("custom_llm_provider")
+            ),
+        )
+        return model_response
 
     def _handle_a2a_response_logging(self, result: object) -> object:
         """
@@ -9668,8 +9689,10 @@ class StandardLoggingPayloadSetup:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
             try:
-                _model_cost_information: Final = get_model_info_for_call(
-                    model=pricing_model_name or model_cost_name,
+                lookup_model: Final = pricing_model_name or model_cost_name
+                look_up: Final = get_base_model_info_for_call if lookup_model == base_model else get_model_info_for_call
+                _model_cost_information: Final = look_up(
+                    model=lookup_model,
                     custom_llm_provider=custom_llm_provider,
                     api_base=api_base,
                     api_key=api_key,
