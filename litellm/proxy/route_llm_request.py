@@ -1570,7 +1570,7 @@ async def _route_request_single_attempt(
     route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
     local_available_models: Final[tuple[str, ...] | None] = (
         _visible_local_model_names(
-            llm_router.get_model_names(),  # pyright: ignore[reportUnknownArgumentType]  # legacy router model names
+            router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
             user_api_key_dict,
         )
         if llm_router is not None and is_local_mode_enabled()
