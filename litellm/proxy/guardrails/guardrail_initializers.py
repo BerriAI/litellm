@@ -186,6 +186,7 @@ def initialize_presidio(litellm_params: LitellmParams, guardrail: Guardrail) -> 
         callback: Final = OPTIONAL_PresidioPIIMasking(
             presidio_analyze_chunk_size_bytes=litellm_params.presidio_analyze_chunk_size_bytes,
             mask_tool_calls=mask_tool_calls,
+            experimental_use_latest_role_message_only=litellm_params.experimental_use_latest_role_message_only,
             **params,
         )
         litellm.logging_callback_manager.add_litellm_callback(callback)

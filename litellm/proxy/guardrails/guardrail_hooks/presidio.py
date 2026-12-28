@@ -75,6 +75,7 @@ from litellm.llms.anthropic.messages.stream_assembly import (
 )
 from litellm.llms.base_llm.guardrail_translation.utils import (
     MessageTextSlot,
+    message_slot_texts,
     message_speech_styles,
     stream_item_field,
     with_speech_style,
@@ -738,6 +739,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         presidio_entities_deny_list: list[PiiEntityType | str] | None = None,
         presidio_analyze_chunk_size_bytes: int | None = None,
         mask_tool_calls: bool = False,
+        experimental_use_latest_role_message_only: bool | None = False,
         _callback_role: Literal["scan", "restore"] | None = None,
         **kwargs,
     ):
@@ -754,6 +756,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.output_parse_pii = output_parse_pii or False
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
+        self.experimental_use_latest_role_message_only: bool | None = experimental_use_latest_role_message_only
         self._callback_role = _callback_role
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
@@ -2468,9 +2471,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens, reused) for text in texts]}
 
         masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
+        latest_user_texts: Final = self._latest_user_text_indices(inputs) if input_type == "request" else None
+        scanned: Final[GenericGuardrailAPIInputs] = {
+            **inputs,
+            "texts": [
+                await masker.text(text) if latest_user_texts is None or index in latest_user_texts else text
+                for index, text in enumerate(texts)
+            ],
+        }
         tool_calls: Final = inputs.get("tool_calls")
-        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        masks_tool_calls: Final = (
+            bool(self.pii_entities_config) and latest_user_texts is None
+            if input_type == "request"
+            else self.mask_tool_calls
+        )
         if not masks_tool_calls or not tool_calls:
             return scanned
         scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
@@ -2480,6 +2494,33 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 list[ChatCompletionToolCallChunk], scanned_tool_calls
             ),
         }
+
+    def _latest_user_text_indices(self, inputs: "GenericGuardrailAPIInputs") -> frozenset[int] | None:
+        """Positions in ``inputs["texts"]`` that come from the latest user message.
+
+        Returns None, meaning scan every text, when ``experimental_use_latest_role_message_only``
+        is off, the request has no user message, or the texts do not line up with
+        ``inputs["structured_messages"]``.
+        """
+        if self.experimental_use_latest_role_message_only is not True:
+            return None
+        messages: Final = inputs.get("structured_messages") or []
+        counts: Final = tuple(len(message_slot_texts(message)) for message in messages)
+        if sum(counts) != len(inputs.get("texts", [])):
+            verbose_proxy_logger.debug(
+                "Presidio: texts do not line up with the request messages, scanning every text instead of the latest "
+                "user message"
+            )
+            return None
+        roles: Final = tuple(
+            cast("Mapping[str, object]", message).get("role")  # cast-ok: client messages can arrive without a role
+            for message in messages
+        )
+        latest_user: Final = next((index for index in reversed(range(len(roles))) if roles[index] == "user"), None)
+        if latest_user is None:
+            return None
+        start: Final = sum(counts[:latest_user])
+        return frozenset(range(start, start + counts[latest_user]))
 
     def supports_scan_tool_descriptions_as_text(self) -> bool:
         return True
