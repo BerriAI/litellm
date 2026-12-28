@@ -2521,6 +2521,7 @@ export interface UserProviderConnection {
   connected: boolean;
   github_login: string | null;
   connected_at: string | null;
+  auth_type?: string | null;
 }
 
 export interface UserProviderConnectionsResponse {
@@ -2548,6 +2549,14 @@ const userConnectionPath = (credentialName: string): string =>
 
 export const userConnectionsListCall = (accessToken: string): Promise<UserProviderConnectionsResponse> =>
   apiClient.get<UserProviderConnectionsResponse>("/credentials/user_connections", { accessToken });
+
+export interface ClaudeCodeGrant {
+  connection_token: string;
+  base_path: string;
+}
+
+export const claudeCodeConnectCall = (accessToken: string, credentialName: string): Promise<ClaudeCodeGrant> =>
+  apiClient.post<ClaudeCodeGrant>(userConnectionPath(credentialName), { accessToken });
 
 export const userConnectionStartCall = (
   accessToken: string,

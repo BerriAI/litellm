@@ -626,8 +626,10 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const [deleting, setDeleting] = useState(false);
 
   const { permissions } = useMyPermissions();
-  const { canWriteToolsets } = mcpPageAccess(userRole, permissions);
-  const canWrite = !controlPlane && canWriteToolsets;
+  const access = mcpPageAccess(userRole, permissions);
+  const canCreate = !controlPlane && access.canCreateToolsets;
+  const canUpdate = !controlPlane && access.canUpdateToolsets;
+  const canDelete = !controlPlane && access.canDeleteToolsets;
 
   const handleCreate = async (name: string, description: string | undefined, tools: MCPToolsetTool[]) => {
     if (!accessToken) return;
@@ -664,14 +666,15 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
   const { sorting, onSortingChange, pagination, onPaginationChange } = useUrlTableState(TOOLSET_TABLE_STATE);
   const columns = React.useMemo(() => {
     const deps = {
-      isAdmin: canWrite,
+      canUpdate,
+      canDelete,
       serverPrefixById,
       onEditClick: setEditToolset,
       onDeleteClick: setDeleteId,
       t,
     };
     return getMCPToolsetTableColumns(deps);
-  }, [canWrite, serverPrefixById, t]);
+  }, [canUpdate, canDelete, serverPrefixById, t]);
 
   return (
     <div className="mt-4">
@@ -680,7 +683,7 @@ export function MCPToolsetsTab({ accessToken, userRole }: MCPToolsetsTabProps) {
           <h3 className="text-lg font-medium text-foreground">{t("mcpServers.toolsetsTab.header.title")}</h3>
           <p className="text-muted-foreground text-sm">{t("mcpServers.toolsetsTab.header.description")}</p>
         </div>
-        {canWrite && (
+        {canCreate && (
           <Button onClick={() => setCreateOpen(true)}>
             <Plus />
             {t("mcpServers.toolsetsTab.header.newToolset")}

@@ -16,8 +16,8 @@ vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
 }));
 
 const PERMISSIONS = [
-  { name: "mcp.server.read", description: "See every MCP server", trusted: false },
-  { name: "mcp.server.connection.update", description: "Change where a server connects", trusted: true },
+  { name: "mcp.server.read", description: "See every MCP server", sensitive: false },
+  { name: "mcp.server.connection.update", description: "Change where a server connects", sensitive: true },
 ];
 
 const VIEWER = {
@@ -181,23 +181,23 @@ describe("RolesTab", () => {
     const view = within(await screen.findByRole("dialog", { name: "Night shift" }));
     expect(view.getAllByRole("heading", { level: 4 }).map((area) => area.textContent)).toEqual(["MCP servers"]);
     expect(view.getAllByRole("listitem").map((item) => item.textContent)).toEqual([
-      "Change where a server connects Trustedmcp.server.connection.update",
+      "Change where a server connects Sensitivemcp.server.connection.update",
     ]);
   });
 
-  it("lists a role's permissions in the server's order and explains Trusted only when one is", async () => {
+  it("lists a role's permissions in the server's order and explains Sensitive only when one is", async () => {
     stored.mockReturnValue([{ ...CUSTOM, permissions: ["mcp.server.connection.update", "mcp.server.read"] }, VIEWER]);
     renderWithProviders(<RolesTab />);
     await userEvent.click(await screen.findByRole("button", { name: /^Night shift/ }));
 
     const view = within(await screen.findByRole("dialog", { name: "Night shift" }));
-    expect(view.getByText(/^Trusted permissions give/)).toBeInTheDocument();
+    expect(view.getByText(/^Sensitive permissions give/)).toBeInTheDocument();
     expect(view.getAllByRole("listitem")[0]).toHaveTextContent("mcp.server.read");
     await userEvent.click(view.getByRole("button", { name: "Close" }));
     await userEvent.click(await screen.findByRole("button", { name: /^MCP Viewer/ }));
 
     const viewer = within(await screen.findByRole("dialog", { name: "MCP Viewer" }));
-    expect(viewer.queryByText(/^Trusted permissions give/)).not.toBeInTheDocument();
+    expect(viewer.queryByText(/^Sensitive permissions give/)).not.toBeInTheDocument();
   });
 
   it("keeps a pending save visible until it completes", async () => {
@@ -252,11 +252,11 @@ describe("RolesTab", () => {
     expect(answerWrite.mock.calls.map(([request]) => request.method)).toEqual(["PUT", "DELETE"]);
   });
 
-  it("creates a role from the chosen permissions and marks the trusted one", async () => {
+  it("creates a role from the chosen permissions and marks the sensitive one", async () => {
     renderWithProviders(<RolesTab />);
     await userEvent.click(await screen.findByRole("button", { name: "Create Role" }));
     const picker = await screen.findByRole("group", { name: "Permissions" });
-    expect(within(picker).getAllByText("Trusted")).toHaveLength(1);
+    expect(within(picker).getAllByText("Sensitive")).toHaveLength(1);
 
     fireEvent.change(screen.getByRole("textbox", { name: "Name" }), { target: { value: " Connectors " } });
     await userEvent.click(within(picker).getByRole("checkbox", { name: "Change where a server connects" }));
