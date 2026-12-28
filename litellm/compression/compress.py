@@ -772,28 +772,32 @@ def _left_out_exchange_costs(
 
 
 def _whole_search_result_tokens(
-    messages: Sequence[Mapping[str, object]],
+    model: str,
     tool_exchange_spans: Sequence[AbstractSet[int]],
-    tool_exchange_costs: Sequence[tuple[int, int]],
+    kept_indices: AbstractSet[int],
     stubbed_tool_results: Mapping[int, _SentMessage],
 ) -> int:
     """Tokens of the left-out search results that are sent whole to keep their source links. Ranking cannot save
     them, so the caller adds them to the target and the user's own messages keep their room."""
-    return sum(
-        left_out
-        for span, (_whole, left_out) in zip(tool_exchange_spans, tool_exchange_costs)
-        if (stubbed := stubbed_tool_results.get(max(span))) is not None
-        and not stubbed[1]
-        and _holds_search_result(messages[max(span)].get("content"))
+    left_out_results: Final = (
+        stubbed_tool_results[max(span)][0]
+        for span in tool_exchange_spans
+        if not span & kept_indices and max(span) in stubbed_tool_results
     )
+    texts: Final = chain.from_iterable(_whole_search_result_texts(result.get("content")) for result in left_out_results)
+    return sum(token_counter(model=model, text=text) for text in texts)
 
 
-def _holds_search_result(content: object) -> bool:
+def _whole_search_result_texts(content: object) -> tuple[str, ...]:
     try:
         blocks: Final = _MAPPING_LIST.validate_python(content)
     except ValidationError:
-        return False
-    return any(block.get("type") == "tool_result" and _has_search_result(block.get("content")) for block in blocks)
+        return ()
+    return tuple(
+        _readable_text(block.get("content")) or _content_to_text(block.get("content"))
+        for block in blocks
+        if block.get("type") == "tool_result" and _has_search_result(block.get("content"))
+    )
 
 
 def _message_as_sent(
@@ -1048,7 +1052,7 @@ def compress(
         for span in tool_exchange_spans
     )
     ranking_target: Final = compression_target + _whole_search_result_tokens(
-        original_messages, tool_exchange_spans, tool_exchange_costs, stubbed_tool_results
+        model, tool_exchange_spans, kept_indices, stubbed_tool_results
     )
     crowded_out_opening: Final = (
         None

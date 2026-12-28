@@ -1439,6 +1439,61 @@ def test_search_results_kept_whole_leave_room_for_earlier_user_notes() -> None:
     assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9
 
 
+def test_search_results_sent_beside_a_stubbed_tool_result_leave_room_for_earlier_user_notes() -> None:
+    def search_turn(turn: int) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": f"Note for later: my desk {turn} number is {48213 + turn}. Now search again."},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": f"toolu_search_{turn}", "name": "search", "input": {"turn": turn}},
+                    {"type": "tool_use", "id": f"toolu_read_{turn}", "name": "read_log", "input": {"turn": turn}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": f"toolu_search_{turn}",
+                        "content": [
+                            {
+                                "type": "search_result",
+                                "source": f"https://example.com/works/{turn}",
+                                "title": f"Works report {turn}",
+                                "content": [{"type": "text", "text": f"Crews stay on site for report {turn}.\n" * 120}],
+                                "citations": {"enabled": True},
+                            }
+                        ],
+                    },
+                    {"type": "tool_result", "tool_use_id": f"toolu_read_{turn}", "content": f"Log row {turn}.\n" * 60},
+                ],
+            },
+            {"role": "assistant", "content": f"Report {turn} says the crews stay on site.\n" * 100},
+        ]
+
+    notes: Final = [message for turn in range(9) for message in search_turn(turn)[:1]]
+    messages: Final = [
+        {"role": "user", "content": "Help me research city works. I will also give you numbers to remember."},
+        {"role": "assistant", "content": "Sure, send them over."},
+        *(message for turn in range(9) for message in search_turn(turn)),
+        {"role": "user", "content": "What is my desk 0 number?"},
+    ]
+
+    result: Final = compress(
+        messages,
+        model="gpt-4o",
+        call_type=CallTypes.anthropic_messages,
+        compression_trigger=10_000,
+        compression_target=7_000,
+        stub_attachments_past_tokens=100_000,
+    )
+
+    assert any("Log row" in original for original in result["cache"].values()), "no text tool result was stubbed"
+    assert [note for note in notes if note not in result["messages"]] == []
+    assert sum("https://example.com/works/" in json.dumps(message) for message in result["messages"]) == 9
+
+
 def test_an_opening_request_kept_whole_leaves_room_for_a_later_user_note() -> None:
     opening: Final = {"role": "user", "content": "Project brief for the whole session.\n" + "Keep every table tidy.\n" * 900}
     exchanges: Final = [
