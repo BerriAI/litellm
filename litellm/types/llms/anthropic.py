@@ -102,6 +102,9 @@ class AnthropicHostedTools(TypedDict, total=False):  # for bash_tool and text_ed
     input_examples: list[dict[str, object]] | None
 
 
+CONTAINER_UPLOAD_CODE_EXECUTION_TYPE: Final = "code_execution_20250522"
+
+
 class AnthropicCodeExecutionTool(TypedDict, total=False):
     type: Required[str]
     name: Required[Literal["code_execution"]]

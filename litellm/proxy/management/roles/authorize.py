@@ -39,15 +39,18 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
-        Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_TOOLSET_CREATE,
+        Permission.MCP_TOOLSET_UPDATE,
+        Permission.MCP_TOOLSET_DELETE,
         Permission.MCP_SERVER_DELETE,
-        Permission.MCP_SUBMISSION_DECIDE,
+        Permission.MCP_SUBMISSION_APPROVE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,
         Permission.GUARDRAIL_UPDATE,
         Permission.GUARDRAIL_DELETE,
-        Permission.GUARDRAIL_APPROVE,
+        Permission.GUARDRAIL_SUBMISSION_READ,
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
     }
 )
 # The table does not exist, or the gateway's database login was never given it.
@@ -195,7 +198,11 @@ def require(caller: UserAPIKeyAuth, needs: Needs) -> None:
         if not missing:
             return
         names: Final = ", ".join(sorted(permission.value for permission in missing))
-        refusal = f"Your roles do not include this. Missing: {names}"  # rebind-ok: one refusal per branch
-    else:
-        refusal = "Only a proxy admin can do this. No role includes it."  # rebind-ok: one refusal per branch
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": refusal})
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": f"Your roles do not include this. Missing: {names}"},
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": "Only a proxy admin can do this. No role includes it."},
+    )
