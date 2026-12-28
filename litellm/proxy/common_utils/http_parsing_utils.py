@@ -160,7 +160,7 @@ def apply_model_name_aliases(model: object, key: UserAPIKeyAuth) -> object:
 
 @dataclass(frozen=True, slots=True)
 class _UrlModelDispatch:
-    param: Literal["model", "model_name"]
+    param: Literal["model", "model_name"] | None
     kind: InferenceModelKind
     group_alias: GroupAliasAtDispatch
 
@@ -191,6 +191,16 @@ def dispatches_url_model(
     return mark
 
 
+def dispatches_model_kind(kind: InferenceModelKind) -> Callable[[_Handler], _Handler]:
+    """Mark a handler that takes no model from its URL and ranks its model sources as ``kind``."""
+
+    def mark(handler: _Handler) -> _Handler:
+        setattr(handler, _URL_MODEL_DISPATCH_MARKER, _UrlModelDispatch(None, kind, "applied"))
+        return handler
+
+    return mark
+
+
 def _endpoint_dispatch(request: object) -> _UrlModelDispatch | None:
     scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
     dispatch: Final = getattr(scope.get("endpoint"), _URL_MODEL_DISPATCH_MARKER, None)
@@ -198,6 +208,8 @@ def _endpoint_dispatch(request: object) -> _UrlModelDispatch | None:
 
 
 def _dispatch_url_model(request: object, dispatch: _UrlModelDispatch) -> str | None:
+    if dispatch.param is None:
+        return None
     scope: Final[Mapping[str, object]] = getattr(request, "scope", {})
     in_path: Final = dispatch.param in getattr(scope.get("route"), "param_convertors", ())
     params: Final[Mapping[str, object]] = getattr(request, "path_params" if in_path else "query_params", {})

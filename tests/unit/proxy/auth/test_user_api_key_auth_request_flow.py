@@ -3995,6 +3995,10 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
         ("/v1/images/generations", b"", {"completion_model": "pinned-bedrock"}, {}, True),
         ("/v1/images/edits", b"", {"completion_model": "pinned-bedrock"}, {}, False),
         ("/v1/chat/completions", b"", {"completion_model": "pinned-bedrock"}, {}, False),
+        ("/v1/moderations", b"", {"completion_model": "pinned-bedrock"}, {}, True),
+        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, False),
+        ("/v1/audio/transcriptions", b"", {"completion_model": "pinned-bedrock"}, {}, True),
+        ("/v1/chat/completions", b"", {"moderation_model": "pinned-bedrock"}, {}, True),
     ],
     ids=[
         "generation_default_pinned",
@@ -4007,6 +4011,10 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
         "generation_does_not_serve_the_chat_default",
         "edit_serves_the_chat_default",
         "chat_serves_the_chat_default",
+        "moderation_does_not_serve_the_chat_default",
+        "moderation_serves_the_moderation_default",
+        "transcription_does_not_serve_the_chat_default",
+        "chat_does_not_serve_the_moderation_default",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
