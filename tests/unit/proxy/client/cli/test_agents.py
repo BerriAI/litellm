@@ -1100,6 +1100,7 @@ class TestOpencodePrivateServer:
             (["-c"], ["--standalone", "-c"]),
             (["-s", "ses_123"], ["--standalone", "-s", "ses_123"]),
             (["--prompt", "service"], ["--standalone", "--prompt", "service"]),
+            (["-p", "run"], ["--standalone", "-p", "run"]),
             (["--log-level", "debug"], ["--standalone", "--log-level", "debug"]),
             (["run", "fix the tests"], ["run", "--standalone", "fix the tests"]),
             (

@@ -89,7 +89,7 @@ _OPENCODE_SERVER_FLAGS: Final = frozenset({OPENCODE_STANDALONE_FLAG, "--no-stand
 _OPENCODE_CONFIG_COMMANDS: Final = frozenset(
     {(), ("run",), ("mini",), ("models",), ("debug", "config"), ("debug", "agents")}
 )
-_OPENCODE_VALUE_FLAGS: Final = frozenset({"--session", "-s", "--prompt", "--log-level", "--completions"})
+_OPENCODE_VALUE_FLAGS: Final = frozenset({"--session", "-s", "--prompt", "-p", "--log-level", "--completions"})
 _OPENCODE_HELP_USAGE: Final = re.compile(r"^USAGE\n\s+opencode((?: [^\s<\[]+)*)", re.MULTILINE)
 _OPENCODE_HELP_LISTS_STANDALONE: Final = re.compile(rf"^\s+{OPENCODE_STANDALONE_FLAG}\b", re.MULTILINE)
 _OPENCODE_PROBE_TIMEOUT_SECONDS: Final = 10.0
