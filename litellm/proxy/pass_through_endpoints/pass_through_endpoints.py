@@ -4660,27 +4660,22 @@ class SafeRouteAdder:
         )
 
     @staticmethod
+    def serving_routes(app: FastAPI, path: str, methods: Sequence[str]) -> tuple[Route, ...]:
+        """The routes the app itself defines that already serve the path with one of the methods."""
+        lazy_owned: Final = lazy_owned_routes(app)
+        return tuple(
+            route
+            for route in SafeRouteAdder._colliding_routes(app, path, methods)
+            if id(route) not in lazy_owned and not isinstance(route, YieldsToConfiguredPassThroughRoute)
+        )
+
+    @staticmethod
     def _is_path_registered(app: FastAPI, path: str, methods: list[str]) -> bool:
-        """True when a route the app itself defines already serves the path with one of the methods."""
-        lazy_owned: Final = lazy_owned_routes(app)
-        return any(
-            id(route) not in lazy_owned and not isinstance(route, YieldsToConfiguredPassThroughRoute)
-            for route in SafeRouteAdder._colliding_routes(app, path, methods)
-        )
+        return bool(SafeRouteAdder.serving_routes(app, path, methods))
 
     @staticmethod
-    def builtin_route_serves(app: FastAPI, path: str, methods: Sequence[str]) -> bool:
-        lazy_owned: Final = lazy_owned_routes(app)
-        return any(
-            id(route) not in lazy_owned and SafeRouteAdder._is_builtin_route(route)
-            for route in SafeRouteAdder._colliding_routes(app, path, methods)
-        )
-
-    @staticmethod
-    def _is_builtin_route(route: Route) -> bool:
-        return getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True and not isinstance(
-            route, YieldsToConfiguredPassThroughRoute
-        )
+    def any_builtin_route(routes: Iterable[Route]) -> bool:
+        return any(getattr(route.endpoint, LITELLM_PASS_THROUGH_ENDPOINT_MARKER, False) is not True for route in routes)
 
     @staticmethod
     def remove_unregistered_routes(app: FastAPI) -> None:
@@ -4803,11 +4798,14 @@ class InitPassThroughEndpointHelpers:
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:exact:{path}:{methods_str}"
 
-        if SafeRouteAdder.builtin_route_serves(app, path, methods):
-            verbose_proxy_logger.debug(
-                "Not registering pass through endpoint %s with methods %s: a built-in route serves it", path, methods
+        serving: Final = SafeRouteAdder.serving_routes(app, path, methods)
+        if SafeRouteAdder.any_builtin_route(serving):
+            verbose_proxy_logger.warning(
+                "Pass through endpoint %s with methods %s never serves, since a built-in route already answers it",
+                path,
+                methods,
             )
-            InitPassThroughEndpointHelpers.forget_route(route_key)
+            InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
         # Check if this exact route is already registered
@@ -4825,27 +4823,24 @@ class InitPassThroughEndpointHelpers:
             dependencies,
         )
 
-        # Use SafeRouteAdder to only add route if it doesn't exist on the app
-        SafeRouteAdder.add_api_route_if_not_exists(
-            app=app,
-            path=path,
-            endpoint=create_pass_through_route(
-                path,
-                target,
-                custom_headers,
-                forward_headers,
-                merge_query_params,
-                dependencies,
-                cost_per_request=cost_per_request,
-                default_query_params=default_query_params,
-                guardrails=guardrails,
-                config_file_path=config_file_path,
-                timeout=timeout,
-                operation=GenAIOperation.LITELLM_PASSTHROUGH,
-            ),
-            methods=methods,
-            dependencies=dependencies,
+        endpoint: Final = create_pass_through_route(
+            path,
+            target,
+            custom_headers,
+            forward_headers,
+            merge_query_params,
+            dependencies,
+            cost_per_request=cost_per_request,
+            default_query_params=default_query_params,
+            guardrails=guardrails,
+            config_file_path=config_file_path,
+            timeout=timeout,
+            operation=GenAIOperation.LITELLM_PASSTHROUGH,
         )
+        if not serving:
+            SafeRouteAdder.add_api_route_if_not_exists(
+                app=app, path=path, endpoint=endpoint, methods=methods, dependencies=dependencies
+            )
 
         # Always register/update the route metadata (headers, target) even if FastAPI route exists
         _registered_pass_through_routes[route_key] = {
@@ -4900,13 +4895,14 @@ class InitPassThroughEndpointHelpers:
         methods_str: Final = ",".join(sorted(methods))
         route_key: Final = f"{endpoint_id}:subpath:{path}:{methods_str}"
 
-        if SafeRouteAdder.builtin_route_serves(app, wildcard_path, methods):
-            verbose_proxy_logger.debug(
-                "Not registering pass through endpoint %s with methods %s: a built-in route serves it",
+        serving: Final = SafeRouteAdder.serving_routes(app, wildcard_path, methods)
+        if SafeRouteAdder.any_builtin_route(serving):
+            verbose_proxy_logger.warning(
+                "Pass through endpoint %s with methods %s never serves, since a built-in route already answers it",
                 wildcard_path,
                 methods,
             )
-            InitPassThroughEndpointHelpers.forget_route(route_key)
+            InitPassThroughEndpointHelpers.forget_routes((route_key,))
             return False
 
         # Check if this subpath route is already registered
@@ -4924,28 +4920,25 @@ class InitPassThroughEndpointHelpers:
             dependencies,
         )
 
-        # Use SafeRouteAdder to only add route if it doesn't exist on the app
-        SafeRouteAdder.add_api_route_if_not_exists(
-            app=app,
-            path=wildcard_path,
-            endpoint=create_pass_through_route(
-                path,
-                target,
-                custom_headers,
-                forward_headers,
-                merge_query_params,
-                dependencies,
-                include_subpath=True,
-                cost_per_request=cost_per_request,
-                default_query_params=default_query_params,
-                guardrails=guardrails,
-                config_file_path=config_file_path,
-                timeout=timeout,
-                operation=GenAIOperation.LITELLM_PASSTHROUGH,
-            ),
-            methods=methods,
-            dependencies=dependencies,
+        endpoint: Final = create_pass_through_route(
+            path,
+            target,
+            custom_headers,
+            forward_headers,
+            merge_query_params,
+            dependencies,
+            include_subpath=True,
+            cost_per_request=cost_per_request,
+            default_query_params=default_query_params,
+            guardrails=guardrails,
+            config_file_path=config_file_path,
+            timeout=timeout,
+            operation=GenAIOperation.LITELLM_PASSTHROUGH,
         )
+        if not serving:
+            SafeRouteAdder.add_api_route_if_not_exists(
+                app=app, path=wildcard_path, endpoint=endpoint, methods=methods, dependencies=dependencies
+            )
 
         # Register the route to prevent duplicates only if it was added
         _registered_pass_through_routes[route_key] = {
@@ -4971,12 +4964,18 @@ class InitPassThroughEndpointHelpers:
         return True
 
     @staticmethod
-    def forget_route(route_key: str) -> None:
-        forgotten: Final = _registered_pass_through_routes.pop(route_key, None)
-        if forgotten is not None:
+    def forget_routes(route_keys: Iterable[str]) -> None:
+        forgotten: Final = tuple(
+            _registered_pass_through_routes.pop(key)
+            for key in frozenset(route_keys)
+            if key in _registered_pass_through_routes
+        )
+        forgotten_llm_api_routes: Final = frozenset(
+            chain.from_iterable(map(InitPassThroughEndpointHelpers._llm_api_routes_of_route, forgotten))
+        )
+        if forgotten_llm_api_routes:
             InitPassThroughEndpointHelpers.drop_llm_api_routes(
-                frozenset(InitPassThroughEndpointHelpers._llm_api_routes_of_route(forgotten))
-                - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
+                forgotten_llm_api_routes - InitPassThroughEndpointHelpers.auth_enforced_llm_api_routes()
             )
 
     @staticmethod
@@ -5541,10 +5540,9 @@ async def initialize_pass_through_endpoints(
     # Drop stale registry entries by their exact route key. registered_routes is keyed by route key
     # ("{id}:{type}:{path}:{methods}"), not endpoint id, so remove_endpoint_routes
     # (which matches on endpoint_id) never matched and left the registry growing every reload cycle.
+    InitPassThroughEndpointHelpers.forget_routes(key for key in registered_routes if key not in kept_route_keys)
     for endpoint_key in registered_routes:
-        if endpoint_key not in kept_route_keys:
-            InitPassThroughEndpointHelpers.forget_route(endpoint_key)
-        elif endpoint_key not in visited_endpoints:
+        if endpoint_key in kept_route_keys and endpoint_key not in visited_endpoints:
             _registered_pass_through_routes[endpoint_key] = _leaving_served_methods(
                 registered_routes[endpoint_key], served_methods
             )

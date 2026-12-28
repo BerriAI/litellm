@@ -1999,6 +1999,31 @@ async def test_a_protected_entry_a_built_in_route_serves_leaves_that_route_as_it
     assert _route_treatment("/builtin-admin") == before
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "warns"),
+    [("/builtin-admin", True), ("/my-own-service", False)],
+    ids=["a built-in route answers the path", "nothing else answers the path"],
+)
+async def test_an_entry_warns_the_operator_only_when_a_built_in_route_keeps_it_from_serving(
+    pass_through_sync_app: FastAPI, caplog: pytest.LogCaptureFixture, path: str, warns: bool
+) -> None:
+    pass_through_sync_app.add_api_route("/builtin-admin", _built_in_handler, methods=["GET"])
+
+    with caplog.at_level(logging.WARNING, logger=verbose_proxy_logger.name):
+        await initialize_pass_through_endpoints(
+            [{"id": "admin-entry", "path": path, "target": "http://example.com", "auth": True}]
+        )
+
+    never_serves_warnings: Final = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING and "never serves" in record.getMessage()
+    ]
+    assert bool(never_serves_warnings) is warns
+    assert all(path in message for message in never_serves_warnings)
+
+
 def _configured_handler() -> None:
     return None
 
