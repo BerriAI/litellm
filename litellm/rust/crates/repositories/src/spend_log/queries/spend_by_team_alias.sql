@@ -9,7 +9,7 @@ LEFT JOIN
     "LiteLLM_TeamTable" t ON s.team_id = t.team_id
 WHERE
     s."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-    AND s."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+    AND s."startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
 GROUP BY
     t.team_alias
 ORDER BY

@@ -1,13 +1,70 @@
 import uuid
+from datetime import date, timedelta
 from hashlib import sha256
 from typing import Final
 
 import pytest
 from integration._support.client import Gateway, eventually, object_value, string_value
-from integration._support.database import read_rows
+from integration._support.database import read_rows, write_rows
 from pydantic import JsonValue
 
 COST_PER_REQUEST: Final = 20 * 0.001 + 20 * 0.002
+
+
+def _activity_result(payload: JsonValue, path: str, group: str) -> dict[str, JsonValue]:
+    if path not in ("/model", "/exceptions/deployment"):
+        return object_value(payload)
+    assert isinstance(payload, list)
+    field: Final = "model" if path == "/model" else "api_base"
+    (row,) = (object_value(item) for item in payload if object_value(item)[field] == group)
+    return row
+
+
+@pytest.mark.parametrize("end", [date(2008, 4, 1), date(2008, 3, 9), date(2008, 11, 2)])
+@pytest.mark.parametrize("path", ["", "/model", "/exceptions", "/exceptions/deployment"])
+def test_activity_reports_return_full_utc_days_in_time_order(gateway: Gateway, end: date, path: str) -> None:
+    group: Final = uuid.uuid4().hex
+    start: Final = end - timedelta(days=1)
+    errors: Final = path.startswith("/exceptions")
+    try:
+        write_rows(
+            """WITH events AS (
+                   SELECT name || id AS request_id, name, day + offset_time AS ts, tokens
+                   FROM (SELECT %s::text AS name, %s::date AS day) AS seed CROSS JOIN (VALUES
+                       ('a', interval '-1 day -1 millisecond', 16),
+                       ('b', interval '-1 day', 1),
+                       ('c', interval '1 hour', 2),
+                       ('d', interval '1 day -1 millisecond', 4),
+                       ('e', interval '1 day', 8)
+                   ) AS sample(id, offset_time, tokens)
+               ), calls AS (
+                   INSERT INTO "LiteLLM_SpendLogs"
+                       (request_id, call_type, "startTime", "endTime", model_group, total_tokens)
+                   SELECT request_id, 'completion', ts, ts, name, tokens FROM events
+               )
+               INSERT INTO "LiteLLM_ErrorLogs" (request_id, "startTime", "endTime", model_group, api_base, status_code)
+               SELECT request_id, ts, ts, name, name, '429' FROM events""",
+            (group, end.isoformat()),
+        )
+        params: Final = {"start_date": start.isoformat(), "end_date": end.isoformat()}
+        response: Final = gateway.request(
+            "GET", "/global/activity" + path, params={**params, "model_group": group} if errors else params
+        )
+        assert response.status_code == 200
+        row: Final = _activity_result(response.json(), path, group)
+        days: Final = row["daily_data"]
+        assert isinstance(days, list)
+        count: Final = "num_rate_limit_exceptions" if errors else "api_requests"
+        assert row["sum_" + count] == 3
+        assert [(object_value(item)["date"], object_value(item)[count]) for item in days] == [
+            (start.strftime("%b %d"), 1),
+            (end.strftime("%b %d"), 2),
+        ]
+        if not errors:
+            assert row["sum_total_tokens"] == 7
+    finally:
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
+        write_rows('DELETE FROM "LiteLLM_ErrorLogs" WHERE model_group = %s', (group,))
 
 
 def _logged(key: str, requests: int) -> list[dict[str, JsonValue]]:

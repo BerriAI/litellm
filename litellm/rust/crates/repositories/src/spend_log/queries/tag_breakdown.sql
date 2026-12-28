@@ -7,6 +7,6 @@ SELECT
         FROM "LiteLLM_SpendLogs"
 WHERE ($1::boolean OR "user" = $2::text OR team_id = ANY($3::text[]))
   AND ($4::timestamptz IS NULL OR "startTime" >= ($4 AT TIME ZONE 'UTC'))
-  AND ($5::timestamptz IS NULL OR "startTime" < (($5 + INTERVAL '1 day') AT TIME ZONE 'UTC'))
+  AND ($5::timestamptz IS NULL OR "startTime" < (($5 AT TIME ZONE 'UTC') + INTERVAL '1 day'))
         GROUP BY individual_request_tag
 ) AS result

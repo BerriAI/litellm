@@ -1,0 +1,27 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n        jsonb_array_elements_text(request_tags) AS individual_request_tag,\n        COUNT(*) AS log_count,\n        SUM(spend) AS total_spend\n        FROM \"LiteLLM_SpendLogs\"\nWHERE ($1::boolean OR \"user\" = $2::text OR team_id = ANY($3::text[]))\n  AND ($4::timestamptz IS NULL OR \"startTime\" >= ($4 AT TIME ZONE 'UTC'))\n  AND ($5::timestamptz IS NULL OR \"startTime\" < (($5 AT TIME ZONE 'UTC') + INTERVAL '1 day'))\n        GROUP BY individual_request_tag\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "TextArray",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "df7092adffcdb2430aa5d8ddb0b31efbdc68ad6e0fe3eef8b37c291085b40f07"
+}

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    date_trunc('day', \"startTime\")::date AS date,\n    COUNT(*) AS num_rate_limit_exceptions\nFROM\n    \"LiteLLM_ErrorLogs\"\nWHERE\n    \"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')\n    AND \"startTime\" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')\n    AND model_group = $3\n    AND status_code = '429'\nGROUP BY\n    date_trunc('day', \"startTime\")\nORDER BY\n    date\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "6b6792421f6ec1b724ad6d3ab9f954c6fec7bec9de1b72e3976feff573608b3e"
+}

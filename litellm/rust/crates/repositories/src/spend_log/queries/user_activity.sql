@@ -6,7 +6,7 @@ SELECT
     SUM(total_tokens) AS total_tokens
 FROM "LiteLLM_SpendLogs"
 WHERE "startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-  AND "startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+  AND "startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
 AND "user" = $3
 GROUP BY date_trunc('day', "startTime")
 ) AS result

@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH result AS (\nWITH SpendByModelApiKey AS (\n    SELECT\n        sl.api_key,\n        sl.model,\n        SUM(sl.spend) AS model_cost,\n        SUM(sl.prompt_tokens) AS model_input_tokens,\n        SUM(sl.completion_tokens) AS model_output_tokens\n    FROM\n        \"LiteLLM_SpendLogs\" sl\n    WHERE\n        sl.\"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')\n        AND sl.\"startTime\" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')\n        AND sl.user = $3\n    GROUP BY\n        sl.api_key,\n        sl.model\n)\nSELECT\n    api_key,\n    SUM(model_cost) AS total_cost,\n    SUM(model_input_tokens) AS total_input_tokens,\n    SUM(model_output_tokens) AS total_output_tokens,\n    jsonb_agg(jsonb_build_object(\n        'model', model,\n        'total_cost', model_cost,\n        'total_input_tokens', model_input_tokens,\n        'total_output_tokens', model_output_tokens\n    )) AS model_details\nFROM\n    SpendByModelApiKey\nGROUP BY\n    api_key\nORDER BY\n    total_cost DESC\n)\nSELECT to_jsonb(result) AS \"row!: crate::RawJson\" FROM result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "3e4a9b4e7637719c20ee29c8ea36057bc5616e7c1235c851459ceb588a2bb41d"
+}

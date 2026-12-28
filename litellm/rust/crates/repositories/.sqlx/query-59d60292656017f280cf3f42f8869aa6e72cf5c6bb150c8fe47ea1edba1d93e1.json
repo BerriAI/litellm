@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\nSELECT\n    CASE WHEN sl.\"call_type\" = '' THEN 'Unknown' ELSE sl.\"call_type\" END AS call_type,\n    (COUNT(*)\n        - SUM(CASE WHEN COALESCE(sl.\"cache_hit\", '') = 'True' THEN 1 ELSE 0 END)\n        - SUM(CASE WHEN sl.\"status\" = 'failure' THEN 1 ELSE 0 END))::int AS api_requests,\n    SUM(CASE WHEN COALESCE(sl.\"cache_hit\", '') = 'True' THEN 1 ELSE 0 END)::int AS cache_hits,\n    SUM(CASE WHEN sl.\"status\" = 'failure' THEN 1 ELSE 0 END)::int AS failed_requests,\n    SUM(CASE WHEN COALESCE(sl.\"cache_hit\", '') = 'True' THEN sl.\"completion_tokens\" ELSE 0 END)::int\n        AS cached_completion_tokens,\n    SUM(CASE WHEN COALESCE(sl.\"cache_hit\", '') != 'True' THEN sl.\"completion_tokens\" ELSE 0 END)::int\n        AS generated_completion_tokens\nFROM \"LiteLLM_SpendLogs\" sl\nLEFT JOIN \"LiteLLM_VerificationToken\" vt ON sl.\"api_key\" = vt.\"token\"\nWHERE\n    sl.\"startTime\" >= ($1::timestamptz AT TIME ZONE 'UTC')\n    AND sl.\"startTime\" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')\n    AND ($3::jsonb = '[]'::jsonb\n        OR COALESCE(vt.\"key_alias\", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))\n    AND ($4::jsonb = '[]'::jsonb\n        OR sl.\"model\" IN (SELECT jsonb_array_elements_text($4::jsonb)))\n    AND sl.\"call_type\" NOT IN (SELECT jsonb_array_elements_text($5::jsonb))\n    AND ($6::boolean\n        OR sl.\"user\" = $7\n        OR sl.\"team_id\" IN (SELECT jsonb_array_elements_text($8::jsonb)))\nGROUP BY 1\nORDER BY (COUNT(*)) DESC\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Jsonb",
+        "Jsonb",
+        "Jsonb",
+        "Bool",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "59d60292656017f280cf3f42f8869aa6e72cf5c6bb150c8fe47ea1edba1d93e1"
+}

@@ -10,7 +10,7 @@ LEFT JOIN "LiteLLM_VerificationToken" vt ON sl."api_key" = vt."token"
 WHERE
     sl."status" = 'failure'
     AND sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-    AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+    AND sl."startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
     AND ($3::jsonb = '[]'::jsonb
         OR COALESCE(vt."key_alias", 'Unnamed Key') IN (SELECT jsonb_array_elements_text($3::jsonb)))
     AND ($4::jsonb = '[]'::jsonb

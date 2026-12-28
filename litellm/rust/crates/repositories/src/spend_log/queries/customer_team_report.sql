@@ -16,7 +16,7 @@ WITH SpendByModelApiKey AS (
         sl.team_id = tt.team_id
     WHERE
         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+        AND sl."startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
         AND sl.team_id = $3
         AND sl.end_user = $4
     GROUP BY

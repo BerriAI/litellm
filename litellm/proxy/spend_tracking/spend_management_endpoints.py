@@ -170,13 +170,9 @@ def _iso_text(value: object) -> str:
     raise TypeError("fromisoformat: argument must be str")
 
 
-def _display_date(row: Mapping[str, object]) -> str:
-    return datetime.fromisoformat(_iso_text(row["date"])).strftime("%b %d")
-
-
 def _display_dated_rows(rows: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
-    dated_rows: Final = sorted(((_display_date(row), row) for row in rows), key=lambda dated: dated[0])
-    return [{**row, "date": display_date} for display_date, row in dated_rows]
+    dated: Final = ((datetime.fromisoformat(_iso_text(row["date"])), row) for row in rows)
+    return [{**row, "date": day.strftime("%b %d")} for day, row in sorted(dated, key=lambda item: item[0])]
 
 
 def _column_total(rows: Sequence[Mapping[str, object]], column: str) -> object:
@@ -786,7 +782,7 @@ async def get_global_activity_model(
                     "sum_api_requests": 0,
                     "sum_total_tokens": 0,
                 }
-            model_ui_data[_model]["daily_data"].append({**row, "date": _display_date(row)})
+            model_ui_data[_model]["daily_data"].append(row)
             model_ui_data[_model]["sum_api_requests"] += row.get("api_requests", 0)
             model_ui_data[_model]["sum_total_tokens"] += row.get("total_tokens", 0)
 
@@ -801,12 +797,10 @@ async def get_global_activity_model(
 
         response: Final = []
         for model, data in model_ui_data.items():
-            _sort_daily_data = sorted(data["daily_data"], key=lambda x: x["date"])
-
             response.append(
                 {
                     "model": model,
-                    "daily_data": _sort_daily_data,
+                    "daily_data": _display_dated_rows(data["daily_data"]),
                     "sum_api_requests": data["sum_api_requests"],
                     "sum_total_tokens": data["sum_total_tokens"],
                 }
@@ -914,7 +908,7 @@ async def get_global_activity_exceptions_per_deployment(
                     "daily_data": [],
                     "sum_num_rate_limit_exceptions": 0,
                 }
-            model_ui_data[_model]["daily_data"].append({**row, "date": _display_date(row)})
+            model_ui_data[_model]["daily_data"].append(row)
             model_ui_data[_model]["sum_num_rate_limit_exceptions"] += row.get("num_rate_limit_exceptions", 0)
 
         # sort mode ui data by sum_api_requests -> get top 10 models
@@ -928,12 +922,10 @@ async def get_global_activity_exceptions_per_deployment(
 
         response: Final = []
         for model, data in model_ui_data.items():
-            _sort_daily_data = sorted(data["daily_data"], key=lambda x: x["date"])
-
             response.append(
                 {
                     "api_base": model,
-                    "daily_data": _sort_daily_data,
+                    "daily_data": _display_dated_rows(data["daily_data"]),
                     "sum_num_rate_limit_exceptions": data["sum_num_rate_limit_exceptions"],
                 }
             )

@@ -1648,6 +1648,42 @@ mod tests {
     }
 
     #[rstest]
+    #[case::short_day("2008-03-09")]
+    #[case::long_day("2008-11-02")]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn user_activity_uses_utc_midnights_when_the_session_changes_clocks(
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] date: &str,
+    ) -> Result<(), Box<dyn StdError>> {
+        use sqlx::Executor;
+
+        let mut tx = database_pool?.begin().await?;
+        tx.execute("SET LOCAL TIME ZONE 'America/New_York'").await?;
+        let start =
+            NaiveDateTime::parse_from_str(&format!("{date} 00:00:00"), "%Y-%m-%d %H:%M:%S")?;
+        let owner = uuid::Uuid::new_v4().to_string();
+        for (index, offset) in [0, 86_399, 86_400].into_iter().enumerate() {
+            insert_spend_log(
+                &mut tx,
+                SpendLogOwner::User,
+                &format!("{owner}-{index}"),
+                &owner,
+                "other",
+                1.0,
+                &(start + chrono::Duration::seconds(offset)).to_string(),
+            )
+            .await?;
+        }
+        let rows =
+            super::user_activity(&mut *tx, start.and_utc(), start.and_utc(), Some(&owner)).await?;
+        assert_eq!(rows.len(), 1);
+        let row: serde_json::Value = serde_json::from_str(rows[0].0.get())?;
+        assert_eq!(row["api_requests"], 2);
+        Ok(())
+    }
+
+    #[rstest]
     #[case::key(SpendLogOwner::Key)]
     #[case::team(SpendLogOwner::Team)]
     #[case::user(SpendLogOwner::User)]

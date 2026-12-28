@@ -10,7 +10,7 @@ WITH SpendByModelApiKey AS (
         "LiteLLM_SpendLogs" sl
     WHERE
         sl."startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-        AND sl."startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+        AND sl."startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
         AND sl.user = $3
     GROUP BY
         sl.api_key,

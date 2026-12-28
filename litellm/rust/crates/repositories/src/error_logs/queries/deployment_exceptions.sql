@@ -8,7 +8,7 @@ FROM
     "LiteLLM_ErrorLogs"
 WHERE
     "startTime" >= ($1::timestamptz AT TIME ZONE 'UTC')
-    AND "startTime" <  (($2::timestamptz + INTERVAL '1 day') AT TIME ZONE 'UTC')
+    AND "startTime" < (($2::timestamptz AT TIME ZONE 'UTC') + INTERVAL '1 day')
     AND model_group = $3
     AND status_code = '429'
 GROUP BY
