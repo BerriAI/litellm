@@ -1218,6 +1218,69 @@ async def test_fireworks_responses_batch_sends_the_region_inside_extra_body() ->
     assert harness.router.aresponses.await_args.kwargs["extra_body"] == {"top_k": 5, "inference_geo": "us"}
 
 
+def responses_row(**body_extra: object) -> dict[str, object]:
+    return {
+        "custom_id": "a",
+        "method": "POST",
+        "url": "/v1/responses",
+        "body": {"model": "row-model", "input": "hi", **body_extra},
+    }
+
+
+async def test_fireworks_responses_batch_with_a_region_keeps_the_deployment_s_extra_body() -> None:
+    harness = make_runner(
+        content=jsonl(responses_row(extra_body={"top_p": 0.5, "top_k": 5})),
+        router=FakeRouter(deployment_params={"extra_body": {"top_k": 7, "min_p": 0.1}}),
+    )
+
+    await harness.create(endpoint="/v1/responses", extra={"inference_geo": "us"}, provider="fireworks_ai")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.router.aresponses.await_args.kwargs["extra_body"] == {
+        "min_p": 0.1,
+        "top_k": 5,
+        "top_p": 0.5,
+        "inference_geo": "us",
+    }
+
+
+async def test_fireworks_responses_batch_with_a_region_rejects_deployments_with_different_extra_body() -> None:
+    harness = make_runner(
+        content=jsonl(responses_row()),
+        router=FakeRouter(deployment_params={"extra_body": {"top_k": 7}}, other_deployments=((None, {}),)),
+    )
+
+    with pytest.raises(ProxyException) as raised:
+        await harness.create(endpoint="/v1/responses", extra={"inference_geo": "us"}, provider="fireworks_ai")
+
+    assert raised.value.code == "400"
+    assert f'The deployments of model "{BATCH_MODEL}" set different extra_body' in raised.value.message
+    assert harness.store.calls == []
+    assert harness.router.aresponses.await_count == 0
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "content", "extra"),
+    [
+        ("/v1/chat/completions", jsonl(chat_row("row-1", "hi 1")), {"inference_geo": "us"}),
+        ("/v1/responses", jsonl(responses_row()), {}),
+    ],
+    ids=["chat batch with a region", "responses batch without a region"],
+)
+async def test_fireworks_batch_runs_on_deployments_with_different_extra_body_when_it_sends_none(
+    endpoint: str, content: bytes, extra: Mapping[str, object]
+) -> None:
+    harness = make_runner(
+        content=content,
+        router=FakeRouter(deployment_params={"extra_body": {"top_k": 7}}, other_deployments=((None, {}),)),
+    )
+
+    created = await harness.create(endpoint=endpoint, extra=extra, provider="fireworks_ai")
+    await asyncio.gather(*list(litellm_executed_batches._RUNNING_BATCHES))
+
+    assert harness.store.batch(created.id).status == "completed"
+
+
 async def test_fireworks_batch_without_a_region_keeps_a_line_s_own_inference_geo() -> None:
     harness = make_runner(content=jsonl(chat_row("row-1", "hi 1", inference_geo="us"), chat_row("row-2", "hi 2")))
 

@@ -176,6 +176,7 @@ class _BatchRun:
     deadline: float
     line_params: Mapping[str, object]
     withheld_config: Mapping[str, object]
+    configured_extra_body: Mapping[str, object]
     drains_on_shutdown: bool
     draining: asyncio.Event
     interrupt: asyncio.Event
@@ -472,12 +473,27 @@ def _line_region_conflict(lines: Sequence[BatchInputLine], line_params: Mapping[
     )
 
 
+def _configured_extra_body(model: str, candidates: Sequence[Mapping[str, object]]) -> Mapping[str, object]:
+    extra_bodies: Final = tuple(_extra_body_of(params) for params in candidates)
+    if any(extra_body != extra_bodies[0] for extra_body in extra_bodies[1:]):
+        raise batch_error(
+            400,
+            f"The deployments of model {json.dumps(model)} set different extra_body, and a /v1/responses batch with "
+            "a region sends extra_body on every line in place of each deployment's own. Give every deployment the "
+            "same extra_body, or run the batch on /v1/chat/completions",
+        )
+    return extra_bodies[0] if extra_bodies else _NO_FIELDS
+
+
 def _with_region(
-    endpoint: BatchEndpoint, body: Mapping[str, object], region: Mapping[str, object]
+    endpoint: BatchEndpoint,
+    body: Mapping[str, object],
+    region: Mapping[str, object],
+    configured_extra_body: Mapping[str, object],
 ) -> Mapping[str, object]:
     if endpoint != "/v1/responses" or not region:
         return {**region, **body}
-    return {**body, "extra_body": {**_extra_body_of(body), **region}}
+    return {**body, "extra_body": {**configured_extra_body, **_extra_body_of(body), **region}}
 
 
 def _forget_batch(task: asyncio.Task[None]) -> None:
@@ -626,6 +642,11 @@ class LiteLLMExecutedBatchRunner:
             else MappingProxyType({})
         )
         endpoint: Final = _validate_endpoint(create_request.get("endpoint"))
+        configured_extra_body: Final = (
+            _configured_extra_body(model, _candidate_litellm_params(self.llm_router, model, user_api_key_dict.team_id))
+            if endpoint == "/v1/responses" and line_params
+            else _NO_FIELDS
+        )
         content: Final = await self._download_input(unified_input_file_id, user_api_key_dict)
         parsed: Final = parse_batch_input(content, endpoint, self._body_rejection(model, user_api_key_dict.team_id))
         if isinstance(parsed, InvalidBatchInput):
@@ -674,6 +695,7 @@ class LiteLLMExecutedBatchRunner:
             deadline=now + self.completion_window_seconds,
             line_params=line_params,
             withheld_config=_FIREWORKS_WITHHELD_CONFIG if runs_on_fireworks else _NO_FIELDS,
+            configured_extra_body=configured_extra_body,
             drains_on_shutdown=runs_on_fireworks,
             draining=asyncio.Event(),
             interrupt=asyncio.Event(),
@@ -844,7 +866,9 @@ class LiteLLMExecutedBatchRunner:
         params: Final = MappingProxyType(
             {
                 **run.withheld_config,
-                **_with_region(run.endpoint, _without_proxy_owned_metadata(line.body), run.line_params),
+                **_with_region(
+                    run.endpoint, _without_proxy_owned_metadata(line.body), run.line_params, run.configured_extra_body
+                ),
                 "model": run.model,
                 "metadata": self._row_metadata(run),
                 "disable_fallbacks": True,
