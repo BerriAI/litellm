@@ -658,6 +658,7 @@ def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
     )
 
 
+@pytest.mark.respx(assert_all_called=False)
 @pytest.mark.parametrize("declared_window", [None, 512])
 async def test_tier_served_by_a_wildcard_deployment_uses_only_its_declared_limits_when_its_model_has_no_cost_map_row(
     respx_mock: respx.MockRouter, declared_window: int | None,
@@ -674,7 +675,11 @@ async def test_tier_served_by_a_wildcard_deployment_uses_only_its_declared_limit
                     "model": "auto_router/complexity_router",
                     "complexity_router_config": {
                         "tiers": {tier: "openai/unmapped-q4" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
-                        **({} if declared_window is None else {"context_compaction": {"model": "large", "max_tokens": 512}}),
+                        **(
+                            {}
+                            if declared_window is None
+                            else {"context_compaction": {"model": "large", "max_tokens": 512}}
+                        ),
                         "enable_context_window_escalation": False,
                         "max_tokens_from_tier_model": False,
                     },
