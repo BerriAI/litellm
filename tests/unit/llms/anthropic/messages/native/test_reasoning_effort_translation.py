@@ -560,3 +560,36 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
     )
 
     assert result.get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "max_tokens,budget_tokens,expected_thinking,expected_max_tokens",
+    [
+        # Budget does not fit under max_tokens: max_tokens is raised so the
+        # caller's budget is preserved instead of forwarding a 400.
+        (1500, 8000, {"type": "enabled", "budget_tokens": 8000}, 9024),
+        # Budget below Anthropic's 1024 minimum is raised to the minimum.
+        (4000, 512, {"type": "enabled", "budget_tokens": 1024}, 4000),
+        # Both bounds violated: budget raised to the minimum, max_tokens
+        # raised above it.
+        (1000, 512, {"type": "enabled", "budget_tokens": 1024}, 2048),
+        # Already legal values are forwarded unchanged.
+        (4000, 2000, {"type": "enabled", "budget_tokens": 2000}, 4000),
+    ],
+)
+def test_client_thinking_budget_is_normalized(
+    max_tokens, budget_tokens, expected_thinking, expected_max_tokens
+):
+    result = AnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="claude-opus-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": max_tokens,
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens},
+        },
+        litellm_params={},
+        headers={},
+    )
+
+    assert result.get("thinking") == expected_thinking
+    assert result.get("max_tokens") == expected_max_tokens
