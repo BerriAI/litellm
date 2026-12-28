@@ -1,9 +1,9 @@
-from pydantic import Field
+from pydantic import BaseModel, Field
 
 from .base import GuardrailConfigModel
 
 
-class OpamiProtectConfigModel(GuardrailConfigModel):
+class OpamiProtectConfigModel(GuardrailConfigModel[BaseModel]):
     api_key: str | None = Field(
         default=None,
         description="Opami Protect API key. If not provided, the `OPAMI_API_KEY` environment variable is used.",

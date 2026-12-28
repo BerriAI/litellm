@@ -230,7 +230,7 @@ class AnthropicSSERestorer:
         delta[field] = emitted
         return True
 
-    def _step_for(self, delta_type: str) -> StreamStep:
+    def _step_for(self, delta_type: str | None) -> StreamStep:
         return self._arguments_step if delta_type == "input_json_delta" else self._step
 
     async def _flush(self, index: int) -> bytes:
