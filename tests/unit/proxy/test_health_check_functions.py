@@ -1,7 +1,9 @@
 import asyncio
+import json
 import time
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -28,10 +30,12 @@ from litellm.proxy.health_endpoints._health_endpoints import (
     _aggregate_health_check_results,
     _build_model_param_to_info_mapping,
     _perform_health_check_and_save,
-    save_background_health_checks_to_db,
     _save_health_check_results_if_changed,
     _save_health_check_to_db,
     latest_health_checks_endpoint,
+    save_background_health_checks_to_db,
+)
+from litellm.proxy.health_endpoints._health_endpoints import (
     test_model_connection as probe_model_connection,
 )
 from litellm.proxy.utils import PrismaClient
@@ -1459,3 +1463,42 @@ def test_split_by_model_ids_passes_anything_without_a_listed_model_id_to_the_rou
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+@pytest.mark.asyncio
+async def test_a_background_health_check_reaches_a_chatgpt_login_that_has_an_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("time.time", lambda: 1700000000)
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    auth_file: Final = tmp_path / "auth.json"
+    auth_file.write_text(json.dumps({"access_token": "token-a", "account_id": "acct-a", "expires_at": 4102444800}))
+    response: Final = {
+        "id": "resp_probe",
+        "object": "response",
+        "created_at": 1700000000,
+        "status": "completed",
+        "model": "gpt-6.2-sol",
+        "output": [],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+    with respx.mock as upstream:
+        upstream.post("https://chatgpt.com/backend-api/codex/responses").respond(
+            200,
+            text="data: " + json.dumps({"type": "response.completed", "response": response}) + "\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+        healthy, unhealthy, _ = await perform_health_check(
+            model_list=[
+                {
+                    "model_name": "sub",
+                    "litellm_params": {
+                        "model": "chatgpt/gpt-6.2-sol",
+                        "chatgpt_auth_file": str(auth_file),
+                        "chatgpt_owner_user_id": "alice",
+                    },
+                    "model_info": {"id": "owned", "mode": "responses"},
+                }
+            ]
+        )
+    assert (len(healthy), len(unhealthy)) == (1, 0)

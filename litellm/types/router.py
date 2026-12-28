@@ -732,6 +732,10 @@ class GenericLiteLLMParams(CredentialLiteLLMParams, CustomPricingLiteLLMParams):
         default=None,
         description="Path to a ChatGPT OAuth auth.json for this deployment.",
     )
+    chatgpt_owner_user_id: str | None = Field(
+        default=None,
+        description="LiteLLM user who owns this deployment's stored ChatGPT login. Other users must send their own ChatGPT login.",
+    )
     fireworks_forward_user_id: bool | None = Field(
         default=None,
         description="Send the LiteLLM user id of the calling key as the `user` field on Fireworks AI chat, responses and messages requests.",

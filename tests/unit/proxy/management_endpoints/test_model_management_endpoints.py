@@ -12112,6 +12112,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         [
             ("anthropic_keycloak_token_url", "https://identity.example.com/token"),
             ("chatgpt_auth_file", "/tokens/account-b/auth.json"),
+            ("chatgpt_owner_user_id", "bob"),
         ],
     )
     async def test_patch_model_non_admin_cannot_set_wif_field(self, field: str, value: str) -> None:
@@ -12230,6 +12231,7 @@ class TestNonAdminCannotPersistWifFieldsOnModel:
         [
             ("anthropic_keycloak_token_url", "https://identity.example.com/token"),
             ("chatgpt_auth_file", "/tokens/account-b/auth.json"),
+            ("chatgpt_owner_user_id", "bob"),
         ],
     )
     async def test_patch_model_admin_can_set_wif_field(self, field: str, value: str) -> None:

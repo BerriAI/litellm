@@ -29,7 +29,7 @@ use crate::error::body::{Rejection, ServerOwnedKind};
 
 const USER_CONFIG: &str = "user_config";
 const LITELLM_PARAMS: &str = "litellm_params";
-const CHATGPT_AUTH_FILE: &str = "chatgpt_auth_file";
+const CHATGPT_LOGIN_PARAMS: [&str; 2] = ["chatgpt_auth_file", "chatgpt_owner_user_id"];
 const EXTRA_BODY: &str = "extra_body";
 
 /// One request body and what its route says about it.
@@ -452,7 +452,7 @@ impl Check<'_> {
 
     fn reject_request_credential_params(&self, litellm_params: &Params) -> Checked {
         if self.request.surface.manages_deployments {
-            self.reject_server_owned_wif_fields(litellm_params, |key| key == CHATGPT_AUTH_FILE)?;
+            self.reject_server_owned_wif_fields(litellm_params, |key| CHATGPT_LOGIN_PARAMS.contains(&key))?;
         } else {
             self.reject_server_owned_wif_params(litellm_params, |_| false)?;
             self.reject_federated_credential_reference(litellm_params)?;
@@ -777,6 +777,7 @@ mod tests {
                 "token_exchange_endpoint",
                 "github_copilot_app_id",
                 "chatgpt_auth_file",
+                "chatgpt_owner_user_id",
             ]),
             token_exchange_params: owned(&["token_exchange_endpoint"]),
             github_copilot_params: owned(&["github_copilot_app_id"]),
@@ -1239,6 +1240,7 @@ mod tests {
         Err(Rejection::ServerOwned { param: "anthropic_issuer_url".to_owned(), kind: ServerOwnedKind::Federation })
     )]
     #[case::deployment_chatgpt_auth_file(on("/model/new", json!({"litellm_params": {"chatgpt_auth_file": "auth.json"}})), Ok(()))]
+    #[case::deployment_chatgpt_owner(on("/model/new", json!({"litellm_params": {"chatgpt_owner_user_id": "alice"}})), Ok(()))]
     #[case::deployment_other_federation(
         on("/model/new", json!({"litellm_params": {"anthropic_issuer_url": "https://idp.example"}})),
         Err(Rejection::ServerOwned { param: "anthropic_issuer_url".to_owned(), kind: ServerOwnedKind::Federation })

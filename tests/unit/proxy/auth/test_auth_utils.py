@@ -4412,9 +4412,19 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
 
 @pytest.mark.parametrize("allow_client_side_credentials", [False, True])
 @pytest.mark.parametrize("nested", [False, True])
-def test_request_cannot_select_chatgpt_auth_file(allow_client_side_credentials: bool, nested: bool) -> None:
-    selector: Final = {"chatgpt_auth_file": "/tokens/account-b/auth.json"}
-    with pytest.raises(ValueError, match="chatgpt_auth_file"):
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("chatgpt_auth_file", "/tokens/account-b/auth.json"),
+        ("chatgpt_owner_user_id", "bob"),
+        ("chatgpt_owner_user_id", None),
+    ],
+)
+def test_request_cannot_select_a_chatgpt_login_or_its_owner(
+    allow_client_side_credentials: bool, nested: bool, field: str, value: str | None
+) -> None:
+    selector: Final = {field: value}
+    with pytest.raises(ValueError, match=field):
         is_request_body_safe(
             request_body={"model": "chatgpt-account-a", **({"extra_body": selector} if nested else selector)},
             general_settings={"allow_client_side_credentials": allow_client_side_credentials},
@@ -7281,7 +7291,11 @@ def test_chatgpt_model_configuration_reaches_role_authorization(
     allow_client_side_credentials: bool, route: str
 ) -> None:
     body: Final = {
-        "litellm_params": {"model": "chatgpt/gpt-6-luna", "chatgpt_auth_file": "/tokens/account-a/auth.json"}
+        "litellm_params": {
+            "model": "chatgpt/gpt-6-luna",
+            "chatgpt_auth_file": "/tokens/account-a/auth.json",
+            "chatgpt_owner_user_id": "alice",
+        }
     }
     assert is_request_body_safe(
         request_body=body,

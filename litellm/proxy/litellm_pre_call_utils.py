@@ -3993,7 +3993,9 @@ async def add_litellm_data_to_request(
     if stampable_hash is not None:
         data["user"] = stampable_hash  # rebind-ok: data is an out-param
 
-    data["secret_fields"] = SecretFields(raw_headers=_raw_headers)
+    data["secret_fields"] = SecretFields(
+        raw_headers=_raw_headers, authenticated_user_id=user_api_key_dict.authenticated_user_id
+    )
 
     ## Dynamic api version (Azure OpenAI endpoints) ##
     try:
