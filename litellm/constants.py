@@ -819,6 +819,7 @@ VLLM_PROMPT_DERIVED_FIELDS: Final = (*VLLM_STREAM_PROMPT_FIELDS, "prompt_logprob
 VLLM_PROMPT_FIELD_REQUEST_PARAMS: Final = ("prompt_logprobs", "return_prompt_text", "return_token_ids")
 CACHE_HIT_MAY_KEEP_PROMPT_FIELDS: Final = "cache_hit_may_keep_prompt_fields"
 CACHE_ENTRY_PROMPT_FOLLOWS_KEY: Final = "litellm_prompt_follows_cache_key"
+CACHE_ENTRY_STREAM_LOGPROBS_KEY: Final = "litellm_stream_logprobs"
 ### SPEND TRACKING ###
 DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND: Final = get_env_float(
     "DEFAULT_REPLICATE_GPU_PRICE_PER_SECOND", 0.001400
