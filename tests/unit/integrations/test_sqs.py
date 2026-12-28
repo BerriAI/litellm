@@ -438,6 +438,34 @@ async def test_flush_gives_up_on_a_send_sqs_never_answers_and_keeps_its_event(
 
 
 @pytest.mark.asyncio
+async def test_health_check_reports_unhealthy_when_sqs_never_answers(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr("litellm.integrations.sqs.SQS_SEND_TIMEOUT_SECONDS", 0.01)
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+    never_answered: Final = asyncio.Event()
+
+    async def hang(_request: httpx.Request) -> httpx.Response:
+        await never_answered.wait()
+        return httpx.Response(200)
+
+    respx_mock.post(queue_url).mock(side_effect=hang)
+
+    async with asyncio.timeout(5):
+        status: Final = await logger.async_health_check()
+
+    assert status["status"] == "unhealthy"
+
+
+@pytest.mark.asyncio
 async def test_strip_base64_returns_text_only_messages_unchanged() -> None:
     logger: Final = SQSLogger(sqs_strip_base64_files=True)
     payload: Final = {
