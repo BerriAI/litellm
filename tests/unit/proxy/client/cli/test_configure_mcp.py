@@ -1540,6 +1540,7 @@ def test_a_codex_entry_whose_tables_are_split_around_another_server_is_refused_a
         pytest.param(("docs", _OTHER_SERVER, _DOCS_TOOL_APPROVAL), id="sub-table after the next server"),
         pytest.param(("docs", _OTHER_TABLE, _OTHER_SERVER), id="servers around another table"),
         pytest.param((_OTHER_SERVER, _OTHER_TABLE, "docs", _DOCS_TOOL_APPROVAL), id="entry last"),
+        pytest.param(("docs", "[[mcp_servers.docs.rules]]\nallow = true\n", _OTHER_TABLE), id="array of tables"),
     ],
 )
 def test_a_refresh_keeps_every_other_codex_table_and_a_rerun_writes_the_same_bytes(
@@ -1857,6 +1858,15 @@ def test_a_run_that_refreshes_one_codex_entry_and_adds_another_writes_what_a_rer
 
     assert sorted(tools.codex_servers()) == ["docs", "jira"]
     assert tools.codex.read_bytes() == first
+
+
+def test_a_codex_file_the_user_keeps_without_a_final_newline_gets_none(tools: _Tools) -> None:
+    tools.codex.parent.mkdir()
+    tools.codex.write_text(f'[mcp_servers.docs]\nurl = "{_DOCS_URL}"\n\n' + _OTHER_TABLE.rstrip("\n"))
+
+    _refresh_docs_with_a_key()
+
+    assert tools.codex.read_text().endswith(_OTHER_TABLE.rstrip("\n"))
 
 
 def test_a_codex_layout_the_toml_writer_cannot_place_a_table_in_is_refused_with_the_file_left_alone(

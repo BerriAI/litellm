@@ -14,7 +14,7 @@ import tomlkit
 from pydantic import ConfigDict, ValidationError
 from tomlkit.container import OutOfOrderTableProxy
 from tomlkit.exceptions import TOMLKitError
-from tomlkit.items import Comment, InlineTable, Table, Whitespace
+from tomlkit.items import AoT, Comment, InlineTable, Table, Whitespace
 from tomlkit.toml_document import TOMLDocument
 
 from litellm.litellm_core_utils.private_json import (
@@ -225,6 +225,8 @@ def read_codex_section(settings_path: Path, section: str) -> tuple[TOMLDocument,
 
 
 def _without_layout(value: object) -> object:
+    if isinstance(value, AoT):
+        return tuple(_replanted(_mapping(table)) for table in value.body)
     table: Final = _table(value)
     if table is None or isinstance(table, InlineTable):
         return value

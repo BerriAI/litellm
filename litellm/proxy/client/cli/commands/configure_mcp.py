@@ -184,8 +184,8 @@ def fetch_mcp_server_names(
 
 
 def _gateway_page_answers(url: str, post: Callable[..., requests.Response]) -> bool:
-    """The gateway's docs and dashboard pages are static files, which refuse the POST every MCP call makes. The probe carries
-    no key."""
+    """The gateway's docs and dashboard pages are static files, which refuse the POST every MCP call makes. The
+    probe carries no key."""
     try:
         return post(url, timeout=10).status_code == HTTPStatus.METHOD_NOT_ALLOWED
     except requests.RequestException:
