@@ -116,7 +116,9 @@ async def test_session_repin_requires_opt_in_unavailable_original_and_success(
         expected: Final = "replacement" if enabled and unavailable != "temporary-filter" else "original"
         assert await _pins(router).get(_repin_key()) == {"model_id": expected}
         assert await _pins(router).get(_repin_key("caller-2")) == {"model_id": "original"}
-        assert await _pins(router).get(user_key) == {"model_id": "original"}
+        assert await _pins(router).get(user_key) == {
+            "model_id": "replacement" if unavailable == "removed" else "original"
+        }
         router.cooldown_cache.cooldown_store.evict_local("original")
         await _record_replacement_success(router, "other")
         assert await _pins(router).get(_repin_key()) == {"model_id": expected}

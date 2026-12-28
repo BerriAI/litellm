@@ -192,6 +192,7 @@ from litellm.llms.bedrock.common_utils import (
     deployment_model_info,
     for_bedrock_json_tool_retry,
     is_bedrock_service_tier_rejection,
+    requests_native_output,
     without_bedrock_route_prefix,
 )
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, http2_enabled
@@ -2252,7 +2253,7 @@ def _complete_azure_ai(
     from litellm.llms.azure_ai.common_utils import AzureFoundryModelInfo
 
     azure_ai_route: Final = AzureFoundryModelInfo.get_azure_ai_route(model)
-    if azure_ai_route == "agents" or not has_explicit_azure_entra_credentials(litellm_params):
+    if not has_explicit_azure_entra_credentials(litellm_params):
         api_key = AzureFoundryModelInfo.get_api_key(api_key)
 
     # Check if this is an agents route - model format: azure_ai/agents/<agent_id>
@@ -3746,12 +3747,37 @@ def _buffered_stream_fallback(
 
 def _native_output_attempt_timeout(
     ctx: CompletionDispatchContext, fallback: NativeOutputFallback | None
-) -> float | str | httpx.Timeout | None:
+) -> float | httpx.Timeout | None:
     if fallback is None:
         return ctx.timeout
     retry_timeout: Final = ctx.timeout_for_optional_params(fallback.optional_params)
     ctx.logging.record_applied_timeout(retry_timeout)
     return retry_timeout
+
+
+def _complete_bedrock_mantle(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
+    requested_params: Final = _OPTIONAL_PARAMS_ADAPTER.validate_python(ctx.optional_params)
+
+    def mantle_attempt(fallback: NativeOutputFallback | None) -> NativeOutputAttemptResult:
+        if fallback is None:
+            return _complete_with_provider_config(ctx)
+        return _complete_with_provider_config(
+            replace(
+                ctx,
+                optional_params=dict(fallback.optional_params),
+                litellm_params=dict(fallback.litellm_params),
+                timeout=_native_output_attempt_timeout(ctx, fallback),
+            )
+        )
+
+    return call_with_native_output_fallback(
+        mantle_attempt,
+        partial(_native_output_fallback, ctx, requested_params, dict(ctx.litellm_params))
+        if requests_native_output(requested_params)
+        else None,
+        ctx.model,
+        logging_obj=ctx.logging,
+    )
 
 
 def _complete_bedrock_with_signed_thinking_retry(ctx: CompletionDispatchContext) -> _CompletionDispatchResult:
@@ -4552,7 +4578,7 @@ def _responses_bridge_optional_params(
     deployment_model_info: Mapping[str, object] | None,
     drop_params: bool,
 ) -> dict[str, object]:  # mutable-ok: completion's optional_params, which the Responses bridge takes
-    mapped_params = (  # rebind-ok: Converse-named fields go back to the chat names the Responses bridge reads
+    bridge_params: Final = (
         _bridge_params_with_chat_names_for_converse_fields(
             mapped_params,
             chat_params,
@@ -4561,7 +4587,7 @@ def _responses_bridge_optional_params(
         if custom_llm_provider == "bedrock"
         else mapped_params
     )
-    mapped_choice: Final = as_str_mapping(mapped_params.get("tool_choice")) or {}
+    mapped_choice: Final = as_str_mapping(bridge_params.get("tool_choice")) or {}
     mapped_tool: Final = as_str_mapping(mapped_choice.get("tool")) or {}
     chat_choice: Final = as_str_mapping(tool_choice) or {}
     chat_name: Final = (as_str_mapping(chat_choice.get("function")) or {}).get("name")
@@ -4575,9 +4601,9 @@ def _responses_bridge_optional_params(
     )
     optional_params: Final = _bridge_params_without_unretrievable_background_run(
         _bridge_params_without_dropped_reasoning_fields(
-            {**mapped_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
+            {**bridge_params, "tool_choice": {"type": "function", "function": {"name": chat_name}}}
             if keeps_named_bedrock_choice
-            else mapped_params,
+            else bridge_params,
             routing_kwargs,
         ),
         streams_upstream=streams_upstream,
@@ -4716,8 +4742,9 @@ _COMPLETION_ROUTE_STAGES: Final[tuple[_CompletionRouteStage, ...]] = (
             "scaledown": _complete_with_provider_config,
             "xai": _complete_with_provider_config,
             "groq": _complete_with_provider_config,
+            "opencode": _complete_with_provider_config,
             "opencode_go": _complete_with_provider_config,
-            "bedrock_mantle": _complete_with_provider_config,
+            "bedrock_mantle": _complete_bedrock_mantle,
             "a2a": _complete_with_provider_config,
             "gigachat": _complete_with_provider_config,
             "sap": _complete_sap,
@@ -5281,6 +5308,10 @@ def completion(
             deployment_model_info=routing_kwargs.get("model_info"),
             model_group=reasoning_model_group,
             drop_params=drop_unsupported_reasoning,
+            call_sets_provider_reasoning=any(
+                bool(params.get("reasoning"))
+                for params in (chat_params, as_str_mapping(chat_params.get("extra_body")) or {})
+            ),
         )
         resolved_reasoning_effort: Final = chat_reasoning.effort.value
         resolved_output_config: Final = chat_reasoning.output_config
@@ -5702,6 +5733,7 @@ def completion(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": proxy_server_request,
                         }
                     ),
                     default_header=default_affinity_header,
@@ -6388,8 +6420,8 @@ def embedding(
                 headers=headers or extra_headers,
                 litellm_params=litellm_params_dict,
             )
-        elif custom_llm_provider == "github_copilot":
-            api_key = api_key or litellm.api_key
+        elif custom_llm_provider in ("github_copilot", "opencode", "opencode_go"):
+            api_key = (api_key or litellm.api_key) if custom_llm_provider == "github_copilot" else api_key
             response = base_llm_http_handler.embedding(
                 model=model,
                 input=input,
@@ -6403,6 +6435,7 @@ def embedding(
                 client=client,
                 aembedding=aembedding,
                 litellm_params=litellm_params_dict,
+                headers=None if custom_llm_provider == "github_copilot" else headers or {},
             )
         elif (
             custom_llm_provider == "openai"
@@ -6929,14 +6962,14 @@ def embedding(
                 aembedding=aembedding,
             )
         elif custom_llm_provider == "nebius":
-            api_key = api_key or litellm.api_key or get_secret_str("NEBIUS_API_KEY")
+            api_key = api_key or litellm.api_key or litellm.NebiusConfig.get_api_key()
             if (
                 no_nebius_key_error := missing_openai_compatible_provider_key_error(
                     custom_llm_provider, model, api_key, isinstance(client, openai.OpenAI | openai.AsyncOpenAI)
                 )
             ) is not None:
                 raise no_nebius_key_error
-            api_base = api_base or litellm.api_base or get_secret_str("NEBIUS_API_BASE") or "api.studio.nebius.ai/v1"
+            api_base = api_base or litellm.api_base or litellm.NebiusConfig.get_api_base()
 
             response = openai_chat_completions.embedding(
                 model=model,
@@ -8122,8 +8155,10 @@ def transcription(
         base_model=pricing_model,
     )
 
-    uses_openai_transport: Final = custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS and not (
-        provider_config is not None and provider_config.has_native_transcription_endpoint
+    has_native_endpoint: Final = provider_config is not None and provider_config.has_native_transcription_endpoint
+    uses_openai_transport: Final = (
+        custom_llm_provider in OPENAI_AUDIO_TRANSCRIPTION_PROVIDERS - {"opencode", "opencode_go"}
+        and not has_native_endpoint
     )
 
     if custom_llm_provider in AZURE_OPENAI_AUDIO_PROVIDERS and provider_config is None:
@@ -8428,8 +8463,9 @@ def speech(
         if isinstance(timeout_or_default, openai.Timeout)
         else timeout_or_default
     )
-    if max_retries is None:
-        max_retries = litellm.num_retries or openai.DEFAULT_MAX_RETRIES
+    resolved_max_retries: Final = (
+        (litellm.num_retries or openai.DEFAULT_MAX_RETRIES) if max_retries is None else max_retries
+    )
     litellm_params_dict: Final = get_litellm_params(
         metadata=metadata,
         api_key=api_key or dynamic_api_key,
@@ -8469,7 +8505,13 @@ def speech(
         custom_llm_provider=custom_llm_provider,
     )
     response: HttpxBinaryResponseContent | Coroutine[object, object, HttpxBinaryResponseContent] | None = None
-    if custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
+    if custom_llm_provider == "opencode_go":
+        raise litellm.UnsupportedEndpointError(
+            message=f"{custom_llm_provider}/{model} does not support audio speech.",
+            model=model,
+            llm_provider=custom_llm_provider,
+        )
+    elif custom_llm_provider in ("edenai", "dashscope", "replicate") and text_to_speech_provider_config is not None:
         litellm_params_dict["api_base"] = caller_api_base if custom_llm_provider == "dashscope" else api_base
         response = base_llm_http_handler.text_to_speech_handler(
             model=model,
@@ -8487,7 +8529,7 @@ def speech(
         )
     elif custom_llm_provider == "openai" or (
         custom_llm_provider in litellm.openai_compatible_providers
-        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS
+        and custom_llm_provider not in AZURE_OPENAI_AUDIO_PROVIDERS | {"opencode", "opencode_go"}
     ):
         if voice is None or not (isinstance(voice, str)):
             raise litellm.BadRequestError(
@@ -8567,7 +8609,7 @@ def speech(
             api_base=api_base,
             organization=organization,
             project=project,
-            max_retries=max_retries,
+            max_retries=resolved_max_retries,
             timeout=http_timeout,
             logging_obj=logging_obj,
             client=client,  # pass AsyncOpenAI, OpenAI client
@@ -8664,7 +8706,7 @@ def speech(
                 azure_ad_token=azure_ad_token,
                 azure_ad_token_provider=kwargs.get("azure_ad_token_provider", None),
                 organization=organization,
-                max_retries=max_retries,
+                max_retries=max_retries if type(max_retries) is int else None,
                 timeout=http_timeout,
                 logging_obj=logging_obj,
                 client=client,  # pass AsyncOpenAI, OpenAI client
@@ -8719,7 +8761,10 @@ def speech(
             _is_async=aspeech or False,
             stream=stream_audio,
         )
-    elif custom_llm_provider in ("gnani", "gradium", "openrouter") and text_to_speech_provider_config is not None:
+    elif (
+        custom_llm_provider in ("gnani", "gradium", "openrouter", "opencode")
+        and text_to_speech_provider_config is not None
+    ):
         if api_base is not None:
             litellm_params_dict["api_base"] = api_base
         if api_key is not None:

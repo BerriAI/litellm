@@ -411,7 +411,7 @@ fn by_proxy_type(proxy_type: &str) -> Option<NormalizedError> {
 }
 
 static RELAYED_EXCEPTION_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:litellm\.\w+: )+\w+Exception - )+\{")
+    Regex::new(r"^(?:(?:litellm\.(?-u:\w)+: )+(?-u:\w)+Exception - )+\{")
         .expect("the relayed exception prefix compiles")
 });
 
@@ -821,6 +821,18 @@ mod tests {
     )]
     #[case::quoted_inside_a_provider_message(
         "litellm.NotFoundError: OpenAIException - The model `",
+        false
+    )]
+    #[case::relayed_under_a_class_name_with_an_accented_letter(
+        "litellm.NotFoundError: \u{d3}penAIException - ",
+        false
+    )]
+    #[case::relayed_under_a_class_name_with_a_combining_mark(
+        "litellm.NotFoundError: Opena\u{301}IException - ",
+        false
+    )]
+    #[case::relayed_under_a_class_name_with_a_zero_width_joiner(
+        "litellm.NotFoundError: Open\u{200d}AIException - ",
         false
     )]
     fn a_model_denial_is_read_through_every_exception_prefix_a_proxy_adds(

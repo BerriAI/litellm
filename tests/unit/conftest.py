@@ -190,6 +190,7 @@ from litellm.router_rust.surface.replay import (  # noqa: E402  # same import-ti
     _live_registries as live_router_registries,  # pyright: ignore[reportPrivateUsage]  # the routers the model-cost replay reaches
 )
 from litellm.router_utils.global_callback_holders import (  # noqa: E402  # same import-time dependency
+    live_check_owners,
     routers_holding_global_callbacks,
 )
 
@@ -498,6 +499,7 @@ def isolate_exception_hooks() -> Iterator[None]:
 def isolate_litellm_globals() -> Iterator[None]:
     original_callbacks: Final = {name: list(getattr(litellm, name) or []) for name in CALLBACK_LISTS}
     original_callback_holders: Final = frozenset(routers_holding_global_callbacks)
+    original_check_owners: Final = frozenset(live_check_owners)
     original_reset: Final = {name: getattr(litellm, name) for name in RESET_TO_NONE_GLOBALS}
     original_restored: Final = {name: getattr(litellm, name) for name in RESTORED_GLOBALS if hasattr(litellm, name)}
     original_clients: Final = {
@@ -513,6 +515,7 @@ def isolate_litellm_globals() -> Iterator[None]:
     for name in CALLBACK_LISTS:
         setattr(litellm, name, [])
     routers_holding_global_callbacks.clear()
+    live_check_owners.clear()
     for name in RESET_TO_NONE_GLOBALS:
         setattr(litellm, name, None)
     for name in MODULE_LEVEL_CLIENTS:
@@ -533,6 +536,8 @@ def isolate_litellm_globals() -> Iterator[None]:
         setattr(litellm, name, value)
     routers_holding_global_callbacks.clear()
     routers_holding_global_callbacks.update(original_callback_holders)
+    live_check_owners.clear()
+    live_check_owners.update(original_check_owners)
     for logger, (level, disabled, propagate, handlers, filters) in original_loggers.items():
         logger.setLevel(level)
         logger.disabled = disabled
@@ -650,13 +655,21 @@ def set_native_structured_output(
     local_model_cost_map: None, monkeypatch: pytest.MonkeyPatch
 ) -> Callable[[str, NativeStructuredOutputKey], None]:
     def set_flags(model_cost_key: str, native_key: NativeStructuredOutputKey) -> None:
-        flags: Final = {
-            "supports_native_structured_output": native_key == "legacy",
-            "supports_bedrock_native_structured_output": native_key in ("bedrock", "default"),
-            "supports_bedrock_native_structured_output_by_default": native_key == "default",
-        }
-        for flat_key, supported in flags.items():
-            write_cost_map_field(monkeypatch, model_cost_key, flat_key, supported)
+        write_cost_map_field(monkeypatch, model_cost_key, "supports_native_structured_output", native_key == "legacy")
+        if native_key != "legacy":
+            write_cost_map_field(
+                monkeypatch,
+                model_cost_key,
+                "supports_bedrock_native_structured_output_by_default",
+                native_key in ("bedrock", "default"),
+            )
+            return
+        for flat_key in (
+            "supports_bedrock_native_structured_output_by_default",
+            "bedrock_supports_native_structured_output_by_default_v2",
+        ):
+            if flat_key in litellm.model_cost[model_cost_key]:
+                remove_cost_map_field(monkeypatch, model_cost_key, flat_key)
 
     return set_flags
 

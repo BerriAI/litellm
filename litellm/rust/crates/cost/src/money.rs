@@ -28,6 +28,9 @@ impl UnitPrice {
     pub fn halved(self) -> Self {
         Self(self.0 * 0.5)
     }
+    pub fn doubled(self) -> Self {
+        Self(self.0 * 2.0)
+    }
 }
 
 impl Usd {

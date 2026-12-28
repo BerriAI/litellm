@@ -80,6 +80,7 @@ from litellm.litellm_core_utils.thread_pool_executor import executor
 from litellm.llms.base_llm.base_model_iterator import UpstreamAbortError, upstream_abort_error
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.custom_httpx.first_output_deadline import first_output_miss_or
+from litellm.llms.custom_httpx.stream_close import close_if_supported
 from litellm.llms.github_copilot.usage import chat_usage_with_copilot_cache
 from litellm.llms.ollama.common_utils import OllamaResponseIdNormalizer
 from litellm.types.llms.base import LiteLLMBaseModel
@@ -170,7 +171,7 @@ _GCHUNK_VALUE_FIELDS: Final[tuple[str, ...]] = (
 _ABSENT_FIELD: Final = object()
 _CompleteStreamingResponse = ModelResponse | TextCompletionResponse | ModelResponseStream | None
 _USAGE_COST_HEADER_PROVIDERS: Final[frozenset[str]] = frozenset(
-    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE_GO.value}
+    {LlmProviders.OPENROUTER.value, LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value}
 )
 
 
@@ -228,6 +229,22 @@ def _stamp_streamed_metrics(response: ModelResponseStream, complete_streaming_re
 def _apply_provider_fields(response: ModelResponseStream, fields: Mapping[str, object]) -> None:
     for key, value in fields.items():
         setattr(response, key, value)
+
+
+def _provider_attributes(original_chunk: BaseModel) -> Mapping[str, object]:
+    return MappingProxyType(
+        {
+            key: value
+            for key, value in upstream_non_openai_attributes(ModelResponseStream, original_chunk)
+            if value is not None and not key.startswith("_") and not hasattr(ModelResponseStream, key)
+        }
+    )
+
+
+def _apply_provider_fields_litellm_left_unset(response: ModelResponseStream, fields: Mapping[str, object]) -> None:
+    _apply_provider_fields(
+        response, {key: value for key, value in fields.items() if getattr(response, key, None) is None}
+    )
 
 
 def _entry_len(entries: Mapping[str, object], key: str) -> int:
@@ -770,6 +787,7 @@ class CustomStreamWrapper:
         self._choice_indexes_given_role: frozenset[int] = frozenset()
         self.sent_last_chunk = False
         self._attributes_before_first_choice: tuple[tuple[str, object], ...] = ()
+        self._usage_chunk_attributes: Mapping[str, object] = MappingProxyType({})
         self._openai_handler_receives_chunk_objects = False
         self._failure_logging: asyncio.Task[None] | None = None
         self._closed = False
@@ -2425,8 +2443,17 @@ class CustomStreamWrapper:
                         model_response.choices[0].delta = plain_delta if plain_delta is not None else Delta()
                         plain_delta_created = plain_delta is not None  # rebind-ok: the first chunk builds its delta
                 else:
-                    if not self.sent_first_chunk and isinstance(original_chunk, BaseModel):
-                        self._hold_attributes_before_first_choice(original_chunk)
+                    if isinstance(original_chunk, BaseModel):
+                        if not self.sent_first_chunk:
+                            self._hold_attributes_before_first_choice(original_chunk)
+                        elif (
+                            self.send_stream_usage is True
+                            and isinstance(original_chunk, ChatCompletionChunk)
+                            and original_chunk.usage is not None
+                        ):
+                            self._usage_chunk_attributes = MappingProxyType(
+                                {**self._usage_chunk_attributes, **_provider_attributes(original_chunk)}
+                            )
                     if (upstream_metrics := stored_attribute(original_chunk, STREAM_USAGE_METRICS_FIELD)) is not None:
                         set_extra_attribute(model_response, STREAM_USAGE_METRICS_FIELD, upstream_metrics)
                     if self.send_stream_usage is True:
@@ -3046,7 +3073,14 @@ class CustomStreamWrapper:
         cache_hit = False
         if self.custom_llm_provider is not None and self.custom_llm_provider == "cached_response":
             cache_hit = True
-        self._check_max_streaming_duration()
+        try:
+            self._check_max_streaming_duration()
+        except litellm.Timeout:
+            try:
+                close_if_supported(cast(object, self.completion_stream))  # cast-ok: completion_stream is untyped
+            except Exception as e:  # noqa: BLE001  # best-effort cleanup; the Timeout is what the caller must see
+                verbose_logger.debug("CustomStreamWrapper: error closing completion_stream after max duration: %s", e)
+            raise
         try:
             if self.completion_stream is None:
                 self.fetch_sync_stream()
@@ -3070,7 +3104,7 @@ class CustomStreamWrapper:
                     if response is None:
                         continue
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(response):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
                     ## LOGGING
                     if not litellm.disable_streaming_logging:
@@ -3193,6 +3227,7 @@ class CustomStreamWrapper:
 
                 if self.sent_stream_usage is False and self.send_stream_usage is True:
                     self.sent_stream_usage = True
+                    _apply_provider_fields_litellm_left_unset(response, self._usage_chunk_attributes)
                     return response
                 self.close()
                 raise  # Re-raise StopIteration
@@ -3286,7 +3321,7 @@ class CustomStreamWrapper:
                         continue
 
                     if not self._first_token_time_recorded and not self._is_empty_reasoning_keepalive(processed_chunk):
-                        self.logging_obj.update_completion_start_time(completion_start_time=datetime.datetime.now())
+                        self.logging_obj.record_first_streamed_token(datetime.datetime.now())
                         self._first_token_time_recorded = True
 
                     if processed_chunk.choices:
@@ -3418,6 +3453,7 @@ class CustomStreamWrapper:
 
             if self.sent_stream_usage is False and self.send_stream_usage is True:
                 self.sent_stream_usage = True
+                _apply_provider_fields_litellm_left_unset(response, self._usage_chunk_attributes)
                 return response
 
             _deferred_cb: Final = getattr(
@@ -3855,10 +3891,13 @@ def _coerce_token_details(usage: object, field: str, details_type: type[_TokenDe
     return details_type(**(raw if isinstance(raw, dict) else raw.model_dump()))
 
 
+def _reports_usage(chunk: ModelResponse | ModelResponseStream) -> bool:
+    return "usage" in chunk and chunk["usage"] is not None and not isinstance(chunk["usage"], UnreportedUsage)
+
+
 def _reported_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage | None:
-    if not any("usage" in chunk and chunk["usage"] is not None for chunk in chunks):
-        return None
-    return calculate_total_usage(chunks=chunks)
+    reporting_chunks: Final = tuple(filter(_reports_usage, chunks))
+    return calculate_total_usage(chunks=reporting_chunks) if reporting_chunks else None
 
 
 def calculate_total_usage(chunks: Sequence[ModelResponse | ModelResponseStream]) -> Usage:

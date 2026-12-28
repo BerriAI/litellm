@@ -684,8 +684,9 @@ class OpenCode2HarnessConfig(OpenCodeHarnessConfig):
     def get_permission_rules(self, ctx: SessionContext, private_dir: str) -> Mapping[str, object]:
         mode_rules: Final = permission_rules(ctx.permissions, ())
         config: Final = self.get_options(ctx).config
-        # With no provider configured, opencode 2 asks the user to pick one, and `opencode run` fails the turn.
-        unusable: Final = () if config.get("websearch") else ("websearch",)
+        # `opencode run` cancels every question and tells the model to carry on without an answer. With no web search
+        # provider configured, opencode 2 asks the user to pick one, and the turn fails.
+        unusable: Final = ("question",) if config.get("websearch") else ("question", "websearch")
         denied: Final = dict.fromkeys((*native_tool_names(ctx.disable_tools, NORMALIZED_TO_NATIVE), *unusable), "deny")
         if ctx.permissions == "full":
             return {**mode_rules, **denied}
