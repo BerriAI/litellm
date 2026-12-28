@@ -28,6 +28,7 @@ pub fn database_connect_options() -> Result<ConnectOptions, Box<dyn StdError>> {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 100,
         pool: PoolLimits {
@@ -52,6 +53,7 @@ pub fn local_connect_options(port: u16) -> ConnectOptions {
         ssl_root_cert: None,
         ssl_client: None,
         application_name: None,
+        schema: None,
         options: Vec::new(),
         statement_cache_capacity: 0,
         pool: PoolLimits {

@@ -205,3 +205,51 @@ def test_azure_embedding_max_retries_zero_sends_one_request(respx_mock: respx.Mo
         )
 
     assert route.call_count == 1
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize(
+    ("entra_kwargs", "expected_token"),
+    [
+        ({"azure_ad_token": "deployment-entra-token"}, "deployment-entra-token"),
+        ({"azure_ad_token_provider": lambda: "provider-entra-token"}, "provider-entra-token"),
+    ],
+    ids=["static-token", "token-provider"],
+)
+def test_azure_embedding_prefers_deployment_entra_over_ambient_azure_api_key(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    entra_kwargs: dict[str, object],
+    expected_token: str,
+) -> None:
+    monkeypatch.setenv("AZURE_API_KEY", "ambient-azure-key")
+    monkeypatch.setattr(litellm, "api_key", None)
+    monkeypatch.setattr(litellm, "azure_key", None)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+
+    url: Final = "https://entra-embed.openai.azure.com/openai/deployments/text-embedding-3-small/embeddings"
+    route: Final = respx_mock.post(url__startswith=url).mock(
+        return_value=Response(
+            200,
+            json={
+                "object": "list",
+                "model": "text-embedding-3-small",
+                "data": [{"object": "embedding", "index": 0, "embedding": [0.1, 0.2]}],
+                "usage": {"prompt_tokens": 2, "total_tokens": 2},
+            },
+        )
+    )
+
+    litellm.embedding(
+        model="azure/text-embedding-3-small",
+        input=["hello"],
+        api_base="https://entra-embed.openai.azure.com",
+        api_version="2024-02-01",
+        max_retries=0,
+        **entra_kwargs,
+    )
+
+    request: Final = route.calls.last.request
+    assert request.headers.get("authorization") == f"Bearer {expected_token}"
+    assert "api-key" not in request.headers
+

@@ -1,5 +1,7 @@
+from collections.abc import Mapping
 from datetime import date as Date
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Annotated, Final, Literal, Protocol, TypeAlias
 
 from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -11,6 +13,14 @@ AlertFilter: TypeAlias = AlertType | Literal["performance"]
 AlertStatus: TypeAlias = Literal["open", "resolved", "dismissed"]
 AlertResourceType: TypeAlias = Literal["gateway", "key", "team", "user", "model", "deployment"]
 METRIC_ALERT_TYPES: Final[tuple[MetricAlertType, ...]] = ("spend", "traffic", "latency", "reliability")
+AlertSummaryGroup: TypeAlias = Literal["all", "service", "spend"]
+SUMMARY_ALERT_TYPES: Final[Mapping[AlertSummaryGroup, tuple[AlertType, ...]]] = MappingProxyType(
+    {
+        "all": (*METRIC_ALERT_TYPES, "prompt_cache"),
+        "service": ("traffic", "latency", "reliability"),
+        "spend": ("spend", "prompt_cache"),
+    }
+)
 MAX_ALERT_ID: Final = 2**63 - 1
 
 
@@ -67,7 +77,8 @@ class AlertSummary(BaseModel):
     resource_type: AlertResourceType
     resource_name: str
     created_at: AwareDatetime
-    evidence: MetricEvidence
+    evidence: MetricEvidence | None = None
+    misses: int | None = None
 
 
 class AlertRecipient(BaseModel):

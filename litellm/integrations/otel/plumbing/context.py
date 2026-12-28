@@ -229,11 +229,6 @@ def set_request_baggage(values: Mapping[str, str], context: Context | None = Non
     return ctx if ctx is not None else (context or get_current())
 
 
-def get_baggage_attributes(context: Context | None = None) -> dict[str, str]:
-    """All Baggage entries on ``context`` as strings."""
-    return {key: str(value) for key, value in baggage.get_all(context).items()}
-
-
 def context_from_span(span: Span, context: Context | None = None) -> Context:
     """A context with ``span`` as the active span (for explicit parenting)."""
     return set_span_in_context(span, context=context)
@@ -585,6 +580,28 @@ def ending_with_masked_observations(observations: frozenset[str]) -> Generator[N
 
 def ending_span_masked_observations() -> frozenset[str]:
     return _ending_span_masked_observations.get()
+
+
+_ending_datastore: Final[ContextVar[tuple[SpanContext, str] | None]] = ContextVar(
+    "litellm_otel_ending_datastore", default=None
+)
+
+
+@contextmanager
+def ending_with_datastore(context: SpanContext, system: str) -> Generator[None]:
+    token: Final = _ending_datastore.set((context, system))
+    try:
+        yield
+    finally:
+        _ending_datastore.reset(token)
+
+
+def ending_datastore_for(context: SpanContext | None) -> str | None:
+    ending: Final = _ending_datastore.get()
+    if context is None or ending is None:
+        return None
+    recorded, system = ending
+    return system if (context.trace_id, context.span_id) == (recorded.trace_id, recorded.span_id) else None
 
 
 #: ``litellm_settings: otel_tenant_destination_mode`` and its env equivalent.

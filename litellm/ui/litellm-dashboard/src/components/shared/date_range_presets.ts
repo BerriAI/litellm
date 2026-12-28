@@ -33,7 +33,7 @@ export const relativeTimeOptions: readonly RelativeTimeOption[] = [
     shortLabel: "7d",
     settingValue: "last_7_days",
     getValue: () => ({
-      from: moment().subtract(7, "days").startOf("day").toDate(),
+      from: moment().subtract(6, "days").startOf("day").toDate(),
       to: moment().endOf("day").toDate(),
     }),
   },
@@ -42,7 +42,7 @@ export const relativeTimeOptions: readonly RelativeTimeOption[] = [
     shortLabel: "30d",
     settingValue: "last_30_days",
     getValue: () => ({
-      from: moment().subtract(30, "days").startOf("day").toDate(),
+      from: moment().subtract(29, "days").startOf("day").toDate(),
       to: moment().endOf("day").toDate(),
     }),
   },

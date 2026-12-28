@@ -1,0 +1,1 @@
+A migration that drops or tightens something the previous release still uses must not go in `litellm_proxy_extras/migrations/`, because that folder runs at startup while old pods are live. Write it as a file under `litellm_proxy_extras/destructive_migrations/`. See "Destructive Migrations" in `migration_runbook.md`

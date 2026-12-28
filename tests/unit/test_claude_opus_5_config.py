@@ -1,7 +1,7 @@
 """
 Validate Claude Opus 5 model configuration entries.
 
-Opus 5.5 (``claude-opus-5-5``) is covered here too.
+Opus 5.5 (``claude-opus-5-5``) and the Vertex AI Opus 5.6 rows are covered here too.
 
 Opus 5 carries Opus 4.8's pricing ($5 / $25 per MTok) and the gen-5 adaptive
 thinking profile, but differs from 4.8 in two ways that are behavior-bearing in
@@ -77,6 +77,8 @@ OPUS_5_5_VARIANTS = (
     "vertex_ai/claude-opus-5-5",
     "vertex_ai/claude-opus-5-5@default",
     "azure_ai/claude-opus-5-5",
+    "vertex_ai/claude-opus-5-6",
+    "vertex_ai/claude-opus-5-6@default",
 )
 
 
@@ -96,6 +98,7 @@ def test_opus_5_5_present_in_bundled_backup(model_name):
         ("anthropic/claude-opus-5-5", "anthropic"),
         ("vertex_ai/claude-opus-5-5", "vertex_ai"),
         ("azure_ai/claude-opus-5-5", "azure_ai"),
+        ("vertex_ai/claude-opus-5-6", "vertex_ai"),
     ],
 )
 def test_opus_5_5_thinking_profile(local_model_cost_map, model, provider):

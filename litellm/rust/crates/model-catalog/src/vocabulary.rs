@@ -9,7 +9,6 @@ pub enum Mode {
     Completion,
     Decisions,
     Embedding,
-    Evaluation,
     Extraction,
     Guardrail,
     ImageEdit,

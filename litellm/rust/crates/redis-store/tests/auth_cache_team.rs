@@ -22,7 +22,7 @@ const CREATED_ENTRY: &str = concat!(
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z","#,
-    r#" "last_refreshed_at": null, "budget_scopes": null}"#,
+    r#" "last_refreshed_at": null}"#,
 );
 const STAMPED_ENTRY: &str = concat!(
     r#"{"team_alias": null, "team_id": "stamped", "organization_id": null, "admins": [],"#,
@@ -36,7 +36,7 @@ const STAMPED_ENTRY: &str = concat!(
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z","#,
-    r#" "last_refreshed_at": 1764547200.5, "budget_scopes": []}"#,
+    r#" "last_refreshed_at": 1764547200.5}"#,
 );
 const NULLS_ENTRY: &str = concat!(
     r#"{"team_alias": null, "team_id": "nulls", "organization_id": null, "admins": [],"#,
@@ -50,9 +50,7 @@ const NULLS_ENTRY: &str = concat!(
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z","#,
-    r#" "last_refreshed_at": null, "budget_scopes": [{"scope_id": "s", "budget_id": "b","#,
-    r#" "match": {"team_id": ["full"], "ai_tool": ["codex"], "org_id": null, "user_id": null},"#,
-    r#" "group_by": ["user_id"], "max_budget": 5.0, "budget_duration": "1mo"}]}"#,
+    r#" "last_refreshed_at": null}"#,
 );
 const TEXT_ENTRY: &str = concat!(
     r#"{"team_alias": null, "team_id": "text", "organization_id": null, "admins": [],"#,
@@ -67,7 +65,7 @@ const TEXT_ENTRY: &str = concat!(
     r#" "policies": [], "allow_team_guardrail_config": false, "litellm_model_table": null,"#,
     r#" "object_permission": null, "object_permission_id": null,"#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00Z","#,
-    r#" "last_refreshed_at": null, "budget_scopes": null}"#,
+    r#" "last_refreshed_at": null}"#,
 );
 const FULL_ENTRY: &str = concat!(
     r#"{"team_alias": "Full", "team_id": "full", "organization_id": "org","#,
@@ -97,7 +95,7 @@ const FULL_ENTRY: &str = concat!(
     r#" "skills": [], "apps": null},"#,
     r#" "object_permission_id": "permission","#,
     r#" "updated_at": "2026-11-19T10:00:00Z", "created_at": "2026-11-19T10:00:00.123000Z","#,
-    r#" "last_refreshed_at": null, "budget_scopes": null}"#,
+    r#" "last_refreshed_at": null}"#,
 );
 
 const DEFAULTS_ENTRY: &str = concat!(
@@ -110,7 +108,7 @@ const DEFAULTS_ENTRY: &str = concat!(
     r#"00:00:00Z", "model_id": null, "model_spend": {}, "model_max_budget": {}, "policies": [],"#,
     r#" "allow_team_guardrail_config": false, "litellm_model_table": null, "object_permission":"#,
     r#" null, "object_permission_id": null, "updated_at": "2026-11-27T08:00:00Z", "created_at":"#,
-    r#" "2026-11-27T08:00:00Z", "last_refreshed_at": null, "budget_scopes": null}"#,
+    r#" "2026-11-27T08:00:00Z", "last_refreshed_at": null}"#,
 );
 
 #[rstest]
