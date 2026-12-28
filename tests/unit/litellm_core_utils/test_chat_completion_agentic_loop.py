@@ -45,6 +45,7 @@ from litellm.integrations.code_interpreter_interception.handler import (
 )
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.chat_completion_agentic_loop import (
+    _coerce_int,
     _execute_chat_completion_agentic_plan,
     maybe_run_chat_completion_agentic_loop,
     run_chat_completion_agentic_hooks,
@@ -1639,3 +1640,22 @@ async def test_a_malformed_choice_dropped_by_drop_params_never_holds_back_the_ch
     )
 
     assert (hook.runs, response.choices[0].message.content) == (1, "ran the hook")
+
+
+@pytest.mark.parametrize(
+    ("value", "default", "expected"),
+    [
+        (True, 0, 0),
+        (False, 5, 5),
+        ("invalid", 0, 0),
+        ("", 3, 3),
+        (" 2 ", 0, 2),
+        (4, 0, 4),
+        (None, 7, 7),
+        (1.5, 2, 2),
+    ],
+)
+def test_coerce_int_rejects_booleans_and_falls_back_on_invalid_strings(
+    value: object, default: int, expected: int
+) -> None:
+    assert _coerce_int(value, default) == expected

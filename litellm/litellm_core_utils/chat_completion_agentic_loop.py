@@ -151,7 +151,16 @@ def _stashed_stream_options(kwargs: Mapping[str, object]) -> Mapping[str, object
 
 
 def _coerce_int(value: object, default: int) -> int:
-    return int(value) if isinstance(value, (int, str)) else default
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
 
 
 def _agentic_loop_settings(kwargs: Mapping[str, object]) -> tuple[int, int, tuple[str, ...]]:
