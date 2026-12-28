@@ -7,11 +7,12 @@ from collections.abc import Callable, Collection, Generator, Iterator, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import cache, lru_cache, partial
-from ipaddress import IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
+from ipaddress import IPv4Address, IPv4Network, IPv6Address, IPv6Network, ip_address, ip_network
 from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     Final,
     Literal,
@@ -22,7 +23,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -54,7 +55,7 @@ from litellm.litellm_core_utils.url_utils import (
 from litellm.llms.azure.passthrough.transformation import AZURE_DEPLOYMENT_SEGMENT, azure_router_model_in_endpoint
 from litellm.llms.nvidia_nim.passthrough.transformation import nvidia_nim_model_group_in_path
 from litellm.proxy._types import *
-from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.auth.route_checks import GEMINI_V1_ACTION_ROUTE, RouteChecks
 from litellm.proxy.common_utils.http_parsing_utils import (
     ResolvedModelTarget,
     dispatched_url_model,
@@ -232,6 +233,29 @@ def parse_key_ip_network(entry: str) -> IPv4Network | IPv6Network:
     return network
 
 
+def _parse_client_address(client_ip: str | None) -> IPv4Address | IPv6Address:
+    address: Final = ip_address(client_ip or "")
+    mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
+    return mapped if mapped is not None else address
+
+
+@lru_cache(maxsize=4096)
+def _parse_general_allowed_entry(entry: str) -> IPv4Network | IPv6Network | None:
+    """The range a `general_settings.allowed_ips` entry names; None for a zoned, netmask or malformed entry."""
+    _, slash, prefix = entry.partition("/")
+    if "%" in entry or (slash and not (prefix.isascii() and prefix.isdigit())):
+        return None
+    try:
+        return parse_key_ip_network(entry)
+    except ValueError:
+        return None
+
+
+def _is_address_in_entry(client_address: IPv4Address | IPv6Address, entry: object) -> bool:
+    network: Final = _parse_general_allowed_entry(entry) if isinstance(entry, str) else None
+    return network is not None and client_address in network
+
+
 def enforce_key_ip_allowlist(
     allowed_ips: Sequence[str] | None,
     request: Request,
@@ -242,9 +266,7 @@ def enforce_key_ip_allowlist(
 
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
-        address: Final = ip_address(client_ip or "")
-        mapped: Final = address.ipv4_mapped if isinstance(address, IPv6Address) else None
-        client_address: Final = mapped if mapped is not None else address
+        client_address: Final = _parse_client_address(client_ip)
         networks: Final = tuple(parse_key_ip_network(entry) for entry in allowed_ips)
         if any(client_address in network for network in networks):
             return
@@ -276,11 +298,15 @@ def _check_valid_ip(
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 
-    # Check if IP address is allowed
-    if client_ip not in allowed_ips:
+    if client_ip in allowed_ips:
+        return True, client_ip
+    if client_ip is None or "%" in client_ip:
         return False, client_ip
-
-    return True, client_ip
+    try:
+        client_address: Final = _parse_client_address(client_ip)
+    except ValueError:
+        return False, client_ip
+    return any(_is_address_in_entry(client_address, entry) for entry in allowed_ips), client_ip
 
 
 def check_complete_credentials(request_body: dict) -> bool:
@@ -1508,6 +1534,44 @@ def require_proxy_allowed_route(route: str) -> None:
         )
 
 
+def _bytearray_to_none(entry: object) -> object:
+    return None if isinstance(entry, bytearray) else entry
+
+
+_PUBLIC_ROUTES: Final = TypeAdapter(tuple[Annotated[str, BeforeValidator(_bytearray_to_none)], ...])
+
+
+@cache
+def _warn_public_routes_ignored(configured: str) -> None:
+    verbose_proxy_logger.warning(
+        "general_settings.public_routes must be a list of route strings, so %s makes no route public",
+        configured,
+    )
+
+
+def _is_route_collection(configured: object) -> bool:
+    return isinstance(configured, (Sequence, set, frozenset)) and not isinstance(configured, (str, bytes, bytearray))
+
+
+def _public_route_list(configured: object) -> tuple[str, ...] | None:
+    if not _is_route_collection(configured):
+        return None
+    try:
+        return _PUBLIC_ROUTES.validate_python(configured)
+    except ValidationError:
+        return None
+
+
+def _configured_public_routes(configured: object) -> tuple[str, ...]:
+    if not configured:
+        return ()
+    routes: Final = _public_route_list(configured)
+    if routes is None:
+        _warn_public_routes_ignored(repr(configured))
+        return ()
+    return routes
+
+
 def route_in_additonal_public_routes(current_route: str):
     """
     Helper to check if the user defined public_routes on config.yaml
@@ -1537,7 +1601,9 @@ def route_in_additonal_public_routes(current_route: str):
         if general_settings is None:
             return False
 
-        routes_defined: Final = general_settings.get("public_routes", [])
+        routes_defined: Final = RouteChecks.grants_reaching_route(
+            current_route, _configured_public_routes(general_settings.get("public_routes"))
+        )
 
         # Check exact match first
         if current_route in routes_defined:
@@ -1633,6 +1699,9 @@ def normalize_request_route(route: str) -> str:
         >>> normalize_request_route("/chat/completions")
         '/chat/completions'
     """
+    if GEMINI_V1_ACTION_ROUTE.match(route):
+        return route
+
     # Define patterns for routes with dynamic IDs
     # Format: (regex_pattern, replacement_template)
     patterns: Final = [
@@ -2347,62 +2416,11 @@ def get_team_model_tpm_limit(
     return None
 
 
-def get_key_mcp_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-MCP-server rpm limit for a given api key.
-
-    Priority order (returns first found):
-    1. Key metadata (mcp_rpm_limit)
-    2. Team metadata (mcp_rpm_limit)
-
-    The returned dict is keyed by MCP server name (alias if set, else the
-    configured server name).
-    """
-    if user_api_key_dict.metadata:
-        result: Final = user_api_key_dict.metadata.get("mcp_rpm_limit")
-        if result is not None:
-            return result
-
-    return get_team_mcp_rpm_limit(user_api_key_dict)
-
-
 def get_team_mcp_rpm_limit(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> dict[str, int] | None:
     if user_api_key_dict.team_metadata:
         return user_api_key_dict.team_metadata.get("mcp_rpm_limit")
-    return None
-
-
-def get_key_tag_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-request-tag rpm limit configured on a given api key.
-
-    The returned dict is keyed by request tag, so each tag/group tracked on
-    the key gets its own independent RPM counter.
-    """
-    if user_api_key_dict.metadata:
-        return user_api_key_dict.metadata.get("tag_rpm_limit")
-    return None
-
-
-def get_project_model_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_rpm_limit")
-    return None
-
-
-def get_project_model_tpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_tpm_limit")
     return None
 
 
@@ -2461,19 +2479,6 @@ def log_once_if_budget_reservation_disabled(
         "hard per-request budget enforcement."
     )
     constants.budget_reservation_disabled_info_emitted = True
-
-
-def is_pass_through_provider_route(route: str) -> bool:
-    PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES: Final = [
-        "vertex-ai",
-    ]
-
-    # check if any of the prefixes are in the route
-    for prefix in PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES:
-        if prefix in route:
-            return True
-
-    return False
 
 
 def has_user_setup_sso() -> bool:
@@ -3211,8 +3216,12 @@ def get_model_from_request(
 _HandlerModelKind: TypeAlias = Literal["completion", "image_generation", "image_edit", "path"]
 _MODEL_REQUEST_DATA: Final = TypeAdapter(Mapping[str, object])
 _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind], ...]] = (
-    (re.compile(r"^(?:/v1beta)?/models/(.*):(?:generateContent|streamGenerateContent)$"), "model_name", "completion"),
-    (re.compile(r"^(?:/v1beta)?/models/(.*):countTokens$"), "model_name", "path"),
+    (
+        re.compile(r"^(?:/v1beta|/v1)?/models/(.*):(?:generateContent|streamGenerateContent)$"),
+        "model_name",
+        "completion",
+    ),
+    (re.compile(r"^(?:/v1beta|/v1)?/models/(.*):countTokens$"), "model_name", "path"),
     (re.compile(r"^/openai/deployments/(.+)/images/generations$"), "model", "image_generation"),
     (re.compile(r"^/openai/deployments/(.+)/images/edits$"), "model", "image_edit"),
 )
@@ -3220,12 +3229,16 @@ _HANDLER_MODEL_ROUTES: Final[tuple[tuple[re.Pattern[str], str, _HandlerModelKind
 
 GOOGLE_NATIVE_MODEL_PATH_PARAM: Final = "model_name"
 _GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
-    r"^(?:/v1beta)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
+    r"^(?:/v1beta|/v1)?/models/.*:(?:generateContent|streamGenerateContent|countTokens)$"
 )
 
 
+def is_google_native_model_route(route: str) -> bool:
+    return _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is not None
+
+
 def google_native_path_model(request: Request, route: str) -> str | None:
-    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+    if not is_google_native_model_route(route):
         return None
     model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
     return model if isinstance(model, str) and model else None
@@ -3266,6 +3279,9 @@ def _model_from_route_path(route: str) -> str | None:
     if route.lower().startswith("/vertex"):
         vertex_model: Final = re.search(r"/models/([^:]+)", route)
         return vertex_model.group(1) if vertex_model else None
+    gemini_v1_model: Final = GEMINI_V1_ACTION_ROUTE.match(route)
+    if gemini_v1_model:
+        return gemini_v1_model.group(1) or None
     google_model: Final = re.search(r"/(?:v1beta|beta)/models/(.+):[A-Za-z]+$", route) or re.search(
         r"^/models/(.+):[A-Za-z]+$", route
     )

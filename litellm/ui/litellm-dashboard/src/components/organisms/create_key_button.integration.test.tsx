@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
     userRole: "Admin",
     premiumUser: false,
   },
+  roleOnServer: null as string | null,
   can: {} as Record<string, boolean>,
   uiSettings: {} as Record<string, unknown>,
   tags: {} as Record<string, { name: string }>,
@@ -43,6 +44,18 @@ vi.mock("@/lib/toast", () => ({
   },
 }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => state.authorized }));
+vi.mock("@/app/(dashboard)/hooks/currentUser/useCurrentUser", async () => {
+  const { useCallback, useState } = await import("react");
+  return {
+    useRefreshCurrentUser: () => {
+      const [, rerender] = useState(0);
+      return useCallback(async () => {
+        if (state.roleOnServer) state.authorized = { ...state.authorized, userRole: state.roleOnServer };
+        rerender((count) => count + 1);
+      }, []);
+    },
+  };
+});
 vi.mock("@/app/(dashboard)/hooks/budgets/useBudgetOptions", () => ({
   useBudgetOptions: () => ({
     data: [{ budget_id: "svc-a-budget", max_budget: 0.5, created_at: "", updated_at: "" }],
@@ -270,6 +283,7 @@ describe("CreateKey", () => {
   beforeEach(() => {
     testQueryClient.clear();
     state.authorized = { accessToken: "test-token", userId: "test-user-id", userRole: "Admin", premiumUser: false };
+    state.roleOnServer = null;
     state.can = {};
     state.uiSettings = {};
     state.tags = {};
@@ -1405,6 +1419,17 @@ describe("CreateKey", () => {
 
       expect((await createdPayload()).key_type).toBe("management");
     });
+
+    it("keeps a management key type prefill for a non proxy admin so the key is not made as AI APIs", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      renderCreateKey({ autoOpenCreate: true, prefillData: { key_type: "management" } });
+
+      expect(await screen.findByLabelText("Key Type")).toHaveTextContent("Management");
+      fireEvent.change(await screen.findByLabelText(/Key Name/), { target: { value: "linked-management" } });
+      await submit();
+
+      expect((await createdPayload()).key_type).toBe("management");
+    });
   });
 
   describe("models dropdown team gating", () => {
@@ -1817,6 +1842,28 @@ describe("CreateKey", () => {
       const payload = await createdPayload();
       expect(payload.key_type).toBe("management");
       expect(payload.models).toStrictEqual([]);
+    });
+
+    it("offers Management to a user promoted to proxy admin while the page was open", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      state.roleOnServer = "Admin";
+      await openModal();
+      await nameTheKey();
+
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+      await userEvent.click(await screen.findByRole("option", { name: /^Management/ }));
+      await submit();
+
+      expect((await createdPayload()).key_type).toBe("management");
+    });
+
+    it("disables the Management key type for a non proxy admin", async () => {
+      state.authorized = { ...state.authorized, userRole: "Internal User" };
+      await openModal();
+      await userEvent.click(await screen.findByLabelText("Key Type"));
+
+      expect(await screen.findByRole("option", { name: /^Management/ })).toHaveAttribute("aria-disabled", "true");
+      expect(screen.getByRole("option", { name: /^AI APIs/ })).not.toHaveAttribute("aria-disabled", "true");
     });
   });
 
