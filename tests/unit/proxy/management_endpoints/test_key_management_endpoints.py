@@ -17257,21 +17257,18 @@ async def _regenerate_team_key(
     stored: Final = LiteLLM_VerificationToken(
         token="hashed-shared", team_id="team-1", user_id=key_owner, rpm_limit=50, key_alias="shared", **stored_fields
     )
-    repository: Final = MagicMock()
-    repository.table.find_unique = AsyncMock(return_value=stored)
-    get_team: Final = AsyncMock(return_value=_regenerate_team(permissions))
     database: Final = _make_regenerate_mock_prisma()
+    database.db.litellm_verificationtoken.find_unique = AsyncMock(return_value=stored)
+    read_team: Final = AsyncMock(return_value=_regenerate_team(permissions))
     endpoints: Final = "litellm.proxy.management_endpoints.key_management_endpoints"
     with (
-        _patch_regenerate_side_effects(),
         patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.master_key", None),
         patch("litellm.proxy.proxy_server.prisma_client", database),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
-        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
-        patch(f"{endpoints}.VerificationTokenRepository", return_value=repository),
-        patch(f"{endpoints}.get_team_object", get_team),
-        patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", get_team),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", UserApiKeyCache()),
+        patch(f"{endpoints}.get_team_object", read_team),
+        patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", read_team),
         patch(f"{endpoints}.get_object_permission", AsyncMock(return_value=object_permission)),
     ):
         await regenerate_key_fn(
@@ -17290,9 +17287,9 @@ async def _regenerate_team_key(
     "body",
     [
         {},
-        {"new_key": "sk-chosen", "grace_period": "1h"},
+        {"grace_period": "1h"},
     ],
-    ids=["key_only", "rotation_options"],
+    ids=["key_only", "grace_period"],
 )
 async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(
     key_owner: str | None, body: Mapping[str, object]
@@ -17300,6 +17297,13 @@ async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(
     written: Final = await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body)
     assert written["token"] not in ("hashed-shared", None)
     assert written.keys().isdisjoint({"team_id", "user_id", "key_alias", "rpm_limit", "models", "expires"})
+
+
+@pytest.mark.asyncio
+async def test_member_chooses_the_new_value_of_a_team_key_nobody_owns() -> None:
+    chosen: Final = "sk-" + "chosen" * 4
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {"new_key": chosen})
+    assert written["token"] == hash_token(chosen)
 
 
 @pytest.mark.asyncio

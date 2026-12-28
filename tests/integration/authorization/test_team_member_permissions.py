@@ -1,8 +1,9 @@
 import json
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from hashlib import sha256
-from typing import Final
+from typing import Final, LiteralString
 
 import httpx
 import pytest
@@ -533,9 +534,8 @@ def test_member_rotating_a_team_key_nobody_owns_cannot_change_its_settings(gatew
         {"allowed_routes": ["management_routes"]},
         {"allowed_passthrough_routes": ["/private-upstream"]},
         {"metadata": {"disable_global_guardrails": True}},
-        {"object_permission": {"mcp_servers": ["all-proxy-mcpservers"]}},
     ],
-    ids=["permissions", "routes", "passthrough_routes", "guardrail_opt_out", "all_mcp_servers"],
+    ids=["permissions", "routes", "passthrough_routes", "guardrail_opt_out"],
 )
 def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
     gateway: Gateway, grant: dict[str, JsonValue]
@@ -570,3 +570,38 @@ def test_member_rotates_an_ownerless_key_limited_to_model_calls(gateway: Gateway
         rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
         assert rotated.status_code == 200, rotated.text
         scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
+
+
+def _link_object_permission(key: str, column: LiteralString, value: LiteralString) -> None:
+    permission_id: Final = f"integration-{uuid.uuid4().hex}"
+    write_rows(
+        f'INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, {column}) VALUES (%s, {value})',
+        (permission_id,),
+    )
+    write_rows(
+        'UPDATE "LiteLLM_VerificationToken" SET object_permission_id = %s WHERE token = %s',
+        (permission_id, sha256(key.encode()).hexdigest()),
+    )
+
+
+@pytest.mark.parametrize(
+    "column, value, status",
+    [
+        ("mcp_servers", "ARRAY['all-proxy-mcpservers']", 403),
+        ("mcp_auth_profiles", """'{"server-1": "finance"}'::jsonb""", 403),
+        ("vector_stores", "ARRAY['store-1']", 200),
+    ],
+    ids=["all_mcp_servers", "mcp_identity_profile", "ordinary_vector_store"],
+)
+def test_member_regenerates_an_ownerless_key_only_without_admin_only_linked_grants(
+    gateway: Gateway, column: LiteralString, value: LiteralString, status: int
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(team_member_permissions=["/key/regenerate"])
+        member_key: Final = scenario.key(user_id=scenario.member(team))
+        shared: Final = _ownerless_team_key(gateway, scenario, team)
+        _link_object_permission(shared, column, value)
+        response: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
+        assert response.status_code == status, response.text
+        if status == 200:
+            scenario.cleanups.callback(delete_key_if_present, gateway, string_value(response.json()["key"]))
