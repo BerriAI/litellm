@@ -29,6 +29,9 @@ from litellm.proxy.management_helpers.team_list_sorting import UnsupportedTeamFi
             ("a", "c"),
         ),
         ({"team_id": "a' OR 1=1 --"}, ()),
+        ({"models": {"has": "prod-models"}}, ("a", "c")),
+        ({"models": {"has": "prod-models"}, "organization_id": {"in": ["org-1"]}}, ("a",)),
+        ({"models": {"has": "prod"}}, ()),
     ),
 )
 def test_team_filters_preserve_search_and_authorization_intersection(
@@ -38,13 +41,17 @@ def test_team_filters_preserve_search_and_authorization_intersection(
     assert not isinstance(result, UnsupportedTeamFilter)
     predicate, params = result
     sqlite_predicate: Final = re.sub(
-        r"= ANY\((\$\d+)::text\[\]\)", r"IN (SELECT value FROM json_each(\1))", predicate
+        r"= ANY\((\$\d+|t\.models)(?:::text\[\])?\)", r"IN (SELECT value FROM json_each(\1))", predicate
     ).replace(" ILIKE ", " LIKE ")
     with sqlite3.connect(":memory:") as db:
-        db.execute("CREATE TABLE teams (team_id TEXT, team_alias TEXT, organization_id TEXT)")
+        db.execute("CREATE TABLE teams (team_id TEXT, team_alias TEXT, organization_id TEXT, models TEXT)")
         db.executemany(
-            "INSERT INTO teams VALUES (?, ?, ?)",
-            (("a", "Alpha", "org-1"), ("b", "Beta", "org-1"), ("c", "Alpha", "org-2")),
+            "INSERT INTO teams VALUES (?, ?, ?, ?)",
+            (
+                ("a", "Alpha", "org-1", '["prod-models"]'),
+                ("b", "Beta", "org-1", '["prod-models-eu"]'),
+                ("c", "Alpha", "org-2", '["other", "prod-models"]'),
+            ),
         )
         rows: Final = db.execute(
             f"SELECT t.team_id FROM teams t WHERE {sqlite_predicate} ORDER BY t.team_id",
@@ -56,7 +63,7 @@ def test_team_filters_preserve_search_and_authorization_intersection(
     assert tuple(row[0] for row in rows) == expected
 
 
-@pytest.mark.parametrize("where", ({"unknown": "x"}, {"team_id": {"not": "x"}}, {"AND": [False]}))
+@pytest.mark.parametrize("where", ({"unknown": "x"}, {"team_id": {"not": "x"}}, {"models": "x"}, {"AND": [False]}))
 @pytest.mark.asyncio
 async def test_unsupported_filter_fails_without_reading_unscoped_teams(where: dict[str, JsonValue]) -> None:
     prisma: Final = MagicMock()

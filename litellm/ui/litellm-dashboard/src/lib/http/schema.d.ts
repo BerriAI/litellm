@@ -27066,6 +27066,8 @@ export interface paths {
          *             Sort order ('asc' or 'desc')
          *         status: Optional[str]
          *             Filter by status. Currently supports "deleted" to query deleted teams.
+         *         access_group: Optional[str]
+         *             Only return teams whose `models` list names this model access group
          */
         get: operations["list_team_v2_v2_team_list_get"];
         put?: never;
@@ -74485,6 +74487,8 @@ export interface operations {
                 project_id?: string | null;
                 /** @description Filter keys by access group ID */
                 access_group_id?: string | null;
+                /** @description Only return keys whose 'models' list names this model access group */
+                access_group?: string | null;
                 /** @description Filter keys by agent ID */
                 agent_id?: string | null;
                 /** @description If true, match key_alias (any caller) and user_id (proxy admins only) as case-insensitive substrings instead of exact values. Defaults to false: /key/list matched these exactly before substring search was added, and an exact user_id filter must never return another user's keys. */
@@ -101931,6 +101935,8 @@ export interface operations {
                 sort_order?: string;
                 /** @description Filter by status (e.g. 'deleted') */
                 status?: string | null;
+                /** @description Only return teams whose 'models' list names this model access group */
+                access_group?: string | null;
             };
             header?: never;
             path?: never;

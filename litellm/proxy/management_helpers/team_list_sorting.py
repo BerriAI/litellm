@@ -28,6 +28,12 @@ class UnsupportedTeamFilter:
 
 
 def _field_sql(field: str, value: JsonValue, index: int) -> tuple[str, tuple[object, ...]] | UnsupportedTeamFilter:
+    if field == "models":
+        match value:
+            case {"has": str(model)}:
+                return f"${index} = ANY(t.models)", (model,)
+            case _:
+                return UnsupportedTeamFilter(field)
     if field not in ("team_id", "team_alias", "organization_id"):
         return UnsupportedTeamFilter(field)
     column: Final = f't."{field}"'
