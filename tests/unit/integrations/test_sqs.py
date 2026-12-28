@@ -243,7 +243,7 @@ async def test_strip_base64_removes_file_and_nontext_entries():
 
 
 @pytest.mark.asyncio
-async def test_async_send_message_posts_the_queue_url_and_encoded_payload(
+async def test_async_send_batch_posts_the_queue_url_and_encoded_payload(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
@@ -266,7 +266,8 @@ async def test_async_send_message_posts_the_queue_url_and_encoded_payload(
         sqs_aws_secret_access_key="unit-secret-key",
     )
 
-    await logger.async_send_message(payload)
+    logger.log_queue = [payload]
+    await logger.async_send_batch()
 
     body: Final = parse_qs(route.calls.last.request.content.decode())
     assert route.call_count == 1
@@ -276,7 +277,7 @@ async def test_async_send_message_posts_the_queue_url_and_encoded_payload(
 
 
 @pytest.mark.asyncio
-async def test_async_send_message_handles_a_rejected_queue_request(
+async def test_async_send_batch_handles_a_rejected_queue_request(
     monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
 ) -> None:
     monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
@@ -299,11 +300,69 @@ async def test_async_send_message_handles_a_rejected_queue_request(
         sqs_aws_secret_access_key="unit-secret-key",
     )
 
-    await logger.async_send_message(payload)
+    logger.log_queue = [payload]
+    await logger.async_send_batch()
 
     body: Final = parse_qs(route.calls.last.request.content.decode())
     assert route.call_count == 1
     assert json.loads(body["MessageBody"][0]) == payload
+
+
+def _logged_request(label: str) -> StandardLoggingPayload:
+    return cast(StandardLoggingPayload, {"model": "openai/gpt-5.5", "messages": [{"role": "user", "content": label}]})
+
+
+@pytest.mark.asyncio
+async def test_flush_keeps_events_for_the_next_flush_when_sqs_fails_to_take_them(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    throttled_body: Final = "<ErrorResponse><Error><Code>RequestThrottled</Code></Error></ErrorResponse>"
+    first_answers: Final = {
+        "server error": httpx.Response(503),
+        "throttled": httpx.Response(400, text=throttled_body),
+        "access denied": httpx.Response(403, text="<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>"),
+    }
+    attempts: Final[list[str]] = []
+    delivered: Final[list[str]] = []
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        label: Final = json.loads(parse_qs(request.content.decode())["MessageBody"][0])["messages"][0]["content"]
+        attempts.append(label)
+        if label == "accepted":
+            logger.log_queue.append(_logged_request("arrived during the flush"))
+        answer: Final = first_answers.pop(label, httpx.Response(200))
+        if answer.status_code == 200:
+            delivered.append(label)
+        return answer
+
+    respx_mock.post(queue_url).mock(side_effect=respond)
+    logger.log_queue = [_logged_request(label) for label in ("server error", "accepted", "throttled", "access denied")]
+
+    await logger.flush_queue()
+    async with asyncio.timeout(5):
+        while len(attempts) < 4:
+            await asyncio.sleep(0.01)
+    await asyncio.sleep(0.05)
+
+    assert logger.log_queue == [
+        _logged_request(label) for label in ("server error", "throttled", "arrived during the flush")
+    ]
+
+    await logger.flush_queue()
+
+    assert logger.log_queue == []
+    assert sorted(delivered) == ["accepted", "arrived during the flush", "server error", "throttled"]
+    assert attempts.count("accepted") == 1
+    assert attempts.count("access denied") == 1
 
 
 @pytest.mark.asyncio
