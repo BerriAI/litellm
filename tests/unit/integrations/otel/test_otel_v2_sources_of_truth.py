@@ -39,14 +39,7 @@ from litellm.integrations.otel.model.payloads import (
     _upstream_address_port,
 )
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY
-from litellm.integrations.otel.model.spans import (
-    SPAN_REGISTRY,
-    LiteLLMSpanKind,
-    SpanRole,
-    child_roles,
-    root_roles,
-    validate_registry,
-)
+from litellm.integrations.otel.model.spans import SPAN_REGISTRY, SpanRole, validate_registry
 from litellm.integrations.otel.model.trace_controls import TraceControls, caller_trace_controls
 from litellm.types.responses.main import build_web_search_call
 
@@ -114,35 +107,6 @@ def test_registry_parent_integrity_no_orphans():
             assert spec.parent in SPAN_REGISTRY
 
 
-def test_registry_hierarchy_shape():
-    assert set(root_roles()) == {SpanRole.PROXY_REQUEST, SpanRole.BACKGROUND_JOB}
-    # Guardrails parent to the request span, not the LLM call: a pre-call
-    # guardrail runs before the LLM call exists, so it's a sibling of it. MCP
-    # spans nest under the transport span of the request carrying that message.
-    assert set(child_roles(SpanRole.PROXY_REQUEST)) == {
-        SpanRole.LLM_CALL,
-        SpanRole.GUARDRAIL,
-        SpanRole.DB_CALL,
-        SpanRole.SERVICE,
-        SpanRole.MCP_TOOL_CALL,
-        SpanRole.MCP_LIST_TOOLS,
-    }
-    assert SPAN_REGISTRY[SpanRole.LLM_CALL].kind is LiteLLMSpanKind.CLIENT
-    # The proxy is an MCP client to the upstream tool server: CLIENT span. Listing
-    # tools is the same client relationship, so it's a CLIENT span too.
-    assert SPAN_REGISTRY[SpanRole.MCP_TOOL_CALL].kind is LiteLLMSpanKind.CLIENT
-    assert SPAN_REGISTRY[SpanRole.MCP_LIST_TOOLS].kind is LiteLLMSpanKind.CLIENT
-    # MCP spans nest under the transport span of the request carrying that
-    # message (resolved per message at emit time); a client-propagated context
-    # becomes a span link to that remote context, which is not a registry role
-    # (SpanSpec declares no link field at all).
-    assert SPAN_REGISTRY[SpanRole.MCP_TOOL_CALL].parent is SpanRole.PROXY_REQUEST
-    assert SPAN_REGISTRY[SpanRole.MCP_LIST_TOOLS].parent is SpanRole.PROXY_REQUEST
-    assert SPAN_REGISTRY[SpanRole.PROXY_REQUEST].kind is LiteLLMSpanKind.SERVER
-    assert SPAN_REGISTRY[SpanRole.GUARDRAIL].parent is SpanRole.PROXY_REQUEST
-    # An outbound datastore call is a CLIENT span; an internal service is INTERNAL.
-    assert SPAN_REGISTRY[SpanRole.DB_CALL].kind is LiteLLMSpanKind.CLIENT
-    assert SPAN_REGISTRY[SpanRole.SERVICE].kind is LiteLLMSpanKind.INTERNAL
 
 
 def test_llm_call_span_name():

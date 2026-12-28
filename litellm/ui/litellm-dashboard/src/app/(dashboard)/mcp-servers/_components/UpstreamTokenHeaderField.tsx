@@ -4,7 +4,7 @@ import { useTranslation } from "react-i18next";
 import { SimpleTooltip } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
 
-import { MountedFormField } from "@/components/common_components/MountedFormField";
+import { McpFormField as MountedFormField } from "./McpFormField";
 import { textControl } from "./mcpFieldRules";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
 

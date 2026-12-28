@@ -229,11 +229,6 @@ def set_request_baggage(values: Mapping[str, str], context: Context | None = Non
     return ctx if ctx is not None else (context or get_current())
 
 
-def get_baggage_attributes(context: Context | None = None) -> dict[str, str]:
-    """All Baggage entries on ``context`` as strings."""
-    return {key: str(value) for key, value in baggage.get_all(context).items()}
-
-
 def context_from_span(span: Span, context: Context | None = None) -> Context:
     """A context with ``span`` as the active span (for explicit parenting)."""
     return set_span_in_context(span, context=context)

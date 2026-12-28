@@ -355,6 +355,25 @@ def test_nobody_reviews_what_could_be_their_own(monkeypatch: pytest.MonkeyPatch,
         assert (response.status_code, table.writes) == (403, [])
 
 
+@pytest.mark.parametrize("every_team, approved", [(False, 200), (True, 403)], ids=["own-team", "every-team"])
+def test_the_all_teams_setting_leaves_approval_to_a_proxy_admin(
+    monkeypatch: pytest.MonkeyPatch, every_team: bool, approved: int
+) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": every_team})
+    seen: Final = {"expected_updated_at": SAVED.isoformat()}
+    for decision, status in (("approve", approved), ("reject", 200)):
+        client: Final = _client(monkeypatch, _rows(), Permission.GUARDRAIL_APPROVE)
+        response: Final = client.post(f"/guardrails/submissions/waiting/{decision}", params=seen)
+        assert response.status_code == status, response.text
+
+
+def test_a_proxy_admin_approves_with_the_all_teams_setting_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(proxy_server, "general_settings", {"team_guardrails_apply_to_all_teams": True})
+    client: Final = _client(monkeypatch, _rows(), role=LitellmUserRoles.PROXY_ADMIN)
+
+    assert client.post("/guardrails/submissions/waiting/approve").status_code == 200
+
+
 def test_a_role_reviews_team_submissions_only(monkeypatch: pytest.MonkeyPatch) -> None:
     table: Final = _Table(_row("waiting", REMOTE, status="pending_review", team_id=None))
     response: Final = _client(monkeypatch, table, Permission.GUARDRAIL_APPROVE).post(

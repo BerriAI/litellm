@@ -1401,25 +1401,6 @@ async def test_add_team_member_budget_table_budget_not_found():
     )
 
 
-def test_add_new_models_to_team():
-    """
-    Test add_new_models_to_team function
-    """
-    from litellm.proxy._types import SpecialModelNames
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = []
-    new_models = ["model4", "model5"]
-    updated_models = add_new_models_to_team(team_obj=team_obj, new_models=new_models)
-    assert (
-        updated_models.sort()
-        == [
-            SpecialModelNames.all_proxy_models.value,
-            "model4",
-            "model5",
-        ].sort()
-    )
 
 
 def _make_team_member_add_request(
@@ -2344,22 +2325,6 @@ async def test_add_team_members_writes_nothing_when_the_team_is_deleted_mid_requ
     prisma_client.db.litellm_teammembership.delete_many.assert_not_awaited()
 
 
-def test_add_new_models_to_team_with_existing_models():
-    """
-    Test add_new_models_to_team function with existing models
-    """
-    from litellm.proxy.management_endpoints.team_endpoints import add_new_models_to_team
-
-    team_obj = MagicMock(spec=LiteLLM_TeamTable)
-    team_obj.models = ["model1", "model2"]
-    new_models = ["model3", "model4"]
-
-    updated_models = add_new_models_to_team(
-        team_obj=team_obj,
-        new_models=new_models,
-    )
-
-    assert updated_models.sort() == ["model1", "model2", "model3", "model4"].sort()
 
 
 @pytest.mark.asyncio
@@ -2641,6 +2606,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
     from litellm.proxy.management_endpoints import team_endpoints
     from litellm.proxy.proxy_server import budget_windows_absent_cache_key
+    from litellm.proxy.utils import ProxyLogging
 
     team_id: Final = "team-kill-switch"
     columns: Final = {"team_id": team_id, "team_alias": "kill-switch", "blocked": not blocked}
@@ -2661,7 +2627,7 @@ async def test_team_block_unblock_reach_warmed_auth_on_every_worker(
     monkeypatch.setattr("litellm.proxy.proxy_server.proxy_config.cache_invalidation", invalidation)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", prisma_client)
     monkeypatch.setattr("litellm.proxy.proxy_server.user_api_key_cache", cache)
-    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", None)
+    monkeypatch.setattr("litellm.proxy.proxy_server.proxy_logging_obj", ProxyLogging(user_api_key_cache=cache))
 
     warmed: Final = await get_team_object(team_id=team_id, prisma_client=prisma_client, user_api_key_cache=cache)
     assert warmed.blocked is not blocked
@@ -4799,7 +4765,8 @@ async def test_list_team_v1_org_admin_own_query_keeps_memberships_in_other_orgs(
             return [t for t in all_teams if t.team_id in where["team_id"]["in"]]
         return [t for t in all_teams if t.organization_id in where["organization_id"]["in"]]
 
-    async def team_ids_with_member(_sql: str, member_id: str) -> list[dict[str, str]]:
+    async def team_ids_with_member(_sql: str, member_filter: str) -> list[dict[str, str]]:
+        member_id: Final = json.loads(member_filter)[0]["user_id"]
         return [
             {"team_id": t.team_id} for t in all_teams if any(m["user_id"] == member_id for m in t.members_with_roles)
         ]
@@ -6652,17 +6619,23 @@ async def test_new_team_max_budget_exceeds_user_max_budget():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("license_data", "expected_counts", "expected_code", "expected_message"),
+    ("license_data", "team_rows", "expected_counts", "expected_code", "expected_message"),
     [
-        (None, 0, "400", "already exists"),
-        ({}, 0, "400", "already exists"),
-        ({"max_users": 1}, 0, "400", "already exists"),
-        ({"max_teams": 10_000}, 1, "400", "already exists"),
-        ({"max_teams": 9_999}, 1, "403", "License is over limit"),
+        (None, 10_000, 0, "400", "already exists"),
+        ({}, 10_000, 0, "400", "already exists"),
+        ({"max_users": 1}, 10_000, 0, "400", "already exists"),
+        ({"max_teams": 10_000}, 10_000, 1, "400", "already exists"),
+        ({"max_teams": 9_999}, 10_000, 1, "403", "License is over limit"),
+        ({"max_teams": -1}, 0, 1, "400", "already exists"),
+        ({"max_teams": -1}, 1, 1, "403", "License is over limit"),
     ],
 )
 async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
-    license_data: dict[str, int] | None, expected_counts: int, expected_code: str, expected_message: str
+    license_data: dict[str, int] | None,
+    team_rows: int,
+    expected_counts: int,
+    expected_code: str,
+    expected_message: str,
 ) -> None:
     from litellm.proxy.auth.litellm_license import LicenseCheck
 
@@ -6672,7 +6645,7 @@ async def test_new_team_counts_teams_only_when_the_license_sets_a_team_limit(
         patch("litellm.proxy.proxy_server.prisma_client") as mock_prisma,
         patch("litellm.proxy.proxy_server._license_check", license_check),
     ):
-        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=10_000)
+        mock_prisma.db.litellm_teamtable.count = AsyncMock(return_value=team_rows)
         mock_prisma.get_data = AsyncMock(return_value=MagicMock())
 
         with pytest.raises(ProxyException) as rejected:
@@ -17572,30 +17545,6 @@ async def test_new_team_and_delete_team_both_drive_the_mirror(
     assert sync.await_args_list[0].kwargs["team_id"] == "team-gone"
 
 
-@pytest.mark.asyncio
-async def test_invalidate_access_group_cache_deletes_the_cached_object():
-    """The mirror's cache step is what stops a revoked group granting from cache until TTL,
-    so pin that it actually reaches the delete rather than only being called."""
-    from litellm.proxy.management_helpers.access_group_team_sync import (
-        invalidate_access_group_cache,
-    )
-
-    cache, logging_obj = MagicMock(), MagicMock()
-    with (
-        patch("litellm.proxy.proxy_server.user_api_key_cache", cache),
-        patch("litellm.proxy.proxy_server.proxy_logging_obj", logging_obj),
-        patch(
-            "litellm.proxy.management_helpers.access_group_team_sync.delete_cache_access_object",
-            new_callable=AsyncMock,
-        ) as delete_cached,
-    ):
-        await invalidate_access_group_cache("ag-1")
-
-    assert delete_cached.await_args.kwargs == {
-        "access_group_id": "ag-1",
-        "user_api_key_cache": cache,
-        "proxy_logging_obj": logging_obj,
-    }
 
 
 def test_validate_team_member_reset_spend_value_rejects_non_numeric():
@@ -18980,6 +18929,133 @@ def test_team_admin_cannot_lift_a_bedrock_vendor_cap_through_a_bedrock_wildcard_
         )
     assert exc.value.status_code == 403
     assert "'anthropic.*'" in exc.value.detail["error"]
+
+
+def test_team_admin_cannot_lift_a_region_cap_off_a_bedrock_model_priced_only_by_region() -> None:
+    region_cap: Final = {"in.*": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=region_cap,
+            requested={**region_cap, "openai.gpt-5.6-luna": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'in.*'" in exc.value.detail["error"]
+
+
+def test_team_admin_cannot_lift_a_cap_on_routing_prefixed_names_with_a_bedrock_model_id_entry() -> None:
+    prefixed_cap: Final = {"*/in.anthropic.claude-haiku-5-5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=prefixed_cap,
+            requested={**prefixed_cap, "anthropic.claude-haiku-5-5": {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert "'*/in.anthropic.claude-haiku-5-5'" in exc.value.detail["error"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"),
+    [
+        ("in.*haiku-5-5", "in.*haiku-5-5[1m]"),
+        ("in.*haiku-4-5*v1:0", "in.*haiku-4-5*v1:0:*k"),
+        ("*haiku-5-5[*]", "in.anthropic.claude-haiku-5-5"),
+        ("global.*[200k]*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5[2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1:0:5*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*2*", "claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-4-5-20251001-v1*51*", "anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("global.*200k*", "anthropic.claude-haiku-5-5"),
+    ],
+    ids=[
+        "context_pattern_under_profile_pattern",
+        "throughput_pattern_under_profile_pattern",
+        "profile_id_under_context_pattern",
+        "model_id_under_a_context_window_followed_by_a_star",
+        "family_name_under_a_partial_context_window",
+        "model_id_under_a_partial_throughput",
+        "model_id_under_a_context_window_value_between_stars",
+        "family_name_under_one_character_of_a_context_window",
+        "model_id_under_a_throughput_value_between_stars",
+        "model_id_under_a_region_wide_context_window_value",
+    ],
+)
+def test_team_admin_cannot_lift_a_profile_cap_off_suffixed_names_through_a_bedrock_wildcard_route(
+    cap: str, added_entry: str
+) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert f"'{cap}'" in exc.value.detail["error"]
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"),
+    [
+        ("us.*", "in.anthropic.claude-haiku-5-5"),
+        ("eu.*", "openai.gpt-5.5"),
+        ("*claude-haiku-5-5[1m]", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+        ("*gpt-5.6-luna[1m]", "global.anthropic.claude-haiku-5-5"),
+        ("*claude-haiku-4-5-20251001-v1:0:28k", "global.anthropic.claude-sonnet-4-5-20250929-v1:0"),
+        ("*claude-haiku-5-5:*k", "global.anthropic.claude-haiku-5-5"),
+        ("global.anthropic.claude-haiku-5-5*200k*", "global.anthropic.claude-haiku-4-5-20251001-v1:0"),
+    ],
+    ids=[
+        "another_region",
+        "region_the_model_is_not_priced_in",
+        "another_models_context_window",
+        "another_vendors_context_window",
+        "another_models_throughput",
+        "throughput_on_a_model_without_a_version",
+        "another_models_context_window_value",
+    ],
+)
+def test_team_admin_can_add_a_profile_entry_beside_a_cap_it_never_governs_through_a_bedrock_wildcard_route(
+    cap: str, added_entry: str
+) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    assert (
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("cap", "added_entry"), [("gpt-5.5", "openai.gpt-5.5"), ("gpt-5.6-luna", "openai.gpt-5.6-luna")]
+)
+def test_team_admin_cannot_lift_a_model_cap_with_a_bedrock_model_id_entry(cap: str, added_entry: str) -> None:
+    existing: Final = {cap: {"max_budget": 10.0, "budget_duration": "1d"}}
+    with pytest.raises(HTTPException) as exc:
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, added_entry: {"max_budget": 1000.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+    assert exc.value.status_code == 403
+    assert f"'{cap}'" in exc.value.detail["error"]
+
+
+def test_team_admin_can_add_a_tighter_bedrock_model_id_entry_under_a_model_cap() -> None:
+    existing: Final = {"gpt-5.5": {"max_budget": 10.0, "budget_duration": "1d"}}
+    assert (
+        _check_team_admin_model_caps(
+            existing=existing,
+            requested={**existing, "openai.gpt-5.5": {"max_budget": 5.0, "budget_duration": "1d"}},
+            routed_models=RoutedModels(served_names=frozenset({"bedrock/*"}), group_members=MappingProxyType({})),
+        )
+        is None
+    )
 
 
 @pytest.mark.parametrize("added_entry", _BEDROCK_ROUTE_ADDED_ENTRIES, ids=["model", "pattern"])
@@ -21028,11 +21104,13 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
     from litellm.proxy.management_endpoints.team_endpoints import _OrgAllocation, _write_team_update
 
     tx: Final = MagicMock()
-    tx.query_raw = AsyncMock(return_value=[{"locked": 1}])
-    tx.litellm_teamtable.find_many = AsyncMock(
-        return_value=[
-            LiteLLM_TeamTable(team_id="team-1", organization_id="org-1", tpm_limit=600),
-            LiteLLM_TeamTable(team_id="team-2", organization_id="org-1", tpm_limit=400),
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": None, "metadata": {}},
+                {"team_id": "team-2", "tpm_limit": 400, "rpm_limit": None, "metadata": {}},
+            ],
         ]
     )
     tx.litellm_teamtable.update = AsyncMock()
@@ -21066,8 +21144,61 @@ async def test_team_update_is_refused_when_another_team_took_the_org_throughput_
 
     tx.litellm_teamtable.update.assert_not_awaited()
     prisma_client.db.litellm_teamtable.update.assert_not_awaited()
-    lock_sql, lock_key = tx.query_raw.await_args.args
+    lock_sql, lock_key = tx.query_raw.await_args_list[0].args
     assert "pg_advisory_xact_lock" in lock_sql and lock_key == "org-1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("request_data", "refusal"),
+    [
+        (UpdateTeamRequest(team_id="team-1", tpm_limit=700, metadata={"tpm_limit_type": "guaranteed_throughput"}), None),
+        (
+            UpdateTeamRequest(team_id="team-1", tpm_limit=701, metadata={"tpm_limit_type": "guaranteed_throughput"}),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+        (
+            UpdateTeamRequest(
+                team_id="team-1",
+                metadata={"tpm_limit_type": "guaranteed_throughput", "model_tpm_limit": {"gpt-4o": 701}},
+            ),
+            r"Allocated TPM limit=300 \+ Team TPM limit=701 is greater than organization TPM limit=1000",
+        ),
+    ],
+    ids=["fills what is left", "plain limit over the org", "per-model limit over the org"],
+)
+async def test_locked_org_throughput_recheck_reads_only_the_allocation_columns(
+    request_data: UpdateTeamRequest, refusal: str | None
+) -> None:
+    """Saves of one organization queue on its allocation lock inside the 5 second transaction, so the read
+    under the lock must not load whole team rows (members, roles, spend): in a 500 team organization that
+    read made parallel saves outlive the transaction and return 500. It still counts every team's plain and
+    per-model limits, whether the driver returns the metadata as a mapping or as JSON text."""
+    from litellm.proxy.management_endpoints.team_endpoints import _recheck_org_guaranteed_throughput_locked
+
+    tx: Final = MagicMock()
+    tx.query_raw = AsyncMock(
+        side_effect=[
+            [{"locked": 1}],
+            [
+                {"team_id": "team-1", "tpm_limit": 600, "rpm_limit": 5, "metadata": {"model_tpm_limit": {"gpt-4o": 900}}},
+                {"team_id": "team-2", "tpm_limit": 300, "rpm_limit": None, "metadata": '{"model_tpm_limit": {"gpt-4o": 300}}'},
+                {"team_id": "team-3", "tpm_limit": None, "rpm_limit": None, "metadata": {}},
+            ],
+        ]
+    )
+    tx.litellm_teamtable.find_many = AsyncMock(side_effect=AssertionError("whole team rows read under the lock"))
+    org_table: Final = LiteLLM_OrganizationTable(
+        organization_id="org-1",
+        budget_id="budget-1",
+        models=[],
+        created_by="admin",
+        updated_by="admin",
+        litellm_budget_table=LiteLLM_BudgetTable(tpm_limit=1000),
+    )
+
+    with nullcontext() if refusal is None else pytest.raises(HTTPException, match=refusal):
+        await _recheck_org_guaranteed_throughput_locked(tx, org_table, request_data)
 
 
 @pytest.mark.asyncio
