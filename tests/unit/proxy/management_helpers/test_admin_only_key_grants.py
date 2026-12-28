@@ -1,0 +1,65 @@
+from collections.abc import Mapping
+from typing import Final
+
+import pytest
+
+from litellm.models.object_permission import LiteLLM_ObjectPermissionTable, StoredProfileGrantError
+from litellm.models.verification_token import LiteLLM_VerificationToken
+from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
+
+MEMBER_ROUTES: Final = frozenset({"llm_api_routes", "info_routes"})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"permissions": {"get_spend_routes": True}},
+        {"agent_id": "agent-1"},
+        {"config": {"model_list": [{"model_name": "private"}]}},
+        {"allowed_routes": ["management_routes"]},
+        {"allowed_routes": ["llm_api_routes", "/global/spend/teams"]},
+        {"metadata": {"allowed_passthrough_routes": ["/private"]}},
+        {"metadata": {"allowed_vector_store_indexes": [{"index_name": "private", "index_permissions": ["read"]}]}},
+        {"metadata": {"disable_global_guardrails": True}},
+        {"metadata": {"opted_out_global_guardrails": ["pii"]}},
+    ],
+)
+def test_a_grant_only_an_admin_can_set_is_reported(stored: Mapping[str, object]) -> None:
+    assert key_has_admin_only_grants(LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES)
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {},
+        {"allowed_routes": None},
+        {"allowed_routes": ["llm_api_routes", "info_routes"]},
+        {"config": {"temperature": 0}},
+        {
+            "rpm_limit": 50,
+            "models": ["model-a"],
+            "metadata": {
+                "service_account_id": "ci",
+                "allowed_passthrough_routes": [],
+                "disable_global_guardrails": False,
+            },
+        },
+    ],
+)
+def test_settings_a_member_could_have_chosen_are_not_reported(stored: Mapping[str, object]) -> None:
+    assert not key_has_admin_only_grants(LiteLLM_VerificationToken.model_validate(stored), None, MEMBER_ROUTES)
+
+
+@pytest.mark.parametrize(
+    "permission, reported",
+    [
+        ({"mcp_auth_profiles": {"server-1": "finance"}}, True),
+        ({"mcp_auth_profiles": StoredProfileGrantError.UNAVAILABLE}, True),
+        ({"apps": ["app-1"]}, True),
+        ({"mcp_servers": ["server-1", "all-proxy-mcpservers"]}, True),
+        ({"mcp_servers": ["server-1"], "vector_stores": ["store-1"], "models": ["model-a"]}, False),
+    ],
+)
+def test_object_permission_grants(permission: Mapping[str, object], reported: bool) -> None:
+    linked: Final = LiteLLM_ObjectPermissionTable.model_validate({"object_permission_id": "permission-1", **permission})
+    assert key_has_admin_only_grants(LiteLLM_VerificationToken(), linked, MEMBER_ROUTES) is reported

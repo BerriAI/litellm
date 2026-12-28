@@ -17244,13 +17244,18 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
 
 
 async def _regenerate_team_key(
-    caller: str, key_owner: str | None, permissions: list[str], body: Mapping[str, object]
+    caller: str,
+    key_owner: str | None,
+    permissions: list[str],
+    body: Mapping[str, object],
+    stored_fields: Mapping[str, object] = MappingProxyType({}),
+    object_permission: LiteLLM_ObjectPermissionTable | None = None,
 ) -> Mapping[str, object]:
     from litellm.proxy._types import RegenerateKeyRequest
     from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
 
     stored: Final = LiteLLM_VerificationToken(
-        token="hashed-shared", team_id="team-1", user_id=key_owner, rpm_limit=50, key_alias="shared"
+        token="hashed-shared", team_id="team-1", user_id=key_owner, rpm_limit=50, key_alias="shared", **stored_fields
     )
     repository: Final = MagicMock()
     repository.table.find_unique = AsyncMock(return_value=stored)
@@ -17267,6 +17272,7 @@ async def _regenerate_team_key(
         patch(f"{endpoints}.VerificationTokenRepository", return_value=repository),
         patch(f"{endpoints}.get_team_object", get_team),
         patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", get_team),
+        patch(f"{endpoints}.get_object_permission", AsyncMock(return_value=object_permission)),
     ):
         await regenerate_key_fn(
             key=None,
@@ -17317,6 +17323,47 @@ async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_ow
         await _regenerate_team_key("member", None, ["/key/regenerate"], body)
     assert exc.value.code == "403"
     assert "cannot change its settings" in exc.value.message
+
+
+_SPEND_ACCESS: Final = MappingProxyType({"permissions": {"get_spend_routes": True}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stored_fields, object_permission",
+    [
+        (_SPEND_ACCESS, None),
+        ({"allowed_routes": ["management_routes"]}, None),
+        (
+            {"object_permission_id": "permission-1"},
+            LiteLLM_ObjectPermissionTable(object_permission_id="permission-1", apps=["app-1"]),
+        ),
+    ],
+    ids=["permissions", "routes", "linked_object_permission"],
+)
+async def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
+    stored_fields: Mapping[str, object], object_permission: LiteLLM_ObjectPermissionTable | None
+) -> None:
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored_fields, object_permission)
+    assert exc.value.code == "403"
+    assert "only an admin can grant" in exc.value.message
+
+
+@pytest.mark.asyncio
+async def test_team_admin_still_rotates_an_ownerless_key_with_access_only_an_admin_can_grant() -> None:
+    written: Final = await _regenerate_team_key("team-admin", None, ["/key/regenerate"], {}, _SPEND_ACCESS)
+    assert written["token"] not in ("hashed-shared", None)
+
+
+@pytest.mark.asyncio
+async def test_member_rotates_an_ownerless_key_holding_the_proxys_default_routes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "default_key_generate_params", {"allowed_routes": ["/v1/chat/completions"]})
+    stored: Final = MappingProxyType({"allowed_routes": ["/v1/chat/completions"]})
+    written: Final = await _regenerate_team_key("member", None, ["/key/regenerate"], {}, stored)
+    assert written["token"] not in ("hashed-shared", None)
 
 
 @pytest.mark.asyncio

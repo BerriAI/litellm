@@ -87,6 +87,7 @@ from litellm.proxy.auth.auth_checks import (  # noqa: F401  # legacy module expo
     delete_cache_key_objects,
     get_jwt_key_mapping_cache_keys_for_token,
     get_key_end_user_budget_id,
+    get_object_permission,
     get_org_object,
     get_project_object,
     get_team_object,
@@ -192,6 +193,7 @@ from litellm.proxy.management_helpers.access_group_key_sync import (
     sync_key_regeneration_access_group_membership,
     sync_key_update_access_group_membership,
 )
+from litellm.proxy.management_helpers.admin_only_key_grants import key_has_admin_only_grants
 from litellm.proxy.management_helpers.audit_logs import create_object_audit_log, track_audit_task, with_audit_actor
 from litellm.proxy.management_helpers.budget_limits_usage import budget_limit_windows, build_budget_limits_usage
 from litellm.proxy.management_helpers.holder_permissions import (
@@ -691,6 +693,43 @@ def _regenerate_request_as_update_request(key: str, data: RegenerateKeyRequest) 
 
 
 _ROTATION_ONLY_FIELDS: Final = frozenset({"key", "new_key", "grace_period"})
+_REGENERATE_FORBIDDEN_ERROR: Final = "You are not authorized to regenerate this key"
+
+
+async def _member_regenerate_denial(
+    data: RegenerateKeyRequest | None,
+    key: LiteLLM_VerificationToken,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> str | None:
+    if key.team_id is None or key.user_id:
+        return _REGENERATE_FORBIDDEN_ERROR
+    if data is not None and not data.model_fields_set <= _ROTATION_ONLY_FIELDS:
+        return (
+            "Team members can regenerate a team key that has no owner, but cannot change its settings "
+            "in the same request. Send only key, new_key, and grace_period."
+        )
+    object_permission: Final = (
+        await get_object_permission(
+            key.object_permission_id,
+            prisma_client,
+            user_api_key_cache,
+            check_db_only=True,
+            require_profile_grants=True,
+        )
+        if key.object_permission_id
+        else None
+    )
+    if key_has_admin_only_grants(
+        key=key,
+        object_permission=object_permission,
+        member_allowed_routes=_NON_ADMIN_SAFE_ALLOWED_ROUTES_PRESETS.union(_configured_default_allowed_routes() or ()),
+    ):
+        return (
+            "This key has access that only an admin can grant, so a team member cannot regenerate it. "
+            "Ask a team admin or proxy admin to regenerate it."
+        )
+    return None
 
 
 class _LegacyDumpable(Protocol):
@@ -6689,6 +6728,34 @@ async def can_modify_verification_token(
     return False
 
 
+async def _enforce_caller_can_regenerate_key(
+    data: RegenerateKeyRequest | None,
+    key: LiteLLM_VerificationToken,
+    user_api_key_dict: UserAPIKeyAuth,
+    prisma_client: PrismaClient,
+    user_api_key_cache: UserApiKeyCache,
+) -> None:
+    if await can_modify_verification_token(
+        key_info=key,
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+    ):
+        return
+    denial: Final = await _member_regenerate_denial(
+        data=data, key=key, prisma_client=prisma_client, user_api_key_cache=user_api_key_cache
+    )
+    if denial is None and await can_modify_verification_token(
+        key_info=key,
+        user_api_key_cache=user_api_key_cache,
+        user_api_key_dict=user_api_key_dict,
+        prisma_client=prisma_client,
+        team_member_route=KeyManagementRoutes.KEY_REGENERATE,
+    ):
+        return
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": denial or _REGENERATE_FORBIDDEN_ERROR})
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def delete_verification_tokens(
     tokens: list,
@@ -7772,30 +7839,13 @@ async def regenerate_key_fn(
         )
 
         # check if user has ownership permission to regenerate key
-        is_ownerless_team_key: Final = _key_in_db.team_id is not None and not _key_in_db.user_id
-        sends_settings: Final = (
-            is_ownerless_team_key and data is not None and not data.model_fields_set <= _ROTATION_ONLY_FIELDS
-        )
-        if not await can_modify_verification_token(
-            key_info=_key_in_db,
-            user_api_key_cache=user_api_key_cache,
+        await _enforce_caller_can_regenerate_key(
+            data=data,
+            key=_key_in_db,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
-            team_member_route=(
-                KeyManagementRoutes.KEY_REGENERATE if is_ownerless_team_key and not sends_settings else None
-            ),
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail={
-                    "error": (
-                        "Team members can regenerate a team key that has no owner, but cannot change its settings "
-                        "in the same request. Send only key, new_key, and grace_period."
-                        if sends_settings
-                        else "You are not authorized to regenerate this key"
-                    )
-                },
-            )
+            user_api_key_cache=user_api_key_cache,
+        )
         check_denied_passthrough_routes_caller_permission(
             data,
             user_api_key_dict,

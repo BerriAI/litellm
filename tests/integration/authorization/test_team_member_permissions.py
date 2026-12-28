@@ -524,3 +524,49 @@ def test_member_rotating_a_team_key_nobody_owns_cannot_change_its_settings(gatew
         scenario.cleanups.callback(delete_key_if_present, gateway, replacement)
         assert _ownership_and_limits(replacement) == before
         assert _key_status(gateway, shared) == 200
+
+
+@pytest.mark.parametrize(
+    "grant",
+    [
+        {"permissions": {"get_spend_routes": True}},
+        {"allowed_routes": ["management_routes"]},
+        {"allowed_passthrough_routes": ["/private-upstream"]},
+        {"metadata": {"disable_global_guardrails": True}},
+        {"object_permission": {"mcp_servers": ["all-proxy-mcpservers"]}},
+    ],
+    ids=["permissions", "routes", "passthrough_routes", "guardrail_opt_out", "all_mcp_servers"],
+)
+def test_member_cannot_take_over_an_ownerless_key_with_access_only_an_admin_can_grant(
+    gateway: Gateway, grant: dict[str, JsonValue]
+) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(team_member_permissions=["/key/regenerate"])
+        member_key: Final = scenario.key(user_id=scenario.member(team))
+        team_admin_key: Final = scenario.key(user_id=scenario.member(team, role="admin"))
+        privileged: Final = _ownerless_team_key(gateway, scenario, team, **grant)
+        before: Final = _team_key_row(privileged)
+        refused: Final = gateway.request("POST", "/key/regenerate", {"key": privileged}, key=member_key)
+        _refused(refused, 403)
+        assert "only an admin can grant" in refused.text
+        assert _team_key_row(privileged) == before
+        rotated: Final = gateway.request("POST", "/key/regenerate", {"key": privileged}, key=team_admin_key)
+        assert rotated.status_code == 200, rotated.text
+        scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
+
+
+def test_member_rotates_an_ownerless_key_limited_to_model_calls(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team(team_member_permissions=["/key/regenerate"])
+        member_key: Final = scenario.key(user_id=scenario.member(team))
+        shared: Final = _ownerless_team_key(
+            gateway,
+            scenario,
+            team,
+            key_type="llm_api",
+            metadata={"service_account_id": "ci"},
+            object_permission={"vector_stores": []},
+        )
+        rotated: Final = gateway.request("POST", "/key/regenerate", {"key": shared}, key=member_key)
+        assert rotated.status_code == 200, rotated.text
+        scenario.cleanups.callback(delete_key_if_present, gateway, string_value(rotated.json()["key"]))
