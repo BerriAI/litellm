@@ -1144,15 +1144,12 @@ def test_snowflake_claude_gets_thinking_and_text_in_the_order_written(turn: dict
 
 _SHARED_OPENAI_PARAMS: Final = {
     "response_format": {"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}},
-    "n": 2,
     "parallel_tool_calls": False,
 }
 _NON_REASONING_OPENAI_PARAMS: Final = {
     "stop": ["END"],
     "frequency_penalty": 0.5,
     "presence_penalty": 0.5,
-    "logprobs": True,
-    "top_logprobs": 2,
     "logit_bias": {"50256": -100},
 }
 
@@ -1203,33 +1200,47 @@ def test_openai_models_send_the_params_cortex_supports_for_them(
     ("model", "params"),
     [
         ("openai-gpt-5", {"stop": ["END"]}),
-        ("openai-gpt-5", {"logprobs": True}),
+        ("openai-gpt-4.1", {"n": 2}),
+        ("openai-gpt-4.1", {"logprobs": True, "top_logprobs": 2}),
         ("openai-gpt-4.1", {"reasoning_effort": "low"}),
         ("llama3.1-70b", {"stop": ["END"]}),
         ("llama3.1-70b", {"response_format": {"type": "json_object"}}),
     ],
 )
-def test_params_cortex_or_openai_would_not_honor_are_still_rejected(model: str, params: Mapping[str, object]) -> None:
+def test_params_a_snowflake_model_cannot_fully_serve_are_still_rejected(model: str, params: Mapping[str, object]) -> None:
     with pytest.raises(litellm.UnsupportedParamsError):
         _cortex_completion(model, params)
 
 
 @pytest.mark.usefixtures("local_model_cost_map")
-def test_cost_map_flag_decides_reasoning_for_an_openai_model_with_an_unfamiliar_name() -> None:
-    litellm.register_model(
-        {
-            "snowflake/openai-next": {
-                "litellm_provider": "snowflake",
-                "mode": "chat",
-                "input_cost_per_token": 1e-06,
-                "output_cost_per_token": 1e-06,
-                "supports_reasoning": True,
+@pytest.mark.parametrize(
+    ("row", "accepted", "refused"),
+    [
+        (None, "reasoning_effort", "stop"),
+        ({}, "reasoning_effort", "stop"),
+        ({"supports_reasoning": True}, "reasoning_effort", "stop"),
+        ({"supports_reasoning": False}, "stop", "reasoning_effort"),
+    ],
+    ids=["unlisted", "priced_only", "flag_true", "flag_false"],
+)
+def test_cost_map_decides_whether_an_openai_model_takes_reasoning_params(
+    row: Mapping[str, object] | None, accepted: str, refused: str
+) -> None:
+    if row is not None:
+        litellm.register_model(
+            {
+                "snowflake/openai-next": {
+                    "litellm_provider": "snowflake",
+                    "mode": "chat",
+                    "input_cost_per_token": 1e-06,
+                    "output_cost_per_token": 1e-06,
+                    **row,
+                }
             }
-        }
-    )
+        )
 
     supported: Final = litellm.get_supported_openai_params(model="openai-next", custom_llm_provider="snowflake")
 
     assert supported is not None
-    assert "reasoning_effort" in supported
-    assert "stop" not in supported
+    assert accepted in supported
+    assert refused not in supported

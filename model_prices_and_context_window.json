@@ -80529,6 +80529,7 @@
         "supports_vision": true,
         "supports_prompt_caching": true,
         "supports_system_messages": true,
+        "supports_reasoning": false,
         "supports_response_schema": true
     },
     "snowflake/openai-gpt-5": {

@@ -18,10 +18,10 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from typing_extensions import ReadOnly
 
-import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
+from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import with_forwarded_text_offsets, without_text_offsets
 from litellm.litellm_core_utils.prompt_templates.factory import (
     anthropic_process_openai_file_message,
@@ -74,19 +74,10 @@ _CORTEX_ENDPOINT_SUFFIXES: Final = (
     f"/{_CORTEX_CHAT_COMPLETIONS_ROUTE}",
 )
 
-# Cortex honors these for OpenAI models only and ignores them for every other family.
-# Ref: "Detailed compatibility chart" in the Cortex REST API docs.
-_OPENAI_MODEL_PARAMS: Final = ("response_format", "n", "parallel_tool_calls")
+# Ref: "Detailed compatibility chart" in the Cortex REST API docs. Cortex ignores these for every other family.
+_OPENAI_MODEL_PARAMS: Final = ("response_format", "parallel_tool_calls")
 # OpenAI rejects these on its reasoning models, so they are only offered for the others.
-_OPENAI_NON_REASONING_MODEL_PARAMS: Final = (
-    "stop",
-    "frequency_penalty",
-    "presence_penalty",
-    "logprobs",
-    "top_logprobs",
-    "logit_bias",
-)
-_OPENAI_REASONING_MODEL_PREFIXES: Final = ("openai-gpt-5", "openai-gpt-6", "openai-o")
+_OPENAI_NON_REASONING_MODEL_PARAMS: Final = ("stop", "frequency_penalty", "presence_penalty", "logit_bias")
 
 
 class _AnthropicContentBlock(TypedDict, total=False):
@@ -134,6 +125,12 @@ def is_snowflake_claude_model(model: str) -> bool:
     """Return True if model name (after stripping snowflake/ prefix) is a Claude model."""
     name: Final = model.lower().removeprefix("snowflake/")
     return any(name.startswith(p) for p in _CLAUDE_MODEL_PREFIXES)
+
+
+def _is_openai_reasoning_model(name: str) -> bool:
+    """Only an explicit false in the cost map turns this off, so an unlisted model gets OpenAI's current behavior."""
+    row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
+    return row.get("supports_reasoning") is not False
 
 
 def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
@@ -314,9 +311,7 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
         name: Final = model.lower().removeprefix("snowflake/")
         if name.startswith("openai-"):
             params.extend(_OPENAI_MODEL_PARAMS)
-            if litellm.supports_reasoning(model=name, custom_llm_provider="snowflake") or name.startswith(
-                _OPENAI_REASONING_MODEL_PREFIXES
-            ):
+            if _is_openai_reasoning_model(name):
                 params.append("reasoning_effort")
             else:
                 params.extend(_OPENAI_NON_REASONING_MODEL_PARAMS)
