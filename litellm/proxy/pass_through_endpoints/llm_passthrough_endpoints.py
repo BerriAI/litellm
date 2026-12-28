@@ -5021,13 +5021,27 @@ async def _soniox_has_unsupported_content_controls(
         LiteLLMProxyRequestSetup,
         add_guardrails_from_auth_metadata,
         add_guardrails_from_policy_engine,
+        guardrail_request_context,
     )
+    from litellm.proxy.proxy_server import general_settings_view
     from litellm.types.guardrails import GuardrailEventHooks
 
     metadata: Final = LiteLLMProxyRequestSetup.add_team_and_project_level_controls(
         auth, {"tags": list(LiteLLMProxyRequestSetup.get_inherited_tags(auth))}
     )
-    data: Final = guardrail_request_data_with_streaming({"model": model_group, "metadata": metadata}, is_streaming=True)
+    request_context: Final = guardrail_request_context(request, general_settings_view(), auth)
+    data: Final = guardrail_request_data_with_streaming(
+        {
+            "model": model_group,
+            "metadata": metadata,
+            "proxy_server_request": {
+                "url": request_context["url"],
+                "method": request_context["method"],
+                "headers": redact_caller_secrets(request_context["headers"], auth),
+            },
+        },
+        is_streaming=True,
+    )
     LiteLLMProxyRequestSetup.apply_client_tag_policy_pre_auth(request, data, auth, passthrough_key_header=key_header)
     add_guardrails_from_auth_metadata(auth, data, "metadata")
     await add_guardrails_from_policy_engine(data, "metadata", auth)
@@ -5102,6 +5116,7 @@ def _soniox_auth_seconds_remaining(auth: UserAPIKeyAuth, now: datetime) -> float
 
 
 _SONIOX_SETUP_MAX_BYTES: Final = 16 * 1024
+_SONIOX_SETUP_TIMEOUT_SECONDS: Final = 10
 
 
 async def _prepare_soniox_session(
@@ -5113,7 +5128,9 @@ async def _prepare_soniox_session(
         websocket.scope, configured_max_request_size_mb() if premium_user is True else None, {}
     )
     try:
-        message: Final[Mapping[str, object]] = await asyncio.wait_for(websocket.receive(), timeout=10)
+        message: Final[Mapping[str, object]] = await asyncio.wait_for(
+            websocket.receive(), timeout=_SONIOX_SETUP_TIMEOUT_SECONDS
+        )
         if message["type"] == "websocket.disconnect":
             return None
         auth_remaining: Final = _soniox_auth_seconds_remaining(auth, datetime.now(timezone.utc))
@@ -5142,7 +5159,13 @@ async def _prepare_soniox_session(
             )
     except WebSocketDisconnect:
         return None
-    except (ValueError, asyncio.TimeoutError, RecursionError):
+    except asyncio.TimeoutError:
+        await websocket.close(
+            code=1008,
+            reason=f"Soniox setup timed out: send the configuration within {_SONIOX_SETUP_TIMEOUT_SECONDS} seconds",
+        )
+        return None
+    except (ValueError, RecursionError):
         pass
     await websocket.close(
         code=1008,

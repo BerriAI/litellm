@@ -9430,7 +9430,7 @@ async def test_soniox_refuses_active_v2_policy_hooks_but_allows_observers(
         selection = Selection(name="opt-in-policy", activation=Activation.opt_in)
 
     monkeypatch.setattr(litellm, "callbacks", [Observer()])
-    request: Final = Request({"type": "http", "headers": []})
+    request: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": []})
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
     monkeypatch.setattr(litellm, "callbacks", [Policy()])
     assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
@@ -9470,7 +9470,7 @@ async def test_soniox_refuses_legacy_streaming_filters(monkeypatch: pytest.Monke
                 if chunk != "redact":
                     yield chunk
 
-    request: Final = Request({"type": "http", "headers": []})
+    request: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": []})
     monkeypatch.setattr(litellm, "callbacks", [CustomLogger()])
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
     monkeypatch.setattr(litellm, "callbacks", [IteratorFilter() if iterator else ChunkFilter()])
@@ -9486,11 +9486,51 @@ async def test_soniox_refuses_guardrail_only_for_the_team_that_uses_it(monkeypat
     monkeypatch.setattr(proxy_server, "premium_user", True)
     guardrail: Final = CustomGuardrail(guardrail_name="team-only", event_hook=GuardrailEventHooks.during_call)
     monkeypatch.setattr(litellm, "callbacks", [guardrail])
-    request: Final = Request({"type": "http", "headers": []})
+    request: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": []})
 
     assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", request, "")
     assert await _soniox_has_unsupported_content_controls(
         UserAPIKeyAuth(team_metadata={"guardrails": ["team-only"]}), "soniox-rt", request, ""
+    )
+
+
+@pytest.mark.parametrize("tagged_mode", ["pre_call", "during_call"])
+async def test_soniox_refuses_a_guardrail_that_a_header_tag_turns_on(
+    monkeypatch: pytest.MonkeyPatch, tagged_mode: str
+) -> None:
+    from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy import proxy_server
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _soniox_has_unsupported_content_controls
+    from litellm.types.guardrails import Mode
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    guardrail: Final = CustomGuardrail(
+        guardrail_name="audit-on-tag",
+        event_hook=Mode(tags={"audited": tagged_mode}, default="logging_only"),
+        default_on=True,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [guardrail])
+    untagged: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": []})
+    tagged: Final = Request({"type": "http", "method": "GET", "path": "/soniox", "headers": [(b"x-litellm-tags", b"audited")]})
+
+    assert not await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", untagged, "")
+    assert await _soniox_has_unsupported_content_controls(UserAPIKeyAuth(), "soniox-rt", tagged, "")
+
+
+async def test_soniox_says_the_setup_timed_out_when_no_configuration_arrives(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints import llm_passthrough_endpoints
+
+    monkeypatch.setattr(llm_passthrough_endpoints, "_SONIOX_SETUP_TIMEOUT_SECONDS", 0.01)
+    socket: Final = _client_websocket(_pending_receive)
+    socket.scope = {"type": "websocket", "path": "/soniox", "headers": []}
+
+    session: Final = await llm_passthrough_endpoints._prepare_soniox_session(
+        socket, "test-key", "stt-rt-v4", 0.0001, UserAPIKeyAuth(), None
+    )
+
+    assert session is None
+    socket.close.assert_awaited_once_with(
+        code=1008, reason="Soniox setup timed out: send the configuration within 0.01 seconds"
     )
 
 
