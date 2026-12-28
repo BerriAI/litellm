@@ -20,7 +20,6 @@ _DEFS_CONTAINERS: Final = ("$defs", "definitions")
 _DEFINITION_BLOCKS: Final = frozenset({"$defs", "definitions", "components"})
 _REFERENCE_KEYWORDS: Final = frozenset({"$ref", *_DYNAMIC_REF_KEYWORDS})
 _NOT: Final = frozenset({"not"})
-_NO_NAMES: Final[frozenset[str]] = frozenset()
 
 
 def _schema_properties(schema: Mapping[str, object]) -> Mapping[str, object]:
@@ -624,16 +623,15 @@ def _keywords_kept_uncapped(node: Mapping[str, object], root: Mapping[str, objec
 
 
 def _one_of_is_exclusive(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
-    """Whether the declared types, or a tag every object branch carries, show that no value matches two branches."""
+    """Whether the declared types, or a tag every object branch requires, show that no value matches two branches."""
     if "oneOf" not in node:
         return True
     branches: Final = tuple(_branch_with_ref_resolved(branch, root) for branch in _list_at(node, "oneOf"))
     types: Final = tuple(map(_declared_types, branches))
     if not all(types) or not _all_distinct(chain.from_iterable(names - {"object"} for names in types)):
         return False
-    discriminator: Final = (_schema_at(node, "discriminator") or _EMPTY_SCHEMA).get("propertyName")
     tags: Final = tuple(
-        _tag_values(branch, discriminator) for branch, names in zip(branches, types, strict=True) if "object" in names
+        _required_tag_values(branch) for branch, names in zip(branches, types, strict=True) if "object" in names
     )
     return len(tags) < 2 or any(
         all(name in values for values in tags) and _all_distinct(chain.from_iterable(values[name] for values in tags))
@@ -660,11 +658,10 @@ def _declared_types(branch: Mapping[str, object]) -> frozenset[str]:
     return frozenset(name for name in declared if isinstance(name, str))
 
 
-def _tag_values(branch: Mapping[str, object], discriminator: object) -> Mapping[str, frozenset[_TagValue]]:
-    """The values each property that has to be sent may take, where a ``discriminator`` also says its tag is sent."""
+def _required_tag_values(branch: Mapping[str, object]) -> Mapping[str, frozenset[_TagValue]]:
     properties: Final = _schema_properties(branch)
-    sent: Final = _schema_required_names(branch) | ({discriminator} if isinstance(discriminator, str) else _NO_NAMES)
-    return {name: values for name in properties if name in sent and (values := _literal_values(properties, name))}
+    required: Final = _schema_required_names(branch)
+    return {name: values for name in properties if name in required and (values := _literal_values(properties, name))}
 
 
 def _literal_values(properties: Mapping[str, object], name: str) -> frozenset[_TagValue]:

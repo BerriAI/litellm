@@ -140587,6 +140587,7 @@
         "bedrock_provider_config": {
             "use_openai_responses_path": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 2.75e-07,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-07,
         "cache_read_input_token_cost": 2.2e-08,
@@ -140634,6 +140635,7 @@
         "bedrock_provider_config": {
             "use_openai_responses_path": true
         },
+        "bedrock_supports_converse_tool_max_items_above_10000": false,
         "cache_creation_input_token_cost": 2.75e-06,
         "cache_creation_input_token_cost_above_272k_tokens": 5.5e-06,
         "cache_read_input_token_cost": 2.2e-07,

@@ -16435,3 +16435,25 @@ def test_converse_lowers_a_tool_max_items_only_for_the_models_that_refuse_it(mod
 
     assert request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"] == schema(sent_max_items)
     assert tools[0]["function"]["parameters"] == schema(20_000)
+
+
+def test_converse_lowers_a_tool_max_items_beside_a_not_that_holds_a_reference() -> None:
+    parameters: Final = {
+        "type": "object",
+        "properties": {
+            "tags": {"type": "array", "items": {"type": "string"}, "maxItems": 20_000},
+            "other": {"not": {"$ref": "#/$defs/Banned"}},
+        },
+        "$defs": {"Banned": {"type": "array", "maxItems": 30_000}},
+    }
+    request: Final = AmazonConverseConfig()._transform_request(
+        model="us.openai.gpt-6.2-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"tools": [{"type": "function", "function": {"name": "reply", "parameters": parameters}}]},
+        litellm_params={},
+        headers={},
+    )
+
+    sent: Final = request["toolConfig"]["tools"][0]["toolSpec"]["inputSchema"]["json"]["properties"]
+    assert sent["tags"]["maxItems"] == 10_000
+    assert sent["other"] == {"not": {"type": "array", "maxItems": 30_000}}

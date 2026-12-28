@@ -1180,13 +1180,14 @@ class TestCapSchemaKeywords:
                     {**_tagged({"const": "b"}), "required": []},
                 ]
             },
-            lambda tags: {
-                "discriminator": {"propertyName": ["kind"]},
-                "oneOf": [
-                    {**_tagged({"const": "a"}, tags=tags), "required": []},
-                    {**_tagged({"const": "b"}), "required": []},
-                ],
-            },
+            lambda tags: _discriminated(
+                {
+                    "type": "object",
+                    "properties": {"kind": {"const": "many", "default": "many"}, "tags": tags},
+                    "required": ["tags"],
+                },
+                {"type": "object", "properties": {"kind": {"const": "one", "default": "one"}}},
+            ),
             lambda tags: _discriminated(_tagged({"const": 1}, tags=tags), _tagged({"const": 1.0})),
             lambda tags: _discriminated(
                 {"properties": {"kind": {"const": "a"}, "tags": tags}, "required": ["kind"]},
@@ -1205,7 +1206,7 @@ class TestCapSchemaKeywords:
             "shared_tag",
             "open_tag",
             "optional_tag_without_discriminator",
-            "optional_tag_with_malformed_discriminator",
+            "discriminator_tag_with_a_default",
             "equal_number_tags",
             "untyped_tagged",
             "if",
@@ -1270,17 +1271,6 @@ class TestCapSchemaKeywords:
                     _tagged({"const": True}),
                 ]
             },
-            lambda bound: _discriminated(
-                {
-                    "type": "object",
-                    "properties": {
-                        "kind": {"const": "many", "default": "many"},
-                        "tags": {"type": "array", "maxItems": bound},
-                    },
-                    "required": ["tags"],
-                },
-                {"type": "object", "properties": {"kind": {"const": "one", "default": "one"}}},
-            ),
         ],
         ids=[
             "nullable",
@@ -1291,7 +1281,6 @@ class TestCapSchemaKeywords:
             "type_beside_ref",
             "properties_beside_tagged_ref",
             "number_and_boolean_tags",
-            "discriminator_tag_with_a_default",
         ],
     )
     def test_lowers_a_one_of_whose_branches_cannot_both_match(self, schema):
