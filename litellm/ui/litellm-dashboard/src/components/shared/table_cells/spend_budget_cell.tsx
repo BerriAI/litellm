@@ -22,14 +22,20 @@ export const getSpendBudgetMeterTone = (pct: number): "default" | "warning" | "o
   return "default";
 };
 
+const formatBudget = (budget: number, budgetDecimals: number | undefined): string => {
+  if (budgetDecimals !== undefined || Number.isInteger(budget) || !Number.isFinite(budget))
+    return formatNumberWithCommas(budget, budgetDecimals ?? 0);
+  return budget.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+};
+
 const getBudgetLabel = (
   budget: number | null,
   usesTeamMemberBudget: boolean,
   memberSpendText: string,
-  budgetDecimals: number,
+  budgetDecimals: number | undefined,
 ): string => {
   if (budget === null) return i18n.t("shared.tableCells.spendBudgetCell.unlimited");
-  const formattedBudget = formatNumberWithCommas(budget, budgetDecimals);
+  const formattedBudget = formatBudget(budget, budgetDecimals);
   if (usesTeamMemberBudget)
     return i18n.t("shared.tableCells.spendBudgetCell.memberBudget", {
       spend: memberSpendText,
@@ -42,10 +48,10 @@ const getMeterValueText = (
   hasBudget: boolean,
   budget: number | null,
   meterSpendText: string,
-  budgetDecimals: number,
+  budgetDecimals: number | undefined,
 ): string => {
   if (!hasBudget || budget === null) return "";
-  const formattedBudget = formatNumberWithCommas(budget, budgetDecimals);
+  const formattedBudget = formatBudget(budget, budgetDecimals);
   return i18n.t("shared.tableCells.spendBudgetCell.meterValue", { spend: meterSpendText, budget: formattedBudget });
 };
 
@@ -55,7 +61,7 @@ export function SpendBudgetCell({
   teamMemberGate = null,
   inheritedGates = [],
   spendDecimals = 4,
-  budgetDecimals = 0,
+  budgetDecimals,
 }: SpendBudgetCellProps) {
   const { t } = useTranslation();
   const spendValue = typeof spend === "number" && !Number.isNaN(spend) ? spend : 0;

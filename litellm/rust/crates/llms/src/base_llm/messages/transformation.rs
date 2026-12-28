@@ -108,6 +108,10 @@ pub trait MessagesAuth {
         )
         .map(FederatedEnvironment::Validated)
     }
+
+    fn skips_module_api_key(&self, _litellm_params: &LitellmParams) -> bool {
+        false
+    }
 }
 
 /// How a Messages provider's body and headers differ from the request the caller sent: every edit
@@ -126,6 +130,13 @@ pub trait MessagesDialect {
         _capabilities: &MessagesModelCapabilities,
     ) -> Result<MessagesRequest, Error> {
         Ok(request)
+    }
+    fn without_dropped_thinking(
+        &self,
+        request: MessagesRequest,
+        _context: &MessagesTransformContext,
+    ) -> MessagesRequest {
+        request
     }
     /// The requested params the call logs as its model parameters.
     fn logged_params(

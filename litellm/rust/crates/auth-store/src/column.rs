@@ -20,7 +20,7 @@ pub(crate) fn nullable<V: FromValue>(
     name: &'static str,
     raw: Option<&RawJson>,
 ) -> Result<Option<V>, Error> {
-    unset_or(name, parsed(name, raw)?)
+    unset_or(name, parse_json(name, raw)?)
 }
 
 /// [`nullable`] for a field the model's `set_model_info` validator runs `json.loads` on when it
@@ -29,16 +29,16 @@ pub(crate) fn nullable_or_text<V: FromValue>(
     name: &'static str,
     raw: Option<&RawJson>,
 ) -> Result<Option<V>, Error> {
-    unset_or(name, unquoted(name, parsed(name, raw)?)?)
+    unset_or(name, parse_quoted_json(name, parse_json(name, raw)?)?)
 }
 
-fn parsed(name: &'static str, raw: Option<&RawJson>) -> Result<Value, Error> {
+fn parse_json(name: &'static str, raw: Option<&RawJson>) -> Result<Value, Error> {
     raw.map_or(Ok(Value::None), |raw| {
         json::loads(raw.get()).map_err(|_| Error::row(name))
     })
 }
 
-fn unquoted(name: &'static str, value: Value) -> Result<Value, Error> {
+fn parse_quoted_json(name: &'static str, value: Value) -> Result<Value, Error> {
     match value {
         Value::Str(text) => json::loads(&text).map_err(|_| Error::row(name)),
         value => Ok(value),
@@ -55,7 +55,7 @@ fn unset_or<V: FromValue>(name: &'static str, value: Value) -> Result<Option<V>,
 }
 
 /// A column the model requires that the table lets be NULL, or the column it refuses the row for.
-pub(crate) fn required<T>(column: &'static str, value: Option<T>) -> Result<T, Error> {
+pub(crate) fn require_column<T>(column: &'static str, value: Option<T>) -> Result<T, Error> {
     value.ok_or(Error::row(column))
 }
 

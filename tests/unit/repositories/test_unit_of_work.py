@@ -56,22 +56,45 @@ async def test_updates_across_tables_share_one_batch_and_commit_once():
     reset_at = datetime(2026, 8, 3, 12, 0, tzinfo=timezone.utc)
 
     async with spend_reset_unit_of_work(lambda: batch) as uow:
-        uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=reset_at, spend_decrement=1.5, expected_reset_at=None)
-        uow.users.queue_spend_reset(
-            user_id="user-1", budget_reset_at=reset_at, spend_decrement=2.5, expected_reset_at=None
+        uow.keys.queue_spend_reset(
+            token="tok-1",
+            budget_reset_at=reset_at,
+            spend_decrement=1.5,
+            expected_reset_at=None,
+            expected_max_budget=50.0,
+            expected_budget_duration="30d",
         )
-        uow.teams.queue_spend_reset(team_id="team-1", budget_reset_at=None, spend_decrement=0.0, expected_reset_at=None)
+        uow.users.queue_spend_reset(
+            user_id="user-1",
+            budget_reset_at=reset_at,
+            spend_decrement=2.5,
+            expected_reset_at=None,
+            expected_max_budget=None,
+            expected_budget_duration=None,
+        )
+        uow.teams.queue_spend_reset(
+            team_id="team-1",
+            budget_reset_at=None,
+            spend_decrement=0.0,
+            expected_reset_at=None,
+            expected_max_budget=None,
+            expected_budget_duration=None,
+        )
         assert batch.commit_count == 0
 
     assert batch.commit_count == 1
-    assert [call[2]["args"][:4] for call in batch.calls if call[0] == "execute_raw"] == [
-        ("tok-1", "2026-08-03T12:00:00.000000", "1.5", None),
-        ("user-1", "2026-08-03T12:00:00.000000", "2.5", None),
+    assert [
+        call[2]["args"][:4] + (call[2]["args"][5], call[2]["args"][7])
+        for call in batch.calls
+        if call[0] == "execute_raw"
+    ] == [
+        ("tok-1", "2026-08-03T12:00:00.000000", "1.5", None, "50.0", "30d"),
+        ("user-1", "2026-08-03T12:00:00.000000", "2.5", None, None, None),
     ]
     assert [call for call in batch.calls if call[0] != "execute_raw"] == [
         (
             "litellm_teamtable.update_many",
-            {"team_id": "team-1", "budget_reset_at": None},
+            {"team_id": "team-1", "budget_reset_at": None, "budget_duration": None},
             {"spend": {"decrement": 0.0}, "budget_reset_at": None},
         ),
     ]
@@ -82,7 +105,14 @@ async def test_raising_inside_block_skips_commit():
 
     async def _blow_up_mid_transaction():
         async with spend_reset_unit_of_work(lambda: batch) as uow:
-            uow.keys.queue_spend_reset(token="tok-1", budget_reset_at=None, spend_decrement=0.0, expected_reset_at=None)
+            uow.keys.queue_spend_reset(
+                token="tok-1",
+                budget_reset_at=None,
+                spend_decrement=0.0,
+                expected_reset_at=None,
+                expected_max_budget=None,
+                expected_budget_duration=None,
+            )
             raise RuntimeError("boom")
 
     with pytest.raises(RuntimeError, match="boom"):

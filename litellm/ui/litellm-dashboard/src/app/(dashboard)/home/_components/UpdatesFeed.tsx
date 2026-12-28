@@ -3,7 +3,7 @@
 import { ArrowUpRight, Newspaper } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useBlogPosts, type BlogPost } from "@/app/(dashboard)/hooks/blogPosts/useBlogPosts";
-import { useDisableBlogPosts } from "@/app/(dashboard)/hooks/useDisableBlogPosts";
+import { useBlogPostsHidden } from "@/app/(dashboard)/hooks/blogPosts/useBlogPostsHidden";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 
@@ -35,9 +35,9 @@ const Row = ({ children }: { children: React.ReactNode }) => (
 /** Latest posts from the LiteLLM blog RSS feed, via /public/litellm_blog_posts, one row per post. */
 export default function UpdatesFeed({ className }: { className?: string }) {
   const { t } = useTranslation();
-  const disabled = useDisableBlogPosts();
+  const hidden = useBlogPostsHidden();
   const { data, isLoading, isError, refetch } = useBlogPosts();
-  if (disabled) return null;
+  if (hidden) return null;
 
   const posts = data?.posts.slice(0, MAX_ROWS) ?? [];
 

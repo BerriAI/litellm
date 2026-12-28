@@ -36,6 +36,7 @@ from litellm.router_utils.pre_call_checks.io_token_rate_limit_check import (
     async_io_token_refund_failure,
     async_socket_turn_misses_itpm_room,
     deployment_has_io_token_limits,
+    deployment_tpm_tokens,
     get_io_token_rate_limit_request_kwargs,
     io_token_pre_call_check,
     io_token_reconcile_success,
@@ -490,7 +491,7 @@ class ModelRateLimitingCheck(CustomLogger):
             if not model or not total_tokens:
                 return
 
-            await self._async_count_success_tokens(kwargs, f"{model_id}", f"{model}", int(total_tokens))  # pyright: ignore[reportUnknownArgumentType]  # CustomLogger passes an untyped kwargs dict
+            await self._async_count_success_tokens(kwargs, response_obj, f"{model_id}", f"{model}", int(total_tokens))  # pyright: ignore[reportUnknownArgumentType]  # CustomLogger passes an untyped kwargs dict
 
         except Exception as e:
             verbose_router_logger.debug("Error in ModelRateLimitingCheck.async_log_success_event: %s", e)
@@ -506,25 +507,34 @@ class ModelRateLimitingCheck(CustomLogger):
             ),
         )
 
-    def _count_tokens(self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int) -> None:
+    def _count_tokens(
+        self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int, tpm_tokens: int | None = None
+    ) -> None:
         tpm, tpd = self._token_counters(kwargs, model_id, model)
-        self._increment(tpm, tokens, RoutingArgs.ttl)
+        self._increment(tpm, tokens if tpm_tokens is None else tpm_tokens, RoutingArgs.ttl)
         self._increment(tpd, tokens, RoutingArgs.daily_ttl)
 
-    def _count_success_tokens(self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int) -> None:
-        self._count_tokens(kwargs, model_id, model, max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs)))
+    def _count_success_tokens(
+        self, kwargs: Mapping[str, object], response_obj: object, model_id: str, model: str, tokens: int
+    ) -> None:
+        own_tokens: Final = max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+        self._count_tokens(kwargs, model_id, model, own_tokens, deployment_tpm_tokens(kwargs, response_obj, own_tokens))
 
     async def _async_count_success_tokens(
-        self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int
+        self, kwargs: Mapping[str, object], response_obj: object, model_id: str, model: str, tokens: int
     ) -> None:
+        own_tokens: Final = max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
         await self._async_count_tokens(
-            kwargs, model_id, model, max(0, tokens - tokens_of_image_answers_billed_on_failure(kwargs))
+            kwargs, model_id, model, own_tokens, deployment_tpm_tokens(kwargs, response_obj, own_tokens)
         )
 
-    async def _async_count_tokens(self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int) -> None:
+    async def _async_count_tokens(
+        self, kwargs: Mapping[str, object], model_id: str, model: str, tokens: int, tpm_tokens: int | None = None
+    ) -> None:
         tpm, tpd = self._token_counters(kwargs, model_id, model)
-        verbose_router_logger.debug("[TPM TRACKING] Incrementing %s by %s", tpm, tokens)
-        await self.usage.increment(tpm, tokens, RoutingArgs.ttl)
+        counted: Final = tokens if tpm_tokens is None else tpm_tokens
+        verbose_router_logger.debug("[TPM TRACKING] Incrementing %s by %s", tpm, counted)
+        await self.usage.increment(tpm, counted, RoutingArgs.ttl)
         await self.usage.increment(tpd, tokens, RoutingArgs.daily_ttl)
 
     async def async_log_failure_event(
@@ -562,7 +572,7 @@ class ModelRateLimitingCheck(CustomLogger):
             if not model or not total_tokens:
                 return
 
-            self._count_success_tokens(kwargs, f"{model_id}", f"{model}", int(total_tokens))  # pyright: ignore[reportUnknownArgumentType]  # CustomLogger passes an untyped kwargs dict
+            self._count_success_tokens(kwargs, response_obj, f"{model_id}", f"{model}", int(total_tokens))  # pyright: ignore[reportUnknownArgumentType]  # CustomLogger passes an untyped kwargs dict
 
         except Exception as e:
             verbose_router_logger.debug("Error in ModelRateLimitingCheck.log_success_event: %s", e)

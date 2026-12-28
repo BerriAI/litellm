@@ -60,6 +60,37 @@ describe("buildSearchToolPayload", () => {
     expect(buildSearchToolPayload({ ...minimal, description: "" }).search_tool_info).toBeUndefined();
   });
 
+  it("keeps the stored settings the edit form does not show when the provider stays the same", () => {
+    const stored = {
+      search_provider: "litellm_proxy",
+      api_base: "https://proxy.example.com",
+      search_tool_name: "remote-tavily",
+      api_key: "sk-stored",
+      input_cost_per_query: 0.01,
+    };
+    const edited = {
+      search_tool_name: "tool",
+      search_provider: "litellm_proxy",
+      api_key: "sk-stored",
+      input_cost_per_query: 0.02,
+    };
+    const expected = { ...stored, input_cost_per_query: 0.02 };
+
+    expect(buildSearchToolPayload(edited, stored).litellm_params).toStrictEqual(expected);
+  });
+
+  it("drops the stored settings when the edit switches to another provider", () => {
+    const stored = {
+      search_provider: "litellm_proxy",
+      api_base: "https://proxy.example.com",
+      search_tool_name: "remote",
+    };
+
+    expect(JSON.stringify(buildSearchToolPayload({ ...minimal, api_key: "sk-new" }, stored).litellm_params)).toBe(
+      '{"search_provider":"perplexity","api_key":"sk-new"}',
+    );
+  });
+
   it("sends the same wire body with an api key and a description as it did before the params were pruned", () => {
     expect(
       JSON.stringify(buildSearchToolPayload({ ...minimal, api_key: "sk-secret", description: "finds things" })),

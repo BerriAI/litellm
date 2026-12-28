@@ -36,8 +36,8 @@ pub(crate) async fn authenticate<H: AuthHost>(
         Verified::MasterKey { hash, end_user } => Ok(KeyIdentity::MasterKey { hash, end_user }),
         Verified::CachedAdmin { key, end_user } => Ok(KeyIdentity::CachedAdmin { key, end_user }),
         Verified::VirtualKey { key, end_user } => {
-            let principal = identity::key::principal(host, key, end_user).await?;
-            let admitted = crate::admission::key(host, principal, request, settings).await?;
+            let principal = identity::key::resolve_principal(host, key, end_user).await?;
+            let admitted = crate::admission::admit_key(host, principal, request, settings).await?;
             Ok(KeyIdentity::VirtualKey(Box::new(KeyContext::from(
                 admitted,
             ))))
@@ -897,7 +897,7 @@ mod tests {
             ..ScriptedHost::default()
         };
         let context = context(run(&host, "sk-1", "/chat/completions", &settings).await);
-        let owner = context.affiliation.holder.user().and_then(Named::stored);
+        let owner = context.affiliation.holder.user().and_then(Named::as_stored);
         assert_eq!((context.key.as_str(), owner), (key, None));
     }
 
@@ -918,12 +918,12 @@ mod tests {
                 ..virtual_key()
             }),
             team_refreshed_at: Some(at(2)),
-            failing: HashMap::from([(declining, Error::HostDeclined)]),
+            failing: HashMap::from([(declining, Error::NeedsPython)]),
             ..ScriptedHost::default()
         };
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
-            Err(Error::HostDeclined)
+            Err(Error::NeedsPython)
         );
     }
 
@@ -950,6 +950,29 @@ mod tests {
         assert_eq!(
             run(&host, "sk-1", "/chat/completions", &settings).await,
             Err(Error::HostFailed)
+        );
+    }
+
+    #[rstest]
+    #[case::the_presented_key("db_key", Error::KeyUnread)]
+    #[case::its_team("key_team", Error::DatabaseUnavailable)]
+    #[tokio::test]
+    async fn only_an_unavailable_read_of_the_presented_key_leaves_it_unread(
+        settings: KeySettings,
+        #[case] unavailable: &'static str,
+        #[case] expected: Error,
+    ) {
+        let host = ScriptedHost {
+            db: Some(KeyRecord {
+                team_id: Some("t".to_owned()),
+                ..virtual_key()
+            }),
+            failing: HashMap::from([(unavailable, Error::DatabaseUnavailable)]),
+            ..ScriptedHost::default()
+        };
+        assert_eq!(
+            run(&host, "sk-1", "/chat/completions", &settings).await,
+            Err(expected)
         );
     }
 

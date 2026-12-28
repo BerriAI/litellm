@@ -31,6 +31,7 @@ import { Separator } from "@/components/ui/separator";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import i18n from "@/i18n/i18n";
 import { cn } from "@/lib/cva.config";
+import { deriveErrorMessage } from "@/lib/http/client";
 
 import { toast } from "@/lib/toast";
 import {
@@ -40,6 +41,8 @@ import {
   reloadModelCostMap,
   scheduleModelCostMapReload,
 } from "./networking";
+
+const PROXY_REASON_TOAST_MS = 15_000;
 
 interface ReloadStatus {
   scheduled: boolean;
@@ -175,7 +178,7 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
       setReloadStatus(status);
     } catch (error) {
       console.error("Failed to fetch reload status:", error);
-      setReloadStatus(EMPTY_RELOAD_STATUS);
+      setReloadStatus((current) => current ?? EMPTY_RELOAD_STATUS);
     }
   };
 
@@ -223,7 +226,12 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
         await fetchReloadStatus();
         await fetchSourceInfo();
       } else {
-        toast.fromError(t("priceDataReload.toasts.reloadFailed"));
+        toast.error(t("priceDataReload.toasts.reloadFailed"), {
+          description: deriveErrorMessage(response),
+          durationMs: PROXY_REASON_TOAST_MS,
+        });
+        fetchReloadStatus();
+        fetchSourceInfo();
       }
     } catch (error) {
       console.error("Error reloading price data:", error);
@@ -252,9 +260,18 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
       if (response.status === "success") {
         toast.success(t("priceDataReload.toasts.scheduleSuccess", { hours: intervalHours }));
         setShowScheduleModal(false);
+        setReloadStatus((current) => ({
+          ...(current ?? EMPTY_RELOAD_STATUS),
+          scheduled: true,
+          interval_hours: intervalHours,
+          next_run: null,
+        }));
         await fetchReloadStatus();
       } else {
-        toast.fromError(t("priceDataReload.toasts.scheduleFailed"));
+        toast.error(t("priceDataReload.toasts.scheduleFailed"), {
+          description: deriveErrorMessage(response),
+          durationMs: PROXY_REASON_TOAST_MS,
+        });
       }
     } catch (error) {
       console.error("Error scheduling reload:", error);
@@ -276,9 +293,18 @@ const PriceDataReload: React.FC<PriceDataReloadProps> = ({
 
       if (response.status === "success") {
         toast.success(t("priceDataReload.toasts.cancelSuccess"));
+        setReloadStatus((current) => ({
+          ...(current ?? EMPTY_RELOAD_STATUS),
+          scheduled: false,
+          interval_hours: null,
+          next_run: null,
+        }));
         await fetchReloadStatus();
       } else {
-        toast.fromError(t("priceDataReload.toasts.cancelFailed"));
+        toast.error(t("priceDataReload.toasts.cancelFailed"), {
+          description: deriveErrorMessage(response),
+          durationMs: PROXY_REASON_TOAST_MS,
+        });
       }
     } catch (error) {
       console.error("Error cancelling reload:", error);

@@ -20,7 +20,7 @@ pub enum Model<'a> {
 impl<'a> Model<'a> {
     pub(crate) fn read(self) -> Result<Option<&'a str>, Error> {
         match self {
-            Self::Unread => Err(Error::HostDeclined),
+            Self::Unread => Err(Error::NeedsPython),
             Self::Named(model) => Ok(model),
         }
     }

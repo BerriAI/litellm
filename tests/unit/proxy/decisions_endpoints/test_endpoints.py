@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import gzip
 import json
 import random
 import sys
-from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Final, Literal
 
+import httpx
+import jsonschema
 import pytest
 import respx
 from fastapi import FastAPI
@@ -19,13 +23,16 @@ from pydantic import TypeAdapter
 from starlette.routing import Match
 
 import litellm
+from litellm.cost.shared.decisions_pricing import apply_decisions_pricing
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.litellm_core_utils.decisions_pricing import apply_decisions_pricing
+from litellm.litellm_core_utils.model_latest_aliases import expand_model_latest_alias
 from litellm.proxy._lazy_features import LAZY_FEATURES, LazyFeature, attach_lazy_features
-from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy._types import SpendLogsPayload, UserAPIKeyAuth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.proxy.decisions_endpoints.endpoints import decisions, router, systemone
+from litellm.decisions.google_format import GoogleDecisionsRequestBody
+from litellm.proxy.decisions_endpoints.endpoints import decisions, google_decisions, router, systemone
+from litellm.proxy.hooks.proxy_track_cost_callback import ProxyDBLogger
 from litellm.proxy.pass_through_endpoints.pass_through_endpoints import SafeRouteAdder
 from litellm.proxy.proxy_server import (
     app,
@@ -33,6 +40,7 @@ from litellm.proxy.proxy_server import (
     hash_token,
     initialize,
 )
+from litellm.proxy.spend_tracking.spend_tracking_utils import get_logging_payload
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.decisions import DecisionsRequestBody, OpenAIDecisionRequestBody
 from litellm.types.extraction import ExtractionRequestBody
@@ -611,7 +619,7 @@ def test_openai_format_decisions_translate_through_systemone(
         },
     }
     body: Final = response.json()
-    assert body["model"] == _SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST["model"]
+    assert body["model"] == _OPENAI_FORMAT_REQUEST["model"]
     assert body["answers"] == _OPENAI_FORMAT_ANSWERS
     assert body["usage"] == {
         "input_tokens": _INPUT_TOKENS,
@@ -1768,6 +1776,19 @@ def test_with_lazy_routes_disabled_a_config_pass_through_at_v1_decisions_still_w
     assert _serving_endpoint(bare, "/decisions") is decisions
 
 
+def test_the_first_request_at_v1beta_decisions_loads_the_google_decisions_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LITELLM_DISABLE_LAZY_ROUTES", raising=False)
+    bare: Final = FastAPI()
+    attach_lazy_features(bare, (_decisions_feature(),))
+
+    with TestClient(bare, raise_server_exceptions=False) as client:
+        assert client.post("/v1beta/decisions", json={}).status_code != 404
+
+    assert _serving_endpoint(bare, "/v1beta/decisions") is google_decisions
+
+
 @pytest.fixture(scope="module")
 def decisions_openapi() -> dict[str, object]:
     app = FastAPI()
@@ -1792,12 +1813,20 @@ def decisions_openapi() -> dict[str, object]:
             "OpenAIDecisionResponse",
             {"model", "input", "questions"},
         ),
+        (
+            "/v1beta/decisions",
+            TypeAdapter(GoogleDecisionsRequestBody),
+            "GoogleDecisionsResponse",
+            {"model", "input", "questions"},
+        ),
     ),
 )
 def test_swagger_documents_the_request_format_and_response_of_each_decisions_route(
     decisions_openapi: dict[str, object],
     path: str,
-    body_adapter: TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody],
+    body_adapter: TypeAdapter[DecisionsRequestBody]
+    | TypeAdapter[OpenAIDecisionRequestBody]
+    | TypeAdapter[GoogleDecisionsRequestBody],
     response_schema: str,
     required: set[str],
 ) -> None:
@@ -1817,6 +1846,53 @@ def test_swagger_documents_the_request_format_and_response_of_each_decisions_rou
     response_ref = operation["responses"]["200"]["content"]["application/json"]["schema"]["$ref"]
     assert response_ref == f"#/components/schemas/{response_schema}"
     assert "answers" in decisions_openapi["components"]["schemas"][response_schema]["properties"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    (
+        {"type": "noul", "noul": 0.04},
+        {"type": "choice", "choice": "refund", "confidence": 0.71, "probabilities": {"refuse": 0.29, "refund": 0.71}},
+        {"type": "choice", "multiple": True, "choices": ["refund"], "probabilities": {"refuse": 0.1, "refund": 0.8}},
+        {
+            "type": "score",
+            "score": 1,
+            "confidence": 0.58,
+            "legend": {"0": "Not urgent", "1": "Urgent"},
+            "probabilities": {"0": 0.42, "1": 0.58},
+        },
+        {"type": "box", "box": None, "found": 0.03},
+    ),
+    ids=("noul", "single_choice", "multi_choice", "score", "box_not_found"),
+)
+def test_swagger_maps_each_system_one_answer_type_to_a_schema_that_accepts_the_answer(
+    decisions_openapi: dict[str, object], answer: Mapping[str, object]
+) -> None:
+    answers: Final = decisions_openapi["components"]["schemas"]["DecisionsResponse"]["properties"]["answers"]
+    mapped: Final = answers["additionalProperties"]["discriminator"]["mapping"][answer["type"]]
+
+    validator: Final = jsonschema.Draft202012Validator({"$ref": mapped, "components": decisions_openapi["components"]})
+    assert [error.message for error in validator.iter_errors(answer)] == []
+
+
+@pytest.mark.parametrize("path", ("/v1/systemone", "/systemone"))
+def test_swagger_documents_the_multipart_form_only_on_the_system_one_routes(
+    decisions_openapi: dict[str, object], path: str
+) -> None:
+    content: Final = decisions_openapi["paths"][path]["post"]["requestBody"]["content"]
+    form: Final = content["multipart/form-data"]
+    request_part: Final = form["schema"]["properties"]["request"]
+
+    assert form["schema"]["required"] == ["request"]
+    jsonschema.validate(_IMAGE_REQUEST, request_part)
+    jsonschema.validate(_inline_image_request(_IMAGE_REQUEST), request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image"}}}, request_part)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate(_IMAGE_REQUEST, content["application/json"]["schema"])
+    assert form["encoding"]["request"]["contentType"] == "application/json"
+    assert form["schema"]["additionalProperties"] == {"type": "string", "format": "binary"}
+    assert "multipart/form-data" not in decisions_openapi["paths"]["/v1/decisions"]["post"]["requestBody"]["content"]
 
 
 def test_the_two_decisions_routes_document_different_request_formats(decisions_openapi: dict[str, object]) -> None:
@@ -2204,6 +2280,584 @@ def test_a_compressed_body_naming_a_model_outside_the_key_is_refused_by_auth(
     assert not upstream.called
 
 
+_PNG: Final = b"\x89PNG\r\n\x1a\n" + b"png image bytes"
+_JPEG: Final = b"\xff\xd8\xff\xe0" + b"jpeg image bytes"
+_IMAGE_REQUEST: Final[Mapping[str, object]] = {
+    "model": "jev",
+    "state": {"photo": "photo-1"},
+    "assets": {"photo-1": {"type": "image", "part": "asset-0"}},
+    "questions": {"has_red_square": {"type": "noul", "instructions": "Is there a red square in `photo`?"}},
+}
+_IMAGE_RESPONSE: Final[Mapping[str, object]] = {
+    **_RESPONSE,
+    "answers": {"has_red_square": {"type": "noul", "noul": 0.98}},
+}
+_IMAGES_HEADER: Final[Mapping[str, str]] = {"TypeSafe-Danger-Zone-Images": "true"}
+_MultipartFiles = Mapping[str, tuple[str | None, bytes, str]]
+
+
+@pytest.fixture
+def typesafe_router(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[{"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}}]
+        ),
+    )
+
+
+def _multipart(
+    request: Mapping[str, object], *parts: tuple[str, bytes, str], request_filename: str | None = None
+) -> _MultipartFiles:
+    return {
+        "request": (request_filename, json.dumps(request).encode(), "application/json"),
+        **{name: (name, content, content_type) for name, content, content_type in parts},
+    }
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/systemone", "/systemone"))
+@pytest.mark.parametrize(
+    ("image", "content_type", "image_format"),
+    ((_PNG, "image/png", "png"), (_JPEG, "application/octet-stream", "jpeg")),
+    ids=("png", "unlabeled-jpeg"),
+)
+@pytest.mark.parametrize("request_filename", (None, "request.json"), ids=("request-field", "request-file"))
+def test_a_multipart_systemone_request_reaches_typesafe_with_its_image_inline(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+    image: bytes,
+    content_type: str,
+    image_format: str,
+    request_filename: str | None,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = client.post(
+        endpoint,
+        files=_multipart(_IMAGE_REQUEST, ("asset-0", image, content_type), request_filename=request_filename),
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answers"] == _IMAGE_RESPONSE["answers"]
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "jev-1.14.0",
+        "state": {"photo": "photo-1"},
+        "assets": {
+            "photo-1": {"type": "image", "format": image_format, "data_base64": base64.b64encode(image).decode()}
+        },
+        "questions": _IMAGE_REQUEST["questions"],
+    }
+
+
+@pytest.mark.parametrize(
+    "charset",
+    (None, "iso-8859-15", "cp1252", "mac-roman", "no-such-charset"),
+    ids=("default-charset", "iso-8859-15", "cp1252", "mac-roman", "unknown-charset"),
+)
+@pytest.mark.parametrize(
+    "image",
+    (_PNG, _JPEG, _PNG + bytes(range(256))),
+    ids=("png", "jpeg", "png-with-every-byte"),
+)
+def test_an_image_part_sent_without_a_filename_reaches_typesafe_byte_for_byte(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    image: bytes,
+    charset: str | None,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    declared_charset: Final = (
+        {} if charset is None else {"Content-Type": f"multipart/form-data; boundary=litellm-test; charset={charset}"}
+    )
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files={**_multipart(_IMAGE_REQUEST), "asset-0": (None, image, "image/png")},
+        headers={**_IMAGES_HEADER, **declared_charset},
+    )
+
+    assert response.status_code == 200, response.text
+    sent_asset: Final = json.loads(upstream.calls[0].request.content)["assets"]["photo-1"]
+    assert base64.b64decode(sent_asset["data_base64"]) == image
+
+
+def test_a_multipart_systemone_request_with_no_asset_parts_reaches_typesafe_as_sent(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    text_request: Final = {
+        "model": "jev",
+        "state": {"caption": "a red square on white"},
+        "questions": {"has_red_square": {"type": "noul", "instructions": "Does `caption` mention a red square?"}},
+    }
+
+    response: Final = client.post("/v1/systemone", files=_multipart(text_request))
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**text_request, "model": "jev-1.14.0"}
+
+
+def test_a_multipart_request_part_holding_megabytes_of_state_reaches_typesafe_with_its_image_inline(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    long_request: Final = {**_IMAGE_REQUEST, "state": {"photo": "photo-1", "notes": "a" * (2 * 1024 * 1024)}}
+
+    response: Final = client.post(
+        "/v1/systemone", files=_multipart(long_request, ("asset-0", _PNG, "image/png")), headers=_IMAGES_HEADER
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(long_request),
+        "model": "jev-1.14.0",
+    }
+
+
+def test_an_inline_asset_next_to_a_multipart_asset_reaches_typesafe_unchanged(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    inline_asset: Final = {"type": "image", "format": "jpeg", "data_base64": base64.b64encode(_JPEG).decode()}
+    request: Final = {
+        **_IMAGE_REQUEST,
+        "state": {"photo": "photo-1", "reference": "photo-2"},
+        "assets": {"photo-1": {"type": "image", "part": "asset-0"}, "photo-2": inline_asset},
+    }
+
+    response: Final = client.post(
+        "/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=_IMAGES_HEADER
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content)["assets"] == {
+        "photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()},
+        "photo-2": inline_asset,
+    }
+
+
+@pytest.mark.parametrize(
+    "files",
+    (
+        _multipart(_IMAGE_REQUEST),
+        _multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png"), ("asset-1", _PNG, "image/png")),
+        _multipart(
+            {
+                **_IMAGE_REQUEST,
+                "assets": {"a": {"type": "image", "part": "asset-0"}, "b": {"type": "image", "part": "asset-0"}},
+            },
+            ("asset-0", _PNG, "image/png"),
+        ),
+        {"asset-0": ("asset-0", _PNG, "image/png")},
+        {"request": (None, b"{not json", "application/json"), "asset-0": ("asset-0", _PNG, "image/png")},
+        _multipart({**_IMAGE_REQUEST, "assets": ["asset-0"]}, ("asset-0", _PNG, "image/png")),
+    ),
+    ids=(
+        "missing-part",
+        "unclaimed-part",
+        "part-claimed-twice",
+        "no-request-part",
+        "request-not-json",
+        "assets-not-an-object",
+    ),
+)
+def test_a_multipart_systemone_request_typesafe_would_reject_is_refused_before_calling_it(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    files: _MultipartFiles,
+) -> None:
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    response: Final = client.post("/v1/systemone", files=files, headers=_IMAGES_HEADER)
+
+    assert response.status_code == 400, response.text
+    assert not upstream.called
+
+
+def test_two_asset_parts_sharing_a_name_are_refused_before_any_pre_call_hook_runs(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder: Final = _PreCallRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+    request: Final = {
+        **_IMAGE_REQUEST,
+        "assets": {"a": {"type": "image", "part": "asset-0"}, "b": {"type": "image", "part": "asset-0"}},
+    }
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files=[
+            ("request", (None, json.dumps(request).encode(), "application/json")),
+            ("asset-0", ("a.png", _PNG, "image/png")),
+            ("asset-0", ("b.jpg", _JPEG, "image/jpeg")),
+        ],
+        headers=_IMAGES_HEADER,
+    )
+
+    assert response.status_code == 400, response.text
+    assert "asset-0" in response.text
+    assert recorder.calls == 0
+    assert not upstream.called
+
+
+def test_a_multipart_body_naming_a_model_outside_the_key_is_refused_by_auth(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-decider-only"
+    user_api_key_cache: Final = UserApiKeyCache()
+    user_api_key_cache.set_cache(
+        key=AuthObject.virtual_key(hash_token(user_key)),
+        value=UserAPIKeyAuth(token=hash_token(user_key), models=["decider"]),
+    )
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/systemone",
+        files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png")),
+        headers={**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"},
+    )
+
+    assert response.status_code == 403, response.text
+    assert "jev" in response.text
+    assert not upstream.called
+
+
+def _serve_cached_key(monkeypatch: pytest.MonkeyPatch, user_key: str, cached_key: UserAPIKeyAuth) -> None:
+    user_api_key_cache: Final = UserApiKeyCache()
+    user_api_key_cache.set_cache(key=AuthObject.virtual_key(hash_token(user_key)), value=cached_key)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_api_key_cache", user_api_key_cache)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "master_key", MASTER_KEY)
+    monkeypatch.setattr(litellm.proxy.proxy_server, "prisma_client", prisma_with_empty_config())
+
+
+def _inline_image_request(request: Mapping[str, object]) -> Mapping[str, object]:
+    return {
+        **request,
+        "assets": {"photo-1": {"type": "image", "format": "png", "data_base64": base64.b64encode(_PNG).decode()}},
+    }
+
+
+def _post_image_request(
+    client: TestClient, request: Mapping[str, object], user_key: str, body_kind: Literal["multipart", "json"]
+) -> httpx.Response:
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}"}
+    if body_kind == "multipart":
+        return client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+    return client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_over_its_model_budget_reaches_typesafe_on_its_budget_fallback_model(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}},
+                {"model_name": "jev-backup", "litellm_params": {"model": "typesafe/jev-1.13.0", "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-jev-budget-spent"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key),
+            model_max_budget={"jev": {"budget_limit": 0.0, "time_period": "1d"}},
+            budget_fallbacks={"jev": ["jev-backup"]},
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = _post_image_request(client, _IMAGE_REQUEST, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **_inline_image_request(_IMAGE_REQUEST),
+        "model": "jev-1.13.0",
+    }
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_model_group_alias_reaches_typesafe_as_the_model_it_names(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[{"model_name": "jev", "litellm_params": {"model": "typesafe/jev-1.14.0", "api_key": "k"}}]
+        ),
+    )
+    user_key: Final = "sk-jev-alias"
+    _serve_cached_key(
+        monkeypatch,
+        user_key,
+        UserAPIKeyAuth(
+            token=hash_token(user_key), models=["jev"], router_settings={"model_group_alias": {"jev-stable": "jev"}}
+        ),
+    )
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "model": "jev-stable"}
+
+    response: Final = _post_image_request(client, request, user_key, body_kind)
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**_inline_image_request(request), "model": "jev-1.14.0"}
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_a_key_allowed_the_versioned_model_reaches_it_through_its_latest_alias(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    versioned: Final = expand_model_latest_alias("perplexity/pplx-decider-latest")[-1]
+    assert versioned != "perplexity/pplx-decider-latest"
+    monkeypatch.setattr(
+        litellm.proxy.proxy_server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {
+                    "model_name": "decider-latest",
+                    "litellm_params": {"model": "perplexity/pplx-decider-latest", "api_key": "k"},
+                },
+                {"model_name": "decider-pinned", "litellm_params": {"model": versioned, "api_key": "k"}},
+            ]
+        ),
+    )
+    user_key: Final = "sk-decider-latest"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), models=["decider-pinned"]))
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+    request: Final = {**_REQUEST, "model": "decider-latest"}
+    headers: Final = {"authorization": f"Bearer {user_key}"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(request), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=request, headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        **request,
+        "model": versioned.removeprefix("perplexity/"),
+    }
+
+
+class _RequesterMetadataRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.requester_tags: object = None
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict, call_type: str
+    ) -> dict:
+        self.requester_tags = next(
+            metadata["requester_metadata"].get("tags")
+            for metadata in (data.get("metadata"), data.get("litellm_metadata"))
+            if isinstance(metadata, dict) and "requester_metadata" in metadata
+        )
+        return data
+
+
+@pytest.mark.parametrize("body_kind", ("multipart", "json"))
+def test_requester_metadata_keeps_only_the_tags_the_caller_sent(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    body_kind: Literal["multipart", "json"],
+) -> None:
+    recorder: Final = _RequesterMetadataRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    user_key: Final = "sk-jev-tagged"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), metadata={"tags": ["key-tag"]}))
+    respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "metadata": {"tags": ["request-tag"]}}
+    headers: Final = {**_IMAGES_HEADER, "authorization": f"Bearer {user_key}", "x-litellm-tags": "header-tag"}
+
+    response: Final = (
+        client.post("/v1/systemone", files=_multipart(request, ("asset-0", _PNG, "image/png")), headers=headers)
+        if body_kind == "multipart"
+        else client.post("/v1/systemone", json=_inline_image_request(request), headers=headers)
+    )
+
+    assert response.status_code == 200, response.text
+    assert recorder.requester_tags == ["request-tag"]
+
+
+async def _status_and_whether_the_body_was_read(multipart: httpx.Request, user_key: str) -> tuple[int, bool]:
+    body_read: Final = asyncio.Event()
+    payload: Final = multipart.read()
+
+    async def body() -> AsyncIterator[bytes]:
+        body_read.set()
+        yield payload
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://proxy") as proxy:
+        response: Final = await proxy.post(
+            multipart.url.path,
+            content=body(),
+            headers={
+                **_IMAGES_HEADER,
+                "content-type": multipart.headers["content-type"],
+                "authorization": f"Bearer {user_key}",
+            },
+        )
+    return response.status_code, body_read.is_set()
+
+
+def test_a_blocked_key_is_refused_before_its_multipart_body_is_read(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-blocked"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), blocked=True))
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    multipart: Final = httpx.Request(
+        "POST", "http://proxy/v1/systemone", files=_multipart(_IMAGE_REQUEST, ("asset-0", _PNG, "image/png"))
+    )
+
+    status_code, body_read = asyncio.run(_status_and_whether_the_body_was_read(multipart, user_key))
+
+    assert (status_code, body_read) == (401, False)
+    assert not upstream.called
+
+
+class _FailureRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.key_aliases: tuple[str | None, ...] = ()
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict,
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.key_aliases = (*self.key_aliases, user_api_key_dict.key_alias)
+
+
+def test_a_malformed_multipart_body_is_refused_with_its_parse_error_and_logged_against_its_key(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user_key: Final = "sk-image-uploads"
+    _serve_cached_key(monkeypatch, user_key, UserAPIKeyAuth(token=hash_token(user_key), key_alias="image-uploads"))
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+
+    response: Final = client.post(
+        "/v1/systemone",
+        content=b"--xyz\r\nnot a header\r\n\r\n{}\r\n--xyz--\r\n",
+        headers={"content-type": "multipart/form-data; boundary=xyz", "authorization": f"Bearer {user_key}"},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "invalid character" in response.json()["error"]["message"]
+    assert recorder.key_aliases == ("image-uploads",)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("authorization", ({}, {"authorization": "Bearer sk-unknown"}), ids=("no-key", "unknown-key"))
+def test_a_multipart_body_whose_parts_break_under_its_declared_charset_still_needs_a_valid_key(
+    client: TestClient,
+    typesafe_router: None,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    authorization: Mapping[str, str],
+) -> None:
+    _serve_cached_key(monkeypatch, "sk-image-uploads", UserAPIKeyAuth(token=hash_token("sk-image-uploads")))
+    recorder: Final = _FailureRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    upstream: Final = respx_mock.post("https://api.typesafe.ai/v1/systemone").respond(json=_IMAGE_RESPONSE)
+    request: Final = {**_IMAGE_REQUEST, "assets": {"photo-1": {"type": "image", "format": "png", "part": "a"}}}
+    punycode_named_parts: Final = (
+        b'--xyz\r\nContent-Disposition: form-data; name="request-"; filename="r-"\r\n'
+        + b"Content-Type: application/json\r\n\r\n"
+        + json.dumps(request).encode()
+        + b'\r\n--xyz\r\nContent-Disposition: form-data; name="a-"\r\nContent-Type: image/png\r\n\r\n'
+        + b"+2AA-\r\n--xyz--\r\n"
+    )
+
+    response: Final = client.post(
+        "/v1/systemone",
+        content=punycode_named_parts,
+        headers={"content-type": "multipart/form-data; boundary=xyz; charset=punycode", **authorization},
+    )
+
+    assert response.status_code == 401, response.text
+    assert recorder.key_aliases == (None,)
+    assert not upstream.called
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/decisions", "/v1/extraction"))
+def test_a_multipart_body_on_a_json_only_route_is_a_client_error(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    response: Final = client.post(endpoint, files=_multipart(_REQUEST))
+
+    assert response.status_code == 400, response.text
+    assert len(respx_mock.calls) == 0
+
+
+@pytest.mark.parametrize("endpoint", ("/v1/systemone", "/v1/decisions"))
+def test_json_sent_as_a_url_encoded_form_is_told_the_body_must_be_json(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    endpoint: str,
+) -> None:
+    response: Final = client.post(
+        endpoint, content=json.dumps(_REQUEST).encode(), headers={"content-type": "application/x-www-form-urlencoded"}
+    )
+
+    assert response.status_code == 400, response.text
+    assert "the body must be JSON" in response.json()["error"]["message"]
+    assert len(respx_mock.calls) == 0
+
+
 @pytest.mark.parametrize(
     ("content_encoding", "undecodable_body"),
     (("gzip", gzip.compress(b"{}", mtime=0)[:-8]), ("zstd", zstd.compress(b"{}") + b"trailing")),
@@ -2384,7 +3038,7 @@ def test_proxy_decisions_dispatches_vercel_ai_gateway_deployment(
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/openai/gpt-6-luna-decisions"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -2443,7 +3097,7 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
             {
                 "model_name": "gateway-decider",
                 "litellm_params": {"model": "vercel_ai_gateway/example/unpriced-decider"},
-                "model_info": {"mode": "evaluation"},
+                "model_info": {"mode": "decisions"},
             }
         ]
     )
@@ -2469,3 +3123,744 @@ def test_proxy_decisions_report_the_billed_gateway_charge_in_the_header_and_body
     assert response.status_code == 200, response.text
     assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(response.json()["usage"]["cost"])
     assert response.json()["usage"]["cost"] == pytest.approx(float(gateway_cost))
+
+
+@pytest.mark.parametrize(
+    ("path", "call_type"),
+    [
+        ("/v1/decisions", "adecisions"),
+        ("/v1/systemone", "asystemone"),
+        ("/v1beta/decisions", "asystemone"),
+        ("/v1/extraction", "aextraction"),
+    ],
+)
+def test_an_invalid_body_logs_the_route_call_type(
+    admin_proxy_client: TestClient,
+    failed_spend_row: Callable[[], tuple[str, str]],
+    path: str,
+    call_type: str,
+) -> None:
+    response: Final = admin_proxy_client.post(path, json={"model": 123})
+
+    assert response.status_code == 400, response.text
+    assert failed_spend_row() == ("failure", call_type)
+
+
+class _SpendRowRecorder(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.rows: Final[list[SpendLogsPayload]] = []  # mutable-ok: collects the rows the callbacks build
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.rows.append(
+            get_logging_payload(kwargs=kwargs, response_obj=response_obj, start_time=start_time, end_time=end_time)
+        )
+
+    async def update_database(
+        self,
+        *,
+        kwargs: dict[str, object],
+        completion_response: object,
+        start_time: datetime,
+        end_time: datetime,
+        **_: object,
+    ) -> None:
+        self.rows.append(
+            get_logging_payload(
+                kwargs=kwargs, response_obj=completion_response, start_time=start_time, end_time=end_time
+            )
+        )
+
+
+@pytest.mark.parametrize("upstream_status", (200, 400))
+@pytest.mark.parametrize(
+    ("endpoint", "request_body"),
+    (
+        ("/v1/systemone", _REQUEST),
+        ("/systemone", _REQUEST),
+        ("/v1/decisions", _OPENAI_FORMAT_REQUEST),
+        ("/decisions", _OPENAI_FORMAT_REQUEST),
+        ("/v1/extraction", _EXTRACTION_REQUEST),
+        ("/extraction", _EXTRACTION_REQUEST),
+    ),
+)
+def test_the_spend_row_of_a_routed_request_names_the_session_and_client_the_proxy_saw(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream_status: int,
+) -> None:
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder, ProxyDBLogger(spend_writer=lambda: recorder)])
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "missing_session_id", "omit")
+    if "extraction" in endpoint:
+        _route_invoice_reader_to_clairic(monkeypatch)
+        upstream: Final = respx_mock.post(_CLAIRIC_UPSTREAM)
+        answer: Final[Mapping[str, object]] = {"result": _CLAIRIC_RESULT, "success": True}
+    else:
+        upstream = respx_mock.post("https://api.perplexity.ai/v1/decisions")
+        answer = _RESPONSE if request_body is _REQUEST else _SYSTEMONE_ANSWERS_FOR_OPENAI_REQUEST
+    upstream.respond(upstream_status, json=answer if upstream_status == 200 else {"error": {"message": "rejected"}})
+
+    response: Final = client.post(
+        endpoint,
+        json=request_body,
+        headers={"user-agent": "billing-agent/2.0", "x-litellm-session-id": "refund-conversation"},
+    )
+
+    assert response.status_code == upstream_status, response.text
+    (row,) = recorder.rows
+    metadata: Final = json.loads(row["metadata"])
+    assert (row["session_id"], metadata["user_agent"], metadata["requester_ip_address"]) == (
+        "refund-conversation",
+        "billing-agent/2.0",
+        "testclient",
+    )
+
+
+_GOOGLE_INPUT: Final[tuple[Mapping[str, object], ...]] = (
+    {"type": "text", "text": "A mug arrived with a crack along the handle."},
+    {"type": "image", "data": "AA==", "mime_type": "image/png"},
+    {"type": "text", "text": "The customer asks for a refund."},
+)
+_GOOGLE_STATE: Final = "A mug arrived with a crack along the handle.\n\nThe customer asks for a refund."
+_GOOGLE_QUESTIONS: Final[Mapping[str, object]] = {
+    "damaged": {
+        "type": "noul",
+        "instructions": "Is the item damaged?",
+        "criteria": {"true_description": "Broken", "false_description": "Intact"},
+    },
+    "action": {
+        "type": "choice",
+        "instructions": [{"type": "text", "text": "What should support do?"}],
+        "criteria": {"refund": "Damaged on arrival", "deny": "No damage"},
+    },
+    "severity": {"type": "score", "instructions": "How bad is it?", "criteria": ["None", "Minor", "Severe"]},
+}
+_GOOGLE_CHOICE_QUESTION: Final[Mapping[str, object]] = {
+    "type": "choice",
+    "instructions": "What should support do?",
+    "criteria": {"refund": "Damaged on arrival", "deny": "No damage"},
+}
+_GEMINI_ANSWERS: Final[Mapping[str, object]] = {
+    "damaged": {"type": "noul", "noul": 0.97, "confidence": 0.97},
+    "action": {
+        "type": "choice",
+        "choice": "refund",
+        "confidence": 0.9,
+        "probabilities": {"refund": 0.9, "deny": 0.1},
+    },
+    "severity": {
+        "type": "score",
+        "score": 0.6,
+        "confidence": 0.5,
+        "legend": {"0": "None", "1": "Minor", "2": "Severe"},
+        "probabilities": {"0": 0.1, "1": 0.4, "2": 0.5},
+    },
+}
+_GEMINI_USAGE: Final[Mapping[str, object]] = {
+    "total_input_tokens": 1158,
+    "total_output_tokens": 0,
+    "total_tokens": 1158,
+    "input_tokens_by_modality": [{"modality": "text", "tokens": 69}, {"modality": "image", "tokens": 1089}],
+}
+_GEMINI_DECISIONS_URL: Final = "https://generativelanguage.googleapis.com/v1beta/decisions"
+
+
+def _route_decider_to_gemini(monkeypatch: pytest.MonkeyPatch) -> None:
+    _route_decider_to(monkeypatch, {"model": "gemini/gemini-decision-2", "api_key": "test-key"})
+
+
+@pytest.mark.parametrize(
+    ("gemini_answer", "input_tokens"),
+    (
+        ({"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}, 1158),
+        (
+            {
+                "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+                "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+            },
+            40,
+        ),
+    ),
+    ids=("answered", "blocked"),
+)
+def test_a_google_genai_request_reaches_a_gemini_deployment_and_returns_googles_answer(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    gemini_answer: Mapping[str, object],
+    input_tokens: int,
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(json=gemini_answer)
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": _GOOGLE_INPUT, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == gemini_answer
+    assert upstream.calls[0].request.headers["x-goog-api-key"] == "test-key"
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "gemini-decision-2",
+        "input": list(_GOOGLE_INPUT),
+        "questions": _GOOGLE_QUESTIONS,
+    }
+    expected_cost: Final = input_tokens * float(litellm.model_cost["gemini/gemini-decision-2"]["input_cost_per_token"])
+    assert expected_cost > 0
+    assert float(response.headers["x-litellm-response-cost"]) == pytest.approx(expected_cost)
+
+
+_PPLX_LEGEND: Final = {"0": "None", "1": "Minor", "2": "Severe"}
+_PPLX_GOOGLE_ANSWER: Final[Mapping[str, object]] = {
+    "model": "pplx-decider-v1-27b",
+    "answers": {
+        "damaged": {"type": "noul", "noul": 0.2},
+        "action": {
+            "type": "choice",
+            "choice": "deny",
+            "confidence": 0.7,
+            "probabilities": {"refund": 0.3, "deny": 0.7},
+        },
+        "severity": {
+            "type": "score",
+            "score": 0.1,
+            "confidence": 0.75,
+            "legend": _PPLX_LEGEND,
+            "probabilities": {"0": 0.8, "1": 0.15, "2": 0.05},
+        },
+    },
+    "usage": {"input_tokens": _INPUT_TOKENS, "output_tokens": _OUTPUT_TOKENS},
+}
+
+
+def test_a_google_genai_request_to_a_non_google_deployment_is_translated_both_ways(
+    client: TestClient, respx_mock: respx.MockRouter
+) -> None:
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _GOOGLE_INPUT[2]], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {
+        "model": "pplx-decider-v1-27b",
+        "state": _GOOGLE_STATE,
+        "questions": {
+            "damaged": {"type": "noul", "instructions": "Is the item damaged?", "criteria": {"true": "Broken", "false": "Intact"}},
+            "action": _GOOGLE_CHOICE_QUESTION,
+            "severity": _GOOGLE_QUESTIONS["severity"],
+        },
+    }
+    assert response.json() == {
+        "answers": {
+            "damaged": {"type": "noul", "noul": 0.2, "confidence": pytest.approx(0.8)},
+            "action": {
+                "type": "choice",
+                "choice": "deny",
+                "probabilities": {"refund": 0.3, "deny": 0.7},
+                "confidence": 0.7,
+            },
+            "severity": {
+                "type": "score",
+                "score": 0.1,
+                "legend": _PPLX_LEGEND,
+                "probabilities": {"0": 0.8, "1": 0.15, "2": 0.05},
+                "confidence": 0.75,
+            },
+        },
+        "usage": {
+            "total_input_tokens": _INPUT_TOKENS,
+            "total_output_tokens": _OUTPUT_TOKENS,
+            "total_tokens": _INPUT_TOKENS + _OUTPUT_TOKENS,
+        },
+    }
+
+
+_BLOCKS_ONLY_GEMINI_TAKES: Final = pytest.mark.parametrize(
+    ("unsupported_block", "named"),
+    (
+        ({"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}, "parameters: ['documents']"),
+        (
+            {"type": "text", "text": "Photo taken at delivery.", "annotations": [{"type": "url_citation"}]},
+            "text block field `annotations`",
+        ),
+        (
+            {"type": "audio", "uri": "https://example.com/call.mp3", "mime_type": "audio/mpeg"},
+            "audio block without `data`",
+        ),
+    ),
+    ids=("document", "block_field", "audio_uri"),
+)
+
+
+@_BLOCKS_ONLY_GEMINI_TAKES
+def test_a_google_block_other_providers_cannot_take_reaches_gemini_as_sent(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported_block: Mapping[str, object],
+    named: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], unsupported_block], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], unsupported_block]
+
+
+_PDF_BLOCK: Final = {"type": "document", "data": "JVBERi0=", "mime_type": "application/pdf"}
+_AUDIO_URI_BLOCK: Final = {"type": "audio", "uri": "https://example.com/call.mp3", "mime_type": "audio/mpeg"}
+_EMAIL_INPUT: Final = ({"type": "text", "text": _EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2])
+_EMAIL_QUESTIONS: Final[Mapping[str, object]] = {
+    **_GOOGLE_QUESTIONS,
+    "action": {**_GOOGLE_CHOICE_QUESTION, "instructions": [{"type": "text", "text": f"Reply to {_EMAIL_STATE}"}]},
+}
+
+
+@pytest.mark.parametrize(
+    ("guardrail_email", "sent"),
+    (
+        (
+            "billing@acme.example",
+            {
+                "input": [{"type": "text", "text": _MASKED_EMAIL_STATE}, _GOOGLE_INPUT[1], _PDF_BLOCK, _GOOGLE_INPUT[2]],
+                "questions": {
+                    **_GOOGLE_QUESTIONS,
+                    "action": {
+                        **_GOOGLE_CHOICE_QUESTION,
+                        "instructions": [{"type": "text", "text": f"Reply to {_MASKED_EMAIL_STATE}"}],
+                    },
+                },
+            },
+        ),
+        ("nobody@example.com", {"input": list(_EMAIL_INPUT), "questions": _EMAIL_QUESTIONS}),
+    ),
+    ids=("masked", "untouched"),
+)
+def test_a_guardrail_masks_the_google_request_gemini_gets_in_place(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    guardrail_email: str,
+    sent: Mapping[str, object],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker(guardrail_email)])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": _EMAIL_INPUT, "questions": _EMAIL_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert json.loads(upstream.calls[0].request.content) == {**sent, "model": "gemini-decision-2"}
+
+
+def test_a_guardrail_masks_the_google_request_before_it_is_translated_for_another_provider(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_RequestEmailMasker("billing@acme.example")])
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_EMAIL_INPUT[0], _EMAIL_INPUT[3]], "questions": _EMAIL_QUESTIONS},
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    assert (sent["state"], sent["questions"]["action"]["instructions"]) == (
+        f"{_MASKED_EMAIL_STATE}\n\n{_GOOGLE_INPUT[2]['text']}",
+        f"Reply to {_MASKED_EMAIL_STATE}",
+    )
+
+
+class _StateRewriter(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "state": str(data["state"]).upper()}
+
+
+def test_a_hook_that_rewrites_the_translated_request_names_itself_in_the_400_for_a_gemini_only_block(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], _AUDIO_URI_BLOCK], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["message"].startswith(
+        "litellm.UnsupportedParamsError: A proxy hook changed this request, so the proxy has to translate it for gemini"
+    )
+    assert not upstream.called
+
+
+class _DocumentAdder(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "documents": ["https://files.example.com/added.pdf"]}
+
+
+@pytest.mark.parametrize(
+    ("hook", "google_input", "document"),
+    (
+        (_DocumentAdder(), [_GOOGLE_INPUT[0]], {"uri": "https://files.example.com/added.pdf"}),
+        (_StateRewriter(), [_GOOGLE_INPUT[0], _PDF_BLOCK], {"data": _PDF_BLOCK["data"]}),
+    ),
+    ids=("hook_adds_a_document", "hook_changes_a_request_with_a_document"),
+)
+def test_gemini_gets_the_documents_of_a_google_request_a_hook_changed(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    hook: CustomLogger,
+    google_input: list[Mapping[str, object]],
+    document: Mapping[str, str],
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": google_input, "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    sent_documents: Final = [
+        part for part in json.loads(upstream.calls[0].request.content)["input"] if part["type"] == "document"
+    ]
+    assert sent_documents == [{"type": "document", **document, "mime_type": "application/pdf"}]
+
+
+class _EmailForwarder(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: object, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        return {**data, "state": f"{data['state']} Forwarded by billing@acme.example"}
+
+
+def test_a_guardrail_after_a_hook_masks_the_request_the_hook_wrote(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [_EmailForwarder(), _RequestEmailMasker("billing@acme.example")])
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    sent: Final = upstream.calls[0].request.content.decode()
+    assert "Forwarded by [EMAIL]" in sent
+    assert "billing@acme.example" not in sent
+
+
+def test_a_blocked_gemini_reply_to_a_google_request_a_hook_changed_returns_its_prompt_feedback(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    blocked: Final = {
+        "prompt_feedback": {"block_reason": "SAFETY", "block_reason_message": "The input was blocked"},
+        "usage": {"total_input_tokens": 40, "total_output_tokens": 0, "total_tokens": 40},
+    }
+    monkeypatch.setattr(litellm, "callbacks", [_StateRewriter()])
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json=blocked)
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == blocked
+
+
+def test_gemini_gets_more_images_than_the_proxy_caps_a_system_one_request_at_when_they_come_in_googles_format(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    images: Final = [_GOOGLE_INPUT[1]] * 17
+
+    systemone: Final = client.post(
+        "/v1/systemone",
+        json={
+            "model": "decider",
+            "state": _GOOGLE_STATE,
+            "questions": {"damaged": {"type": "noul", "instructions": "Is the item damaged?"}},
+            "images": [{"content_type": "image/png", "base64": "AA=="}] * 17,
+        },
+    )
+    google: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], *images], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert systemone.status_code == 400, systemone.text
+    assert google.status_code == 200, google.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0], *images]
+
+
+def test_the_spend_log_stores_the_google_request_text_once(
+    client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recorder: Final = _SpendRowRecorder()
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setitem(litellm.proxy.proxy_server.general_settings, "store_prompts_in_spend_logs", True)
+    _route_decider_to_gemini(monkeypatch)
+    respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+
+    response: Final = client.post(
+        "/v1beta/decisions", json={"model": "decider", "input": [_GOOGLE_INPUT[0]], "questions": _GOOGLE_QUESTIONS}
+    )
+
+    assert response.status_code == 200, response.text
+    (row,) = recorder.rows
+    assert row["proxy_server_request"].count(str(_GOOGLE_INPUT[0]["text"])) == 1
+
+
+@_BLOCKS_ONLY_GEMINI_TAKES
+@pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
+def test_a_google_block_the_proxy_cannot_send_elsewhere_is_a_400_unless_drop_params_drops_it(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    unsupported_block: Mapping[str, object],
+    named: str,
+    drop_flag: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    upstream: Final = respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_PPLX_GOOGLE_ANSWER)
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], unsupported_block], "questions": _GOOGLE_QUESTIONS}
+
+    rejected: Final = client.post("/v1beta/decisions", json=request)
+
+    assert rejected.status_code == 400, rejected.text
+    assert named in rejected.json()["error"]["message"]
+    assert not upstream.called
+
+    if drop_flag == "deployment":
+        _route_decider_to(
+            monkeypatch, {"model": "perplexity/pplx-decider-v1-27b", "api_key": "test-key", "drop_params": True}
+        )
+    dropped: Final = client.post(
+        "/v1beta/decisions", json=request if drop_flag == "deployment" else {**request, drop_flag: True}
+    )
+
+    assert dropped.status_code == 200, dropped.text
+    sent: Final = json.loads(upstream.calls[0].request.content)
+    expected_state: Final = "\n\n".join(
+        block["text"] for block in (_GOOGLE_INPUT[0], unsupported_block) if block["type"] == "text"
+    )
+    assert (sent["state"], "audio" in sent, "documents" in sent) == (expected_state, False, False)
+
+
+@pytest.mark.parametrize(
+    "gcs_block",
+    (
+        {"type": "image", "uri": "gs://private-bucket/photo.png", "mime_type": "image/png"},
+        {"type": "document", "uri": "gs://private-bucket/contract.pdf", "mime_type": "application/pdf"},
+        {"type": "video", "uri": "gs://private-bucket/clip.mp4", "mime_type": "video/mp4"},
+    ),
+    ids=("image", "document", "video"),
+)
+@pytest.mark.parametrize("drop_flag", ("drop_params", "best_effort", "deployment"))
+def test_a_google_block_with_a_non_http_uri_never_reaches_gemini(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    gcs_block: Mapping[str, object],
+    drop_flag: str,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", False)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+    request: Final = {"model": "decider", "input": [_GOOGLE_INPUT[0], gcs_block], "questions": _GOOGLE_QUESTIONS}
+
+    rejected: Final = client.post("/v1beta/decisions", json=request)
+
+    assert rejected.status_code == 400, rejected.text
+    assert not upstream.called
+
+    if drop_flag == "deployment":
+        _route_decider_to(
+            monkeypatch, {"model": "gemini/gemini-decision-2", "api_key": "test-key", "drop_params": True}
+        )
+    dropped: Final = client.post(
+        "/v1beta/decisions", json=request if drop_flag == "deployment" else {**request, drop_flag: True}
+    )
+
+    assert dropped.status_code == 200, dropped.text
+    assert json.loads(upstream.calls[0].request.content)["input"] == [_GOOGLE_INPUT[0]]
+
+
+@pytest.mark.parametrize(
+    "document_block",
+    (
+        {"type": "document", "data": "aGVsbG8=", "mime_type": "text/plain"},
+        {"type": "document", "data": "JVBERi0="},
+    ),
+    ids=("not_a_pdf", "no_mime_type"),
+)
+@pytest.mark.parametrize("drops_params", (False, True), ids=("strict", "drop_params"))
+def test_a_google_document_block_system_one_cannot_take_never_reaches_gemini(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    document_block: Mapping[str, object],
+    drops_params: bool,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", drops_params)
+    _route_decider_to_gemini(monkeypatch)
+    upstream: Final = respx_mock.post(_GEMINI_DECISIONS_URL).respond(
+        json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE}
+    )
+
+    response: Final = client.post(
+        "/v1beta/decisions",
+        json={"model": "decider", "input": [_GOOGLE_INPUT[0], document_block], "questions": _GOOGLE_QUESTIONS},
+    )
+
+    assert response.status_code == 400, response.text
+    assert "documents" in response.json()["error"]["message"]
+    assert not upstream.called
+
+
+class _LoggedKwargsRecorder(CustomLogger):
+    def __init__(self, opt_out: str) -> None:
+        super().__init__(
+            turn_off_message_logging=opt_out == "turn_off_message_logging", message_logging=opt_out != "message_logging"
+        )
+        self.logged: Final[list[dict[str, str]]] = []  # mutable-ok: collects what each success event hands the callback
+
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: datetime, end_time: datetime
+    ) -> None:
+        self.logged.append(
+            {
+                "kwargs": str(kwargs),
+                "litellm_params": str(kwargs.get("litellm_params")),
+                "standard_logging_object": str(kwargs.get("standard_logging_object")),
+            }
+        )
+
+
+_PROMPT_SECRET: Final = "order-7731-for-jane.doe@example.com-arrived-cracked"
+_DECISIONS_PROMPT_REQUESTS: Final = pytest.mark.parametrize(
+    ("endpoint", "request_body", "upstream"),
+    (
+        (
+            "/v1beta/decisions",
+            {"model": "decider", "input": [{"type": "text", "text": _PROMPT_SECRET}], "questions": _GOOGLE_QUESTIONS},
+            "gemini",
+        ),
+        ("/v1/systemone", {**_REQUEST, "state": _PROMPT_SECRET}, "perplexity"),
+        (
+            "/v1/systemone",
+            {
+                "model": "decider",
+                "state": "Is the item in this delivery note damaged?",
+                "questions": {"damaged": {"type": "noul", "instructions": "Is the item damaged?"}},
+                "documents": [f"https://files.example.com/{_PROMPT_SECRET}.pdf"],
+            },
+            "gemini",
+        ),
+    ),
+    ids=("google", "systemone", "systemone_document"),
+)
+
+
+def _logged_decisions_call(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream: str,
+    opt_out: str,
+) -> Mapping[str, str]:
+    recorder: Final = _LoggedKwargsRecorder(opt_out)
+    monkeypatch.setattr(litellm, "callbacks", [recorder])
+    monkeypatch.setattr(litellm, "turn_off_message_logging", opt_out == "proxy")
+    if upstream == "gemini":
+        _route_decider_to_gemini(monkeypatch)
+        respx_mock.post(_GEMINI_DECISIONS_URL).respond(json={"answers": _GEMINI_ANSWERS, "usage": _GEMINI_USAGE})
+    else:
+        respx_mock.post("https://api.perplexity.ai/v1/decisions").respond(json=_RESPONSE)
+
+    response: Final = client.post(endpoint, json=request_body)
+
+    assert response.status_code == 200, response.text
+    (logged,) = recorder.logged
+    return logged
+
+
+@pytest.mark.parametrize("opt_out", ("proxy", "message_logging"))
+@_DECISIONS_PROMPT_REQUESTS
+def test_a_callback_with_message_logging_off_never_receives_the_decisions_input(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream: str,
+    opt_out: str,
+) -> None:
+    logged: Final = _logged_decisions_call(client, respx_mock, monkeypatch, endpoint, request_body, upstream, opt_out)
+
+    assert _PROMPT_SECRET not in logged["kwargs"]
+
+
+@_DECISIONS_PROMPT_REQUESTS
+def test_a_callback_that_turns_off_message_logging_gets_redacted_decisions_params_and_payload(
+    client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    endpoint: str,
+    request_body: Mapping[str, object],
+    upstream: str,
+) -> None:
+    logged: Final = _logged_decisions_call(
+        client, respx_mock, monkeypatch, endpoint, request_body, upstream, "turn_off_message_logging"
+    )
+
+    assert _PROMPT_SECRET not in logged["litellm_params"]
+    assert _PROMPT_SECRET not in logged["standard_logging_object"]

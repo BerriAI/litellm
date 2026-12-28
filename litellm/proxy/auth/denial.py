@@ -13,7 +13,7 @@ from litellm.proxy.auth.auth_checks import TeamNotFoundError
 from litellm.proxy.auth.auth_utils import mark_authentication_failure
 from litellm.proxy.auth.model_access_denied import ModelAccessDeniedHTTPException
 from litellm.proxy.auth.resolvers.exceptions import KeyNotFoundError
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     RustAuthOutcome,
     RustDenial,
 )
@@ -41,8 +41,15 @@ def denial_error(denial: RustDenial) -> Exception:
             return HTTPException(status_code=status, detail=detail)
         case RustDenial.InvalidVirtualKey(status=status, detail=detail):
             return _invalid_virtual_key(status, detail)
-        case RustDenial.ModelAccess(status=status, detail=detail, internal_message=internal_message):
-            return ModelAccessDeniedHTTPException(internal_message=internal_message, status_code=status, detail=detail)
+        case RustDenial.ModelAccess(
+            status=status, detail=detail, internal_message=internal_message, error_type=error_type
+        ):
+            return ModelAccessDeniedHTTPException(
+                internal_message=internal_message,
+                status_code=status,
+                detail=detail,
+                error_type=ProxyErrorTypes(error_type),
+            )
         case RustDenial.Plain(message=message):
             return Exception(message)
         case RustDenial.BudgetExceeded(

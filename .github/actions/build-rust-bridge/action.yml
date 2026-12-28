@@ -56,9 +56,9 @@ runs:
       run: |
         mkdir -p rust-bridge-dist
         uv run --no-project --with maturin==1.15.0 python .github/packaging/build_backend.py rust-bridge-dist
-        strip --strip-debug litellm/rust_bridge/_native.abi3.so
+        strip --strip-debug litellm/rust_bridge/_rust.abi3.so
         mkdir -p rust-bridge-dist/litellm/rust_bridge
-        cp litellm/rust_bridge/_native.abi3.so rust-bridge-dist/litellm/rust_bridge/_native.abi3.so
+        cp litellm/rust_bridge/_rust.abi3.so rust-bridge-dist/litellm/rust_bridge/_rust.abi3.so
 
     - name: Build the gateway wheel
       if: steps.cache.outputs.restored != 'true' && inputs.gateway == 'true'

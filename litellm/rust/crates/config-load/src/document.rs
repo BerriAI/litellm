@@ -36,7 +36,7 @@ impl Document {
     pub async fn resolve(self, secrets: SecretResolver) -> Result<Config, Error> {
         let process = secrets.environment();
         let (document, _) = environ::resolve(self.0, secrets).await?;
-        typed(document, process)
+        into_config(document, process)
     }
 
     /// [`Self::resolve`] with `models` added to the model list and every model's named credential
@@ -68,7 +68,10 @@ impl Document {
                 "a model calls a host its credential's oidc/ api_key is not bound to, so the key is left out and python answers the model"
             );
         }
-        Ok((typed(merged.document, process)?, merged.missing_credentials))
+        Ok((
+            into_config(merged.document, process)?,
+            merged.missing_credentials,
+        ))
     }
 
     /// The document with the stored settings rows under it, and the stored keys the file
@@ -92,7 +95,7 @@ impl Document {
     /// `general_settings.supported_db_objects` as the document sets it, which after
     /// [`Self::overlay`] is the stored value when the file leaves it unset.
     pub fn supported_db_objects(&self) -> SupportedDbObjects {
-        SupportedDbObjects::written(
+        SupportedDbObjects::from_yaml_value(
             self.0
                 .get("general_settings")
                 .and_then(|general| general.get("supported_db_objects")),
@@ -103,7 +106,7 @@ impl Document {
 /// The resolved `document` as the typed config, with its `environment_variables` in front of
 /// `process` under it, so a key the config leaves unset is read from its variable, and `process`
 /// alone under the keys the proxy reads before it exports `environment_variables`.
-fn typed(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
+fn into_config(document: Value, process: Arc<dyn Lookup + Send + Sync>) -> Result<Config, Error> {
     let config = Config::from_value(document)?;
     let environment = ConfigEnvironment::new(
         environment_values(&config.environment_variables)?,
@@ -225,6 +228,55 @@ mod tests {
         assert_eq!(
             config.litellm_settings.request_timeout,
             seconds.map(Spelled::Value)
+        );
+    }
+
+    #[rstest]
+    #[case::a_stored_file_leaves_it_unset("file:///etc/prices.json", None, None)]
+    #[case::a_stored_file_leaves_the_process_one(
+        "file:///etc/prices.json",
+        Some("file:///srv/prices.json"),
+        Some("file:///srv/prices.json")
+    )]
+    #[case::a_stored_https_url_sets_it(
+        "https://prices.example.com/cost.json",
+        None,
+        Some("https://prices.example.com/cost.json")
+    )]
+    #[tokio::test]
+    async fn a_stored_config_reads_a_file_cost_map_url_only_from_the_process(
+        #[case] stored: &'static str,
+        #[case] process: Option<&'static str>,
+        #[case] url: Option<&'static str>,
+    ) {
+        let secrets = SecretResolver::new_python_compatible(
+            Arc::new(SecretManagerState::default()),
+            Arc::new(move |name: &str| {
+                (name == "LITELLM_MODEL_COST_MAP_URL")
+                    .then_some(process)
+                    .flatten()
+                    .map(str::to_owned)
+            }),
+            OidcResolver::new(litellm_http::Client::for_test()),
+        );
+        let rows = SettingsRows {
+            environment_variables: BTreeMap::from([(
+                "LITELLM_MODEL_COST_MAP_URL".to_owned(),
+                SecretValue::new(stored.to_owned()),
+            )]),
+            ..SettingsRows::default()
+        };
+        let (overlaid, _) = document("model_list: []\n").overlay(&rows);
+
+        let (config, _) = overlaid.resolve_with_stored(secrets, [], []).await.unwrap();
+
+        assert_eq!(
+            config
+                .litellm_settings
+                .model_cost_map_url
+                .as_ref()
+                .map(SecretValue::expose),
+            url
         );
     }
 

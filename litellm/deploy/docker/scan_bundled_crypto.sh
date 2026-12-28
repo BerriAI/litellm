@@ -72,7 +72,7 @@ is_waived_package() {
     _awscrt.abi3.so) ;;
     pyroscope/_native__lib.cpython-39-ARCH-linux-gnu.so) ;;
     nacl/_sodium.abi3.so) ;;
-    litellm/rust_bridge/_native.abi3.so) ;;
+    litellm/rust_bridge/_rust.abi3.so) ;;
     granian/_granian.cpython-313-ARCH-linux-gnu.so) ;;
     _polars_runtime_32/_polars_runtime.abi3.so) ;;
     ddtrace/internal/native/_native.cpython-313-ARCH-linux-gnu.so) ;;

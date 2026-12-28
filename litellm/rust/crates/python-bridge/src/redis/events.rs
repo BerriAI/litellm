@@ -12,7 +12,7 @@ use pyo3::{prelude::*, types::PyModule};
 use tokio::runtime::Handle;
 
 /// The asyncio loop a Python caller ran on. `RedisCache` scheduled its service events there with
-/// `asyncio.create_task`, so the native events go there too instead of a new loop per event.
+/// `asyncio.create_task`, so the Rust events go there too instead of a new loop per event.
 #[derive(Clone)]
 pub(crate) struct EventLoop(Arc<Py<PyAny>>);
 
@@ -41,7 +41,7 @@ impl ReportContext {
         let context = py
             .import(ServiceLoggingEvents::MODULE)?
             .call_method0("deadline_flush_context")?;
-        Ok(Self(PythonContext::built(context)))
+        Ok(Self(PythonContext::from_context(context)))
     }
 
     /// Nobody's, for breaker transitions and calls no store op scoped.
@@ -87,7 +87,7 @@ impl RedisCall {
     }
 }
 
-/// Reports every native Redis call and breaker transition to `ServiceLogging`.
+/// Reports every Rust Redis call and breaker transition to `ServiceLogging`.
 pub(crate) struct ServiceLoggingEvents {
     record_call: Arc<Py<PyAny>>,
     record_breaker: Arc<Py<PyAny>>,

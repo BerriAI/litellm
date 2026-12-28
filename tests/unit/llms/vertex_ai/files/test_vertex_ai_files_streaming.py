@@ -49,7 +49,7 @@ from litellm.llms.vertex_ai.files.transformation import (
     _get_litellm_batch_custom_id_from_labels,
     _iter_openai_jsonl_entries,
     _iter_numbered_openai_jsonl_lines,
-    _openai_batch_jsonl_entry_to_vertex_rows,
+    _openai_batch_jsonl_entry_to_vertex_line,
     _OpenAIToVertexBatchUploadStream,
 )
 from litellm.types.llms.openai import CreateFileRequest, FileContentRequest
@@ -99,7 +99,7 @@ def _reference_vertex_jsonl_string(cfg: VertexAIFilesConfig, content: str) -> st
     return "\n".join(
         json.dumps(row)
         for entry in entries
-        for row in _openai_batch_jsonl_entry_to_vertex_rows(entry, cfg._map_openai_to_vertex_params)
+        for row in _openai_batch_jsonl_entry_to_vertex_line(entry, cfg._map_openai_to_vertex_params).rows
     )
 
 

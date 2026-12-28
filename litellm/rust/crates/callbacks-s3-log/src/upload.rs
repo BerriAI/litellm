@@ -192,7 +192,7 @@ pub fn python_backoff(attempt: u32) -> Duration {
     Duration::from_secs_f64(f64::from(1u32 << attempt) * (0.5 + rand::random::<f64>()))
 }
 
-fn throttled(attempt: &Attempt) -> bool {
+fn is_throttled(attempt: &Attempt) -> bool {
     match attempt {
         Attempt::Failed(_) => true,
         Attempt::Reply(reply) => {
@@ -228,7 +228,7 @@ impl Uploader {
         headers
     }
 
-    async fn credentials(&self) -> Result<Credentials, String> {
+    async fn resolve_credentials(&self) -> Result<Credentials, String> {
         let environment = Arc::clone(&self.environment);
         let lookup = move |name: &str| environment(name);
         self.auth
@@ -251,7 +251,7 @@ impl Uploader {
         headers: &[(String, String)],
         body: &Bytes,
     ) -> Result<Attempt, String> {
-        let credentials = self.credentials().await?;
+        let credentials = self.resolve_credentials().await?;
         let region = self
             .settings
             .signing_region(|| Ok(self.environment_region.clone()))?;
@@ -315,7 +315,7 @@ impl Uploader {
                     return Outcome::Retry;
                 }
             };
-            limiter.record(throttled(&attempt));
+            limiter.record(is_throttled(&attempt));
             if attempt_number + 1 >= ATTEMPTS {
                 break attempt;
             }
@@ -373,7 +373,7 @@ impl Uploader {
     }
 
     pub async fn download(&self, key: &str) -> Option<Bytes> {
-        let credentials = match self.credentials().await {
+        let credentials = match self.resolve_credentials().await {
             Ok(credentials) => credentials,
             Err(error) => {
                 tracing::error!("Error downloading from S3: {error}");
@@ -384,7 +384,7 @@ impl Uploader {
             .settings
             .region_name
             .as_ref()
-            .map(crate::settings::py_str)
+            .map(litellm_python_compat::json::loaded_str)
         else {
             tracing::error!("Error downloading from S3: no s3_region_name to sign with");
             return None;

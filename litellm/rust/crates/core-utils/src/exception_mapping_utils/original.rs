@@ -115,6 +115,8 @@ const OPENAI_COMPATIBLE_PROVIDERS: &[&str] = &[
     "cognition",
     "scx-ai",
     "zerogpu",
+    "lyceum",
+    "coreweave",
 ];
 
 impl ExceptionFamily {

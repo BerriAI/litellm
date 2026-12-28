@@ -8,9 +8,13 @@ import { Input } from "@/components/ui/input";
 import { Button } from "@/components/ui/button";
 import { fetchAvailableModels } from "@/components/llm_calls/fetch_models";
 import { modelPatchUpdateCall } from "@/components/networking";
-import { emptySwitchyardConfig, isDecisionModelMode, type SwitchyardConfig } from "./switchyard_config";
+import { emptySwitchyardConfig, switchyardModelChoices, type SwitchyardConfig } from "./switchyard_config";
 import SwitchyardConfigFields from "./SwitchyardConfigFields";
-import { handleAddSwitchyardSubmit, type SwitchyardModelInfo } from "./handle_add_auto_router_submit";
+import {
+  type AutoRouterCreated,
+  handleAddSwitchyardSubmit,
+  type SwitchyardModelInfo,
+} from "./handle_add_auto_router_submit";
 import { useTranslation } from "react-i18next";
 import { switchyardEditDefaults, toSwitchyardEditPayload } from "./switchyard-edit/mapper";
 import { switchyardEditSchema } from "./switchyard-edit/schema";
@@ -30,10 +34,8 @@ export function SwitchyardModelFields({ accessToken, routerName, value, onChange
     queryFn: () => fetchAvailableModels(accessToken),
     enabled: Boolean(accessToken),
   });
-  const routable = models.filter(
-    (model) => model.model_group !== routerName && !model.model_group.startsWith("auto_router/"),
-  );
-  const toChoice = (model: { model_group: string }) => ({ value: model.model_group, label: model.model_group });
+  const choices = switchyardModelChoices(models, routerName);
+  const toChoice = (model: string) => ({ value: model, label: model });
   return (
     <div className="space-y-6">
       <p className="text-sm text-muted-foreground">{t("addModel.switchyardRouterForm.modelFields.description")}</p>
@@ -45,8 +47,8 @@ export function SwitchyardModelFields({ accessToken, routerName, value, onChange
       <SwitchyardConfigFields
         value={value}
         onChange={onChange}
-        models={routable.filter((model) => !isDecisionModelMode(model.mode)).map(toChoice)}
-        decisionModels={routable.filter((model) => isDecisionModelMode(model.mode)).map(toChoice)}
+        models={choices.models.map(toChoice)}
+        decisionModels={choices.decisionModels.map(toChoice)}
         onToolSemanticsError={onToolSemanticsError}
       />
     </div>
@@ -93,7 +95,7 @@ export function useSwitchyardOption(accessToken: string, routerName: string, ena
             ),
           }
         : undefined,
-    submit: (name: string, modelInfo: SwitchyardModelInfo, resetForm: () => void, onSuccess: () => void) => {
+    submit: (name: string, modelInfo: SwitchyardModelInfo, resetForm: () => void, onSuccess: AutoRouterCreated) => {
       const draft = { name, config, toolSemanticsError, modelInfo };
       return handleAddSwitchyardSubmit(draft, accessToken, resetForm, onSuccess);
     },

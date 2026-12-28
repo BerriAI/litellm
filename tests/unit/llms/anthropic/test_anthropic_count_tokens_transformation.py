@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from base64 import b64encode
 from collections.abc import Mapping
 from copy import deepcopy
@@ -85,6 +86,10 @@ COMPACTED_HISTORY = [
         (
             "data:application/pdf;base64,JVBERi0=",
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
+        ),
+        (
+            {"url": "data:image/png;base64,aW1hZ2U=", "audio_metadata": "bad", "video_metadata": 5},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}},
         ),
     ),
 )
@@ -762,6 +767,43 @@ async def test_counter_sends_chat_tool_use_in_the_shape_chat_inference_sends(
     assert _CHAT_TOOL_TURNS == original
 
 
+_ECHOED_REASONING: Final = "The user wants SF weather, so I call get_weather."
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport_clients")
+@pytest.mark.parametrize(
+    "reasoning",
+    (
+        pytest.param({"reasoning_content": _ECHOED_REASONING}, id="reasoning_content"),
+        pytest.param(
+            {"thinking_blocks": [{"type": "thinking", "thinking": _ECHOED_REASONING, "signature": None}]},
+            id="unsigned_thinking_blocks",
+        ),
+    ),
+)
+async def test_counter_leaves_echoed_unsigned_reasoning_out_of_a_chat_count_since_a_count_is_never_resent(
+    reasoning: dict[str, JsonValue],
+) -> None:
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {"name": "get_weather", "description": "Look up the weather", "parameters": _WEATHER_SCHEMA},
+    }
+    with_reasoning: Final = [*_CHAT_TOOL_TURNS[:2], {**_CHAT_TOOL_TURNS[2], **reasoning}, _CHAT_TOOL_TURNS[3]]
+    count_endpoint: Final = "https://gateway.example/v1/messages/count_tokens"
+
+    result, counted = await _counted_body(
+        AnthropicTokenCounter, count_endpoint, with_reasoning, [tool], "openai", model="house-model"
+    )
+    _, without_reasoning = await _counted_body(
+        AnthropicTokenCounter, count_endpoint, _CHAT_TOOL_TURNS, [tool], "openai", model="house-model"
+    )
+
+    assert result is not None
+    assert result.error is not True
+    assert counted == without_reasoning
+
+
 _ANTHROPIC_TOOL_USE: Final[list[dict[str, JsonValue]]] = [
     {"role": "user", "content": "Weather in SF?"},
     {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {}}]},
@@ -1322,6 +1364,42 @@ async def test_counter_sends_the_thinking_tool_choice_and_effort_messages_infere
     assert {name: body.get(name) for name in COUNT_TOKEN_OPTION_NAMES} == {
         name: inference.get(name) for name in COUNT_TOKEN_OPTION_NAMES
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport_clients")
+@_COUNTERS
+async def test_counter_logs_no_advisor_drop_for_the_history_it_reads_its_options_from(
+    counter_type: type[AnthropicTokenCounter] | type[AzureAIAnthropicTokenCounter],
+    count_endpoint: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(litellm, "drop_params", True)
+    messages: Final[list[dict[str, JsonValue]]] = [
+        {"role": "user", "content": "Build a worker pool."},
+        {
+            "role": "assistant",
+            "content": [
+                {"type": "advisor_tool_result", "tool_use_id": "srvtoolu_2", "content": "advice"},
+                {"type": "text", "text": "Done."},
+            ],
+        },
+        {"role": "user", "content": "Go on."},
+    ]
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        result, _ = await _counted_body(
+            counter_type,
+            count_endpoint,
+            messages,
+            None,
+            "anthropic",
+            count_options={"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}},
+        )
+
+    warnings: Final = [record.getMessage() for record in caplog.records if "advisor block" in record.getMessage()]
+    assert (result is not None, warnings) == (True, [])
 
 
 @pytest.mark.asyncio
