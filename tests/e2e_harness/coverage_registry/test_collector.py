@@ -762,8 +762,28 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         """const snippet = `test("Update key TPM and RPM limits", async () => {})`;""",
         """const pattern = /test("Update key TPM and RPM limits", /;""",
         """expect(source).toMatch(/test\\("Update key TPM and RPM limits", /);""",
+        """const shape = () => { return /test("Update key TPM and RPM limits", /; };""",
+        """const kind = typeof /test("Update key TPM and RPM limits", /;""",
+        """const joined = prefix + /test("Update key TPM and RPM limits", /.source;""",
+        """if (strict) /test("Update key TPM and RPM limits", /.exec(source);""",
+        """function shape() {}\n/test("Update key TPM and RPM limits", /.exec(source);""",
+        """/test("Update key TPM and RPM limits", /.exec(source);""",
+        """const quoted = /"/; const snippet = 'test("Update key TPM and RPM limits", async () => {})';""",
     ],
-    ids=["single-quoted", "double-quoted", "template", "regex", "regex-argument"],
+    ids=[
+        "single-quoted",
+        "double-quoted",
+        "template",
+        "regex",
+        "regex-argument",
+        "regex-after-return",
+        "regex-after-typeof",
+        "regex-after-operator",
+        "regex-after-if-head",
+        "regex-after-block",
+        "regex-opening-a-statement",
+        "string-after-a-regex-holding-a-quote",
+    ],
 )
 def test_text_shaped_like_a_test_call_inside_a_literal_backs_no_declaration(tmp_path: Path, literal: str) -> None:
     """Only a real call is a test. The same characters inside a string, a template
@@ -788,6 +808,32 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "const digits = /[0-9/]+/g;\n"
         "const ratio = (a + b) / c / d;\n\n"
         'test("Update key TPM and RPM limits", async ({ page }) => {});\n'
+    )
+    declaration = _ui_suite(tmp_path, spec=spec, title="Update key TPM and RPM limits")
+
+    declared = load_ui_declarations(declaration)
+
+    assert declared.ids == frozenset({"mgmt.key.update.happy_path"})
+    assert declared.unresolved == ()
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "const ratio = (a + b) / 2;",
+        "const share = totals[0] / 2;",
+        "const share = limits.in / 2;",
+        "const share = 10 / 2;",
+        "const share = `${total}`.length / 2;",
+    ],
+    ids=["after-a-call-paren", "after-an-index", "after-a-keyword-named-member", "after-a-number", "after-a-template"],
+)
+def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, statement: str) -> None:
+    """A `/` after a value divides. Reading it as a regex opener would blank the
+    code up to the next `/` on the line, and the real test along with it."""
+    spec = (
+        'import { test } from "@playwright/test";\n\n'
+        f'{statement} test("Update key TPM and RPM limits", async ({{ page }}) => {{ return page.width / 2; }});\n'
     )
     declaration = _ui_suite(tmp_path, spec=spec, title="Update key TPM and RPM limits")
 

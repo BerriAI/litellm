@@ -42,7 +42,7 @@ import json
 import re
 import sys
 from argparse import ArgumentParser
-from collections.abc import Generator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -145,12 +145,38 @@ _SPEC_TOKEN = re.compile(
                 | "(?:\\.|[^"\\\n])*"
                 | `(?:\\.|[^`\\])*` )
     | (?P<comment> //[^\n]* | /\*.*?\*/ )
-    | (?P<lead> [(,=:\[!&|?{};] \s* )
-      (?P<regex> /(?![/*]) (?: \\. | \[ (?:\\.|[^\]\\\n])* \] | [^/\\\n\[] )+ / [a-z]* )
+    | (?P<word> [A-Za-z_$][\w$]* )
+    | (?P<number> \.?\d[\w.]* )
+    | (?P<space> \s+ )
+    | (?P<punct> . )
     """,
     re.VERBOSE | re.DOTALL,
 )
+_REGEX_LITERAL = re.compile(r"/(?![/*])(?:\\.|\[(?:\\.|[^\]\\\n])*\]|[^/\\\n\[])+/[A-Za-z]*", re.DOTALL)
 _NOT_NEWLINE = re.compile(r"[^\n]")
+
+# Keywords an expression can follow, so a `/` after one opens a regex rather than dividing.
+_EXPRESSION_KEYWORDS = frozenset(
+    {
+        "await",
+        "case",
+        "delete",
+        "do",
+        "else",
+        "in",
+        "instanceof",
+        "new",
+        "of",
+        "return",
+        "throw",
+        "typeof",
+        "void",
+        "yield",
+    }
+)
+# Keywords whose parenthesised head is followed by a statement, not by an operator.
+_HEAD_KEYWORDS = frozenset({"if", "while", "for", "with"})
+_LITERAL_KINDS = frozenset({"string", "regex"})
 
 
 def _blank(text: str) -> str:
@@ -158,25 +184,66 @@ def _blank(text: str) -> str:
     return _NOT_NEWLINE.sub(" ", text)
 
 
+def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
+    """The spec as `(kind, text)` tokens that join back to the source unchanged.
+
+    A `/` is a regex literal wherever an expression may start and a division
+    otherwise, which is decided by the token before it and not by a list of lead
+    characters: after an operator, an opening bracket, a keyword such as `return`
+    or `typeof`, the head of an `if`/`while`/`for`, a closing brace, or at the
+    start of the file it opens a regex; after a name, a number, a literal, `]` or
+    any other `)` it divides. The two ambiguous cases (`}` and postfix `++`) lean
+    towards regex: reading a division as a regex can only hide a real test, which
+    fails loudly, while the reverse would let literal text pass for a test."""
+    position = 0
+    previous = ""
+    regex_may_start = True
+    heads: list[bool] = []
+    while position < len(source):
+        regex = _REGEX_LITERAL.match(source, position) if regex_may_start else None
+        match = regex or _SPEC_TOKEN.match(source, position)
+        if match is None:  # unreachable: the last alternative matches any character
+            return
+        kind = "regex" if regex is not None else (match.lastgroup or "punct")
+        text = match.group(0)
+        position = match.end()
+        yield kind, text
+        if kind in ("space", "comment"):
+            continue
+        if kind == "word":
+            keyword = "" if previous.endswith(".") else text
+            regex_may_start = keyword in _EXPRESSION_KEYWORDS
+            previous = keyword
+            continue
+        if text == "(":
+            heads.append(previous in _HEAD_KEYWORDS)
+            regex_may_start = True
+        elif text == ")":
+            regex_may_start = heads.pop() if heads else False
+        else:
+            regex_may_start = kind == "punct" and text != "]"
+        previous = text
+
+
+def _masked(source: str, kinds: frozenset[str]) -> str:
+    """The source with every token of the given kinds blanked, offsets preserved."""
+    return "".join(_blank(text) if kind in kinds else text for kind, text in _spec_tokens(source))
+
+
 def _without_comments(source: str) -> str:
     """The source with its comments blanked out, so a commented-out test cannot
-    back a declaration. String literals are matched by the same pass and kept
+    back a declaration. String and regex literals are tokens of their own and kept
     intact, so a `//` inside a title (a URL, say) is never mistaken for a comment
     opener; a false negative there would be worse than the staleness this catches.
     Every offset is preserved."""
-    return _SPEC_TOKEN.sub(
-        lambda match: _blank(match.group(0)) if match.group("comment") is not None else match.group(0),
-        source,
-    )
+    return _masked(source, frozenset({"comment"}))
 
 
 def _code_only(source: str) -> str:
-    """The source with comments and the insides of string, template and regex
-    literals blanked out, offsets preserved. What is left is code, so text that
-    merely looks like `test("title", ...)` inside a literal is not a call."""
-    return _SPEC_TOKEN.sub(
-        lambda match: (match.group("lead") or "") + _blank(match.group(0)[len(match.group("lead") or "") :]), source
-    )
+    """The source with comments and string, template and regex literals blanked
+    out, offsets preserved. What is left is code, so text that merely looks like
+    `test("title", ...)` inside a literal is not a call."""
+    return _masked(source, _LITERAL_KINDS | {"comment"})
 
 
 @dataclass(frozen=True, slots=True)
