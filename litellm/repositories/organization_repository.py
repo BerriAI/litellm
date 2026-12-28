@@ -70,6 +70,11 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         organizations: Final = await self.find_many(where={"organization_alias": organization_alias})
         return organizations[0] if organizations else None
 
+    async def for_email_delivery(self, organization_id: str) -> "prisma_models.LiteLLM_OrganizationTable | None":
+        return await _OrganizationTable(self._prisma_client, use_writer=True).table.find_unique(
+            where={"organization_id": organization_id}
+        )
+
     async def create_organization(
         self,
         organization_alias: str,

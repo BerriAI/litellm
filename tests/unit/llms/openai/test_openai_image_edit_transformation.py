@@ -337,6 +337,21 @@ def test_input_fidelity_passes_through_optional_param_filter():
     assert "unknown_param" not in filtered
 
 
+@pytest.mark.parametrize("config", [OpenAIImageEditConfig(), AzureImageEditConfig()])
+@pytest.mark.parametrize("drop_params", [True, False])
+def test_partial_images_is_kept_as_a_supported_image_edit_param(
+    config: OpenAIImageEditConfig, drop_params: bool
+) -> None:
+    optional_params: Final = ImageEditRequestUtils.get_optional_params_image_edit(
+        model="gpt-image-2",
+        image_edit_provider_config=config,
+        image_edit_optional_params={"partial_images": 2},
+        drop_params=drop_params,
+    )
+
+    assert optional_params == {"partial_images": 2}, optional_params
+
+
 def test_transform_image_edit_request_with_markup(
     image_edit_config: OpenAIImageEditConfig,
 ) -> None:

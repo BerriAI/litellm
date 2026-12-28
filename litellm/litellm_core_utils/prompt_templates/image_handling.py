@@ -361,11 +361,13 @@ class _BodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
             url,
             headers=headers,
+            extensions=extensions,
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
         ) as response:
@@ -734,6 +736,7 @@ class _ImageBodyReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         with self.client.stream(
             "GET",
@@ -741,6 +744,7 @@ class _ImageBodyReader:
             headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             return _with_body_prefix(response, _body_within(response, self.max_bytes, self.deadline))
 
@@ -798,6 +802,7 @@ class _AsyncBodyPrefixReader:
         follow_redirects: bool = False,
         timeout: float | httpx.Timeout | None = None,
         max_response_bytes: int | None = None,
+        extensions: Mapping[str, object] | None = None,
     ) -> Response:
         async with self.client.stream(
             "GET",
@@ -805,6 +810,7 @@ class _AsyncBodyPrefixReader:
             headers={**(headers or {}), "Accept-Encoding": _BOUNDED_ACCEPT_ENCODING},
             follow_redirects=follow_redirects,
             timeout=USE_CLIENT_DEFAULT if timeout is None else timeout,
+            extensions=extensions,
         ) as response:
             if not self.reads_body(response):
                 return _with_body_prefix(response, b"")

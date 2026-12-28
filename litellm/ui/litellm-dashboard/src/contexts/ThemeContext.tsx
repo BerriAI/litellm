@@ -11,7 +11,7 @@ interface ThemeContextType {
   setFaviconUrl: (url: string | null) => void;
 }
 
-const themeImagesSchema = z.object({
+const themeImagesShape = {
   values: z.object({
     logo_url: z.string().nullish(),
     logo_url_dark: z.string().nullish(),
@@ -19,7 +19,21 @@ const themeImagesSchema = z.object({
   }),
   logo_url_via_proxy: z.boolean().optional(),
   logo_url_dark_via_proxy: z.boolean().optional(),
-});
+  favicon_url_via_proxy: z.boolean().optional(),
+};
+
+const themeImagesSchema = z.object(themeImagesShape);
+
+const UPLOADED_THEME_IMAGE = /^litellm-ui-asset:\/\/([0-9a-f]{64})$/;
+
+export const isUploadedThemeImage = (value: string | null | undefined): boolean =>
+  UPLOADED_THEME_IMAGE.test(value ?? "");
+
+const servedByProxy = (url: string, value: string | null | undefined): string => {
+  const digest = UPLOADED_THEME_IMAGE.exec(value ?? "")?.[1];
+  if (!digest) return url;
+  return `${url}${url.includes("?") ? "&" : "?"}v=${digest}`;
+};
 
 export function resolveThemeImages(
   data: unknown,
@@ -27,10 +41,15 @@ export function resolveThemeImages(
 ): Pick<ThemeContextType, "logoUrl" | "logoUrlDark" | "faviconUrl"> {
   const settings = themeImagesSchema.parse(data);
   const imageUrl = `${proxyBaseUrl ?? ""}/get_image`;
+  const { logo_url: logo, logo_url_dark: logoDark, favicon_url: favicon } = settings.values;
   return {
-    logoUrl: settings.logo_url_via_proxy ? imageUrl : settings.values.logo_url || null,
-    logoUrlDark: settings.logo_url_dark_via_proxy ? `${imageUrl}?theme=dark` : settings.values.logo_url_dark || null,
-    faviconUrl: settings.values.favicon_url || null,
+    logoUrl: settings.logo_url_via_proxy ? servedByProxy(imageUrl, logo) : logo || null,
+    logoUrlDark: settings.logo_url_dark_via_proxy
+      ? servedByProxy(`${imageUrl}?theme=dark`, logoDark)
+      : logoDark || null,
+    faviconUrl: settings.favicon_url_via_proxy
+      ? servedByProxy(`${proxyBaseUrl ?? ""}/get_favicon`, favicon)
+      : favicon || null,
   };
 }
 

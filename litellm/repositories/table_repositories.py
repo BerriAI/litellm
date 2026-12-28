@@ -168,6 +168,10 @@ class ArtifactRepository(PrismaTableRepository["prisma_models.LiteLLM_ArtifactTa
     table_name = "litellm_artifacttable"
 
 
+class ArtifactCommentRepository(PrismaTableRepository["prisma_models.LiteLLM_ArtifactCommentTable"]):
+    table_name = "litellm_artifactcommenttable"
+
+
 class SearchToolsRepository(PrismaTableRepository["prisma_models.LiteLLM_SearchToolsTable"]):
     table_name = "litellm_searchtoolstable"
 

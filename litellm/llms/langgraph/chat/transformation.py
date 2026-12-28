@@ -10,17 +10,19 @@ Non-streaming endpoint: POST /runs/wait
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Final, Optional, Union
 
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
 )
 from litellm.litellm_core_utils.url_utils import join_api_base
-from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
+from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException, ChatCallTarget
 from litellm.llms.langgraph.chat.sse_iterator import LangGraphSSEStreamIterator
 from litellm.llms.openai.common_utils import decoded_json_object
 from litellm.types.llms.openai import AllMessageValues
@@ -516,3 +518,10 @@ class LangGraphConfig(BaseConfig):
         LangGraph has native streaming support, so we don't need to fake stream.
         """
         return False
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        api_base, api_key = self.get_openai_compatible_provider_info(
+            api_base=target.api_base or litellm.api_base,
+            api_key=target.api_key or litellm.api_key,
+        )
+        return replace(target, api_base=api_base, api_key=api_key, headers=target.headers or litellm.headers)

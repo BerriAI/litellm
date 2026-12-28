@@ -372,6 +372,10 @@ class ResponsesStreamErrorState:
         self.terminal_emitted = False
         self._pending_event: _StreamEvent | None = None
 
+    @property
+    def started(self) -> bool:
+        return self.sequence_number >= 0 or self.response_id is not None
+
     def observe_chunk(self, chunk: object) -> None:
         self._pending_event = _observed_event(chunk)
 

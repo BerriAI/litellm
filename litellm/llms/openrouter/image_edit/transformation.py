@@ -50,12 +50,11 @@ from httpx._types import RequestFiles
 from pydantic import ConfigDict, RootModel, TypeAdapter, with_config
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
-import litellm
 from litellm.images.utils import ImageEditRequestUtils
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
-from litellm.llms.openrouter.common_utils import OpenRouterException
+from litellm.llms.openrouter.common_utils import OpenRouterException, OpenRouterModelInfo
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.images.main import ImageEditOptionalRequestParams
 from litellm.types.router import GenericLiteLLMParams
@@ -170,7 +169,7 @@ class OpenRouterImageEditConfig(BaseImageEditConfig):
         litellm_params: dict[str, object] | None = None,
         api_base: str | None = None,
     ) -> dict[str, object]:
-        api_key = api_key or litellm.api_key or get_secret_str("OPENROUTER_API_KEY")
+        api_key = OpenRouterModelInfo.get_api_key(api_key)
         if not api_key:
             raise ValueError("OPENROUTER_API_KEY is not set")
         headers.update(
