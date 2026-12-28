@@ -16,6 +16,13 @@ from litellm.types.realtime import RealtimeErrorDetail, RealtimeErrorEvent
 
 WEBSOCKET_CLOSE_REASON_MAX_BYTES: Final = 123
 
+# Structured origin of WebSocket error events. Gateways use these values to
+# distinguish provider failures that may be retried from proxy rejections.
+WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE: Final = "upstream_handshake"
+WEBSOCKET_ERROR_SOURCE_MANAGED_EXCEPTION: Final = "managed_exception"
+WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL: Final = "proxy_pre_call"
+WEBSOCKET_ERROR_SOURCE_PROXY_ROUTE: Final = "proxy_route"
+
 
 class _ClientWebSocket(Protocol):
     async def send_text(self, data: str) -> None: ...
@@ -34,9 +41,19 @@ def refused_handshake_status(error_message: object) -> int | None:
     return int(status) if status.isdecimal() else None
 
 
-def realtime_error_event(message: str, error_type: str) -> str:
+def realtime_error_event(
+    message: str,
+    error_type: str,
+    *,
+    status: int | None = None,
+    error_source: str | None = None,
+) -> str:
     detail: Final[RealtimeErrorDetail] = {"type": error_type, "message": message}
     event: Final[RealtimeErrorEvent] = {"type": "error", "error": detail}
+    if status is not None:
+        event["status"] = status
+    if error_source is not None:
+        event["litellm_error_source"] = error_source
     return json.dumps(event)
 
 
@@ -73,7 +90,14 @@ def upstream_handshake_close_code(status_code: int) -> int:
 async def close_after_upstream_handshake_refusal(websocket: _ClientWebSocket, status_code: int) -> None:
     message: Final = f"{_HANDSHAKE_REFUSAL_PREFIX}{status_code}"
     try:
-        await websocket.send_text(realtime_error_event(message, error_type="server_error"))
+        await websocket.send_text(
+            realtime_error_event(
+                message,
+                error_type="server_error",
+                status=status_code,
+                error_source=WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE,
+            )
+        )
     except Exception:  # noqa: BLE001  # best-effort notice: a dead client socket must not skip the close below
         pass
     await websocket.close(

@@ -63,6 +63,10 @@ from litellm.litellm_core_utils.core_helpers import (
 from litellm.litellm_core_utils.internal_call_metadata import is_background_response, requests_background
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
+from litellm.litellm_core_utils.realtime_errors import (
+    WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+    WEBSOCKET_ERROR_SOURCE_PROXY_ROUTE,
+)
 from litellm.litellm_core_utils.socket_logging import collect_socket_logging
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.litellm_core_utils.tool_fields import TOOL_FIELDS, first_validation_error
@@ -2274,7 +2278,12 @@ async def _read_ws_model_from_first_frame(
         first_event: Final = as_str_mapping(_DECODED_JSON.validate_python(json.loads(first_message)))
     except json.JSONDecodeError:
         await websocket.send_text(
-            responses_ws_error_frame(400, "invalid_request_error", "First message is not valid JSON.")
+            responses_ws_error_frame(
+                400,
+                "invalid_request_error",
+                "First message is not valid JSON.",
+                error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+            )
         )
         await websocket.close(code=1008, reason="Invalid JSON in first message")
         return None
@@ -2286,6 +2295,7 @@ async def _read_ws_model_from_first_frame(
                 400,
                 "invalid_request_error",
                 "First message must be a response.create or content_part_buffer JSON object.",
+                error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
             )
         )
         await websocket.close(code=1008, reason="Invalid first message")
@@ -2298,6 +2308,7 @@ async def _read_ws_model_from_first_frame(
                 400,
                 "invalid_request_error",
                 "No model provided. Supply ?model=<model> in the URL or include 'model' in the first response.create event.",
+                error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
             )
         )
         await websocket.close(code=1008, reason="No model provided")
@@ -2365,10 +2376,20 @@ def _routing_hints_from_first_ws_frame(first_message: str) -> Mapping[str, objec
 
 def _responses_ws_failure_frame(failure: Exception) -> str:
     if isinstance(failure, EndpointNotSupportedByModelError):
-        return responses_ws_error_frame(400, "invalid_request_error", failure.message.split("\n\n", 1)[0])
+        return responses_ws_error_frame(
+            400,
+            "invalid_request_error",
+            failure.message.split("\n\n", 1)[0],
+            error_source=WEBSOCKET_ERROR_SOURCE_PROXY_ROUTE,
+        )
     proxy_exception: Final = handle_exception_on_proxy(failure)
     status: Final = int(proxy_exception.code) if str(proxy_exception.code).isdigit() else 500
-    return responses_ws_error_frame(status, responses_ws_error_type(status), proxy_exception.message)
+    return responses_ws_error_frame(
+        status,
+        responses_ws_error_type(status),
+        proxy_exception.message,
+        error_source=WEBSOCKET_ERROR_SOURCE_PROXY_ROUTE,
+    )
 
 
 async def _enforce_responses_ws_first_frame_model_auth(
@@ -3055,7 +3076,12 @@ async def _responses_websocket_session(
         try:
             open_status: Final = error_status_code(e, 500)
             await websocket.send_text(
-                responses_ws_error_frame(open_status, responses_ws_error_type(open_status), str(e))
+                responses_ws_error_frame(
+                    open_status,
+                    responses_ws_error_type(open_status),
+                    str(e),
+                    error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+                )
             )
         except (WebSocketDisconnect, RuntimeError, OSError):
             pass

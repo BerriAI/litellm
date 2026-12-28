@@ -397,6 +397,7 @@ class TestManagedWebSocketHandlerIntegration:
         aresponses.assert_awaited_once()
         error_event: Final = json.loads(websocket.send_text.await_args_list[0].args[0])
         assert error_event["error"] == {"type": "invalid_request_error", "message": "blocked by guardrail"}
+        assert error_event["litellm_error_source"] == "proxy_pre_call"
         sent: Final = aresponses.await_args.kwargs
         assert sent["input"] == "HELLO"
         assert sent["litellm_metadata"]["user_api_key_hash"] == "k1"
@@ -447,6 +448,7 @@ class TestManagedWebSocketHandlerIntegration:
 
         error_event: Final = json.loads(websocket.send_text.await_args_list[-1].args[0])
         assert error_event["status"] == 400
+        assert error_event["litellm_error_source"] == "managed_exception"
         assert {key: error_event["error"][key] for key in ("type", "code", "param")} == {
             "type": "invalid_request_error",
             "code": "previous_response_not_found",
@@ -545,6 +547,7 @@ class TestManagedWebSocketHandlerIntegration:
         guard.assert_awaited_once()
         error_event: Final = json.loads(websocket.send_text.await_args.args[0])
         assert error_event["error"]["message"] == "blocked by guardrail"
+        assert error_event["litellm_error_source"] == "proxy_pre_call"
 
     @pytest.mark.parametrize("terminal_type", ["response.completed", "response.incomplete"])
     @pytest.mark.asyncio
@@ -2203,6 +2206,7 @@ class TestWebSocketErrorHandling:
         assert json.loads(websocket.send_text.call_args[0][0]) == {
             "type": "error",
             "status": 500,
+            "litellm_error_source": "managed_exception",
             "error": {"type": "server_error", "message": "Internal server error: quota store down"},
         }
 
@@ -8585,3 +8589,34 @@ class TestNativeWebSocketEncryptedContentAffinity:
         )
 
         assert await handler.bidirectional_forward() is None
+
+
+def test_responses_ws_error_helpers_include_their_structured_origin():
+    from litellm.exceptions import RateLimitError
+    from litellm.responses.streaming_iterator import (
+        _frame_rejection_event,
+        _turn_failure_frame,
+        _turn_rejection_frame,
+        responses_ws_error_frame,
+        turn_refusal_frame,
+    )
+
+    managed_failure = RateLimitError(message="upstream throttled", llm_provider="openai", model="gpt-5.5")
+    frames = (
+        (_turn_failure_frame(managed_failure), 429, "managed_exception"),
+        (turn_refusal_frame(managed_failure), 429, "proxy_pre_call"),
+        (_frame_rejection_event(ValueError("bad frame")), 400, "proxy_pre_call"),
+        (_turn_rejection_frame(ValueError("admission refused")), 500, "proxy_pre_call"),
+        (
+            responses_ws_error_frame(503, "server_error", "routing failed", error_source="proxy_route"),
+            503,
+            "proxy_route",
+        ),
+    )
+
+    for frame, status, error_source in frames:
+        event = json.loads(frame)
+        assert event["status"] == status
+        assert event["litellm_error_source"] == error_source
+        assert event["type"] == "error"
+        assert event["error"]["type"]

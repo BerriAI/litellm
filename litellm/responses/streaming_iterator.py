@@ -80,6 +80,10 @@ from litellm.litellm_core_utils.llm_response_utils.response_metadata import (
     update_response_metadata,
 )
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import instruction_text
+from litellm.litellm_core_utils.realtime_errors import (
+    WEBSOCKET_ERROR_SOURCE_MANAGED_EXCEPTION,
+    WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import reasoning_deadline_items
 from litellm.litellm_core_utils.service_tier_utils import usage_with_service_tier
 from litellm.litellm_core_utils.socket_logging import (
@@ -2997,6 +3001,7 @@ def responses_ws_error_frame(
     provider_specific_fields: Mapping[str, object] | None = None,
     openai_fields: Mapping[str, str] = MappingProxyType({}),
     headers: Mapping[str, str] = MappingProxyType({}),
+    error_source: str | None = None,
 ) -> str:
     return json.dumps(
         {
@@ -3009,6 +3014,7 @@ def responses_ws_error_frame(
                 **({"provider_specific_fields": dict(provider_specific_fields)} if provider_specific_fields else {}),
             },
             **({"headers": dict(headers)} if headers else {}),
+            **({"litellm_error_source": error_source} if error_source is not None else {}),
         },
         default=str,
     )
@@ -3039,7 +3045,11 @@ def _as_the_client_sent(failure: Exception, client_input: object) -> Exception:
 def _turn_failure_frame(failure: Exception) -> str:
     status: Final = error_status_code(failure, 500)
     return responses_ws_error_frame(
-        status, responses_ws_error_type(status), str(failure), openai_fields=_openai_error_fields(failure)
+        status,
+        responses_ws_error_type(status),
+        str(failure),
+        openai_fields=_openai_error_fields(failure),
+        error_source=WEBSOCKET_ERROR_SOURCE_MANAGED_EXCEPTION,
     )
 
 
@@ -3053,7 +3063,11 @@ def _client_error_message(failure: Exception) -> str:
 
 def turn_refusal_frame(refusal: RateLimitError) -> str:
     return responses_ws_error_frame(
-        429, "rate_limit_exceeded", _client_error_message(refusal), headers=refusal.headers or {}
+        429,
+        "rate_limit_exceeded",
+        _client_error_message(refusal),
+        headers=refusal.headers or {},
+        error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
     )
 
 
@@ -3061,7 +3075,12 @@ def _turn_rejection_frame(rejection: Exception) -> str:
     if isinstance(rejection, RateLimitError):
         return turn_refusal_frame(rejection)
     status: Final = error_status_code(rejection, 500)
-    return responses_ws_error_frame(status, responses_ws_error_type(status), _client_error_message(rejection))
+    return responses_ws_error_frame(
+        status,
+        responses_ws_error_type(status),
+        _client_error_message(rejection),
+        error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+    )
 
 
 RESPONSES_WS_LOGGED_EVENT_TYPES: Final = [
@@ -3170,7 +3189,13 @@ def _frame_rejection_event(rejection: Exception) -> str:
         rejection.provider_specific_fields if isinstance(rejection, ResponsesWsFrameRejection) else None
     )
     status: Final = error_status_code(rejection, 400)
-    return responses_ws_error_frame(status, responses_ws_error_type(status), str(rejection), provider_fields)
+    return responses_ws_error_frame(
+        status,
+        responses_ws_error_type(status),
+        str(rejection),
+        provider_fields,
+        error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+    )
 
 
 async def _reject_guarded_turn(
@@ -4347,8 +4372,15 @@ class ManagedResponsesWebSocketHandler:
             verbose_logger.debug("ManagedResponsesWS: failed to serialize chunk: %s", exc)
             return None
 
-    async def _send_error(self, status: int, message: str, error_type: str = "server_error") -> None:
-        await self._send_frame(responses_ws_error_frame(status, error_type, message))
+    async def _send_error(
+        self,
+        status: int,
+        message: str,
+        error_type: str = "server_error",
+        *,
+        error_source: str = WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
+    ) -> None:
+        await self._send_frame(responses_ws_error_frame(status, error_type, message, error_source=error_source))
 
     async def _send_frame(self, frame: str) -> None:
         with contextlib.suppress(Exception):
@@ -4850,6 +4882,7 @@ class ManagedResponsesWebSocketHandler:
                     "invalid_request_error",
                     "Previous response was not found on this connection. Send the full request again.",
                     openai_fields={"code": "previous_response_not_found"},
+                    error_source=WEBSOCKET_ERROR_SOURCE_PROXY_PRE_CALL,
                 )
             )
             return
@@ -4974,5 +5007,9 @@ class ManagedResponsesWebSocketHandler:
 
         except Exception as exc:
             verbose_logger.exception("ManagedResponsesWS: unexpected error: %s", exc)
-            await self._send_error(500, f"Internal server error: {exc}")
+            await self._send_error(
+                500,
+                f"Internal server error: {exc}",
+                error_source=WEBSOCKET_ERROR_SOURCE_MANAGED_EXCEPTION,
+            )
         return self._failure

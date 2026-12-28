@@ -5,6 +5,7 @@ import pytest
 
 from litellm.litellm_core_utils.realtime_errors import (
     WEBSOCKET_CLOSE_REASON_MAX_BYTES,
+    WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE,
     client_close_code,
     close_after_upstream_handshake_refusal,
     realtime_error_event,
@@ -20,6 +21,24 @@ def test_realtime_error_event_shape():
     assert event == {
         "type": "error",
         "error": {"type": "server_error", "message": "token refresh failed"},
+    }
+
+
+def test_realtime_error_event_includes_structured_status_and_source():
+    event = json.loads(
+        realtime_error_event(
+            "upstream unavailable",
+            error_type="server_error",
+            status=503,
+            error_source=WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE,
+        )
+    )
+
+    assert event == {
+        "type": "error",
+        "status": 503,
+        "litellm_error_source": WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE,
+        "error": {"type": "server_error", "message": "upstream unavailable"},
     }
 
 
@@ -87,6 +106,8 @@ async def test_close_after_upstream_handshake_refusal_sends_error_event_then_pol
     assert len(websocket.sent) == 1
     event = cast(RealtimeErrorEvent, json.loads(websocket.sent[0]))
     assert event["type"] == "error"
+    assert event["status"] == 401
+    assert event["litellm_error_source"] == WEBSOCKET_ERROR_SOURCE_UPSTREAM_HANDSHAKE
     assert event["error"]["type"] == "server_error"
     assert "401" in event["error"]["message"]
     assert websocket.closed is not None

@@ -2877,6 +2877,7 @@ def test_responses_ws_failure_frame_uses_the_http_status_for_the_same_failure(
     frame: Final = json.loads(_responses_ws_failure_frame(failure))
 
     assert frame["status"] == expected_status
+    assert frame["litellm_error_source"] == "proxy_route"
     assert frame["error"]["type"] == expected_type
     assert frame["error"]["message"] == handle_exception_on_proxy(failure).message
 
@@ -2893,6 +2894,7 @@ def test_responses_ws_failure_frame_shows_only_the_refusal_for_a_model_that_refu
     assert json.loads(_responses_ws_failure_frame(failure)) == {
         "type": "error",
         "status": 400,
+        "litellm_error_source": "proxy_route",
         "error": {"type": "invalid_request_error", "message": refusal},
     }
 
@@ -2993,6 +2995,7 @@ class TestResponsesWSFirstFrameValidation:
         ws.send_text.assert_awaited_once()
         ws.close.assert_awaited_once_with(code=1008, reason="Invalid first message")
         error_payload = json.loads(ws.send_text.await_args.args[0])
+        assert error_payload["litellm_error_source"] == "proxy_pre_call"
         assert (
             error_payload["error"]["message"]
             == "First message must be a response.create or content_part_buffer JSON object."
@@ -3400,6 +3403,7 @@ class TestResponsesWSFirstFrameModelAuth:
 
         sent: Final = json.loads(ws.send_text.await_args.args[0])
         assert (sent.get("status"), sent["error"]["type"]) == refusal
+        assert sent["litellm_error_source"] == "proxy_pre_call"
         ws.close.assert_awaited_once_with(code=1008, reason=close_reason)
         assert [record.exc_info is not None for record in recorder.records] == [logged_traceback]
 
@@ -4807,6 +4811,7 @@ class TestResponsesWSFirstFrameModelAuth:
         assert json.loads(websocket.send_text.await_args.args[0]) == {
             "type": "error",
             "status": 400,
+            "litellm_error_source": "proxy_pre_call",
             "error": {
                 "type": "invalid_request_error",
                 "message": "Content blocked by frame-pick",
@@ -6029,6 +6034,7 @@ class TestResponsesWSFirstFrameModelAuth:
             ws.close.assert_awaited_once()
             error_frame: Final = json.loads(ws.send_text.await_args.args[0])
             assert error_frame["status"] == 403
+            assert error_frame["litellm_error_source"] == "proxy_pre_call"
             assert "Client IP is not allowed" in error_frame["error"]["message"]
 
 

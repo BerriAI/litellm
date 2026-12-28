@@ -420,6 +420,7 @@ def _websocket_rejection(model: str) -> tuple[dict[str, JsonValue], int | None, 
         {
             "type": "error",
             "status": 400,
+            "litellm_error_source": "proxy_route",
             "error": {
                 "type": "invalid_request_error",
                 "message": f"/v1/responses is not supported by model={model}. Supported endpoints: /v1/embeddings",

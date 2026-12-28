@@ -204,6 +204,8 @@ class RealtimeErrorDetail(TypedDict):
 class RealtimeErrorEvent(TypedDict):
     type: ReadOnly[Literal["error"]]
     error: ReadOnly[RealtimeErrorDetail]
+    status: NotRequired[ReadOnly[int]]
+    litellm_error_source: NotRequired[ReadOnly[str]]
 
 
 class RealtimeInputAudioTranscriptionUsageInputTokenDetails(TypedDict):

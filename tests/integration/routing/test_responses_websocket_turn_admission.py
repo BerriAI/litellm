@@ -292,6 +292,7 @@ async def _say(connection: websockets.ClientConnection, model: str, text: str = 
 def _assert_refused(received: tuple[dict[str, JsonValue], ...]) -> None:
     assert [event.get("type") for event in received] == ["error"], received
     assert received[0]["status"] == 429, received
+    assert received[0]["litellm_error_source"] == "proxy_pre_call", received
     assert object_value(received[0]["error"])["type"] == "rate_limit_exceeded", received
 
 
@@ -545,10 +546,13 @@ def _clear_upstream_script(gateway: Gateway, provider_model: str) -> None:
         upstream.delete(f"/__scripts/{provider_model}").raise_for_status()
 
 
-def _assert_turn_ended_by_one_error_frame(received: tuple[dict[str, JsonValue], ...], status: int) -> None:
+def _assert_turn_ended_by_one_error_frame(
+    received: tuple[dict[str, JsonValue], ...], status: int, *, error_source: str
+) -> None:
     assert [event.get("type") for event in received].count("error") == 1, received
     assert received[-1].get("type") == "error", received
     assert received[-1].get("status") == status, received
+    assert received[-1].get("litellm_error_source") == error_source, received
 
 
 def _assert_completed_without_error(received: tuple[dict[str, JsonValue], ...]) -> None:
@@ -577,7 +581,7 @@ def test_a_managed_turn_whose_provider_call_fails_gets_an_error_frame_with_the_p
         first, failed, after = asyncio.run(session())
 
         _assert_completed_without_error(first)
-        _assert_turn_ended_by_one_error_frame(failed, status)
+        _assert_turn_ended_by_one_error_frame(failed, status, error_source="managed_exception")
         _assert_completed_without_error(after)
 
 
@@ -598,7 +602,7 @@ def test_a_managed_socket_frame_that_is_not_json_gets_a_400_error_frame_and_the_
         first, rejected, after = asyncio.run(session())
 
         _assert_completed_without_error(first)
-        _assert_turn_ended_by_one_error_frame(rejected, 400)
+        _assert_turn_ended_by_one_error_frame(rejected, 400, error_source="proxy_pre_call")
         _assert_completed_without_error(after)
         assert deployment.forwarded_turns() == 2
 
@@ -705,7 +709,7 @@ def test_a_turn_a_guardrail_stops_gets_an_error_frame_with_its_status_and_the_so
         first, blocked, after = asyncio.run(session())
 
         _assert_completed_without_error(first)
-        _assert_turn_ended_by_one_error_frame(blocked, status)
+        _assert_turn_ended_by_one_error_frame(blocked, status, error_source="proxy_pre_call")
         error: Final = object_value(blocked[-1]["error"])
         assert error["type"] == error_type, blocked
         assert blocked_word in string_value(error["message"]), blocked
@@ -744,6 +748,7 @@ def test_a_first_frame_the_socket_cannot_start_from_gets_a_400_error_frame_befor
 
         assert received["type"] == "error", received
         assert received["status"] == 400, received
+        assert received["litellm_error_source"] == "proxy_pre_call", received
         assert object_value(received["error"])["type"] == "invalid_request_error", received
         assert close_code == 1008, close_code
         assert deployment.forwarded_turns() == 0
