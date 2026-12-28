@@ -17244,8 +17244,8 @@ def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
 
 
 async def _regenerate_team_key(
-    caller: str, key_owner: str | None, permissions: list[str], body: dict[str, object]
-) -> object:
+    caller: str, key_owner: str | None, permissions: list[str], body: Mapping[str, object]
+) -> Mapping[str, object]:
     from litellm.proxy._types import RegenerateKeyRequest
     from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
 
@@ -17255,25 +17255,27 @@ async def _regenerate_team_key(
     repository: Final = MagicMock()
     repository.table.find_unique = AsyncMock(return_value=stored)
     get_team: Final = AsyncMock(return_value=_regenerate_team(permissions))
+    database: Final = _make_regenerate_mock_prisma()
     endpoints: Final = "litellm.proxy.management_endpoints.key_management_endpoints"
     with (
+        _patch_regenerate_side_effects(),
         patch("litellm.proxy.proxy_server.premium_user", True),
         patch("litellm.proxy.proxy_server.master_key", None),
-        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        patch("litellm.proxy.proxy_server.prisma_client", database),
         patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
         patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
         patch(f"{endpoints}.VerificationTokenRepository", return_value=repository),
         patch(f"{endpoints}.get_team_object", get_team),
         patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", get_team),
-        patch(f"{endpoints}._execute_virtual_key_regeneration", AsyncMock(return_value="rotated")),
     ):
-        return await regenerate_key_fn(
+        await regenerate_key_fn(
             key=None,
             data=RegenerateKeyRequest(key="hashed-shared", **body),
             user_api_key_dict=UserAPIKeyAuth(
                 user_role=LitellmUserRoles.INTERNAL_USER, api_key="hashed-caller", user_id=caller
             ),
         )
+    return database.db.litellm_verificationtoken.update.await_args.kwargs["data"]
 
 
 @pytest.mark.asyncio
@@ -17286,8 +17288,12 @@ async def _regenerate_team_key(
     ],
     ids=["key_only", "rotation_options"],
 )
-async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(key_owner, body):
-    assert await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body) == "rotated"
+async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(
+    key_owner: str | None, body: Mapping[str, object]
+) -> None:
+    written: Final = await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body)
+    assert written["token"] not in ("hashed-shared", None)
+    assert written.keys().isdisjoint({"team_id", "user_id", "key_alias", "rpm_limit", "models", "expires"})
 
 
 @pytest.mark.asyncio
@@ -17306,7 +17312,7 @@ async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(k
         {"grace_period": "1h", "rpm_limit": 5000},
     ],
 )
-async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_owns(body):
+async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_owns(body: Mapping[str, object]) -> None:
     with pytest.raises(ProxyException) as exc:
         await _regenerate_team_key("member", None, ["/key/regenerate"], body)
     assert exc.value.code == "403"
@@ -17323,7 +17329,9 @@ async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_ow
     ],
     ids=["teammate_owned_key", "no_regenerate_grant", "not_in_the_team"],
 )
-async def test_regenerate_grant_stops_at_owned_keys_other_grants_and_other_teams(caller, key_owner, permissions, code):
+async def test_regenerate_grant_stops_at_owned_keys_other_grants_and_other_teams(
+    caller: str, key_owner: str | None, permissions: list[str], code: str
+) -> None:
     with pytest.raises(ProxyException) as exc:
         await _regenerate_team_key(caller, key_owner, permissions, {})
     assert exc.value.code == code
@@ -17331,8 +17339,10 @@ async def test_regenerate_grant_stops_at_owned_keys_other_grants_and_other_teams
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("caller, key_owner", [("team-admin", None), ("team-admin", "teammate"), ("member", "member")])
-async def test_team_admins_and_owners_still_change_settings_while_rotating(caller, key_owner):
-    assert await _regenerate_team_key(caller, key_owner, ["/key/regenerate"], {"rpm_limit": 5000}) == "rotated"
+async def test_team_admins_and_owners_still_change_settings_while_rotating(caller: str, key_owner: str | None) -> None:
+    written: Final = await _regenerate_team_key(caller, key_owner, ["/key/regenerate"], {"rpm_limit": 5000})
+    assert written["token"] not in ("hashed-shared", None)
+    assert written["rpm_limit"] == 5000
 
 
 # ---------------------------------------------------------------------------
