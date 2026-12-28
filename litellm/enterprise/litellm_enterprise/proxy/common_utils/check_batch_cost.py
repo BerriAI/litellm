@@ -21,6 +21,14 @@ from litellm_enterprise.proxy.common_utils.managed_object_attribution import (
     creator_used_oauth2_introspection,
     row_metadata,
 )
+from litellm_enterprise.proxy.common_utils.passthrough_batch import (
+    PassthroughBatchAccess,
+    UnsettledCost,
+    cost_of_reported_usage,
+    deployment_pricing,
+    passthrough_batch_access,
+    why_not_priced,
+)
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -32,6 +40,8 @@ from litellm.constants import (
     MAX_OBJECTS_PER_POLL_CYCLE,
     UNPOLLED_BATCH_STATUSES,
 )
+from litellm.proxy.pass_through_endpoints.managed_id_codec import ManagedIdPayload
+from litellm.proxy.pass_through_endpoints.managed_id_codec import decode as decode_passthrough_id
 from litellm.repositories.table_repositories import ManagedObjectRepository
 from litellm.repositories.verification_token_repository import VerificationTokenRepository
 from litellm.types.utils import SpecialEnums
@@ -41,12 +51,18 @@ if TYPE_CHECKING:
     from prisma import models as prisma_models
 
     from litellm.batches.batch_line_items import BatchFileProvider
+    from litellm.batches.batch_utils import BatchCostUsageResult
     from litellm.integrations.prometheus import PrometheusLogger
     from litellm.proxy.utils import PrismaClient, ProxyLogging
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.router import Router
     from litellm.types.router import Deployment
-    from litellm.types.utils import LiteLLMBatch
+    from litellm.types.utils import LiteLLMBatch, ModelInfo
+
+
+BatchCostProvider = Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic"]
+PASSTHROUGH_BILLING_STATUS: Final = "billing"
+PASSTHROUGH_BILLING_LEASE: Final = timedelta(minutes=15)
 
 
 def _error_names_resource(error: Exception, resource_id: str) -> bool:
@@ -395,6 +411,44 @@ class CheckBatchCost:
             verbose_proxy_logger.error(
                 f"CheckBatchCost: failed to release the claim on job {job.id}, "
                 f"so its cost will not be retried: {db_err}"
+            )
+
+    @staticmethod
+    def _is_passthrough_batch(job: "ManagedObjectRow") -> bool:
+        return decode_passthrough_id(job.unified_object_id) is not None
+
+    async def _lease_passthrough_batch(self, job: "ManagedObjectRow") -> bool:
+        """Hold a pass-through batch for one pod while it is billed, returning whether this pod got it. The batch stays
+        unprocessed until its charge is saved, so if the pod dies a later poll takes it over once the lease runs out,
+        and the request id both polls charge under keeps it to one charge. file_object is left alone, because it is
+        what the pass-through list route serves."""
+        try:
+            leased: Final = await _managed_object_table(self.prisma_client).update_many(
+                where={
+                    "id": job.id,
+                    "batch_processed": False,
+                    "OR": [
+                        {"status": {"not": PASSTHROUGH_BILLING_STATUS}},
+                        {"updated_at": {"lt": self._clock() - PASSTHROUGH_BILLING_LEASE}},
+                    ],
+                },
+                data={"status": PASSTHROUGH_BILLING_STATUS},
+            )
+        except Exception as db_err:  # noqa: BLE001  # prisma raises its own hierarchy, and the next poll tries again
+            verbose_proxy_logger.error(f"CheckBatchCost: failed to lease pass-through job {job.id}: {db_err}")
+            return False
+        return leased > 0
+
+    async def _end_passthrough_lease(self, job: "ManagedObjectRow", outcome: Mapping[str, object]) -> None:
+        try:
+            await _managed_object_table(self.prisma_client).update_many(
+                where={"id": job.id, "batch_processed": False, "status": PASSTHROUGH_BILLING_STATUS},
+                data=outcome,
+            )
+        except Exception as db_err:  # noqa: BLE001  # prisma raises its own hierarchy, and the lease runs out anyway
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: failed to end the lease on pass-through job {job.id}, so a later poll checks it "
+                f"again: {db_err}"
             )
 
     @staticmethod
@@ -771,10 +825,8 @@ class CheckBatchCost:
         from litellm.files.main import afile_content
         from litellm.files.types import FileContentCallOptions
         from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
-        from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
         from litellm.litellm_core_utils.litellm_logging import (
             batch_pricing_model_info,
-            mask_api_base_credentials,
             resolve_vertex_location_for_cost,
         )
         from litellm.proxy.openai_files_endpoints.common_utils import (
@@ -898,9 +950,7 @@ class CheckBatchCost:
             base_model=(deployment_info.litellm_params.model_extra or {}).get("base_model"),
             custom_llm_provider=deployment_info.litellm_params.custom_llm_provider,
         )
-        batch_file_provider: Final = cast(
-            Literal["openai", "azure", "vertex_ai", "hosted_vllm", "anthropic"], llm_provider
-        )
+        batch_file_provider: Final = cast("BatchCostProvider", llm_provider)
         output_file_result: Final = await calculate_batch_cost_and_usage(
             file_content_dictionary=file_content_as_dict,
             custom_llm_provider=batch_file_provider,
@@ -926,7 +976,41 @@ class CheckBatchCost:
                 failed_requests=output_file_result.failed_requests + error_file_failed_requests,
             )
         )
-        logging_model: Final = batch_result.models[0] if batch_result.models else litellm_model_name or model_id
+        return await self._bill_batch(
+            job=job,
+            response=response,
+            batch_id=batch_id,
+            batch_result=batch_result,
+            model_name=model_name,
+            llm_provider=batch_file_provider,
+            fallback_logging_model=litellm_model_name or model_id,
+            api_base=deployment_info.litellm_params.api_base,
+            # spend logs read the deployment identity off these metadata keys, so
+            # without them the batch cost row carries no model_id or model_group
+            deployment_metadata={"model_info": {"id": model_id}, "model_group": deployment_info.model_name},
+            prom_logger=prom_logger,
+        )
+
+    async def _bill_batch(
+        self,
+        *,
+        job: "ManagedObjectRow",
+        response: "LiteLLMBatch",
+        batch_id: str,
+        batch_result: "BatchCostUsageResult",
+        model_name: str | None,
+        llm_provider: "BatchCostProvider",
+        fallback_logging_model: str,
+        api_base: str | None,
+        deployment_metadata: Mapping[str, object],
+        prom_logger: Optional["PrometheusLogger"],
+    ) -> tuple[str | None, str | None] | None:
+        """Claim a priced batch and emit its aretrieve_batch spend log. Returns None when another pod claimed it, or
+        when the claim was given back because the spend could not be recorded."""
+        from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
+        from litellm.litellm_core_utils.litellm_logging import mask_api_base_credentials
+
+        logging_model: Final = batch_result.models[0] if batch_result.models else fallback_logging_model
         logging_obj = LiteLLMLogging(
             model=logging_model,
             messages=[{"role": "user", "content": "<retrieve_batch>"}],
@@ -937,7 +1021,6 @@ class CheckBatchCost:
             function_id=str(uuid.uuid4()),
         )
 
-        deployment_api_base: Final = deployment_info.litellm_params.api_base
         logging_obj.update_environment_variables(
             litellm_params={
                 # set the user-agent header so that S3 callback consumers can easily identify CheckBatchCost callbacks
@@ -946,13 +1029,10 @@ class CheckBatchCost:
                         "user-agent": CHECK_BATCH_COST_USER_AGENT,
                     }
                 },
-                **({"api_base": mask_api_base_credentials(deployment_api_base)} if deployment_api_base else {}),
+                **({"api_base": mask_api_base_credentials(api_base)} if api_base else {}),
                 "metadata": {
                     **(await self._creator_attribution.batch_metadata(job, batch_id)),
-                    # spend logs read the deployment identity off these metadata keys, so
-                    # without them the batch cost row carries no model_id or model_group
-                    "model_info": {"id": model_id},
-                    "model_group": deployment_info.model_name,
+                    **deployment_metadata,
                 },
             },
             optional_params={},
@@ -961,7 +1041,13 @@ class CheckBatchCost:
 
         original_status: Final = job.status
         original_file_object: Final = job.file_object
-        if not await self._claim_job_for_costing(job, response.model_copy(update={"usage": batch_result.usage})):
+        is_passthrough: Final = self._is_passthrough_batch(job)
+        claimed: Final = (
+            await self._lease_passthrough_batch(job)
+            if is_passthrough
+            else await self._claim_job_for_costing(job, response.model_copy(update={"usage": batch_result.usage}))
+        )
+        if not claimed:
             verbose_proxy_logger.info(
                 f"CheckBatchCost: batch {batch_id} (job {job.id}) was claimed by another pod "
                 "in this window, so its cost is already being tracked there"
@@ -983,11 +1069,18 @@ class CheckBatchCost:
                     batch_completion_cost=batch_result.completion_cost,
                 )
             finally:
-                if accounting.retryable_failure:
+                if accounting.retryable_failure and is_passthrough:
+                    await self._end_passthrough_lease(job, {"status": original_status})
+                elif accounting.retryable_failure:
                     await self._release_job_claim(job, original_status, original_file_object)
 
-        if accounting.retryable_failure:
+        if accounting.retryable_failure or (is_passthrough and accounting.failed):
             return None
+        if is_passthrough:
+            await self._end_passthrough_lease(
+                job,
+                {"batch_processed": True, "status": "complete" if response.status == "completed" else response.status},
+            )
 
         # Record batch duration (completed_at - created_at)
         if prom_logger and response.completed_at and response.created_at:
@@ -1000,6 +1093,121 @@ class CheckBatchCost:
                 )
 
         return model_name, str(llm_provider) if llm_provider else None
+
+    async def _poll_passthrough_batch(
+        self, job: "ManagedObjectRow", managed_id: ManagedIdPayload, prom_logger: Optional["PrometheusLogger"]
+    ) -> tuple[str | None, str | None] | None:
+        """Bill a finished batch that a pass-through route created, with the credentials that route sends upstream.
+        A batch that cannot be read or priced is logged as an error and stays unprocessed for a later poll. A schema
+        without batch_processed cannot claim a row for one pod, so its pass-through batches are left alone."""
+        from litellm.proxy.openai_files_endpoints.common_utils import created_batch_endpoint
+
+        if not self._has_batch_processed_column:
+            return None
+        batch_id: Final = managed_id.raw_provider_id
+        try:
+            access: Final = await passthrough_batch_access(managed_id)
+            if access is None:
+                raise ValueError(f"no {managed_id.provider} pass-through credentials are configured")
+            response: Final = await litellm.aretrieve_batch(
+                batch_id=batch_id,
+                custom_llm_provider=access.provider,
+                api_key=access.api_key,
+                api_base=access.api_base,
+                litellm_metadata={
+                    "user_api_key_user_id": job.created_by or "default-user-id",
+                    "batch_ignore_default_logging": True,
+                },
+            )
+        except Exception as error:  # noqa: BLE001  # whatever stopped the read may clear up by the next poll
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: could not retrieve pass-through batch {batch_id} (job {job.id}), so it is not billed "
+                f"yet: {error}"
+            )
+            self._record_error(prom_logger, "provider_retrieval_error")
+            await self._expire_if_old_and_unfinished(job)
+            return None
+        if response.status not in PROVIDER_TERMINAL_BATCH_STATUSES:
+            await self._expire_if_old_and_unfinished(job)
+            return None
+        if self._is_completed_with_output_id_pending(response):
+            return None
+        response.endpoint = created_batch_endpoint(response, self._stored_batch(job))
+        try:
+            return await self._settle_finished_passthrough_batch(job, response, batch_id, access, prom_logger)
+        except Exception as error:  # noqa: BLE001  # the row stays unprocessed, so the next poll bills it
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: failed to track cost for pass-through batch {batch_id} (job {job.id}), so it is not "
+                f"billed yet: {error}"
+            )
+            self._record_error(prom_logger, "cost_tracking_error")
+            await self._expire_if_old_and_unfinished(job)
+            return None
+
+    async def _settle_finished_passthrough_batch(
+        self,
+        job: "ManagedObjectRow",
+        response: "LiteLLMBatch",
+        batch_id: str,
+        access: PassthroughBatchAccess,
+        prom_logger: Optional["PrometheusLogger"],
+    ) -> tuple[str | None, str | None] | None:
+        if response.output_file_id is None:
+            await _managed_object_table(self.prisma_client).update_many(
+                where=self._unprocessed_snapshot(job),
+                data={"status": response.status, "batch_processed": True},
+            )
+            return None
+        custom_prices: Final = deployment_pricing(access, response.model, self.llm_router)
+        result: Final = await self._price_passthrough_batch(response, response.output_file_id, access, custom_prices)
+        if isinstance(result, UnsettledCost):
+            verbose_proxy_logger.error(
+                f"CheckBatchCost: pass-through batch {batch_id} (job {job.id}) finished without a charge, because its "
+                f"output file is gone and {result.reason}"
+            )
+            self._record_error(prom_logger, "cost_tracking_error")
+            await self._retire_job(job, "its output file is gone and the batch total does not settle its cost")
+            return None
+        not_priced: Final = why_not_priced(result, access.provider, custom_prices)
+        if not_priced is not None:
+            raise ValueError(not_priced)
+        response.id = job.unified_object_id
+        return await self._bill_batch(
+            job=job,
+            response=response,
+            batch_id=batch_id,
+            batch_result=result,
+            model_name=response.model,
+            llm_provider=access.provider,
+            fallback_logging_model=access.provider,
+            api_base=access.api_base,
+            deployment_metadata={},
+            prom_logger=prom_logger,
+        )
+
+    async def _price_passthrough_batch(
+        self,
+        response: "LiteLLMBatch",
+        output_file_id: str,
+        access: PassthroughBatchAccess,
+        custom_prices: "ModelInfo | None",
+    ) -> "BatchCostUsageResult | UnsettledCost":
+        """A client may delete its output file as soon as it has read it, which nothing on a pass-through route
+        prevents, so a missing file falls back to the usage reported on the batch itself."""
+        from litellm.batches.batch_utils import handle_completed_batch
+
+        try:
+            return await handle_completed_batch(
+                response,
+                custom_llm_provider=access.provider,
+                model_name=response.model,
+                litellm_params={**access.credentials},
+                model_info=custom_prices,
+            )
+        except Exception as error:
+            if not self._is_output_file_gone_at_provider(error, output_file_id):
+                raise
+            return cost_of_reported_usage(response, access.provider, custom_prices)
 
     async def _retire_unbilled_terminal_job(
         self, job: "ManagedObjectRow", response: "LiteLLMBatch", model_id: str, batch_id: str
@@ -1250,6 +1458,11 @@ class CheckBatchCost:
         else:
             jobs = await self._fallback_find_jobs()
         for job in jobs:
+            passthrough_id = decode_passthrough_id(job.unified_object_id)
+            if passthrough_id is not None:
+                tracked_passthrough = await self._poll_passthrough_batch(job, passthrough_id, prom_logger)
+                processed_models.extend(() if tracked_passthrough is None else (tracked_passthrough,))
+                continue
             routing = self._resolve_job_routing(job, prom_logger)
             if routing is None:
                 await self._set_aside_unroutable_job(job)

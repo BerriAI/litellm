@@ -6,7 +6,8 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from queue import SimpleQueue
-from typing import Final
+from threading import Event
+from typing import Final, LiteralString
 
 import pytest
 import yaml
@@ -575,3 +576,174 @@ def test_batch_billed_by_the_cost_poller_counts_against_the_end_user_budget(gate
         refused: Final = gateway.request("POST", "/v1/batches", batch_body, key=key, headers=end_user_headers)
         assert refused.status_code == 422, refused.text
         assert object_value(refused.json()["error"])["type"] == "budget_exceeded", refused.text
+
+
+PASSTHROUGH_MODEL: Final = "gpt-4o-mini-2024-07-18"
+PASSTHROUGH_INPUT_RATE: Final = 7.5e-08
+PASSTHROUGH_OUTPUT_RATE: Final = 3e-07
+PASSTHROUGH_BATCH_SPEND: Final = (
+    BATCH_PROMPT_TOKENS * PASSTHROUGH_INPUT_RATE + BATCH_COMPLETION_TOKENS * PASSTHROUGH_OUTPUT_RATE
+)
+
+
+def _with_openai_ids(text: str) -> str:
+    return text.replace("batch-$REQUEST_ID", "batch_1").replace("$REQUEST_ID", "1")
+
+
+class _BatchProvider:
+    """Serves one batch, `in_progress` until `finished` is set. Its output file answers 503 while `unavailable` is."""
+
+    def __init__(self) -> None:
+        self.finished: Final = Event()
+        self.unavailable: Final = Event()
+        self._replies: Final = {
+            _with_openai_ids(route): Reply(
+                body=_with_openai_ids(reply.body if isinstance(reply, TextResponse) else json.dumps(reply.body)).encode(),
+                content_type=reply.content_type,
+            )
+            for route, reply in batch_routes(PASSTHROUGH_MODEL).routes.items()
+            if isinstance(reply, (JsonResponse, TextResponse))
+        }
+
+    def respond(self, request: Request) -> Reply:
+        path: Final = request.target.split("?", 1)[0].removeprefix("/openai").removeprefix("/v1")
+        if path == "/batches/batch_1" and not self.finished.is_set():
+            created: Final = JSON_OBJECT.validate_json(self._replies["POST /batches"].body)
+            return Reply(body=json.dumps({**created, "status": "in_progress"}).encode())
+        if path == "/files/file-out-1/content" and self.unavailable.is_set():
+            return Reply(status=503, body=b'{"error":{"message":"try again later"}}')
+        return self._replies.get(f"{request.method} {path}", Reply(status=404, body=b'{"error":{"message":"unknown"}}'))
+
+
+def _batch_spend_rows(database: str) -> list[dict[str, JsonValue]]:
+    return read_rows(
+        "SELECT request_id, api_key, spend, prompt_tokens, completion_tokens, team_id, end_user, request_tags "
+        "FROM \"LiteLLM_SpendLogs\" WHERE call_type='aretrieve_batch'",
+        (),
+        database_url=database,
+    )
+
+
+def _recorded_spend(database: str, table: LiteralString, column: LiteralString, owner: str) -> float:
+    rows: Final = read_rows(
+        f'SELECT spend FROM "{table}" WHERE {column}=%s',  # noqa: S608  # both names are literals in this file
+        (owner,),
+        database_url=database,
+    )
+    return float(str(rows[0]["spend"]))
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize(
+    ("provider", "files_route", "batches_route"),
+    (
+        ("openai", "/openai_passthrough/v1/files", "/openai_passthrough/v1/batches"),
+        (
+            "azure",
+            "/azure/openai/files?api-version=2024-10-21",
+            "/azure/openai/batches?api-version=2024-10-21",
+        ),
+    ),
+)
+def test_a_passthrough_batch_is_charged_once_to_the_key_team_and_user_that_created_it(
+    gateway: Gateway, tmp_path: Path, provider: str, files_route: str, batches_route: str
+) -> None:
+    config: Final = tmp_path / "passthrough-batches.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [],
+                "general_settings": {
+                    "master_key": "os.environ/LITELLM_MASTER_KEY",
+                    "database_url": "os.environ/DATABASE_URL",
+                    "disable_model_info_refresh": True,
+                    "passthrough_managed_object_ids": True,
+                    "proxy_batch_polling_interval": 1,
+                },
+            }
+        )
+    )
+    batch_provider: Final = _BatchProvider()
+    batch_provider.unavailable.set()
+    with scratch_database() as database, wire_server(batch_provider.respond) as upstream:
+        environment: Final = {
+            "DATABASE_URL": database,
+            "PROXY_BATCH_POLLING_ENABLED": "true",
+            f"{provider.upper()}_API_BASE": upstream.url,
+            f"{provider.upper()}_API_KEY": f"{provider}-account",
+        }
+        with owned_proxy(gateway, tmp_path, environment, config=config, workers=2) as proxy:
+            team: Final = string_value(proxy.post("/team/new", {"team_alias": "batch-team"})["team_id"])
+            user: Final = string_value(proxy.post("/user/new", {"auto_create_key": False})["user_id"])
+            proxy.post("/team/member_add", {"team_id": team, "member": {"role": "user", "user_id": user}})
+            key: Final = string_value(
+                proxy.post(
+                    "/key/generate",
+                    {"team_id": team, "user_id": user, "max_budget": PASSTHROUGH_BATCH_SPEND / 2},
+                )["key"]
+            )
+            hashed_key: Final = sha256(key.encode()).hexdigest()
+            uploaded: Final = proxy.request_multipart(
+                files_route,
+                {"purpose": "batch"},
+                {"file": ("in.jsonl", batch_input_file(PASSTHROUGH_MODEL), "application/jsonl")},
+                key=key,
+            )
+            assert uploaded.status_code == 200, uploaded.text
+            created: Final = proxy.request(
+                "POST",
+                batches_route,
+                {
+                    "input_file_id": string_value(JSON_OBJECT.validate_json(uploaded.content)["id"]),
+                    "endpoint": "/v1/chat/completions",
+                    "completion_window": "24h",
+                },
+                key=key,
+                headers={"x-litellm-tags": "nightly", "x-litellm-end-user-id": "customer-1"},
+            )
+            assert created.status_code == 200, created.text
+            batch_id: Final = string_value(JSON_OBJECT.validate_json(created.content)["id"])
+
+            def output_reads() -> int:
+                return sum("/files/file-out-1/content" in request.target for request in upstream.drain())
+
+            batch_provider.finished.set()
+            eventually(output_reads, lambda reads: reads > 0, seconds=60)
+            assert _batch_spend_rows(database) == []
+
+            batch_provider.unavailable.clear()
+            rows: Final = eventually(lambda: _batch_spend_rows(database), lambda values: len(values) >= 1, seconds=90)
+            row: Final = rows[0]
+            assert row["request_id"] == f"{batch_id}_batch_cost"
+            assert (row["api_key"], row["team_id"], row["end_user"]) == (hashed_key, team, "customer-1")
+            assert "nightly" in str(row["request_tags"])
+            assert (row["prompt_tokens"], row["completion_tokens"]) == (BATCH_PROMPT_TOKENS, BATCH_COMPLETION_TOKENS)
+            assert float(str(row["spend"])) == pytest.approx(PASSTHROUGH_BATCH_SPEND)
+            owners: Final = (
+                ("LiteLLM_VerificationToken", "token", hashed_key),
+                ("LiteLLM_TeamTable", "team_id", team),
+                ("LiteLLM_UserTable", "user_id", user),
+            )
+
+            def charged() -> tuple[float, ...]:
+                return tuple(_recorded_spend(database, *owner) for owner in owners)
+
+            eventually(charged, lambda spends: all(spend > 0 for spend in spends), seconds=90)
+            refused: Final = eventually(
+                lambda: proxy.request("GET", f"{batches_route.split('?')[0]}/{batch_id}", key=key),
+                lambda reply: reply.status_code != 200,
+                seconds=60,
+            )
+            assert object_value(refused.json()["error"])["type"] == "budget_exceeded", refused.text
+
+        with owned_proxy(gateway, tmp_path, environment, config=config, workers=2) as restarted:
+            listed: Final = restarted.request("GET", batches_route)
+            assert listed.status_code == 200, listed.text
+            assert [
+                (stored["batch_processed"], stored["status"])
+                for stored in read_rows(
+                    'SELECT batch_processed, status FROM "LiteLLM_ManagedObjectTable"', (), database_url=database
+                )
+            ] == [(True, "complete")]
+        assert len(_batch_spend_rows(database)) == 1
+        assert charged() == (pytest.approx(PASSTHROUGH_BATCH_SPEND),) * 3

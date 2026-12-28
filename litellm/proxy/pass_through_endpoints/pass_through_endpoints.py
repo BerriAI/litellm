@@ -2730,6 +2730,7 @@ async def pass_through_request(
                     user_api_key_dict=user_api_key_dict,
                     prisma_client=_passthrough_prisma,
                     managed_files_hook=_passthrough_managed_hook,
+                    request_metadata=kwargs["litellm_params"]["metadata"],
                 )
                 if _new_body is not response_body:
                     response_body = _new_body

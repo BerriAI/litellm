@@ -4,7 +4,9 @@ from collections.abc import AsyncIterator, Iterable
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from litellm_enterprise.proxy.hooks.managed_files import _PROXY_LiteLLMManagedFiles
 
+from litellm.caching.caching import DualCache
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.pass_through_endpoints.managed_id_codec import(
     decode,
@@ -25,6 +27,7 @@ from litellm.proxy.pass_through_endpoints.managed_id_rewriter import(
     rewrite_response_ids,
     rewrite_streamed_response_ids,
 )
+from litellm.proxy.utils import InternalUsageCache
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.base_llm.managed_resources.utils import(
     resolve_passthrough_managed_id_provider,
@@ -2235,3 +2238,98 @@ class TestListPassthroughIdsFromDb:
         where = pc.db.litellm_managedobjecttable.find_many.call_args.kwargs["where"]
         assert where["model_object_id"] == {"startswith": "passthrough:azure:"}
         assert pc.db.litellm_managedobjecttable.find_many.await_count == 1
+
+
+def _created_batch_body(**fields: object) -> dict[str, object]:
+    return {
+        "id": "batch_xyz",
+        "object": "batch",
+        "endpoint": "/v1/embeddings",
+        "input_file_id": "file-abc",
+        "completion_window": "24h",
+        "status": "validating",
+        "output_file_id": None,
+        "error_file_id": None,
+        "created_at": 1,
+        **fields,
+    }
+
+
+async def _stored_batch_row(method: str, route: str, provider: str, body: dict[str, object]) -> dict[str, object]:
+    pc: Final = _prisma_client_passthrough_managed()
+    pc.db.litellm_managedfiletable.upsert = AsyncMock(return_value=None)
+    result: Final = await rewrite_response_ids(
+        provider=provider,
+        method=method,
+        route=route,
+        body=body,
+        user_api_key_dict=UserAPIKeyAuth(
+            token="hashed-creating-key",
+            api_key="hashed-creating-key",
+            user_id="user-1",
+            team_id="team-1",
+            org_id="org-1",
+            end_user_id="customer-1",
+        ),
+        prisma_client=pc,
+        managed_files_hook=_PROXY_LiteLLMManagedFiles(
+            internal_usage_cache=InternalUsageCache(DualCache()), prisma_client=pc
+        ),
+        request_metadata={"tags": ["nightly"]},
+    )
+    pc.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+    row: Final = pc.db.litellm_managedobjecttable.upsert.await_args.kwargs["data"]["create"]
+    assert result["id"] == row["unified_object_id"]
+    assert decode(result["id"]).raw_provider_id == body["id"]
+    assert row["model_object_id"] == f"passthrough:{provider}:{body['id']}"
+    assert (row["created_by"], row["team_id"], row["file_purpose"]) == ("user-1", "team-1", "batch")
+    assert json.loads(row["file_object"])["input_file_id"] == result["input_file_id"]
+    return row
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("provider", "route"), (("openai", "/openai_passthrough/v1/batches"), ("azure", "/azure/openai/batches"))
+)
+async def test_a_created_batch_is_stored_with_everything_the_cost_poller_bills_it_by(provider: str, route: str) -> None:
+    row: Final = await _stored_batch_row("POST", route, provider, _created_batch_body())
+
+    assert row["status"] == "validating"
+    assert row["batch_processed"] is False
+    assert (row["api_key"], row["org_id"], row["end_user_id"]) == ("hashed-creating-key", "org-1", "customer-1")
+    assert row["request_tags"].data == ["nightly"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "route"),
+    (("GET", "/openai_passthrough/v1/batches/batch_xyz"), ("POST", "/openai_passthrough/v1/batches/batch_xyz/cancel")),
+)
+async def test_a_batch_the_caller_only_read_or_cancelled_is_not_billed_to_them(method: str, route: str) -> None:
+    row: Final = await _stored_batch_row(method, route, "openai", _created_batch_body(status="in_progress"))
+
+    assert row.get("status") is None
+    assert row.get("api_key") is None
+
+
+@pytest.mark.asyncio
+async def test_a_created_batch_litellm_cannot_read_keeps_its_managed_id_and_reports_the_lost_cost(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    pc: Final = _prisma_client_passthrough_managed()
+    with caplog.at_level("ERROR", logger="LiteLLM Proxy"):
+        result: Final = await rewrite_response_ids(
+            provider="azure",
+            method="POST",
+            route="/azure/openai/batches",
+            body=_created_batch_body(input_file_id=None, input_blob="https://storage.invalid/in.jsonl"),
+            user_api_key_dict=_user(),
+            prisma_client=pc,
+            managed_files_hook=_PROXY_LiteLLMManagedFiles(
+                internal_usage_cache=InternalUsageCache(DualCache()), prisma_client=pc
+            ),
+        )
+
+    pc.db.litellm_managedobjecttable.upsert.assert_awaited_once()
+    assert decode(result["id"]).raw_provider_id == "batch_xyz"
+    assert "batch_xyz" in caplog.text and "its cost will not be tracked" in caplog.text
