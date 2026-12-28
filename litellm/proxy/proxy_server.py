@@ -6263,10 +6263,35 @@ def _environment_variable(reference: str) -> str:
     return reference.removeprefix(_SECRET_REFERENCE_PREFIX)
 
 
-def _environment_references(values: Mapping[str, object]) -> Mapping[str, str]:
-    return MappingProxyType(
-        {key: reference for key, value in values.items() if (reference := environment_reference(key, value))}
+_CONFIG_MAPPING: Final = TypeAdapter(dict[str, object])
+_CONFIG_SEQUENCE: Final = TypeAdapter(list[object])
+
+
+def _variables_read_by_mapping(value: object) -> frozenset[str]:
+    if not isinstance(value, dict):
+        return frozenset()
+    return frozenset(
+        itertools.chain.from_iterable(
+            _variables_read_by_value(key, nested) for key, nested in _CONFIG_MAPPING.validate_python(value).items()
+        )
     )
+
+
+def _variables_read_by_value(key: str, value: object) -> frozenset[str]:
+    reference: Final = environment_reference(key, value)
+    if reference:
+        return frozenset((_environment_variable(reference),))
+    if isinstance(value, list):
+        return frozenset(
+            itertools.chain.from_iterable(
+                _variables_read_by_mapping(item) for item in _CONFIG_SEQUENCE.validate_python(value)
+            )
+        )
+    return _variables_read_by_mapping(value)
+
+
+def _values_reading_environment(values: Mapping[str, object]) -> Mapping[str, object]:
+    return MappingProxyType({key: value for key, value in values.items() if _variables_read_by_value(key, value)})
 
 
 class _ConfigCredential(TypedDict):
@@ -6277,20 +6302,43 @@ class _ConfigCredential(TypedDict):
 _CONFIG_CREDENTIALS: Final = TypeAdapter(tuple[_ConfigCredential, ...])
 
 
-def _credential_environment_references(credential_list: object) -> Mapping[str, Mapping[str, str]]:
+def _credential_environment_references(credential_list: object) -> Mapping[str, Mapping[str, object]]:
     credentials: Final = _CONFIG_CREDENTIALS.validate_python(credential_list or ())
     return MappingProxyType(
         {
-            credential["credential_name"]: _environment_references(credential["credential_values"])
+            credential["credential_name"]: _values_reading_environment(credential["credential_values"])
             for credential in reversed(credentials)
         }
     )
 
 
-def _variables_read_by(references: Mapping[str, Mapping[str, str]]) -> frozenset[str]:
+def _variables_read_by(references: Mapping[str, Mapping[str, object]]) -> frozenset[str]:
     return frozenset(
-        _environment_variable(reference)
-        for reference in itertools.chain.from_iterable(keyed.values() for keyed in references.values())
+        itertools.chain.from_iterable(
+            _variables_read_by_value(key, value)
+            for key, value in itertools.chain.from_iterable(values.items() for values in references.values())
+        )
+    )
+
+
+def _log_config_credential_variable_change(credential_name: str, key: str, variable: str, was_stored: bool) -> None:
+    if variable not in os.environ:
+        verbose_proxy_logger.warning(
+            "Credential '%s' reads its %s from %s, which the database no longer stores, so calls that use it now "
+            "fall back to the provider's default, such as a key set in the proxy's own environment",
+            credential_name,
+            key,
+            variable,
+        )
+        return
+    if was_stored:
+        return
+    verbose_proxy_logger.warning(
+        "Credential '%s' reads its %s from %s, which only the database stores, so calls that use it now send the "
+        "stored value instead of the provider's default, such as a key set in the proxy's own environment",
+        credential_name,
+        key,
+        variable,
     )
 
 
@@ -6658,7 +6706,7 @@ class ProxyConfig:
         self._bucket_config_accepted: Mapping[str, object] = MappingProxyType({})
         self._bucket_credentials_accepted: tuple[CredentialItem, ...] = ()
         self._bucket_credentials_kept_in_use: frozenset[str] = frozenset()
-        self._config_credential_references: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+        self._config_credential_references: Mapping[str, Mapping[str, object]] = MappingProxyType({})
         self._config_credential_db_values: Mapping[str, str] = MappingProxyType({})
         self._bucket_config_unreadable_reason: str | None = None
         self._bucket_config_refusal_logged: tuple[Mapping[str, object], str] | None = None
@@ -9675,29 +9723,32 @@ class ProxyConfig:
             variable for variable in set_only_by_db if db_values.get(variable) != resolved_against.get(variable)
         )
         for credential_name, references in self._config_credential_references.items():
-            self._resolve_config_credential(credential_name, references, changed)
+            self._resolve_config_credential(credential_name, references, changed, frozenset(resolved_against))
         self._config_credential_db_values = db_values
 
     def _resolve_config_credential(
-        self, credential_name: str, references: Mapping[str, str], changed: frozenset[str]
+        self,
+        credential_name: str,
+        references: Mapping[str, object],
+        changed: frozenset[str],
+        stored_before: frozenset[str],
     ) -> None:
         live: Final = CredentialAccessor.find_credential(credential_name)
         if live is None or live.source != "config":
             return
-        resolved: Final = {
-            key: self._resolved_config_value(key=key, value=reference, depth=0, max_depth=DEFAULT_MAX_RECURSE_DEPTH)
-            for key, reference in references.items()
-            if _environment_variable(reference) in changed
+        changed_by_key: Final = {
+            key: _variables_read_by_value(key, reference) & changed for key, reference in references.items()
         }
-        for key, value in resolved.items():
-            if value is None and _environment_variable(references[key]) not in os.environ:
-                verbose_proxy_logger.warning(
-                    "Credential '%s' reads its %s from %s, which the database no longer stores, so calls that use "
-                    "it now fall back to the provider's default, such as a key set in the proxy's own environment",
-                    credential_name,
-                    key,
-                    _environment_variable(references[key]),
-                )
+        resolved: Final = {
+            key: self._resolved_config_value(
+                key=key, value=references[key], depth=0, max_depth=DEFAULT_MAX_RECURSE_DEPTH
+            )
+            for key, variables in changed_by_key.items()
+            if variables
+        }
+        for key, variables in changed_by_key.items():
+            for variable in sorted(variables):
+                _log_config_credential_variable_change(credential_name, key, variable, variable in stored_before)
         values: Final = {**live.credential_values, **resolved}
         if values != live.credential_values:
             CredentialAccessor.upsert_credentials([live.model_copy(update={"credential_values": values})])
