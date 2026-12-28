@@ -18,6 +18,7 @@ from litellm.llms.anthropic.messages.context_management.inference_view import (
 from litellm.llms.vertex_ai.count_tokens.context import (
     VertexGeminiCountContext,
     VertexGeminiCountContextError,
+    gemini_count_call_params,
     gemini_count_contents,
     unconvertible_messages_error,
     vertex_gemini_count_context,
@@ -194,6 +195,50 @@ def test_anthropic_tools_count_the_same_declarations_inference_sends(tool: dict[
     assert [tool_value["functionDeclarations"] for tool_value in context.tools] == [
         inference_tool["function_declarations"] for inference_tool in inference_tools
     ]
+
+
+_ANSWER_FORMAT: Final[JsonValue] = {"type": "json_schema", "schema": {"type": "object", "properties": {}}}
+
+
+@pytest.mark.parametrize(
+    ("count_options", "output_format", "budget_counts_the_tool"),
+    (
+        ({}, None, False),
+        ({"tool_choice": {"type": "auto"}}, None, False),
+        ({"tool_choice": {"type": "any"}}, None, True),
+        ({"tool_choice": {"type": "tool", "name": "open_record"}}, None, True),
+        ({}, _ANSWER_FORMAT, True),
+        ({"output_config": {"format": _ANSWER_FORMAT}}, None, True),
+    ),
+    ids=("no-tool-choice", "auto", "any", "named-tool", "output-format", "output-config-format"),
+)
+def test_an_anthropic_count_counts_the_integer_enums_its_messages_call_sends(
+    count_options: dict[str, JsonValue], output_format: JsonValue, budget_counts_the_tool: bool
+) -> None:
+    ids: Final = range(10**12, 10**12 + 200)
+    tool: Final = {
+        "name": "open_record",
+        "input_schema": {
+            "type": "object",
+            "properties": {"record_id": {"type": "integer", "enum": list(ids)}},
+            "required": ["record_id"],
+        },
+    }
+
+    context: Final = vertex_gemini_count_context(
+        model="gemini-3.8-flash",
+        system=None,
+        tools=[tool],
+        chat_params=gemini_count_call_params("anthropic", {}, count_options, output_format),
+    )
+
+    assert isinstance(context, VertexGeminiCountContext)
+    assert context.tools is not None
+    assert context.tools[0]["functionDeclarations"][0]["parameters"]["properties"]["record_id"] == (
+        {"type": "integer"}
+        if budget_counts_the_tool
+        else {"type": "integer", "enum": [str(record_id) for record_id in ids]}
+    )
 
 
 @pytest.mark.parametrize(

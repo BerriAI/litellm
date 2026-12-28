@@ -32,6 +32,7 @@ class VertexGeminiCountContextError:
 
 _SYSTEM_BLOCKS: Final = TypeAdapter(tuple[AnthropicMessagesTextParam, ...])
 _TOOLS: Final = TypeAdapter(tuple[Mapping[str, JsonValue], ...])
+_CALL_PARAMS: Final = TypeAdapter(Mapping[str, JsonValue])
 _VERTEX_TOOL_KEYS: Final = MappingProxyType(
     {
         "function_declarations": "functionDeclarations",
@@ -129,6 +130,37 @@ def _map_function_tools(
         MappingProxyType({_VERTEX_TOOL_KEYS.get(key, key): value for key, value in tool.items()})
         for tool in mapped_tools
     )
+
+
+def _anthropic_call_params(count_options: Mapping[str, JsonValue], output_format: JsonValue) -> Mapping[str, JsonValue]:
+    from litellm.llms.anthropic.messages.adapters.transformation import LiteLLMAnthropicMessagesAdapter
+
+    adapter: Final = LiteLLMAnthropicMessagesAdapter()
+    tool_choice: Final = count_options.get("tool_choice")
+    output_config: Final = count_options.get("output_config")
+    structured_format: Final = output_format or (
+        output_config.get("format") if isinstance(output_config, dict) else None
+    )
+    response_format: Final = adapter.translate_anthropic_output_format_to_openai(structured_format)
+    return _CALL_PARAMS.validate_python(
+        {
+            **(
+                {"tool_choice": adapter.translate_anthropic_tool_choice_to_openai(tool_choice)}  # pyright: ignore[reportArgumentType]  # an Anthropic tool_choice the count request already validated
+                if isinstance(tool_choice, dict) and isinstance(tool_choice.get("type"), str)
+                else {}
+            ),
+            **({} if response_format is None else {"response_format": response_format}),
+        }
+    )
+
+
+def gemini_count_call_params(
+    messages_format: TokenCountMessagesFormat,
+    chat_params: Mapping[str, JsonValue],
+    count_options: Mapping[str, JsonValue],
+    output_format: JsonValue,
+) -> Mapping[str, JsonValue]:
+    return chat_params if messages_format == "openai" else _anthropic_call_params(count_options, output_format)
 
 
 def vertex_gemini_count_context(

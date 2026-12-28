@@ -2616,6 +2616,7 @@ class VertexAITokenCounter(BaseTokenCounter):
             from litellm.llms.vertex_ai.count_tokens.context import (
                 VertexGeminiCountContextError,
                 count_context_error_response,
+                gemini_count_call_params,
                 gemini_count_contents,
                 malformed_messages_error,
                 provider_error_response,
@@ -2639,7 +2640,7 @@ class VertexAITokenCounter(BaseTokenCounter):
                 model=model_to_use,
                 allow_parameters_json_schema=False,
                 custom_llm_provider="vertex_ai",
-                chat_params=chat_params,
+                chat_params=gemini_count_call_params(messages_format, chat_params, count_options, output_format),
             )
             if isinstance(count_context, VertexGeminiCountContextError):
                 return count_context_error_response(count_context, request_model, model_to_use)
