@@ -155478,15 +155478,15 @@
         "supports_vision": true
     },
     "together_ai/deepseek-ai/DeepSeek-V4.1-Flash-1214-spot": {
-        "cache_read_input_token_cost": 1.2e-09,
-        "input_cost_per_token": 6e-08,
+        "cache_read_input_token_cost": 1.5e-09,
+        "input_cost_per_token": 7.5e-08,
         "litellm_provider": "together_ai",
         "token_count_thinking_framing": 23,
         "token_count_thinking_on_by_default": true,
         "max_input_tokens": 1048576,
         "max_output_tokens": 1048576,
         "mode": "chat",
-        "output_cost_per_token": 2.4e-07,
+        "output_cost_per_token": 3e-07,
         "source": "https://api.together.ai/v1/models",
         "supports_function_calling": true,
         "supports_prompt_caching": true,
