@@ -360,11 +360,14 @@ def get_llm_router() -> litellm.Router | None:
 
 
 def _as_written(credential_name: str | None, credential_values: Mapping[str, object]) -> Mapping[str, object]:
-    """A deployment's credential values with the ``os.environ/`` references its named credential holds put back."""
+    """A deployment's credential values with the ``os.environ/`` references its named credential holds put back.
+
+    A value the deployment sets itself wins over its named credential, so that value stays as it is.
+    """
     named: Final = None if credential_name is None else CredentialAccessor.find_credential(credential_name)
     if not isinstance(named, ResolvedCredentialItem):
         return credential_values
-    return MappingProxyType({**credential_values, **named.references})
+    return MappingProxyType({**named.references, **credential_values})
 
 
 def _resolve_deployment_credentials(llm_router: litellm.Router | None, model_id: str) -> Mapping[str, object]:
