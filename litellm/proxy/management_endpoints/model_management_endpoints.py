@@ -3005,13 +3005,23 @@ def _team_id_of(model_info: ModelInfo | None) -> str | None:
     return team_id if isinstance(team_id, str) and team_id else None
 
 
+def _groups_of_deployment_outside_team(deployment: object, team_id: str) -> frozenset[str]:
+    info: Final = _STR_OBJECT_DICT.validate_python(_STR_OBJECT_DICT.validate_python(deployment).get("model_info") or {})
+    return frozenset() if info.get("team_id") == team_id else _listed_access_group_names(info.get("access_groups"))
+
+
 def _access_groups_held_outside_team(llm_router: Router, team_id: str) -> frozenset[str]:
-    return frozenset(
-        group
-        for deployment in llm_router.registry().all()
-        if (info := _STR_OBJECT_DICT.validate_python(deployment.get("model_info") or {})).get("team_id") != team_id
-        for group in _listed_access_group_names(info.get("access_groups"))
-    )
+    deployments: Final = _OBJECT_LIST.validate_python(llm_router.registry().all())
+    empty: Final[frozenset[str]] = frozenset()
+    return empty.union(*(_groups_of_deployment_outside_team(deployment, team_id) for deployment in deployments))
+
+
+def _may_add_access_groups(added: frozenset[str], team_id: str | None, llm_router: Router | None) -> bool:
+    if not added:
+        return True
+    if team_id is None or llm_router is None:
+        return False
+    return added.isdisjoint(_access_groups_held_outside_team(llm_router, team_id))
 
 
 class ModelManagementAuthChecks:
@@ -3134,14 +3144,7 @@ class ModelManagementAuthChecks:
             return True
         added: Final = written_names - _listed_access_group_names(stored) if written_names is not None else None
         team_id: Final = _team_id_of(model_info) or _team_id_of(existing_model_info)
-        if added is not None and (
-            not added
-            or (
-                team_id is not None
-                and llm_router is not None
-                and added.isdisjoint(_access_groups_held_outside_team(llm_router, team_id))
-            )
-        ):
+        if added is not None and _may_add_access_groups(added, team_id, llm_router):
             return True
         raise ProxyException(
             message=(
