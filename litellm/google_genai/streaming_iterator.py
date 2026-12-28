@@ -110,7 +110,29 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         if not isinstance(error, Exception):
             return None
         self._stream_failed = True
+        self._record_partial_usage()
         return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider)
+
+    def _record_partial_usage(self) -> None:
+        """The failure log bills the events the caller received before the failure event, the last one collected."""
+        bodies: Final = [
+            body
+            for body in (chunk.decode().strip().removeprefix("data:").strip() for chunk in self.collected_chunks[:-1])
+            if body
+        ]
+        if not bodies:
+            return
+        try:
+            partial_response: Final = VertexPassthroughLoggingHandler.build_gemini_stream_response(
+                bodies, self.litellm_logging_obj
+            )
+            usage: Final[object] = getattr(partial_response, "usage", None)
+            if isinstance(usage, Usage):
+                self.litellm_logging_obj.record_partial_usage_for_failure(
+                    usage, self.litellm_logging_obj.response_cost_calculator(result=partial_response) or 0.0
+                )
+        except Exception as recover_error:  # noqa: BLE001  # billing the sent events must never mask the stream's own error
+            verbose_logger.debug("could not recover partial usage for failed native stream: %s", recover_error)
 
     def _start_stream_logging(self) -> asyncio.Task[object]:
         from litellm.proxy.pass_through_endpoints.streaming_handler import (

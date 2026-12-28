@@ -18,7 +18,7 @@ _THOUGHT_SIGNATURE_KEYS: Final = ("thoughtSignature", "thought_signature")
 _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
 _SSE_DATA_PREFIX: Final = "data:"
 _DEFAULT_STREAM_ERROR_STATUS: Final = 500
-_ASYNC_ENTRYPOINT_MARKERS: Final = ("agenerate_content", "agenerate_content_stream")
+_ASYNC_UNARY_ENTRYPOINT_MARKERS: Final = ("agenerate_content",)
 
 
 def _entries(value: object) -> Sequence[object] | None:
@@ -93,11 +93,19 @@ def _allows_named_functions(tool_config: object) -> bool:
     return calling is not None and bool(_first_present(calling, ("allowedFunctionNames", "allowed_function_names")))
 
 
+def _has_several_system_parts(system_instruction: object) -> bool:
+    parts: Final = (as_str_mapping(system_instruction) or {}).get("parts")
+    return isinstance(parts, (list, tuple)) and len(parts) > 1
+
+
 def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]) -> bool:
-    """thinkingConfig, allowedFunctionNames and cachedContent reach the model only on the native call."""
+    """thinkingConfig, allowedFunctionNames, cachedContent, safetySettings and a system instruction of several
+    parts reach the model in full only on the native call."""
     return (
         _first_present(generation_config, ("thinkingConfig", "thinking_config")) is not None
-        or _first_present(request_kwargs, ("cachedContent", "cached_content")) is not None
+        or _first_present(request_kwargs, ("cachedContent", "cached_content", "safetySettings", "safety_settings"))
+        is not None
+        or _has_several_system_parts(_first_present(request_kwargs, ("systemInstruction", "system_instruction")))
         or _allows_named_functions(_first_present(request_kwargs, ("toolConfig", "tool_config")))
     )
 
@@ -109,12 +117,12 @@ def _request_skips_response_cache(request_kwargs: Mapping[str, object]) -> bool:
     )
 
 
-def _is_async_call(request_kwargs: Mapping[str, object]) -> bool:
+def _is_async_unary_call(request_kwargs: Mapping[str, object]) -> bool:
     logging_obj: Final = request_kwargs.get("litellm_logging_obj")
     entrypoints: Final = as_str_mapping(
         (as_str_mapping(getattr(logging_obj, "model_call_details", None)) or {}).get("litellm_params")
     )
-    return entrypoints is not None and any(entrypoints.get(marker) is True for marker in _ASYNC_ENTRYPOINT_MARKERS)
+    return entrypoints is not None and any(entrypoints.get(marker) is True for marker in _ASYNC_UNARY_ENTRYPOINT_MARKERS)
 
 
 def _response_cache_serves(request_kwargs: Mapping[str, object]) -> bool:
@@ -207,9 +215,10 @@ class OpenCodeGoGoogleGenAIConfig(OpenCodeGoogleGenAIConfig):
         """The native call has no response cache, so a request the response cache serves keeps the chat path
         OpenCode Go used before the native call, where a repeat is answered from the cache at no charge.
         A request that sets a control only the native call forwards stays native and is not cached, and so
-        does a synchronous SDK call, whose stream the chat path cannot return to a ``for`` loop."""
+        does a synchronous SDK call, whose stream the chat path cannot return to a ``for`` loop, and every stream,
+        which only the native iterator bills when the caller disconnects."""
         return (
-            _is_async_call(request_kwargs)
+            _is_async_unary_call(request_kwargs)
             and not _sets_native_only_control(request_kwargs, generation_config)
             and _response_cache_serves(request_kwargs)
         )
