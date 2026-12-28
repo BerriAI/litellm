@@ -109,7 +109,7 @@ async fn standalone(
     } = litellm_gateway::load_config(settings.litellm_config).await?;
     let (state, admit) = alone_state(&config, environment, stored).await?;
     scrub_at_the_configs_key_length(key_length, &*state.environment);
-    refresh_cost_map(environment, &state, &config)?;
+    refresh_cost_map(environment, &state, &config).await?;
     let in_flight = InFlight::new();
     let live = Arc::new(Live::new(build_served(
         state,
@@ -282,7 +282,7 @@ async fn in_front_of_python(
     scrub_at_the_configs_key_length(key_length, &*state.environment);
     if admit.is_some() {
         PythonEnforced::log_delegated(&config);
-        refresh_cost_map(environment, &state, &config)?;
+        refresh_cost_map(environment, &state, &config).await?;
     }
     let in_flight = InFlight::new();
     let live = Arc::new(Live::new(build_served(
@@ -383,14 +383,15 @@ fn build_served(
     Served::new(state, admit, rust)
 }
 
-/// Installs the remote cost map in the background once it is read, as Python's import does.
-fn refresh_cost_map(
+/// Installs a local cost map file before serving, and a remote one in the background once it is
+/// read, as Python's import does.
+async fn refresh_cost_map(
     environment: &Environment,
     state: &AppState,
     config: &Config,
 ) -> Result<(), litellm_gateway::Error> {
     if let Some(refresh) = CostMapRefresh::new(config, environment, state)? {
-        litellm_call_scope::spawn_detached(refresh.run(state.clone()));
+        refresh.start(state.clone()).await;
     }
     Ok(())
 }

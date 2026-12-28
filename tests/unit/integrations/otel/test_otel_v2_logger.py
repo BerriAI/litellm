@@ -605,6 +605,22 @@ def test_cache_miss_span_reports_cache_hit_false():
     assert LiteLLM.SAVED_CACHE_COST not in span.attributes
 
 
+@pytest.mark.parametrize("used_client_oauth_token", (True, False))
+def test_llm_span_reports_whether_the_client_oauth_token_was_used(used_client_oauth_token: bool) -> None:
+    logger, exporter = _logger()
+    _emit_llm(logger, _kwargs(payload=_payload(metadata={"used_client_oauth_token": used_client_oauth_token})))
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes[LiteLLM.USED_CLIENT_OAUTH_TOKEN] is used_client_oauth_token
+
+
+@pytest.mark.parametrize("metadata", ({}, {"used_client_oauth_token": None}), ids=("missing", "none"))
+def test_llm_span_omits_the_client_oauth_token_attribute_when_unknown(metadata: dict[str, object]) -> None:
+    logger, exporter = _logger()
+    _emit_llm(logger, _kwargs(payload=_payload(metadata=metadata)))
+    (span,) = exporter.get_finished_spans()
+    assert LiteLLM.USED_CLIENT_OAUTH_TOKEN not in span.attributes
+
+
 def test_cache_miss_without_pre_call_still_emits_no_span():
     """The cache-hit relaxation is not a general loosening: a success callback
     with no ``pre_call`` carrier and no cache hit still emits nothing."""

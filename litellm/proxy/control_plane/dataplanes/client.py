@@ -160,9 +160,10 @@ class DataplaneClient:
         caller: Caller,
         params: Sequence[tuple[str, str]] | None = None,
         json: Mapping[str, object] | None = None,
+        headers: Mapping[str, str] | None = None,
     ) -> CallResult:
         """Any management verb. Reads may retry, every write goes out exactly once."""
-        return await self._call(method, dataplane, path, caller, params=params, json=json)
+        return await self._call(method, dataplane, path, caller, params=params, json=json, headers=headers)
 
     async def _call(
         self,
@@ -172,6 +173,7 @@ class DataplaneClient:
         caller: Caller,
         params: Sequence[tuple[str, str]] | None,
         json: Mapping[str, object] | None,
+        headers: Mapping[str, str] | None = None,
     ) -> CallResult:
         credential: Final = await dataplane.credential.headers(caller)
         if isinstance(credential, CredentialUnavailable):
@@ -184,7 +186,9 @@ class DataplaneClient:
             credential=credential.kind,
         )
         attempts: Final = 1 if method in WRITE_METHODS else self.retry.attempts
-        outcome: Final = await self._attempt(target, credential.headers, params, json, attempt=0, attempts=attempts)
+        # The credential wins, so no caller-chosen header can replace it.
+        sent: Final = {**(headers or {}), **credential.headers}
+        outcome: Final = await self._attempt(target, sent, params, json, attempt=0, attempts=attempts)
         if isinstance(outcome, DataplaneResponseTooLarge):
             return outcome
         return (

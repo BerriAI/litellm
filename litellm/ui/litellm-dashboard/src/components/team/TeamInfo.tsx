@@ -73,6 +73,14 @@ import TeamAdminSettingsForm from "./TeamAdminSettingsForm";
 import { copyToClipboard as utilCopyToClipboard } from "../../utils/dataUtils";
 import AccessGroupSelector from "../common_components/AccessGroupSelector";
 import BudgetDurationDropdown, { NEVER_RESETS_BUDGET_DURATION } from "../common_components/budget_duration_dropdown";
+import { BudgetWindowEntry, BudgetWindowsEditor } from "../key_team_helpers/BudgetWindowsEditor";
+import {
+  BudgetLimitUsage,
+  StoredBudgetLimit,
+  budgetLimitsToEntries,
+  budgetLimitsUpdate,
+  hasIncompleteBudgetLimits,
+} from "../key_team_helpers/budgetLimitsPayload";
 import {
   ModelBudgetUsage,
   ModelMaxBudget,
@@ -109,6 +117,7 @@ import {
   mcpServersForIdentifier,
   resolveEffectiveMcpServers,
   type EffectiveMcpServer,
+  mcpNamedAccessGroups,
 } from "../mcp_server_management/effectiveMcpServers";
 import type { MCPServer } from "../mcp_tools/types";
 import { useMCPServers } from "@/app/(dashboard)/hooks/mcpServers/useMCPServers";
@@ -338,6 +347,8 @@ export interface TeamData {
     max_budget: number | null;
     soft_budget?: number | null;
     budget_duration: string | null;
+    budget_limits?: StoredBudgetLimit[] | null;
+    budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
     model_max_budget?: StoredModelMaxBudget | null;
     model_max_budget_usage?: Record<string, ModelBudgetUsage> | null;
     models: string[];
@@ -707,6 +718,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   const [isDeleting, setIsDeleting] = useState(false);
   const [isTeamSaving, setIsTeamSaving] = useState(false);
   const [teamModelAliases, setTeamModelAliases] = useState<Record<string, string>>({});
+  const [teamBudgetLimits, setTeamBudgetLimits] = useState<BudgetWindowEntry[]>([]);
   const [teamModelMaxBudget, setTeamModelMaxBudget] = useState<ModelMaxBudget>({});
   const [teamMemberModelMaxBudget, setTeamMemberModelMaxBudget] = useState<ModelMaxBudget>({});
   const routerSettingsRef = React.useRef<RouterSettingsAccordionRef>(null);
@@ -791,6 +803,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
   const startEditing = () => {
     form.reset(teamFormValues());
+    setTeamBudgetLimits(budgetLimitsToEntries(teamData?.team_info?.budget_limits));
     setTeamModelMaxBudget((teamData?.team_info?.model_max_budget ?? {}) as ModelMaxBudget);
     setSearchToolSettingsOpen(false);
     setIsEditing(true);
@@ -1375,6 +1388,16 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         updateData.model_aliases = teamModelAliases;
       }
 
+      if (hasIncompleteBudgetLimits(teamBudgetLimits)) {
+        toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+        return;
+      }
+
+      const budgetLimitsPayload = budgetLimitsUpdate(teamBudgetLimits, info.budget_limits);
+      if (budgetLimitsPayload !== undefined) {
+        updateData.budget_limits = budgetLimitsPayload;
+      }
+
       const modelBudgets = modelMaxBudgetUpdate(teamModelMaxBudget, info.model_max_budget);
       if (modelBudgets !== undefined) {
         updateData.model_max_budget = modelBudgets;
@@ -1536,6 +1559,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     info.access_group_details,
     (grant) => grant.mcp_server_ids,
   );
+  const toolGrantingAccessGroups = mcpNamedAccessGroups(info.access_group_ids ?? [], allAccessGroups);
   const inheritedAgents = computeInheritedGrants(
     info.access_group_agent_ids,
     info.access_group_details,
@@ -1880,6 +1904,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
           <ObjectPermissionsView
             objectPermission={info.object_permission}
             inheritedMcpServers={inheritedMcpServers}
+            toolGrantingAccessGroups={toolGrantingAccessGroups}
             inheritedAgents={inheritedAgents}
             inheritedSkills={inheritedSkills}
             inheritedVectorStores={inheritedVectorStores}
@@ -2215,6 +2240,16 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                       />
                     )}
                   </FormField>
+
+                  <Field>
+                    <FieldLabel>
+                      {labelWithHint(
+                        t("keyDetail.keyEditView.fields.budgetWindows"),
+                        t("keyDetail.keyEditView.fields.budgetWindowsHint"),
+                      )}
+                    </FieldLabel>
+                    <BudgetWindowsEditor value={teamBudgetLimits} onChange={setTeamBudgetLimits} />
+                  </Field>
 
                   <ModelMaxBudgetField
                     premiumUser={premiumUser}
@@ -2836,6 +2871,23 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                   {t("teams.teamInfo.settingsView.budgetReset")}
                   {info.budget_duration || t("teams.teamInfo.settingsView.never")}
                 </div>
+                {budgetLimitsToEntries(info.budget_limits).map(({ budget_duration, max_budget }, index) => {
+                  const spent = info.budget_limits_usage?.[budget_duration]?.current_spend;
+                  const windowLine = {
+                    duration: budget_duration,
+                    limit: max_budget !== null ? formatNumberWithCommas(max_budget, 4) : "?",
+                  };
+                  return (
+                    <div key={`${budget_duration}-${index}`}>
+                      {spent === undefined
+                        ? t("teams.teamInfo.settingsView.budgetWindow.line", windowLine)
+                        : t("teams.teamInfo.settingsView.budgetWindow.lineWithSpent", {
+                            ...windowLine,
+                            spent: formatNumberWithCommas(spent, 4),
+                          })}
+                    </div>
+                  );
+                })}
                 {modelMaxBudgetToEntries(info.model_max_budget as ModelMaxBudget | null | undefined).map(
                   ({ model, budgetLimit, timePeriod }) => {
                     const spent = model === null ? undefined : info.model_max_budget_usage?.[model]?.current_spend;
@@ -2937,6 +2989,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
               <ObjectPermissionsView
                 objectPermission={info.object_permission}
                 inheritedMcpServers={inheritedMcpServers}
+                toolGrantingAccessGroups={toolGrantingAccessGroups}
                 inheritedAgents={inheritedAgents}
                 inheritedSkills={inheritedSkills}
                 inheritedVectorStores={inheritedVectorStores}
@@ -3150,7 +3203,10 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
                 </span>
               ),
               type: "multi-select" as const,
-              options: (info.models || []).map((m: string) => ({ label: m, value: m })),
+              options: [...new Set([...(info.models ?? []), ...(info.access_group_models ?? [])])].map((model) => ({
+                label: model,
+                value: model,
+              })),
               placeholder: t("teams.teamInfo.editMember.allowedModelsPlaceholder"),
               description:
                 canEditAsProxyAdmin && selectedEditMember?.user_id && !selectedEditMember.allowed_models?.length ? (
