@@ -379,6 +379,36 @@ async def test_flush_keeps_events_for_the_next_flush_when_sqs_fails_to_take_them
 
 
 @pytest.mark.asyncio
+async def test_flush_stops_sending_a_backlog_once_sqs_takes_none_of_a_batch(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+        sqs_batch_size=2,
+    )
+    backlog: Final = [_logged_request(f"request {number}") for number in range(5)]
+    logger.log_queue = list(backlog)
+    route: Final = respx_mock.post(queue_url).mock(return_value=httpx.Response(503))
+
+    await logger.flush_queue()
+
+    assert route.call_count == 2, "only the first batch of 2 should be tried while SQS is down"
+    assert logger.log_queue == backlog
+
+    route.mock(return_value=httpx.Response(200))
+    await logger.flush_queue()
+
+    assert route.call_count == 7
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
 async def test_strip_base64_returns_text_only_messages_unchanged() -> None:
     logger: Final = SQSLogger(sqs_strip_base64_files=True)
     payload: Final = {

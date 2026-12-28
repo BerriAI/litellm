@@ -12,6 +12,7 @@ import copy
 import json
 import re
 import traceback
+from collections.abc import AsyncIterator
 from typing import ClassVar, Final
 
 import httpx
@@ -288,14 +289,27 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             return
 
         batch: Final = tuple(self.log_queue)
-        outcomes: Final = await asyncio.gather(*map(self._send_message_or_raise, batch), return_exceptions=True)
-        failures: Final = [(payload, error) for payload, error in zip(batch, outcomes, strict=True) if error]
-        for _, error in failures:
-            verbose_logger.error("Error sending to SQS: %s", error, exc_info=error)
-        undelivered: Final = [payload for payload, error in failures if _is_retryable(error)]
+        undelivered: Final = [payload async for payload in self._send_and_yield_undelivered(batch)]
         if undelivered:
             self.log_queue[: len(batch)] = undelivered
             raise SQSSendError(f"{len(undelivered)} of {len(batch)} events were not delivered to SQS")
+
+    async def _send_and_yield_undelivered(
+        self, batch: tuple[StandardLoggingPayload, ...]
+    ) -> AsyncIterator[StandardLoggingPayload]:
+        for start in range(0, len(batch), self.batch_size):
+            group = batch[start : start + self.batch_size]
+            outcomes = await asyncio.gather(*map(self._send_message_or_raise, group), return_exceptions=True)
+            failures = [(payload, error) for payload, error in zip(group, outcomes, strict=True) if error]
+            for _, error in failures:
+                verbose_logger.error("Error sending to SQS: %s", error, exc_info=error)
+            to_send_again = [payload for payload, error in failures if _is_retryable(error)]
+            for payload in to_send_again:
+                yield payload
+            if len(to_send_again) == len(group):
+                for payload in batch[start + len(group) :]:
+                    yield payload
+                return
 
     async def _send_message_or_raise(self, payload: StandardLoggingPayload) -> None:
         from urllib.parse import quote
