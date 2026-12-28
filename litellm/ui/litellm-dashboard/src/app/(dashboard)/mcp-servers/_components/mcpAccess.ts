@@ -18,7 +18,10 @@ const GROUP_PERMISSIONS: readonly (readonly [EditGroup, readonly PermissionName[
   ["connection", ["mcp.server.connection.update", "mcp.server.read"]],
 ];
 
-const ROLE_GROUPS: ReadonlySet<EditGroup> = new Set(GROUP_PERMISSIONS.map(([group]) => group));
+const NEW_SERVER_GROUPS: ReadonlySet<EditGroup> = new Set([
+  ...GROUP_PERMISSIONS.map(([group]) => group),
+  "at_creation",
+]);
 
 /** Transports that run a program or read a file on the gateway, which no role may choose. */
 export const PROXY_ADMIN_TRANSPORTS: ReadonlySet<string> = new Set([TRANSPORT.STDIO, TRANSPORT.OPENAPI]);
@@ -33,7 +36,7 @@ const PROXY_ADMIN_AUTH_TYPES: ReadonlySet<string> = new Set([
 const CALLER_TOKEN_AUTH_TYPES: ReadonlySet<string> = new Set([AUTH_TYPE.TRUE_PASSTHROUGH, AUTH_TYPE.OAUTH_DELEGATE]);
 
 export const canChooseAuthType = (authType: string, editable: ReadonlySet<EditGroup>): boolean =>
-  editable.has("proxy_admin") || !PROXY_ADMIN_AUTH_TYPES.has(authType);
+  editable.has("proxy_admin") || !(PROXY_ADMIN_AUTH_TYPES.has(authType) || CALLER_TOKEN_AUTH_TYPES.has(authType));
 
 export const canDecideSubmission = (
   { approval_status, submitted_by }: Pick<MCPServer, "approval_status" | "submitted_by">,
@@ -142,4 +145,4 @@ export const groupsForNewServer = ({
   isFullAdmin,
   canAddServer,
 }: Pick<McpPageAccess, "isFullAdmin" | "canAddServer">): ReadonlySet<EditGroup> =>
-  canAddServer && !isFullAdmin ? ROLE_GROUPS : EVERY_GROUP;
+  canAddServer && !isFullAdmin ? NEW_SERVER_GROUPS : EVERY_GROUP;

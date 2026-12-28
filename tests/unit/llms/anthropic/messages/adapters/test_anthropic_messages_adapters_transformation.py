@@ -34,12 +34,7 @@ from litellm.litellm_core_utils.tool_fields import OPENAI_MAX_TOOL_NAME_LENGTH
 from litellm.llms.anthropic.messages.adapters.handler import (
     LiteLLMMessagesToCompletionTransformationHandler,
 )
-from litellm.llms.anthropic.messages.adapters.transformation import (
-    AnthropicAdapter,
-    LiteLLMAnthropicMessagesAdapter,
-    create_tool_name_mapping,
-    truncate_tool_name,
-)
+from litellm.llms.anthropic.messages.adapters.transformation import AnthropicAdapter, LiteLLMAnthropicMessagesAdapter, truncate_tool_name
 from litellm.llms.anthropic.messages.native.mid_conversation_system import (
     CONVERTED_SYSTEM_NOTE,
 )
@@ -3996,29 +3991,8 @@ def test_truncate_tool_name_avoids_collisions():
     assert result1 != result2  # Different hashes prevent collision
 
 
-def test_create_tool_name_mapping_no_long_names():
-    """Mapping should be empty when no names need truncation."""
-    tools = [
-        {"name": "get_weather"},
-        {"name": "search_web"},
-    ]
-    mapping = create_tool_name_mapping(tools)
-    assert mapping == {}
 
 
-def test_create_tool_name_mapping_with_long_names():
-    """Mapping should contain entries for truncated names."""
-    long_name = "a_very_long_tool_name_that_exceeds_the_64_character_limit_imposed_by_openai"
-    tools = [
-        {"name": "short_name"},
-        {"name": long_name},
-    ]
-    mapping = create_tool_name_mapping(tools)
-
-    assert len(mapping) == 1
-    truncated = truncate_tool_name(long_name)
-    assert truncated in mapping
-    assert mapping[truncated] == long_name
 
 
 def test_translate_anthropic_tools_with_long_names():

@@ -111,8 +111,18 @@ def _named_assets(
     )
 
 
+_SCRIPTS_WRITTEN_WITHOUT_SPACES: Final = (
+    r"\u0e00-\u0eff\u1000-\u109f\u1100-\u11ff\u1780-\u17ff\u2e80-\u9fff"
+    r"\ua960-\ua97f\uac00-\ud7ff\uf900-\ufaff\uff66-\uffdc\U00020000-\U0003ffff"
+)
+_NAME_CHARACTER: Final = rf"(?:\d|[^\W{_SCRIPTS_WRITTEN_WITHOUT_SPACES}])"
+_NOT_INSIDE_A_LONGER_NAME: Final = (
+    rf"(?<!(?<!\\)(?:{_NAME_CHARACTER}|[./-])){{name}}(?!{_NAME_CHARACTER}|[.-]{_NAME_CHARACTER})"
+)
+
+
 def _json_text(value: str) -> str:
-    return json.dumps(value)[1:-1]
+    return json.dumps(value, ensure_ascii=False)[1:-1]
 
 
 def _named_questions(
@@ -128,13 +138,21 @@ def _named_questions(
     if not new_name_of:
         return request.questions
     caller_names: Final = sorted(map(_json_text, request.assets), key=len, reverse=True)
-    names: Final = re.compile("|".join((*map(re.escape, caller_names), *(rf"{name}(?!\d)" for name in new_name_of))))
+    names: Final = re.compile(
+        "|".join(
+            (
+                *map(re.escape, caller_names),
+                *(_NOT_INSIDE_A_LONGER_NAME.format(name=re.escape(name)) for name in new_name_of),
+            )
+        )
+    )
     return tuple(
         replace(
             question,
             instructions=json.loads(
                 names.sub(
-                    lambda match: new_name_of.get(match[0], match[0]), json.dumps(question.instructions, default=str)
+                    lambda match: new_name_of.get(match[0], match[0]),
+                    json.dumps(question.instructions, default=str, ensure_ascii=False),
                 )
             ),
         )

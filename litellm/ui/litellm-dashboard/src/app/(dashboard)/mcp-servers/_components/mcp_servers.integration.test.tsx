@@ -813,3 +813,32 @@ describe("MCPServers settings with roles", () => {
     await waitFor(() => (offered ? expect(edit).toBeEnabled() : expect(edit).toBeDisabled()));
   });
 });
+
+describe("MCPServers adding a server with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  it.each([
+    { userRole: "Internal User", permissions: ["mcp.server.create"], buttons: ADMIN_BUTTONS },
+    { userRole: "org_admin", permissions: [], buttons: ["+ Submit MCP Server"] },
+    { userRole: "Admin", permissions: [], buttons: ADMIN_BUTTONS },
+  ])("offers $userRole holding $permissions $buttons", async ({ userRole, permissions, buttons }) => {
+    stubPermissions(() => jsonResponse({ permissions }));
+
+    renderPage("", { userRole });
+    await screen.findByText("Alpha");
+
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+    await waitFor(() => expect(headerButtons()).toEqual(buttons));
+  });
+});

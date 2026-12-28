@@ -1031,6 +1031,7 @@ LITELLM_CHAT_PROVIDERS: Final = [
     "heroku",
     "oci",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1053,17 +1054,20 @@ PROVIDERS_THAT_AUTHENTICATE_ON_PROVIDER_INFO: Final = frozenset(
     }
 )
 
-PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({"ollama", "ollama_chat", "lemonade"})
+OLLAMA_PROVIDERS: Final = frozenset({"ollama", "ollama_chat"})
+PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS: Final = frozenset({*OLLAMA_PROVIDERS, "lemonade"})
 FAILED_MODEL_INFO_LOOKUP_RETRY_SECONDS: Final = 60
 RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS: Final = 2.0
 RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS: Final = 1.0
 RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS: Final = 30.0
+RUNTIME_MODEL_INFO_LATE_ANSWER_MAX_RUNNING: Final = 256
 RUNTIME_MODEL_INFO_LOOKUP_MAX_WORKERS: Final = 32
 RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE: Final = 1024
 MODEL_INFO_CACHE_SIZE: Final = get_env_int(
     "MODEL_INFO_CACHE_SIZE",
-    DEFAULT_MAX_LRU_CACHE_SIZE if (os.getenv("DEFAULT_MAX_LRU_CACHE_SIZE") or "").strip() else 8192,
+    DEFAULT_MAX_LRU_CACHE_SIZE if get_env_int_or_none("DEFAULT_MAX_LRU_CACHE_SIZE") is not None else 8192,
 )
+SERVER_DERIVED_MODEL_INFO_REFRESH_SECONDS: Final = 60
 PROVIDERS_WHOSE_MODEL_INFO_COMES_FROM_A_SERVER: Final = PROVIDERS_WITH_RUNTIME_MODEL_INFO_LOOKUPS | {"huggingface"}
 
 SUBSCRIPTION_BACKED_PROVIDERS: Final = frozenset({"chatgpt"})
@@ -1240,6 +1244,7 @@ openai_compatible_endpoints: Final[list[str]] = [
     "api.llama.com/compat/v1/",
     "api.featherless.ai/v1",
     "inference.api.nscale.com/v1",
+    "api.tokenfactory.nebius.com/v1",
     "api.studio.nebius.ai/v1",
     "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     "https://dashscope.aliyuncs.com/compatible-mode/v1",
@@ -1342,6 +1347,7 @@ openai_compatible_providers: Final[list[str]] = [
     "v0",
     "helicone",
     "morph",
+    "opencode",
     "opencode_go",
     "lambda_ai",
     "inception",
@@ -1870,6 +1876,7 @@ SESSION_DEPLOYMENT_AFFINITY_TTL_METADATA_KEY: Final = "_session_deployment_affin
 SESSION_DEPLOYMENT_AFFINITY_CONVERSATION_METADATA_KEY: Final = "_session_deployment_affinity_conversation"
 SESSION_DEPLOYMENT_AFFINITY_DECLINED_METADATA_KEY: Final = "_session_deployment_affinity_declined"
 REDACTED_HEADER_VALUE: Final = "***REDACTED***"
+WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX: Final = "openai-insecure-api-key."
 OUTPUT_TOKEN_CEILING_PARAMS: Final = frozenset({"max_tokens", "max_completion_tokens", "max_output_tokens"})
 CLIENT_OUTPUT_CEILING_METADATA_KEY: Final = "_client_output_ceiling"
 CONSUMED_REQUEST_TAGS_METADATA_KEY: Final = "_consumed_request_tags"
@@ -1961,6 +1968,9 @@ ALLOWED_VERTEX_AI_PASSTHROUGH_HEADERS: Final = {
 PASS_THROUGH_HEADER_PREFIX: Final = "x-pass-"
 TYPESAFE_DANGER_ZONE_HEADER_PREFIX: Final = "typesafe-danger-zone-"
 INTERNAL_KWARG_PREFIX: Final = "_litellm_"
+DEFAULT_MODEL_COST_MAP_URL: Final = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+)
 CONTROL_OPTIONS_KEY: Final = f"{INTERNAL_KWARG_PREFIX}control"
 SESSION_ID_FROM_TRACE_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}session_id_from_trace_id"
 SENT_SESSION_ID_PARAM_KEY: Final = f"{INTERNAL_KWARG_PREFIX}sent_session_id"

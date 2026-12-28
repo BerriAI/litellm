@@ -62,7 +62,7 @@ from litellm.llms.bedrock.common_utils import (
     is_bedrock_application_inference_profile_arn,
     strip_bedrock_routing_prefix,
 )
-from litellm.llms.opencode.common_utils import go_endpoint
+from litellm.llms.opencode.common_utils import OPENCODE_GO_PROVIDER, opencode_endpoint
 from litellm.llms.vertex_ai.common_utils import VertexAIModelRoute, get_vertex_ai_model_route
 from litellm.responses.bridge_check import chat_target_accepts_reasoning_summary, resolved_openai_api_host
 from litellm.responses.utils import auto_reasoning_summary
@@ -152,29 +152,6 @@ def is_anthropic_web_search_tool(tool: Mapping[str, object]) -> bool:
     return (isinstance(tool_type, str) and tool_type.startswith("web_search")) or (
         tool.get("name", "") == "web_search" and "input_schema" not in tool
     )
-
-
-def create_tool_name_mapping(
-    tools: Sequence[Mapping[str, object]],
-) -> dict[str, str]:
-    """
-    Create a mapping of truncated tool names to original names.
-
-    Args:
-        tools: List of tool definitions with 'name' field
-
-    Returns:
-        Dict mapping truncated names to original names (only for truncated tools)
-    """
-    mapping: Final[dict[str, str]] = {}
-    for tool in tools:
-        original_name = tool.get("name", "")
-        if not isinstance(original_name, str):
-            continue
-        truncated_name = truncate_tool_name(original_name)
-        if truncated_name != original_name:
-            mapping[truncated_name] = original_name
-    return mapping
 
 
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
@@ -755,7 +732,7 @@ def _reads_tool_error_flag(
                 is VertexAIModelRoute.GEMINI
             )
         case "opencode_go":
-            return model is not None and go_endpoint(model) == "/v1beta/models"
+            return model is not None and opencode_endpoint(model, OPENCODE_GO_PROVIDER) == "/v1beta/models"
         case "bedrock":
             return model is not None and _bedrock_converse_reads_tool_result_status(
                 resolve_model_latest_alias(local_model_name(model, custom_llm_provider), custom_llm_provider),
@@ -1232,7 +1209,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)
