@@ -174,7 +174,7 @@ from litellm.proxy.management.teams.authz import TEAM_OR_ORG_ADMIN, TeamRole, is
 from litellm.proxy.management.teams.dependencies import get_team_access
 from litellm.proxy.management_endpoints.common_daily_activity import (
     InvalidDateRange,
-    get_api_key_metadata,
+    daily_activity_repository,
     parse_canonical_date_range,
     unless_database_fails,
 )
@@ -8360,8 +8360,8 @@ async def get_team_spend_by_user(
     own_user_only: Final = scope.api_key_filter is not None
     key_rows: Final = await _rows_of_teams(prisma_client, scoped_team_ids, start_date, end_date)
     keys: Final = frozenset(row["api_key"] for row in key_rows if row["api_key"] not in ("", PTU_SENTINEL_API_KEY))
-    key_metadata: Final = await get_api_key_metadata(prisma_client, keys)
-    owners: Final = {api_key: metadata.get("user_id") or "" for api_key, metadata in key_metadata.items()}
+    key_metadata: Final = await daily_activity_repository(prisma_client).key_metadata(keys, None)
+    owners: Final = {api_key: metadata.user_id or "" for api_key, metadata in key_metadata.items()}
     every_row: Final = spend_per_team_and_user(
         key_rows, owners, await _spend_of_shared_keys(prisma_client, keys, owners, start_date, end_date)
     )
