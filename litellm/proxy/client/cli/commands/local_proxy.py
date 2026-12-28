@@ -461,7 +461,12 @@ def _termination_signals() -> tuple[signal.Signals, ...]:
         getattr(signal, "SIGTERM", None),
         getattr(signal, "SIGHUP", None),
     )
-    return tuple(sig for sig in candidates if isinstance(sig, signal.Signals))
+    sighup: Final = getattr(signal, "SIGHUP", None)
+    return tuple(
+        sig
+        for sig in candidates
+        if isinstance(sig, signal.Signals) and not (sig == sighup and signal.getsignal(sig) == signal.SIG_IGN)
+    )
 
 
 def _run_subprocess_exit_code(

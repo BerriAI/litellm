@@ -291,7 +291,7 @@ def up(ctx: click.Context, local: bool, local_port: int, model: str | None) -> N
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
     sighup: Final = getattr(signal, "SIGHUP", None)
-    if sighup is not None:
+    if isinstance(sighup, signal.Signals) and signal.getsignal(sighup) != signal.SIG_IGN:
         signal.signal(sighup, _handle_signal)
     atexit.register(_restore_once)
 
