@@ -186,7 +186,14 @@ class MockTable:
         self.find_many_calls.append({"where": where, **paging})
         rows = list(self._find_many_results)
         for field, condition in where.items():
-            if isinstance(condition, dict) and "gt" in condition and field != "spend":
+            if isinstance(condition, dict) and "gt" in condition:
+                if field == "spend":
+                    rows = [
+                        row
+                        for row in rows
+                        if not hasattr(row, "spend") or (getattr(row, "spend") or 0) > condition["gt"]
+                    ]
+                    continue
                 rows = [row for row in rows if getattr(row, field, "") > condition["gt"]]
         for field, direction in (order or {}).items():
             rows.sort(key=lambda row: getattr(row, field, ""), reverse=direction == "desc")
@@ -1637,7 +1644,7 @@ def test_reset_budget_resets_endusers_with_null_budget_id(reset_budget_job, mock
     # and get their cached spend dropped too.
     find_many_calls = mock_prisma_client.db.litellm_endusertable.find_many_calls
     assert len(find_many_calls) == 2
-    assert find_many_calls[0]["where"]["spend"] == {"gt": 0}
+    assert all(call["where"]["spend"] == {"gt": 0} for call in find_many_calls)
     for call in find_many_calls:
         assert call["where"]["OR"] == [
             {"budget_id": {"in": [default_budget_id]}},
@@ -1679,7 +1686,7 @@ def test_reset_budget_skips_null_budget_id_endusers_when_default_not_configured(
     find_many_calls = mock_prisma_client.db.litellm_endusertable.find_many_calls
     assert [call["where"] for call in find_many_calls] == [
         {"budget_id": {"in": ["some-budget"]}, "spend": {"gt": 0}, "user_id": {"gt": ""}},
-        {"budget_id": {"in": ["some-budget"]}, "user_id": {"gt": ""}},
+        {"budget_id": {"in": ["some-budget"]}, "spend": {"gt": 0}, "user_id": {"gt": ""}},
     ]
 
     litellm.max_end_user_budget_id = None
@@ -1720,7 +1727,7 @@ def test_reset_budget_skips_null_budget_id_endusers_when_default_not_in_reset_li
     find_many_calls = mock_prisma_client.db.litellm_endusertable.find_many_calls
     assert [call["where"] for call in find_many_calls] == [
         {"budget_id": {"in": ["other-budget"]}, "spend": {"gt": 0}, "user_id": {"gt": ""}},
-        {"budget_id": {"in": ["other-budget"]}, "user_id": {"gt": ""}},
+        {"budget_id": {"in": ["other-budget"]}, "spend": {"gt": 0}, "user_id": {"gt": ""}},
     ]
 
     litellm.max_end_user_budget_id = None
@@ -2927,10 +2934,13 @@ def test_enduser_invalidation_is_paged_and_batched(reset_budget_job, mock_prisma
     asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
 
     all_reads: Final = mock_prisma_client.db.litellm_endusertable.find_many_calls
-    reads: Final = [read for read in all_reads if "spend" not in read["where"]]
     assert len(all_reads) == 6
-    assert [read["take"] for read in reads] == [RESET_BUDGET_JOB_BATCH_SIZE] * 3
-    assert [read["where"]["user_id"]["gt"] for read in reads] == [
+    assert all(read["where"].get("spend") == {"gt": 0} for read in all_reads)
+    assert [read["take"] for read in all_reads] == [RESET_BUDGET_JOB_BATCH_SIZE] * 6
+    assert [read["where"]["user_id"]["gt"] for read in all_reads] == [
+        "",
+        f"cust-{RESET_BUDGET_JOB_BATCH_SIZE - 1:06d}",
+        f"cust-{RESET_BUDGET_JOB_BATCH_SIZE * 2 - 1:06d}",
         "",
         f"cust-{RESET_BUDGET_JOB_BATCH_SIZE - 1:06d}",
         f"cust-{RESET_BUDGET_JOB_BATCH_SIZE * 2 - 1:06d}",
@@ -2974,7 +2984,39 @@ def test_enduser_invalidation_reports_a_page_read_failure_instead_of_a_clean_fin
 
     metadata: Final = logging_obj.service_logging_obj.success_calls[0]["event_metadata"]
     assert metadata["enduser_invalidation_truncated"] is True
-    assert metadata["num_endusers_updated"] == RESET_BUDGET_JOB_BATCH_SIZE
+    assert metadata["num_endusers_updated"] == RESET_BUDGET_JOB_BATCH_SIZE + 3
+
+
+def test_budget_reset_does_not_read_or_invalidate_endusers_with_zero_spend(
+    reset_budget_job, mock_prisma_client, monkeypatch
+):
+    """A later expiry of a shared tier must not page customers who have nothing to reset.
+
+    The reset walk already filters ``spend > 0``. The post-commit invalidation walk
+    used to drop that filter, so every tick still loaded the whole customer
+    population and issued cache deletes for rows whose spend was already 0.
+    """
+    counter_cache: Final = _make_counter_invalidation_job(monkeypatch)
+    mock_prisma_client.data["budget"] = [_budget_row(budget_id="budget-1")]
+    mock_prisma_client.db.litellm_endusertable.set_find_many_results(
+        [
+            type("EndUser", (), {"user_id": "idle-customer", "spend": 0.0, "budget_id": "budget-1"}),
+            type("EndUser", (), {"user_id": "spent-customer", "spend": 4.0, "budget_id": "budget-1"}),
+        ]
+    )
+
+    asyncio.run(reset_budget_job.reset_budget_for_litellm_budget_table())
+
+    find_many_calls: Final = mock_prisma_client.db.litellm_endusertable.find_many_calls
+    assert find_many_calls
+    assert all(call["where"].get("spend") == {"gt": 0} for call in find_many_calls)
+    assert "spend:end_user:spent-customer" in counter_cache.deleted()
+    assert "spend:end_user:idle-customer" not in counter_cache.deleted()
+    evicted: Final = {
+        call.kwargs.get("key") for call in counter_cache.user_api_key_cache.async_delete_cache.await_args_list
+    }
+    assert "end_user_id:spent-customer" in evicted
+    assert "end_user_id:idle-customer" not in evicted
 
 
 def test_a_failed_counter_batch_still_evicts_the_management_cache(reset_budget_job, mock_prisma_client, monkeypatch):
