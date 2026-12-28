@@ -257,6 +257,50 @@ def test_openai_sdk_reasoning_request_is_served_by_native_chat_completions(gatew
         assert _spend_row(completion.id) == _success_row(model, f"{wire.url}{NATIVE_TARGET}")
 
 
+@pytest.mark.parametrize("endpoint", ("/v1/chat/completions", "/v1/messages", "/v1/responses"))
+def test_deployment_reasoning_flag_controls_tool_routing_across_endpoints(gateway: Gateway, endpoint: str) -> None:
+    marker: Final = uuid.uuid4().hex
+    upstream_model: Final = "vendor.synthetic-native-v1:0"
+    requests: Final[Mapping[str, Mapping[str, JsonValue]]] = {
+        "/v1/chat/completions": {"messages": _messages(marker), "tools": [dict(TOOL)]},
+        "/v1/messages": {
+            "messages": _messages(marker),
+            "max_tokens": 64,
+            "tools": [{"name": "lookup_invoice", "input_schema": dict(TOOL_PARAMETERS)}],
+        },
+        "/v1/responses": {
+            "input": _prompt(marker),
+            "tools": [{"type": "function", "name": "lookup_invoice", "parameters": dict(TOOL_PARAMETERS)}],
+        },
+    }
+    with wire_server(respond) as wire, gateway.scenario() as scenario:
+        for declared in (True, None):
+            model: Final = scenario.model(
+                model=f"bedrock/chat_completions/{upstream_model}",
+                api_key=TOKEN,
+                aws_region_name="us-east-1",
+                aws_bedrock_runtime_endpoint=wire.url,
+                allowed_openai_params=["tools"],
+                model_info={"supports_bedrock_runtime_chat_completions_tools_with_reasoning": True}
+                if declared
+                else None,
+            )
+            response: Final = gateway.request("POST", endpoint, {"model": model, **requests[endpoint]})
+            assert response.status_code == 200, response.text
+            request: Final = _only_request(wire)
+            body: Final = _body(request)
+            assert "model_info" not in body
+            if declared:
+                assert target_of(request) == NATIVE_TARGET
+                tool: Final = object_value(list_value(body["tools"])[0])
+                assert object_value(tool["function"])["parameters"] == dict(TOOL_PARAMETERS)
+            else:
+                assert target_of(request) == f"/model/{upstream_model}/converse"
+                converse_tool: Final = object_value(list_value(object_value(body["toolConfig"])["tools"])[0])
+                tool_spec: Final = object_value(converse_tool["toolSpec"])
+                assert object_value(tool_spec["inputSchema"])["json"] == dict(TOOL_PARAMETERS)
+
+
 async def test_async_openai_sdk_stream_keeps_the_upstream_id_and_usage(gateway: Gateway) -> None:
     marker: Final = uuid.uuid4().hex
     identity: Final = f"chatcmpl-{marker}"

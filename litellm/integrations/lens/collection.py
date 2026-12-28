@@ -212,14 +212,27 @@ def capture_locked() -> bool:
     )
 
 
+def capture_turned_off() -> bool:
+    """Whether the deployment's own configuration turns message content off, with or without a saved default."""
+    return bool(
+        litellm.turn_off_message_logging
+        or lens_callback_settings().get("turn_off_message_logging") is True
+        or os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "").upper() in _NO_CONTENT
+    )
+
+
+def capture_off_without_a_saved_default() -> bool:
+    """Whether records leave message content out before any default is saved, the same as the config's lens logger."""
+    return capture_turned_off() or lens_callback_settings().get("message_logging") is False
+
+
 def message_capture(saved: CollectionSettings) -> bool | None:
     """Whether traces and cost records carry message content. A deployment that turns message logging off decides
     it for both. None leaves a trace to the capture mode the deployment set in its environment."""
-    if litellm.turn_off_message_logging or lens_callback_settings().get("turn_off_message_logging") is True:
+    if capture_turned_off():
         return False
-    explicit: Final = os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT")
-    if explicit:
-        return False if explicit.upper() in _NO_CONTENT else None
+    if os.getenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"):
+        return None
     return saved.message_content is True
 
 
