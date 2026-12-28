@@ -86,6 +86,10 @@ attributes! {
     gemini_audio_only_live: bool,
     /// What a Gemini model does on every API that serves it.
     gemini_chat_model_config: GeminiChatModelCostMapConfig,
+    /// `imageConfig.aspectRatio` values the model takes on the API this row serves.
+    gemini_image_aspect_ratios: Vec<GeminiImageAspectRatio>,
+    /// `imageConfig.imageSize` tiers the model generates at on the API this row serves.
+    gemini_image_sizes: Vec<GeminiImageSize>,
     /// Largest `imageSize` tier the model generates. A row without it tops out at 4K.
     gemini_max_image_size: GeminiImageSize,
     gemini_native_audio: bool,
@@ -94,6 +98,8 @@ attributes! {
     /// What a Gemini Live model does on every API that serves it.
     gemini_realtime_model_config: GeminiRealtimeModelCostMapConfig,
     gemini_requires_thought_signature: bool,
+    /// Whether the model takes a `<width>x<height>` `imageConfig.imageSize` on the API this row serves.
+    gemini_supports_custom_image_size: bool,
     gemini_supports_function_call_id: bool,
     gemini_supports_global_media_resolution: bool,
     gemini_supports_integer_enums: bool,
@@ -247,9 +253,12 @@ macro_rules! provider_config {
 chat_model_config! {
     /// A row's `gemini_chat_model_config`. An absent key leaves that behavior to the row's flat field or the model name.
     GeminiChatModelCostMapConfig {
+        image_aspect_ratios: Vec<GeminiImageAspectRatio>,
+        image_sizes: Vec<GeminiImageSize>,
         max_image_size: GeminiImageSize,
         requires_thought_signature: bool,
         supports_continuation: bool,
+        supports_custom_image_size: bool,
         supports_function_call_id: bool,
         supports_image_size: bool,
         supports_integer_enums: bool,
@@ -518,6 +527,40 @@ pub enum TokenCountToolTemplate {
     Grok43,
 }
 
+/// A Gemini `imageConfig.aspectRatio` value.
+#[macro_rules_attribute::apply(crate::wire_type)]
+#[derive(Copy, Eq, Hash)]
+pub enum GeminiImageAspectRatio {
+    #[serde(rename = "1:1")]
+    Square,
+    #[serde(rename = "1:4")]
+    OneByFour,
+    #[serde(rename = "1:8")]
+    OneByEight,
+    #[serde(rename = "2:3")]
+    TwoByThree,
+    #[serde(rename = "3:2")]
+    ThreeByTwo,
+    #[serde(rename = "3:4")]
+    ThreeByFour,
+    #[serde(rename = "4:1")]
+    FourByOne,
+    #[serde(rename = "4:3")]
+    FourByThree,
+    #[serde(rename = "4:5")]
+    FourByFive,
+    #[serde(rename = "5:4")]
+    FiveByFour,
+    #[serde(rename = "8:1")]
+    EightByOne,
+    #[serde(rename = "9:16")]
+    NineBySixteen,
+    #[serde(rename = "16:9")]
+    SixteenByNine,
+    #[serde(rename = "21:9")]
+    TwentyOneByNine,
+}
+
 /// A Gemini `imageConfig.imageSize` tier.
 #[macro_rules_attribute::apply(crate::wire_type)]
 #[derive(Copy, Eq, Hash)]
@@ -740,6 +783,13 @@ mod tests {
     #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
+    #[case::gemini_image_aspect_ratios("gemini_image_aspect_ratios", json!(["1:1", "21:9"]), true)]
+    #[case::gemini_image_aspect_ratios_unknown_ratio("gemini_image_aspect_ratios", json!(["7:3"]), false)]
+    #[case::gemini_image_sizes("gemini_image_sizes", json!(["512", "1K"]), true)]
+    #[case::gemini_image_sizes_none("gemini_image_sizes", json!([]), true)]
+    #[case::gemini_image_sizes_unknown_tier("gemini_image_sizes", json!(["3K"]), false)]
+    #[case::gemini_custom_image_size("gemini_supports_custom_image_size", json!(true), true)]
+    #[case::gemini_custom_image_size_not_a_flag("gemini_supports_custom_image_size", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
     #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
@@ -801,6 +851,7 @@ mod tests {
     #[case::bedrock_provider_config_guardrail_price_not_a_table("bedrock_provider_config", json!({"guardrail_cost_per_unit": 0.00015}), false)]
     #[case::openai_provider_config_bedrock_key("openai_provider_config", json!({"use_openai_responses_path": true}), false)]
     #[case::gemini_chat_model_config("gemini_chat_model_config", json!({"supports_image_size": true, "uses_thinking_level": false}), true)]
+    #[case::gemini_chat_model_config_image_limits("gemini_chat_model_config", json!({"image_aspect_ratios": ["16:9"], "image_sizes": ["1K"], "supports_custom_image_size": false}), true)]
     #[case::gemini_chat_model_config_max_image_size("gemini_chat_model_config", json!({"max_image_size": "8K"}), true)]
     #[case::gemini_chat_model_config_max_image_size_unknown_tier("gemini_chat_model_config", json!({"max_image_size": "8k"}), false)]
     #[case::gemini_chat_model_config_realtime_key("gemini_chat_model_config", json!({"native_audio": true}), false)]
