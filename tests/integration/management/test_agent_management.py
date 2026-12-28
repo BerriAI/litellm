@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, Scenario, eventually, string_value
+from integration._support.client import Gateway, Scenario, eventually
 from integration._support.config_sync import config_sync_peers
 from integration._support.database import read_rows
 from integration._support.process import graceful_stop_seconds
@@ -156,8 +156,9 @@ def test_agent_saves_refresh_the_peer_listing_before_periodic_reload(gateway: Ga
     name: Final = "sync-" + uuid.uuid4().hex
     renamed: Final = name + "-edited"
     with config_sync_peers(gateway, tmp_path) as (writer, peer):
-        created: Final = writer.post("/v1/agents", {"agent_name": name})
-        agent_id: Final = string_value(created["agent_id"])
+        created: Final = _AgentRead.model_validate(writer.post("/v1/agents", {"agent_name": name}))
+        assert created.agent_name == name
+        agent_id: Final = created.agent_id
 
         def peer_names() -> tuple[str, ...]:
             response: Final = peer.request("GET", "/v1/agents")
@@ -166,7 +167,12 @@ def test_agent_saves_refresh_the_peer_listing_before_periodic_reload(gateway: Ga
             return tuple(agent.agent_name for agent in agents if agent.agent_id == agent_id)
 
         eventually(peer_names, lambda names: names == (name,), seconds=20)
-        writer.request("PATCH", f"/v1/agents/{agent_id}", {"agent_name": renamed}).raise_for_status()
+        edited: Final = writer.request("PATCH", f"/v1/agents/{agent_id}", {"agent_name": renamed})
+        assert edited.status_code == 200, edited.text
+        saved: Final = _AgentRead.model_validate_json(edited.content)
+        assert (saved.agent_id, saved.agent_name) == (agent_id, renamed)
         eventually(peer_names, lambda names: names == (renamed,), seconds=20)
-        writer.request("DELETE", f"/v1/agents/{agent_id}").raise_for_status()
+        deleted: Final = writer.request("DELETE", f"/v1/agents/{agent_id}")
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"message": f"Agent {agent_id} deleted successfully"}
         eventually(peer_names, lambda names: not names, seconds=20)

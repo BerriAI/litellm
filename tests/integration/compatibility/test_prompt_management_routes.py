@@ -1,11 +1,13 @@
 import json
+import os
 import uuid
 from typing import Final
 
 import httpx
 import pytest
-from integration._support.client import Gateway, Scenario
+from integration._support.client import Gateway, Scenario, object_value, string_value
 from integration._support.wire import Reply, Request, wire_server
+from integration._support.worker_readiness import wait_for_worker_readiness, wait_for_worker_view
 from openai import OpenAI, Stream
 from openai.types.chat import ChatCompletionChunk
 from pydantic import JsonValue
@@ -13,6 +15,7 @@ from pydantic import JsonValue
 _OPENAI_KEY: Final = "synthetic-openai-key"
 _ANSWER: Final = "scripted response"
 _DISCOVERY_PROBE: Final = ("GET", "/v1/models")
+_PROXY_WORKERS: Final = int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1"))
 
 
 def _is_discovery_probe(request: Request) -> bool:
@@ -207,11 +210,33 @@ def _prompt_setup(
     scenario: Scenario,
     model: str,
     prompt_id: str,
+    *,
+    second_production_version: bool = False,
 ) -> None:
     _create_prompt(gateway, prompt_id, model, "staging", "staging one")
     scenario.cleanups.callback(_delete_prompt, gateway, prompt_id)
     _create_prompt(gateway, prompt_id, model, "staging", "staging two")
     _create_prompt(gateway, prompt_id, model, "production", "production one")
+    if second_production_version:
+        _create_prompt(gateway, prompt_id, model, "production", "production two")
+    if _PROXY_WORKERS == 1:
+        return
+
+    def prompt_visible(body: dict[str, JsonValue]) -> bool:
+        entries: Final = body["prompts"]
+        assert isinstance(entries, list)
+        prompts: Final = (object_value(entry) for entry in entries)
+        templates: Final = {
+            string_value(prompt["environment"]): object_value(prompt["litellm_params"])["dotprompt_content"]
+            for prompt in prompts
+            if prompt["prompt_id"] == prompt_id
+        }
+        return templates == {
+            "staging": _content(model, "staging two"),
+            "production": _content(model, "production two" if second_production_version else "production one"),
+        }
+
+    wait_for_worker_view(gateway, "/prompts/list", _PROXY_WORKERS, prompt_visible)
 
 
 @pytest.mark.parametrize(
@@ -453,8 +478,7 @@ def test_responses_create_resolves_prompt_and_shapes_template_messages(
         model: Final = scenario.model(api_base=f"{wire.url}/v1", api_key=_OPENAI_KEY)
         key: Final = scenario.key(models=[model])
         prompt_id: Final = f"prompt-{uuid.uuid4().hex}"
-        _prompt_setup(gateway, scenario, model, prompt_id)
-        _create_prompt(gateway, prompt_id, model, "production", "production two")
+        _prompt_setup(gateway, scenario, model, prompt_id, second_production_version=True)
         with _client(gateway, key, base_path) as client:
             response: Final = client.responses.create(
                 model=model,
@@ -517,6 +541,8 @@ def test_prompt_test_streams_rendered_prompt_with_optional_history(
 
     with wire_server(respond) as wire, gateway.scenario() as scenario:
         model: Final = scenario.model(api_base=f"{wire.url}/v1", api_key=_OPENAI_KEY)
+        if _PROXY_WORKERS > 1:
+            wait_for_worker_readiness(gateway, model, 1, _PROXY_WORKERS)
         template: Final = f"---\nmodel: {model}\ntemperature: 0.2\n---\nSystem: s\nUser: Hi {{{{name}}}}"
         body: Final[dict[str, JsonValue]] = {
             "dotprompt_content": template,
