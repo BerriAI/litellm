@@ -1975,6 +1975,19 @@ def bedrock_converse_rejects_signed_thinking(model: str, base_model: str | None)
     return not _is_claude_behind_any_region_prefix(_converse_target_model(model, base_model))
 
 
+_UNSIGNED_REASONING_REPLAY_MODEL: Final = "moonshotai.kimi-k3"
+
+
+def bedrock_converse_replays_unsigned_reasoning(model: str, base_model: str | None) -> bool:
+    """Most Converse models answer 400 to unsigned ``reasoningContent`` in history. Kimi K3 takes it back."""
+    target: Final = _converse_target_model(model, base_model)
+    flag: Final = _bedrock_map_flag(target, "bedrock_supports_converse_unsigned_reasoning_replay")
+    if flag is not None:
+        return flag
+    name: Final = get_bedrock_base_model(target)
+    return any(part.startswith(_UNSIGNED_REASONING_REPLAY_MODEL) for part in (name, name.partition(".")[2]))
+
+
 def bedrock_converse_rejects_assistant_prefill(model: str, base_model: str | None) -> bool:
     from litellm.utils import is_explicitly_disabled_factory
 
