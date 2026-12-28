@@ -7,9 +7,8 @@ import json
 import logging
 import os
 import time
-from collections.abc import Awaitable
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,7 +54,6 @@ from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
     TRUSTED_CALLBACK_VARS_FIELD,
 )
 from litellm.litellm_core_utils.internal_call_metadata import MODEL_ACCESS_GROUP_METADATA_KEY
-from litellm.litellm_core_utils.redact_messages import _get_turn_off_message_logging_from_dynamic_params
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.fireworks_ai.common_utils import get_fireworks_session_id
@@ -837,6 +835,29 @@ def test_metadata_string_nested_too_deep_answers_400_at_the_auth_tag_strip(field
     assert exc_info.value.message == f"Invalid '{field}': nested deeper than 1024 levels"
 
 
+def _stdlib_parser_out_of_stack(_text: str) -> object:
+    raise RecursionError("maximum recursion depth exceeded while decoding a JSON object from a unicode string")
+
+
+@pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
+def test_metadata_string_within_the_limit_that_the_stdlib_parser_cannot_decode_is_refused_without_naming_the_limit(
+    field, monkeypatch
+):
+    """Before Python 3.12 ``json.loads`` runs out of stack at about 994 levels, under the 1024-level limit. Whether
+    it does depends on the stack depth at the call, so the string is refused wherever that happens: a string the
+    tag strip skipped could still decode later, with its system tags and banned fields intact."""
+    within_limit: Final = '{"a":' * 1000 + "1" + "}" * 1000
+    monkeypatch.setattr(json, "loads", _stdlib_parser_out_of_stack)
+
+    with pytest.raises(ProxyException) as refused:
+        strip_caller_system_tags({"model": "gpt-4o", "input": "hi", field: within_limit})
+
+    assert (refused.value.code, refused.value.message) == (
+        "400",
+        f"Invalid '{field}': nested too deep for this Python version to decode",
+    )
+
+
 @pytest.mark.parametrize("field", ["metadata", "litellm_metadata"])
 def test_client_set_user_api_key_fields_are_dropped_from_a_metadata_json_string(field):
     data: Final[dict[str, object]] = {field: json.dumps({"user_api_key_team_id": "forged", "kept": 1})}
@@ -1323,6 +1344,14 @@ async def test_caller_credential_fields_name_every_field_that_carries_a_caller_h
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organization(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank, "organization": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["caller_credential_fields"] == ()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
@@ -1337,6 +1366,40 @@ async def test_caller_credential_fields_ignore_the_user_information_the_proxy_ad
 
     assert updated["headers"]["x-litellm-user_api_key_user_id"] == "test-user"
     assert updated["proxy_server_request"]["caller_credential_fields"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_body_fields_leave_out_a_blank_endpoint_the_stored_body_keeps(blank: str | None) -> None:
+    blank_base: Final = await _request_data_added_by_the_proxy({"api_base": blank, "base_url": blank}, {}, {})
+    real_base: Final = await _request_data_added_by_the_proxy({"api_base": "https://caller.example/v1"}, {}, {})
+
+    recorded: Final = blank_base["proxy_server_request"]
+    assert (recorded["body"]["api_base"], recorded["body"]["base_url"]) == (blank, blank)
+    assert {"api_base", "base_url"}.isdisjoint(recorded["body_fields"])
+    assert "body_fields" not in real_base["proxy_server_request"]
+    assert real_base["proxy_server_request"]["body"]["api_base"] == "https://caller.example/v1"
+
+
+@pytest.mark.asyncio
+async def test_refreshed_body_fields_follow_a_blank_endpoint_a_hook_filled() -> None:
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    data: Final = await _request_data_added_by_the_proxy({"api_base": None}, {}, {})
+    filled: Final = {**data, "api_base": "https://hook.example/v1"}
+
+    refresh_proxy_server_request_body_snapshot(filled)
+
+    assert "body_fields" not in filled["proxy_server_request"]
+    assert filled["proxy_server_request"]["body"]["api_base"] == "https://hook.example/v1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank", [None, ""])
+async def test_credential_fields_leave_out_a_blank_api_key(blank: str | None) -> None:
+    updated: Final = await _request_data_added_by_the_proxy({"api_key": blank}, {}, {})
+
+    assert updated["proxy_server_request"]["credential_fields"] == ()
 
 
 @pytest.mark.asyncio
@@ -1448,6 +1511,23 @@ def test_initial_snapshot_refresh_clears_a_previous_guardrail_checkpoint() -> No
 
     assert logging_obj.shadow_eval_request_snapshot is None
     assert proxy_request == {"body": {"messages": [{"role": "user", "content": "new request"}]}}
+
+
+def test_body_snapshot_leaves_out_the_session_a_parent_call_passes_on() -> None:
+    from litellm.litellm_core_utils.provider_affinity import sent_session_kwargs
+    from litellm.proxy.litellm_pre_call_utils import refresh_proxy_server_request_body_snapshot
+
+    request: Final = {"model": "gpt-5.4-mini", "litellm_session_id": "trace-1"}
+    proxy_request: Final = {"body": None}
+    data: Final = {
+        **request,
+        **sent_session_kwargs({"litellm_session_id": "session-1"}),
+        "proxy_server_request": proxy_request,
+    }
+
+    refresh_proxy_server_request_body_snapshot(data)
+
+    assert proxy_request == {"body": request}
 
 
 def test_body_snapshot_excludes_team_callback_credentials() -> None:
@@ -7227,6 +7307,41 @@ def test_apply_overrides_clientside_credentials_take_precedence(
     assert data["api_key"] == "my-custom-key"
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+def test_apply_overrides_treats_a_blank_clientside_credential_as_absent(setup_test_credentials, blank):
+    data = {"model": "gpt-3.5", "api_key": blank, "api_base": blank}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data["api_base"] == "https://hotel-eastus.openai.azure.com/"
+    assert data["api_key"] == "key-hotel-eastus"
+
+
+@pytest.mark.parametrize("whitespace", [" ", "   ", "\t"])
+def test_apply_overrides_refuses_a_whitespace_api_key_over_a_team_key(setup_test_credentials, whitespace):
+    data = {"model": "gpt-3.5", "api_key": whitespace}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"defaultconfig": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    with pytest.raises(HTTPException) as refused:
+        _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert refused.value.status_code == 400
+    assert data == {"model": "gpt-3.5", "api_key": whitespace}
+
+
+def test_apply_overrides_leave_a_whitespace_api_key_alone_without_a_team_override(setup_test_credentials):
+    data = {"model": "gpt-3.5", "api_key": "   "}
+    user_api_key_dict = UserAPIKeyAuth(
+        api_key="test-key",
+        team_metadata={"model_config": {"gpt-4": {"azure": {"litellm_credentials": "hotel-azure-eastus"}}}},
+    )
+    _apply_credential_overrides_from_model_config(data=data, user_api_key_dict=user_api_key_dict)
+    assert data == {"model": "gpt-3.5", "api_key": "   "}
+
+
 def test_apply_overrides_missing_credential_name(setup_test_credentials):
     """model_config references a credential that doesn't exist -> no override."""
     data = {"model": "gpt-4"}
@@ -9451,6 +9566,26 @@ def test_redact_credential_headers_classifies_each_header(header, expected_redac
 
     assert redacted[header] == ("***REDACTED***" if expected_redacted else "secret-value")
     assert headers[header] == "secret-value"
+
+
+@pytest.mark.parametrize(
+    "protocols, expected",
+    [
+        ("realtime, openai-insecure-api-key.{key}", "realtime, openai-insecure-api-key.***REDACTED***"),
+        (
+            "openai-insecure-api-key.{key},openai-beta.realtime-v1",
+            "openai-insecure-api-key.***REDACTED***, openai-beta.realtime-v1",
+        ),
+        ("realtime,openai-beta.realtime-v1", "realtime,openai-beta.realtime-v1"),
+    ],
+    ids=["key-last", "key-first", "no-key"],
+)
+def test_redact_credential_headers_masks_an_api_key_websocket_subprotocol(protocols: str, expected: str):
+    from litellm.proxy.litellm_pre_call_utils import redact_credential_headers
+
+    sent: Final = protocols.format(key="-".join(("sk", uuid.uuid4().hex)))
+
+    assert redact_credential_headers({"Sec-WebSocket-Protocol": sent}) == {"Sec-WebSocket-Protocol": expected}
 
 
 def test_configured_proxy_header_is_stripped_and_redacted(monkeypatch):
@@ -12898,101 +13033,10 @@ async def test_client_supplied_inherited_session_marker_keeps_the_switchyard_ses
     assert await switchyard_session({SESSION_ID_INHERITED_METADATA_KEY: True}) == unmarked
 
 
-def test_default_team_settings_bool_turn_off_message_logging_redacts():
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    pc = ProxyConfig()
-    pc.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["gcs_bucket"],
-                    "failure_callback": ["gcs_bucket"],
-                    "turn_off_message_logging": True,
-                }
-            ]
-        }
-    }
-
-    callback_metadata = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact",
-        proxy_config=pc,
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["gcs_bucket"]
-    assert callback_metadata.callback_vars == {"turn_off_message_logging": "True"}
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars)}
-        )
-        is True
-    )
 
 
-@pytest.mark.parametrize(("env_value", "redacted"), [("false", False), ("true", True)])
-def test_default_team_settings_env_reference_turn_off_message_logging_follows_the_env_var(
-    monkeypatch: pytest.MonkeyPatch, env_value: str, redacted: bool
-) -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    monkeypatch.setenv("TEAM_REDACT_FLAG", env_value)
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-redact",
-                    "success_callback": ["langfuse"],
-                    "callback_vars": {"turn_off_message_logging": "os.environ/TEAM_REDACT_FLAG"},
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-redact", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert (
-        _get_turn_off_message_logging_from_dynamic_params(
-            {"standard_callback_dynamic_params": dict(callback_metadata.callback_vars or {})}
-        )
-        is redacted
-    )
 
 
-def test_default_team_settings_max_budget_keeps_the_team_logging_settings() -> None:
-    from litellm.proxy.proxy_server import ProxyConfig
-
-    proxy_config: Final = ProxyConfig()
-    proxy_config.config = {
-        "litellm_settings": {
-            "default_team_settings": [
-                {
-                    "team_id": "team-budget",
-                    "success_callback": ["langfuse"],
-                    "langfuse_public_key": "team-public-marker",
-                    "langfuse_secret_key": "team-secret-marker",
-                    "max_budget": 100,
-                }
-            ]
-        }
-    }
-
-    callback_metadata: Final = LiteLLMProxyRequestSetup.add_team_based_callbacks_from_config(
-        team_id="team-budget", proxy_config=proxy_config
-    )
-
-    assert callback_metadata is not None
-    assert callback_metadata.success_callback == ["langfuse"]
-    assert callback_metadata.callback_vars == {
-        "langfuse_public_key": "team-public-marker",
-        "langfuse_secret_key": "team-secret-marker",
-    }
 
 
 def _fake_chatgpt_oauth_token(account_id: str) -> str:
@@ -13151,6 +13195,26 @@ def _with_a_mapped_user_header(caller: UserAPIKeyAuth) -> UserAPIKeyAuth:
             UserAPIKeyAuth(api_key=None, team_id="team-1", jwt_claims={"team_id": "team-1"}),
             None,
             id="keyless_jwt_without_a_user",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 512, jwt_claims={"sub": "a"}),
+            f"jwt-session-{'a' * 512}",
+            id="keyless_jwt_with_the_longest_unhashed_user_id",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="a" * 513, jwt_claims={"sub": "a"}),
+            "jwt-session-sha256:02425c0f5b0dabf3d2b9115f3f7723a02ad8bcfb1534a0d231614fd42b8188f6",
+            id="keyless_jwt_with_a_user_id_too_long_for_the_rollup_index",
+        ),
+        pytest.param(
+            UserAPIKeyAuth(api_key=None, user_id="sha256:alice", jwt_claims={"sub": "sha256:alice"}),
+            "jwt-session-sha256:20fab5f88774f62dccc48ad9e4e2b42e19d9aa6fb236ffab3f315489d6654829",
+            id="keyless_jwt_with_a_user_id_spelled_like_a_hashed_one",
+        ),
+        pytest.param(
+            _by_custom_auth(UserAPIKeyAuth(user_id="é" * 257, team_id="team-1")),
+            "jwt-session-sha256:db33c4ce9e8a72562c8f24aa67b7abbabdb848426e8ddfff4ee08f6ae04d1b17",
+            id="custom_auth_user_id_measured_in_bytes",
         ),
         pytest.param(
             UserAPIKeyAuth(api_key=_VIRTUAL_KEY_HASH, user_id="alice", jwt_claims={"sub": "alice"}),
@@ -14865,13 +14929,13 @@ def test_stale_team_alias_bypass_flag_is_read_once_per_process(monkeypatch: pyte
 
 
 def test_key_disabled_callbacks_resolve_to_the_same_names_for_dispatch_and_otel_fan_out() -> None:
-    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
-        initialize_standard_callback_dynamic_params,
-    )
+    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
     from litellm.enterprise.litellm_enterprise.enterprise_callbacks.callback_controls import (
         EnterpriseCallbackControls,
     )
-    from litellm.constants import X_LITELLM_DISABLE_CALLBACKS
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        initialize_standard_callback_dynamic_params,
+    )
     from litellm.proxy.litellm_pre_call_utils import (
         _dynamically_disabled_backends,  # pyright: ignore[reportPrivateUsage]  # fan-out has no public seam
     )

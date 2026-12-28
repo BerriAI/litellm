@@ -1436,6 +1436,8 @@ model LiteLLM_DailyTagSpend {
   id                  String   @id @default(uuid())
   request_id          String?
   tag                 String?   
+  // NULL when a release without this column wrote the row, "" when the row has no user or more than one
+  user_id             String?
   date                String
   api_key             String   
   model               String?

@@ -8,13 +8,8 @@ from litellm.repositories.accounting_delivery_repository import DeliveryProjecti
 
 
 def _destination(contribution: Contribution) -> tuple[str, tuple[tuple[str, str], ...], str]:
-    return (
-        contribution.table,
-        contribution.key,
-        (dict(contribution.values).get("window_start") or "")
-        if contribution.table == "LiteLLM_BudgetWindowSpend"
-        else "",
-    )
+    distinct: Final = "window_start" if contribution.table == "LiteLLM_BudgetWindowSpend" else "user_id"
+    return (contribution.table, contribution.key, dict(contribution.values).get(distinct) or "")
 
 
 def _sum(contributions: tuple[Contribution, ...]) -> Contribution:
@@ -83,6 +78,10 @@ def entity_transactions(
         "app_customer_org_list_transactions": dict(_entity_totals(contributions, "LiteLLM_AppCustomerOrgTable")),
         "app_customer_member_list_transactions": dict(_entity_totals(contributions, "LiteLLM_AppCustomerMemberTable")),
     }
+
+
+def tag_spend(delivery: DeliveryProjection) -> tuple[tuple[str, float], ...]:
+    return _entity_totals(tuple(project(delivery.row)), "LiteLLM_TagTable")
 
 
 def _entity_totals(contributions: tuple[Contribution, ...], table: str) -> tuple[tuple[str, float], ...]:

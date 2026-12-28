@@ -2,6 +2,7 @@ package litellm
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -91,6 +92,10 @@ func hashedKeyToken(key string) string {
 
 // MakeRequest is a helper function to make HTTP requests
 func MakeRequest(client *Client, method, endpoint string, body interface{}) (*http.Response, error) {
+	return makeRequestWithContext(context.Background(), client, method, endpoint, body)
+}
+
+func makeRequestWithContext(ctx context.Context, client *Client, method, endpoint string, body interface{}) (*http.Response, error) {
 	var req *http.Request
 	var err error
 
@@ -99,9 +104,9 @@ func MakeRequest(client *Client, method, endpoint string, body interface{}) (*ht
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal request body: %w", err)
 		}
-		req, err = http.NewRequest(method, fmt.Sprintf("%s%s", client.APIBase, endpoint), bytes.NewBuffer(jsonData))
+		req, err = http.NewRequestWithContext(ctx, method, fmt.Sprintf("%s%s", client.APIBase, endpoint), bytes.NewBuffer(jsonData))
 	} else {
-		req, err = http.NewRequest(method, fmt.Sprintf("%s%s", client.APIBase, endpoint), nil)
+		req, err = http.NewRequestWithContext(ctx, method, fmt.Sprintf("%s%s", client.APIBase, endpoint), nil)
 	}
 
 	if err != nil {

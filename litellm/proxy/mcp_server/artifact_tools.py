@@ -556,11 +556,16 @@ async def artifact_tool_definitions(
     user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
 ) -> tuple[Tool, ...]:
     """The artifact tools to add to this caller's listing, subject to the caller's MCP grants."""
-    if (
-        _hidden_by_config()
-        or user_api_key_auth is None
-        or not await caller_may_use_artifacts(user_api_key_auth, scoped_to)
-    ):
+    if _hidden_by_config():
+        return ()
+    return await granted_artifact_tools(user_api_key_auth, scoped_to)
+
+
+async def granted_artifact_tools(
+    user_api_key_auth: UserAPIKeyAuth | None, scoped_to: Sequence[str] | None = None
+) -> tuple[Tool, ...]:
+    """The artifact tools the caller's MCP grants cover, including when the config keeps them out of listings."""
+    if user_api_key_auth is None or not await caller_may_use_artifacts(user_api_key_auth, scoped_to):
         return ()
     return await _allowed_tools(user_api_key_auth, _registered_artifacts_server())
 
