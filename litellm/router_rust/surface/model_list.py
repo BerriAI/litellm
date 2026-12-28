@@ -46,7 +46,7 @@ from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.types.router import ModelAccessWindow
 
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import RouterCoreHandle
+    from litellm.rust_bridge._rust import RouterCoreHandle
 
 Entry: TypeAlias = dict[str, object]
 # (id, its place among the entries sharing it) -> (the record it was read as, the entry object)

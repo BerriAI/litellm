@@ -280,7 +280,7 @@ impl Error {
 
     /// The request may have reached the provider, so retrying elsewhere could
     /// repeat a billed call.
-    pub fn dispatched(&self) -> bool {
+    pub fn may_have_reached_provider(&self) -> bool {
         match &*self.0 {
             Repr::Network(_)
             | Repr::BodyCut { .. }
@@ -392,6 +392,45 @@ impl Error {
             | Repr::TooManyRedirects
             | Repr::DownloadStatus(_)
             | Repr::Download(_)
+            | Repr::DownloadTimeout(_) => false,
+        }
+    }
+
+    pub fn is_unreachable_media(&self) -> bool {
+        match &*self.0 {
+            Repr::Resolve(_)
+            | Repr::MissingRedirectLocation
+            | Repr::InvalidRedirect(_)
+            | Repr::Download(_) => true,
+            Repr::Read { .. }
+            | Repr::InvalidPem { .. }
+            | Repr::Client(_)
+            | Repr::TlsConfig(_)
+            | Repr::RequestBody(_)
+            | Repr::Request(_)
+            | Repr::RequestUrl(_)
+            | Repr::ParseUrl(_)
+            | Repr::UnsignableBody
+            | Repr::UnsignableHeader(_)
+            | Repr::Signature(_)
+            | Repr::Connect { .. }
+            | Repr::Network(_)
+            | Repr::BodyCut { .. }
+            | Repr::Timeout(_)
+            | Repr::ReadTimeout { .. }
+            | Repr::Status { .. }
+            | Repr::WebSocketUrl(_)
+            | Repr::WebSocketScheme(_)
+            | Repr::WebSocketSchemeRewrite(_)
+            | Repr::Handshake(_)
+            | Repr::HandshakeTimeout(_)
+            | Repr::WebSocket(_)
+            | Repr::WebSocketClosed
+            | Repr::BlockedUrl
+            | Repr::DownloadDisabled
+            | Repr::DownloadTooLarge
+            | Repr::TooManyRedirects
+            | Repr::DownloadStatus(_)
             | Repr::DownloadTimeout(_) => false,
         }
     }
@@ -599,17 +638,17 @@ pub(crate) struct UpstreamBody(String);
 
 impl fmt::Display for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&bounded(&self.0), f)
+        fmt::Display::fmt(&truncate_body(&self.0), f)
     }
 }
 
 impl fmt::Debug for UpstreamBody {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(&bounded(&self.0), f)
+        fmt::Debug::fmt(&truncate_body(&self.0), f)
     }
 }
 
-fn bounded(body: &str) -> Cow<'_, str> {
+fn truncate_body(body: &str) -> Cow<'_, str> {
     match body.char_indices().nth(UPSTREAM_BODY_MAX_CHARS) {
         None => Cow::Borrowed(body),
         Some((cut, _)) => Cow::Owned(format!("{}{TRUNCATION_MARKER}", &body[..cut])),
@@ -668,7 +707,7 @@ mod tests {
     use litellm_error::Report;
     use rstest::rstest;
 
-    use super::{TRUNCATION_MARKER, UPSTREAM_BODY_MAX_CHARS};
+    use super::{Error, Repr, TRUNCATION_MARKER, UPSTREAM_BODY_MAX_CHARS};
 
     #[tokio::test]
     async fn transport_errors_remove_urls_and_keep_dispatch_context() {
@@ -682,7 +721,7 @@ mod tests {
             .expect_err("invalid port");
         let error = crate::Error::from(error);
         let report = Report::new(&error).to_string();
-        assert!(!error.dispatched());
+        assert!(!error.may_have_reached_provider());
         assert!(!report.contains("secret"), "{report}");
         assert!(!report.contains("private"), "{report}");
     }
@@ -722,6 +761,45 @@ mod tests {
             super::url_origin(&url::Url::parse(url).unwrap()).as_deref(),
             Some(origin)
         );
+    }
+
+    #[rstest]
+    #[case::unresolvable_host(Repr::Resolve(std::io::Error::other("no such host")), true)]
+    #[case::redirect_without_a_location(Repr::MissingRedirectLocation, true)]
+    #[case::redirect_to_an_invalid_url(
+        Repr::InvalidRedirect(url::ParseError::EmptyHost.into()),
+        true
+    )]
+    #[case::not_found(Repr::DownloadStatus(404), false)]
+    #[case::blocked(Repr::BlockedUrl, false)]
+    #[case::disabled(Repr::DownloadDisabled, false)]
+    #[case::too_large(Repr::DownloadTooLarge, false)]
+    #[case::too_many_redirects(Repr::TooManyRedirects, false)]
+    fn unreachable_media_is_neither_an_answer_nor_a_refusal(
+        #[case] repr: Repr,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(Error::from(repr).is_unreachable_media(), expected);
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn a_failed_download_is_unreachable_media_and_a_refused_provider_is_not() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let refused = || async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client")
+                .get(format!("http://{address}/"))
+                .send()
+                .await
+                .expect_err("nothing listens")
+        };
+        assert!(Error::from(Repr::download(refused().await)).is_unreachable_media());
+        assert!(!Error::from(refused().await).is_unreachable_media());
     }
 
     fn root_cause<'a>(
@@ -778,7 +856,7 @@ mod tests {
         let error = response.expect_err("server does not respond");
         assert!(error.is_timeout());
         let error = crate::Error::from(error);
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert!(error.is_timeout());
         assert!(!error.is_connect());
         assert_eq!(error.status(), Some(408));
@@ -857,7 +935,7 @@ mod tests {
                 reset: false,
             })
         );
-        assert!(error.dispatched());
+        assert!(error.may_have_reached_provider());
         assert_eq!(error.to_string(), "upstream network error");
     }
 }

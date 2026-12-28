@@ -21,7 +21,7 @@ The API uses these endpoints:
 See: https://learn.microsoft.com/en-us/azure/ai-foundry/agents/quickstart
 """
 
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Coroutine, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Final
 
 import httpx
@@ -32,7 +32,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
-from litellm.types.utils import ModelResponse
+from litellm.types.utils import ModelResponse, ModelResponseStream
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -77,15 +77,6 @@ class AzureAIAgentsConfig(BaseConfig):
 
     def __init__(self, **kwargs: object):
         super().__init__(**kwargs)
-
-    @staticmethod
-    def is_azure_ai_agents_route(model: str) -> bool:
-        """
-        Check if the model is an Azure AI Agents route.
-
-        Model format: azure_ai/agents/<agent_id>
-        """
-        return "agents/" in model
 
     @staticmethod
     def get_agent_id_from_model(model: str) -> str:
@@ -319,7 +310,7 @@ class AzureAIAgentsConfig(BaseConfig):
     @staticmethod
     def completion(
         model: str,
-        messages: list[dict[str, object]],
+        messages: Sequence[Mapping[str, object]],
         api_base: str,
         api_key: str | None,
         model_response: ModelResponse,
@@ -329,8 +320,8 @@ class AzureAIAgentsConfig(BaseConfig):
         timeout: float | str | httpx.Timeout | None,
         acompletion: bool,
         stream: bool | None = False,
-        headers: dict | None = None,
-    ) -> Any:
+        headers: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
+    ) -> ModelResponse | Coroutine[object, object, ModelResponse] | AsyncIterator[ModelResponseStream]:
         """
         Dispatch method for Azure Foundry Agents completion.
 
@@ -346,18 +337,17 @@ class AzureAIAgentsConfig(BaseConfig):
         """
         from litellm.llms.azure.common_utils import get_azure_ad_token
         from litellm.llms.azure_ai.agents.handler import azure_ai_agents_handler
+        from litellm.llms.azure_ai.common_utils import agent_own_azure_ad_token
         from litellm.types.router import GenericLiteLLMParams
 
-        # If no api_key is provided, try to get Azure AD token
-        if api_key is None:
-            # Try to get Azure AD token using the existing Azure auth mechanisms
-            # This uses the scope for Azure AI (ai.azure.com) instead of cognitive services
-            # Create a GenericLiteLLMParams with the scope override for Azure Foundry Agents
-            azure_auth_params: Final = dict(litellm_params) if litellm_params else {}
-            azure_auth_params["azure_scope"] = "https://ai.azure.com/.default"
-            api_key = get_azure_ad_token(GenericLiteLLMParams(**azure_auth_params))
+        def entra_token() -> str | None:
+            # The Foundry Agents scope (ai.azure.com), not the cognitive services one
+            params: Final = {**(litellm_params or {}), "azure_scope": "https://ai.azure.com/.default"}
+            return agent_own_azure_ad_token(params) or get_azure_ad_token(GenericLiteLLMParams(**params))
 
-        if api_key is None:
+        # A blank api_key is no key
+        bearer: Final = api_key or entra_token()
+        if bearer is None:
             raise ValueError(
                 "api_key (Azure AD token) is required for Azure Foundry Agents. "
                 "Either pass api_key directly, or set AZURE_TENANT_ID, AZURE_CLIENT_ID, "
@@ -371,7 +361,7 @@ class AzureAIAgentsConfig(BaseConfig):
                     model=model,
                     messages=messages,
                     api_base=api_base,
-                    api_key=api_key,
+                    api_key=bearer,
                     logging_obj=logging_obj,
                     optional_params=optional_params,
                     litellm_params=litellm_params,
@@ -383,7 +373,7 @@ class AzureAIAgentsConfig(BaseConfig):
                     model=model,
                     messages=messages,
                     api_base=api_base,
-                    api_key=api_key,
+                    api_key=bearer,
                     model_response=model_response,
                     logging_obj=logging_obj,
                     optional_params=optional_params,
@@ -397,7 +387,7 @@ class AzureAIAgentsConfig(BaseConfig):
                 model=model,
                 messages=messages,
                 api_base=api_base,
-                api_key=api_key,
+                api_key=bearer,
                 model_response=model_response,
                 logging_obj=logging_obj,
                 optional_params=optional_params,

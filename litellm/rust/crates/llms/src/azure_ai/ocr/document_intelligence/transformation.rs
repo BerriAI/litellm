@@ -8,7 +8,7 @@ use litellm_auth::{InputSource, Sourced};
 use litellm_auth_azure::{AzureAuthInputs, SECRET_NAMES as AZURE_AUTH_SECRET_NAMES};
 use litellm_core_utils::{call_arguments::CallArguments, url_utils::ApiUrl};
 use litellm_llms_types::serde_compat::FiniteF64;
-use litellm_python_compat::pydantic::LaxI64;
+use litellm_python_compat::pydantic::ValidatedI64;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -24,7 +24,7 @@ use crate::base_llm::ocr::{
         BaseOcrConfig, DROP_PARAMS_PARAM, DecodedOcrResponse, OCR_INLINE_MAX_BYTES,
         OCR_POLL_RETRY_SECS, OcrConnection, OcrCredentialInputs, OcrResponseContext,
         PreparedOcrRequest, ResolvedOcrCredentials, decode_and_normalize_response, decode_response,
-        drops_unsupported_params, response_format,
+        drop_if_invalid, drops_unsupported_params, response_format,
     },
 };
 use litellm_llms_types::formats::ocr::{
@@ -50,6 +50,9 @@ const MARKDOWN_MODEL_ID: &str = "prebuilt-layout";
 const UNRETURNABLE_OUTPUT_REASON: &str =
     "LiteLLM does not return the analyze result id that Azure serves figures and PDFs from";
 const UNSLICEABLE_INDEX_TYPE_REASON: &str = "LiteLLM splits prebuilt-layout markdown into pages only with unicodeCodePoint or utf16CodeUnit offsets";
+const STRING_INDEX_TYPE_REASON: &str = "expected textElements, unicodeCodePoint or utf16CodeUnit";
+const LOCALE_REASON: &str = "expected one locale such as en-US";
+const QUERY_FIELDS_REASON: &str = "expected a list of non-empty field names";
 
 #[derive(
     Clone,
@@ -174,7 +177,7 @@ struct AzureDocumentIntelligenceAnalyzeResult {
 #[derive(Clone, Debug, Deserialize)]
 struct AzureDocumentIntelligencePage {
     #[serde(rename = "pageNumber")]
-    #[serde_as(deserialize_as = "Option<LaxI64>")]
+    #[serde_as(deserialize_as = "Option<ValidatedI64>")]
     pub page_number: Option<i64>,
     #[serde_as(deserialize_as = "Option<FiniteF64>")]
     pub width: Option<f64>,
@@ -279,17 +282,27 @@ impl BaseOcrConfig for AzureDocumentIntelligenceOcrConfig {
             pages: resolve_query_option(
                 non_default_params,
                 PAGES_PARAM,
-                |pages| normalize_pages_param(pages, PageNumbering::Azure),
-                normalize_pages_param(
-                    non_default_params.get(PAGES_PARAM),
-                    PageNumbering::ZeroBasedIndex,
+                |pages, path| normalize_pages_param(pages, PageNumbering::Azure, path),
+                drop_if_invalid(
+                    non_default_params,
+                    normalize_pages_param(
+                        non_default_params.get(PAGES_PARAM),
+                        PageNumbering::ZeroBasedIndex,
+                        PAGES_PARAM,
+                    ),
                 )?,
             )?,
             features: resolve_query_option(
                 non_default_params,
                 FEATURES_PARAM,
                 normalize_features_param,
-                normalize_features_param(non_default_params.get(FEATURES_PARAM))?,
+                drop_if_invalid(
+                    non_default_params,
+                    normalize_features_param(
+                        non_default_params.get(FEATURES_PARAM),
+                        FEATURES_PARAM,
+                    ),
+                )?,
             )?,
             output_content_format,
             string_index_type: query_option(
@@ -404,13 +417,11 @@ enum PageNumbering {
 }
 
 impl PageNumbering {
-    fn azure_page_number(self, page: i64) -> Result<i64, Error> {
+    fn azure_page_number(self, page: i64) -> Result<i64, PagesFault> {
         match self {
-            _ if page < 0 => Err(Error::Pages(PagesFault::Negative)),
-            Self::ZeroBasedIndex => page
-                .checked_add(1)
-                .ok_or(Error::Pages(PagesFault::OutOfRange)),
-            Self::Azure if page == 0 => Err(Error::Pages(PagesFault::BelowFirstPage)),
+            _ if page < 0 => Err(PagesFault::Negative),
+            Self::ZeroBasedIndex => page.checked_add(1).ok_or(PagesFault::OutOfRange),
+            Self::Azure if page == 0 => Err(PagesFault::BelowFirstPage),
             Self::Azure => Ok(page),
         }
     }
@@ -419,7 +430,18 @@ impl PageNumbering {
 fn normalize_pages_param(
     pages: Option<&Value>,
     numbering: PageNumbering,
+    path: &str,
 ) -> Result<Option<String>, Error> {
+    page_ranges(pages, numbering).map_err(|fault| Error::Pages {
+        param: path.to_owned(),
+        fault,
+    })
+}
+
+fn page_ranges(
+    pages: Option<&Value>,
+    numbering: PageNumbering,
+) -> Result<Option<String>, PagesFault> {
     let normalized = match pages {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(pages)) if pages.is_empty() => return Ok(None),
@@ -427,7 +449,7 @@ fn normalize_pages_param(
             .iter()
             .map(|page| {
                 page.as_i64()
-                    .ok_or(Error::Pages(PagesFault::OutOfRange))
+                    .ok_or(PagesFault::OutOfRange)
                     .and_then(|page| numbering.azure_page_number(page))
             })
             .collect::<Result<BTreeSet<_>, _>>()?
@@ -437,12 +459,7 @@ fn normalize_pages_param(
             .join(","),
         Some(Value::Array(tokens)) => tokens
             .iter()
-            .map(|token| {
-                token
-                    .as_str()
-                    .map(str::trim)
-                    .ok_or(Error::Pages(PagesFault::Mixed))
-            })
+            .map(|token| token.as_str().map(str::trim).ok_or(PagesFault::Mixed))
             .collect::<Result<Vec<_>, _>>()?
             .join(","),
         Some(Value::String(range)) => range
@@ -451,17 +468,17 @@ fn normalize_pages_param(
             .collect::<Vec<_>>()
             .join(","),
         Some(_) => {
-            return Err(Error::Pages(PagesFault::Shape));
+            return Err(PagesFault::Shape);
         }
     };
     if !normalized.split(',').all(valid_page_token) {
-        return Err(Error::Pages(PagesFault::Range));
+        return Err(PagesFault::Range);
     }
     if normalized
         .split([',', '-'])
         .any(|page| page.chars().all(|digit| digit == '0'))
     {
-        return Err(Error::Pages(PagesFault::BelowFirstPage));
+        return Err(PagesFault::BelowFirstPage);
     }
     Ok(Some(normalized))
 }
@@ -482,15 +499,18 @@ fn valid_page_token(token: &str) -> bool {
     }
 }
 
-fn normalize_features_param(features: Option<&Value>) -> Result<Option<String>, Error> {
+fn normalize_features_param(features: Option<&Value>, path: &str) -> Result<Option<String>, Error> {
+    let invalid = || Error::Features {
+        param: path.to_owned(),
+    };
     let tokens = match features {
         None | Some(Value::Null) => return Ok(None),
         Some(Value::Array(names)) => names
             .iter()
-            .map(|name| name.as_str().ok_or(Error::Features))
+            .map(|name| name.as_str().ok_or_else(invalid))
             .collect::<Result<Vec<_>, _>>()?,
         Some(Value::String(names)) => names.split(',').collect(),
-        Some(_) => return Err(Error::Features),
+        Some(_) => return Err(invalid()),
     };
     if tokens.is_empty() {
         return Ok(None);
@@ -502,7 +522,7 @@ fn normalize_features_param(features: Option<&Value>) -> Result<Option<String>, 
         };
         first.is_ascii_alphabetic() && rest.iter().all(u8::is_ascii_alphanumeric)
     }) {
-        return Err(Error::Features);
+        return Err(invalid());
     }
     Ok(Some(normalized.join(",")))
 }
@@ -510,14 +530,14 @@ fn normalize_features_param(features: Option<&Value>) -> Result<Option<String>, 
 fn resolve_query_option<T>(
     arguments: &CallArguments,
     name: &str,
-    parse_extra_body_value: impl FnOnce(Option<&Value>) -> Result<Option<T>, Error>,
+    parse_extra_body_value: impl FnOnce(Option<&Value>, &str) -> Result<Option<T>, Error>,
     top_level_value: Option<T>,
 ) -> Result<Option<T>, Error> {
     let requested = arguments
         .get(EXTRA_BODY_PARAM)
         .and_then(|extra_body| extra_body.get(name))
         .filter(|value| !is_unset(value));
-    match parse_extra_body_value(requested) {
+    match parse_extra_body_value(requested, &format!("{EXTRA_BODY_PARAM}.{name}")) {
         Ok(None) => Ok(top_level_value),
         Err(_) if drops_unsupported_params(arguments) => Ok(top_level_value),
         resolved => resolved,
@@ -529,22 +549,17 @@ fn query_option<T>(
     name: &str,
     parse: impl Fn(Option<&Value>, &str) -> Result<Option<T>, Error>,
 ) -> Result<Option<T>, Error> {
-    let top_level_value = match parse(arguments.get(name).filter(|value| !is_unset(value)), name) {
-        Err(_) if drops_unsupported_params(arguments) => Ok(None),
-        parsed => parsed,
-    }?;
-    resolve_query_option(
+    let top_level_value = drop_if_invalid(
         arguments,
-        name,
-        |value| parse(value, &format!("{EXTRA_BODY_PARAM}.{name}")),
-        top_level_value,
-    )
+        parse(arguments.get(name).filter(|value| !is_unset(value)), name),
+    )?;
+    resolve_query_option(arguments, name, parse, top_level_value)
 }
 
-fn invalid_field(path: &str) -> Error {
-    Error::RequestField {
-        path: path.to_owned(),
-        cause: None,
+fn invalid_field(path: &str, reason: &'static str) -> Error {
+    Error::UnsupportedParam {
+        param: path.to_owned(),
+        reason,
     }
 }
 
@@ -581,7 +596,7 @@ fn parse_string_index_type(
             value
                 .as_str()
                 .and_then(|name| name.trim().parse::<StringIndexType>().ok())
-                .ok_or_else(|| invalid_field(path))
+                .ok_or_else(|| invalid_field(path, STRING_INDEX_TYPE_REASON))
         })
         .transpose()?;
     match parsed {
@@ -608,13 +623,13 @@ fn normalize_locale(value: Option<&Value>, path: &str) -> Result<Option<String>,
                             .all(|character| character.is_ascii_alphanumeric() || character == '-')
                 })
                 .map(str::to_owned)
-                .ok_or_else(|| invalid_field(path))
+                .ok_or_else(|| invalid_field(path, LOCALE_REASON))
         })
         .transpose()
 }
 
 fn normalize_query_list(value: Option<&Value>, path: &str) -> Result<Option<String>, Error> {
-    let invalid = || invalid_field(path);
+    let invalid = || invalid_field(path, QUERY_FIELDS_REASON);
     let tokens = match value {
         None => return Ok(None),
         Some(Value::Array(items)) => items
@@ -636,8 +651,11 @@ fn normalize_query_list(value: Option<&Value>, path: &str) -> Result<Option<Stri
 
 fn parse_optional_output_content_format(
     format: Option<&Value>,
+    path: &str,
 ) -> Result<Option<OutputContentFormat>, Error> {
-    format.map(parse_output_content_format).transpose()
+    format
+        .map(|format| parse_output_content_format(format, path))
+        .transpose()
 }
 
 fn requested_output_content_format(
@@ -645,10 +663,13 @@ fn requested_output_content_format(
 ) -> Result<Option<OutputContentFormat>, Error> {
     let requested = [OUTPUT_CONTENT_FORMAT_PARAM, OUTPUT_CONTENT_FORMAT_ALIAS]
         .into_iter()
-        .filter_map(|name| params.get(name))
-        .find(|format| !is_unset(format));
-    match parse_optional_output_content_format(requested) {
-        Err(Error::OutputContentFormat) if drops_unsupported_params(params) => Ok(None),
+        .filter_map(|name| params.get(name).map(|format| (format, name)))
+        .find(|(format, _)| !is_unset(format));
+    match requested
+        .map(|(format, name)| parse_output_content_format(format, name))
+        .transpose()
+    {
+        Err(Error::OutputContentFormat { .. }) if drops_unsupported_params(params) => Ok(None),
         parsed => parsed,
     }
 }
@@ -662,13 +683,16 @@ fn is_unset(value: &Value) -> bool {
     }
 }
 
-fn parse_output_content_format(format: &Value) -> Result<OutputContentFormat, Error> {
+fn parse_output_content_format(format: &Value, path: &str) -> Result<OutputContentFormat, Error> {
+    let invalid = || Error::OutputContentFormat {
+        param: path.to_owned(),
+    };
     format
         .as_str()
-        .ok_or(Error::OutputContentFormat)?
+        .ok_or_else(invalid)?
         .trim()
         .parse()
-        .map_err(|_| Error::OutputContentFormat)
+        .map_err(|_| invalid())
 }
 
 fn build_request(document: OcrDocument) -> Result<DocumentIntelligenceRequest, Error> {
@@ -723,7 +747,8 @@ fn transform_completed_response(
                     .iter()
                     .flat_map(|page| page.spans.iter().flatten()),
             )
-        });
+        })
+        .filter(|content| span_text_bytes(content, &result.pages) <= content.text.len());
     let pages = result
         .pages
         .into_iter()
@@ -745,6 +770,14 @@ fn transform_completed_response(
             .unwrap_or_default(),
         ..LiteLLMOcrResponse::new(model, pages)
     })
+}
+
+fn span_text_bytes(content: &IndexedText<'_>, pages: &[AzureDocumentIntelligencePage]) -> usize {
+    pages
+        .iter()
+        .flat_map(|page| page.spans.iter().flatten())
+        .map(|span| content.slice(span).len())
+        .fold(0, usize::saturating_add)
 }
 
 fn transform_azure_page(
@@ -1091,6 +1124,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+    use crate::base_llm::ocr::error::DROP_PARAMS_HINT;
 
     #[rstest]
     #[case::succeeded("succeeded", OperationStatus::Succeeded)]
@@ -1231,8 +1265,32 @@ mod tests {
     #[case(json!([null]))]
     #[case(json!([[1]]))]
     #[case(json!(5))]
+    #[case::bare_hyphen(json!("-"))]
+    #[case::open_range_from_zero(json!("0-"))]
+    #[case::open_range_to_zero(json!("-0"))]
+    #[case::double_range(json!("1-2-3"))]
     fn page_mapping_rejects_invalid_shapes_and_overflow(#[case] input: Value) {
         assert!(map(json!({"pages": input})).is_err());
+    }
+
+    #[rstest]
+    #[case::open_end(json!("27-"))]
+    #[case::open_start(json!("-2"))]
+    #[case::last_page_text(json!("-1"))]
+    #[case::last_page_text_list(json!(["-1"]))]
+    #[case::spaced_range(json!("1 - 3"))]
+    #[case::spaced_open_end(json!(["2", "28 -"]))]
+    fn page_text_outside_the_digit_range_grammar_is_a_400_with_the_drop_params_hint(
+        #[case] input: Value,
+    ) {
+        let error = map(json!({"pages": input})).unwrap_err();
+
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", pages_error("pages", PagesFault::Range))
+        );
+        assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
@@ -1355,16 +1413,25 @@ mod tests {
     }
 
     #[rstest]
-    #[case::unknown(json!({"outputContentFormat": "html"}))]
-    #[case::number(json!({"outputContentFormat": 1}))]
-    #[case::boolean(json!({"outputContentFormat": true}))]
-    #[case::list(json!({"outputContentFormat": ["markdown"]}))]
-    #[case::snake_case_unknown(json!({"output_content_format": "html"}))]
-    #[case::drop_params_off(json!({"outputContentFormat": "html", "drop_params": false}))]
-    fn invalid_output_content_format_is_a_request_error(#[case] options: Value) {
+    #[case::unknown(json!({"outputContentFormat": "html"}), "outputContentFormat")]
+    #[case::number(json!({"outputContentFormat": 1}), "outputContentFormat")]
+    #[case::boolean(json!({"outputContentFormat": true}), "outputContentFormat")]
+    #[case::list(json!({"outputContentFormat": ["markdown"]}), "outputContentFormat")]
+    #[case::snake_case_unknown(json!({"output_content_format": "html"}), "output_content_format")]
+    #[case::drop_params_off(
+        json!({"outputContentFormat": "html", "drop_params": false}),
+        "outputContentFormat"
+    )]
+    fn invalid_output_content_format_is_a_request_error(
+        #[case] options: Value,
+        #[case] param: &str,
+    ) {
         let error = map(options).unwrap_err();
 
-        assert!(matches!(error, Error::OutputContentFormat), "{error:?}");
+        assert_eq!(
+            format!("{error:?}"),
+            format!("{:?}", output_content_format_error(param))
+        );
         assert_eq!(error.http_status_code(), Some(400));
     }
 
@@ -1407,22 +1474,40 @@ mod tests {
     }
 
     #[rstest]
-    #[case::zero_page(json!({"pages": [0]}), Error::Pages(PagesFault::BelowFirstPage))]
-    #[case::zero_page_string(json!({"pages": "0"}), Error::Pages(PagesFault::BelowFirstPage))]
-    #[case::range_from_zero(json!({"pages": "00-2"}), Error::Pages(PagesFault::BelowFirstPage))]
-    #[case::zero_in_string_list(json!({"pages": ["2", "1-0"]}), Error::Pages(PagesFault::BelowFirstPage))]
-    #[case::negative_page(json!({"pages": [-1]}), Error::Pages(PagesFault::Negative))]
-    #[case::bad_range(json!({"pages": "abc"}), Error::Pages(PagesFault::Range))]
-    #[case::bad_features(json!({"features": 5}), Error::Features)]
-    #[case::bad_format(json!({"outputContentFormat": "html"}), Error::OutputContentFormat)]
-    #[case::bad_locale(json!({"locale": 5}), extra_body_field_error("locale"))]
-    #[case::bad_query_fields(json!({"queryFields": ["Total", 7]}), extra_body_field_error("queryFields"))]
-    #[case::blank_query_field(json!({"queryFields": "Total,,Vendor"}), extra_body_field_error("queryFields"))]
-    #[case::locale_list(json!({"locale": ["en-US", "fr-FR"]}), extra_body_field_error("locale"))]
-    #[case::locale_comma(json!({"locale": "en-US,fr-FR"}), extra_body_field_error("locale"))]
+    #[case::zero_page(json!({"pages": [0]}), extra_body_pages_error(PagesFault::BelowFirstPage))]
+    #[case::zero_page_string(json!({"pages": "0"}), extra_body_pages_error(PagesFault::BelowFirstPage))]
+    #[case::range_from_zero(json!({"pages": "00-2"}), extra_body_pages_error(PagesFault::BelowFirstPage))]
+    #[case::zero_in_string_list(
+        json!({"pages": ["2", "1-0"]}),
+        extra_body_pages_error(PagesFault::BelowFirstPage)
+    )]
+    #[case::negative_page(json!({"pages": [-1]}), extra_body_pages_error(PagesFault::Negative))]
+    #[case::bad_range(json!({"pages": "abc"}), extra_body_pages_error(PagesFault::Range))]
+    #[case::bad_features(json!({"features": 5}), features_error("extra_body.features"))]
+    #[case::bad_format(
+        json!({"outputContentFormat": "html"}),
+        output_content_format_error("extra_body.outputContentFormat")
+    )]
+    #[case::bad_locale(json!({"locale": 5}), extra_body_field_error("locale", LOCALE_REASON))]
+    #[case::bad_query_fields(
+        json!({"queryFields": ["Total", 7]}),
+        extra_body_field_error("queryFields", QUERY_FIELDS_REASON)
+    )]
+    #[case::blank_query_field(
+        json!({"queryFields": "Total,,Vendor"}),
+        extra_body_field_error("queryFields", QUERY_FIELDS_REASON)
+    )]
+    #[case::locale_list(
+        json!({"locale": ["en-US", "fr-FR"]}),
+        extra_body_field_error("locale", LOCALE_REASON)
+    )]
+    #[case::locale_comma(
+        json!({"locale": "en-US,fr-FR"}),
+        extra_body_field_error("locale", LOCALE_REASON)
+    )]
     #[case::bad_string_index_type(
         json!({"stringIndexType": "bytes"}),
-        extra_body_field_error("stringIndexType")
+        extra_body_field_error("stringIndexType", STRING_INDEX_TYPE_REASON)
     )]
     #[case::output(json!({"output": "figures"}), unsupported_output_error("extra_body.output"))]
     fn invalid_extra_body_query_option_is_a_request_error(
@@ -1433,6 +1518,7 @@ mod tests {
 
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
     }
 
     #[rstest]
@@ -1453,6 +1539,13 @@ mod tests {
     }
 
     #[rstest]
+    #[case::negative_page(json!({"drop_params": true, "pages": [-1]}))]
+    #[case::bad_range(json!({"drop_params": true, "pages": "abc"}))]
+    #[case::open_range(json!({"drop_params": true, "pages": "27-"}))]
+    #[case::last_page_text(json!({"drop_params": true, "pages": ["-1"]}))]
+    #[case::zero_page(json!({"drop_params": true, "pages": "0"}))]
+    #[case::bad_features(json!({"drop_params": true, "features": [1]}))]
+    #[case::injected_features(json!({"drop_params": true, "features": "languages&pages=9"}))]
     #[case::bad_locale(json!({"drop_params": true, "locale": 5}))]
     #[case::locale_list(json!({"drop_params": true, "locale": ["en-US", "fr-FR"]}))]
     #[case::bad_query_fields(json!({"drop_params": true, "queryFields": "Total,,Vendor"}))]
@@ -1523,8 +1616,31 @@ mod tests {
         assert_eq!(serde_json::to_value(mapped).unwrap(), expected);
     }
 
-    fn extra_body_field_error(name: &str) -> Error {
-        invalid_field(&format!("extra_body.{name}"))
+    fn extra_body_field_error(name: &str, reason: &'static str) -> Error {
+        invalid_field(&format!("extra_body.{name}"), reason)
+    }
+
+    fn pages_error(param: &str, fault: PagesFault) -> Error {
+        Error::Pages {
+            param: param.into(),
+            fault,
+        }
+    }
+
+    fn extra_body_pages_error(fault: PagesFault) -> Error {
+        pages_error("extra_body.pages", fault)
+    }
+
+    fn features_error(param: &str) -> Error {
+        Error::Features {
+            param: param.into(),
+        }
+    }
+
+    fn output_content_format_error(param: &str) -> Error {
+        Error::OutputContentFormat {
+            param: param.into(),
+        }
     }
 
     fn unsupported_output_error(param: &str) -> Error {
@@ -1535,26 +1651,33 @@ mod tests {
     }
 
     #[rstest]
-    #[case::bad_pages(json!({"pages": "abc", "extra_body": {"pages": "2"}}), Error::Pages(PagesFault::Range))]
+    #[case::bad_pages(
+        json!({"pages": "abc", "extra_body": {"pages": "2"}}),
+        pages_error("pages", PagesFault::Range)
+    )]
     #[case::bad_features(
         json!({"features": 5, "extra_body": {"features": "languages"}}),
-        Error::Features
+        features_error("features")
     )]
     #[case::bad_format(
         json!({"outputContentFormat": "html", "extra_body": {"outputContentFormat": "markdown"}}),
-        Error::OutputContentFormat
+        output_content_format_error("outputContentFormat")
+    )]
+    #[case::bad_snake_case_format(
+        json!({"output_content_format": "html", "extra_body": {"outputContentFormat": "markdown"}}),
+        output_content_format_error("output_content_format")
     )]
     #[case::bad_locale(
         json!({"locale": ["en-US"], "extra_body": {"locale": "fr-FR"}}),
-        invalid_field("locale")
+        invalid_field("locale", LOCALE_REASON)
     )]
     #[case::bad_query_fields(
         json!({"queryFields": 7, "extra_body": {"queryFields": "Total"}}),
-        invalid_field("queryFields")
+        invalid_field("queryFields", QUERY_FIELDS_REASON)
     )]
     #[case::bad_string_index_type(
         json!({"stringIndexType": "bytes", "extra_body": {"stringIndexType": "textElements"}}),
-        invalid_field("stringIndexType")
+        invalid_field("stringIndexType", STRING_INDEX_TYPE_REASON)
     )]
     fn invalid_top_level_option_is_a_request_error_when_extra_body_sets_it(
         #[case] options: Value,
@@ -1564,6 +1687,38 @@ mod tests {
 
         assert_eq!(format!("{error:?}"), format!("{expected:?}"));
         assert_eq!(error.http_status_code(), Some(400));
+        assert!(error.to_string().ends_with(DROP_PARAMS_HINT), "{error}");
+    }
+
+    #[rstest]
+    #[case::extra_body_pages(
+        json!({"pages": [0], "extra_body": {"pages": "abc"}}),
+        "invalid OCR extra_body.pages: invalid native page range."
+    )]
+    #[case::top_level_pages(
+        json!({"pages": "abc", "extra_body": {"pages": "2"}}),
+        "invalid OCR pages: invalid native page range."
+    )]
+    #[case::extra_body_features(
+        json!({"features": "languages", "extra_body": {"features": 5}}),
+        "invalid OCR extra_body.features."
+    )]
+    #[case::top_level_features(json!({"features": 5}), "invalid OCR features.")]
+    #[case::extra_body_format(
+        json!({"outputContentFormat": "text", "extra_body": {"outputContentFormat": "html"}}),
+        "invalid OCR extra_body.outputContentFormat, expected text or markdown."
+    )]
+    #[case::snake_case_format(
+        json!({"output_content_format": "html"}),
+        "invalid OCR output_content_format, expected text or markdown."
+    )]
+    fn invalid_value_message_names_the_field_it_came_from(
+        #[case] options: Value,
+        #[case] message: &str,
+    ) {
+        let error = map(options).unwrap_err();
+
+        assert_eq!(error.to_string(), format!("{message} {DROP_PARAMS_HINT}"));
     }
 
     #[rstest]

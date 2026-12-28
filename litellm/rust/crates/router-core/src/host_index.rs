@@ -11,6 +11,8 @@
 //!
 //! Values are JSON so whatever a caller wrote reads back as written, junk included.
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -128,7 +130,12 @@ impl HostIndexes {
 
     /// A deployment joined the list at `position` (`_add_deployment` then
     /// `_add_model_to_list_and_index_map`); `add` is `add_deployment`, which also names its group.
-    pub fn added(&mut self, entry: &Map<String, Value>, position: usize, add: bool) {
+    pub fn index_added_deployment(
+        &mut self,
+        entry: &Map<String, Value>,
+        position: usize,
+        add: bool,
+    ) {
         let params = entry.get("litellm_params").and_then(Value::as_object);
         let info = entry.get("model_info").and_then(Value::as_object);
         let model_name = entry.get("model_name").and_then(Value::as_str);
@@ -156,7 +163,7 @@ impl HostIndexes {
         if let (Some(team_id), Some(Value::String(public))) = (team_id, public)
             && public.contains('*')
         {
-            let team = python_str(team_id);
+            let team = id_text(team_id);
             let router = match self.team_patterns.iter_mut().find(|(t, _)| *t == team) {
                 Some((_, router)) => router,
                 None => {
@@ -168,7 +175,7 @@ impl HostIndexes {
         }
         let position = Value::from(position);
         if let Some(id) = id {
-            self.id_map.insert(python_str(id), position.clone());
+            self.id_map.insert(id_text(id), position.clone());
         }
         if let Some(name) = model_name.filter(|name| !name.is_empty()) {
             push_position(
@@ -189,7 +196,7 @@ impl HostIndexes {
             && json_truthy(team_id)
             && json_truthy(public)
         {
-            let (team, public) = (python_str(team_id), python_str(public));
+            let (team, public) = (id_text(team_id), id_text(public));
             if !self.team_public_model_names.contains(&public) {
                 self.team_public_model_names.push(public.clone());
             }
@@ -214,7 +221,11 @@ impl HostIndexes {
     }
 
     /// The deployment `id` left the list from `position` (`_update_deployment_indices_after_removal`).
-    pub fn removed(&mut self, id: &str, position: usize) -> Result<(), RemovalError> {
+    pub fn update_deployment_indices_after_removal(
+        &mut self,
+        id: &str,
+        position: usize,
+    ) -> Result<(), RemovalError> {
         let mut id_map = Map::new();
         for (key, held) in std::mem::take(&mut self.id_map) {
             if key == id {
@@ -278,7 +289,7 @@ impl HostIndexes {
     }
 
     /// What the name index holds for `name`, as written.
-    pub fn named(&self, name: &str) -> Option<&Value> {
+    pub fn name_entry(&self, name: &str) -> Option<&Value> {
         self.model_name.get(name)
     }
 
@@ -497,26 +508,40 @@ pub fn regex_match(regex: &str, request: &str) -> Option<Vec<String>> {
     let runs = literal_runs(regex)?;
     let rest = request.strip_prefix(runs[0].as_str())?;
     let mut groups = Vec::new();
-    greedy(&runs[1..], rest, &mut groups).then_some(groups)
+    let mut rejected = HashSet::new();
+    greedy(&runs[1..], rest, &mut rejected, &mut groups).then_some(groups)
 }
 
 /// Match `runs` (each a literal that follows a group) against `rest`, longest group first.
-fn greedy(runs: &[String], rest: &str, groups: &mut Vec<String>) -> bool {
+fn greedy(
+    runs: &[String],
+    rest: &str,
+    rejected: &mut HashSet<(usize, usize)>,
+    groups: &mut Vec<String>,
+) -> bool {
     let Some((literal, later)) = runs.split_first() else {
         return true;
     };
-    let mut ends: Vec<usize> = rest.char_indices().map(|(at, _)| at).collect();
-    ends.push(rest.len());
+    if !later.is_empty() && rejected.contains(&(runs.len(), rest.len())) {
+        return false;
+    }
+    // Python `re.match` without `re.DOTALL` never lets `(.*)` cross `\n`.
+    let prefix = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let mut ends: Vec<usize> = prefix.char_indices().map(|(at, _)| at).collect();
+    ends.push(prefix.len());
     for &end in ends.iter().rev() {
         let (group, after) = rest.split_at(end);
         let Some(after) = after.strip_prefix(literal.as_str()) else {
             continue;
         };
         groups.push(group.to_owned());
-        if greedy(later, after, groups) {
+        if greedy(later, after, rejected, groups) {
             return true;
         }
         groups.pop();
+    }
+    if !later.is_empty() {
+        rejected.insert((runs.len(), rest.len()));
     }
     false
 }
@@ -530,9 +555,14 @@ pub fn deployment_model_name(groups: &[String], request: &str, model: &str) -> S
     if groups.len() > model.matches('*').count() {
         return request.to_owned();
     }
-    let mut named = model.to_owned();
-    for group in groups {
-        named = named.replacen('*', group, 1);
+    let mut parts = model.split('*');
+    let mut named = String::with_capacity(model.len());
+    if let Some(first) = parts.next() {
+        named.push_str(first);
+    }
+    for (index, part) in parts.enumerate() {
+        named.push_str(groups.get(index).map_or("*", String::as_str));
+        named.push_str(part);
     }
     named
 }
@@ -553,8 +583,9 @@ fn push_position(held: &mut Value, position: &Value) {
     }
 }
 
-/// Python's `str()` for an id or team id.
-pub(crate) fn python_str(value: &Value) -> String {
+/// An id, team id or public name as the registry keys it (`Deployment::from_spec`): text as is,
+/// `True`, `False`, `None`, and anything else in its JSON form.
+pub(crate) fn id_text(value: &Value) -> String {
     match value {
         Value::String(text) => text.clone(),
         Value::Bool(true) => "True".to_owned(),
@@ -620,17 +651,21 @@ mod tests {
     #[test]
     fn removal_shifts_every_index_and_drops_emptied_names() {
         let mut indexes = HostIndexes::default();
-        indexes.added(&entry("gpt", "a", "openai/a"), 0, false);
-        indexes.added(&entry("gpt", "b", "openai/b"), 1, false);
-        indexes.added(&entry("claude", "c", "anthropic/c"), 2, false);
+        indexes.index_added_deployment(&entry("gpt", "a", "openai/a"), 0, false);
+        indexes.index_added_deployment(&entry("gpt", "b", "openai/b"), 1, false);
+        indexes.index_added_deployment(&entry("claude", "c", "anthropic/c"), 2, false);
         indexes.set_model_names(vec!["gpt".into(), "claude".into(), "broken".into()]);
-        indexes.removed("a", 0).unwrap();
+        indexes
+            .update_deployment_indices_after_removal("a", 0)
+            .unwrap();
         assert_eq!(
             indexes.id_map,
             json!({"b": 0, "c": 1}).as_object().unwrap().clone()
         );
         assert_eq!(indexes.model_name["gpt"], json!([0]));
-        indexes.removed("c", 1).unwrap();
+        indexes
+            .update_deployment_indices_after_removal("c", 1)
+            .unwrap();
         assert!(!indexes.model_name.contains_key("claude"));
         assert_eq!(indexes.model_names, vec![json!("gpt"), json!("broken")]);
         assert_eq!(indexes.deployment_names.len(), 3);
@@ -719,5 +754,60 @@ mod tests {
         );
         let routed = router.route("any/gpt-4o", None).unwrap();
         assert_eq!(routed[0]["model_info"], expected);
+    }
+
+    #[rstest]
+    #[case::asterisk_in_single_group(
+        &["a*b".to_owned()],
+        "openai/a*b",
+        "openai/*",
+        "openai/a*b",
+    )]
+    #[case::asterisk_in_first_group_with_multiple_template_wildcards(
+        &["a*b".to_owned(), "c".to_owned()],
+        "p/a*b/s/c",
+        "upstream/*/s/*",
+        "upstream/a*b/s/c",
+    )]
+    #[case::fewer_groups_than_template_wildcards(
+        &["a*b".to_owned()],
+        "p/a*b",
+        "upstream/*/s/*",
+        "upstream/a*b/s/*",
+    )]
+    fn deployment_model_name_substitutes_in_a_single_pass(
+        #[case] groups: &[String],
+        #[case] request: &str,
+        #[case] template: &str,
+        #[case] expected: &str,
+    ) {
+        assert_eq!(deployment_model_name(groups, request, template), expected);
+    }
+
+    #[rstest]
+    #[case::stops_before_lf("openai/*", "openai/gpt-4o\nfoo", Some(vec!["gpt-4o".to_owned()]))]
+    #[case::keeps_cr_before_lf("team-a/*", "team-a/gpt-4o\r\nX-Inject: 1", Some(vec!["gpt-4o\r".to_owned()]))]
+    #[case::suffix_literal_cannot_cross_lf("*-mini", "a\nb-mini", None)]
+    #[case::infix_literal_cannot_cross_lf("a*b-mini", "a1\n2b-mini", None)]
+    #[case::literal_lf_in_pattern_matches("a\nb*", "a\nbc", Some(vec!["c".to_owned()]))]
+    #[case::group_before_literal_lf("a*\nb*", "ax\nbc", Some(vec!["x".to_owned(), "c".to_owned()]))]
+    fn wildcard_capture_stops_at_newline_like_python_re_match(
+        #[case] pattern: &str,
+        #[case] request: &str,
+        #[case] expected: Option<Vec<String>>,
+    ) {
+        assert_eq!(regex_match(&pattern_to_regex(pattern), request), expected);
+    }
+
+    #[rstest]
+    fn regex_match_rejects_backtracking_inputs_via_memoization() {
+        let nonmatching = format!("p/{}x", "/".repeat(80));
+        assert_eq!(
+            regex_match(
+                &pattern_to_regex("p/*/*/*/*/*/*/*/*/*/*/mini"),
+                &nonmatching
+            ),
+            None
+        );
     }
 }

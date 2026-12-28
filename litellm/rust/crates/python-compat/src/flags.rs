@@ -51,7 +51,7 @@ pub fn str_to_bool_or_truthy(value: &Value) -> bool {
 /// Pydantic's lax `bool` after stripping text, `None` where pydantic refuses or the value is `None`.
 pub fn lax_bool(value: &Value) -> Option<bool> {
     match value {
-        Value::Str(text) => pydantic::lax_bool(&text.trim_matches(isspace).into()),
-        other => pydantic::lax_bool(other),
+        Value::Str(text) => pydantic::validate_bool(&text.trim_matches(isspace).into()),
+        other => pydantic::validate_bool(other),
     }
 }

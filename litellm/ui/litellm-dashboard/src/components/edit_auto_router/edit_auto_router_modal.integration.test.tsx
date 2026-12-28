@@ -1,5 +1,5 @@
 vi.mock("@/app/(dashboard)/hooks/models/useModelCostMap", () => ({
-  useModelCostMap: () => ({ data: { "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "evaluation" } } }),
+  useModelCostMap: () => ({ data: { "typesafe/jev-latest": { litellm_provider: "typesafe", mode: "decisions" } } }),
 }));
 
 import {
@@ -15,7 +15,7 @@ import { act, fireEvent, renderWithProviders, screen, waitFor, within, testQuery
 import { toast } from "@/lib/toast";
 import EditAutoRouterModal from "./edit_auto_router_modal";
 import { apiClient } from "../networking";
-import { fetchAvailableModels } from "@/components/llm_calls/fetch_models";
+import { fetchAutoRouterModels, fetchAvailableModels } from "@/components/llm_calls/fetch_models";
 vi.mock(
   "@/app/(dashboard)/hooks/autoRouter/useComplexityScorerDefaults",
   async () => await import("../../../tests/mocks/complexityScorerDefaults"),
@@ -1635,7 +1635,7 @@ describe("EditAutoRouterModal availability checks", () => {
 });
 
 describe("EditAutoRouterModal deployed decision classifier", () => {
-  it.each(["evaluation", undefined])(
+  it.each(["decisions", undefined])(
     "shows and changes the saved deployment without ignored legacy model controls (mode=%s)",
     async (mode) => {
       vi.mocked(fetchAvailableModels).mockResolvedValueOnce([
@@ -1706,5 +1706,39 @@ describe("EditAutoRouterModal Switchyard", () => {
     expect(saved.model_info.id).toBe("switchyard-1");
     expect(saved.litellm_params.switchyard_router_config.models).toEqual({ capable: "strong", efficient: "fast" });
     expect(onCancel).toHaveBeenCalled();
+  });
+});
+
+describe("EditAutoRouterModal tier model options", () => {
+  afterEach(() => {
+    vi.mocked(fetchAutoRouterModels).mockResolvedValue([{ model_group: "gpt-4o-mini" }]);
+    vi.mocked(fetchAvailableModels).mockResolvedValue([{ model_group: "gpt-4o-mini" }]);
+  });
+
+  const simpleTierOptions = async () => {
+    await userEvent.click(await screen.findByRole("combobox", { name: "Select model(s) for simple queries" }));
+  };
+
+  it("offers a team router's own models to an admin editing it, not the proxy-wide list", async () => {
+    vi.mocked(fetchAutoRouterModels).mockResolvedValue([{ model_group: "team-byok" }]);
+    vi.mocked(fetchAvailableModels).mockResolvedValue([{ model_group: "proxy-only" }]);
+    renderModal({ modelData: { ...MODEL_DATA, model_info: { ...MODEL_DATA.model_info, team_id: "team-1" } } });
+
+    await simpleTierOptions();
+
+    expect(await screen.findByRole("option", { name: "team-byok" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "proxy-only" })).not.toBeInTheDocument();
+    expect(fetchAutoRouterModels).toHaveBeenLastCalledWith("token", "team-1");
+  });
+
+  it("offers the caller's own models for a router that belongs to no team", async () => {
+    vi.mocked(fetchAutoRouterModels).mockResolvedValue([{ model_group: "team-byok" }]);
+    vi.mocked(fetchAvailableModels).mockResolvedValue([{ model_group: "proxy-only" }]);
+    renderModal();
+
+    await simpleTierOptions();
+
+    expect(await screen.findByRole("option", { name: "proxy-only" })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: "team-byok" })).not.toBeInTheDocument();
   });
 });

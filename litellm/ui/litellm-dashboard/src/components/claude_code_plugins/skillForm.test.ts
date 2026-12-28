@@ -145,38 +145,98 @@ describe("skill form payloads", () => {
 
 describe("skill form validation", () => {
   it.each([
-    "https://github.com:8443",
-    "https://www.github.com:8443",
-    "https://www.skills.sh:8443",
-    "https://user@github.com",
-    "http://github.com",
-    "https://gitlab.com",
-    "https://git.example.test",
-  ])("offers only external references for %s", (origin) =>
-    expect(availableSkillUrlModes(`${origin}/example/repo`)).toEqual(["register"]),
+    "https://github.com:8443/example/repo",
+    "https://www.github.com:8443/example/repo",
+    "https://gitlab.com:8443/example/repo",
+    "https://www.skills.sh:8443/example/repo",
+    "https://user@github.com/example/repo",
+    "http://github.com/example/repo",
+    "ssh://git@gitlab.com/example/repo",
+    "https://artifacts.example.test/skill.zip",
+  ])("offers only external references for %s", (url) => expect(availableSkillUrlModes(url)).toEqual(["register"]));
+  it.each(["github.com", "gitlab.com", "skills.sh"])(
+    "normalizes %s through validation and request serialization",
+    (host) => {
+      const url = `https://${host}/example/repo${host === "skills.sh" ? "/review" : ""}`;
+      const expected = { url, ref: "main", path: "skills/review", ...(host !== "skills.sh" ? { skill: "draft" } : {}) };
+      for (const inputUrl of [
+        url,
+        ` ${url.replace(host, host.toUpperCase())} `,
+        url.replace("https://", ""),
+        url.replace(host, `${host}:443`),
+        url.replace(host, `www.${host}`),
+        url.replace(host, `www.${host}:443`),
+      ]) {
+        const draft = {
+          ...skillFormValues(),
+          mode: "import",
+          url: inputUrl,
+          skill: "draft",
+          ref: "main",
+          path: "skills/review",
+        };
+        expect(availableSkillUrlModes(inputUrl)).toContain("import");
+        expect(buildSkillImport(skillFormSchema().parse(draft))).toEqual(expected);
+      }
+    },
   );
-  it.each(["github.com", "skills.sh"])("normalizes %s through validation and request serialization", (host) => {
-    const url = `https://${host}/example/repo${host === "skills.sh" ? "/review" : ""}`;
-    const expected = { url, ref: "main", path: "skills/review", ...(host === "github.com" ? { skill: "draft" } : {}) };
-    for (const inputUrl of [
-      url,
-      ` ${url.replace(host, host.toUpperCase())} `,
-      url.replace("https://", ""),
-      url.replace(host, `${host}:443`),
-      url.replace(host, `www.${host}`),
-      url.replace(host, `www.${host}:443`),
-    ]) {
-      const draft = {
-        ...skillFormValues(),
-        mode: "import",
-        url: inputUrl,
-        skill: "draft",
-        ref: "main",
-        path: "skills/review",
-      };
-      expect(availableSkillUrlModes(inputUrl)).toContain("import");
-      expect(buildSkillImport(skillFormSchema().parse(draft))).toEqual(expected);
-    }
+
+  it("serializes self-hosted GitLab and GitHub Enterprise imports with optional token", () => {
+    const localGitLab = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://gitlab.local:8443/team/sub/skills",
+    };
+    expect(availableSkillUrlModes(localGitLab.url)).toEqual(["register", "import"]);
+    expect(buildSkillImport(skillFormSchema().parse(localGitLab))).toEqual({
+      url: "https://gitlab.local:8443/team/sub/skills",
+    });
+
+    const testToken = "unit-test-" + "ui-token";
+    const ghe = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://ghe.internal/author/repo",
+      gitHost: "github" as const,
+      accessToken: testToken,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(ghe))).toEqual({
+      url: "https://ghe.internal/author/repo",
+      git_host: "github",
+      access_token: testToken,
+    });
+  });
+
+  it("ignores stale custom-host gitHost when switching back to public hosts", () => {
+    const githubWithStaleGitLab = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://github.com/example/repo",
+      gitHost: "gitlab" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(githubWithStaleGitLab))).toEqual({
+      url: "https://github.com/example/repo",
+    });
+
+    const gitlabWithStaleGitHub = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://gitlab.com/team/skills",
+      gitHost: "github" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(gitlabWithStaleGitHub))).toEqual({
+      url: "https://gitlab.com/team/skills",
+    });
+
+    const skillsShWithStaleGitLab = {
+      ...skillFormValues(),
+      mode: "import" as const,
+      url: "https://skills.sh/example/repo/review",
+      gitHost: "gitlab" as const,
+    };
+    expect(buildSkillImport(skillFormSchema().parse(skillsShWithStaleGitLab))).toEqual({
+      url: "https://skills.sh/example/repo/review",
+    });
   });
 
   it.each([
@@ -193,7 +253,8 @@ describe("skill form validation", () => {
     ["https://skills.sh/example/repo", "main"],
     ["https://skills.sh/example/repo/review?ref=other", "main"],
     ["https://skills.sh/example/repo/%ZZ", "main"],
-    ["https://gitlab.com/example/repo", "main"],
+    ["https://gitlab.com:8443/example/repo", "main"],
+    ["https://artifacts.example.test/skill.zip", "main"],
   ])("rejects conflicting or unsupported import selection %s", (url, ref) => {
     const input = { ...values, mode: "import" as const, url, ref };
     expect(skillFormSchema().safeParse(input).error?.issues).toContainEqual(expect.objectContaining({ path: ["url"] }));

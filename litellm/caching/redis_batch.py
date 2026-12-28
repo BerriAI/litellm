@@ -1,5 +1,5 @@
 """The current request's native Redis batches: a pre-call batch for the reads it needs before answering and a
-post-call batch for the writes nobody waits on, both owned by the native ``NativeRequestRedis``."""
+post-call batch for the writes nobody waits on, both owned by the native ``RequestRedis``."""
 
 from __future__ import annotations
 
@@ -9,15 +9,17 @@ from enum import Enum, auto
 from types import TracebackType
 from typing import TYPE_CHECKING, Final, Generic, Literal, Protocol, TypeAlias, TypeVar
 
+from litellm.integrations.otel.runtime import background_job_span
+
 if TYPE_CHECKING:
-    from litellm.rust_bridge._native import NativeRequestRedis, NativeSend
+    from litellm.rust_bridge._rust import RequestRedis, RustSend
 
 _T = TypeVar("_T")
 _T_co = TypeVar("_T_co", covariant=True)
 POST_CALL_FLUSH_DEADLINE_SECONDS: Final = 1.0
 
 
-class NativePending(Protocol[_T_co]):
+class RustPending(Protocol[_T_co]):
     def resolve(self) -> Awaitable[_T_co]: ...
 
 
@@ -27,7 +29,7 @@ class NativeBatchResult(Generic[_T]):
 
     __slots__ = ("_pending", "_request")
 
-    def __init__(self, request: RequestRedisBatches, pending: NativePending[_T]) -> None:
+    def __init__(self, request: RequestRedisBatches, pending: RustPending[_T]) -> None:
         self._request: Final = request
         self._pending: Final = pending
 
@@ -39,13 +41,13 @@ class NativeBatchResult(Generic[_T]):
         return await self._pending.resolve()
 
 
-NativeRequestFactory: TypeAlias = Callable[[float], "NativeRequestRedis"]
+NativeRequestFactory: TypeAlias = Callable[[float], "RequestRedis"]
 
 
-def _native_request(post_call_deadline: float) -> NativeRequestRedis:
-    from litellm.rust_bridge._native import NativeRequestRedis
+def _native_request(post_call_deadline: float) -> RequestRedis:
+    from litellm.rust_bridge._rust import RequestRedis
 
-    return NativeRequestRedis(post_call_deadline)
+    return RequestRedis(post_call_deadline)
 
 
 class Batch(Enum):
@@ -59,17 +61,17 @@ class Batch(Enum):
 
 
 RequestPhase: TypeAlias = Literal[Batch.PRE_CALL, Batch.POST_CALL]
-NativeSendFactory: TypeAlias = Callable[[RequestPhase, "NativeRequestRedis"], "NativeSend"]
+NativeSendFactory: TypeAlias = Callable[[RequestPhase, "RequestRedis"], "RustSend"]
 
 
-def _native_send(phase: RequestPhase, request: NativeRequestRedis) -> NativeSend:
-    from litellm.rust_bridge._native import NativeSend
+def _native_send(phase: RequestPhase, request: RequestRedis) -> RustSend:
+    from litellm.rust_bridge._rust import RustSend
 
     match phase:
         case Batch.PRE_CALL:
-            return NativeSend.PreCall(request)
+            return RustSend.PreCall(request)
         case Batch.POST_CALL:
-            return NativeSend.PostCall(request)
+            return RustSend.PostCall(request)
 
 
 class RequestRedisBatches:
@@ -95,26 +97,26 @@ class RequestRedisBatches:
         self.post_call_deadline: Final = post_call_deadline
         self._native_factory: Final = native_factory
         self._native_send_factory: Final = native_send_factory
-        self._native: NativeRequestRedis | None = None
+        self._native: RequestRedis | None = None
         self._native_flush_hooks: Final[list[Callable[[], None]]] = []  # mutable-ok: append-only registry
         # Reads declared early for a consumer that runs later in the request, keyed by consumer name.
         self.prefetched: Final[dict[str, object]] = {}  # mutable-ok: armed pre-admission, taken at use
 
-    def native(self) -> NativeRequestRedis:
+    def native(self) -> RequestRedis:
         """The request's native batches, built on first use so requests that touch no native store pay nothing."""
         if self._native is None:
             self._native = self._native_factory(self.post_call_deadline)
         return self._native
 
-    def existing_native(self) -> NativeRequestRedis | None:
+    def existing_native(self) -> RequestRedis | None:
         """The request's native batches when a store op already built them, for an op that only reads their state,
         such as which keys a pre-call read found absent."""
         return self._native
 
-    def native_send(self, phase: RequestPhase) -> NativeSend:
+    def native_send(self, phase: RequestPhase) -> RustSend:
         return self._native_send_factory(phase, self.native())
 
-    def native_result(self, pending: NativePending[_T]) -> NativeBatchResult[_T]:
+    def native_result(self, pending: RustPending[_T]) -> NativeBatchResult[_T]:
         return NativeBatchResult(self, pending)
 
     def add_pre_call_flush_hook(self, hook: Callable[[], None]) -> None:
@@ -160,9 +162,10 @@ async def flush_post_call_redis_batches() -> None:
 
 async def drain_post_call_redis_batches() -> None:
     """Sends every request's post-call batch still waiting on its callbacks or deadline; for the shutdown path."""
-    from litellm.rust_bridge._native import drain_post_call_redis_batches as drain_native
+    from litellm.rust_bridge._rust import drain_post_call_redis_batches as drain_native
 
-    await drain_native()
+    with background_job_span("drain_post_call_redis_batches"):
+        await drain_native()
 
 
 class request_redis_batch_scope:

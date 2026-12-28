@@ -90,7 +90,7 @@ struct Relay {
 /// relays it: one that ends without a `message_stop` or provider error event closes with an
 /// `api_error` event. Python adds that event after billing, so it goes out on `tail`, which the
 /// stream hooks never observe.
-pub(crate) fn relayed(frames: Frames, tail: UnobservedTail) -> Frames {
+pub(crate) fn relay_frames(frames: Frames, tail: UnobservedTail) -> Frames {
     let relay = Relay {
         frames: Some(frames),
         terminal: false,
@@ -134,7 +134,7 @@ mod tests {
         items: Vec<Result<&'static str, Error>>,
     ) -> (Vec<Result<Bytes, Error>>, UnobservedTail) {
         let tail = UnobservedTail::default();
-        let relayed = relayed(frames(items), tail.clone()).collect().await;
+        let relayed = relay_frames(frames(items), tail.clone()).collect().await;
         (relayed, tail)
     }
 
@@ -150,7 +150,7 @@ mod tests {
             relayed,
             sent.into_iter().map(Bytes::from).collect::<Vec<_>>()
         );
-        assert!(!tail.begun());
+        assert!(!tail.has_begun());
     }
 
     #[rstest]
@@ -173,7 +173,7 @@ mod tests {
             relayed,
             sent.into_iter().map(Bytes::from).collect::<Vec<_>>()
         );
-        assert!(tail.begun());
+        assert!(tail.has_begun());
     }
 
     #[tokio::test]
@@ -183,7 +183,7 @@ mod tests {
         assert_eq!(relayed.len(), 2);
         assert_eq!(relayed[0].as_ref().unwrap(), START.as_bytes());
         assert!(relayed[1].is_err());
-        assert!(!tail.begun());
+        assert!(!tail.has_begun());
     }
 
     #[rstest]

@@ -6,23 +6,38 @@ use litellm_db::Error;
 
 use crate::RawJson;
 
-/// One `LiteLLM_ObjectPermissionTable` row.
+/// One `LiteLLM_ObjectPermissionTable` row. An array column that is NULL reads as an empty list, as
+/// Prisma read it, whether the row comes from a query of its own or nested as JSON in another row.
+#[serde_with::serde_as]
 #[macro_rules_attribute::apply(crate::db_row)]
-#[derive(serde::Serialize)]
+#[derive(serde::Deserialize, serde::Serialize)]
 pub struct ObjectPermission {
     pub object_permission_id: String,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub mcp_servers: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub mcp_access_groups: Vec<String>,
     pub mcp_tool_permissions: Option<RawJson>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub vector_stores: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub agents: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub agent_access_groups: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub models: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub blocked_tools: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub mcp_toolsets: Vec<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub search_tools: Vec<String>,
     pub mcp_tool_search_enabled: Option<bool>,
+    pub mcp_tool_search_ranking: Option<String>,
+    pub mcp_tool_search_embedding_model: Option<String>,
+    #[serde_as(as = "serde_with::DefaultOnNull")]
     pub skills: Vec<String>,
+    pub mcp_auth_profiles: Option<RawJson>,
 }
 
 pub(super) async fn find_object_permission(
@@ -45,8 +60,29 @@ mod tests {
     use rstest::rstest;
     use sqlx::PgPool;
 
-    use super::find_object_permission;
+    use super::{ObjectPermission, find_object_permission};
     use crate::test_support::database_pool;
+
+    #[rstest]
+    fn a_null_array_nested_as_json_reads_as_an_empty_list() {
+        let permission: ObjectPermission = serde_json::from_str(
+            r#"{"object_permission_id": "p", "mcp_servers": null, "mcp_access_groups": null,
+                "mcp_tool_permissions": null, "vector_stores": null, "agents": null,
+                "agent_access_groups": null, "models": ["m"], "blocked_tools": null,
+                "mcp_toolsets": null, "search_tools": null, "mcp_tool_search_enabled": null,
+                "skills": null, "apps": []}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            (
+                permission.models,
+                permission.mcp_toolsets,
+                permission.skills
+            ),
+            (vec!["m".to_owned()], Vec::new(), Vec::new())
+        );
+    }
 
     #[rstest]
     #[tokio::test]
@@ -65,9 +101,10 @@ mod tests {
             INSERT INTO "LiteLLM_ObjectPermissionTable"
                 (object_permission_id, mcp_servers, mcp_access_groups, mcp_tool_permissions, vector_stores,
                  agents, agent_access_groups, models, blocked_tools, mcp_toolsets, search_tools,
-                 mcp_tool_search_enabled, skills)
+                 mcp_tool_search_enabled, mcp_tool_search_ranking, mcp_tool_search_embedding_model, skills,
+                 mcp_auth_profiles)
             VALUES ('perm-full', '{s1,s2}', '{g1}', '{"s1": ["t1"]}', '{v1}', '{a1}', '{ag1}', '{m1}', '{bt}',
-                    '{ts}', '{st}', true, '{sk}')
+                    '{ts}', '{st}', true, 'embedding', 'emb', '{sk}', '{"s1":"Build"}')
             "#,
         )
         .execute(&mut *tx)
@@ -92,17 +129,23 @@ mod tests {
                 "mcp_toolsets": ["ts"],
                 "search_tools": ["st"],
                 "mcp_tool_search_enabled": true,
+                "mcp_tool_search_ranking": "embedding",
+                "mcp_tool_search_embedding_model": "emb",
                 "skills": ["sk"],
+                "mcp_auth_profiles": {"s1": "Build"},
             })
         );
         Ok(())
     }
 
     #[rstest]
+    #[case::null(None)]
+    #[case::empty_map(Some("{}"))]
     #[tokio::test]
     #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
-    async fn null_lists_read_as_empty(
+    async fn null_lists_read_as_empty_and_empty_grants_as_null(
         #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+        #[case] grants: Option<&str>,
     ) -> Result<(), Box<dyn StdError>> {
         let pool = database_pool?;
         let mut tx = pool.begin().await?;
@@ -112,10 +155,11 @@ mod tests {
         )]
         sqlx::query(
             r#"
-            INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, models, skills)
-            VALUES ('perm-null', NULL, NULL, NULL)
+            INSERT INTO "LiteLLM_ObjectPermissionTable" (object_permission_id, mcp_servers, models, skills, mcp_auth_profiles)
+            VALUES ('perm-null', NULL, NULL, NULL, $1::text::jsonb)
             "#,
         )
+        .bind(grants)
         .execute(&mut *tx)
         .await?;
 
@@ -123,6 +167,10 @@ mod tests {
             .await?
             .ok_or("row missing")?;
 
+        assert_eq!(
+            serde_json::to_value(&found)?.get("mcp_auth_profiles"),
+            Some(&serde_json::Value::Null)
+        );
         assert_eq!(
             (found.mcp_servers, found.models, found.skills),
             (vec![], vec![], vec![])

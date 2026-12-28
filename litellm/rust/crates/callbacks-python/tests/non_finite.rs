@@ -65,7 +65,7 @@ checks = (
 #[rstest]
 fn a_non_finite_reservation_cost_reads_and_writes_back_as_a_python_float() {
     let echo = Echo(Manifest {
-        selection: Selection::named("non_finite_echo"),
+        selection: Selection::with_name("non_finite_echo"),
         subscriptions: vec![Subscription {
             reads: FieldSet::of(&[Field::BudgetReservation]),
             writes: FieldSet::of(&[Field::BudgetReservation]),

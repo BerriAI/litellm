@@ -10,6 +10,7 @@ from litellm.proxy.control_plane.common.fanout import Failure, parse_reply, unre
 from litellm.proxy.control_plane.dataplanes.client import DataplaneClient, DataplaneReply, DataplaneUnreachable
 from litellm.proxy.control_plane.dataplanes.credentials import Caller, CredentialChain, ServiceTokenImpersonation
 from litellm.proxy.control_plane.dataplanes.registry import Dataplane
+from litellm.proxy.control_plane.fleet.kind import Inventoried
 from litellm.proxy.control_plane.store.fleet_teams import TeamMapping
 from litellm.types.proxy.control_plane.fleet import FleetTeamBudget
 
@@ -62,29 +63,39 @@ def service_dataplane(dataplane: Dataplane) -> Dataplane | None:
     )
 
 
-async def lookup_alias(client: DataplaneClient, dataplane: Dataplane, alias: str) -> TeamMapping | Failure:
-    matches: Final[set[str]] = set()  # mutable-ok: collect distinct team IDs across pages
+async def list_teams(
+    client: DataplaneClient, dataplane: Dataplane, filters: tuple[tuple[str, str], ...] = ()
+) -> tuple[Inventoried, ...] | Failure:
+    found: Final[dict[str, Inventoried]] = {}  # mutable-ok: collect distinct teams across pages
     for page in count(1):
         match parse_reply(
             await client.get(
                 dataplane,
                 "/v2/team/list",
                 _SERVICE,
-                (("team_alias", alias), ("page", str(page)), ("page_size", "100"), ("sort_by", "team_id")),
+                (*filters, ("page", str(page)), ("page_size", "100"), ("sort_by", "team_id")),
             ),
             _PAGE,
         ):
             case Failure() as failure:
                 return failure
             case _TeamPage(teams=teams, total_pages=total_pages):
-                matches.update(team.team_id for team in teams if team.team_alias == alias)
-                if len(matches) > 1:
-                    return Failure("Multiple teams match the exact alias.")
+                found.update((team.team_id, Inventoried(team.team_id, team.team_alias)) for team in teams)
                 if page >= total_pages:
-                    break
+                    return tuple(found.values())
+    raise AssertionError("unreachable")
+
+
+async def lookup_alias(client: DataplaneClient, dataplane: Dataplane, alias: str) -> TeamMapping | Failure:
+    listed: Final = await list_teams(client, dataplane, (("team_alias", alias),))
+    if isinstance(listed, Failure):
+        return listed
+    matches: Final = tuple(team.regional_id for team in listed if team.name == alias)
+    if len(matches) > 1:
+        return Failure("Multiple teams match the exact alias.")
     if not matches:
         return Failure("No team matches the exact alias.")
-    return TeamMapping(dataplane_id=dataplane.id, dataplane_url=dataplane.url, team_id=next(iter(matches)))
+    return TeamMapping(dataplane_id=dataplane.id, dataplane_url=dataplane.url, team_id=matches[0])
 
 
 async def differences(
@@ -121,3 +132,13 @@ async def write_budget(
         return BudgetUnreachable(unreachable_reason(result))
     status: Final = f" (HTTP {result.status})" if isinstance(result, DataplaneReply) else ""
     return Failure(f"Dataplane budget update failed{status}.")
+
+
+async def delete_team(client: DataplaneClient, dataplane: Dataplane, team_id: str) -> Failure | None:
+    result: Final = await client.post(dataplane, "/team/delete", _SERVICE, {"team_ids": [team_id]})
+    if isinstance(result, DataplaneReply) and (200 <= result.status < 300 or result.status == 404):
+        return None
+    if isinstance(result, DataplaneUnreachable):
+        return BudgetUnreachable(unreachable_reason(result))
+    status: Final = f" (HTTP {result.status})" if isinstance(result, DataplaneReply) else ""
+    return Failure(f"Dataplane team delete failed{status}.")

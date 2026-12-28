@@ -3,17 +3,12 @@ Utility class for getting routes from a FastAPI app.
 """
 
 from collections.abc import Sequence
-from typing import Final, Protocol
+from typing import Final
 
 from starlette.routing import BaseRoute
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import require_attributes
-
-
-class NamedEndpoint(Protocol):
-    __name__: str
 
 
 class RouteInfo(TypedDict):
@@ -38,7 +33,7 @@ class GetRoutes:
             "methods": getattr(route, "methods", None),
             "name": getattr(route, "name", None),
             "endpoint": (
-                require_attributes(endpoint_route, NamedEndpoint, "__name__").__name__
+                getattr(endpoint_route, "__name__", type(endpoint_route).__name__)
                 if getattr(route, "endpoint", None)
                 else None
             ),
