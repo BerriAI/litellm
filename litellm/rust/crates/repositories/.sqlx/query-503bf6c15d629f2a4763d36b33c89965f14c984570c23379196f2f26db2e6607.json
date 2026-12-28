@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT\n        \"startTime\"::date AS point,\n        split_part(CASE WHEN strpos(api_base, 'https://') > 0 THEN api_base ELSE model END, '/openai/', 1) AS series,\n        AVG(EXTRACT(epoch FROM (\"completionStartTime\" - \"startTime\"))) AS value\n    FROM\n        \"LiteLLM_SpendLogs\"\n    WHERE\n        \"startTime\" BETWEEN ($2::timestamptz AT TIME ZONE 'UTC') AND ($3::timestamptz AT TIME ZONE 'UTC')\n        AND \"model_group\" = $1 AND \"cache_hit\" != 'True'\n        AND \"completionStartTime\" IS NOT NULL\n        AND \"completionStartTime\" != \"endTime\"\n    GROUP BY point, series\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "503bf6c15d629f2a4763d36b33c89965f14c984570c23379196f2f26db2e6607"
+}

@@ -1,11 +1,9 @@
 SELECT to_jsonb(result) AS "row!: crate::RawJson"
 FROM (
     SELECT
-        api_base,
-        model_group,
-        model,
-        DATE_TRUNC('day', "startTime")::DATE AS day,
-        AVG(EXTRACT(epoch FROM ("endTime" - "startTime")) / NULLIF("completion_tokens", 0)) AS avg_latency_per_token
+        "startTime"::date AS point,
+        split_part(CASE WHEN strpos(api_base, 'https://') > 0 THEN api_base ELSE model END, '/openai/', 1) AS series,
+        AVG(EXTRACT(epoch FROM ("endTime" - "startTime")) / NULLIF("completion_tokens", 0)) AS value
     FROM
         "LiteLLM_SpendLogs"
     WHERE
@@ -23,13 +21,6 @@ FROM (
                 ELSE TRUE
             END
         )
-    GROUP BY
-        api_base,
-        model_group,
-        model,
-        day
-    HAVING
-        SUM(completion_tokens) > 0
-    ORDER BY
-        avg_latency_per_token DESC
+    GROUP BY point, series
+    HAVING SUM(completion_tokens) > 0
 ) AS result

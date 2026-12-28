@@ -20171,6 +20171,19 @@ async def model_info_v2(
     )
 
 
+def _model_timing_response(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
+    def point(row: Mapping[str, object]) -> str:
+        return str(row["point"])
+
+    return {
+        "data": [
+            {"date": date, **{str(row["series"]): row["value"] for row in group}}
+            for date, group in itertools.groupby(sorted(rows, key=point), key=point)
+        ],
+        "all_api_bases": sorted(frozenset(str(row["series"]) for row in rows)),
+    }
+
+
 @router.get(
     "/model/streaming_metrics",
     openapi_extra=route_category(RouteCategory.MANAGEMENT),
@@ -20204,58 +20217,7 @@ async def model_streaming_metrics(
         if is_same_day
         else await metrics.daily_first_token_time(_selected_model_group, startTime, endTime)
     )
-    _all_api_bases: Final = set()
-    _daily_entries: dict = {}  # {"Jun 23": {"model1": 0.002, "model2": 0.003}}
-    for model_data in db_response:
-        _api_base = model_data["api_base"]
-        _model = model_data["model"]
-        time_to_first_token = model_data["time_to_first_token"]
-        unique_key = ""
-        if is_same_day:
-            _request_id = model_data["request_id"]
-            unique_key = _request_id
-            if _request_id not in _daily_entries:
-                _daily_entries[_request_id] = {}
-        else:
-            _day = model_data["day"]
-            unique_key = _day
-            time_to_first_token = model_data["time_to_first_token"]
-            if _day not in _daily_entries:
-                _daily_entries[_day] = {}
-        _combined_model_name = str(_model)
-        if json_contains(_api_base, "https://"):
-            _combined_model_name = str(_api_base)
-        if "/openai/" in _combined_model_name:
-            _combined_model_name = _combined_model_name.split("/openai/")[0]
-
-        _all_api_bases.add(_combined_model_name)
-
-        _daily_entries[unique_key][_combined_model_name] = time_to_first_token
-
-    """
-    each entry needs to be like this:
-    {
-        date: 'Jun 23',
-        'gpt-4-https://api.openai.com/v1/': 0.002,
-        'gpt-43-https://api.openai.com-12/v1/': 0.002,
-    }
-    """
-    # convert daily entries to list of dicts
-
-    response: Final[list[dict]] = []
-
-    # sort daily entries by date
-    _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
-    for day in _daily_entries:
-        entry = {"date": str(day)}
-        for model_key, latency in _daily_entries[day].items():
-            entry[model_key] = latency
-        response.append(entry)
-
-    return {
-        "data": response,
-        "all_api_bases": list(_all_api_bases),
-    }
+    return _model_timing_response(db_response)
 
 
 @router.get(
@@ -20291,52 +20253,10 @@ async def model_metrics(
     if customer is None or customer == "undefined":
         customer = "null"
 
-    _all_api_bases: Final = set()
     db_response: Final = await database_rows.SpendLogRowsRepository(prisma_client).latency_per_token(
         _selected_model_group, startTime, endTime, api_key, customer
     )
-    _daily_entries: dict = {}  # {"Jun 23": {"model1": 0.002, "model2": 0.003}}
-
-    for model_data in db_response:
-        _api_base = model_data["api_base"]
-        _model = model_data["model"]
-        _day = model_data["day"]
-        _avg_latency_per_token = model_data["avg_latency_per_token"]
-        if _day not in _daily_entries:
-            _daily_entries[_day] = {}
-        _combined_model_name = str(_model)
-        if _api_base is not None and json_contains(_api_base, "https://"):
-            _combined_model_name = str(_api_base)
-        if _combined_model_name is not None and "/openai/" in _combined_model_name:
-            _combined_model_name = _combined_model_name.split("/openai/")[0]
-
-        _all_api_bases.add(_combined_model_name)
-        _daily_entries[_day][_combined_model_name] = _avg_latency_per_token
-
-    """
-    each entry needs to be like this:
-    {
-        date: 'Jun 23',
-        'gpt-4-https://api.openai.com/v1/': 0.002,
-        'gpt-43-https://api.openai.com-12/v1/': 0.002,
-    }
-    """
-    # convert daily entries to list of dicts
-
-    response: Final[list[dict]] = []
-
-    # sort daily entries by date
-    _daily_entries = dict(sorted(_daily_entries.items(), key=lambda item: item[0]))
-    for day in _daily_entries:
-        entry = {"date": str(day)}
-        for model_key, latency in _daily_entries[day].items():
-            entry[model_key] = latency
-        response.append(entry)
-
-    return {
-        "data": response,
-        "all_api_bases": list(_all_api_bases),
-    }
+    return _model_timing_response(db_response)
 
 
 @router.get(

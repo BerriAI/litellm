@@ -93,6 +93,47 @@ def test_first_token_metrics_use_request_ids_for_one_day_and_daily_means_for_a_r
     }
 
 
+@pytest.mark.parametrize(
+    ("first", "second", "series"),
+    [
+        (None, "", "local"),
+        ("https://timing.invalid/openai/a", "https://timing.invalid/openai/b", "https://timing.invalid"),
+    ],
+    ids=("missing-base", "shared-host"),
+)
+@pytest.mark.parametrize(
+    ("route", "per_request"), [("metrics", False), ("streaming_metrics", False), ("streaming_metrics", True)]
+)
+def test_timing_averages_include_every_request_in_the_displayed_series(
+    gateway: Gateway, first: str | None, second: str, series: str, route: str, per_request: bool
+) -> None:
+    group: Final = uuid.uuid4().hex
+    try:
+        write_rows(
+            """INSERT INTO "LiteLLM_SpendLogs"
+                 (request_id, call_type, "startTime", "endTime", "completionStartTime", api_base,
+                  model_group, model, cache_hit, completion_tokens)
+               SELECT name || id, 'completion', ts, ts + elapsed * interval '1 second',
+                      ts + first_token * interval '1 second', endpoint, name, 'local', 'False', tokens
+               FROM (SELECT %s::text AS name, '2025-04-10 12:00'::timestamp AS ts) AS seed CROSS JOIN (VALUES
+                 ('1', %s::text, 2, 0.25, 2),
+                 ('2', %s::text, 2, 0.25, 2),
+                 ('3', %s::text, 7, 1.00, 1)
+               ) AS v(id, endpoint, elapsed, first_token, tokens)""",
+            (group, first, first, second),
+        )
+        end: Final = "2025-04-10T23:59:59Z" if per_request else "2025-04-11T00:00:00Z"
+        result: Final = _metrics(gateway, group, route, endTime=end)
+        expected: Final = (
+            [{"date": group + str(i), series: value} for i, value in enumerate((0.25, 0.25, 1.0), 1)]
+            if per_request
+            else [{"date": "2025-04-10", series: 3.0 if route == "metrics" else 0.5}]
+        )
+        assert result == {"all_api_bases": [series], "data": expected}
+    finally:
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
+
+
 def test_error_totals_count_types_and_keep_occurrences_within_each_type(gateway: Gateway, metric_group: str) -> None:
     data: Final = object_value(_metrics(gateway, metric_group, "metrics/exceptions", api_key="b", customer="u"))
     assert data["data"] == [{"model": "local", "total_exceptions": 2, "Timeout": 2, "Limited": 1}]
