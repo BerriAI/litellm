@@ -1756,6 +1756,30 @@ async def test_opencode_go_generate_content_repeat_is_answered_from_the_response
 
 
 @pytest.mark.asyncio
+async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_reply_from_another(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    call: Final = {
+        "model": "opencode_go/fixture-gemini",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "api_key": "console-key",
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(**call, cache={"namespace": "tenant-a"})
+        for _ in range(100):
+            if litellm.cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.02)
+        await agenerate_content(**call, cache={"namespace": "tenant-a"})
+        calls_for_one_tenant: Final = route.call_count
+        await agenerate_content(**call, cache={"namespace": "tenant-b"})
+    assert calls_for_one_tenant == 1
+    assert route.call_count == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "native_only",
     [

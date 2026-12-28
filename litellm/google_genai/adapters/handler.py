@@ -21,6 +21,7 @@ from .transformation import GoogleGenAIAdapter, GoogleGenAISSEStream
 # Initialize adapter
 GOOGLE_GENAI_ADAPTER: Final = GoogleGenAIAdapter()
 CUSTOM_PRICING_PARAMS: Final = frozenset(CustomPricingLiteLLMParams.model_fields)
+_RESPONSE_CACHE_CONTROLS: Final = ("cache", "caching")
 
 
 class _TranslatedCompletionKwargs(TypedDict, total=False, extra_items=object):
@@ -112,6 +113,11 @@ class GenerateContentToCompletionHandler:
                 completion_kwargs["proxy_server_request"] = extra_kwargs["proxy_server_request"]
             if "litellm_metadata" in extra_kwargs:
                 completion_kwargs["litellm_metadata"] = extra_kwargs["litellm_metadata"]
+            # The inner completion call is the one the response cache serves, so it keeps the caller's
+            # cache controls, such as the namespace that keeps one tenant's replies from another's
+            completion_kwargs.update(
+                {key: extra_kwargs[key] for key in _RESPONSE_CACHE_CONTROLS if key in extra_kwargs}
+            )
 
         if isinstance(custom_logging_obj, LiteLLMLoggingObj):
             completion_kwargs["litellm_logging_obj"] = custom_logging_obj
