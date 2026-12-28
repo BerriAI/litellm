@@ -23,5 +23,5 @@ SELECT (to_jsonb(r) - 'additional_auth') || jsonb_build_object(
 FROM "LiteLLM_MCPServerTable" AS r
 WHERE r.approval_status IS DISTINCT FROM $1
   AND r.server_id IS DISTINCT FROM $2::text
-  AND (r.server_name ILIKE $3 OR r.alias ILIKE $3)
+  AND (lower(r.server_name) = lower($3::text) OR lower(r.alias) = lower($3::text))
 LIMIT 1

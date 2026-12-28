@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT count(*) AS \"count!\"\nFROM \"LiteLLM_MemoryTable\" AS r\nWHERE r.\"scope\" IS NULL AND ($1 OR r.\"user_id\" = $2 OR r.\"team_id\" = $3)\n    AND ($4::text IS NULL OR starts_with(r.\"key\", $4) OR r.\"memory_id\" = $4)\n    AND ($5::text IS NULL OR starts_with(r.\"key\", $5))\n    AND ($6::text IS NULL OR r.\"key\" = $6)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "c9ce116da6c375938434c7701262376cb979ddae0793c32cfef9c24906123e0f"
+}

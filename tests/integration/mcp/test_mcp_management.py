@@ -6,7 +6,7 @@ from typing import Final
 
 import pytest
 import yaml
-from integration._support.client import JSON_OBJECT, Gateway, eventually
+from integration._support.client import JSON_OBJECT, Gateway, eventually, string_value
 from integration._support.database import read_rows
 from integration._support.mcp import (
     ARTIFACTS_SERVER_ID,
@@ -184,6 +184,38 @@ def test_deleting_the_only_server_a_team_access_group_grants_does_not_open_the_o
         assert set(_servers(gateway, key)) == set()
 
 
+@pytest.mark.parametrize("field", ["alias", "server_name"])
+def test_underscores_in_mcp_identifiers_are_literal(gateway: Gateway, field: str) -> None:
+    with mcp_peer() as peer, gateway.scenario() as scenario:
+        prefix: Final = "mgmt" + uuid.uuid4().hex[:8]
+        neighbor: Final = prefix + "xreports"
+        literal: Final = prefix + "_reports"
+        existing: Final = register_mcp(scenario, peer, neighbor)
+        created: Final = gateway.request(
+            "POST",
+            "/v1/mcp/server",
+            {
+                "server_name": literal if field == "server_name" else prefix + "one",
+                "alias": prefix + " reports" if field == "alias" else prefix + "two",
+                **peer.registration(),
+            },
+        )
+        assert created.status_code == 201, created.text
+        identity: Final = string_value(JSON_OBJECT.validate_json(created.content)["server_id"])
+        scenario.cleanups.callback(forget_mcp, gateway, identity)
+        assert read_rows(
+            'SELECT server_id FROM "LiteLLM_MCPServerTable" WHERE server_name = %s OR alias = %s',
+            (literal, literal),
+        ) == [{"server_id": identity}]
+
+        other_field: Final = "server_name" if field == "alias" else "alias"
+        duplicate: Final = gateway.request(
+            "PUT", "/v1/mcp/server", {"server_id": existing, other_field: literal.upper()}
+        )
+        assert duplicate.status_code == 400, duplicate.text
+        assert literal.lower() in duplicate.json()["detail"]["error"].lower()
+
+
 def test_duplicate_alias_is_rejected_so_tool_prefixes_cannot_collide(gateway: Gateway) -> None:
     import concurrent.futures
 
@@ -340,10 +372,18 @@ def test_access_group_membership_follows_edits(gateway: Gateway) -> None:
 
 def test_peer_worker_observes_create_edit_and_delete_without_restart(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = tmp_path / "peer.yaml"
-    config.write_text(yaml.safe_dump({
-        "model_list": [],
-        "general_settings": {"master_key": gateway.key, "store_model_in_db": True, "proxy_config_reload_interval_seconds": 3600},
-    }))
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "model_list": [],
+                "general_settings": {
+                    "master_key": gateway.key,
+                    "store_model_in_db": True,
+                    "proxy_config_reload_interval_seconds": 3600,
+                },
+            }
+        )
+    )
     with (
         owned_proxy(gateway, tmp_path, {}, config=config, database_setup=()) as peer,
         mcp_peer() as first,

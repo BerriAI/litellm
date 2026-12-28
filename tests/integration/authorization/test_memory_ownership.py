@@ -53,8 +53,10 @@ def _memory_metadata(key: str) -> list[dict[str, JsonValue]]:
     return read_rows('SELECT metadata FROM "LiteLLM_MemoryTable" WHERE key = %s', (key,))
 
 
-def _prefix_listing(gateway: Gateway, prefix: str, caller: str) -> tuple[int, list[str]]:
-    response: Final = gateway.request("GET", "/v1/memory", key=caller, params={"key_prefix": prefix})
+def _prefix_listing(
+    gateway: Gateway, prefix: str, caller: str, *, parameter: str = "key_prefix"
+) -> tuple[int, list[str]]:
+    response: Final = gateway.request("GET", "/v1/memory", key=caller, params={parameter: prefix})
     assert response.status_code == 200, response.text
     listing: Final = MemoryListResponse.model_validate_json(response.content)
     return listing.total, sorted(row.key for row in listing.memories)
@@ -73,6 +75,26 @@ def _memory_request(
 
 def _register_memory_cleanup(scenario: Scenario, key: str) -> None:
     scenario.cleanups.callback(_delete_memory_row, key)
+
+
+def test_memory_key_prefix_and_search_treat_pattern_characters_literally(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        caller: Final = scenario.key(user_id=scenario.user(), allowed_routes=_MEMORY_ROUTE)
+        root: Final = uuid.uuid4().hex
+        for suffix in ("_one", "%two", "\\three", "xfour"):
+            name: Final = root + suffix
+            _register_memory_cleanup(scenario, name)
+            response: Final = gateway.request("POST", "/v1/memory", {"key": name, "value": suffix}, key=caller)
+            assert response.status_code == 200, response.text
+        assert _prefix_listing(gateway, root, caller)[0] == 4
+        for literal in ("_one", "%two", "\\three"):
+            prefix: Final = root + literal[0]
+            expected: Final = (1, [root + literal])
+            assert _prefix_listing(gateway, prefix, caller) == expected
+            assert _prefix_listing(gateway, prefix, caller, parameter="search") == expected
+        memory_id: Final = _memory_create_rows(root + "xfour")[0]["memory_id"]
+        assert isinstance(memory_id, str)
+        assert _prefix_listing(gateway, memory_id, caller, parameter="search") == (1, [root + "xfour"])
 
 
 def test_memory_create_enforces_personal_and_team_scope(gateway: Gateway) -> None:

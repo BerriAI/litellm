@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(r) || jsonb_build_object(\n    'embedding', COALESCE(to_jsonb(r.\"embedding\"), '[]'::jsonb),\n    'metadata', r.\"metadata\"::text,\n    'created_at', to_char(r.\"created_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"'),\n    'updated_at', to_char(r.\"updated_at\", 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"+00:00\"')\n) AS \"row!: crate::RawJson\"\nFROM \"LiteLLM_MemoryTable\" AS r\nWHERE r.\"scope\" IS NULL AND ($1 OR r.\"user_id\" = $2 OR r.\"team_id\" = $3)\n    AND ($4::text IS NULL OR starts_with(r.\"key\", $4) OR r.\"memory_id\" = $4)\n    AND ($5::text IS NULL OR starts_with(r.\"key\", $5))\n    AND ($6::text IS NULL OR r.\"key\" = $6)\nORDER BY r.\"updated_at\" DESC LIMIT $7 OFFSET $8\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Bool",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int8",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "52737ac20d07dd0f79238fdb0f472303d68d408c072b01317cfcadfe65c69c27"
+}
