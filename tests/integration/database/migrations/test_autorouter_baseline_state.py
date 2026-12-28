@@ -3,22 +3,20 @@
 import asyncio
 import os
 import time
-from collections.abc import AsyncGenerator, Iterator
-from contextlib import asynccontextmanager
-from datetime import timedelta
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Final
 from uuid import uuid4
 
+import httpx
 import psycopg
 import pytest
 from psycopg import sql
 
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.baseline_accounting import BaselineAccountingStore
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
-from litellm.proxy.utils import PrismaClient, ProxyLogging
-from tests.integration._support.budget import readiness_seconds
+from tests.integration._support.ports import allocate_port
+from tests.integration._support.prisma_clients import connected_proxy_database
 from tests.integration._support.timing import assert_enforced_within
 
 _PROJECTION_LOCK_TIMEOUT_SECONDS: Final = 1
@@ -42,56 +40,46 @@ def database() -> Iterator[tuple[str, psycopg.Connection[tuple[object, ...]]]]:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
 
 
-@asynccontextmanager
-async def _client(env: pytest.MonkeyPatch, url: str, replica: str | None = None) -> AsyncGenerator[PrismaClient]:
-    with env.context() as context:
-        context.setenv("DATABASE_URL", url)
-        context.delenv("DATABASE_URL_READ_REPLICA", raising=False)
-        if replica is not None:
-            context.setenv("DATABASE_URL_READ_REPLICA", replica)
-        client: Final = PrismaClient(url, ProxyLogging(UserApiKeyCache()))
-        try:
-            await client.db.connect(timeout=timedelta(seconds=readiness_seconds()))
-            yield client
-        finally:
-            await client.db.disconnect()
-
-
 @pytest.mark.asyncio
 async def test_migration_and_projector_use_the_primary_across_clients(
-    database: tuple[str, psycopg.Connection[tuple[object, ...]]], monkeypatch: pytest.MonkeyPatch,
+    database: tuple[str, psycopg.Connection[tuple[object, ...]]],
 ) -> None:
     url, connection = database
     connection.execute('CREATE TABLE "LiteLLM_SpendLogs" (request_id TEXT PRIMARY KEY)')
-    connection.execute('INSERT INTO "LiteLLM_AutoRouterBaselineComparison" '
-        '(scope,api_key,session_id,router_name,initial_equivalent,revision) '
-        "VALUES ('test','key','session','router',TRUE,1)")
-    async with _client(monkeypatch, url, url.split("?")[0]) as first:
+    connection.execute(
+        'INSERT INTO "LiteLLM_AutoRouterBaselineComparison" '
+        "(scope,api_key,session_id,router_name,initial_equivalent,revision) "
+        "VALUES ('test','key','session','router',TRUE,1)"
+    )
+    async with connected_proxy_database(url, url.split("?")[0]) as first:
         assert await BaselineAccountingStore.for_client(first).project("test") == "published"
-    async with _client(monkeypatch, url) as restarted:
+    async with connected_proxy_database(url) as restarted:
         assert await BaselineAccountingStore.for_client(restarted).project("test") == "unchanged"
-    assert connection.execute('SELECT revision=published_revision FROM "LiteLLM_AutoRouterBaselineComparison"').fetchone() == (True,)
+    assert connection.execute(
+        'SELECT revision=published_revision FROM "LiteLLM_AutoRouterBaselineComparison"'
+    ).fetchone() == (True,)
 
 
 @pytest.mark.asyncio
 async def test_primary_outage_and_missing_table_are_unavailable(
-    database: tuple[str, psycopg.Connection[tuple[object, ...]]], monkeypatch: pytest.MonkeyPatch,
+    database: tuple[str, psycopg.Connection[tuple[object, ...]]],
 ) -> None:
     url, connection = database
-    async with _client(monkeypatch, "postgresql://unused:unused@127.0.0.1:1/unreachable", url) as degraded:
+    offline: Final = str(httpx.URL(url).copy_with(host="127.0.0.1", port=allocate_port()))
+    async with connected_proxy_database(offline, url) as degraded:
         assert isinstance(degraded.db, RoutingPrismaWrapper) and degraded.db.writer_unavailable
         assert await BaselineAccountingStore.for_client(degraded).project("scope") == "unavailable"
     connection.execute('DROP TABLE "LiteLLM_AutoRouterBaselineComparison"')
-    async with _client(monkeypatch, url) as missing:
+    async with connected_proxy_database(url) as missing:
         assert await BaselineAccountingStore.for_client(missing).project("scope") == "unavailable"
 
 
 @pytest.mark.asyncio
 async def test_locked_projection_is_bounded_and_cancellation_propagates(
-    database: tuple[str, psycopg.Connection[tuple[object, ...]]], monkeypatch: pytest.MonkeyPatch,
+    database: tuple[str, psycopg.Connection[tuple[object, ...]]],
 ) -> None:
     url, connection = database
-    async with _client(monkeypatch, url) as client:
+    async with connected_proxy_database(url) as client:
         store: Final = BaselineAccountingStore.for_client(client)
         assert await store.project("scope") == "unchanged"
         with connection.transaction():
