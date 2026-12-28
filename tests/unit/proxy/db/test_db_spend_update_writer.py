@@ -2007,6 +2007,45 @@ async def test_a_daily_tag_row_stores_the_user_unless_its_key_served_several(
     assert _row_values(upsert, "api_requests") == [len(users)]
 
 
+@pytest.mark.parametrize(("users", "stored"), [(("alice", "alice"), "alice"), (("alice", "bob"), ""), ((None,), "")])
+@pytest.mark.asyncio
+async def test_a_daily_team_row_stores_the_user_unless_its_key_served_several(
+    users: tuple[str | None, ...], stored: str
+):
+    writer: Final = DBSpendUpdateWriter()
+    prisma: Final = _WindowSpendFakePrisma(_DailySpendFakeDB(failing_table=None))
+    prisma.get_request_status = lambda payload: "success"
+    for index, user in enumerate(users):
+        await writer.add_spend_log_transaction_to_daily_team_transaction(
+            payload={
+                "request_id": f"req-{index}",
+                "team_id": "team-a",
+                "user": user,
+                "startTime": "2024-01-01T00:00:00",
+                "api_key": "one-key",
+                "model": "gpt-4",
+                "custom_llm_provider": "openai",
+                "model_group": "gpt-4-group",
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "spend": 0.05,
+                "metadata": '{"usage_object": {}}',
+            },
+            prisma_client=prisma,
+        )
+
+    await DBSpendUpdateWriter.update_daily_team_spend(
+        n_retry_times=0,
+        prisma_client=prisma,
+        proxy_logging_obj=MagicMock(),
+        daily_spend_transactions=await writer.daily_team_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions(),
+    )
+
+    (upsert,) = _daily_upserts(prisma.db, "LiteLLM_DailyTeamSpend")
+    assert _row_values(upsert, "user_id") == [stored]
+    assert _row_values(upsert, "api_requests") == [len(users)]
+
+
 @pytest.mark.asyncio
 async def test_add_spend_log_transaction_to_daily_org_transaction_injects_org_id_and_queues_update():
     """

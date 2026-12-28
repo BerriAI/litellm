@@ -55,7 +55,7 @@ DAILY_SPEND_TABLES: Final[Mapping[DailySpendEntity, DailySpendTable]] = MappingP
             records_cache_cost=True,
         ),
         "user": DailySpendTable(name="LiteLLM_DailyUserSpend", entity_id_column="user_id"),
-        "team": DailySpendTable(name="LiteLLM_DailyTeamSpend", entity_id_column="team_id"),
+        "team": DailySpendTable(name="LiteLLM_DailyTeamSpend", entity_id_column="team_id", carries_user_id=True),
         "org": DailySpendTable(
             name="LiteLLM_DailyOrganizationSpend",
             entity_id_column="organization_id",
@@ -268,6 +268,11 @@ def _insert_columns(table: DailySpendTable) -> tuple[str, ...]:
     )
 
 
+def _bound(position: int, column: str, defaulted_key_columns: tuple[str, ...]) -> str:
+    value: Final = f"${position}::{_CASTS.get(column, 'text')}"
+    return f"COALESCE({value}, '')" if column in defaulted_key_columns else value
+
+
 def build_bulk_upsert(
     table: DailySpendTable,
     batch: Sequence[tuple[tuple[str, ...], SpendRow]],
@@ -276,14 +281,15 @@ def build_bulk_upsert(
     """The single statement writing one merged batch, plus its positional arguments.
 
     ``defaulted_key_columns`` are columns of a wider unique key an older release still
-    writes against. They are left to their column default on insert and only named in the
-    conflict target, so the statement arbitrates on that key until its destructive migration runs."""
+    writes against. They are named in the conflict target, so the statement arbitrates on that
+    key until its destructive migration runs. One the table does not carry is left to its column
+    default, and one it does is never bound as NULL, which could not match its own row again."""
     columns: Final = _insert_columns(table)
     quoted_table: Final = f'"{table.name}"'
     rows: Final = ", ".join(
         "("
         + ", ".join(
-            f"${row_index * len(columns) + offset + 1}::{_CASTS.get(column, 'text')}"
+            _bound(row_index * len(columns) + offset + 1, column, defaulted_key_columns)
             for offset, column in enumerate(columns)
         )
         + ", (NOW() AT TIME ZONE 'UTC'))"

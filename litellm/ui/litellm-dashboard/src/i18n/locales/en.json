@@ -17684,7 +17684,7 @@
       },
       "title": "Spend Per User Within Team",
       "downloadCsv": "Download CSV",
-      "attributionNote": "Attributed from daily usage to the user each request was logged for. Requests that name no user, and keys used in more than one team in this range, show under the key's current owner. Requests without a key or an owner show under (no user).",
+      "attributionNote": "Attributed from daily usage to the user each request was logged for. Usage that names no user, or that several users of one key share, shows under the key's current owner, or under (no user) if there is none.",
       "loadFailed": "Spend per user failed to load",
       "selectTeam": "Select a team to see spend per user",
       "noUserSpend": "No user spend in this range",

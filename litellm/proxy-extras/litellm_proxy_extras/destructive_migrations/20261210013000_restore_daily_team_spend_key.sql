@@ -14,6 +14,7 @@ BEGIN
         (array_agg("id" ORDER BY "created_at", "id"))[1] AS "kept_id",
         "team_id", "date", "api_key", "model", "custom_llm_provider", "mcp_namespaced_tool_name", "endpoint",
         MAX("model_group") AS "model_group",
+        CASE WHEN COUNT(DISTINCT COALESCE("user_id", '')) = 1 THEN MAX("user_id") ELSE '' END AS "user_id",
         SUM("prompt_tokens") AS "prompt_tokens",
         SUM("completion_tokens") AS "completion_tokens",
         SUM("cache_read_input_tokens") AS "cache_read_input_tokens",
@@ -54,6 +55,7 @@ BEGIN
 
     UPDATE "LiteLLM_DailyTeamSpend" AS d
     SET "model_group" = s."model_group",
+        "user_id" = s."user_id",
         "prompt_tokens" = s."prompt_tokens",
         "completion_tokens" = s."completion_tokens",
         "cache_read_input_tokens" = s."cache_read_input_tokens",

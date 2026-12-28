@@ -5861,6 +5861,7 @@ class BaseDailySpendTransaction(TypedDict):
 
 class DailyTeamSpendTransaction(BaseDailySpendTransaction):
     team_id: str
+    user_id: ReadOnly[NotRequired[str]]
 
 
 class DailyOrganizationSpendTransaction(BaseDailySpendTransaction):

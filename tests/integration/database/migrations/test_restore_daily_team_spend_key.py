@@ -140,3 +140,26 @@ def test_a_database_that_never_had_the_nine_column_key_keeps_its_rows(
 
     assert connection.execute('SELECT "id" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [("only",)]
     assert _unique_indexes(connection) == {"LiteLLM_DailyTeamSpend_team_id_date_api_key_model_custom_ll_key"}
+
+
+@pytest.mark.parametrize(
+    ("users", "kept"),
+    [
+        (("alice", "bob"), ""),
+        (("alice", ""), ""),
+        (("alice", "alice"), "alice"),
+        (("", ""), ""),
+    ],
+)
+def test_a_merged_row_names_a_user_only_when_every_row_was_theirs(
+    connection: psycopg.Connection[tuple[object, ...]], users: tuple[str, ...], kept: str
+):
+    connection.execute(_NINE_COLUMN_KEY)
+    for index, user in enumerate(users):
+        connection.execute(_INSERT, (f"row-{index}", "team", user, f"tool-{index}", *(1 for _ in _SUMMED)))
+
+    _run_migration(connection)
+
+    assert connection.execute('SELECT "user_id", "api_requests" FROM "LiteLLM_DailyTeamSpend"').fetchall() == [
+        (kept, len(users))
+    ]
