@@ -7,6 +7,10 @@ Read [README.md](README.md) first. It traces a call from `completion_cost` to th
 - A refactor here never changes a billed number. A change that does move one is a pricing change, and the PR says so
 - A model's price lives in its cost map row (`model_prices_and_context_window.json` and its backup copy). Do not write a rate, a model name check, or a per-model branch in this folder when a row field can carry it
 
+## Cost map flag names
+
+- A new flag that only one provider's models carry starts with that provider's name, as `gemini_native_audio`, `bedrock_output_config_effort_ceiling`, and `vertex_ai_audio_api` do. A capability is `<provider>_supports_<thing>` and a behavior is `<provider>_uses_<thing>`, such as `gemini_supports_<thing>`. Do not name a new one `supports_<provider>_<thing>`. The flags already spelled that way, like `supports_bedrock_tool_cache_point`, keep their names
+
 ## Routing
 
 - `cost_route` in `routes.py` is the only place a call type is mapped to a route, and the `match` at the end of `completion_cost` is the only place a route is dispatched. A new kind of call gets a route type, a line in `cost_route`, and a `case` in that `match`

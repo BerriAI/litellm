@@ -10,6 +10,7 @@ import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, TypeAlias
 
@@ -19,6 +20,8 @@ from pydantic import ConfigDict, Field, FiniteFloat, ValidationError
 from litellm.constants import (
     AWS_COST_EXPLORER_DEFAULT_ENDPOINT,
     AWS_COST_EXPLORER_SIGNING_REGION,
+    BEDROCK_COST_EXPLORER_SERVICE_NAMES,
+    BEDROCK_COST_EXPLORER_SERVICE_SUFFIX,
     PROVIDER_BILLING_TIMEOUT_SECONDS,
 )
 from litellm.llms.custom_httpx.provider_billing import PROVIDER_BILLING_TRANSPORT_ERRORS, provider_billing_client
@@ -67,12 +70,45 @@ class _CostResult(LiteLLMBaseModel):
     period: _CostPeriod = Field(alias="TimePeriod")
     total: _CostTotal = Field(alias="Total")
 
+    def day_amounts(self) -> tuple[tuple[str, _CostAmount], ...]:
+        return ((self.period.start.isoformat(), self.total.unblended_cost),)
+
 
 class _CostPage(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True, extra="ignore")
 
     results: tuple[_CostResult, ...] = Field(alias="ResultsByTime")
     next_page_token: str | None = Field(None, alias="NextPageToken")
+
+
+class _ServiceCost(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    keys: tuple[str] = Field(alias="Keys")
+    metrics: _CostTotal = Field(alias="Metrics")
+
+
+class _CostByServiceResult(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    period: _CostPeriod = Field(alias="TimePeriod")
+    groups: tuple[_ServiceCost, ...] = Field(alias="Groups")
+
+    def day_amounts(self) -> tuple[tuple[str, _CostAmount], ...]:
+        day: Final = self.period.start.isoformat()
+        return tuple((day, group.metrics.unblended_cost) for group in self.groups if is_bedrock_service(group.keys[0]))
+
+
+class _CostByServicePage(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    results: tuple[_CostByServiceResult, ...] = Field(alias="ResultsByTime")
+    next_page_token: str | None = Field(None, alias="NextPageToken")
+
+
+def is_bedrock_service(service: str) -> bool:
+    """Bedrock bills its own models under two SERVICE names and each third-party model under a suffixed one."""
+    return service in BEDROCK_COST_EXPLORER_SERVICE_NAMES or service.endswith(BEDROCK_COST_EXPLORER_SERVICE_SUFFIX)
 
 
 def signing_region(url: str) -> str:
@@ -114,9 +150,16 @@ def _dimension(key: str, values: Sequence[str]) -> Mapping[str, object]:
     return {"Dimensions": {"Key": key, "Values": list(values)}}
 
 
-def _cost_filter(services: Sequence[str], linked_account_ids: Sequence[str]) -> Mapping[str, object]:
+def _cost_scope(services: Sequence[str], linked_account_ids: Sequence[str]) -> Mapping[str, object]:
+    """Cost Explorer only filters SERVICE by exact name, so with no ``services`` the bill is grouped by SERVICE instead."""
+    by_account: Final = [_dimension("LINKED_ACCOUNT", linked_account_ids)] if linked_account_ids else []
+    if not services:
+        return {
+            "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
+            **({"Filter": by_account[0]} if by_account else {}),
+        }
     by_service: Final = _dimension("SERVICE", services)
-    return {"And": [by_service, _dimension("LINKED_ACCOUNT", linked_account_ids)]} if linked_account_ids else by_service
+    return {"Filter": {"And": [by_service, *by_account]} if by_account else by_service}
 
 
 def _http_failure(response: httpx.Response) -> AwsCostExplorerRequestFailed:
@@ -133,21 +176,28 @@ async def fetch_bedrock_daily_costs(
     sign: AwsRequestSigner = sign_cost_explorer_request,
     http_post: BillingHttpPost = provider_billing_post,
 ) -> Mapping[str, float] | AwsCostExplorerRequestFailed:
-    """Unblended USD billed per UTC day (ISO date) for ``services`` over the closed range, following pagination."""
+    """Unblended USD billed per UTC day (ISO date) over the closed range, following pagination.
+
+    Sums ``services`` when any are listed, otherwise every service ``is_bedrock_service`` accepts.
+    """
     url: Final = (endpoint or AWS_COST_EXPLORER_DEFAULT_ENDPOINT).rstrip("/") + "/"
     query: Final[Mapping[str, object]] = MappingProxyType(
         {
             "TimePeriod": {"Start": start_date.isoformat(), "End": (end_date + timedelta(days=1)).isoformat()},
             "Granularity": "DAILY",
             "Metrics": [_COST_METRIC],
-            "Filter": _cost_filter(services, linked_account_ids),
+            **_cost_scope(services, linked_account_ids),
         }
     )
     headers: Final = MappingProxyType(
         {"Content-Type": "application/x-amz-json-1.1", "X-Amz-Target": _GET_COST_AND_USAGE_TARGET}
     )
 
-    async def fetch_from(token: str | None) -> tuple[_CostResult, ...] | AwsCostExplorerRequestFailed:
+    page_model: Final = _CostPage if services else _CostByServicePage
+
+    async def fetch_from(
+        token: str | None,
+    ) -> tuple[_CostResult | _CostByServiceResult, ...] | AwsCostExplorerRequestFailed:
         body: Final = json.dumps({**query, **({} if token is None else {"NextPageToken": token})}).encode()
         try:
             signed: Final = await sign(url, body, headers)
@@ -162,7 +212,7 @@ async def fetch_bedrock_daily_costs(
         if response.status_code != 200:
             return _http_failure(response)
         try:
-            page: Final = _CostPage.model_validate(response.json())
+            page: Final = page_model.model_validate(response.json())
         except (ValueError, ValidationError) as exc:
             return AwsCostExplorerRequestFailed(f"unexpected response shape: {exc}")
         if page.next_page_token is None:
@@ -173,7 +223,7 @@ async def fetch_bedrock_daily_costs(
     results: Final = await fetch_from(None)
     if isinstance(results, AwsCostExplorerRequestFailed):
         return results
-    amounts: Final = tuple((result.period.start.isoformat(), result.total.unblended_cost) for result in results)
+    amounts: Final = tuple(chain.from_iterable(result.day_amounts() for result in results))
     foreign: Final = sorted({amount.unit for _, amount in amounts if amount.unit != "USD"})
     if foreign:
         return AwsCostExplorerRequestFailed(f"the bill is in {', '.join(foreign)}, and only USD is compared")

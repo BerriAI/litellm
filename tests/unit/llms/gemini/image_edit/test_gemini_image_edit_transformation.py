@@ -1,7 +1,9 @@
 import base64
 import json
+import uuid
 from collections.abc import Mapping
 from io import BytesIO
+from types import MappingProxyType
 from typing import Dict, Final
 from unittest.mock import MagicMock
 
@@ -11,8 +13,10 @@ from pydantic import TypeAdapter
 
 import litellm
 from litellm.litellm_core_utils.litellm_logging import StandardLoggingPayloadSetup
-from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from litellm.litellm_core_utils.prompt_templates import image_handling
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.llms.gemini.image_edit.transformation import GeminiImageEditConfig
+from tests.unit.conftest import AsyncOnlyImageFetch
 
 
 class TestGeminiImageEditTransformation:
@@ -362,3 +366,96 @@ def test_gemini_edit_rejects_bracket_fields_beside_a_non_object_image_config_unl
         _sent_gemini_edit_generation_config(**fields)
 
     assert _sent_gemini_edit_generation_config(**fields, drop_params=True)["imageConfig"] == {"aspectRatio": "9:16"}
+
+
+_REFERENCE_PNG: Final = b"\x89PNG\r\n\x1a\nreference"
+_EDITED_IMAGE_REPLY: Final = MappingProxyType(
+    {"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aW1n"}}]}}]}
+)
+
+
+def _reference_png_reply(client: object, url: str, **kwargs: object) -> httpx.Response:
+    return httpx.Response(
+        200, content=_REFERENCE_PNG, headers={"content-type": "image/png"}, request=httpx.Request("GET", url)
+    )
+
+
+def _sent_parts(request: httpx.Request) -> object:
+    contents: Final = TypeAdapter(list[Mapping[str, object]]).validate_python(
+        _SENT_BODY.validate_json(request.content)["contents"]
+    )
+    return contents[0]["parts"]
+
+
+def test_gemini_edit_downloads_json_image_url_references_it_cannot_fetch_itself(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    linked_png: Final = f"https://images.example/{uuid.uuid4()}/subject.png"
+    data_url: Final = "data:image/jpeg;base64," + base64.b64encode(b"\xff\xd8\xffjpeg").decode()
+    monkeypatch.setattr(image_handling, "safe_get", _reference_png_reply)
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    litellm.image_edit(
+        model="gemini/gemini-3-pro-image",
+        prompt="add a red hat",
+        images=[{"image_url": linked_png}, {"image_url": data_url}],
+        api_key="test-key",
+        api_base="https://gemini.test/v1beta",
+        client=HTTPHandler(client=httpx.Client(transport=httpx.MockTransport(reply))),
+    )
+
+    assert _sent_parts(sent[0]) == [
+        {"inline_data": {"data": base64.b64encode(_REFERENCE_PNG).decode(), "mime_type": "image/png"}},
+        {"inline_data": {"data": base64.b64encode(b"\xff\xd8\xffjpeg").decode(), "mime_type": "image/jpeg"}},
+        {"text": "add a red hat"},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_gemini_async_edit_downloads_json_image_url_references_off_the_event_loop(
+    async_only_image_fetch: AsyncOnlyImageFetch,
+) -> None:
+    linked_png: Final = f"https://images.example/{uuid.uuid4()}/subject.png"
+    sent: Final[list[httpx.Request]] = []  # mutable-ok: MockTransport hands each request to a callback
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=dict(_EDITED_IMAGE_REPLY))
+
+    await litellm.aimage_edit(
+        image=None,
+        model="gemini/gemini-3-pro-image",
+        prompt="add a red hat",
+        images=[{"image_url": linked_png}],
+        api_key="test-key",
+        api_base="https://gemini.test/v1beta",
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(reply)),
+    )
+
+    assert async_only_image_fetch.fetched == [linked_png]
+    assert _sent_parts(sent[0]) == [
+        {"inline_data": {"data": async_only_image_fetch.base64_png, "mime_type": "image/png"}},
+        {"text": "add a red hat"},
+    ]
+
+
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": "data:image/png,not-base64"}],
+        [{"image_url": "data:application/pdf;base64,JVBERi0xLjc="}],
+        [{"image_url": "gs://qa-bucket/subject.png"}],
+    ),
+)
+def test_gemini_edit_rejects_json_images_it_cannot_send_unless_dropping_params(images: object) -> None:
+    with pytest.raises(litellm.UnsupportedParamsError, match="`images` takes only a list of"):
+        _sent_gemini_edit_generation_config(images=images)
+
+    assert _sent_gemini_edit_generation_config(images=images, drop_params=True) == {
+        "response_modalities": ["IMAGE", "TEXT"]
+    }

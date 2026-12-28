@@ -389,7 +389,8 @@ impl Reading {
         differ
     }
 
-    /// Swaps `live` to the file with only `ui_settings` layered in, or to the file alone over
+    /// Swaps `live` to the file with only `ui_settings` layered in, and no saved
+    /// `coordination_redis` block since the Redis clients boot built are kept, or to the file alone over
     /// [`StoredConfig::UiSettingsUnread`] when they do not load, and stops reading, for a
     /// `store_model_in_db` boot found off once it could read the settings. Python decided the same
     /// at startup from its own read, so it serves no stored model and never reloads.
@@ -401,9 +402,13 @@ impl Reading {
         tracing::info!(
             "store_model_in_db is off, so the gateway serves the config file with only the UI settings and stops reading the stored config"
         );
-        let (config, stored) = match stored::ui_settings_only(
-            self.document.clone(),
+        let always_read = SettingsRows {
             ui_settings,
+            ..SettingsRows::default()
+        };
+        let (config, stored) = match stored::always_read_only(
+            self.document.clone(),
+            always_read,
             &*self.secrets,
         )
         .await

@@ -299,7 +299,7 @@ def parity_database(ledger_schema: str) -> Iterator[str]:
             'INSERT INTO "LiteLLM_ProjectTable" (project_id, created_by, updated_by) '
             "VALUES ('project', 'test', 'test')"
         )
-        connection.execute("INSERT INTO \"LiteLLM_TagTable\" (tag_name) VALUES ('tag')")
+        connection.execute("INSERT INTO \"LiteLLM_TagTable\" (tag_name, created_at) VALUES ('tag', %s)", (_NOW,))
         connection.execute("INSERT INTO \"LiteLLM_ModelAccessGroupBudgetTable\" (access_group_name) VALUES ('group')")
         yield url
 
@@ -582,6 +582,7 @@ async def _assert_legacy_database_parity(
         assert not differences, differences
         prior_spend = 5 if reset_kind is not None and reset_kind != "scheduled" else 0
         assert results[-1]["LiteLLM_UserTable"][0]["spend"] == cost + prior_spend
+        assert results[-1]["LiteLLM_TagTable"][0]["spend"] == cost + (0 if reset_kind is None else 5)
         daily = results[-1]["LiteLLM_DailyUserSpend"][0]
         assert daily["compression_savings_spend"] > 0, results[-1]["LiteLLM_DailyUserSpend"]
         assert daily["prompt_caching_savings_spend"] != 0
@@ -2006,3 +2007,24 @@ async def test_customer_budget_reset_is_not_undone_by_an_organization_alias_load
     finally:
         release.set()
         await client.db.disconnect()
+
+
+@pytest.mark.parametrize("ledger_enabled", [False, True])
+@pytest.mark.asyncio
+async def test_spend_flush_drains_deliveries_stored_by_this_process_even_after_disabling_the_ledger(
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, ledger_enabled: bool
+):
+    from litellm.proxy.utils import ProxyUpdateSpend
+
+    writer: Final = DBSpendUpdateWriter()
+    async with _ledger_client(parity_database, monkeypatch) as client:
+        await _record_call(writer, "queued-before-flag-change")
+        await ProxyUpdateSpend.update_spend_logs(
+            0, client, None, proxy_server.proxy_logging_obj, _wire(client.spend_log_transactions)
+        )
+        monkeypatch.setattr(proxy_server, "general_settings", {"use_spend_logs_ledger": ledger_enabled})
+        await writer.db_update_spend_transaction_handler(client, 0, proxy_server.proxy_logging_obj)
+    with psycopg.connect(parity_database) as connection:
+        deliveries: Final = connection.execute('SELECT state::text FROM "LiteLLM_SpendLogDelivery"').fetchall()
+    assert deliveries == [("applied",)]
+    assert _key_spend(parity_database) == (0.25,)

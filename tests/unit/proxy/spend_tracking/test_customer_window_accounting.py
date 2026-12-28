@@ -193,7 +193,7 @@ async def test_real_cost_callback_keeps_customer_scalar_and_window_cost_once(
     status,
 ):
     writer, prisma = accounting_state[1:]
-    backend: Final = _RustBackend(monkeypatch) if ledger else accounting_state[0]
+    backend: Final = _RustBackend(monkeypatch)  # a customer request stores a delivery whatever the setting says
     monkeypatch.setattr(ps, "general_settings", {"use_spend_logs_ledger": ledger})
     monkeypatch.setattr(ps, "disable_spend_logs", disable_logs)
     now: Final = datetime.now(timezone.utc)
@@ -236,32 +236,24 @@ async def test_real_cost_callback_keeps_customer_scalar_and_window_cost_once(
     await drain_logging_tasks()
     assert tuple(backend.redis[counter.counter_key] for counter in counters) == (0.75, 0.75)
     window_rows: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
-    if ledger:
-        assert window_rows == ()
-        assert len(prisma.spend_log_transactions) == 1
-        contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
-        window_contributions: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
-        assert len(window_contributions) == 2
-        assert all(dict(row.increments)["spend"] == 0.75 for row in window_contributions)
-        scalar: Final = tuple(
-            row
-            for row in contributions
-            if row.table
-            in (
-                "LiteLLM_CustomerOrganizationTable",
-                "LiteLLM_CustomerTeamTable",
-                "LiteLLM_CustomerMemberTable",
-            )
+    assert window_rows == ()
+    assert len(prisma.spend_log_transactions) == 1
+    contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
+    window_contributions: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
+    assert len(window_contributions) == 2
+    assert all(dict(row.increments)["spend"] == 0.75 for row in window_contributions)
+    scalar: Final = tuple(
+        row
+        for row in contributions
+        if row.table
+        in (
+            "LiteLLM_CustomerOrganizationTable",
+            "LiteLLM_CustomerTeamTable",
+            "LiteLLM_CustomerMemberTable",
         )
-        assert len(scalar) == 3
-        assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
-    else:
-        assert len(window_rows) == 2
-        assert all(row["spend"] == 0.75 for row in window_rows)
-        scalar_rows: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
-        assert scalar_rows["customer_org_list_transactions"] == {"org": 0.75}
-        assert scalar_rows["customer_team_list_transactions"] == {"team": 0.75}
-        assert scalar_rows["customer_member_list_transactions"] == {"member": 0.75}
+    )
+    assert len(scalar) == 3
+    assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
 
 
 @pytest.mark.asyncio
@@ -384,7 +376,7 @@ async def test_admitted_windows_are_charged_during_policy_outage(
     accounting_state, monkeypatch: pytest.MonkeyPatch, member, ledger: bool, failure
 ):
     writer, prisma = accounting_state[1:]
-    backend: Final = _RustBackend(monkeypatch) if ledger else accounting_state[0]
+    backend: Final = _RustBackend(monkeypatch)  # a customer request stores a delivery whatever the setting says
     scopes: Final = (
         CustomerScopeAuth(key="customer_org", entity_id="org", budget_limits=LIMITS),
         *(
@@ -470,26 +462,17 @@ async def test_admitted_windows_are_charged_during_policy_outage(
         for counter in customer_window_counters(scope.key, scope.entity_id, LIMITS):
             assert backend.redis[counter.counter_key] == 0.75
     queued: Final = await writer.window_spend_update_queue.flush_and_get_aggregated_window_spend_transactions()
-    if ledger:
-        assert queued == ()
-        assert len(prisma.spend_log_transactions) == 1
-        contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
-        rows: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
-        assert len(rows) == 2 * len(scopes)
-        assert {dict(row.key)["entity_id"] for row in rows} == {scope.entity_id for scope in scopes}
-        assert {dict(row.key)["window_duration"] for row in rows} == {"1mo", "12mo"}
-        assert all(dict(row.increments)["spend"] == 0.75 for row in rows)
-        scalar: Final = tuple(row for row in contributions if row.table.startswith("LiteLLM_Customer"))
-        assert len(scalar) == len(scopes)
-        assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
-    else:
-        assert len(queued) == 2 * len(scopes)
-        assert {row["entity_id"] for row in queued} == {scope.entity_id for scope in scopes}
-        assert {row["window_duration"] for row in queued} == {"1mo", "12mo"}
-        assert all(row["spend"] == 0.75 for row in queued)
-        scalar_queued: Final = await writer.spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
-        for scope in scopes:
-            assert scalar_queued[f"{scope.key}_list_transactions"] == {scope.entity_id: 0.75}
+    assert queued == ()
+    assert len(prisma.spend_log_transactions) == 1
+    contributions: Final = project(prisma.spend_log_transactions[0]["accounting_payload"])
+    rows: Final = tuple(row for row in contributions if row.table == "LiteLLM_BudgetWindowSpend")
+    assert len(rows) == 2 * len(scopes)
+    assert {dict(row.key)["entity_id"] for row in rows} == {scope.entity_id for scope in scopes}
+    assert {dict(row.key)["window_duration"] for row in rows} == {"1mo", "12mo"}
+    assert all(dict(row.increments)["spend"] == 0.75 for row in rows)
+    scalar: Final = tuple(row for row in contributions if row.table.startswith("LiteLLM_Customer"))
+    assert len(scalar) == len(scopes)
+    assert all(dict(row.increments)["spend"] == 0.75 for row in scalar)
 
 
 def test_saved_window_start_names_the_counter_until_its_reset_passes():

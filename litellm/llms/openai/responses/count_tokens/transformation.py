@@ -24,6 +24,7 @@ from litellm.llms.anthropic.messages.native.utils import normalize_native_messag
 from litellm.llms.anthropic.messages.responses_adapters.transformation import (
     LiteLLMAnthropicToResponsesAPIAdapter,
 )
+from litellm.llms.vertex_ai.gemini.web_search_calls import without_gemini_web_search_calls
 from litellm.responses.utils import ResponsesAPIRequestUtils
 from litellm.types.llms.anthropic import AnthropicMessagesRequest, AnthropicOutputSchema
 from litellm.types.llms.openai import ResponsesAPIRequestParams, replayable_responses_input
@@ -450,7 +451,9 @@ def _restored(field: str, value: object, model: str, policy: DropPolicy) -> obje
         case "input", _:
             return replayable_responses_input(
                 responses_input_without_foreign_thought_signatures(
-                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(copy.deepcopy(value)),
+                    ResponsesAPIRequestUtils.restore_encrypted_content_item_ids_in_input(
+                        copy.deepcopy(without_gemini_web_search_calls(value))
+                    ),
                     model,
                     LlmProviders.OPENAI.value,
                 ),
