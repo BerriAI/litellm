@@ -1,5 +1,5 @@
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, TypedDict, cast
 
 import httpx
 from openai.types.responses import ResponseFunctionWebSearch
@@ -13,7 +13,8 @@ from litellm.litellm_core_utils.agentic_loop_settings import validated_max_agent
 from litellm.litellm_core_utils.allowed_tools_tool_choice import (
     NO_GATEWAY_TOOLS,
     GatewayTools,
-    allowed_tools_tool_choice_kept_on_follow_up,
+    allowed_tools_tool_choice_in_auto_mode,
+    is_allowed_tools_tool_choice,
 )
 from litellm.responses.litellm_completion_transformation.streaming_iterator import LiteLLMCompletionStreamingIterator
 from litellm.responses.mcp.request_context import MCPRequestContext
@@ -75,6 +76,10 @@ ROUND_CAP_NOTE: Final = EasyInputMessageParam(
 class _FollowUpRequest(ExtraItemsTypedDict, total=False, extra_items=object):
     input: ReadOnly[str | ResponseInputParam]
     model: ReadOnly[str]
+
+
+class _KeptToolChoice(TypedDict, total=False):
+    tool_choice: ReadOnly[object]
 
 
 def _output_items(response: ResponsesAPIResponse) -> Sequence[object]:
@@ -1086,35 +1091,39 @@ class MCPEnhancedStreamingIterator(BaseResponsesAPIStreamingIterator):
                 self._follow_up_history = cast(  # cast-ok: helper returns valid input items
                     "ResponseInputParam", follow_up_input
                 )
-
-                # Make follow-up call with streaming
-                follow_up_params: Final = self.original_request_params.copy()
-                follow_up_params.update(
-                    {
-                        "input": follow_up_input,
-                        "stream": True,
-                    }
-                )
             else:
                 return
-            follow_up_params.pop("tool_choice", None)
 
-            if self.tool_call_round >= self.max_tool_call_rounds:
-                # Hit the round cap: drop tools entirely so the model must
-                # answer in text instead of emitting another (unexecuted)
-                # tool call that would otherwise end the stream in silence.
-                follow_up_params.pop("tools", None)
-                follow_up_params.update({"input": [*follow_up_input, ROUND_CAP_NOTE]})
+            round_cap_reached: Final = self.tool_call_round >= self.max_tool_call_rounds
+            if round_cap_reached:
                 verbose_logger.warning(
                     "MCP auto-execute hit max_agentic_loops=%s; forcing a text-only follow-up.",
                     self.max_tool_call_rounds,
                 )
-            else:
-                follow_up_params.update(
-                    allowed_tools_tool_choice_kept_on_follow_up(self.original_request_params.get("tool_choice"))
+            # At the round cap the tools are dropped so the model must answer in text instead of
+            # emitting another (unexecuted) tool call that would otherwise end the stream in silence.
+            replaced_params: Final = frozenset(("input", "stream", "tool_choice"))
+            dropped_params: Final = replaced_params | {"tools"} if round_cap_reached else replaced_params
+            follow_up_params: Final = {
+                key: self.original_request_params[key] for key in self.original_request_params.keys() - dropped_params
+            }
+            kept_tool_choice: Final = (
+                _KeptToolChoice(
+                    tool_choice=allowed_tools_tool_choice_in_auto_mode(self.original_request_params.get("tool_choice"))
                 )
+                if not round_cap_reached
+                and is_allowed_tools_tool_choice(self.original_request_params.get("tool_choice"))
+                else _KeptToolChoice()
+            )
 
-            follow_up_response: Final = await aresponses(**_FollowUpRequest(**follow_up_params))
+            follow_up_response: Final = await aresponses(
+                **_FollowUpRequest(
+                    **follow_up_params,
+                    **kept_tool_choice,
+                    input=[*self._follow_up_history, ROUND_CAP_NOTE] if round_cap_reached else self._follow_up_history,
+                    stream=True,
+                )
+            )
 
             # Route the follow-up through the same base_iterator machinery as
             # the initial call so its completion is checked for further tool
