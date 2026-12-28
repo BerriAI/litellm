@@ -1,3 +1,4 @@
+import json
 import logging
 from collections.abc import Mapping
 from typing import Final
@@ -12,6 +13,7 @@ from litellm._logging_facilities import (
     apply_facility_levels,
     configure_logging_facilities,
     hold_to_proxy_filters,
+    operator_debug_level,
     resolve_facility_levels,
 )
 
@@ -299,3 +301,91 @@ def test_a_server_level_reaches_the_error_logger_of_every_supported_server(serve
         f"{server_logger}:ERROR:worker crashed",
         f"{server_logger}:INFO:started server process without a server level",
     ]
+
+
+_DEBUG_FLAG: Final = {"WORKER_CONFIG": json.dumps({"detailed_debug": True, "debug": False})}
+_INFO_FLAG: Final = {"WORKER_CONFIG": json.dumps({"detailed_debug": False, "debug": True})}
+_NO_FLAGS: Final = {"WORKER_CONFIG": json.dumps({"detailed_debug": False, "debug": False})}
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        pytest.param({}, None, id="nothing asked for"),
+        pytest.param(_DEBUG_FLAG, logging.DEBUG, id="--detailed_debug"),
+        pytest.param(_INFO_FLAG, logging.INFO, id="--debug"),
+        pytest.param({"LITELLM_LOG": "debug"}, logging.DEBUG, id="LITELLM_LOG, any case"),
+        pytest.param(_NO_FLAGS | {"LITELLM_LOG": "ERROR"}, logging.ERROR, id="LITELLM_LOG when no flag is on"),
+        pytest.param(_INFO_FLAG | {"LITELLM_LOG": "DEBUG"}, logging.INFO, id="a flag beats LITELLM_LOG"),
+        pytest.param({"LITELLM_LOG": "verbose"}, None, id="an unknown LITELLM_LOG asks for nothing"),
+        pytest.param({"WORKER_CONFIG": "/etc/litellm/worker.json"}, None, id="a WORKER_CONFIG file path has no flags"),
+    ],
+)
+def test_operator_debug_level_reads_the_flags_then_litellm_log(environ: Mapping[str, str], expected: int | None):
+    assert operator_debug_level(environ) == expected
+
+
+def _lines_logged_with(environ: Mapping[str, str], raw: Mapping[str, object]) -> list[str]:
+    manager, handler = _isolated_loggers()
+    configure_logging_facilities(raw, get_logger=manager.getLogger, environ=environ)
+    for name in ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "LiteLLM Proxy.database", "LiteLLM Proxy.access"):
+        manager.getLogger(name).debug("debug line")
+        manager.getLogger(name).info("info line")
+    return handler.messages
+
+
+_QUIET_CONFIG: Final = {"level": "ERROR", "facilities": {"access": "WARNING"}}
+_DEBUGGED: Final = ("LiteLLM", "LiteLLM Router", "LiteLLM Proxy", "LiteLLM Proxy.database")
+
+
+@pytest.mark.parametrize(
+    ("environ", "expected"),
+    [
+        pytest.param({}, [], id="config alone keeps every facility quiet"),
+        pytest.param(
+            _DEBUG_FLAG,
+            [f"{name}:{level}:{level.lower()} line" for name in _DEBUGGED for level in ("DEBUG", "INFO")],
+            id="--detailed_debug shows debug lines",
+        ),
+        pytest.param(_INFO_FLAG, [f"{name}:INFO:info line" for name in _DEBUGGED], id="--debug shows info lines"),
+        pytest.param(
+            {"LITELLM_LOG": "DEBUG"},
+            [f"{name}:{level}:{level.lower()} line" for name in _DEBUGGED for level in ("DEBUG", "INFO")],
+            id="LITELLM_LOG=DEBUG shows debug lines",
+        ),
+    ],
+)
+def test_debug_flags_and_litellm_log_beat_a_quieter_configured_level_but_never_turn_on_the_access_log(
+    environ: Mapping[str, str], expected: list[str]
+):
+    assert _lines_logged_with(environ, _QUIET_CONFIG) == expected
+
+
+@pytest.mark.parametrize("environ", [{"LITELLM_LOG": "ERROR"}, {"LITELLM_LOG": "CRITICAL"}, _INFO_FLAG])
+def test_a_quieter_flag_or_litellm_log_never_hides_a_line_the_config_asked_for(environ: Mapping[str, str]):
+    lines: Final = _lines_logged_with(environ, {"level": "DEBUG"})
+
+    assert lines == [
+        f"{name}:{level}:{level.lower()} line"
+        for name in (*_DEBUGGED, "LiteLLM Proxy.access")
+        for level in ("DEBUG", "INFO")
+    ]
+
+
+def test_debug_flags_leave_the_server_and_access_facilities_at_their_configured_level():
+    levels: Final = resolve_facility_levels(_settings({"level": "ERROR", "facilities": {"access": "INFO"}}), logging.DEBUG)
+
+    assert levels == {
+        LogFacility.ACCESS: logging.INFO,
+        LogFacility.DATABASE: logging.DEBUG,
+        LogFacility.PROXY: logging.DEBUG,
+        LogFacility.ROUTER: logging.DEBUG,
+        LogFacility.SDK: logging.DEBUG,
+        LogFacility.SERVER: logging.ERROR,
+    }
+
+
+def test_a_facility_the_config_leaves_out_is_left_alone_by_the_debug_flags():
+    assert resolve_facility_levels(_settings({"facilities": {"router": "ERROR"}}), logging.DEBUG) == {
+        LogFacility.ROUTER: logging.DEBUG
+    }

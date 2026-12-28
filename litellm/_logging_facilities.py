@@ -1,7 +1,9 @@
 """Named logging facilities, each with its own level, configured from the proxy's ``logging_settings`` block."""
 
 import functools
+import json
 import logging
+import os
 from collections.abc import Callable, Iterator, Mapping
 from enum import Enum
 from types import MappingProxyType
@@ -100,10 +102,54 @@ def _facility_level(facility: LogFacility, settings: LoggingSettings) -> int | N
     return None if name is None else _LEVELS[name]
 
 
-def resolve_facility_levels(settings: LoggingSettings) -> Mapping[LogFacility, int]:
-    """The level to set on each facility. A facility left out keeps whatever level its loggers already have."""
+OPERATOR_DEBUG_FACILITIES: Final = frozenset(
+    {LogFacility.DATABASE, LogFacility.PROXY, LogFacility.ROUTER, LogFacility.SDK}
+)
+WORKER_CONFIG_ENV: Final = "WORKER_CONFIG"
+LITELLM_LOG_ENV: Final = "LITELLM_LOG"
+
+
+def _worker_config_flags(environ: Mapping[str, str]) -> Mapping[str, object]:
+    try:
+        decoded: Final[object] = json.loads(environ.get(WORKER_CONFIG_ENV, ""))
+    except ValueError:
+        return MappingProxyType({})
+    return MappingProxyType({str(k): v for k, v in decoded.items()}) if isinstance(decoded, dict) else MappingProxyType({})
+
+
+def operator_debug_level(environ: Mapping[str, str]) -> int | None:
+    """The level an operator asked for outside config.yaml: ``--detailed_debug`` is DEBUG, ``--debug`` is INFO, and
+    without either flag ``LITELLM_LOG`` names it. The flags reach every worker through ``WORKER_CONFIG``."""
+    flags: Final = _worker_config_flags(environ)
+    if flags.get("detailed_debug") is True:
+        return logging.DEBUG
+    if flags.get("debug") is True:
+        return logging.INFO
+    wanted: Final = environ.get(LITELLM_LOG_ENV, "").strip().upper()
+    return next((level for name, level in _LEVELS.items() if name == wanted), None)
+
+
+def _with_operator_level(facility: LogFacility, level: int, operator_level: int | None) -> int:
+    if operator_level is None or facility not in OPERATOR_DEBUG_FACILITIES:
+        return level
+    return min(level, operator_level)
+
+
+def resolve_facility_levels(settings: LoggingSettings, operator_level: int | None = None) -> Mapping[LogFacility, int]:
+    """The level to set on each facility. A facility left out keeps whatever level its loggers already have.
+
+    ``operator_level`` (``--detailed_debug``, ``--debug`` or ``LITELLM_LOG``) only ever makes the database, proxy,
+    router and sdk facilities more verbose than their configured level, so turning debugging on during an incident
+    shows debug lines whatever config.yaml says, while a quiet ``LITELLM_LOG`` never hides a line the config asked
+    for. The access and server facilities keep their configured level."""
     resolved: Final = ((facility, _facility_level(facility, settings)) for facility in LogFacility)
-    return MappingProxyType({facility: level for facility, level in resolved if level is not None})
+    return MappingProxyType(
+        {
+            facility: _with_operator_level(facility, level, operator_level)
+            for facility, level in resolved
+            if level is not None
+        }
+    )
 
 
 class LiteLLMStreamHandler(logging.StreamHandler):
@@ -245,16 +291,19 @@ ACCESS_LOG_OFF: Final = logging.CRITICAL + 1
 
 
 def configure_logging_facilities(
-    raw_settings: object, get_logger: Callable[[str], logging.Logger] = logging.getLogger
+    raw_settings: object,
+    get_logger: Callable[[str], logging.Logger] = logging.getLogger,
+    environ: Mapping[str, str] | None = None,
 ) -> LoggingSettings:
     """Validate the ``logging_settings`` config block (None when absent) and apply its levels.
 
     The structured access log is opt-in. Only an access level from the block turns it on, and then the server's
     own access line goes off through ``disabled``, since a dictConfig applied in each worker, such as the JSON log
-    config or ``--log_config``, hands ``uvicorn.access`` a handler again.
+    config or ``--log_config``, hands ``uvicorn.access`` a handler again. ``--detailed_debug``, ``--debug`` and
+    ``LITELLM_LOG``, read from ``environ``, win over a quieter configured level, see ``resolve_facility_levels``.
     """
     settings: Final = LoggingSettings.model_validate(raw_settings if raw_settings is not None else {})
-    levels: Final = resolve_facility_levels(settings)
+    levels: Final = resolve_facility_levels(settings, operator_debug_level(os.environ if environ is None else environ))
     apply_facility_levels(levels, get_logger)
     hold_to_proxy_filters(get_logger(DATABASE_LOGGER_NAME), shown_as_proxy=LogFacility.DATABASE not in levels)
     hold_to_proxy_filters(get_logger(ACCESS_LOGGER_NAME), shown_as_proxy=False)

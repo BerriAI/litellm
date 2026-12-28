@@ -5788,3 +5788,35 @@ def test_control_plane_migration_failure_is_nonzero_and_does_not_disclose_dsn(mo
     assert result.exit_code != 0
     assert "Control-plane migration failed" in result.output
     assert "private-password" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("flags", "litellm_log", "expected"),
+    [
+        pytest.param([], None, logging.ERROR, id="config alone"),
+        pytest.param(["--detailed_debug"], None, logging.DEBUG, id="--detailed_debug beats the config level"),
+        pytest.param(["--debug"], None, logging.INFO, id="--debug beats the config level"),
+        pytest.param([], "DEBUG", logging.DEBUG, id="LITELLM_LOG beats the config level"),
+        pytest.param([], "CRITICAL", logging.ERROR, id="a quieter LITELLM_LOG leaves the config level"),
+    ],
+)
+def test_debug_flags_and_litellm_log_beat_a_quieter_logging_settings_level(
+    tmp_path: Path, flags: list[str], litellm_log: str | None, expected: int
+) -> None:
+    from litellm._logging import verbose_db_logger, verbose_logger, verbose_proxy_logger, verbose_router_logger
+    from litellm._logging_facilities import configure_logging_facilities
+
+    config_path: Final = tmp_path / "config.yaml"
+    config_path.write_text(yaml.dump({"model_list": [], "logging_settings": {"facilities": {"database": "ERROR"}}}))
+    unrelated: Final = ("DATABASE_URL", "DIRECT_URL", "JSON_LOGS", "CONFIG_FILE_PATH", "LITELLM_LOG", "WORKER_CONFIG")
+    env: Final = {k: v for k, v in os.environ.items() if k not in unrelated}
+    litellm_log_env: Final = {} if litellm_log is None else {"LITELLM_LOG": litellm_log}
+    restored: Final = [(lg, lg.level) for lg in (verbose_logger, verbose_router_logger, verbose_proxy_logger)]
+    try:
+        with patch.dict(os.environ, env | litellm_log_env, clear=True):
+            run_server.main(["--config", str(config_path), *flags, "--skip_server_startup"], standalone_mode=False)
+        assert verbose_db_logger.level == expected
+    finally:
+        for restored_logger, level in restored:
+            restored_logger.setLevel(level)
+        configure_logging_facilities(None, environ={})
