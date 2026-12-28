@@ -904,14 +904,18 @@ def runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
     )
 
 
+def credentials_skip_comma_batch(request_fields: Mapping[str, object]) -> bool:
+    return not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
+        request_fields.get("api_base")
+    )
+
+
 def parsed_body_skips_comma_batch(request: Request) -> bool:
     from litellm.proxy.litellm_pre_call_utils import is_cursor_responses_request
 
     body: Final = safe_get_request_parsed_body(request)
     return body is not None and (
-        not is_blank_credential(body.get("api_key"))
-        or not is_blank_credential(body.get("api_base"))
-        or is_cursor_responses_request(get_request_route(request), body)
+        credentials_skip_comma_batch(body) or is_cursor_responses_request(get_request_route(request), body)
     )
 
 
