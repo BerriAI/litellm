@@ -80,7 +80,7 @@ from litellm.llms.base_llm.guardrail_translation.utils import (
     with_speech_style,
 )
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end
+from litellm.proxy.common_utils.sse_keepalive import last_sse_frame_end, split_complete_sse_frames
 from litellm.proxy.guardrails.anthropic_sse import (
     anthropic_sse_blocks,
     anthropic_sse_chunks_of_events,
@@ -227,6 +227,145 @@ def _unfinished_placeholder_length(text: str, starts: _PlaceholderStarts) -> int
     )
 
 
+_TokenCounts: TypeAlias = Mapping[str, int]
+_NO_COUNTS: Final[_TokenCounts] = MappingProxyType({})
+
+
+def _complete_sse_frames(complete: bytes) -> tuple[bytes, ...]:
+    frames: list[bytes] = []
+    start = 0
+    for match in _SSE_FRAME_END.finditer(complete):
+        frames.append(complete[start : match.end()])
+        start = match.end()
+    return tuple(frames)
+
+
+def _sse_frame_newline(frame: bytes) -> bytes:
+    return b"\r\n" if b"\r\n" in frame else b"\n"
+
+
+def _sse_frame_event(frame: bytes) -> dict[str, object] | None:
+    try:
+        text: Final = frame.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    payloads: Final = tuple(
+        line[5:].lstrip() for raw_line in text.splitlines() if (line := raw_line.rstrip("\r")).startswith("data:")
+    )
+    if len(payloads) != 1 or not payloads[0] or payloads[0] == "[DONE]":
+        return None
+    try:
+        event: Final = _DECODED_JSON.validate_python(json.loads(payloads[0]))
+    except (ValueError, RecursionError, TypeError):
+        return None
+    return event if isinstance(event, dict) else None
+
+
+def _rewritten_sse_frame(frame: bytes, event: Mapping[str, object]) -> bytes:
+    newline: Final = _sse_frame_newline(frame)
+    event_type: Final = event.get("type")
+    payload: Final = json.dumps(event, ensure_ascii=False).encode("utf-8")
+    prefix: Final = b"event: " + str(event_type).encode("utf-8") + newline if isinstance(event_type, str) else b""
+    return prefix + b"data: " + payload + newline + newline
+
+
+class _AnthropicSsePiiUnmasker:
+    """Restore placeholders in Anthropic SSE text, holding a suffix that may still grow into one."""
+
+    def __init__(self, pii_tokens: Mapping[str, str], reused: _TokenCounts) -> None:
+        self._pii_tokens: Final = pii_tokens
+        self._reused: Final = reused
+        self._starts: Final = _placeholder_starts(pii_tokens)
+        self._block_types: dict[int, str] = {}  # mutable-ok: filled as content blocks start
+        self._held: dict[int, str] = {}  # mutable-ok: unfinished placeholder suffix per text block
+        self._streamed: dict[int, _TokenCounts] = {}  # mutable-ok: restored placeholder counts per text block
+
+    def feed(self, frame: bytes) -> tuple[bytes, ...]:
+        event: Final = _sse_frame_event(frame)
+        if event is None:
+            return (frame,)
+        event_type: Final = event.get("type")
+        if event_type == "content_block_start":
+            return self._started(frame, event)
+        if event_type == "content_block_delta":
+            return self._delta(frame, event)
+        if event_type == "content_block_stop":
+            return (*self._flush_block(event.get("index")), frame)
+        if event_type in ("message_stop", "error"):
+            return (*self._flush_all(), frame)
+        return (frame,)
+
+    def finish(self, tail: bytes) -> tuple[bytes, ...]:
+        leftover: Final = (tail,) if tail else ()
+        return (*self._flush_all(), *leftover)
+
+    def _started(self, frame: bytes, event: Mapping[str, object]) -> tuple[bytes, ...]:
+        index: Final = event.get("index")
+        block: Final = event.get("content_block")
+        if not isinstance(index, int) or not isinstance(block, dict):
+            return (frame,)
+        block_type: Final = block.get("type")
+        self._block_types[index] = block_type if isinstance(block_type, str) else ""
+        if self._block_types[index] != "text" or not isinstance(block.get("text"), str) or not block["text"]:
+            return (frame,)
+        ready, held = self._split_ready(index, str(block["text"]))
+        self._held[index] = held
+        if ready == block["text"]:
+            return (frame,)
+        return (_rewritten_sse_frame(frame, {**event, "content_block": {**block, "text": ready}}),)
+
+    def _delta(self, frame: bytes, event: Mapping[str, object]) -> tuple[bytes, ...]:
+        index: Final = event.get("index")
+        delta: Final = event.get("delta")
+        if (
+            not isinstance(index, int)
+            or not isinstance(delta, dict)
+            or delta.get("type") != "text_delta"
+            or not isinstance(delta.get("text"), str)
+            or self._block_types.get(index, "text") != "text"
+        ):
+            return (frame,)
+        ready, held = self._split_ready(index, self._held.get(index, "") + delta["text"])
+        self._held[index] = held
+        if ready == delta["text"] and not held:
+            return (frame,)
+        return (_rewritten_sse_frame(frame, {**event, "delta": {**delta, "text": ready}}),)
+
+    def _flush_block(self, index: object) -> tuple[bytes, ...]:
+        if not isinstance(index, int):
+            return ()
+        held: Final = self._held.pop(index, "")
+        if not held:
+            return ()
+        restored: Final = OPTIONAL_PresidioPIIMasking._unmask_pii_text(
+            held, self._pii_tokens, self._reused, self._streamed.get(index, _NO_COUNTS)
+        )
+        event: Final = {
+            "type": "content_block_delta",
+            "index": index,
+            "delta": {"type": "text_delta", "text": restored},
+        }
+        return (f"event: content_block_delta\ndata: {json.dumps(event, ensure_ascii=False)}\n\n".encode(),)
+
+    def _flush_all(self) -> tuple[bytes, ...]:
+        return tuple(frame for index in tuple(self._held) for frame in self._flush_block(index))
+
+    def _split_ready(self, index: int, text: str) -> tuple[str, str]:
+        unfinished: Final = _unfinished_placeholder_length(text, self._starts)
+        ready: Final = text[: len(text) - unfinished]
+        held: Final = text[len(ready) :]
+        streamed: Final = self._streamed.get(index, _NO_COUNTS)
+        restored_ready: Final = OPTIONAL_PresidioPIIMasking._unmask_pii_text(
+            ready, self._pii_tokens, self._reused, streamed
+        )
+        if any(character in ready for character in self._starts.first_characters):
+            self._streamed[index] = {
+                **streamed,
+                **{token: streamed.get(token, 0) + n for token in self._pii_tokens if (n := ready.count(token))},
+            }
+        return restored_ready, held
+
+
 def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
     """The request's placeholder map without entries a client sent that are not text."""
     if not isinstance(pii_tokens, Mapping):
@@ -236,10 +375,6 @@ def _string_pii_tokens(pii_tokens: object) -> Mapping[str, str]:
         for token, original in cast("Mapping[object, object]", pii_tokens).items()  # cast-ok: checked per entry
         if isinstance(token, str) and isinstance(original, str)
     }
-
-
-_TokenCounts: TypeAlias = Mapping[str, int]
-_NO_COUNTS: Final[_TokenCounts] = MappingProxyType({})
 
 
 def _reused_pii_tokens(metadata: Mapping[str, object]) -> _TokenCounts:
@@ -2343,6 +2478,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         streamed_tokens: Mapping[int, _TokenCounts] = {}  # rebind-ok: counts each choice's streamed placeholders
         last_text_chunk: ModelResponseStream | None = None  # rebind-ok: the latest text chunk shapes a flush chunk
         saw_non_chat_chunk = False
+        sse_pending = b""  # rebind-ok: unterminated SSE tail carried to the next bytes chunk
+        sse_unmasker: _AnthropicSsePiiUnmasker | None = None  # rebind-ok: set once the stream is Anthropic SSE
+        sse_fallback = False  # rebind-ok: non-Anthropic byte streams keep the per-chunk rewrite
         try:
             async for chunk in response:
                 if isinstance(chunk, ModelResponseStream):
@@ -2357,12 +2495,39 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         )
                         yield unmasked_chunk
                 elif isinstance(chunk, bytes):
-                    if pii_tokens:
-                        yield self._unmask_sse_bytes_chunk(chunk, dict(pii_tokens))
-                    else:
+                    if not pii_tokens:
                         yield chunk
+                        continue
+                    sse_pending += chunk
+                    complete, sse_pending = split_complete_sse_frames(sse_pending)
+                    if not complete:
+                        continue
+                    if sse_unmasker is None and not sse_fallback:
+                        if is_anthropic_sse_stream((complete,)):
+                            sse_unmasker = _AnthropicSsePiiUnmasker(pii_tokens, reused)
+                        elif b"data:" in complete:
+                            sse_fallback = True
+                        else:
+                            yield complete
+                            continue
+                    if sse_fallback or sse_unmasker is None:
+                        yield self._unmask_sse_bytes_chunk(complete, dict(pii_tokens))
+                        continue
+                    for frame in _complete_sse_frames(complete):
+                        for unmasked_frame in sse_unmasker.feed(frame):
+                            yield unmasked_frame
                     continue
                 else:
+                    if sse_unmasker is not None:
+                        for unmasked_frame in sse_unmasker.finish(sse_pending):
+                            yield unmasked_frame
+                        sse_pending = b""
+                        sse_unmasker = None
+                    elif sse_pending:
+                        yield (
+                            self._unmask_sse_bytes_chunk(sse_pending, dict(pii_tokens)) if pii_tokens else sse_pending
+                        )
+                        sse_pending = b""
                     if not saw_non_chat_chunk:
                         for buffered_chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                             yield buffered_chunk
@@ -2374,6 +2539,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     saw_non_chat_chunk = True
                     yield chunk
 
+            if sse_unmasker is not None:
+                for unmasked_frame in sse_unmasker.finish(sse_pending):
+                    yield unmasked_frame
+                return
+            if sse_pending:
+                yield self._unmask_sse_bytes_chunk(sse_pending, dict(pii_tokens)) if pii_tokens else sse_pending
+
             if saw_non_chat_chunk:
                 return
 
@@ -2384,6 +2556,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         except Exception as e:
             verbose_proxy_logger.error("Error in PII streaming processing: %s", e)
+            if sse_unmasker is not None:
+                for unmasked_frame in sse_unmasker.finish(sse_pending):
+                    yield unmasked_frame
+            elif sse_pending:
+                yield sse_pending
             for chunk in chain(_held_text_chunk(last_text_chunk, held_text), remaining_chunks):
                 yield chunk
 
