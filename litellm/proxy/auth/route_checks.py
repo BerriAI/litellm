@@ -926,15 +926,18 @@ class RouteChecks:
         ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
         further decoding of it, since the upstream may decode an escape the forwarder left in place.
         """
+        prefix: Final = next(
+            (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
+        )
+        return (route,) if prefix is None else RouteChecks.routes_forwarded_under(prefix, route)
+
+    @staticmethod
+    def routes_forwarded_under(prefix: str, route: str) -> tuple[str, ...]:
+        """Every path the upstream of the pass-through at ``prefix`` may read ``route`` as."""
         from litellm.proxy.pass_through_endpoints.pass_through_endpoints import (  # noqa: PLC0415  # pass-through endpoints import this module
             HttpPassThroughEndpointHelpers,
         )
 
-        prefix: Final = next(
-            (prefix for prefix in _PROXY_CREDENTIAL_PASS_THROUGH_ROUTES if route.startswith(prefix + "/")), None
-        )
-        if prefix is None:
-            return (route,)
         decodings: Final = tuple(
             accumulate(
                 range(_MAX_PASS_THROUGH_PATH_DECODE_ROUNDS),
