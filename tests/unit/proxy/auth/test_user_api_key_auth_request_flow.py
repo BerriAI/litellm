@@ -3983,22 +3983,24 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_path, query_string, general_settings, model_alias_map, is_allowed",
+    "route_path, query_string, general_settings, model_alias_map, cli_model, is_allowed",
     [
-        ("/v1/images/generations", b"", {"image_generation_model": "pinned-bedrock"}, {}, False),
-        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {}, True),
-        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {"region-optin": "pinned-bedrock"}, False),
-        ("/v1/images/generations", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, True),
-        ("/v1/images/edits", b"", {"image_generation_model": "pinned-bedrock"}, {}, False),
-        ("/v1/images/edits", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, True),
-        ("/v1/chat/completions", b"", {"image_generation_model": "pinned-bedrock"}, {}, True),
-        ("/v1/images/generations", b"", {"completion_model": "pinned-bedrock"}, {}, True),
-        ("/v1/images/edits", b"", {"completion_model": "pinned-bedrock"}, {}, False),
-        ("/v1/chat/completions", b"", {"completion_model": "pinned-bedrock"}, {}, False),
-        ("/v1/moderations", b"", {"completion_model": "pinned-bedrock"}, {}, True),
-        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, False),
-        ("/v1/audio/transcriptions", b"", {"completion_model": "pinned-bedrock"}, {}, True),
-        ("/v1/chat/completions", b"", {"moderation_model": "pinned-bedrock"}, {}, True),
+        ("/v1/images/generations", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {}, None, True),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {"region-optin": "pinned-bedrock"}, None, False),
+        ("/v1/images/generations", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/edits", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/images/edits", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/chat/completions", b"", {"image_generation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/generations", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/images/edits", b"", {"completion_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/chat/completions", b"", {"completion_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/moderations", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, None, False),
+        ("/v1/audio/transcriptions", b"", {"completion_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/chat/completions", b"", {"moderation_model": "pinned-bedrock"}, {}, None, True),
+        ("/v1/moderations", b"", {"moderation_model": "pinned-bedrock"}, {}, "openai-images", True),
+        ("/v1/moderations", b"", {}, {}, "pinned-bedrock", False),
     ],
     ids=[
         "generation_default_pinned",
@@ -4015,6 +4017,8 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
         "moderation_serves_the_moderation_default",
         "transcription_does_not_serve_the_chat_default",
         "chat_does_not_serve_the_moderation_default",
+        "moderation_serves_the_cli_model_ahead_of_the_moderation_default",
+        "moderation_serves_a_pinned_cli_model",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
@@ -4023,6 +4027,7 @@ async def test_body_aws_fields_are_judged_against_the_image_generation_model_the
     query_string: bytes,
     general_settings: Mapping[str, str],
     model_alias_map: Mapping[str, str],
+    cli_model: str | None,
     is_allowed: bool,
 ) -> None:
     from litellm.proxy.proxy_server import app
@@ -4058,6 +4063,7 @@ async def test_body_aws_fields_are_judged_against_the_image_generation_model_the
     for name, attribute in attributes.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
     monkeypatch.setattr(litellm, "model_alias_map", dict(model_alias_map))
+    monkeypatch.setattr(litellm.proxy.proxy_server, "user_model", cli_model)
     route: Final = next(
         candidate
         for candidate in app.routes

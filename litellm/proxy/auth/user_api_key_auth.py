@@ -524,7 +524,9 @@ async def body_check_served_models(
         general_settings.get("completion_model")
         if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
         else None,
-        general_settings.get("moderation_model") if dispatch is not None and dispatch.kind == "moderation" else None,
+        general_settings.get("moderation_model")
+        if dispatch is not None and dispatch.kind == "moderation" and not cli_model
+        else None,
     )
     group_alias: Final = router_settings.get("model_group_alias")
     served: Final = (
