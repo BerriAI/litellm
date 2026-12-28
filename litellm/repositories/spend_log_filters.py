@@ -1,8 +1,20 @@
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from typing import Final
 
 from pydantic import BaseModel, Field
 
+from litellm.constants import DAYS_IN_A_MONTH
 from litellm.repositories.rust_database import utc_instant
+
+
+def model_metric_window(
+    start: datetime | None, end: datetime | None, days: int = DAYS_IN_A_MONTH
+) -> tuple[datetime, datetime]:
+    now: Final = datetime.now(timezone.utc)
+    return (
+        utc_instant(start) if start is not None else now - timedelta(days=days),
+        utc_instant(end) if end is not None else now,
+    )
 
 
 class SpendLogFilters(BaseModel, frozen=True, extra="forbid", ser_json_inf_nan="strings"):

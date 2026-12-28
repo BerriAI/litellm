@@ -24,10 +24,13 @@ def marker(gateway: Gateway) -> Iterator[str]:
                          ('last',interval '23:59:59.999','success'),
                          ('next',interval '1 day','success')) t(label,delta,status)
            ), spend AS (
-            INSERT INTO "LiteLLM_SpendLogs" (request_id,call_type,api_key,spend,"startTime","endTime",metadata,model)
+            INSERT INTO "LiteLLM_SpendLogs" (
+                request_id,call_type,api_key,spend,"startTime","endTime",metadata,model,"user",end_user
+            )
             SELECT marker || label,'acompletion',marker,0,stamp,stamp,
                    jsonb_build_object('guardrail_information',jsonb_build_array(
-                       jsonb_build_object('guardrail_id',marker,'guardrail_status',status))),marker
+                       jsonb_build_object('guardrail_id',marker,'guardrail_status',status))),marker,
+                   marker || 'user_' || label,marker || 'end_' || label
             FROM runs
            ), guards AS (
             INSERT INTO "LiteLLM_SpendLogGuardrailIndex" (request_id,guardrail_id,policy_id,start_time)
@@ -84,6 +87,23 @@ def test_explicit_log_times_do_not_expand_to_day_boundaries_or_lose_microseconds
         )
         assert _ids(page) == tuple(marker + label for label in labels)
         assert page["total"] == len(labels)
+
+
+@pytest.mark.parametrize(("facet", "prefix"), (("users", "user_"), ("end_users", "end_")))
+def test_spend_facets_page_only_identities_in_the_exact_window(
+    gateway: Gateway, marker: str, facet: str, prefix: str
+) -> None:
+    path: Final = f"/management/v1/spend_logs/{facet}"
+    params: Final = {
+        "q": marker,
+        "filter[startTime][gte]": f"{DAY}T23:59:59.000001Z",
+        "filter[startTime][lte]": f"{DAY}T23:59:59.999Z",
+        "page_size": "1",
+    }
+    for page, expected in enumerate(("last", "part"), 1):
+        result: Final = gateway.get(path, {**params, "page": str(page)})
+        assert result["data"] == [marker + prefix + expected]
+        assert object_value(result["meta"])["has_more"] is (page == 1)
 
 
 def test_guardrail_actions_filter_before_pagination_and_count(gateway: Gateway, marker: str) -> None:

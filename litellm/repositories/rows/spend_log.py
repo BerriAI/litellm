@@ -838,7 +838,7 @@ class SpendLogRowsRepository:
         use_writer: bool = False,
     ) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.recent_identities(
-            (rust_database.utc(start), rust_database.utc(end)),
+            (rust_database.utc_instant(start), rust_database.utc_instant(end)),
             (end_user, search),
             (all_rows, owner, list(teams)),
             (scan_limit, take, skip),

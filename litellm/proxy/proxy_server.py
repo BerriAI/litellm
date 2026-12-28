@@ -238,8 +238,8 @@ from litellm.proxy.management_helpers.utils import management_endpoint_span_wrap
 from litellm.repositories import database as database_runtime
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories.rust_database import utc_instant
 from litellm.repositories.chunked_in import fetch_in_chunks
+from litellm.repositories.spend_log_filters import model_metric_window
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
     STRATEGY_ROUTER_PARAM_FIELDS,
@@ -418,7 +418,6 @@ from litellm.constants import (
     APSCHEDULER_MISFIRE_GRACE_TIME,
     APSCHEDULER_REPLACE_EXISTING,
     CLI_SSO_SESSION_TTL_SECONDS,
-    DAYS_IN_A_MONTH,
     DEFAULT_HEALTH_CHECK_INTERVAL,
     DEFAULT_MANAGEMENT_OBJECT_IN_MEMORY_CACHE_TTL,
     DEFAULT_MAX_LRU_CACHE_SIZE,
@@ -20173,16 +20172,6 @@ async def model_info_v2(
     )
 
 
-def _model_metric_window(
-    start: datetime | None, end: datetime | None, days: int = DAYS_IN_A_MONTH
-) -> tuple[datetime, datetime]:
-    now: Final = datetime.now(timezone.utc)
-    return (
-        utc_instant(start) if start is not None else now - timedelta(days=days),
-        utc_instant(end) if end is not None else now,
-    )
-
-
 def _model_timing_response(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     def point(row: Mapping[str, object]) -> str:
         return str(row["point"])
@@ -20219,7 +20208,7 @@ async def model_streaming_metrics(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    start, end = _model_metric_window(startTime, endTime, days=7)
+    start, end = model_metric_window(startTime, endTime, days=7)
     is_same_day: Final = start.date() == end.date()
     metrics: Final = database_rows.SpendLogRowsRepository(prisma_client)
     db_response: Final = (
@@ -20254,7 +20243,7 @@ async def model_metrics(
             param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    start, end = _model_metric_window(startTime, endTime)
+    start, end = model_metric_window(startTime, endTime)
 
     if api_key is None or api_key == "undefined":
         api_key = "null"
@@ -20298,7 +20287,7 @@ async def model_metrics_slow_responses(
     if customer is None or customer == "undefined":
         customer = "null"
 
-    start, end = _model_metric_window(startTime, endTime)
+    start, end = model_metric_window(startTime, endTime)
 
     alerting_threshold = (
         proxy_logging_obj.slack_alerting_instance.alerting_threshold or DEFAULT_SLACK_ALERTING_THRESHOLD
@@ -20335,7 +20324,7 @@ async def model_metrics_exceptions(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    start, end = _model_metric_window(startTime, endTime)
+    start, end = model_metric_window(startTime, endTime)
 
     db_response: Final = await database_rows.ErrorLogsRowsRepository(prisma_client).model_exception_counts(
         start, end, _selected_model_group
