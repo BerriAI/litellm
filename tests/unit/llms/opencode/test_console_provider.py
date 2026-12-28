@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import itertools
 import json
 from collections.abc import Mapping
 from datetime import datetime
@@ -1606,9 +1607,11 @@ async def test_go_generate_content_signs_an_open_tool_call_the_caller_sent_witho
             api_key="console-key",
             extra_headers={"x-opencode-session": "conversation-1"},
         )
-    sent_parts: Final = [
-        part for content in json.loads(route.calls.last.request.content)["contents"] for part in content["parts"]
-    ]
+    sent_parts: Final = list(
+        itertools.chain.from_iterable(
+            content["parts"] for content in json.loads(route.calls.last.request.content)["contents"]
+        )
+    )
     signatures: Final = [
         part.get("thoughtSignature") or part.get("thought_signature")
         for part in sent_parts
