@@ -105,7 +105,7 @@ export function SpendBudgetCell({
       <div className="whitespace-nowrap text-xs">
         <span className="font-medium tabular-nums text-foreground">{spendText}</span>{" "}
         <span className="text-muted-foreground">{budgetLabel}</span>
-        {ownBudget === null && <InheritedBudgetHint gates={inheritedGates} />}
+        {ownBudget === null && <InheritedBudgetHint gates={inheritedGates} keyHasBudget={window !== null} />}
       </div>
       {hasBudget && (
         <Meter value={meterSpendValue} max={budget} aria-valuetext={meterValueText}>

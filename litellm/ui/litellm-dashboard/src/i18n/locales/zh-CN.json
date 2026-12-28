@@ -10225,7 +10225,8 @@
         "user": "用户"
       },
       "memberAlias": "{{team}} 中的 {{member}}",
-      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算：",
+      "introWithKeyBudget": "此密钥的费用还计入以下预算："
     },
     "appliedBudgets": {
       "title": "适用的预算",
