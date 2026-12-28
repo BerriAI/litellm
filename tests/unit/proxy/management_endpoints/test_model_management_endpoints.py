@@ -428,6 +428,18 @@ class MockProxyConfig:
         return ReconcileOutcome(still_desired=frozenset(), live_after=frozenset())
 
 
+def _router_with_access_groups(team_id: str | None, access_groups: list[str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "holder",
+                "litellm_params": {"model": "openai/gpt-5.4-nano", "api_key": "sk-your-key"},
+                "model_info": {"id": "holder", "access_groups": access_groups, **({"team_id": team_id} if team_id else {})},
+            }
+        ]
+    )
+
+
 class TestModelManagementAuthChecks:
     def setup_method(self):
         """Setup test cases"""
@@ -751,6 +763,7 @@ class TestModelManagementAuthChecks:
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch(  # test-quality-ok: prior auth check needs a live DB; only the credential check is under test
@@ -1053,14 +1066,56 @@ class TestModelManagementAuthChecks:
         ],
     )
     def test_team_admin_cannot_add_a_model_to_an_access_group(self, requested: dict[str, object], existing: object):
-        with pytest.raises(ProxyException, match="Only a proxy admin can add or change a model's access groups") as exc_info:
+        with pytest.raises(ProxyException, match="Only a proxy admin can add a model to an access group") as exc_info:
             ModelManagementAuthChecks.can_user_add_access_groups(
                 model_info=ModelInfo.model_validate({"id": "m", "team_id": "test_team", **requested}),
                 user_api_key_dict=self.team_admin_user,
                 existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
+                llm_router=_router_with_access_groups(None, ["my-tag", "a", "7"]),
             )
         assert exc_info.value.code == "403"
         assert exc_info.value.param == "access_groups"
+
+    @pytest.mark.parametrize("holder_team", [None, "another_team"])
+    def test_team_admin_cannot_add_a_group_that_a_model_outside_the_team_is_in(self, holder_team: str | None):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=["a", "shared"]),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=["a"]),
+                llm_router=_router_with_access_groups(holder_team, ["shared"]),
+            )
+        assert exc_info.value.code == "403"
+
+    @pytest.mark.parametrize(
+        ("requested", "existing"),
+        [
+            (["team-only"], None),
+            (["a", "team-only"], ["a"]),
+            (["brand-new"], None),
+            (["team-only"], "abc"),
+        ],
+    )
+    def test_team_admin_may_add_a_group_only_their_teams_models_are_in(self, requested: list[str], existing: object):
+        assert (
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id="test_team", access_groups=requested),
+                user_api_key_dict=self.team_admin_user,
+                existing_model_info=ModelInfo(id="m", team_id="test_team", access_groups=existing),
+                llm_router=_router_with_access_groups("test_team", ["team-only"]),
+            )
+            is True
+        )
+
+    @pytest.mark.parametrize("team_id", [None, "test_team"])
+    def test_non_admin_cannot_add_a_group_without_a_team_or_a_router(self, team_id: str | None):
+        with pytest.raises(ProxyException) as exc_info:
+            ModelManagementAuthChecks.can_user_add_access_groups(
+                model_info=ModelInfo(id="m", team_id=team_id, access_groups=["brand-new"]),
+                user_api_key_dict=self.team_admin_user,
+                llm_router=None if team_id else _router_with_access_groups(None, []),
+            )
+        assert exc_info.value.code == "403"
 
     @pytest.mark.asyncio
     async def test_add_new_model_refuses_a_team_admins_access_groups_before_writing(self):
@@ -1112,7 +1167,7 @@ class TestModelManagementAuthChecks:
         )
         with (
             patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
-            patch("litellm.proxy.proxy_server.llm_router", MagicMock()),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
+            patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.store_model_in_db", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.premium_user", True),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch(  # test-quality-ok: stubs the DB row fetch; only the access group check is under test

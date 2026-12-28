@@ -2118,6 +2118,7 @@ async def _patch_model_once(
             model_info=effective_patch.model_info,
             user_api_key_dict=user_api_key_dict,
             existing_model_info=db_model.model_info,
+            llm_router=llm_router,
         )
 
         _raise_on_strategy_router_write_violation(
@@ -2993,6 +2994,20 @@ def _listed_access_group_names(value: object) -> frozenset[str]:
     return frozenset(item for item in items if isinstance(item, str))
 
 
+def _team_id_of(model_info: ModelInfo | None) -> str | None:
+    team_id: Final = model_info.team_id if model_info is not None else None
+    return team_id if isinstance(team_id, str) and team_id else None
+
+
+def _access_groups_held_outside_team(llm_router: Router, team_id: str) -> frozenset[str]:
+    return frozenset(
+        group
+        for deployment in llm_router.registry().all()
+        if (info := _STR_OBJECT_DICT.validate_python(deployment.get("model_info") or {})).get("team_id") != team_id
+        for group in _listed_access_group_names(info.get("access_groups"))
+    )
+
+
 class ModelManagementAuthChecks:
     """
     Common auth checks for model management endpoints
@@ -3101,6 +3116,7 @@ class ModelManagementAuthChecks:
         model_info: ModelInfo | None,
         user_api_key_dict: UserAPIKeyAuth,
         existing_model_info: ModelInfo | None = None,
+        llm_router: Router | None = None,
     ) -> Literal[True]:
         if user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN:
             return True
@@ -3108,14 +3124,24 @@ class ModelManagementAuthChecks:
         requested: Final = _access_groups_value(model_info)
         written: Final = stored if requested is None else requested
         written_names: Final = _access_group_names(written)
-        if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored) or (
-            written_names is not None and written_names <= _listed_access_group_names(stored)
+        if _DECODED_JSON.dump_json(written) == _DECODED_JSON.dump_json(stored):
+            return True
+        added: Final = written_names - _listed_access_group_names(stored) if written_names is not None else None
+        team_id: Final = _team_id_of(model_info) or _team_id_of(existing_model_info)
+        if added is not None and (
+            not added
+            or (
+                team_id is not None
+                and llm_router is not None
+                and added.isdisjoint(_access_groups_held_outside_team(llm_router, team_id))
+            )
         ):
             return True
         raise ProxyException(
             message=(
-                "Only a proxy admin can add or change a model's access groups (model_info.access_groups). "
-                f"Others can keep or remove them. Your role={user_api_key_dict.user_role}."
+                "Only a proxy admin can add a model to an access group that models outside its team are in, "
+                "or set model_info.access_groups to anything but a list of names. "
+                f"Others can keep or remove groups, and add ones only their team's models use. Your role={user_api_key_dict.user_role}."
             ),
             type=ProxyErrorTypes.auth_error.value,
             code=status.HTTP_403_FORBIDDEN,
@@ -3663,6 +3689,7 @@ async def add_new_model(
         ModelManagementAuthChecks.can_user_add_access_groups(
             model_info=model_params.model_info,
             user_api_key_dict=user_api_key_dict,
+            llm_router=llm_router,
         )
 
         _raise_on_strategy_router_write_violation(
