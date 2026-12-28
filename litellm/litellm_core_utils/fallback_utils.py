@@ -101,7 +101,7 @@ def resolve_fallbacks(request_kwargs: Mapping[str, object]) -> FallbackChain | N
 class AppliedPromptTemplate:
     rendered_by: str
     caller_messages: tuple[object, ...]
-    settings: Mapping[str, object] = _NO_OVERRIDES
+    settings: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True)

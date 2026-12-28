@@ -5224,7 +5224,11 @@ def completion(
         args if prompt_hook_result is None else {**args, "model": model, "messages": messages}
     )
     applied_prompt_template: Final = (
-        AppliedPromptTemplate(rendered_by=prompt_integration, caller_messages=messages_before_the_prompt_hook)
+        AppliedPromptTemplate(
+            rendered_by=prompt_integration,
+            caller_messages=messages_before_the_prompt_hook,
+            settings=MappingProxyType({}),
+        )
         if prompt_hook_result is not None
         and (
             tuple(messages) != messages_before_the_prompt_hook
