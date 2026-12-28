@@ -1,4 +1,5 @@
-"""One spend log row per service call: who, which service, method, path, and outcome, and nothing it carried."""
+"""One spend log row per service call or database statement: who, which service, what kind, and outcome, and nothing
+it carried."""
 
 import json
 import uuid
@@ -16,7 +17,7 @@ _LONGEST_REQUEST: Final = 1024
 class ServiceCall:
     service: str
     request: str
-    """The method and path, without the query."""
+    """The method and path without the query, or the kind of a statement without its text."""
     outcome: str
     status_code: int
     started_at: datetime

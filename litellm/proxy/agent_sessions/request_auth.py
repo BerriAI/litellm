@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import Final
 
 from fastapi import Request
+from starlette.requests import HTTPConnection
 
 from litellm.proxy._types import ModelAccessDeniedProxyException, ProxyErrorTypes, ProxyException, UserAPIKeyAuth
 from litellm.proxy.agent_sessions.errors import SessionRefusal, session_exception, unless_refused
@@ -33,7 +34,7 @@ async def admit_session_request(auth: UserAPIKeyAuth, request: Request, body: Ma
     request.state.agent_session = unless_refused(admitted)  # rebind-ok: where auth leaves what a route needs
 
 
-def admitted_session(request: Request, auth: UserAPIKeyAuth) -> AdmittedSession | None:
+def admitted_session(request: HTTPConnection, auth: UserAPIKeyAuth) -> AdmittedSession | None:
     """The session auth let in on this request, or ``None`` when ``auth`` is another kind of key."""
     admitted: Final[object] = getattr(request.state, "agent_session", None) if is_session(auth) else None
     return admitted if isinstance(admitted, AdmittedSession) else None

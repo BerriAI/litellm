@@ -42,9 +42,9 @@ async def send_call(client: httpx.AsyncClient, call: RelayedCall, keys: PlacedKe
     try:
         answer: Final = await client.send(outgoing, stream=True, follow_redirects=False)
     except httpx.TimeoutException:
-        return SessionRefusal("api_timeout", f"{call.service.definition.name} did not answer in time")
+        return SessionRefusal("api_timeout", f"{call.service} did not answer in time")
     except httpx.HTTPError:
-        return SessionRefusal("api_unreachable", f"LiteLLM could not reach {call.service.definition.name}")
+        return SessionRefusal("api_unreachable", f"LiteLLM could not reach {call.service}")
     finally:
         _RELAYING.reset(relaying)
     encoding: Final = _content_encoding(answer.headers.raw)
@@ -59,7 +59,7 @@ async def send_call(client: httpx.AsyncClient, call: RelayedCall, keys: PlacedKe
     reply: Final = StreamingResponse(_blanked(answer, mask, decoded=decoded), status_code=answer.status_code)
     reply.raw_headers = [
         *((name, mask.blank(value)) for name, value in headers),
-        (ANSWERED_BY_HEADER.encode(), call.service.definition.name.encode()),
+        (ANSWERED_BY_HEADER.encode(), call.service.encode()),
     ]
     return reply
 

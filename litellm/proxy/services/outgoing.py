@@ -7,10 +7,9 @@ from urllib.parse import urlsplit
 from fastapi import Request
 
 from litellm.proxy.agent_sessions.errors import SessionRefusal
-from litellm.proxy.services.catalog import Service
 from litellm.proxy.services.paths import ServicePath, request_allowed, service_path
 from litellm.proxy.services.placement import RawHeaders, clean_query, clean_request_headers
-from litellm.types.proxy.services import SERVICE_HOST_HEADER, ServiceDefinition
+from litellm.types.proxy.services import SERVICE_HOST_HEADER, HttpService
 
 MAX_BODY_BYTES: Final = 16 * 1024 * 1024
 
@@ -25,7 +24,7 @@ _TOO_LARGE: Final = SessionRefusal("body_too_large", "The body is over 16 MiB")
 class RelayedCall:
     """One request on its way out, before any key is on it."""
 
-    service: Service
+    service: str
     method: str
     url: str
     headers: RawHeaders
@@ -42,9 +41,8 @@ def requested_path(request: Request, service: str) -> ServicePath | SessionRefus
 
 
 async def outgoing_call(
-    request: Request, service: Service, path: ServicePath, key_header: str | None
+    request: Request, definition: HttpService, path: ServicePath, key_header: str | None
 ) -> RelayedCall | SessionRefusal:
-    definition: Final = service.definition
     if not request_allowed(definition.allow, request.method, path):
         return _NOT_ALLOWED
     origin: Final = _origin(definition, request.headers.get(SERVICE_HOST_HEADER))
@@ -54,7 +52,7 @@ async def outgoing_call(
     if body is None:
         return _TOO_LARGE
     return RelayedCall(
-        service=service,
+        service=definition.name,
         method=request.method,
         url=f"{origin}{path.raw}",
         headers=clean_request_headers(request.headers.raw, definition, key_header),
@@ -76,7 +74,7 @@ async def _read_body(request: Request) -> bytes | None:
     return bytes(body)
 
 
-def _origin(service: ServiceDefinition, host: str | None) -> str | None:
+def _origin(service: HttpService, host: str | None) -> str | None:
     """The service's own address, or one of its other hosts, which have no base path."""
     if host is None:
         return service.url

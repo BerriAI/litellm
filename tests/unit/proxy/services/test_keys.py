@@ -1,9 +1,9 @@
 from litellm.proxy.agent_sessions.errors import SessionRefusal
 from litellm.proxy.services.keys import SharedKeys
 from litellm.proxy.services.sources import KeySource
-from litellm.types.proxy.services import ServiceDefinition
+from litellm.types.proxy.services import HttpService
 
-SERVICE = ServiceDefinition.model_validate(
+SERVICE = HttpService.model_validate(
     {
         "name": "stripe",
         "url": "https://api.example.com",
@@ -26,7 +26,7 @@ class Vault:
             raise self.failure
         return self.secret
 
-    async def sent(self, service: ServiceDefinition = SERVICE) -> str:
+    async def sent(self, service: HttpService = SERVICE) -> str:
         placed = await self.keys.place(service)
         return placed.code if isinstance(placed, SessionRefusal) else dict(placed.headers)[b"Authorization"].decode()
 

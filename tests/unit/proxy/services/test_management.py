@@ -23,6 +23,13 @@ STRIPE: Final = {
     "how_to_use": "Charges are under /v1/charges",
     "auth": [{"in": "header", "name": "Authorization", "prefix": "Bearer", "ref": "agent/stripe"}],
 }
+DATABASE: Final = {
+    "name": "analytics",
+    "type": "postgres",
+    "host": "db.internal",
+    "database": "warehouse",
+    "auth": {"username_ref": "agent/user", "password_ref": "agent/password"},
+}
 PLATFORM: Final = platform_key()
 MANAGING: Final = [("POST", ""), ("GET", "/stripe"), ("PUT", "/stripe"), ("DELETE", "/stripe")]
 
@@ -70,6 +77,26 @@ async def test_an_admin_adds_changes_and_removes_a_service(proxy: Proxy) -> None
     assert (await admin(proxy, "DELETE", "/v1/services/stripe")).status_code == 200
     assert (await admin(proxy, "GET", "/v1/services/stripe")).status_code == 404
     assert (await admin(proxy, "DELETE", "/v1/services/stripe")).status_code == 404
+
+
+async def test_a_database_is_managed_and_listed_like_any_other_service(proxy: Proxy) -> None:
+    for service in (STRIPE, DATABASE):
+        assert (await admin(proxy, "POST", "/v1/services", service)).status_code == 201
+
+    stored: Final = (await admin(proxy, "GET", "/v1/services/analytics")).json()
+    assert stored.items() >= {**DATABASE, "tls": "required", "source": "default", "enabled": True}.items()
+    listed: Final = (await admin(proxy, "GET", "/v1/services")).json()["services"]
+    assert [(service["name"], service["type"], service["url"]) for service in listed] == [
+        ("stripe", "http", "https://api.example.com"),
+        ("analytics", "postgres", "postgres://db.internal/warehouse"),
+    ]
+
+
+@pytest.mark.parametrize("outside", ["username_ref", "password_ref"])
+async def test_a_database_login_can_not_name_litellms_own_secrets(proxy: Proxy, outside: str) -> None:
+    login: Final = {**DATABASE["auth"], outside: "LITELLM_MASTER_KEY"}
+    assert (await admin(proxy, "POST", "/v1/services", {**DATABASE, "auth": login})).status_code == 400
+    assert proxy.stores.service.rows == {}
 
 
 async def test_a_service_can_not_name_litellms_own_secrets(proxy: Proxy) -> None:

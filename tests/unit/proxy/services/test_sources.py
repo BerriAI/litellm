@@ -16,7 +16,7 @@ from litellm.proxy.agent_sessions.errors import SessionRefusal
 from litellm.proxy.services.configured import configured_services, load_configured_services, named_managers
 from litellm.proxy.services.keys import SharedKeys
 from litellm.proxy.services.sources import KeySource, parse_named_managers
-from litellm.types.proxy.services import ServiceDefinition
+from litellm.types.proxy.services import HttpService
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 TOKEN: Final = "-".join(("connect", "token", "9f"))
@@ -79,7 +79,7 @@ class Managers:
         return read
 
     async def sent(self, source: str, ref: str = "ops/datadog/api") -> str:
-        placed: Final = await self.keys.place(ServiceDefinition.model_validate(service(source, ref)))
+        placed: Final = await self.keys.place(HttpService.model_validate(service(source, ref)))
         return placed.code if isinstance(placed, SessionRefusal) else dict(placed.headers)[b"DD-API-KEY"].decode()
 
 
