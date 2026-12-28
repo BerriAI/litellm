@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from litellm.llms.base_llm.passthrough.transformation import LoggedRelayResponse
 
 
-AZURE_DEPLOYMENT_SEGMENT: Final = re.compile(r"(?<![^/])openai/deployments/([^/]+)")
+AZURE_DEPLOYMENT_SEGMENT: Final = re.compile(r"(?<![^/])openai/deployments/([^/]+)", re.IGNORECASE)
 AZURE_BODY_MODEL_INFERENCE_ENDPOINTS: Final = frozenset(
     {"responses", "chat/completions", "completions", "embeddings", "images/generations", "audio/speech"}
 )
