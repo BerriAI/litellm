@@ -169,7 +169,7 @@ class StandardBuiltInToolCostTracking:
                 custom_llm_provider=custom_llm_provider,
                 standard_built_in_tools_params=tool_params,
                 deployment_row=deployment_row,
-                calls=StandardBuiltInToolCostTracking._count_file_search_calls(response_object),
+                calls=StandardBuiltInToolCostTracking._count_file_search_calls(response_object, custom_llm_provider),
             )
             if has_file_search
             else 0.0
@@ -510,15 +510,13 @@ class StandardBuiltInToolCostTracking:
         )
 
     @staticmethod
-    def _count_file_search_calls(response_object: object) -> int:
-        if not isinstance(response_object, ResponsesAPIResponse):
+    def _count_file_search_calls(response_object: object, custom_llm_provider: str | None) -> int:
+        if not isinstance(response_object, ResponsesAPIResponse) or custom_llm_provider != LlmProviders.OPENAI.value:
             return 1
-        return max(
-            1,
-            sum(
-                _output_item_type(output_item) == "file_search_call"
-                for output_item in _response_output_items(response_object)
-            ),
+        return sum(
+            _output_item_type(output_item) == "file_search_call"
+            and _output_item_field(output_item, "status") == "completed"
+            for output_item in _response_output_items(response_object)
         )
 
     @staticmethod
