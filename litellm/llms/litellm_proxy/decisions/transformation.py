@@ -1,5 +1,6 @@
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
+from enum import Enum
 from itertools import chain, pairwise, repeat
 from types import MappingProxyType
 from typing import Final, Protocol, TypeVar
@@ -12,7 +13,6 @@ from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
-    DropParamsReader,
     input_images,
     kept_image_positions,
     systemone_image,
@@ -53,13 +53,19 @@ _NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _Slotted = TypeVar("_Slotted")
 
 
+class _NextHop(Enum):
+    LITELLM_PROXY = "litellm_proxy"
+    OTHER_SERVER = "other_server"
+    UNANSWERED = "unanswered"
+
+
 class _ProbeCache(Protocol):
     def get_cache(self, key: str) -> object: ...
 
-    def set_cache(self, key: str, value: str, *, ttl: int, replace_ttl: bool) -> None: ...
+    def set_cache(self, key: str, value: str, *, ttl: float, replace_ttl: bool) -> None: ...
 
 
-_NEXT_HOP_READERS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
+_NEXT_HOPS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
@@ -147,15 +153,15 @@ def _says_alive(response: httpx.Response) -> bool:
         return False
 
 
-def _liveness_reader(response: httpx.Response) -> DropParamsReader:
+def _liveness_next_hop(response: httpx.Response) -> _NextHop:
     if response.status_code in _NO_SUCH_ROUTE_STATUSES:
-        return DropParamsReader.OTHER_SERVER
+        return _NextHop.OTHER_SERVER
     if response.status_code != 200:
-        return DropParamsReader.UNANSWERED
-    return DropParamsReader.LITELLM_PROXY if _says_alive(response) else DropParamsReader.OTHER_SERVER
+        return _NextHop.UNANSWERED
+    return _NextHop.LITELLM_PROXY if _says_alive(response) else _NextHop.OTHER_SERVER
 
 
-def _probed_reader(api_root: str, headers: Mapping[str, str]) -> DropParamsReader:
+def _probed_next_hop(api_root: str, headers: Mapping[str, str]) -> _NextHop:
     try:
         response: Final = litellm.module_level_client.get(
             join_api_base(api_root, _LIVENESS_PATH),
@@ -165,23 +171,30 @@ def _probed_reader(api_root: str, headers: Mapping[str, str]) -> DropParamsReade
             max_response_bytes=_LIVENESS_MAX_BYTES,
         )
     except HTTPResponseLimitError:
-        return DropParamsReader.OTHER_SERVER
+        return _NextHop.OTHER_SERVER
     except (httpx.HTTPError, ValueError):
-        return DropParamsReader.UNANSWERED
-    return _liveness_reader(response)
+        return _NextHop.UNANSWERED
+    return _liveness_next_hop(response)
 
 
-def _next_hop_reader(
-    api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _NEXT_HOP_READERS
-) -> DropParamsReader:
+def _remember(cache: _ProbeCache, api_root: str, next_hop: _NextHop, ttl: float) -> None:
+    cache.set_cache(api_root, next_hop.value, ttl=ttl, replace_ttl=True)
+
+
+def _is_litellm_proxy(api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _NEXT_HOPS) -> bool:
     api_root: Final = api_base.rstrip("/").removesuffix("/v1")
     cached: Final = cache.get_cache(api_root)
     if isinstance(cached, str):
-        return DropParamsReader(cached)
-    reader: Final = _probed_reader(api_root, headers)
-    ttl: Final = _UNANSWERED_TTL_SECONDS if reader is DropParamsReader.UNANSWERED else _ANSWERED_TTL_SECONDS
-    cache.set_cache(api_root, reader.value, ttl=ttl, replace_ttl=True)
-    return reader
+        return _NextHop(cached) is _NextHop.LITELLM_PROXY
+    _remember(cache, api_root, _NextHop.UNANSWERED, _LIVENESS_TIMEOUT_SECONDS + 1)
+    next_hop: Final = _probed_next_hop(api_root, headers)
+    _remember(
+        cache,
+        api_root,
+        next_hop,
+        _UNANSWERED_TTL_SECONDS if next_hop is _NextHop.UNANSWERED else _ANSWERED_TTL_SECONDS,
+    )
+    return next_hop is _NextHop.LITELLM_PROXY
 
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
@@ -209,15 +222,15 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     ) -> str | None:
         return api_key
 
-    def drop_params_reader(
+    def forwards_global_drop_params(
         self,
         model: str,
         api_base: str,
         api_key: str | None,
         headers: Mapping[str, str],
         litellm_params: Mapping[str, object],
-    ) -> DropParamsReader:
-        return _next_hop_reader(
+    ) -> bool:
+        return _is_litellm_proxy(
             api_base,
             self.validate_environment(headers=headers, model=model, api_key=api_key, litellm_params=litellm_params),
         )

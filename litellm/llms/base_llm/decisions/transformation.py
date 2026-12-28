@@ -2,7 +2,6 @@ import json
 from abc import ABC
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from enum import Enum
 from itertools import chain
 from types import MappingProxyType
 from typing import Final
@@ -737,12 +736,6 @@ class DecisionsInputLimits:
     max_question_tokens: int | None = None
 
 
-class DropParamsReader(Enum):
-    LITELLM_PROXY = "litellm_proxy"
-    OTHER_SERVER = "other_server"
-    UNANSWERED = "unanswered"
-
-
 class BaseDecisionsConfig(ABC):
     path: str = "/v1/systemone"
     api_key_env: tuple[str, ...] = ()
@@ -823,15 +816,15 @@ class BaseDecisionsConfig(ABC):
     ) -> str | None:
         return api_key
 
-    def drop_params_reader(
+    def forwards_global_drop_params(
         self,
         model: str,
         api_base: str,
         api_key: str | None,
         headers: Mapping[str, str],
         litellm_params: Mapping[str, object],
-    ) -> DropParamsReader:
-        return DropParamsReader.OTHER_SERVER
+    ) -> bool:
+        return False
 
     @staticmethod
     def _first_secret(names: tuple[str, ...]) -> str | None:

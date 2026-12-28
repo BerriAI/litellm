@@ -31,10 +31,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.get_model_cost_map import ModelCostMapReloaded, install_model_cost_map
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
 from litellm.llms.azure_ai.common_utils import get_azure_ai_auth_headers
-from litellm.llms.base_llm.decisions.transformation import DropParamsReader
 from litellm.llms.bedrock.base_aws_llm import AWS_SIGNING_EXECUTOR
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.litellm_proxy.decisions.transformation import _next_hop_reader
+from litellm.llms.litellm_proxy.decisions.transformation import _is_litellm_proxy
 from litellm.types.decisions import (
     ChoiceAnswer,
     DecisionsResponse,
@@ -830,21 +829,20 @@ def _mock_liveness(respx_mock: respx.MockRouter, root: str, *replies: _Liveness)
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("api", "request_kwargs", "proxy_response"), _HOP_CALLS)
 @pytest.mark.parametrize(
-    ("scope", "liveness", "sent_drop_params"),
+    ("scope", "liveness", "sent_drop_params", "probes"),
     [
-        pytest.param("call", _LITELLM_LIVENESS, True, id="call_to_a_litellm_proxy"),
-        pytest.param("call", (404, {"detail": "Not Found"}), None, id="call_to_a_server_without_the_route"),
-        pytest.param("call", (503, {"status": "shutting_down"}), True, id="call_to_a_server_that_did_not_answer"),
-        pytest.param("global", _LITELLM_LIVENESS, True, id="global_to_a_litellm_proxy"),
-        pytest.param("global", (404, {"detail": "Not Found"}), None, id="global_to_a_server_without_the_route"),
-        pytest.param("global", (405, {"detail": "Method Not Allowed"}), None, id="global_to_a_server_refusing_get"),
-        pytest.param("global", (200, {"status": "ok"}), None, id="global_to_another_server"),
-        pytest.param("global", (200, "<html>ok</html>"), None, id="global_to_a_server_answering_html"),
-        pytest.param("global", (200, "<html>" + "x" * 4096 + "</html>"), None, id="global_to_a_large_page"),
-        pytest.param("global", (401, {"error": "bad key"}), None, id="global_to_a_server_refusing_the_key"),
-        pytest.param("global", (429, {"error": "slow down"}), None, id="global_to_a_rate_limited_server"),
-        pytest.param("global", (503, {"status": "shutting_down"}), None, id="global_to_a_server_that_did_not_answer"),
-        pytest.param("global", httpx.ConnectError("refused"), None, id="global_to_an_unreachable_server"),
+        pytest.param("call", _LITELLM_LIVENESS, True, 0, id="call_to_a_litellm_proxy"),
+        pytest.param("call", (404, {"detail": "Not Found"}), True, 0, id="call_to_a_server_without_the_route"),
+        pytest.param("global", _LITELLM_LIVENESS, True, 1, id="global_to_a_litellm_proxy"),
+        pytest.param("global", (404, {"detail": "Not Found"}), None, 1, id="global_to_a_server_without_the_route"),
+        pytest.param("global", (405, {"detail": "Method Not Allowed"}), None, 1, id="global_to_a_server_refusing_get"),
+        pytest.param("global", (200, {"status": "ok"}), None, 1, id="global_to_another_server"),
+        pytest.param("global", (200, "<html>ok</html>"), None, 1, id="global_to_a_server_answering_html"),
+        pytest.param("global", (200, "<html>" + "x" * 4096 + "</html>"), None, 1, id="global_to_a_large_page"),
+        pytest.param("global", (401, {"error": "bad key"}), None, 1, id="global_to_a_server_refusing_the_key"),
+        pytest.param("global", (429, {"error": "slow down"}), None, 1, id="global_to_a_rate_limited_server"),
+        pytest.param("global", (503, {"status": "shutting_down"}), None, 1, id="global_to_a_server_that_did_not_answer"),
+        pytest.param("global", httpx.ConnectError("refused"), None, 1, id="global_to_an_unreachable_server"),
     ],
 )
 async def test_litellm_proxy_calls_send_drop_params_only_where_the_next_proxy_reads_it(
@@ -854,6 +852,7 @@ async def test_litellm_proxy_calls_send_drop_params_only_where_the_next_proxy_re
     scope: str,
     liveness: _Liveness,
     sent_drop_params: bool | None,
+    probes: int,
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -874,7 +873,7 @@ async def test_litellm_proxy_calls_send_drop_params_only_where_the_next_proxy_re
     sent: Final = json.loads(route.calls.last.request.content)
     assert sent["safety_identifier"] == "end-user-1"
     assert sent.get("drop_params") is sent_drop_params
-    assert probe.call_count == 1
+    assert probe.call_count == probes
 
 
 @pytest.mark.asyncio
@@ -944,14 +943,14 @@ def test_the_next_servers_answer_is_kept_an_hour_and_a_missing_answer_a_minute(
     root: Final = _unique_proxy_root()
     probe: Final = _mock_liveness(respx_mock, root, first_answer, _LITELLM_LIVENESS)
 
-    first: Final = _next_hop_reader(f"{root}/v1", {}, cache)
+    first: Final = _is_litellm_proxy(f"{root}/v1", {}, cache)
     clock.advance(cached_for - 1)
-    held: Final = _next_hop_reader(root, {}, cache)
+    held: Final = _is_litellm_proxy(root, {}, cache)
     clock.advance(2)
-    asked_again: Final = _next_hop_reader(root, {}, cache)
+    asked_again: Final = _is_litellm_proxy(root, {}, cache)
 
     assert held is first
-    assert asked_again is DropParamsReader.LITELLM_PROXY
+    assert asked_again is True
     assert probe.call_count == 2
 
 
@@ -959,8 +958,36 @@ def test_a_hung_next_server_costs_a_call_at_most_five_seconds(respx_mock: respx.
     root: Final = _unique_proxy_root()
     probe: Final = _mock_liveness(respx_mock, root, httpx.ReadTimeout("hung"))
 
-    assert _next_hop_reader(root, {}, InMemoryCache(max_size_in_memory=10)) is DropParamsReader.UNANSWERED
+    assert _is_litellm_proxy(root, {}, InMemoryCache(max_size_in_memory=10)) is False
     assert probe.calls.last.request.extensions["timeout"] == httpx.Timeout(5.0).as_dict()
+
+
+def test_calls_arriving_while_the_next_server_is_being_checked_do_not_check_it_again(
+    respx_mock: respx.MockRouter,
+) -> None:
+    root: Final = _unique_proxy_root()
+    cache: Final = InMemoryCache(max_size_in_memory=10)
+    probing: Final = threading.Event()
+    release: Final = threading.Event()
+
+    def slow_liveness(request: httpx.Request) -> httpx.Response:
+        probing.set()
+        release.wait(timeout=10)
+        return httpx.Response(200, json="I'm alive!", request=request)
+
+    probe: Final = respx_mock.get(f"{root}/health/liveliness").mock(side_effect=slow_liveness)
+    first_caller: Final = threading.Thread(target=_is_litellm_proxy, args=(root, {}, cache))
+    first_caller.start()
+    probing.wait(timeout=10)
+
+    during_the_check: Final = _is_litellm_proxy(root, {}, cache)
+    release.set()
+    first_caller.join(timeout=10)
+    after_the_check: Final = _is_litellm_proxy(root, {}, cache)
+
+    assert during_the_check is False
+    assert after_the_check is True
+    assert probe.call_count == 1
 
 
 @pytest.mark.asyncio
