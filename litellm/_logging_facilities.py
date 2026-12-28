@@ -1,7 +1,6 @@
 """Named logging facilities, each with its own level, configured from the proxy's ``logging_settings`` block."""
 
 import functools
-import json
 import logging
 import os
 from collections.abc import Callable, Iterator, Mapping
@@ -9,7 +8,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Annotated, Final, Literal, TypeAlias
 
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, ValidationError
 
 
 class LogFacility(str, Enum):
@@ -109,21 +108,29 @@ WORKER_CONFIG_ENV: Final = "WORKER_CONFIG"
 LITELLM_LOG_ENV: Final = "LITELLM_LOG"
 
 
-def _worker_config_flags(environ: Mapping[str, str]) -> Mapping[str, object]:
+class _WorkerDebugFlags(BaseModel):
+    """The two debug flags ``save_worker_config`` writes into ``WORKER_CONFIG`` for every worker."""
+
+    model_config = ConfigDict(frozen=True, extra="ignore")
+
+    detailed_debug: bool | None = None
+    debug: bool | None = None
+
+
+def _worker_debug_flags(environ: Mapping[str, str]) -> _WorkerDebugFlags:
     try:
-        decoded: Final[object] = json.loads(environ.get(WORKER_CONFIG_ENV, ""))
-    except ValueError:
-        return MappingProxyType({})
-    return MappingProxyType({str(k): v for k, v in decoded.items()}) if isinstance(decoded, dict) else MappingProxyType({})
+        return _WorkerDebugFlags.model_validate_json(environ.get(WORKER_CONFIG_ENV, ""))
+    except ValidationError:
+        return _WorkerDebugFlags()
 
 
 def operator_debug_level(environ: Mapping[str, str]) -> int | None:
     """The level an operator asked for outside config.yaml: ``--detailed_debug`` is DEBUG, ``--debug`` is INFO, and
     without either flag ``LITELLM_LOG`` names it. The flags reach every worker through ``WORKER_CONFIG``."""
-    flags: Final = _worker_config_flags(environ)
-    if flags.get("detailed_debug") is True:
+    flags: Final = _worker_debug_flags(environ)
+    if flags.detailed_debug is True:
         return logging.DEBUG
-    if flags.get("debug") is True:
+    if flags.debug is True:
         return logging.INFO
     wanted: Final = environ.get(LITELLM_LOG_ENV, "").strip().upper()
     return next((level for name, level in _LEVELS.items() if name == wanted), None)

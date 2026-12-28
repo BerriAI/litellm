@@ -373,7 +373,9 @@ def test_a_quieter_flag_or_litellm_log_never_hides_a_line_the_config_asked_for(e
 
 
 def test_debug_flags_leave_the_server_and_access_facilities_at_their_configured_level():
-    levels: Final = resolve_facility_levels(_settings({"level": "ERROR", "facilities": {"access": "INFO"}}), logging.DEBUG)
+    levels: Final = resolve_facility_levels(
+        _settings({"level": "ERROR", "facilities": {"access": "INFO"}}), logging.DEBUG
+    )
 
     assert levels == {
         LogFacility.ACCESS: logging.INFO,

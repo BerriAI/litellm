@@ -2904,9 +2904,7 @@ class TestQueryEngineReaperWiring:
         assert mock_uvicorn_run.call_args.kwargs["workers"] == 3
 
     def test_num_workers_flag_beats_env_var(self):
-        result, mock_uvicorn_run, _ = self._invoke_run_server(
-            ["--num_workers", "2"], env={"NUM_WORKERS": "3"}
-        )
+        result, mock_uvicorn_run, _ = self._invoke_run_server(["--num_workers", "2"], env={"NUM_WORKERS": "3"})
         assert result.exit_code == 0, f"exit_code={result.exit_code}, output={result.output}"
         mock_uvicorn_run.assert_called_once()
         assert mock_uvicorn_run.call_args.kwargs["workers"] == 2
