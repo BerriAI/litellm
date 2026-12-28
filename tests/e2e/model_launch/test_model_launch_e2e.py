@@ -6,7 +6,6 @@ history LiteLLM replays fails the conversation with the provider's own 4xx."""
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Final
 
 import pytest
