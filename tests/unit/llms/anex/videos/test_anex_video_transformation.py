@@ -12,7 +12,7 @@ import pytest
 import litellm
 from litellm.llms.anex.videos.transformation import ANEX_VIDEO_DEFAULT_API_BASE, get_anex_video_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-from litellm.llms.openai.cost_calculation import video_generation_cost
+from litellm.cost.video.pricing import video_generation_cost
 from litellm.types.router import GenericLiteLLMParams
 from litellm.types.videos.utils import decode_video_id_with_provider, encode_video_id_with_provider
 from litellm.videos.main import avideo_content, avideo_generation, avideo_status
