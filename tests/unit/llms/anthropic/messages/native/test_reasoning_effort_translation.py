@@ -575,6 +575,12 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
         (1000, 512, {"type": "enabled", "budget_tokens": 1024}, 2048),
         # Already legal values are forwarded unchanged.
         (4000, 2000, {"type": "enabled", "budget_tokens": 2000}, 4000),
+        # Budget too large to raise max_tokens within the model limit:
+        # budget is clamped below max_tokens.
+        (2000, 200000, {"type": "enabled", "budget_tokens": 1999}, 2000),
+        # Same, but max_tokens cannot fit even the minimum budget:
+        # thinking is dropped.
+        (1000, 200000, None, 1000),
     ],
 )
 def test_client_thinking_budget_is_normalized(
