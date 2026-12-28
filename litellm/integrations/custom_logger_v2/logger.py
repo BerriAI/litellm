@@ -90,6 +90,7 @@ class CustomLoggerV2:
     enabled_hooks: frozenset[Hook] | None = None
     parallel: bool = False
     activation_overrides: Mapping[Hook, Activation] = MappingProxyType({})
+    counts_failed_attempt_spend: ClassVar[bool] = True
 
     def __init_subclass__(cls) -> None:
         super().__init_subclass__()

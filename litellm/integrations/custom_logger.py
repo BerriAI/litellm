@@ -77,6 +77,7 @@ class _TruncatedPayloadFields(TypedDict, total=False):
 
 class CustomLogger:  # https://docs.litellm.ai/docs/observability/custom_callback#callback-class
     logs_every_failed_attempt: ClassVar[bool] = False
+    counts_failed_attempt_spend: ClassVar[bool] = True
     reads_original_response: ClassVar[bool] = False
     # Class variables or attributes
     server_fulfilled_tool_names: ClassVar[frozenset[str]] = frozenset()

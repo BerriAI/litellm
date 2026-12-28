@@ -86,11 +86,11 @@ export const CostBreakdownViewer: React.FC<CostBreakdownViewerProps> = ({
       (costBreakdown.margin_fixed_amount !== undefined && costBreakdown.margin_fixed_amount !== 0) ||
       (costBreakdown.margin_total_amount !== undefined && costBreakdown.margin_total_amount !== 0));
 
-  // When cached, show $0 (authoritative total) instead of pre-cache costs from cost_breakdown
+  // When cached, show $0 instead of pre-cache costs from cost_breakdown, and the row's spend (authoritative total) as the final cost
   const inputCost = isCached ? 0 : costBreakdown?.input_cost;
   const outputCost = isCached ? 0 : costBreakdown?.output_cost;
   const originalCost = isCached ? 0 : costBreakdown?.original_cost;
-  const totalCost = isCached ? 0 : costBreakdown?.total_cost ?? totalSpend;
+  const totalCost = isCached ? totalSpend : costBreakdown?.total_cost ?? totalSpend;
 
   return (
     <div className="bg-card rounded-lg shadow-sm w-full max-w-full overflow-hidden mb-6">

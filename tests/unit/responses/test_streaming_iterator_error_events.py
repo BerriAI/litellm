@@ -667,12 +667,11 @@ def test_handle_logging_failed_response_records_usage_and_cost():
         patch.object(import_module("litellm.responses.streaming_iterator"), "executor"),
     ):
         iterator._handle_logging_failed_response()
-    combined_usage = iterator.logging_obj.model_call_details["combined_usage_object"]
+    (recorded,) = cast(Mock, iterator.logging_obj.record_partial_usage_for_failure).call_args_list
+    combined_usage, cost = recorded.args
     assert isinstance(combined_usage, litellm.Usage)
-    assert combined_usage.prompt_tokens == 10
-    assert combined_usage.completion_tokens == 5
-    assert combined_usage.total_tokens == 15
-    assert iterator.logging_obj.model_call_details["response_cost"] == 0.0042
+    assert (combined_usage.prompt_tokens, combined_usage.completion_tokens, combined_usage.total_tokens) == (10, 5, 15)
+    assert cost == 0.0042
     iterator.logging_obj.response_cost_calculator.assert_called_once_with(result=chunk.response)
 
 

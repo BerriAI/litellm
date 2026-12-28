@@ -207,6 +207,31 @@ describe("CostBreakdownViewer", () => {
     expect(screen.getByText(/\(Cached\)/)).toBeInTheDocument();
   });
 
+  it("shows a cached row's spend as its final cost, so a failed attempt billed before the cache hit is not shown as $0", async () => {
+    const breakdown: CostBreakdown = {
+      input_cost: 0,
+      output_cost: 0,
+      total_cost: 0.00132,
+      additional_costs: { mid_stream_partial_cost: 0.00132 },
+    };
+
+    renderWithProviders(<CostBreakdownViewer costBreakdown={breakdown} totalSpend={0.00132} cacheHit="true" />);
+
+    await expandCostBreakdown();
+
+    expect(screen.getAllByText(/^\$0\.00132\d* \(Cached\)$/)).toHaveLength(2);
+  });
+
+  it("shows a plain cache hit's final cost as $0", async () => {
+    const breakdown: CostBreakdown = { input_cost: 0.001, output_cost: 0.002, total_cost: 0.003 };
+
+    renderWithProviders(<CostBreakdownViewer costBreakdown={breakdown} totalSpend={0} cacheHit="true" />);
+
+    await expandCostBreakdown();
+
+    expect(screen.getAllByText(/^\$0(\.0*)? \(Cached\)$/)).toHaveLength(2);
+  });
+
   it("shows discount label with percentage when panel is expanded", async () => {
     const breakdown: CostBreakdown = {
       input_cost: 0.01,

@@ -5,7 +5,7 @@ Call Hook for LiteLLM Proxy which allows Langfuse prompt management.
 from collections.abc import Mapping
 from datetime import datetime
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, TypeAlias, cast
 
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.prompt_management_base import PromptManagementClient
@@ -134,6 +134,8 @@ def _tenant_langfuse_client(dynamic_callback_params: StandardCallbackDynamicPara
 
 
 class LangfusePromptManagement(LangFuseLogger, PromptManagementBase, CustomLogger):
+    counts_failed_attempt_spend: ClassVar[bool] = False
+
     def __init__(
         self,
         langfuse_public_key: str | None = None,
