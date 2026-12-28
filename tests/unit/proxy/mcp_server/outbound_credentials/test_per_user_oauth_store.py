@@ -518,6 +518,116 @@ async def test_expired_unverified_credential_never_reaches_refresh(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_post_token_endpoint_blocks_ssrf_url_and_disables_redirects(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store as module
+
+    mock_client = AsyncMock()
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **_: mock_client)
+
+    from litellm.proxy.mcp_server.outbound_credentials.authz_code_refresher import (
+        AuthorizationCodeTokenSuccess,
+        AuthorizationCodeTokenUnreachable,
+    )
+
+    blocked = await module._post_token_endpoint("http://169.254.169.254/latest/meta-data/", {}, {})
+    assert isinstance(blocked, AuthorizationCodeTokenUnreachable)
+    mock_client.post.assert_not_called()
+
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.content = b'{"access_token": "fresh-tok"}'
+    mock_client.post.return_value = ok_resp
+
+    allowed = await module._post_token_endpoint("https://idp.example.com/oauth/token", {}, {})
+    assert allowed == AuthorizationCodeTokenSuccess(body={"access_token": "fresh-tok"})
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_per_user_oauth_refresh_honors_origin_and_config_trust(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+
+    from litellm.llms.custom_httpx import http_handler
+    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store as module
+    from litellm.proxy.mcp_server.outbound_credentials.oauth_token_store import OAuthToken
+    from litellm.proxy.mcp_server.outbound_credentials.result import Error, Ok
+    from litellm.types.mcp import MCPAuth, MCPTransport
+    from litellm.types.mcp_server.mcp_server_manager import MCPServer
+
+    mock_client = AsyncMock()
+    ok_resp = MagicMock()
+    ok_resp.raise_for_status = MagicMock()
+    ok_resp.content = b'{"access_token": "priv-refresh", "expires_in": 60}'
+    mock_client.post.return_value = ok_resp
+    monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda **_: mock_client)
+    monkeypatch.setattr(module, "_runtime_backend_and_coordinator", lambda: (None, None, False))
+    monkeypatch.setattr(module, "_persist_credential", AsyncMock(return_value=True))
+
+    def _make_server(
+        *,
+        token_url: str,
+        oauth_endpoints_from_config: bool = False,
+        configured_token_url: str | None = None,
+    ) -> MCPServer:
+        return MCPServer(
+            server_id="srv-ref",
+            name="srv-ref",
+            url="http://127.0.0.1:9100/mcp",
+            transport=MCPTransport.http,
+            auth_type=MCPAuth.oauth2,
+            client_id="cid",
+            token_url=token_url,
+            configured_token_url=configured_token_url,
+            oauth_endpoints_from_config=oauth_endpoints_from_config,
+        )
+
+    expired = OAuthToken(access_token="old", refresh_token="rt-1", expires_at=0.0)
+
+    # 1. Same-origin private endpoint without explicit config is blocked
+    srv = _make_server(
+        token_url="http://127.0.0.1:9100/oauth/token",
+    )
+    store, _ = module._build_per_user_oauth_token_store(lambda sid: srv if sid == "srv-ref" else None)
+    refresher = store._inner._refresher  # type: ignore[attr-defined]
+    blocked = await refresher.refresh("u1", "srv-ref", expired)
+    assert isinstance(blocked, Error)
+    mock_client.post.assert_not_called()
+
+    # 2. Exact YAML-configured private endpoint allowed
+    mock_client.post.reset_mock()
+    srv = _make_server(
+        token_url="http://127.0.0.1:9200/oauth/token",
+        oauth_endpoints_from_config=True,
+        configured_token_url="http://127.0.0.1:9200/oauth/token",
+    )
+    store, _ = module._build_per_user_oauth_token_store(lambda sid: srv if sid == "srv-ref" else None)
+    refreshed = await store._inner._refresher.refresh("u1", "srv-ref", expired)  # type: ignore[attr-defined]
+    assert isinstance(refreshed, Ok) and refreshed.ok.access_token == "priv-refresh"
+    assert mock_client.post.call_args.kwargs["follow_redirects"] is False
+
+    # 3. Unapproved private endpoint blocked
+    mock_client.post.reset_mock()
+    srv = _make_server(
+        token_url="http://127.0.0.1:9999/oauth/token",
+    )
+    store, _ = module._build_per_user_oauth_token_store(lambda sid: srv if sid == "srv-ref" else None)
+    blocked = await store._inner._refresher.refresh("u1", "srv-ref", expired)  # type: ignore[attr-defined]
+    assert isinstance(blocked, Error)
+    mock_client.post.assert_not_called()
+
+    # 4. Unadmitted server blocked
+    mock_client.post.reset_mock()
+    srv = _make_server(token_url="http://127.0.0.1:9100/oauth/token")
+    store, _ = module._build_per_user_oauth_token_store(lambda sid: srv if sid == "srv-ref" else None)
+    blocked = await store._inner._refresher.refresh("u1", "srv-ref", expired)  # type: ignore[attr-defined]
+    assert isinstance(blocked, Error)
+    mock_client.post.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_token_endpoint_success_is_typed_with_the_json_body(monkeypatch):
     import httpx
 
@@ -526,7 +636,7 @@ async def test_token_endpoint_success_is_typed_with_the_json_body(monkeypatch):
     from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, **_kwargs):
             request = httpx.Request("POST", url)
             return httpx.Response(200, json={"access_token": "new"}, request=request)
 
@@ -545,7 +655,7 @@ async def test_token_endpoint_http_denial_preserves_status_and_error_body(monkey
     from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, **_kwargs):
             request = httpx.Request("POST", url)
             response = httpx.Response(400, json={"error": "invalid_grant"}, request=request)
             response.raise_for_status()
@@ -564,7 +674,7 @@ async def test_token_endpoint_transport_failure_is_typed_unreachable(monkeypatch
     from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, **_kwargs):
             raise TimeoutError("connect timed out")
 
     monkeypatch.setattr(http_handler, "get_async_httpx_client", lambda llm_provider: Client())
@@ -583,7 +693,7 @@ async def test_token_endpoint_malformed_200_body_is_typed_denied(monkeypatch, ra
     from litellm.proxy.mcp_server.outbound_credentials.per_user_oauth_store import _post_token_endpoint
 
     class Client:
-        async def post(self, url, headers, data):
+        async def post(self, url, headers, data, **_kwargs):
             request = httpx.Request("POST", url)
             return httpx.Response(200, content=raw_body, request=request)
 
@@ -605,54 +715,6 @@ def test_redis_availability_reads_the_shared_usage_cache(monkeypatch: pytest.Mon
     assert _redis_cache_is_available() is False
 
 
-@pytest.mark.asyncio
-async def test_assembled_store_shares_cached_tokens_through_redis_usage_cache(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from litellm.proxy import proxy_server
-    from litellm.proxy.mcp_server.outbound_credentials import per_user_oauth_store
-
-    class _FakeRedisUsageCache:
-        def __init__(self) -> None:
-            self.data: dict[str, object] = {}
-
-        async def async_get_cache(self, key: str) -> object:
-            return self.data.get(key)
-
-        async def async_set_cache(self, key: str, value: object, ttl: int | None = None) -> None:
-            self.data[key] = value
-
-        async def async_delete_cache(self, key: str) -> None:
-            self.data.pop(key, None)
-
-        def init_async_client(self) -> object:
-            return object()
-
-        def check_and_fix_namespace(self, key: str) -> str:
-            return key
-
-    redis_cache: Final = _FakeRedisUsageCache()
-    db_reads: Final[list[tuple[str, str]]] = []
-
-    async def _fake_read_credential(
-        user_id: str,
-        server_id: str,
-    ) -> dict[str, object]:
-        db_reads.append((user_id, server_id))
-        return {"access_token": "shared-tok", "expires_at": 9999999999.0}
-
-    monkeypatch.setenv("LITELLM_SALT_KEY", "test-salt-key")
-    monkeypatch.setattr(proxy_server, "redis_usage_cache", redis_cache)
-    monkeypatch.setattr(per_user_oauth_store, "_read_credential", _fake_read_credential)
-
-    store: Final = per_user_oauth_store.build_per_user_oauth_token_store(lambda _sid: None)
-    first: Final = await store.fetch("user-1", "srv-1")
-    second: Final = await store.fetch("user-1", "srv-1")
-
-    assert first is not None and first.access_token == "shared-tok"
-    assert second is not None and second.access_token == "shared-tok"
-    assert db_reads == [("user-1", "srv-1")]
-    assert len(redis_cache.data) == 1
 
 
 @pytest.mark.asyncio

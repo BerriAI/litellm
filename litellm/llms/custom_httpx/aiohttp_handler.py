@@ -12,6 +12,13 @@ import litellm.litellm_core_utils
 import litellm.types
 import litellm.types.utils
 from litellm.litellm_core_utils.core_helpers import attribute_or_none, dict_from_pairs
+from litellm.litellm_core_utils.recovered_provider_errors import (
+    build_recovered_provider_error_from_exception,
+    copy_request_for_retry,
+    log_recovered_provider_error_retry,
+    record_recovered_provider_errors_safely,
+    snapshot_original_request_before_retry,
+)
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.base_llm.image_variations.transformation import (
     BaseImageVariationConfig,
@@ -26,7 +33,12 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines, iter_sse_lines
 from litellm.types.llms.openai import AllMessageValues, FileTypes
-from litellm.types.utils import HttpHandlerRequestFields, ImageResponse, LlmProviders
+from litellm.types.utils import (
+    HttpHandlerRequestFields,
+    ImageResponse,
+    LlmProviders,
+    StandardLoggingRecoveredProviderError,
+)
 from litellm.utils import CustomStreamWrapper, ModelResponse, ProviderConfigManager
 
 if TYPE_CHECKING:
@@ -247,17 +259,21 @@ class BaseLLMAIOHTTPHandler:
         files: dict | None = None,
         content: str | bytes | Iterable[bytes] | AsyncIterable[bytes] | None = None,
         params: dict[str, object] | None = None,  # mutable-ok: dict-typed callees take it
+        logging_obj: LiteLLMLoggingObj | None = None,
     ) -> httpx.Response:
         max_retry_on_unprocessable_entity_error: Final = provider_config.max_retry_on_unprocessable_entity_error
+        max_attempts: Final = max(max_retry_on_unprocessable_entity_error, 1)
 
         response: httpx.Response | None = None
+        request_data = data  # rebind-ok: retry transforms a copy of the request payload
+        recovered_records: tuple[StandardLoggingRecoveredProviderError, ...] = ()  # rebind-ok: per-attempt records
 
-        for i in range(max(max_retry_on_unprocessable_entity_error, 1)):
+        for i in range(max_attempts):
             try:
                 response = sync_httpx_client.post(
                     url=api_base,
                     headers=headers,
-                    data=data,  # do not json dump the data here. let the individual endpoint handle this.
+                    data=request_data,  # do not json dump the data here. let the individual endpoint handle this.
                     timeout=timeout,
                     stream=stream,
                     files=files,
@@ -270,7 +286,39 @@ class BaseLLMAIOHTTPHandler:
                     e=e, litellm_params=litellm_params
                 )
                 if should_retry and not hit_max_retry:
-                    data = provider_config.transform_request_on_unprocessable_entity_error(e=e, request_data=data)
+                    failed_attempt = len(recovered_records) + 1
+                    if failed_attempt == 1:
+                        if logging_obj is not None:
+                            snapshot_original_request_before_retry(logging_obj, request_data)
+                        request_data = copy_request_for_retry(request_data)
+                    trigger = provider_config.get_http_error_retry_trigger(e=e)
+                    record = build_recovered_provider_error_from_exception(
+                        error=e,
+                        attempt=failed_attempt,
+                        trigger=trigger,
+                    )
+                    recovered_records = (*recovered_records, record)
+                    model_val = request_data.get("model")
+                    model_name = (
+                        model_val
+                        if isinstance(model_val, str)
+                        else (logging_obj.model if logging_obj is not None else None)
+                    )
+                    log_recovered_provider_error_retry(
+                        handler_name="HTTP chat handler",
+                        status_code=record["status_code"],
+                        trigger=trigger,
+                        model=model_name,
+                        next_attempt=failed_attempt + 1,
+                        max_attempts=max_attempts,
+                    )
+                    request_data = provider_config.transform_request_on_unprocessable_entity_error(
+                        e=e, request_data=request_data
+                    )
+                    if logging_obj is not None:
+                        record_recovered_provider_errors_safely(
+                            logging_obj, recovered_records, retried_request_body=request_data
+                        )
                     continue
                 else:
                     raise self._handle_error(e=e, provider_config=provider_config)
@@ -505,6 +553,7 @@ class BaseLLMAIOHTTPHandler:
             timeout=timeout,
             litellm_params=litellm_params,
             data=data,
+            logging_obj=logging_obj,
         )
         return provider_config.transform_response(
             model=model,
@@ -550,6 +599,7 @@ class BaseLLMAIOHTTPHandler:
             timeout=timeout,
             litellm_params=litellm_params,
             stream=stream,
+            logging_obj=logging_obj,
         )
 
         if fake_stream is True:
@@ -730,6 +780,7 @@ class BaseLLMAIOHTTPHandler:
             files=data.get("files"),
             content=data.get("content"),
             params=data.get("params"),
+            logging_obj=logging_obj,
         )
 
         ## LOGGING

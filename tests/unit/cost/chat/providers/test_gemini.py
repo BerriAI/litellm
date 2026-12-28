@@ -2,6 +2,8 @@ import pytest
 
 import litellm
 from litellm.cost.entry import completion_cost
+from litellm.litellm_core_utils.llm_response_utils.convert_dict_to_response import LiteLLMResponseObjectHandler
+from litellm.types.interactions import InteractionsAPIResponse
 from litellm.cost.chat.providers.gemini import (
     cost_per_google_maps_grounding_request,
     cost_per_web_search_request,
@@ -13,12 +15,16 @@ from litellm.cost.image.providers.gemini import (
     cost_calculator as gemini_image_generation_cost_calculator,
 )
 from litellm.types.utils import (
+    ChatCompletionAudioResponse,
+    Choices,
     ImageObject,
     ImageResponse,
     ImageUsage,
     ImageUsageInputTokensDetails,
+    Message,
     ModelResponse,
     PromptTokensDetailsWrapper,
+    TextCompletionResponse,
     Usage,
 )
 
@@ -313,3 +319,141 @@ def test_flash_latest_alias_spellings_price_identically(monkeypatch, prefixed, b
         "cache_read_input_token_cost",
     ):
         assert prefixed_entry[cost_key] == bare_entry[cost_key]
+
+
+def _rows_priced_per_song() -> list[str]:
+    return [
+        model
+        for model, row in litellm.get_model_cost_map(url="").items()
+        if row.get("litellm_provider") == "gemini"
+        and row.get("mode") == "chat"
+        and "audio" in (row.get("supported_output_modalities") or ())
+        and row.get("output_cost_per_image")
+    ]
+
+
+def _song_response(model: str, completion_tokens: int, with_audio: bool = True) -> ModelResponse:
+    return ModelResponse(
+        model=model,
+        choices=[
+            Choices(
+                message=Message(
+                    content="[[A0]]",
+                    audio=ChatCompletionAudioResponse(data="", expires_at=0, transcript="") if with_audio else None,
+                )
+            )
+        ],
+        usage=Usage(prompt_tokens=11, completion_tokens=completion_tokens, total_tokens=11 + completion_tokens),
+    )
+
+
+def _chat_cost(response: ModelResponse) -> float:
+    return completion_cost(completion_response=response, model=response.model, custom_llm_provider="gemini")
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize("completion_tokens", [0, 700, 1900])
+def test_a_generated_song_costs_the_rows_flat_price_whatever_its_token_count(monkeypatch, model, completion_tokens):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    cost = _chat_cost(_song_response(model, completion_tokens))
+
+    assert cost == pytest.approx(litellm.model_cost[model]["output_cost_per_image"]), model
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+def test_a_song_request_that_returns_no_audio_costs_nothing(monkeypatch, model):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+
+    assert _chat_cost(_song_response(model, completion_tokens=0, with_audio=False)) == 0.0, model
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize("with_audio", [True, False])
+def test_a_text_completion_costs_the_rows_flat_price_for_the_song_its_chat_response_carried(
+    monkeypatch, model, with_audio
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    text_completion = LiteLLMResponseObjectHandler.convert_chat_to_text_completion(
+        response=_song_response(model, completion_tokens=0, with_audio=with_audio),
+        text_completion_response=TextCompletionResponse(),
+    )
+
+    cost = completion_cost(completion_response=text_completion, model=model, custom_llm_provider="gemini")
+
+    assert cost == pytest.approx(with_audio * litellm.model_cost[model]["output_cost_per_image"]), model
+
+
+@pytest.mark.parametrize(
+    "output_modalities,expected_extra",
+    [(["audio", "text"], 0.25), (["text", "image"], 0.0), (["text", "image", "audio"], 0.0), (None, 0.0)],
+)
+def test_only_a_row_that_returns_audio_and_no_images_reads_the_per_image_price_as_a_song(
+    monkeypatch, output_modalities, expected_extra
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    model = "gemini/priced-per-token-and-per-image"
+    litellm.model_cost[model] = {
+        "litellm_provider": "gemini",
+        "mode": "chat",
+        "input_cost_per_token": 0.001,
+        "output_cost_per_token": 0.002,
+        "output_cost_per_image": 0.25,
+        "supported_output_modalities": output_modalities,
+    }
+
+    cost = _chat_cost(_song_response(model, completion_tokens=20))
+
+    assert cost == pytest.approx(11 * 0.001 + 20 * 0.002 + expected_extra)
+
+
+def test_a_deployment_row_override_bills_its_own_flat_song_price():
+    prompt_cost, song_cost = litellm.cost_per_token(
+        model="lyria-not-in-the-cost-map",
+        custom_llm_provider="gemini",
+        usage_object=Usage(prompt_tokens=11, completion_tokens=0, total_tokens=11),
+        response=_song_response("lyria-not-in-the-cost-map", completion_tokens=0),
+        requested_model_info_override={
+            "input_cost_per_token": 0,
+            "output_cost_per_token": 0,
+            "output_cost_per_image": 0.25,
+            "supported_output_modalities": ["audio"],
+        },
+    )
+
+    assert (prompt_cost, song_cost) == (0.0, 0.25)
+
+
+@pytest.mark.parametrize("model", _rows_priced_per_song())
+@pytest.mark.parametrize(
+    ("steps", "songs"),
+    [
+        (
+            [
+                {"type": "model_output", "content": [{"type": "text", "text": "lyrics"}]},
+                {"type": "thought", "signature": ""},
+                {"type": "model_output", "content": [{"type": "audio", "mime_type": "audio/mpeg", "data": ""}]},
+            ],
+            1,
+        ),
+        ([{"type": "model_output", "content": [{"type": "text", "text": "lyrics"}]}], 0),
+        (None, 0),
+    ],
+)
+def test_an_interaction_costs_the_rows_flat_price_for_each_song_it_returns(monkeypatch, model, steps, songs):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    monkeypatch.setattr(litellm, "model_cost", litellm.get_model_cost_map(url=""))
+    interaction = InteractionsAPIResponse(
+        model=model.removeprefix("gemini/"),
+        status="completed",
+        steps=steps,
+        usage={"total_input_tokens": 11, "total_output_tokens": 0, "total_tokens": 11},
+    )
+
+    cost = completion_cost(completion_response=interaction, model=model, custom_llm_provider="gemini")
+
+    assert cost == pytest.approx(songs * litellm.model_cost[model]["output_cost_per_image"]), model

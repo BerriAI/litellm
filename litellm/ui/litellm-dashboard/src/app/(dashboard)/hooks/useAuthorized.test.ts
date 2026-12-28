@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import useAuthorized from "./useAuthorized";
 import { useUIConfig } from "./uiConfig/useUIConfig";
-import { useCurrentUser } from "./currentUser/useCurrentUser";
+import { useCurrentUser, useRefreshCurrentUser } from "./currentUser/useCurrentUser";
 
 // Unmock useAuthorized to test the actual implementation
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
@@ -502,6 +502,21 @@ describe("useAuthorized", () => {
       expect(result.current.userId).toBe("u-7");
       expect(result.current.userRole).toBe("Internal User");
       expect(currentUserRequests()).toHaveLength(1);
+    });
+
+    it("picks up a role granted after the page loaded once the identity is refreshed", async () => {
+      getUiConfigMock.mockResolvedValue(uiConfig);
+      setSessionCookie({ key: "promoted-key", user_id: "u-3", user_role: "internal_user" });
+      serveCurrentUser({ user_id: "u-3", user_email: null, user_role: "internal_user" });
+
+      const { result } = renderHook(() => ({ auth: useAuthorized(), refresh: useRefreshCurrentUser() }), { wrapper });
+      await waitFor(() => expect(result.current.auth.userRole).toBe("Internal User"));
+
+      serveCurrentUser({ user_id: "u-3", user_email: null, user_role: "proxy_admin" });
+      await act(() => result.current.refresh());
+
+      await waitFor(() => expect(result.current.auth.userRole).toBe("Admin"));
+      expect(replaceMock).not.toHaveBeenCalled();
     });
 
     it("clears the cookie and redirects to login when the current user cannot be loaded", async () => {
