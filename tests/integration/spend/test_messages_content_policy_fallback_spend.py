@@ -1,5 +1,7 @@
 import json
 import uuid
+from collections.abc import Callable, Iterator
+from itertools import count
 from typing import Final
 
 import pytest
@@ -126,21 +128,27 @@ def test_a_rescue_with_a_gateway_mcp_tool_still_bills_the_blocked_attempt_at_the
         assert float(str(row["spend"])) == pytest.approx(9 * 0.001 + float(str(own["spend"])))
 
 
-def _calls_the_tool_then_fails(request: Request) -> Reply:
-    if "/failing/" not in request.target:
-        return Reply(body=json.dumps({**_ANSWERED, "id": f"msg_{uuid.uuid4().hex}"}).encode())
-    if b"tool_result" in request.body:
-        return Reply(status=500, body=b'{"type":"error","error":{"type":"api_error","message":"down"}}')
-    tool: Final = json.loads(request.body)["tools"][0]["name"]
-    call: Final = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex}", "name": tool, "input": {"a": 2, "b": 3}}
-    reply: Final = {"id": f"msg_{uuid.uuid4().hex}", "content": [call], "stop_reason": "tool_use"}
-    return Reply(body=json.dumps({**_ANSWERED, **reply}).encode())
+def _calls_the_tool_then_fails_once(turns: Iterator[int]) -> Callable[[Request], Reply]:
+    def respond(request: Request) -> Reply:
+        turn: Final = next(turns) if "/failing/" in request.target else 2
+        if turn == 1:
+            return Reply(status=500, body=b'{"type":"error","error":{"type":"api_error","message":"down"}}')
+        if turn > 1:
+            return Reply(body=json.dumps({**_ANSWERED, "id": f"msg_{uuid.uuid4().hex}"}).encode())
+        tool: Final = json.loads(request.body)["tools"][0]["name"]
+        call: Final = {"type": "tool_use", "id": f"toolu_{uuid.uuid4().hex}", "name": tool, "input": {"a": 2, "b": 3}}
+        reply: Final = {"id": f"msg_{uuid.uuid4().hex}", "content": [call], "stop_reason": "tool_use"}
+        return Reply(body=json.dumps({**_ANSWERED, **reply}).encode())
+
+    return respond
 
 
-def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_fallbacks_row_like_a_direct_request(
-    gateway: Gateway,
+@pytest.mark.parametrize("recovery", ("fallback", "retry"))
+def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_answers_row_like_a_direct_request(
+    gateway: Gateway, recovery: str
 ) -> None:
-    with wire_server(_calls_the_tool_then_fails) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
+    respond: Final = _calls_the_tool_then_fails_once(count())
+    with wire_server(respond) as wire, mcp_peer() as peer, gateway.scenario() as scenario:
         alias: Final = "math" + uuid.uuid4().hex[:8]
         register_mcp(scenario, peer, alias)
         failing: Final = scenario.model(
@@ -152,7 +160,6 @@ def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_fallbacks_row_like
         )
         body: Final[dict[str, JsonValue]] = {
             "max_tokens": 64,
-            "num_retries": 0,
             "messages": [{"role": "user", "content": "add 2 and 3"}],
             "tools": [
                 {
@@ -163,11 +170,12 @@ def test_an_ordinary_error_after_an_mcp_tool_round_leaves_the_fallbacks_row_like
                 }
             ],
         }
-        fallen_back: Final = gateway.request(
-            "POST", "/v1/messages", {**body, "model": failing, "fallbacks": [{failing: [answering]}]}
+        settings: Final[dict[str, JsonValue]] = (
+            {"num_retries": 1} if recovery == "retry" else {"num_retries": 0, "fallbacks": [{failing: [answering]}]}
         )
-        unfailed: Final = gateway.request("POST", "/v1/messages", {**body, "model": direct})
-        assert (fallen_back.status_code, unfailed.status_code) == (200, 200), fallen_back.text + unfailed.text
+        recovered: Final = gateway.request("POST", "/v1/messages", {**body, **settings, "model": failing})
+        unfailed: Final = gateway.request("POST", "/v1/messages", {**body, "num_retries": 0, "model": direct})
+        assert (recovered.status_code, unfailed.status_code) == (200, 200), recovered.text + unfailed.text
         assert "tools/call" in str(peer.drain())
 
-        assert _row_of(answering) == _row_of(direct)
+        assert _row_of(failing if recovery == "retry" else answering) == _row_of(direct)
