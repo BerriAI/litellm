@@ -7,10 +7,10 @@ from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, cast
+from typing import Final
 
 import httpx
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from litellm._version import version as litellm_version
 from litellm.exceptions import (
@@ -28,11 +28,12 @@ from litellm.llms.anthropic.messages.native.transformation import AnthropicMessa
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
 from litellm.types.completion import CompletionDispatchContext
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, AnthropicSystemMessageContent
-from litellm.types.llms.openai import AllMessageValues
+from litellm.types.router import GenericLiteLLMParams
 from litellm.types.utils import ModelResponse, Usage
 
 PROVIDER: Final = "anthropic"
 MESSAGES_URL: Final = "https://api.anthropic.com/v1/messages"
+_SYSTEM_BLOCKS: Final = TypeAdapter(tuple[object, ...])
 
 
 def validate_anthropic_auth_type(mode: object, model: str, provider: str | None) -> None:
@@ -90,17 +91,11 @@ def with_subscription_billing_attribution(system: object) -> object:
             return [attribution]
         return [attribution, AnthropicSystemMessageContent(type="text", text=system)]
     if isinstance(system, (list, tuple)):
-        return [attribution, *cast(Sequence[object], system)]
-    return [attribution]
+        return [attribution, *_SYSTEM_BLOCKS.validate_python(system)]
+    return [attribution] if system is None else system
 
 
 class ClaudeSubscriptionConfig(AnthropicConfig):
-    def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
-        translated: Final = super().translate_system_message(messages)
-        if claude_code_billing_header_text(translated) is not None:
-            return translated
-        return [subscription_billing_attribution(), *translated]
-
     def _resolve_chat_auth(
         self,
         headers: Mapping[str, str],
@@ -133,16 +128,35 @@ class ClaudeSubscriptionMessagesConfig(AnthropicMessagesConfig):
         api_base: str | None = None,
     ) -> tuple[dict[str, object], str | None]:  # mutable-ok: the native Messages handler updates returned headers
         token: Final = subscription_token(api_key, model)
-        params: Final = dict(optional_params)
-        params["system"] = with_subscription_billing_attribution(params.get("system"))
         return super().validate_anthropic_messages_environment(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # base returns an unparameterized headers dict
             headers=oauth_credential_free_headers(headers),
             model=model,
             messages=messages,
-            optional_params=params,
+            optional_params=dict(optional_params),
             litellm_params=dict(litellm_params),
             api_key=token,
             api_base=subscription_url(api_base, model),
+        )
+
+    def transform_anthropic_messages_request(
+        self,
+        model: str,
+        messages: list[dict[str, object]],  # mutable-ok: mirrors override contract
+        anthropic_messages_optional_request_params: dict[str, object],  # mutable-ok: mirrors override contract
+        litellm_params: GenericLiteLLMParams,
+        headers: dict[str, object],  # mutable-ok: mirrors override contract
+    ) -> dict[str, object]:  # mutable-ok: mirrors override contract
+        return super().transform_anthropic_messages_request(  # pyright: ignore[reportUnknownMemberType]  # base takes unparameterized dicts
+            model=model,
+            messages=messages,
+            anthropic_messages_optional_request_params={
+                **anthropic_messages_optional_request_params,
+                "system": with_subscription_billing_attribution(
+                    anthropic_messages_optional_request_params.get("system")
+                ),
+            },
+            litellm_params=litellm_params,
+            headers=headers,
         )
 
 

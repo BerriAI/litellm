@@ -868,13 +868,15 @@ class AnthropicChatCompletion(BaseLLM):
         )
         _is_function_call: Final = False
         messages = copy.deepcopy(messages)
-        from litellm.llms.claude_subscription import ClaudeSubscriptionConfig
-
-        auth_config: Final = (
-            ClaudeSubscriptionConfig()
-            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
-            else AnthropicConfig()
+        from litellm.llms.claude_subscription import (
+            ClaudeSubscriptionConfig,
+            with_subscription_billing_attribution,
         )
+
+        is_claude_subscription: Final = (
+            _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
+        )
+        auth_config: Final = ClaudeSubscriptionConfig() if is_claude_subscription else AnthropicConfig()
         headers = auth_config.validate_environment(
             api_key=api_key,
             headers=headers,
@@ -888,13 +890,9 @@ class AnthropicChatCompletion(BaseLLM):
             api_base=api_base,
         )
 
-        config: Final = (
-            auth_config
-            if _STR_KEYED_MAPPING.validate_python(litellm_params).get("anthropic_auth_type") == "claude_subscription"
-            else ProviderConfigManager.get_provider_chat_config(
-                model=model,
-                provider=LlmProviders(custom_llm_provider),
-            )
+        config: Final = ProviderConfigManager.get_provider_chat_config(
+            model=model,
+            provider=LlmProviders(custom_llm_provider),
         )
         if config is None:
             raise ValueError(f"Provider config not found for model: {model} and provider: {custom_llm_provider}")
@@ -950,6 +948,8 @@ class AnthropicChatCompletion(BaseLLM):
                     ),
                 )
             )
+            if is_claude_subscription:
+                data["system"] = with_subscription_billing_attribution(data.get("system"))
             logging_obj.pre_call(
                 input=messages,
                 api_key=api_key,
