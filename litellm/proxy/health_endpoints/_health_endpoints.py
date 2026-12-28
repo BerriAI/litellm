@@ -65,6 +65,7 @@ from litellm.proxy.auth.auth_exception_handler import (
 )
 from litellm.proxy.auth.auth_utils import (
     _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the request-body check
+    STORED_CREDENTIAL_PARAM,
     VERTEX_TARGET_PARAMS,
 )
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -174,6 +175,7 @@ _BANNED_CONNECTION_PARAMS: Final[tuple[str, ...]] = tuple(
     if param not in VERTEX_TARGET_PARAMS
     and param not in CustomPricingLiteLLMParams.model_fields
     and param != BILL_PROVIDER_REPORTED_COST
+    and param != STORED_CREDENTIAL_PARAM
 )
 
 
