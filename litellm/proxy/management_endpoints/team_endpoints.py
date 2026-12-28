@@ -179,6 +179,7 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
     unless_database_fails,
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
+    BlockedAiToolsWrite,
     _check_disable_global_guardrails_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _check_passthrough_routes_caller_permission,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     _set_object_metadata_field,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -193,11 +194,13 @@ from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # l
     check_require_trace_id_caller_permission,
     invalid_blocked_ai_tools,
     member_budget_patch,
-    metadata_keeping_blocked_ai_tools,
+    metadata_sends_blocked_ai_tools,
+    metadata_without_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     refuse_blocked_ai_tools_failure,
     semantic_cache_metadata_changed,
     set_object_metadata_field,
+    stored_json_value,
     team_member_has_permission,
     update_metadata_fields,
     upsert_budget_and_membership,
@@ -1713,6 +1716,24 @@ def _team_update_tx(prisma_client: PrismaClient, org_allocation: "_OrgAllocation
     return prisma_client.tx(timeout=_ORG_ALLOCATION_TX_TIMEOUT) if org_allocation is not None else prisma_client.tx()
 
 
+_LOCK_TEAM_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_TeamTable" WHERE team_id = $1::text FOR UPDATE'
+
+
+async def _team_update_keeping_current_block(
+    tx: _TeamUpdateTx,
+    team_id: str,
+    team_update_data: Mapping[str, object],
+    block_write: BlockedAiToolsWrite | None,
+) -> Mapping[str, object]:
+    if block_write is None or "metadata" not in team_update_data:
+        return team_update_data
+    rows: Final = await tx.query_raw(_LOCK_TEAM_METADATA_SQL, team_id)
+    stored: Final = stored_json_value(rows[0].get("metadata")) if rows else None
+    written: Final = team_update_data["metadata"]
+    kept: Final = block_write.metadata_over(stored_json_value(written), stored)
+    return {**team_update_data, "metadata": json.dumps(kept) if isinstance(written, str) else kept}
+
+
 async def _write_team_update(
     prisma_client: PrismaClient | None,
     team_id: str,
@@ -1720,9 +1741,12 @@ async def _write_team_update(
     max_budget_guard: _MaxBudgetGuard | None,
     original_windows: Sequence[BudgetLimitEntry] | None,
     org_allocation: "_OrgAllocation | None" = None,
+    block_write: BlockedAiToolsWrite | None = None,
 ) -> "prisma_models.LiteLLM_TeamTable | None":
     rebases_windows: Final = "budget_limits" in team_update_data or "budget_duration" in team_update_data
-    if (rebases_windows or org_allocation is not None) and prisma_client is not None:
+    rewrites_block: Final = block_write is not None and "metadata" in team_update_data
+    needs_transaction: Final = rebases_windows or org_allocation is not None or rewrites_block
+    if needs_transaction and prisma_client is not None:
         async with _team_update_tx(prisma_client, org_allocation) as tx_ctx:
             tx: Final = cast("_TeamUpdateTx", tx_ctx)  # cast-ok: transaction exposes the same table actions
             if org_allocation is not None:
@@ -1731,10 +1755,11 @@ async def _write_team_update(
                     org_allocation.org_table,
                     org_allocation.data,
                 )
+            kept_block: Final = await _team_update_keeping_current_block(tx, team_id, team_update_data, block_write)
             rebased: Final = (
-                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, team_update_data)
+                await rebase_budget_limits_update(tx, "LiteLLM_TeamTable", team_id, original_windows, kept_block)
                 if rebases_windows
-                else team_update_data
+                else kept_block
             )
             return await _write_team_update_on_table(tx.litellm_teamtable, team_id, rebased, max_budget_guard)
     return await _write_team_update_on_table(_team_db(prisma_client), team_id, team_update_data, max_budget_guard)
@@ -3370,11 +3395,12 @@ async def update_team(
 
         # update team metadata fields
         update_metadata_fields(updated_kv=updated_kv)
+        team_block_write: Final = BlockedAiToolsWrite(
+            user_api_key_dict, "team", data.blocked_ai_tools, metadata_sends_blocked_ai_tools(requested_metadata)
+        )
         if data.blocked_ai_tools is not None or "metadata" in updated_kv:
-            updated_kv["metadata"] = metadata_keeping_blocked_ai_tools(
-                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"),
-                data.blocked_ai_tools,
-                existing_team_row.metadata,
+            updated_kv["metadata"] = team_block_write.metadata_over(
+                _TEAM_UPDATE_FIELDS.validate_python(updated_kv).get("metadata"), existing_team_row.metadata
             )
 
         if updated_kv.get("metadata") is not None:
@@ -3405,6 +3431,7 @@ async def update_team(
             max_budget_guard,
             existing_team.budget_limits,
             org_allocation,
+            team_block_write,
         )
 
         if team_row is None or team_row.team_id is None:
@@ -3514,7 +3541,12 @@ async def patch_team(
         )
 
         update_request: Final = UpdateTeamRequest.model_validate(
-            {"team_id": team_id, **cleared_block, **patch_fields, **merged_metadata}
+            {
+                "team_id": team_id,
+                **cleared_block,
+                **patch_fields,
+                **_without_kept_block(merged_metadata, patch_fields.get("metadata")),
+            }
         )
 
         result: Final = await update_team(
@@ -3540,6 +3572,12 @@ async def _stored_team_metadata(prisma_client: PrismaClient, team_id: str) -> Ma
 
 def _merged_team_metadata(stored_metadata: Mapping[str, object], patch_metadata: object) -> object:
     return {} if patch_metadata is None else apply_json_merge_patch(stored_metadata, patch_metadata)
+
+
+def _without_kept_block(merged_metadata: Mapping[str, object], patch_metadata: object) -> Mapping[str, object]:
+    if "metadata" not in merged_metadata or metadata_sends_blocked_ai_tools(patch_metadata):
+        return merged_metadata
+    return {"metadata": metadata_without_blocked_ai_tools(merged_metadata["metadata"])}
 
 
 def _merge_cleared_blocked_ai_tools(stored_metadata: Mapping[str, object], merged_metadata: object) -> bool:

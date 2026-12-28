@@ -74,20 +74,20 @@ from litellm.proxy.management_endpoints.common_daily_activity import (
 )
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     ROLLOVER_BUDGET_FIELDS,
+    BlockedAiToolsWrite,
     InvalidBlockedAiTools,
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
-    blocked_ai_tools_change_admin_only,
     blocked_ai_tools_or_default,
     check_opted_out_global_guardrails_caller_permission,
     configured_default_internal_user_params,
     invalid_blocked_ai_tools,
-    metadata_keeping_blocked_ai_tools,
     metadata_sends_blocked_ai_tools,
     new_blocked_ai_tools_admin_only,
     raise_blocked_ai_tools_failure,
     refuse_blocked_ai_tools_failure,
     require_caller_user_id_for_non_admin,
     semantic_cache_metadata_changed,
+    stored_json_value,
     user_api_key_has_admin_view,
     validate_budget_duration,
     validate_finite_spend,
@@ -190,6 +190,7 @@ _WRITE_ALL_USERS_METADATA_KEEPING_TOOL_BLOCKS_SQL: Final = (
     " WHERE jsonb_typeof(listed.entry) = 'string') AS kept)"
 )
 _LOCK_USER_ROLLOVER_SQL: Final = 'SELECT max_budget, rollover_max_budget, budget_duration FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
+_LOCK_USER_METADATA_SQL: Final = 'SELECT metadata FROM "LiteLLM_UserTable" WHERE user_id = $1::text FOR UPDATE'
 
 
 @with_config(ConfigDict(extra="allow", strict=True))
@@ -1832,19 +1833,34 @@ async def _invalidate_cached_user_entitlement(user_id: str | None, object_permis
     await evict_and_broadcast(cache_keys=keys, user_api_key_cache=user_api_key_cache)
 
 
+async def _user_update_keeping_current_block(
+    transaction: BudgetLimitsTransaction,
+    user_id: str,
+    data: Mapping[str, object],
+    block_write: BlockedAiToolsWrite | None,
+) -> Mapping[str, object]:
+    if block_write is None or "metadata" not in data:
+        return data
+    rows: Final = await transaction.query_raw(_LOCK_USER_METADATA_SQL, user_id)
+    stored: Final = stored_json_value(rows[0].get("metadata")) if rows else None
+    return {**data, "metadata": block_write.metadata_over(data["metadata"], stored)}
+
+
 async def _write_user_update(
     prisma_client: "PrismaClient",
     user_id: str,
     data: Mapping[str, object],
     original: LiteLLM_UserTable | None,
+    block_write: BlockedAiToolsWrite | None = None,
 ) -> Mapping[str, object] | None:
     changes_rollover: Final = bool(data.keys() & ROLLOVER_BUDGET_FIELDS)
-    if "budget_limits" not in data and not changes_rollover:
+    rewrites_block: Final = block_write is not None and "metadata" in data
+    if "budget_limits" not in data and not changes_rollover and not rewrites_block:
         return cast(  # cast-ok: the user branch returns a user_id/data dictionary
             "Mapping[str, object] | None",
             await prisma_client.update_data(user_id=user_id, data=data, table_name="user"),
         )
-    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data:
+    if data.keys() & ROLLOVER_BUDGET_FIELDS == {"max_budget"} and "budget_limits" not in data and not rewrites_block:
         uncapped: Final = await _user_table(prisma_client).update(
             where={"user_id": user_id, "rollover_max_budget": None}, data=prisma_client.jsonify_object(data)
         )
@@ -1852,15 +1868,16 @@ async def _write_user_update(
             return {"user_id": user_id, "data": uncapped}
     async with prisma_client.tx() as transaction:
         lock_tx: Final = cast("BudgetLimitsTransaction", transaction)  # cast-ok: Prisma implements raw queries
+        written: Final = await _user_update_keeping_current_block(lock_tx, user_id, data, block_write)
         if changes_rollover:
             rows: Final = await lock_tx.query_raw(_LOCK_USER_ROLLOVER_SQL, user_id)
-            validate_rollover_budget_patch(data, rows[0] if rows else {})
+            validate_rollover_budget_patch(written, rows[0] if rows else {})
         rebased: Final = await rebase_budget_limits_update(
             lock_tx,
             "LiteLLM_UserTable",
             user_id,
             original.budget_limits if original is not None else None,
-            prisma_client.jsonify_object(data),
+            prisma_client.jsonify_object(written),
         )
         row: Final = await user_tx_db(transaction).upsert(
             where={"user_id": user_id}, data={"create": rebased, "update": rebased}
@@ -1996,15 +2013,15 @@ async def _update_single_user_helper(
         non_default_values=non_default_values,
         existing_metadata=existing_metadata or {},
     )
-    sent_metadata: Final = _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values).get("metadata")
-    stored_metadata: Final = attribute_or_none(existing_user_row, "metadata")
-    refuse_blocked_ai_tools_failure(
-        blocked_ai_tools_change_admin_only(
-            user_api_key_dict, "user", sent_metadata, user_request.blocked_ai_tools, stored_metadata
-        )
+    block_write: Final = BlockedAiToolsWrite(
+        user_api_key_dict,
+        "user",
+        user_request.blocked_ai_tools,
+        metadata_sends_blocked_ai_tools(attribute_or_none(user_request, "metadata")),
     )
-    non_default_values["metadata"] = metadata_keeping_blocked_ai_tools(
-        sent_metadata, user_request.blocked_ai_tools, stored_metadata
+    non_default_values["metadata"] = block_write.metadata_over(
+        _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values).get("metadata"),
+        attribute_or_none(existing_user_row, "metadata"),
     )
 
     # Reject NaN/±inf spend before it can reach the DB / spend counter.
@@ -2042,6 +2059,7 @@ async def _update_single_user_helper(
             user_request.user_id,
             _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
             existing_user_row,
+            block_write,
         )
     elif user_request.user_email:
         # Handle email-based updates
@@ -2059,6 +2077,7 @@ async def _update_single_user_helper(
                     TypeAdapter(str).validate_python(existing_user.user_id),
                     _ADMIN_USER_ROW_ADAPTER.validate_python(non_default_values),
                     existing_user_row,
+                    block_write,
                 )
                 break  # Update first matching user
         else:

@@ -242,6 +242,37 @@ def metadata_keeping_blocked_ai_tools(
     return with_blocked_ai_tools(sent_metadata, stored_block)
 
 
+def metadata_without_blocked_ai_tools(metadata: object) -> object:
+    fields: Final = as_str_mapping(metadata)
+    if fields is None or BLOCKED_AI_TOOLS_METADATA_KEY not in fields:
+        return metadata
+    return {key: value for key, value in fields.items() if key != BLOCKED_AI_TOOLS_METADATA_KEY}
+
+
+def stored_json_value(raw: object) -> object:
+    return json.loads(raw) if isinstance(raw, str) else raw
+
+
+@dataclass(frozen=True, slots=True)
+class BlockedAiToolsWrite:
+    caller: UserAPIKeyAuth
+    owner: Literal["user", "team"]
+    requested: Sequence[str] | None
+    sends_block: bool
+
+    def metadata_over(self, written_metadata: object, stored_metadata: object) -> object:
+        sent: Final = (
+            written_metadata
+            if self.requested is not None or self.sends_block
+            else metadata_without_blocked_ai_tools(written_metadata)
+        )
+        refuse_blocked_ai_tools_failure(
+            blocked_ai_tools_change_admin_only(self.caller, self.owner, sent, self.requested, stored_metadata)
+            or invalid_blocked_ai_tools(self.requested, sent, stored_metadata)
+        )
+        return metadata_keeping_blocked_ai_tools(sent, self.requested, stored_metadata)
+
+
 def new_blocked_ai_tools_admin_only(
     caller: UserAPIKeyAuth, owner: Literal["user", "team"], requested: Sequence[str] | None, metadata: object
 ) -> BlockedAiToolsAdminOnly | None:
