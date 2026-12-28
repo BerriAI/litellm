@@ -2990,12 +2990,13 @@ class ImageUsage(BaseLiteLLMOpenAIResponseObject):
 
 from openai.types.images_response import ImagesResponse as OpenAIImageResponse
 
-_IMAGE_RENDER_SETTINGS: Final = frozenset(("output_format", "size", "quality", "background"))
+_IMAGE_FIELDS_OMITTED_WHEN_UNSET: Final = frozenset(("output_format", "size", "quality", "background", "model"))
 
 
 class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
     _hidden_params: dict = {}
     svg_usage: ImageSVGUsage | None = None
+    model: str | None = None
 
     @property
     def hidden_params(self) -> dict[str, object]:  # mutable-ok: API requires mutation
@@ -3022,7 +3023,9 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
         if serialized is None:
             return raw
         return {
-            key: value for key, value in serialized.items() if value is not None or key not in _IMAGE_RENDER_SETTINGS
+            key: value
+            for key, value in serialized.items()
+            if value is not None or key not in _IMAGE_FIELDS_OMITTED_WHEN_UNSET
         }
 
     @field_serializer("data")
@@ -3096,7 +3099,14 @@ class ImageResponse(OpenAIImageResponse, BaseLiteLLMOpenAIResponseObject):
             total_tokens=0,
         )
         svg_usage: Final = _parse_image_svg_usage(kwargs.get("svg_usage"))
-        super().__init__(created=created, data=_data, usage=_usage, svg_usage=svg_usage)
+        model: Final = kwargs.get("model")
+        super().__init__(
+            created=created,
+            data=_data,
+            usage=_usage,
+            svg_usage=svg_usage,
+            model=model if isinstance(model, str) else None,
+        )
 
         self.background = kwargs.get("background", None)
         self.quality = kwargs.get("quality", None)

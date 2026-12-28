@@ -39,6 +39,24 @@ def test_transform_image_edit_response_retains_svg_authoring_usage(config: OpenA
     assert result.svg_usage.model_dump() == svg_usage
 
 
+@pytest.mark.parametrize("config", [OpenAIImageEditConfig(), AzureImageEditConfig()])
+@pytest.mark.parametrize("provider_model", [{"model": "provider-resolved-snapshot"}, {}])
+def test_transform_image_edit_response_returns_the_model_the_provider_reported(
+    config: OpenAIImageEditConfig, provider_model: dict[str, str]
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-image-2", messages=[], stream=False, call_type="image_edit",
+        start_time=datetime(2026, 1, 1), litellm_call_id="edit-model", function_id="edit-model",
+    )
+    result: Final = config.transform_image_edit_response(
+        model="gpt-image-2",
+        raw_response=httpx.Response(200, json={"created": 1234567890, "data": [], **provider_model}),
+        logging_obj=logging_obj,
+    )
+    served: Final = result.model_dump()
+    assert {key: served[key] for key in served if key == "model"} == provider_model, served
+
+
 def test_transform_image_edit_request_basic(image_edit_config: OpenAIImageEditConfig):
     """Test basic image edit request transformation with image and prompt"""
     model = "dall-e-2"
