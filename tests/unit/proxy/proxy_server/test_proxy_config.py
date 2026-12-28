@@ -1148,6 +1148,27 @@ async def test_ProxyConfig__get_config_from_file_still_reads_a_config_saved_in_t
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig__get_config_from_file_keeps_file_contents_out_of_a_yaml_syntax_error(tmp_path: Path) -> None:
+    config_file: Final = tmp_path / "config.yaml"
+    config_file.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(yaml.YAMLError) as raised:
+        await ProxyConfig()._get_config_from_file(config_file_path=str(config_file))
+
+    assert "do-not-echo-this-value" not in str(raised.value)
+
+
+def test_ProxyConfig__load_yaml_file_keeps_file_contents_out_of_a_yaml_syntax_error(tmp_path: Path) -> None:
+    included: Final = tmp_path / "models.yaml"
+    included.write_text("general_settings:\n  master_key: do-not-echo-this-value: [\n", encoding="utf-8")
+
+    with pytest.raises(Exception, match="Error loading yaml file") as raised:
+        ProxyConfig()._load_yaml_file(str(included))
+
+    assert "do-not-echo-this-value" not in str(raised.value)
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig__get_config_from_file_missing_path_raises():
     pc = ProxyConfig()
     with pytest.raises(Exception, match="Config file not found"):

@@ -11,8 +11,7 @@ SCRIPT: Final = """
 import asyncio, json, sys
 sys.path.insert(0, sys.argv[2])
 from litellm.proxy.proxy_server import ProxyConfig
-config = asyncio.run(ProxyConfig()._get_config_from_file(config_file_path=sys.argv[1]))
-sys.stdout.write(json.dumps(config["model_list"]))
+sys.stdout.write(json.dumps(asyncio.run(ProxyConfig()._get_config_from_file(config_file_path=sys.argv[1]))["model_list"]))
 """
 
 

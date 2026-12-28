@@ -1,4 +1,5 @@
 import asyncio
+import io
 import locale
 import os
 import posixpath
@@ -43,12 +44,12 @@ class BucketReadErrorLog(Protocol):
     def __call__(self, msg: str, /, *args: object) -> None: ...
 
 
-def read_config_file_text(file_path: str) -> str:
+def config_file_text_stream(file_path: str) -> io.StringIO:
     raw: Final = Path(file_path).read_bytes()
     try:
-        return raw.decode("utf-8")
+        return io.StringIO(raw.decode("utf-8"))
     except UnicodeDecodeError:
-        return raw.decode(locale.getpreferredencoding(False))
+        return io.StringIO(raw.decode(locale.getpreferredencoding(False)))
 
 
 def _parsed_config(object_key: str, file_contents: str, log_error: BucketReadErrorLog | None) -> object | None:
