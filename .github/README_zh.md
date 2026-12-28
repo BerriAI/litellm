@@ -8,6 +8,7 @@
   <a href="https://docs.litellm.ai/docs/providers?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">支持的模型提供商</a> |
   <a href="https://docs.litellm.ai/rust-migration?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">Rust 快速路径</a> |
   <a href="https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">性能基准</a> |
+  <a href="https://docs.litellm.ai/docs/compare/litellm-vs-new-api?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">LiteLLM vs New API</a> |
   <a href="https://www.litellm.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">官网</a>
 </h4>
 
@@ -73,7 +74,11 @@ model_list:
 
 ### 使用 Docker 启动 AI Gateway
 
+先设置主密钥与所需提供商的环境变量，再启动本地网关：
+
 ```bash
+export LITELLM_MASTER_KEY="<YOUR_MASTER_KEY>"
+
 docker run \
   -v "$(pwd)/config.yaml:/app/config.yaml" \
   -e LITELLM_MASTER_KEY="$LITELLM_MASTER_KEY" \
@@ -83,7 +88,7 @@ docker run \
   -e ZAI_API_KEY="$ZAI_API_KEY" \
   -e VOLCENGINE_API_KEY="$VOLCENGINE_API_KEY" \
   -e MINIMAX_API_KEY="$MINIMAX_API_KEY" \
-  -p 4000:4000 \
+  -p 127.0.0.1:4000:4000 \
   docker.litellm.ai/berriai/litellm:main-stable \
   --config /app/config.yaml
 ```
@@ -157,6 +162,7 @@ print(response.choices[0].message.content)
 - [Docker 快速部署指南](https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [Kubernetes / Helm 生产部署](https://docs.litellm.ai/docs/proxy/deploy/helm?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [Rust 快速路径与性能基准](https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
+- [LiteLLM vs New API 对比指南](https://docs.litellm.ai/docs/compare/litellm-vs-new-api?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [MCP Gateway 接入文档](https://docs.litellm.ai/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [Claude Code 接入指南](https://docs.litellm.ai/docs/tutorials/claude_responses_api?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [Discord 社区](https://discord.gg/wuPM9dRgDw) | [GitHub Issues](https://github.com/BerriAI/litellm/issues)

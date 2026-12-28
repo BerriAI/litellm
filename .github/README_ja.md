@@ -58,7 +58,7 @@ model_list:
   # Google Vertex AI / Gemini
   - model_name: gemini-flash
     litellm_params:
-      model: vertex_ai/gemini-3.5-flash
+      model: vertex_ai/gemini-3.8-flash
       vertex_project: <YOUR_GCP_PROJECT>
       vertex_location: asia-northeast1
 
@@ -77,13 +77,21 @@ model_list:
 
 ### Docker で起動
 
+マスターキーと利用するプロバイダーの環境変数を設定してから起動します（Bedrock / Vertex AI を使う場合は AWS 認証情報や GCP サービスアカウント JSON のマウント／環境変数も渡してください）：
+
 ```bash
+export LITELLM_MASTER_KEY="<YOUR_MASTER_KEY>"
+
 docker run \
   -v "$(pwd)/config.yaml:/app/config.yaml" \
   -e LITELLM_MASTER_KEY="$LITELLM_MASTER_KEY" \
   -e OPENAI_API_KEY="$OPENAI_API_KEY" \
   -e ANTHROPIC_API_KEY="$ANTHROPIC_API_KEY" \
-  -p 4000:4000 \
+  -e AZURE_API_BASE="$AZURE_API_BASE" \
+  -e AZURE_API_KEY="$AZURE_API_KEY" \
+  -e DEEPSEEK_API_KEY="$DEEPSEEK_API_KEY" \
+  -e DASHSCOPE_API_KEY="$DASHSCOPE_API_KEY" \
+  -p 127.0.0.1:4000:4000 \
   docker.litellm.ai/berriai/litellm:main-stable \
   --config /app/config.yaml
 ```
