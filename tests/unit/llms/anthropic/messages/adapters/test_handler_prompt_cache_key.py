@@ -46,6 +46,7 @@ def test_prepare_completion_kwargs_prefers_explicit_prompt_cache_key_over_derive
     "model, extra_kwargs",
     [
         ("gemini/gemini-2.5-pro", {"custom_llm_provider": "gemini"}),
+        ("groq/openai/gpt-oss-120b", {"custom_llm_provider": "groq"}),
         ("openai/gpt-5.6-luna", {}),
     ],
 )
@@ -61,6 +62,35 @@ def test_prepare_completion_kwargs_skips_prompt_cache_key_for_chained_litellm_pr
     completion_kwargs = _prepare("litellm_proxy/xai", {"custom_llm_provider": "litellm_proxy"})
     assert completion_kwargs["user"] == CLAUDE_CODE_USER_ID
     assert "prompt_cache_key" not in completion_kwargs
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["openai", "custom_openai"])
+def test_prepare_completion_kwargs_skips_prompt_cache_key_for_openai_shape_at_groq(custom_llm_provider: str):
+    completion_kwargs = _prepare(
+        f"{custom_llm_provider}/openai/gpt-oss-120b",
+        {"custom_llm_provider": custom_llm_provider, "api_base": "https://api.groq.com/openai/v1"},
+    )
+    assert completion_kwargs["user"] == CLAUDE_CODE_USER_ID
+    assert "prompt_cache_key" not in completion_kwargs
+
+
+@pytest.mark.parametrize("api_base", ["https://api.openai.com/v1", "https://openrouter.ai/api/v1"])
+def test_prepare_completion_kwargs_keeps_prompt_cache_key_for_custom_openai_at_other_hosts(api_base: str):
+    completion_kwargs = _prepare(
+        "custom_openai/gpt-5.6-luna",
+        {"custom_llm_provider": "custom_openai", "api_base": api_base},
+    )
+    assert completion_kwargs["prompt_cache_key"] == "session-abc"
+
+
+def test_prepare_completion_kwargs_keeps_prompt_cache_key_when_groq_is_reached_through_responses():
+    completion_kwargs = _prepare(
+        "openai/gpt-oss-120b",
+        {"custom_llm_provider": "openai", "api_base": "https://api.groq.com/openai/v1"},
+        thinking={"type": "enabled", "budget_tokens": 1024},
+    )
+    assert completion_kwargs["model"] == "openai/responses/gpt-oss-120b"
+    assert completion_kwargs["prompt_cache_key"] == "session-abc"
 
 
 def test_prepare_completion_kwargs_keeps_prompt_cache_key_through_responses_reroute():

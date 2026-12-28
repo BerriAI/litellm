@@ -331,6 +331,7 @@ export interface InputSchemaProperty {
   enum?: string[]; // For enum values
   default?: any; // For default values
   items?: InputSchemaProperty | InputSchemaProperty[]; // For array item schemas
+  minItems?: number;
   anyOf?: InputSchemaProperty[];
   oneOf?: InputSchemaProperty[];
 }
@@ -461,6 +462,7 @@ export interface MCPServer {
   server_id: string;
   is_config?: boolean;
   needs_oauth_client?: string | null;
+  can_add_to_toolset?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;

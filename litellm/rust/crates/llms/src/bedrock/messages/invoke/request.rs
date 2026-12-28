@@ -67,6 +67,7 @@ pub struct InvokeRequestSettings {
     pub beta_headers_provider: BetaProvider,
     pub filters_caller_betas: bool,
     pub drops_dangerous_tool_use_beta_without_safeguards: bool,
+    pub adds_interleaved_beta_for_injected_thinking: bool,
     pub extra_allowed_top_level_fields: &'static [&'static str],
     pub context_management_edits: &'static [(&'static str, &'static str)],
 }
@@ -76,6 +77,7 @@ pub const BEDROCK_INVOKE_REQUEST_SETTINGS: InvokeRequestSettings = InvokeRequest
     beta_headers_provider: BetaProvider::Bedrock,
     filters_caller_betas: true,
     drops_dangerous_tool_use_beta_without_safeguards: true,
+    adds_interleaved_beta_for_injected_thinking: false,
     extra_allowed_top_level_fields: &[],
     context_management_edits: &BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDITS,
 };
@@ -1056,27 +1058,35 @@ mod tests {
         );
     }
 
-    #[test]
-    fn clear_thinking_edit_is_never_forwarded() {
+    #[rstest]
+    #[case::enabled_thinking(
+        MessagesModelCapabilities::default(),
+        json!({"type": "enabled", "budget_tokens": 1024}),
+        json!(["context-management-2025-06-27"])
+    )]
+    #[case::adaptive_thinking(
+        adaptive(),
+        json!({"type": "adaptive"}),
+        json!(["context-management-2025-06-27"])
+    )]
+    fn clear_thinking_edit_is_never_forwarded(
+        #[case] capabilities: MessagesModelCapabilities,
+        #[case] thinking: Value,
+        #[case] betas: Value,
+    ) {
         let wire = transformed(
             hello(
                 "anthropic.claude-sonnet-4-5",
                 json!({"max_tokens": 32000, "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]}}),
             ),
-            MessagesModelCapabilities::default(),
+            capabilities,
         );
         assert_eq!(
             wire["context_management"],
             json!({"edits": [{"type": "clear_tool_uses_20250919"}]})
         );
-        assert_eq!(
-            wire["thinking"],
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert_eq!(
-            wire["anthropic_beta"],
-            json!(["context-management-2025-06-27"])
-        );
+        assert_eq!(wire["thinking"], thinking);
+        assert_eq!(wire["anthropic_beta"], betas);
     }
 
     #[rstest]

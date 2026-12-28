@@ -12,6 +12,7 @@ from itertools import accumulate, chain, repeat
 from logging import Logger
 from types import MappingProxyType
 from typing import (
+    Annotated,
     Any,
     Final,
     Literal,
@@ -22,7 +23,7 @@ from typing import (
 )
 
 from fastapi import HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, PositiveInt, TypeAdapter, ValidationError
+from pydantic import BaseModel, BeforeValidator, ConfigDict, PositiveInt, TypeAdapter, ValidationError
 
 import litellm
 from litellm import Router, constants, provider_list
@@ -1533,6 +1534,44 @@ def require_proxy_allowed_route(route: str) -> None:
         )
 
 
+def _bytearray_to_none(entry: object) -> object:
+    return None if isinstance(entry, bytearray) else entry
+
+
+_PUBLIC_ROUTES: Final = TypeAdapter(tuple[Annotated[str, BeforeValidator(_bytearray_to_none)], ...])
+
+
+@cache
+def _warn_public_routes_ignored(configured: str) -> None:
+    verbose_proxy_logger.warning(
+        "general_settings.public_routes must be a list of route strings, so %s makes no route public",
+        configured,
+    )
+
+
+def _is_route_collection(configured: object) -> bool:
+    return isinstance(configured, (Sequence, set, frozenset)) and not isinstance(configured, (str, bytes, bytearray))
+
+
+def _public_route_list(configured: object) -> tuple[str, ...] | None:
+    if not _is_route_collection(configured):
+        return None
+    try:
+        return _PUBLIC_ROUTES.validate_python(configured)
+    except ValidationError:
+        return None
+
+
+def _configured_public_routes(configured: object) -> tuple[str, ...]:
+    if not configured:
+        return ()
+    routes: Final = _public_route_list(configured)
+    if routes is None:
+        _warn_public_routes_ignored(repr(configured))
+        return ()
+    return routes
+
+
 def route_in_additonal_public_routes(current_route: str):
     """
     Helper to check if the user defined public_routes on config.yaml
@@ -1563,7 +1602,7 @@ def route_in_additonal_public_routes(current_route: str):
             return False
 
         routes_defined: Final = RouteChecks.grants_reaching_route(
-            current_route, general_settings.get("public_routes", [])
+            current_route, _configured_public_routes(general_settings.get("public_routes"))
         )
 
         # Check exact match first
@@ -2377,62 +2416,11 @@ def get_team_model_tpm_limit(
     return None
 
 
-def get_key_mcp_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-MCP-server rpm limit for a given api key.
-
-    Priority order (returns first found):
-    1. Key metadata (mcp_rpm_limit)
-    2. Team metadata (mcp_rpm_limit)
-
-    The returned dict is keyed by MCP server name (alias if set, else the
-    configured server name).
-    """
-    if user_api_key_dict.metadata:
-        result: Final = user_api_key_dict.metadata.get("mcp_rpm_limit")
-        if result is not None:
-            return result
-
-    return get_team_mcp_rpm_limit(user_api_key_dict)
-
-
 def get_team_mcp_rpm_limit(
     user_api_key_dict: UserAPIKeyAuth,
 ) -> dict[str, int] | None:
     if user_api_key_dict.team_metadata:
         return user_api_key_dict.team_metadata.get("mcp_rpm_limit")
-    return None
-
-
-def get_key_tag_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    """
-    Get the per-request-tag rpm limit configured on a given api key.
-
-    The returned dict is keyed by request tag, so each tag/group tracked on
-    the key gets its own independent RPM counter.
-    """
-    if user_api_key_dict.metadata:
-        return user_api_key_dict.metadata.get("tag_rpm_limit")
-    return None
-
-
-def get_project_model_rpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_rpm_limit")
-    return None
-
-
-def get_project_model_tpm_limit(
-    user_api_key_dict: UserAPIKeyAuth,
-) -> dict[str, int] | None:
-    if user_api_key_dict.project_metadata:
-        return user_api_key_dict.project_metadata.get("model_tpm_limit")
     return None
 
 
@@ -2491,19 +2479,6 @@ def log_once_if_budget_reservation_disabled(
         "hard per-request budget enforcement."
     )
     constants.budget_reservation_disabled_info_emitted = True
-
-
-def is_pass_through_provider_route(route: str) -> bool:
-    PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES: Final = [
-        "vertex-ai",
-    ]
-
-    # check if any of the prefixes are in the route
-    for prefix in PROVIDER_SPECIFIC_PASS_THROUGH_ROUTES:
-        if prefix in route:
-            return True
-
-    return False
 
 
 def has_user_setup_sso() -> bool:
@@ -3258,8 +3233,12 @@ _GOOGLE_NATIVE_MODEL_ROUTE: Final = re.compile(
 )
 
 
+def is_google_native_model_route(route: str) -> bool:
+    return _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is not None
+
+
 def google_native_path_model(request: Request, route: str) -> str | None:
-    if _GOOGLE_NATIVE_MODEL_ROUTE.match(route) is None:
+    if not is_google_native_model_route(route):
         return None
     model: Final = (read_request_path_params(request) or {}).get(GOOGLE_NATIVE_MODEL_PATH_PARAM)
     return model if isinstance(model, str) and model else None

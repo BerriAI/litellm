@@ -1,14 +1,17 @@
 import { useTerminology } from "@/contexts/TerminologyContext";
-import { PageContent } from "@/components/shared/Page";
-import { PageHeader, PageHeaderTitle, PageHeaderDescription } from "@/components/shared/PageHeader";
-import React, { useState, useEffect } from "react";
+import { PageContent, PageTabs, PageTabsBar, PageTabsContent, PageTabsTrigger } from "@/components/shared/Page";
+import { PageHeader, PageHeaderTitle, PageHeaderDescription, PageHeaderControls } from "@/components/shared/PageHeader";
+import React, { useCallback, useState, useEffect } from "react";
+import { parseAsBoolean, useQueryState } from "nuqs";
 import { Bot, Info, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getAgentsList, deleteAgentCall } from "@/components/networking";
 import AddAgentForm from "./add_agent_form";
 import AgentChanges from "./AgentChanges";
-import { isAdminRole, isProxyAdminRole } from "@/utils/roles";
+import { isAdminRole, isProxyAdminRole, isProxyAdminTierRole } from "@/utils/roles";
 import AgentInfoView from "./agent_info";
+import { useUIConfig } from "@/app/(dashboard)/hooks/uiConfig/useUIConfig";
+import { DiscoveredAgents } from "./DiscoveredAgents";
 import AgentsTable from "./AgentsTable";
 import { toast } from "@/lib/toast";
 import { Agent } from "@/components/agents/types";
@@ -28,6 +31,7 @@ import { Button } from "@/components/ui/button";
 interface AgentsPanelProps {
   accessToken: string | null;
   userRole?: string;
+  isViewOnly?: boolean;
   teams?: Team[] | null;
   /** The signed-in user, when they may propose changes. */
   proposerId?: string | null;
@@ -37,10 +41,19 @@ interface AgentsResponse {
   agents: Agent[];
 }
 
-const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams, proposerId }) => {
+function useDiscoveryAccess(accessToken: string | null, userRole?: string) {
+  const { data: uiConfig, isLoading: isConfigLoading } = useUIConfig();
+  const canRead = userRole && isProxyAdminTierRole(userRole);
+  const discoveryToken = uiConfig?.agent_discovery_enabled && canRead ? accessToken : null;
+  return { canRead, isConfigLoading, discoveryToken };
+}
+
+const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, isViewOnly, teams, proposerId }) => {
   const term = useTerminology();
   const { t } = useTranslation();
   const [agentsList, setAgentsList] = useState<Agent[]>([]);
+  // The health check hides agents from the Registered table, but Discovered still has to link to them.
+  const [allAgents, setAllAgents] = useState<Agent[]>([]);
   const [isAddModalVisible, setIsAddModalVisible] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isDeleting, setIsDeleting] = useState(false);
@@ -50,12 +63,15 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
   const [healthCheckEnabled, setHealthCheckEnabled] = useState(false);
 
   const isAdmin = userRole ? isAdminRole(userRole) : false;
+  const [discovered, setDiscovered] = useQueryState("discovered", parseAsBoolean.withDefault(false));
+  const { canRead, isConfigLoading, discoveryToken } = useDiscoveryAccess(accessToken, userRole);
 
   useEffect(() => {
     let cancelled = false;
     const loadForToken = async () => {
       if (!accessToken) {
         setAgentsList([]);
+        setAllAgents([]);
         setIsLoading(false);
         return;
       }
@@ -64,11 +80,13 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
         const response: AgentsResponse = await getAgentsList(accessToken, false);
         if (!cancelled) {
           setAgentsList(response.agents || []);
+          setAllAgents(response.agents || []);
         }
       } catch (error) {
         console.error("Error fetching agents:", error);
         if (!cancelled) {
           setAgentsList([]);
+          setAllAgents([]);
         }
       } finally {
         if (!cancelled) {
@@ -87,8 +105,12 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
       return;
     }
     try {
-      const response: AgentsResponse = await getAgentsList(accessToken, healthCheck);
+      const [response, unfiltered]: [AgentsResponse, AgentsResponse?] = await Promise.all([
+        getAgentsList(accessToken, healthCheck),
+        healthCheck && discoveryToken ? getAgentsList(accessToken, false) : undefined,
+      ]);
       setAgentsList(response.agents || []);
+      setAllAgents((unfiltered ?? response).agents || []);
     } catch (error) {
       console.error("Error fetching agents:", error);
     }
@@ -110,6 +132,14 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
     }
     setIsAddModalVisible(true);
   };
+
+  const openRegistered = useCallback(
+    (agentId: string) => {
+      setSelectedAgentId(agentId);
+      void setDiscovered(false);
+    },
+    [setDiscovered],
+  );
 
   const handleCloseModal = () => {
     setIsAddModalVisible(false);
@@ -150,16 +180,21 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
     setAgentToDelete(null);
   };
 
-  return (
-    <PageContent>
-      <PageHeader>
-        <PageHeaderTitle>
-          <Bot />
-          {t("agents.panel.title")}
-        </PageHeaderTitle>
-        <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
-      </PageHeader>
+  const heading = (
+    <>
+      <PageHeaderTitle>
+        <Bot />
+        {t("agents.panel.title")}
+      </PageHeaderTitle>
+      <PageHeaderDescription>{term(t("agents.panel.description"))}</PageHeaderDescription>
+    </>
+  );
+  const header = <PageHeader>{heading}</PageHeader>;
 
+  if (discovered && canRead && isConfigLoading) return <PageContent>{header}</PageContent>;
+
+  const registered = (
+    <>
       <Alert>
         <Info />
         <AlertTitle>{t("agents.panel.authAlert.title")}</AlertTitle>
@@ -238,7 +273,50 @@ const AgentsPanel: React.FC<AgentsPanelProps> = ({ accessToken, userRole, teams,
           </AlertDialogContent>
         </AlertDialog>
       )}
-    </PageContent>
+    </>
+  );
+
+  if (!discoveryToken) {
+    return (
+      <PageContent>
+        {header}
+        {registered}
+      </PageContent>
+    );
+  }
+
+  return (
+    <PageTabs
+      value={discovered ? "discovered" : "registered"}
+      onValueChange={(tab) => {
+        setSelectedAgentId(null);
+        void setDiscovered(tab === "discovered");
+      }}
+    >
+      <PageHeader>
+        {heading}
+        <PageHeaderControls>
+          <PageTabsBar>
+            <PageTabsTrigger value="registered">{t("agents.discovery.registered")}</PageTabsTrigger>
+            <PageTabsTrigger value="discovered">{t("agents.discovery.title")}</PageTabsTrigger>
+          </PageTabsBar>
+        </PageHeaderControls>
+      </PageHeader>
+      <PageTabsContent value="registered" className="gap-6">
+        {registered}
+      </PageTabsContent>
+      <PageTabsContent value="discovered">
+        <DiscoveredAgents
+          key={discoveryToken}
+          token={discoveryToken}
+          canWrite={!isViewOnly && isProxyAdminRole(userRole ?? "")}
+          agents={allAgents}
+          teams={teams}
+          onOpenAgent={openRegistered}
+          onAgentAdded={handleSuccess}
+        />
+      </PageTabsContent>
+    </PageTabs>
   );
 };
 
