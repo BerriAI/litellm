@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from itertools import starmap
+from itertools import product, starmap
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
@@ -244,19 +244,22 @@ def _shared_with_other_billing(model: str, deployments: Sequence[_Model], subscr
     )
 
 
+def _serves(group: str, model: str) -> bool:
+    return "*" in group and re.fullmatch(re.escape(group).replace(r"\*", ".*"), model) is not None
+
+
 def _replaced_wildcards(
     models: Sequence[str], deployments: Sequence[_Model], subscriptions: frozenset[str]
 ) -> tuple[tuple[str, str], ...]:
     """Each model no group serves by name yet, with the wildcard group on other billing that serves it until now."""
     names: Final = frozenset(deployment.model_name for deployment in deployments)
-    return tuple(
-        (model, deployment.model_name)
-        for model in models
-        if model not in names
+    metered: Final = tuple(
+        deployment.model_name
         for deployment in deployments
-        if "*" in deployment.model_name
-        and deployment.litellm_params.litellm_credential_name not in subscriptions
-        and re.fullmatch(re.escape(deployment.model_name).replace(r"\*", ".*"), model)
+        if deployment.litellm_params.litellm_credential_name not in subscriptions
+    )
+    return tuple(
+        (model, group) for model, group in product(models, metered) if model not in names and _serves(group, model)
     )
 
 
