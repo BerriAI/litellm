@@ -1892,7 +1892,7 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
-        if existing_user is not None:
+        if existing_user is not None and create_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
                 where={

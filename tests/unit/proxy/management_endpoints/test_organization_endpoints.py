@@ -679,9 +679,7 @@ async def test_organization_member_add_budget_omission_and_null_leave_budget_uns
     mock_db = SimpleNamespace(
         litellm_organizationtable=SimpleNamespace(find_unique=AsyncMock(return_value=SimpleNamespace())),
         litellm_usertable=SimpleNamespace(find_unique=AsyncMock(return_value=user)),
-        litellm_organizationmembership=SimpleNamespace(
-            create=create_membership, find_unique=AsyncMock(return_value=None)
-        ),
+        litellm_organizationmembership=SimpleNamespace(create=create_membership),
     )
     mock_prisma = SimpleNamespace(db=mock_db, writer_db=mock_db)
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", mock_prisma)
@@ -2459,6 +2457,9 @@ class _OrgMemberTables:
         return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        key: Final = (data["user_id"], data["organization_id"])
+        if key in {(row.user_id, row.organization_id) for row in self.memberships}:
+            raise UniqueViolationError({}, message="Unique constraint failed")
         now: Final = datetime(2024, 1, 1, tzinfo=timezone.utc)
         membership: Final = LiteLLM_OrganizationMembershipTable(**data, created_at=now, updated_at=now)
         self.memberships = (*self.memberships, membership)
@@ -2698,8 +2699,9 @@ async def test_adding_an_existing_member_is_a_400_that_keeps_their_role(
     ],
     ids=["existing member", "repeated new user", "only an existing member"],
 )
+@pytest.mark.parametrize("max_budget", [None, 7.0], ids=["no budget", "budget"])
 async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_them(
-    monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], message: str, added: list[str]
+    monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], message: str, added: list[str], max_budget: float | None
 ) -> None:
     tables: Final = _OrgMemberTables(users=tuple(LiteLLM_UserTable(user_id=user_id) for user_id in ("u1", "u2", "u3")))
     await tables.join("u1")
@@ -2709,7 +2711,7 @@ async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_
             monkeypatch,
             tables,
             member=[{"role": "org_admin", "user_id": user_id} for user_id in order],
-            max_budget_in_organization=7.0,
+            max_budget_in_organization=max_budget,
         )
 
     _assert_already_in_organization(exc_info.value)
@@ -2718,7 +2720,7 @@ async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_
         ("u1", "internal_user"),
         *((user_id, "org_admin") for user_id in added),
     ]
-    assert len(tables.budgets) == len(added)
+    assert len(tables.budgets) == (0 if max_budget is None else len(added))
 
 
 @pytest.mark.asyncio
@@ -2768,7 +2770,9 @@ async def test_a_membership_created_by_a_concurrent_request_is_a_400(monkeypatch
     tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure="membership")
 
     with pytest.raises(ProxyException) as exc_info:
-        await _add_org_members(monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"})
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
+        )
 
     _assert_already_in_organization(exc_info.value)
 
