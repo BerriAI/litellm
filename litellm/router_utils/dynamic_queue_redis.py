@@ -123,8 +123,7 @@ local function release_lease()
   clear_lease()
 end
 
-local function sweep()
-  local w = redis.call('HGET', state, 'lease_waiter')
+local function sweep(w)
   if w and (num('lease_until') <= now or (redis.call('HGET', state, 'lease_claimed') == '0' and expired(w))) then
     release_lease()
   end
@@ -159,12 +158,15 @@ local function grant_probe()
 end
 
 local function claim_probe(w)
-  if redis.call('HGET', state, 'lease_waiter') ~= w or redis.call('HGET', state, 'lease_claimed') ~= '0' then
+  if redis.call('HGET', state, 'lease_waiter') ~= w then
     return nil
   end
-  redis.call('HSET', state, 'lease_claimed', 1, 'lease_until', now + lease_ms)
-  redis.call('HDEL', members, w)
-  redis.call('ZREM', expiry, w)
+  -- A retry after a lost grant reply gets the same token without extending its lease.
+  if redis.call('HGET', state, 'lease_claimed') == '0' then
+    redis.call('HSET', state, 'lease_claimed', 1, 'lease_until', now + lease_ms)
+    redis.call('HDEL', members, w)
+    redis.call('ZREM', expiry, w)
+  end
   return {'grant', 'probe|' .. num('generation') .. '|' .. num('lease_token')}
 end
 
@@ -226,9 +228,13 @@ local function admitted(w, member)
   touch()
 end
 
-sweep()
+-- Redis can retry an admit whose first reply was lost. Check before sweeping so
+-- an expired waiter is reported gone instead of receiving a fresh budget.
+local owner = redis.call('HGET', state, 'lease_waiter')
+local replay = op == 'admit' and (owner == waiter or redis.call('HEXISTS', members, waiter) == 1)
+sweep(owner)
 
-if op == 'admit' then
+if op == 'admit' and not replay then
   if healthy() then
     touch()
     return {'pass', num('generation')}
@@ -255,7 +261,7 @@ if op == 'admit' then
   return {'wait', redis.call('ZCARD', drain)}
 end
 
-if op == 'poll' then
+if op == 'poll' or replay then
   if expired(waiter) then
     drop(waiter)
     grant_probe()
@@ -263,7 +269,8 @@ if op == 'poll' then
     return {'gone'}
   end
   local deadline, _, member = entry_of(waiter)
-  if member then
+  -- Only a poll carries a new cooldown. ARGV[12] on admit is the priority rank.
+  if member and op == 'poll' then
     local ready = now + tonumber(ARGV[12])
     redis.call('HSET', members, waiter, deadline .. '|' .. ready .. '|' .. member)
     if ready > now and redis.call('HGET', state, 'lease_waiter') == waiter
