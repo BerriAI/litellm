@@ -369,6 +369,42 @@ def test_blocked_with_metadata_writes_the_new_metadata_and_the_requested_state(g
         assert _chat(gateway, model, key).status_code == 200
 
 
+def _scim_active(gateway: Gateway, user_id: str, active: bool) -> httpx.Response:
+    return gateway.request(
+        "PATCH",
+        f"/scim/v2/Users/{user_id}",
+        {
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{"op": "replace", "path": "active", "value": active}],
+        },
+    )
+
+
+@pytest.mark.parametrize("disabled_by", ["blocked", "scim"])
+def test_scim_and_blocked_each_undo_what_the_other_disabled(gateway: Gateway, disabled_by: str) -> None:
+    with gateway.scenario() as scenario:
+        model: Final = scenario.model()
+        user_id, key = _user_with_key(scenario, model)
+        by_blocked: Final = disabled_by == "blocked"
+
+        disabled: Final = (
+            _update(gateway, {"user_id": user_id, "blocked": True})
+            if by_blocked
+            else _scim_active(gateway, user_id, False)
+        )
+        assert disabled.status_code == 200, disabled.text
+        assert _chat(gateway, model, key).status_code == 401
+
+        enabled: Final = (
+            _scim_active(gateway, user_id, True)
+            if by_blocked
+            else _update(gateway, {"user_id": user_id, "blocked": False})
+        )
+        assert enabled.status_code == 200, enabled.text
+        assert _user_metadata(user_id)["scim_active"] is True
+        assert _chat(gateway, model, key).status_code == 200
+
+
 def test_bulk_update_disables_only_the_entries_that_ask_for_it(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         model: Final = scenario.model()
