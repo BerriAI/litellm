@@ -7,11 +7,12 @@ from collections.abc import Coroutine, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from litellm._version import version as litellm_version
 from litellm.exceptions import (
     AuthenticationError,
     BadRequestError,
@@ -22,10 +23,12 @@ from litellm.exceptions import (
 )
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+from litellm.llms.anthropic.common_utils import claude_code_billing_header_text
 from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
 from litellm.types.completion import CompletionDispatchContext
-from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
+from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX, AnthropicSystemMessageContent
+from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
 
 PROVIDER: Final = "anthropic"
@@ -66,7 +69,38 @@ def subscription_url(api_base: str | None, model: str) -> str:
     return MESSAGES_URL
 
 
+def _billing_cc_version() -> str:
+    version: Final = re.match(r"\d+\.\d+\.\d+", litellm_version)
+    return version.group(0) if version else "0.0.0"
+
+
+def subscription_billing_attribution() -> AnthropicSystemMessageContent:
+    return AnthropicSystemMessageContent(
+        type="text",
+        text=f"x-anthropic-billing-header: cc_version={_billing_cc_version()}; cc_entrypoint=litellm;",
+    )
+
+
+def with_subscription_billing_attribution(system: object) -> object:
+    if claude_code_billing_header_text(system) is not None:
+        return system
+    attribution: Final = subscription_billing_attribution()
+    if isinstance(system, str):
+        if not system.strip():
+            return [attribution]
+        return [attribution, AnthropicSystemMessageContent(type="text", text=system)]
+    if isinstance(system, (list, tuple)):
+        return [attribution, *cast(Sequence[object], system)]
+    return [attribution]
+
+
 class ClaudeSubscriptionConfig(AnthropicConfig):
+    def translate_system_message(self, messages: list[AllMessageValues]) -> list[AnthropicSystemMessageContent]:
+        translated: Final = super().translate_system_message(messages)
+        if claude_code_billing_header_text(translated) is not None:
+            return translated
+        return [subscription_billing_attribution(), *translated]
+
     def _resolve_chat_auth(
         self,
         headers: Mapping[str, str],
@@ -99,11 +133,13 @@ class ClaudeSubscriptionMessagesConfig(AnthropicMessagesConfig):
         api_base: str | None = None,
     ) -> tuple[dict[str, object], str | None]:  # mutable-ok: the native Messages handler updates returned headers
         token: Final = subscription_token(api_key, model)
+        params: Final = dict(optional_params)
+        params["system"] = with_subscription_billing_attribution(params.get("system"))
         return super().validate_anthropic_messages_environment(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # base returns an unparameterized headers dict
             headers=oauth_credential_free_headers(headers),
             model=model,
             messages=messages,
-            optional_params=dict(optional_params),
+            optional_params=params,
             litellm_params=dict(litellm_params),
             api_key=token,
             api_base=subscription_url(api_base, model),

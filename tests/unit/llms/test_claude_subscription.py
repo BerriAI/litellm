@@ -15,7 +15,11 @@ import respx
 import litellm
 from litellm import Router
 from litellm.integrations.custom_logger import CustomLogger
-from litellm.llms.claude_subscription import MESSAGES_URL, ClaudeCodeSubscriptionClient
+from litellm.llms.claude_subscription import (
+    MESSAGES_URL,
+    ClaudeCodeSubscriptionClient,
+    subscription_billing_attribution,
+)
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_BETA_HEADER, ANTHROPIC_OAUTH_TOKEN_PREFIX
 from litellm.types.router import RouterRateLimitError
@@ -68,9 +72,46 @@ def test_subscription_completion_uses_oauth_without_api_credentials(monkeypatch:
         assert request.headers["authorization"] == f"Bearer {TOKEN}"
         assert "x-api-key" not in request.headers
         assert ANTHROPIC_OAUTH_BETA_HEADER in request.headers.get("anthropic-beta", "").split(",")
-        assert json.loads(request.content)["messages"] == [
+        body: Final = json.loads(request.content)
+        assert body["system"] == [subscription_billing_attribution()]
+        assert body["messages"] == [
             {"role": "user", "content": [{"type": "text", "text": "ping"}]}
         ]
+
+
+def test_subscription_completion_leads_system_with_truthful_billing_attribution() -> None:
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        litellm.completion(
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
+            api_key=TOKEN,
+            messages=[
+                {"role": "system", "content": "Answer tersely"},
+                {"role": "user", "content": "ping"},
+            ],
+        )
+        system: Final = json.loads(upstream.calls.last.request.content)["system"]
+        assert system[0] == subscription_billing_attribution()
+        assert "cc_entrypoint=litellm" in system[0]["text"]
+        assert system[1]["text"] == "Answer tersely"
+
+
+def test_subscription_completion_keeps_caller_billing_attribution() -> None:
+    caller_attribution: Final = "x-anthropic-billing-header: cc_version=1.0.0; cc_entrypoint=caller;"
+    with respx.mock as transport:
+        upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+        litellm.completion(
+            anthropic_auth_type="claude_subscription",
+            model=f"anthropic/{MODEL}",
+            api_key=TOKEN,
+            messages=[
+                {"role": "system", "content": caller_attribution},
+                {"role": "user", "content": "ping"},
+            ],
+        )
+        system: Final = json.loads(upstream.calls.last.request.content)["system"]
+        assert [block["text"] for block in system] == [caller_attribution]
 
 
 @pytest.mark.parametrize("token", (None, "", "api-key-is-not-a-subscription", TOKEN + " "))
@@ -235,6 +276,26 @@ async def test_native_messages_accepts_the_same_subscription_credential(
     assert answer["content"][0]["text"] == "pong"
     assert upstream.calls.last.request.headers["authorization"] == f"Bearer {TOKEN}"
     assert "x-api-key" not in upstream.calls.last.request.headers
+
+
+@pytest.mark.asyncio
+async def test_native_messages_leads_system_with_truthful_billing_attribution(
+    subscription_transport: tuple[respx.MockRouter, AsyncHTTPHandler],
+) -> None:
+    transport, client = subscription_transport
+    upstream: Final = transport.post(MESSAGES_URL).mock(return_value=message_response())
+    await litellm.anthropic.messages.acreate(
+        anthropic_auth_type="claude_subscription",
+        model=f"anthropic/{MODEL}",
+        api_key=TOKEN,
+        client=client,
+        system="Answer tersely",
+        max_tokens=16,
+        messages=[{"role": "user", "content": "ping"}],
+    )
+    system: Final = json.loads(upstream.calls.last.request.content)["system"]
+    assert system[0] == subscription_billing_attribution()
+    assert system[1]["text"] == "Answer tersely"
 
 
 @pytest.mark.asyncio
