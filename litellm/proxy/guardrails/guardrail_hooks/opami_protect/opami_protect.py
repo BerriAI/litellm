@@ -112,24 +112,17 @@ _LITELLM_IDS: Final = frozenset(("litellm_trace_id", "litellm_session_id"))
 _SPEND_ROW_KEYS: Final = frozenset(
     ("endpoint", "inherited_tags", "litellm_api_version", "litellm_received_at", "requester_ip_address")
 )
-# Top-level keys that are LiteLLM's own or carry credentials. Metadata is walked on its own.
-_NOT_TEXT: Final = frozenset(
+# Fields in LiteLLM's registries whose text does reach the model: in the prompt it builds, or from `extra_body`.
+_SENT_ON_PARAMS: Final = frozenset(
     (
-        "api_base",
-        "api_key",
-        "api_version",
-        "extra_headers",
-        "guardrails",
-        "headers",
-        "litellm_call_id",
-        "litellm_logging_obj",
-        "litellm_metadata",
-        "litellm_session_id",
-        "litellm_trace_id",
+        "assistant_continue_message",
+        "custom_prompt_dict",
+        "final_prompt_value",
+        "initial_prompt_value",
+        "litellm_system_prompt",
         "metadata",
-        "provider_specific_header",
-        "proxy_server_request",
-        "secret_fields",
+        "prompt_variables",
+        "user_continue_message",
     )
 )
 _SEALED: Final = 0  # identifiers and metadata: never restored
@@ -139,15 +132,20 @@ _CALLER_KEYS: Final = frozenset(
     ("contents", "documents", "input", "messages", "prediction", "prompt", "query", "suffix")
 )
 _OPAQUE: Final = re.compile(r"[A-Za-z0-9+/_-]{32,}={0,2}")
-_BINARY_MEDIA: Final = re.compile(r"(image|audio)/[\w.+-]+|application/pdf")
+_BINARY_MEDIA: Final = re.compile(
+    r"image/(bmp|gif|heic|heif|jpeg|jpg|png|tiff|webp)|audio/(aac|flac|m4a|mp3|mp4|mpeg|ogg|opus|pcm16|wav|webm)"
+    r"|application/pdf"
+)
+_MIN_BINARY_CHARS: Final = 64
 
 
 @dataclass(frozen=True, slots=True)
 class _Shape:
     """A known object of a request: its protocol values, and the shape of what its other keys hold.
 
-    A protocol key starting with `~` is skipped only where its value is a long opaque blob. A key
-    with no shape holds free-form JSON, where every string is text.
+    A protocol key starting with `~` is skipped where its value is a long opaque blob, with `^` where
+    it is binary media, and with `!` always, whatever it holds: it is a credential or a server address.
+    A key with no shape holds free-form JSON, where every string is text.
     """
 
     protocol: frozenset[str]
@@ -169,6 +167,7 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
             "conversation include modalities model previous_response_id reasoning_effort service_tier "
             "tool_choice truncation",
             {
+                "mcp_servers": "mcp_server",
                 "audio": "options",
                 "cache_control": "options",
                 "extra_body": "request",
@@ -198,7 +197,7 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
             },
         ),
         "tool": _shape(
-            "id index name server_label type",
+            "id index name server_label type !authorization !authorization_token !headers !server_url",
             {
                 "cache_control": "options",
                 "custom": "function",
@@ -206,13 +205,14 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
                 "provider_specific_fields": "provider",
             },
         ),
+        "mcp_server": _shape("name type !authorization_token !headers !url"),
         "function": _shape("name", {"provider_specific_fields": "provider"}),
         "options": _shape("effort format summary ttl type voice"),
         "text_options": _shape("verbosity", {"format": "format"}),
         "format": _shape("name type", {"json_schema": "format"}),
         "prompt_reference": _shape("id version"),
-        "media": _shape("detail format"),
-        "file_reference": _shape("file_id format"),
+        "media": _shape("detail format ^data ^url"),
+        "file_reference": _shape("file_id format ^file_data"),
         "stored_audio": _shape("id"),
         "provider": _shape("~thought_signature ~thought_signatures"),
     }
@@ -243,19 +243,19 @@ _TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
             "search_result_location url_citation",
             _shape("container_id file_id type"),
         ),
-        "base64": _shape("media_type type"),
+        "base64": _shape("media_type type ^data"),
         "code_interpreter_call": _shape("container_id id status type", {"outputs": "part"}),
         "compaction": _shape("id type ~encrypted_content"),
-        "computer_screenshot": _shape("file_id type"),
+        "computer_screenshot": _shape("file_id type ^image_url"),
         "content": _shape("type", {"content": "part"}),
         "document": _shape("type", {"cache_control": "options", "citations": "options", "source": "part"}),
         "file": _shape("file_id type", {"file": "file_reference"}),
         "image": _shape("type", {"cache_control": "options", "source": "part"}),
         "image_generation_call": _shape("id status type ~result"),
-        "image_url": _shape("type", {"cache_control": "options", "image_url": "media"}),
+        "image_url": _shape("type ^image_url", {"cache_control": "options", "image_url": "media"}),
         "input_audio": _shape("type", {"input_audio": "media"}),
-        "input_file": _shape("file_id type"),
-        "input_image": _shape("detail file_id type"),
+        "input_file": _shape("file_id type ^file_data ^file_url"),
+        "input_image": _shape("detail file_id type ^image_url"),
         "item_reference": _shape("id type"),
         "logs": _shape("type"),
         "mcp_approval_request": _shape("id name server_label type"),
@@ -267,7 +267,7 @@ _TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
         "reasoning": _shape("id status type ~encrypted_content", {"content": "part", "summary": "part"}),
         "redacted_thinking": _shape("type ~data"),
         "thinking": _shape("type ~signature"),
-        "url": _shape("media_type type"),
+        "url": _shape("media_type type ^url"),
         "web_search_result": _shape("type ~encrypted_content"),
         "web_search_result_location": _shape("type ~encrypted_index"),
     }
@@ -562,19 +562,19 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
 
 
 def _declared_binary(fields: Mapping[str, object], name: str, value: str) -> tuple[str, str]:
-    """The media type and payload of a value sent as a data URL or beside its media type."""
+    """The media type and payload of a value sent as a base64 data URL or beside its media type."""
     if value.startswith("data:"):
         url: Final = value.removeprefix("data:").partition(";base64,")
-        return url[0], url[2]
+        return (url[0], url[2]) if url[1] else ("", "")
     if name == "data" and ("media_type" in fields or "format" in fields):
         return str(fields.get("media_type") or f"audio/{fields.get('format')}"), value
     return "", ""
 
 
 def _is_binary(fields: Mapping[str, object], name: str, value: str) -> bool:
-    """Strictly decodable base64 with a binary media type."""
+    """Strictly decodable base64 with a binary media type, too long to be a word someone typed."""
     media, payload = _declared_binary(fields, name, value)
-    if not _BINARY_MEDIA.fullmatch(media):
+    if len(payload) < _MIN_BINARY_CHARS or not _BINARY_MEDIA.fullmatch(media):
         return False
     try:
         base64.b64decode(payload, validate=True)
@@ -584,11 +584,54 @@ def _is_binary(fields: Mapping[str, object], name: str, value: str) -> bool:
 
 
 def _is_protocol(fields: Mapping[str, object], name: str, value: object, protocol: frozenset[str]) -> bool:
+    """Whether this value stays as sent and is never read, at a position where `protocol` applies."""
+    if f"!{name}" in protocol:
+        return True
     if isinstance(value, str):
         opaque: Final = f"~{name}" in protocol and _OPAQUE.fullmatch(value) is not None
-        return name in protocol or opaque or _is_binary(fields, name, value)
+        media: Final = f"^{name}" in protocol and _is_binary(fields, name, value)
+        return name in protocol or opaque or media
     entries: Final = as_array(value)
     return name in protocol and entries is not None and all(isinstance(entry, str) for entry in entries)
+
+
+@functools.cache
+def _owned_params() -> frozenset[str]:
+    """The request fields LiteLLM keeps to itself or that hold credentials, from its own registries."""
+    from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        _supported_callback_params,  # pyright: ignore[reportPrivateUsage]  # the one list of callback variables
+    )
+    from litellm.proxy.auth.auth_utils import (
+        _BANNED_REQUEST_BODY_PARAMS,  # pyright: ignore[reportPrivateUsage]  # credentials and endpoints
+    )
+    from litellm.proxy.litellm_pre_call_utils import (
+        _TEAM_CALLBACK_LIST_FIELDS,  # pyright: ignore[reportPrivateUsage]  # success_callback and its kin
+        _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # control fields
+    )
+    from litellm.types.router import GenericLiteLLMParams
+    from litellm.types.utils import all_litellm_params
+
+    registries: Final = itertools.chain(
+        all_litellm_params,
+        GenericLiteLLMParams.model_fields,
+        clientside_credential_keys,
+        _supported_callback_params,
+        _BANNED_REQUEST_BODY_PARAMS,
+        _TEAM_CALLBACK_LIST_FIELDS,
+        _UNTRUSTED_ROOT_CONTROL_FIELDS,
+        ("extra_headers", "extra_query"),  # the SDK's transport arguments, which carry keys
+    )
+    return frozenset(registries) - _SENT_ON_PARAMS
+
+
+def _callback_params() -> frozenset[str]:
+    """The callback variables, which LiteLLM also reads out of metadata."""
+    from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
+        _supported_callback_params,  # pyright: ignore[reportPrivateUsage]  # the one list of callback variables
+    )
+
+    return frozenset(_supported_callback_params)
 
 
 def _shape_of(fields: Mapping[str, object], position: str | None) -> _Shape | None:
@@ -637,8 +680,9 @@ def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_N
     holds: Final[Mapping[str, str]] = MappingProxyType({}) if shape is None else shape.holds
     sink: Final = _PRIVILEGED if role in PRIVILEGED_ROLES else node.sink
     signed: Final = shape is not None and fields.get("type") == "thinking"
+    owned: Final = _owned_params() if node.position == "request" else skipped
     for name, value in fields.items():
-        if name not in skipped and not _is_protocol(fields, name, value, protocol):
+        if name not in skipped and name not in owned and not _is_protocol(fields, name, value, protocol):
             write = None if signed and name == "thinking" else functools.partial(fields.__setitem__, name)
             yield _Node(value, write, holds.get(name), _sink_of(name, node.position, sink))
 
@@ -659,20 +703,21 @@ def _strings(node: _Node, lists: int = 0, depth: int = 0) -> Iterator[_Node]:
 def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
     """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
     own: Final = as_object(data.get("metadata"))
+    secret: Final = _callback_params()
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         if holder is None:
             continue
         if not _stamped(holder):
-            yield from _children(_Node(holder, None, None, _SEALED))
+            yield from _children(_Node(holder, None, None, _SEALED), secret)
             continue
         requester = as_object(holder.get("requester_metadata"))
         if requester is None:
             continue
-        yield from _children(_Node(requester, None, None, _SEALED))
+        yield from _children(_Node(requester, None, None, _SEALED), secret)
         if own is not None and own is not requester and _stamped(own):
             unsent = frozenset(key for key in own if key not in requester or own[key] != requester[key])
-            yield from _children(_Node(own, None, None, _SEALED), unsent)
+            yield from _children(_Node(own, None, None, _SEALED), unsent | secret)
 
 
 def _message_slots(message: object) -> Iterator[Slot]:
@@ -980,8 +1025,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
         self, data: MutableRequest, key_hash: str | None
     ) -> tuple[Sequence[Slot], Sequence[Slot], Sequence[Slot]]:
         """The texts of a request: identifiers and metadata, what only the application wrote, what the caller sees."""
-        # `user` holding the key hash is LiteLLM's own stamp, not the caller's text
-        skipped: Final = _NOT_TEXT if key_hash is None else _NOT_TEXT | {"user"}
+        # `user` holding the key hash is LiteLLM's own stamp; metadata is read by `_metadata_nodes`
+        skipped: Final = frozenset(("metadata",) if key_hash is None else ("metadata", "user"))
         request: Final = _Node(data, None, "request", _PRIVILEGED)
         try:
             roots: Final = itertools.chain(_children(request, skipped), _metadata_nodes(data))

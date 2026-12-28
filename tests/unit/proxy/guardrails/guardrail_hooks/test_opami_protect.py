@@ -1487,7 +1487,7 @@ async def test_protocol_and_binary_fields_stay_as_sent(monkeypatch):
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
     blocks = [
         {"type": "text", "text": "Call Ana Silva"},
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8h" * 12}},
         {"type": "thinking", "thinking": "[PERSON_1] asked", "signature": "c2lnbmF0dXJl" * 4},
         {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
     ]
@@ -1637,7 +1637,8 @@ async def test_an_unchecked_route_leaves_nothing_in_the_logged_messages(monkeypa
 
 
 MARK = "Ana Silva"
-_PNG = "aGVsbG8="
+_PNG = "aGVsbG8h" * 12
+_SECRET = "sk-do-not-send"
 
 
 def _shapes() -> list[tuple[str, str, dict]]:
@@ -1791,3 +1792,97 @@ async def test_a_name_in_any_string_position_reaches_neither_the_model_nor_a_fai
                 kept_on_refusal.append(f"{call_type} {position}")
 
     assert (leaked, kept_on_refusal) == ([], [])
+
+
+def _with_credentials() -> list[tuple[str, str, dict]]:
+    """Requests that carry a credential in every place a caller can put one."""
+    params = {
+        "api_key": _SECRET,
+        "api_base": _SECRET,
+        "langfuse_secret_key": _SECRET,
+        "langsmith_api_key": _SECRET,
+        "vertex_credentials": {"private_key": _SECRET},
+        "aws_secret_access_key": _SECRET,
+        "azure_ad_token": _SECRET,
+        "success_callback": [_SECRET],
+        "extra_headers": {"authorization": _SECRET},
+        "extra_query": {"key": _SECRET},
+    }
+    mcp = {
+        "type": "mcp",
+        "server_label": "s",
+        "server_url": _SECRET,
+        "authorization": _SECRET,
+        "headers": {"x-key": _SECRET},
+        "authorization_token": {"value": _SECRET},
+    }
+    server = {"type": "url", "name": "n", "url": _SECRET, "authorization_token": _SECRET}
+    hello = [{"role": "user", "content": "hello"}]
+    chat = {"model": "m", "messages": hello, "tools": [mcp], **params, "extra_body": {**params, "tools": [mcp]}}
+    messages = {"model": "m", "messages": hello, "mcp_servers": [server], "extra_body": {"mcp_servers": [server]}}
+    responses = {"model": "m", "input": "hello", "tools": [mcp]}
+    return [
+        ("/v1/chat/completions", "acompletion", chat),
+        ("/v1/messages", "anthropic_messages", messages),
+        ("/v1/responses", "aresponses", responses),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_credential_reaches_the_model_unchanged_and_neither_the_api_nor_a_failure_record(monkeypatch):
+    for route, call_type, body in _with_credentials():
+        body["metadata"] = {"langfuse_secret": _SECRET}
+        api = FakeOpami(names={**NAMES, _SECRET: "secret.key"})
+        sent = await Proxy(monkeypatch, _guardrail(api), route).hide(copy.deepcopy(body), call_type)
+
+        assert _SECRET not in repr(api.requests), f"{call_type}: a credential reached the API"
+        unchanged = {name: sent[name] for name in body if name != "metadata"}
+        assert unchanged == {name: value for name, value in body.items() if name != "metadata"}, call_type
+        assert sent["metadata"]["langfuse_secret"] == _SECRET, call_type
+
+        refusing = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), route)
+        refused = copy.deepcopy(body)
+        with pytest.raises(GuardrailRaisedException):
+            await refusing.hide(refused, call_type)
+        assert _SECRET not in repr(refused), f"{call_type}: a credential stayed for the failure record"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"type": "new_shape", "media_type": "image/png", "data": "AnaSilva" * 16},
+        {"type": "new_shape", "url": "data:image/png;base64," + "AnaSilva" * 16},
+        {"type": "tool_use", "id": "t", "name": "f", "input": {"url": "data:image/png;base64," + "AnaSilva" * 16}},
+        {"type": "input_audio", "input_audio": {"format": "txt", "data": "AnaSilva" * 16}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/svg+xml", "data": "AnaSilva" * 16}},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AnaSilva"}},
+        {"type": "image_url", "image_url": {"url": "data:image/png," + "AnaSilva" * 16}},
+    ],
+    ids=["unknown_shape", "unknown_url", "tool_input", "audio_format", "media_type", "too_short", "not_base64_url"],
+)
+async def test_only_known_media_positions_keep_their_payload(monkeypatch, block):
+    api = FakeOpami(names={"AnaSilva": "person.name.full"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide({"messages": [{"role": "user", "content": [block]}]})
+
+    assert "AnaSilva" not in repr(sent["messages"])
+
+
+@pytest.mark.asyncio
+async def test_media_at_a_known_position_stays_as_sent(monkeypatch):
+    blocks = [
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": _PNG}},
+        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + _PNG}},
+        {"type": "input_audio", "input_audio": {"format": "wav", "data": _PNG}},
+        {"type": "file", "file": {"file_data": "data:application/pdf;base64," + _PNG}},
+        {"type": "input_image", "image_url": "data:image/webp;base64," + _PNG},
+        {"type": "input_file", "file_data": "data:application/pdf;base64," + _PNG},
+    ]
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide({"messages": [{"role": "user", "content": copy.deepcopy(blocks)}]})
+
+    assert (sent["messages"][0]["content"], api.requests) == (blocks, [])
