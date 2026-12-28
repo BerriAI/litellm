@@ -179,7 +179,7 @@ impl RateLimits {
         let first =
             pending(self.declare_guarded_increment(Send::Now, increment, &settlement)?).await;
         Some(
-            settle(GUARDED, first, || {
+            settle(GUARDED, first, settlement.resend_within, || {
                 self.declare_guarded_increment(Send::Now, increment, &settlement)
                     .map(pending)
             })
@@ -243,7 +243,7 @@ impl RateLimits {
         let first =
             pending(self.declare_token_increment(Send::Now, increments, &settlement)?).await;
         Some(
-            settle(TOKEN, first, || {
+            settle(TOKEN, first, settlement.resend_within, || {
                 self.declare_token_increment(Send::Now, increments, &settlement)
                     .map(pending)
             })
@@ -269,7 +269,7 @@ impl RateLimits {
         let store = Arc::clone(self);
         request.spawn(async move {
             let first = declared.await_reply().await.map_err(Error::from);
-            let settled = settle(TOKEN, first, || {
+            let settled = settle(TOKEN, first, settlement.resend_within, || {
                 store
                     .declare_token_increment(Send::Now, &increments, &settlement)
                     .map(pending)
@@ -311,7 +311,7 @@ impl RateLimits {
         let store = Arc::clone(self);
         request.spawn(async move {
             let first = declared.await_reply().await.map_err(Error::from);
-            let settled = settle(GUARDED, first, || {
+            let settled = settle(GUARDED, first, settlement.resend_within, || {
                 store
                     .declare_guarded_increment(Send::Now, &increment, &settlement)
                     .map(pending)
@@ -441,20 +441,22 @@ impl RateLimits {
         self.cache.redis().batch(send)
     }
 
-    /// A retry goes out once the first send's reply timeout passes, connects within the connect
-    /// timeout, and runs before its own reply timeout, so the key outlives twice that.
+    /// The first send ran at most one reply timeout before it failed, and a resend gets one connect
+    /// and one reply timeout after that to finish or is dropped, so the key outlives twice that.
     fn retryable_settlement(&self) -> Settlement {
-        let ttl = self
-            .cache
-            .redis()
-            .client()
-            .map_or(Duration::ZERO, |client| {
-                let Timeouts { response, connect } = client.timeouts();
-                (response * 2 + connect) * 2
-            });
+        let (ttl, resend_within) =
+            self.cache
+                .redis()
+                .client()
+                .map_or((Duration::ZERO, Duration::ZERO), |client| {
+                    let Timeouts { response, connect } = client.timeouts();
+                    let resend_within = response + connect;
+                    ((response + resend_within) * 2, resend_within)
+                });
         Settlement {
             id: settlement_id(),
             ttl,
+            resend_within,
         }
     }
 
@@ -476,15 +478,18 @@ impl Settlement {
         Self {
             id: settlement_id(),
             ttl: Duration::ZERO,
+            resend_within: Duration::ZERO,
         }
     }
 }
 
 /// A send that may have run without answering goes out once more under the same settlement id,
-/// which the script applies at most once.
+/// which the script applies at most once while its key lives. A resend still unfinished after
+/// `resend_within` is dropped, since it could reach Redis after the key expired.
 async fn settle<T>(
     script: &str,
     first: Result<T, Error>,
+    resend_within: Duration,
     retry: impl FnOnce() -> Option<Pending<T>>,
 ) -> Settled {
     let error = match first {
@@ -501,9 +506,10 @@ async fn settle<T>(
     let Some(retried) = retry() else {
         return Settled::MayHaveApplied(error);
     };
-    match retried.await {
-        Ok(_) => Settled::Applied,
-        Err(error) => Settled::MayHaveApplied(error),
+    match tokio::time::timeout(resend_within, retried).await {
+        Ok(Ok(_)) => Settled::Applied,
+        Ok(Err(resent)) => Settled::MayHaveApplied(resent),
+        Err(_) => Settled::MayHaveApplied(error),
     }
 }
 
@@ -516,4 +522,38 @@ fn pipeline(increments: &[Increment]) -> Vec<PipelineIncrement> {
             ttl: increment.ttl,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::FutureExt;
+
+    use super::*;
+    use crate::DecodeError;
+
+    #[rstest::rstest]
+    #[case::finished_in_time(Duration::ZERO, "applied")]
+    #[case::finished_after_its_window(Duration::from_millis(300), "may have applied")]
+    #[tokio::test]
+    async fn a_resend_counts_as_applied_only_when_it_finishes_within_its_window(
+        #[case] resend_takes: Duration,
+        #[case] expected: &str,
+    ) {
+        let unreadable_reply = Error::Decode(DecodeError::Shape("reply cut short"));
+
+        let settled = settle::<()>(
+            TOKEN,
+            Err(unreadable_reply),
+            Duration::from_millis(100),
+            || Some(tokio::time::sleep(resend_takes).map(Ok).boxed()),
+        )
+        .await;
+
+        let outcome = match settled {
+            Settled::Applied => "applied",
+            Settled::MayHaveApplied(_) => "may have applied",
+            Settled::NotApplied(_) => "not applied",
+        };
+        assert_eq!(outcome, expected);
+    }
 }

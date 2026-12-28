@@ -53,11 +53,13 @@ pub struct GuardedReply {
     pub count: i64,
 }
 
-/// The key a settling script writes so a second send of it applies nothing, and how long that key
-/// lives. A zero lifetime writes no key, for a send that never goes out again.
+/// The key a settling script writes so a second send of it applies nothing, how long that key
+/// lives, and how long a second send may take before it is dropped. A zero lifetime writes no key,
+/// for a send that never goes out again.
 pub(super) struct Settlement {
     pub(super) id: String,
     pub(super) ttl: Duration,
+    pub(super) resend_within: Duration,
 }
 
 /// How a settling script ended after its send and at most one retry.
