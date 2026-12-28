@@ -23,7 +23,7 @@ from collections.abc import (
     Set as AbstractSet,
 )
 from contextlib import AsyncExitStack, aclosing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from functools import cache, reduce
 from itertools import chain, count, groupby, takewhile
@@ -1199,7 +1199,7 @@ def _build_passthrough_failure_request_payload(
 class TeamCallbackWiring:
     success_callbacks: "list[str | Callable[..., object] | CustomLogger] | None" = None  # mutable-ok: Logging init arg
     failure_callbacks: "list[str | Callable[..., object] | CustomLogger] | None" = None  # mutable-ok: Logging init arg
-    logging_kwargs: dict[str, str | dict[str, str]] | None = None  # mutable-ok: Logging.__init__ arg
+    logging_kwargs: dict[str, object] | None = None  # mutable-ok: Logging.__init__ arg
 
 
 def resolve_team_callback_wiring(
@@ -1256,11 +1256,12 @@ def resolve_team_callback_wiring(
     )
 
 
-def _request_logging_kwargs(
-    team_callbacks: TeamCallbackWiring, user_api_key_dict: UserAPIKeyAuth
-) -> dict[str, object] | None:  # mutable-ok: Logging.__init__ arg
-    fields: Final = {**(team_callbacks.logging_kwargs or {}), **key_disabled_callbacks_fields(user_api_key_dict)}
-    return {"metadata": {}, "model_info": {}, **fields} if fields else None
+def _request_callback_wiring(
+    user_api_key_dict: UserAPIKeyAuth, proxy_config: "ProxyConfig", route_description: str
+) -> TeamCallbackWiring:
+    wiring: Final = resolve_team_callback_wiring(user_api_key_dict, proxy_config, route_description)
+    fields: Final = {**(wiring.logging_kwargs or {}), **key_disabled_callbacks_fields(user_api_key_dict)}
+    return replace(wiring, logging_kwargs={"metadata": {}, "model_info": {}, **fields} if fields else None)
 
 
 def _truncate_upstream_error_body(body: str) -> str:
@@ -2070,7 +2071,7 @@ async def pass_through_request(
         # read e.g. ``chat gpt-4o`` instead of ``chat unknown``.
         passthrough_model: Final = (_parsed_body.get("model") if isinstance(_parsed_body, dict) else None) or "unknown"
         start_time: Final = datetime.now()
-        team_callbacks: Final = resolve_team_callback_wiring(
+        team_callbacks: Final = _request_callback_wiring(
             user_api_key_dict=user_api_key_dict,
             proxy_config=proxy_config,
             route_description="pass_through_endpoint",
@@ -2088,7 +2089,7 @@ async def pass_through_request(
             function_id="1245",
             dynamic_success_callbacks=team_callbacks.success_callbacks,
             dynamic_failure_callbacks=team_callbacks.failure_callbacks,
-            kwargs=_request_logging_kwargs(team_callbacks, user_api_key_dict),
+            kwargs=team_callbacks.logging_kwargs,
         )
 
         # Store passthrough guardrails config on logging_obj for field targeting
@@ -3958,7 +3959,7 @@ async def websocket_passthrough_request(
     upstream_headers: Final = _with_trace_context(forwarded_headers, parent_span=user_api_key_dict.parent_otel_span)
 
     # Initialize logging object similar to HTTP passthrough
-    team_callbacks: Final = resolve_team_callback_wiring(
+    team_callbacks: Final = _request_callback_wiring(
         user_api_key_dict=user_api_key_dict,
         proxy_config=proxy_config,
         route_description="websocket_passthrough",
@@ -3975,7 +3976,7 @@ async def websocket_passthrough_request(
             function_id="websocket_passthrough",
             dynamic_success_callbacks=team_callbacks.success_callbacks,
             dynamic_failure_callbacks=team_callbacks.failure_callbacks,
-            kwargs=_request_logging_kwargs(team_callbacks, user_api_key_dict),
+            kwargs=team_callbacks.logging_kwargs,
         )
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
