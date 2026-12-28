@@ -665,7 +665,19 @@ async def test_stdout_audit_callback_keeps_the_event_loop_running_while_stdout_i
 async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypatch: pytest.MonkeyPatch):
     stdout = _FlushedStdout()
     before_value = json.dumps(
-        {"user_id": "user-1", "password": "scrypt$hash", "nested": [{"db_password": "pw", "client_secret": "cs", "clientSecret": "cs2", "passwordHash": "ph"}]}
+        {
+            "user_id": "user-1",
+            "password": "scrypt$hash",
+            "nested": [
+                {
+                    "db_password": "pw",
+                    "client_secret": "cs",
+                    "clientSecret": "cs2",
+                    "passwordHash": "ph",
+                    "costCenter_password": "cc",
+                }
+            ],
+        }
     )
 
     updated_values = json.dumps({"user_email": "alice@example.com", "password": "scrypt$new-hash"})
@@ -676,7 +688,15 @@ async def test_stdout_audit_callback_redacts_passwords_in_audited_rows(monkeypat
     assert json.loads(printed["before_value"]) == {
         "user_id": "user-1",
         "password": "REDACTED",
-        "nested": [{"db_password": "REDACTED", "client_secret": "REDACTED", "clientSecret": "REDACTED", "passwordHash": "REDACTED"}],
+        "nested": [
+            {
+                "db_password": "REDACTED",
+                "client_secret": "REDACTED",
+                "clientSecret": "REDACTED",
+                "passwordHash": "REDACTED",
+                "costCenter_password": "REDACTED",
+            }
+        ],
     }
     assert json.loads(printed["updated_values"]) == {"user_email": "alice@example.com", "password": "REDACTED"}
 
@@ -870,6 +890,7 @@ async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_w
     entered = threading.Event()
     release = threading.Event()
     warned = threading.Event()
+    warning_threads: list[threading.Thread] = []
 
     class _StuckStdout(_FlushedStdout):
         def write(self, text: str) -> int:
@@ -878,6 +899,7 @@ async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_w
             return super().write(text)
 
     def _stuck_warning(*_args: object) -> None:
+        warning_threads.append(threading.current_thread())
         warned.set()
         _ = release.wait(timeout=5)
 
@@ -892,10 +914,10 @@ async def test_stdout_audit_callback_does_not_block_the_event_loop_on_the_drop_w
         assert await asyncio.to_thread(entered.wait, 5)
         await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-1", None)))
         await logger.async_log_audit_log_event(_build_audit_log_payload(_stdout_audit_log("audit-2", None)))
-        assert not warned.is_set(), "the drop warning ran on the event loop while stdout was stuck"
     finally:
         release.set()
     assert await asyncio.to_thread(warned.wait, 5)
+    assert threading.current_thread() not in warning_threads, "the drop warning ran on the event loop"
     await asyncio.to_thread(writer.join)
 
 
