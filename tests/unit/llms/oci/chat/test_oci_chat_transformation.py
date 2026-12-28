@@ -2351,12 +2351,14 @@ def test_generic_response_usage_counts_reasoning_once_and_keeps_cached_tokens(
         },
     }
 
-    usage: Final = handle_generic_response(
-        json_data=oci_response,
-        model="xai.grok-4.20-reasoning",
-        model_response=ModelResponse(),
-        raw_response=httpx.Response(status_code=200, json=oci_response),
-    ).usage  # type: ignore[attr-defined]
+    usage: Final = litellm.Usage.model_validate(
+        handle_generic_response(
+            json_data=oci_response,
+            model="xai.grok-4.20-reasoning",
+            model_response=ModelResponse(),
+            raw_response=httpx.Response(status_code=200, json=oci_response),
+        ).model_dump()["usage"]
+    )
 
     assert usage.completion_tokens == billed_output_tokens, usage
     assert usage.prompt_tokens == oci_usage["promptTokens"], usage

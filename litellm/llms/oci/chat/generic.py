@@ -310,13 +310,18 @@ def adapt_tools_to_openai_standard(
 
 
 def _usage_from_oci(oci_usage: OCIResponseUsage) -> Usage:
-    completion_tokens = oci_usage.completionTokens or 0
+    reported_completion_tokens: Final = oci_usage.completionTokens or 0
     reasoning_tokens: Final = (
         oci_usage.completionTokensDetails.reasoningTokens if oci_usage.completionTokensDetails else None
     )
     # OCI leaves reasoning out of completionTokens for xAI and Google models but not for gpt-oss
-    if reasoning_tokens and oci_usage.totalTokens >= oci_usage.promptTokens + completion_tokens + reasoning_tokens:
-        completion_tokens += reasoning_tokens
+    unreported_reasoning_tokens: Final = (
+        reasoning_tokens
+        if reasoning_tokens
+        and oci_usage.totalTokens >= oci_usage.promptTokens + reported_completion_tokens + reasoning_tokens
+        else 0
+    )
+    completion_tokens: Final = reported_completion_tokens + unreported_reasoning_tokens
     cached_tokens: Final = oci_usage.promptTokensDetails.cachedTokens if oci_usage.promptTokensDetails else None
     return Usage(
         prompt_tokens=oci_usage.promptTokens,
