@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import threading
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -13,6 +14,7 @@ from integration._support.client import Gateway, Scenario, eventually, object_va
 from integration._support.database import read_rows
 from integration._support.openai_wire import answering_model_discovery, chat_reply
 from integration._support.wire import Reply, Request, Wire, wire_server
+from integration._support.worker_readiness import wait_for_worker_response
 from pydantic import JsonValue
 
 from litellm.router_strategy.complexity_router.config import DEFAULT_JEV_INSTRUCTIONS
@@ -401,13 +403,17 @@ async def test_moving_the_workspace_under_a_burst_moves_the_classifier_and_logs_
 
         convergence_calls: Final[SimpleQueue[str]] = SimpleQueue()
 
-        def classifier_target() -> tuple[str, ...]:
-            chat: Final = gateway.request("POST", "/v1/chat/completions", _chat_body(name))
+        def classifier_moved(chat: httpx.Response) -> bool:
             assert chat.status_code == 200, chat.text
             convergence_calls.put(string_value(chat.json()["id"]))
-            return _judge_targets(judge)
+            return _judge_targets(judge) == (f"{_SECOND_WORKSPACE}{_ROUTE}",)
 
-        eventually(classifier_target, lambda targets: targets == (f"{_SECOND_WORKSPACE}{_ROUTE}",), seconds=30)
+        wait_for_worker_response(
+            gateway,
+            int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1")),
+            lambda client: client.post("/v1/chat/completions", json=_chat_body(name)),
+            classifier_moved,
+        )
         after: Final = await _burst(base_url, gateway.key, name, 6)
         assert [response.status_code for response in after] == [200] * 6, [response.text for response in after]
         assert set(_judge_targets(judge)) == {f"{_SECOND_WORKSPACE}{_ROUTE}"}
