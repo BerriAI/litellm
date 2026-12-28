@@ -6,7 +6,7 @@ import signal
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from types import FrameType
@@ -160,30 +160,6 @@ def _restore_and_report() -> None:
         click.echo(f"Removed {CLAUDE_SETTINGS_PATH} (it did not exist before `lite up`).")
 
 
-_CLAUDE_PINNED_MODEL_ENV_KEYS: Final[frozenset[str]] = frozenset(
-    {
-        "ANTHROPIC_MODEL",
-        "ANTHROPIC_DEFAULT_SONNET_MODEL",
-        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-        "ANTHROPIC_DEFAULT_OPUS_MODEL",
-    }
-)
-
-
-def _strip_claude_model_pins(settings: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    raw_env: Final = settings.get("env")
-    stripped_env: Final[Mapping[str, JsonValue] | None] = (
-        {key: value for key, value in raw_env.items() if key not in _CLAUDE_PINNED_MODEL_ENV_KEYS}
-        if isinstance(raw_env, Mapping)
-        else None
-    )
-    return {
-        key: (stripped_env if key == "env" and stripped_env is not None else value)
-        for key, value in settings.items()
-        if key != "model"
-    }
-
-
 def _pick_up_local_model(base_url: str, api_key: str) -> str | None:
     from .local_proxy import pick_local_model
 
@@ -271,11 +247,8 @@ def up(ctx: click.Context, local: bool, local_port: int, model: str | None) -> N
         )
 
         CLAUDE_SETTINGS_PATH.parent.mkdir(exist_ok=True)
-        base_settings: Final = (
-            _strip_claude_model_pins(original_settings) if local and chosen_model is None else original_settings
-        )
         merged: Final = merge_claude_settings(
-            base_settings,
+            original_settings,
             base_url,
             StaticToken(api_key),
             default_model=chosen_model,

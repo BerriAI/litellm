@@ -535,7 +535,7 @@ def test_user_connection_rejects_explicit_local_port() -> None:
     assert "Use --user-connection NAME alone" in result.output
 
 
-def test_claude_settings_model_pin_triggers_overlay_and_strip_helper(tmp_path: object) -> None:
+def test_claude_settings_model_pin_triggers_overlay(tmp_path: object) -> None:
     import json
     from pathlib import Path
 
@@ -543,7 +543,6 @@ def test_claude_settings_model_pin_triggers_overlay_and_strip_helper(tmp_path: o
         _claude_settings_override_model,
         _launch_key_overlay_args,
     )
-    from litellm.proxy.client.cli.commands.up import _strip_claude_model_pins
 
     assert isinstance(tmp_path, Path)
     saved = {
@@ -555,10 +554,6 @@ def test_claude_settings_model_pin_triggers_overlay_and_strip_helper(tmp_path: o
             "CUSTOM_FLAG": "1",
         },
     }
-    stripped = _strip_claude_model_pins(saved)
-    assert "model" not in stripped
-    assert stripped["theme"] == "dark"
-    assert stripped["env"] == {"CUSTOM_FLAG": "1"}
 
     settings_path = tmp_path / "settings.json"
     settings_path.write_text(json.dumps(saved), encoding="utf-8")
