@@ -27,7 +27,7 @@ from opentelemetry.trace import TracerProvider as ApiTracerProvider
 from typing_extensions import TypedDict, Unpack
 
 import litellm
-from litellm._internal_context import without_request_parent_otel_span
+from litellm._internal_context import nested_failure_spares_request_span, without_request_parent_otel_span
 from litellm._logging import verbose_logger
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.integrations.otel.emitter import SpanEmitter, stamp_error
@@ -36,6 +36,7 @@ from litellm.integrations.otel.model.baggage import promoted_baggage
 from litellm.integrations.otel.model.config import (
     DEFAULT_EMIT_BACKGROUND_SERVICE_SPANS,
     ExcludedServicesScope,
+    ExporterOwner,
     OpenTelemetryV2Config,
     excluded_db_systems_from,
     is_otel_v2_enabled,
@@ -65,11 +66,12 @@ from litellm.integrations.otel.model.utils import as_str_mapping, to_ns
 from litellm.integrations.otel.plumbing.context import (
     active_phase,
     active_phase_span,
+    destination_backends,
+    exporting_request_destinations,
     inbound_user_id,
     is_recordable_span,
     mcp_message_transport_span,
     post_response_root,
-    request_destinations,
     request_root_http_route,
     request_root_span,
     request_traces_excluded,
@@ -307,9 +309,13 @@ class OpenTelemetryV2(CustomLogger):
             return None
         return GenAIEventRecorder(get_event_logger(provider, LITELLM_TRACER_NAME), provider.resource)
 
-    def _capture_span_content(self) -> bool:
+    def _capture_span_content(self, span: Span | None = None) -> bool:
+        """Whether content is captured: for ``span``, a destination that already dropped
+        its trace no longer asks for any."""
+        trace_id: Final = span.get_span_context().trace_id if span is not None else 0
         return self.config.capture_span_content or any(
-            captures_span_content(destination.capture_message_content) for destination in request_destinations()
+            captures_span_content(destination.capture_message_content)
+            for destination in exporting_request_destinations(trace_id)
         )
 
     # ====================================================================== #
@@ -595,7 +601,11 @@ class OpenTelemetryV2(CustomLogger):
         rejected at the gate or blocked by a pre-call guardrail before any upstream
         call — so there is nothing to record and no phantom span.
         """
-        call: Final = LLMCallEvent.from_dict(kwargs)
+        call: Final = LLMCallEvent.from_dict(
+            kwargs,
+            langfuse_defaults="langfuse" in self.config.mapper_names
+            or ExporterOwner.LANGFUSE_OTEL in destination_backends(),
+        )
         call_id: Final = call.call_id
         # ``pop`` is the dedup: this method runs from both the success and failure
         # paths, and whichever fires first removes the carrier and closes the span.
@@ -667,7 +677,7 @@ class OpenTelemetryV2(CustomLogger):
             return None
         data: Final = LLMCallSpanData.from_standard_logging_payload(
             payload,
-            capture_content=self._capture_span_content(),
+            capture_content=self._capture_span_content(carrier.span if carrier is not None else None),
             time_to_first_chunk_seconds=call.time_to_first_chunk_seconds,
             completion_start_seconds=call.completion_start_seconds,
             request_route=request_root_http_route(),
@@ -989,7 +999,7 @@ class OpenTelemetryV2(CustomLogger):
         call aimed its error at the ``initialize`` request's finished span and the
         SDK dropped it, leaving the POST that actually failed unmarked."""
         span: Final = mcp_message_transport_span() or request_root_span() or user_api_key_dict.parent_otel_span
-        if span is None or not is_recordable_span(span):
+        if span is None or not is_recordable_span(span) or nested_failure_spares_request_span():
             return
         stamp_error(
             span,

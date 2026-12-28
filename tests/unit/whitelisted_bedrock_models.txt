@@ -277,3 +277,5 @@ bedrock/us-gov-east-1/anthropic.claude-opus-5
 bedrock/us-gov-east-1/anthropic.claude-opus-5-5
 bedrock/us-gov-east-1/anthropic.claude-fable-5-1
 bedrock/ap-southeast-2/qwen.qwen3-next-80b-a3b
+in.anthropic.claude-haiku-4-5-20251001-v1:0
+in.anthropic.claude-sonnet-5-6
