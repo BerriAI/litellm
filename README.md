@@ -679,12 +679,12 @@ Official LiteLLM releases are built and published from our isolated release repo
 **PyPI packages** carry [PEP 740](https://peps.python.org/pep-0740/) Trusted Publishing attestations bound to `BerriAI/project-releaser`:
 
 ```bash
-uvx pypi-attestations verify pypi \
+uvx pypi-attestations==0.0.32 verify pypi \
   --repository https://github.com/BerriAI/project-releaser \
   litellm-<version>-<wheel-or-sdist>
 ```
 
-**Docker images and Helm charts** published to GHCR since November 15, 2026 are signed with keyless [cosign](https://docs.sigstore.dev/cosign/) and built with SLSA provenance and SBOMs:
+**Docker images and Helm charts** published to GHCR since November 15, 2026 are signed with keyless [cosign](https://docs.sigstore.dev/cosign/) (Docker images also carry Buildx provenance and SBOMs; pin by `@sha256:<digest>` in production):
 
 ```bash
 cosign verify \

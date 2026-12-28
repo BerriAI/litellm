@@ -69,7 +69,7 @@ See the [Supply-Chain Security Guide](https://docs.litellm.ai/docs/proxy/securit
 PyPI wheels and source distributions are published through PyPI Trusted Publishing with PEP 740 digital attestations bound to `BerriAI/project-releaser`. Verify a downloaded PyPI artifact with:
 
 ```bash
-uvx pypi-attestations verify pypi \
+uvx pypi-attestations==0.0.32 verify pypi \
   --repository https://github.com/BerriAI/project-releaser \
   <wheel-or-sdist-filename>
 ```
