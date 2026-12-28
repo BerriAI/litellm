@@ -129,6 +129,9 @@ def test_adding_an_existing_member_is_a_400_that_leaves_the_membership_alone(
         added: Final = _add_members(gateway, organization_id, {"user_id": user_id, "role": "internal_user"}, max_budget)
         assert added.status_code == 200, added.text
         before: Final = _membership_details(organization_id)
+        for row in before:
+            if row["budget_id"] is not None:
+                scenario.cleanups.callback(scenario.delete_budget, string_value(row["budget_id"]))
         assert [(row["user_id"], row["user_role"], row["max_budget"]) for row in before] == [
             (user_id, "internal_user", max_budget)
         ]
