@@ -97,7 +97,6 @@ from litellm.proxy.auth.auth_checks import (
     find_sso_user_read_only,
     get_team_object,
     get_user_object,
-    matched_by_scim_email,
     read_email_verified,
 )
 from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module exports
@@ -2206,6 +2205,7 @@ async def get_existing_user_info_from_db(
     proxy_logging_obj: ProxyLogging,
     raise_database_outage: bool = False,
     email_verified: bool | None = None,
+    scim_by_email: bool = True,
 ) -> LiteLLM_UserTable | None:
     try:
         user_info = await get_user_object(
@@ -2218,6 +2218,7 @@ async def get_existing_user_info_from_db(
             parent_otel_span=None,
             proxy_logging_obj=proxy_logging_obj,
             sso_user_id=user_id,
+            scim_by_email=scim_by_email,
         )
     except Exception as e:
         if raise_database_outage and PrismaDBExceptionHandler.is_database_service_unavailable_error_in_chain(e):
@@ -2239,6 +2240,19 @@ def sso_lookup_user_ids(
             for user_id in (alternate_user_id, provider_id, mapped_user_id)
             if user_id is not None and not _is_blank_sso_user_id(user_id)
         )
+    )
+
+
+def _handler_names_account(
+    user_defined_values: SSOUserDefinedValues | None, alternate_user_id: str | None, provider_id: object
+) -> bool:
+    """Whether a custom SSO handler chose an account id of its own, which a SCIM account with the same email must
+    not replace"""
+    mapped_user_id: Final[object] = None if user_defined_values is None else user_defined_values.get("user_id")
+    return (
+        isinstance(mapped_user_id, str)
+        and not _is_blank_sso_user_id(mapped_user_id)
+        and mapped_user_id not in (alternate_user_id, provider_id)
     )
 
 
@@ -2269,9 +2283,10 @@ async def get_user_info_from_db(
     )
     try:
         provider_id: Final = result.get("id", None) if isinstance(result, dict) else getattr(result, "id", None)
+        provider_user_id: Final = provider_id if isinstance(provider_id, str) else None
         potential_user_ids: Final = sso_lookup_user_ids(
             alternate_user_id,
-            provider_id if isinstance(provider_id, str) else None,
+            provider_user_id,
             mapped_user_id if isinstance(mapped_user_id, str) else None,
         )
 
@@ -2285,7 +2300,6 @@ async def get_user_info_from_db(
         )
 
         matched_lookup_id: str | None = None  # rebind-ok: set to the lookup id that finds the account
-        scim_email_match: LiteLLM_UserTable | None = None  # rebind-ok: set when only a SCIM account's email matched
         for user_id in potential_user_ids:
             user_info = await get_existing_user_info_from_db(
                 user_id=user_id,
@@ -2295,14 +2309,11 @@ async def get_user_info_from_db(
                 proxy_logging_obj=proxy_logging_obj,
                 raise_database_outage=resolved_by_database_only,
                 email_verified=email_verified,
+                scim_by_email=not _handler_names_account(user_defined_values, alternate_user_id, provider_user_id),
             )
-            if user_info is not None and matched_by_scim_email(user_info, user_id):
-                # an account one of the later ids names, such as a custom handler's choice, wins over the email
-                scim_email_match, user_info = user_info, None
             if user_info is not None:
                 matched_lookup_id = user_id
                 break
-        user_info = user_info or scim_email_match
         handler_role: Final = None if user_defined_values is None else user_defined_values.get("user_role")
         found_by_mapped_id_only: Final = (
             user_info is not None
@@ -2496,6 +2507,7 @@ async def _find_cli_sso_user_for_admission(
     prisma_client: PrismaClient,
     result: object,
     alternate_user_id: str | None,
+    user_defined_values: SSOUserDefinedValues | None,
 ) -> tuple[LiteLLM_UserTable, str] | None:
     claims: Final[Mapping[str, object]] = (
         cast(Mapping[str, object], result)  # cast-ok: read known keys from the IdP result
@@ -2512,7 +2524,11 @@ async def _find_cli_sso_user_for_admission(
     for sso_id in sso_lookup_user_ids(alternate_user_id, provider_id if isinstance(provider_id, str) else None):
         try:
             user: LiteLLM_UserTable | None = await find_sso_user_read_only(
-                prisma_client, sso_id, normalize_email(email) if isinstance(email, str) else None, email_verified
+                prisma_client,
+                sso_id,
+                normalize_email(email) if isinstance(email, str) else None,
+                email_verified,
+                scim_by_email=not _handler_names_account(user_defined_values, alternate_user_id, provider_id),
             )
         except Exception as error:
             raise HTTPException(status_code=503, detail="User membership is temporarily unavailable") from error
@@ -2527,8 +2543,11 @@ async def _admit_cli_sso_user(
     alternate_user_id: str | None,
     user_email: str | None,
     team_id: str,
+    user_defined_values: SSOUserDefinedValues | None,
 ) -> tuple[LiteLLM_UserTable, CliSsoTeamDetail]:
-    matched: Final = await _find_cli_sso_user_for_admission(prisma_client, result, alternate_user_id)
+    matched: Final = await _find_cli_sso_user_for_admission(
+        prisma_client, result, alternate_user_id, user_defined_values
+    )
     if matched is None:
         raise HTTPException(status_code=403, detail=cli_sso_default_team_access_message(team_id))
     matched_user: Final = matched[0]
@@ -3030,7 +3049,9 @@ async def _complete_cli_sso_callback_session(
     user_email: Final = parsed_openid_result.get("user_email")
     typed_result: Final = cast(CustomOpenID | Mapping[str, object], result)  # cast-ok: OpenID is untyped in lint
     admission: Final = (
-        await _admit_cli_sso_user(prisma_client, typed_result, user_id, user_email, default_team_id)
+        await _admit_cli_sso_user(
+            prisma_client, typed_result, user_id, user_email, default_team_id, user_defined_values
+        )
         if default_team_id is not None and require_existing_membership
         else None
     )

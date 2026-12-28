@@ -2071,62 +2071,6 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
     assert await cache.async_get_cache(key="emp-idp-1") is None, "auth must not keep serving the role from before"
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("mapped_account_exists", "links_any_user", "expected"),
-    [
-        pytest.param(True, "false", "emp-1", id="handler-account-wins"),
-        pytest.param(False, "false", "pat@example.com", id="no-handler-account"),
-        pytest.param(True, "true", "pat@example.com", id="any-user-linking-takes-the-first-match"),
-    ],
-)
-async def test_get_user_info_from_db_prefers_the_custom_handler_account_over_a_scim_email_match(
-    monkeypatch: pytest.MonkeyPatch, mapped_account_exists: bool, links_any_user: str, expected: str
-) -> None:
-    from litellm.proxy._types import LiteLLM_UserTable
-    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, get_user_info_from_db
-
-    monkeypatch.setenv("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER", links_any_user)
-    scim: Final = LiteLLM_UserTable(
-        user_id="pat@example.com",
-        sso_user_id="pat-nickname",
-        user_email="pat@example.com",
-        metadata={"scim_metadata": {"givenName": "Pat"}},
-    )
-    mapped: Final = LiteLLM_UserTable(user_id="emp-1", sso_user_id="emp-1")
-
-    async def lookup(user_id: str, **_: object) -> LiteLLM_UserTable:
-        return mapped if mapped_account_exists and user_id == "emp-1" else scim
-
-    async def keep(user_info: LiteLLM_UserTable, **_: object) -> LiteLLM_UserTable:
-        return user_info
-
-    with (
-        patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
-        patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
-        patch.object(SSOAuthenticationHandler, "upsert_sso_user", side_effect=keep),
-        patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
-    ):
-        signed_in: Final = await get_user_info_from_db(
-            result=CustomOpenID(id="idp-1", email="pat@example.com", provider="generic", team_ids=[]),
-            prisma_client=MagicMock(),
-            user_api_key_cache=DualCache(),
-            proxy_logging_obj=MagicMock(),
-            user_email="pat@example.com",
-            user_defined_values={
-                "models": [],
-                "user_id": "emp-1",
-                "user_email": "pat@example.com",
-                "max_budget": None,
-                "user_role": "internal_user",
-                "budget_duration": None,
-            },
-            alternate_user_id="idp-1",
-        )
-
-    assert signed_in is not None and signed_in.user_id == expected
-
-
 @pytest.mark.parametrize(
     ("handler_role", "provider_role", "saved_role"),
     [
@@ -2443,10 +2387,11 @@ async def _sso_user_info_from_db(
     custom_user_id: object,
     prisma_client: MagicMock,
     cached_user: LiteLLM_UserTable | None = None,
+    idp_subject: str | None = None,
 ) -> LiteLLM_UserTable | NewUserResponse | None:
     from litellm.proxy.management_endpoints.ui_sso import get_user_info_from_db
 
-    subject: Final = f"idp-subject-{uuid.uuid4().hex}"
+    subject: Final = idp_subject or f"idp-subject-{uuid.uuid4().hex}"
     email: Final = f"{subject}@example.com"
     with patch("litellm.proxy.management_endpoints.ui_sso.new_user", _new_user_during_database_outage):
         return await get_user_info_from_db(
@@ -2513,6 +2458,52 @@ async def test_get_user_info_from_db_keeps_reading_a_database_outage_as_no_accou
     prisma_client: Final = MagicMock()
 
     assert await _sso_user_info_from_db("mapped-user-id", prisma_client) is None
+
+
+@pytest.mark.parametrize("scim_account_cached", [False, True])
+@pytest.mark.parametrize(
+    ("handler_names", "handler_account", "links_any_user", "expected"),
+    [
+        pytest.param("own", {"user_id": "emp-1", "sso_user_id": "emp-1"}, "false", "emp-1", id="own-account"),
+        pytest.param("own", None, "false", None, id="own-account-not-created-yet"),
+        pytest.param("own", _database_outage(), "false", None, id="own-account-unreadable"),
+        pytest.param("sign-in", None, "false", "scim-account", id="sign-in-id"),
+        pytest.param("blank", None, "false", "scim-account", id="no-account"),
+        pytest.param("own", {"user_id": "emp-1"}, "true", "scim-account", id="any-user-linking"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_get_user_info_from_db_never_replaces_the_account_a_handler_names_with_a_scim_email_match(
+    monkeypatch: pytest.MonkeyPatch,
+    rust_auth_stores: RustAuthStores,
+    handler_names: Literal["own", "sign-in", "blank"],
+    handler_account: Mapping[str, object] | Exception | None,
+    links_any_user: str,
+    expected: str | None,
+    scim_account_cached: bool,
+) -> None:
+    monkeypatch.setenv("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER", links_any_user)
+    subject: Final = f"idp-subject-{uuid.uuid4().hex}"
+    names: Final = {"own": f"emp-{subject}", "sign-in": subject, "blank": ""}
+    scim_account: Final = {
+        "user_id": "scim-account",
+        "sso_user_id": "directory-id",
+        "user_email": f"{subject}@example.com",
+        "metadata": {"scim_metadata": {"givenName": "Pat"}},
+    }
+    rust_auth_stores.user.rows[subject] = scim_account
+    if handler_account is not None:
+        rust_auth_stores.user.rows[names["own"]] = handler_account
+    prisma_client: Final = MagicMock(**{"db.litellm_usertable.update_many": AsyncMock(return_value=1)})
+
+    signed_in: Final = await _sso_user_info_from_db(
+        names[handler_names],
+        prisma_client,
+        cached_user=LiteLLM_UserTable.model_validate(scim_account) if scim_account_cached else None,
+        idp_subject=subject,
+    )
+
+    assert (None if signed_in is None else signed_in.user_id) == expected
 
 
 @pytest.mark.asyncio
@@ -10457,6 +10448,35 @@ async def test_cli_membership_only_callback_returns_503_when_account_lookup_fail
 
     assert (error.value.status_code, error.value.detail) == (503, "User membership is temporarily unavailable")
     assert "session_data" not in flow
+
+
+@pytest.mark.asyncio
+async def test_cli_membership_only_callback_does_not_admit_a_scim_email_match_for_a_handlers_own_account(
+    rust_auth_stores: RustAuthStores,
+) -> None:
+    flow: Final = {CLI_SSO_DEFAULT_TEAM_ID: "company-team"}
+    kwargs: Final = _cli_custom_sso_kwargs(flow, "emp-1")
+    rust_auth_stores.team.rows["company-team"] = {"team_id": "company-team"}
+    rust_auth_stores.user.rows["raw-idp-subject"] = {
+        "user_id": "scim-account",
+        "sso_user_id": "directory-id",
+        "user_email": "u@example.com",
+        "teams": ["company-team"],
+        "metadata": {"scim_metadata": {"givenName": "Pat"}},
+    }
+    kwargs["prisma_client"].writer_db.litellm_teamtable.find_many = AsyncMock(
+        return_value=[LiteLLM_TeamTable(team_id="company-team")]
+    )
+
+    with pytest.raises(HTTPException) as denied:
+        await _complete_cli_sso_callback_session(
+            **{**kwargs, "parsed_openid_result": {"user_id": "raw-idp-subject", "user_email": "u@example.com"}}
+        )
+
+    assert (denied.value.status_code, denied.value.detail) == (
+        403,
+        "Ask your administrator for access to team company-team to sign in with the Claude gateway.",
+    )
 
 
 @pytest.mark.asyncio

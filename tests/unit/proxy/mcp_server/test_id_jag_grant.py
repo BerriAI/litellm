@@ -3,7 +3,9 @@ import logging
 import math
 from base64 import b64encode
 from collections.abc import Mapping, Sequence
+from functools import partial
 from typing import Final
+from unittest.mock import MagicMock
 
 import jwt
 import pytest
@@ -11,8 +13,10 @@ from fastapi import HTTPException
 
 from litellm.proxy._types import IdJagRequestingApp, LiteLLM_JWTAuth, LiteLLMRoutes
 from litellm.proxy.auth import jwt as proxy_jwt
+from litellm.proxy.auth.auth_checks import get_user_object
 from litellm.proxy.auth.core import TEAM_HEADER
 from litellm.proxy.auth.jwt import ID_JAG_TYP, AssertionRejection
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.mcp_server.gateway_dcr_flow import (
     AssertionIdentity,
     ConsentTeam,
@@ -38,6 +42,8 @@ from litellm.proxy.mcp_server.id_jag_grant import (
     select_team,
     subject_resolver,
 )
+from litellm.types.proxy.auth.auth_checks import UserNotFoundError
+from tests.unit.proxy.rust_auth_stores import install_rust_auth_stores
 
 ISSUER = "https://idp.example.com"
 GATEWAY = "https://gateway.example.com"
@@ -506,7 +512,7 @@ class _Reader:
         return list(self.team_ids)
 
 
-async def _known_user(user_id: str, user_email: str | None) -> str | None:
+async def _known_user(user_id: str, user_email: str | None, email_verified: object) -> str | None:
     return user_id if user_id in {"okta-user-1", "u-mapped"} else None
 
 
@@ -677,14 +683,47 @@ async def test_a_linked_sso_account_resolves_by_its_provider_subject_without_an_
     something else, so the lookup must offer the subject as both, with no email to fall back on."""
     from litellm.models.user import LiteLLM_UserTable
 
-    async def get_user(*, user_id, user_email, sso_user_id):
+    async def get_user(*, user_id, user_email, sso_user_id, scim_by_email):
         if sso_user_id == "00u-okta-subject" and user_email is None:
             return LiteLLM_UserTable(user_id="local-user-7", user_email=None)
         return None
 
     lookup = proxy_user_lookup(get_user)
-    assert await lookup("00u-okta-subject", None) == "local-user-7"
-    assert await lookup("nobody", None) is None
+    assert await lookup("00u-okta-subject", None, None) == "local-user-7"
+    assert await lookup("nobody", None, None) is None
+
+
+@pytest.mark.parametrize(
+    ("email_verified", "reaches_the_account"), [(True, True), (None, True), (False, False), ("false", False)]
+)
+@pytest.mark.asyncio
+async def test_an_unverified_email_does_not_reach_a_scim_account_linked_to_another_identity(
+    monkeypatch: pytest.MonkeyPatch, email_verified: object, reaches_the_account: bool
+) -> None:
+    stores: Final = install_rust_auth_stores(monkeypatch)
+    stores.user.rows["idp-subject"] = {
+        "user_id": "scim-account",
+        "sso_user_id": "directory-id",
+        "user_email": "pat@corp.example",
+        "metadata": {"scim_metadata": {"givenName": "Pat"}},
+    }
+    lookup: Final = proxy_user_lookup(
+        partial(
+            get_user_object,
+            prisma_client=MagicMock(),
+            user_api_key_cache=UserApiKeyCache(),
+            user_id_upsert=False,
+            check_db_only=True,
+        )
+    )
+    resolve: Final = subject_resolver(_Reader(user_id="idp-subject", email="pat@corp.example"), lookup, _two_teams)
+    claims: Final = {**_claims(), "email_verified": email_verified}
+
+    if reaches_the_account:
+        assert await resolve(claims, "team-eng") == SubjectIdentity(user_id="scim-account", team_id="team-eng")
+    else:
+        with pytest.raises(UserNotFoundError):
+            await resolve(claims, "team-eng")
 
 
 @pytest.mark.parametrize("email", ["eve@evil.example", None])

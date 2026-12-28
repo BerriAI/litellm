@@ -3135,21 +3135,24 @@ def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
 
 
-def matched_by_scim_email(user: LiteLLM_UserTable, sso_user_id: str) -> bool:
-    """Whether a sign-in as `sso_user_id` reached `user` only through its email, as a SCIM account that keeps the
-    SSO id its directory wrote"""
-    return (
-        user.sso_user_id is not None
-        and sso_user_id not in (user.user_id, user.sso_user_id)
-        and "scim_metadata" in (as_str_mapping(attribute_or_none(user, "metadata")) or {})
-        and not _email_fallback_links_any_user()
-    )
+def _allowed_match(user: LiteLLM_UserTable | None, sso_user_id: str, scim_by_email: bool) -> LiteLLM_UserTable | None:
+    """`user`, unless `scim_by_email` is off and a sign-in as `sso_user_id` reached it only through its email, as a
+    SCIM account that keeps the SSO id its directory wrote"""
+    if scim_by_email or user is None or _email_fallback_links_any_user():
+        return user
+    linked_elsewhere: Final = user.sso_user_id is not None and sso_user_id not in (user.user_id, user.sso_user_id)
+    from_scim: Final = "scim_metadata" in (as_str_mapping(attribute_or_none(user, "metadata")) or {})
+    return None if linked_elsewhere and from_scim else user
 
 
 async def find_sso_user_read_only(
-    prisma_client: PrismaClient, user_id: str, user_email: str | None, email_verified: bool | None
+    prisma_client: PrismaClient,
+    user_id: str,
+    user_email: str | None,
+    email_verified: bool | None,
+    scim_by_email: bool = True,
 ) -> LiteLLM_UserTable | None:
-    return await bounded_db_lookup(
+    user: Final = await bounded_db_lookup(
         UserRepository(prisma_client).resolve_for_auth(
             user_id,
             sso_user_id=user_id,
@@ -3161,6 +3164,7 @@ async def find_sso_user_read_only(
         ),
         name="user",
     )
+    return _allowed_match(user, user_id, scim_by_email)
 
 
 async def email_belongs_to_another_user(prisma_client: PrismaClient, user_email: str, user_id: str) -> bool:
@@ -3214,11 +3218,13 @@ async def get_user_object(
     user_email: str | None = None,
     check_db_only: bool | None = None,
     email_verified: bool | None = None,
+    scim_by_email: bool = True,
 ) -> LiteLLM_UserTable | None:
     """
     - Check if user id in proxy User Table
     - if valid, return LiteLLM_UserTable object with defined limits
     - if not, then raise an error
+    - without scim_by_email, a SCIM account that only shares the email counts as not found
     """
 
     if user_id is None:
@@ -3226,9 +3232,13 @@ async def get_user_object(
 
     # check if in cache
     if not check_db_only:
-        cached_user_obj: Final = await user_api_key_cache.async_get_cache(
-            key=AuthObject.user(user_id),
-            model_type=LiteLLM_UserTable,
+        cached_user_obj: Final = _allowed_match(
+            await user_api_key_cache.async_get_cache(
+                key=AuthObject.user(user_id),
+                model_type=LiteLLM_UserTable,
+            ),
+            user_id,
+            scim_by_email,
         )
         if cached_user_obj is not None:
             return await _backfill_null_user_email(
@@ -3253,16 +3263,20 @@ async def get_user_object(
         )
 
         if should_check_db:
-            _response = await bounded_db_lookup(
-                UserRepository(prisma_client).resolve_for_auth(
-                    user_id,
-                    sso_user_id=sso_user_id,
-                    user_email=user_email,
-                    email_verified=email_verified,
-                    links_any_user=_email_fallback_links_any_user(),
-                    use_writer=bool(check_db_only) or strict_cache_refill(),
+            _response = _allowed_match(
+                await bounded_db_lookup(
+                    UserRepository(prisma_client).resolve_for_auth(
+                        user_id,
+                        sso_user_id=sso_user_id,
+                        user_email=user_email,
+                        email_verified=email_verified,
+                        links_any_user=_email_fallback_links_any_user(),
+                        use_writer=bool(check_db_only) or strict_cache_refill(),
+                    ),
+                    name="user",
                 ),
-                name="user",
+                user_id,
+                scim_by_email,
             )
         else:
             _response = None
