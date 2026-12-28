@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 import sys
+import tracemalloc
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
@@ -133,6 +134,23 @@ def test_accepts_expected_release_wheel_tags(tmp_path: Path) -> None:
     assert _run_verifier(wheel) == 0
 
 
+def test_verifying_large_native_member_keeps_python_allocations_bounded(tmp_path: Path) -> None:
+    size: Final = 16 * 1024 * 1024
+    wheel: Final = _write_wheel(tmp_path, filename_tag=_EXPECTED_TAG, native_bytes=b"x" * size)
+    with zipfile.ZipFile(wheel, "a") as archive:
+        archive.writestr("litellm/litellm_core_utils/tokenizers/" + "a" * 40, b"AA== 0\n")
+
+    tracemalloc.start()
+    try:
+        result: Final = _run_verifier(wheel)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result == 0
+    assert peak < size // 2
+
+
 @pytest.mark.parametrize(
     "member",
     (
@@ -234,7 +252,7 @@ def test_vocabulary_is_packaged_once(tmp_path: Path, embedded: bool) -> None:
     wheel: Final = _write_wheel(
         tmp_path,
         filename_tag=_EXPECTED_TAG,
-        native_bytes=b"native engine" + (ranks if embedded else b""),
+        native_bytes=b"x" * (1024 * 1024 - 2) + (ranks if embedded else b"native engine"),
     )
     with zipfile.ZipFile(wheel, "a") as archive:
         archive.writestr("litellm/litellm_core_utils/tokenizers/" + "a" * 40, ranks)
