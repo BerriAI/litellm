@@ -39,19 +39,17 @@ MAX_OUTPUT_TOKENS: Final = 16000
 
 USER_TURNS: Final = (
     (
-        "Before anything else, think about which warehouse to check first. Then write one sentence telling me your "
-        "plan. Then think again, carefully and at length, about whether Linz or Graz is the better first choice and "
-        "why. Only then call get_inventory for it."
+        "Think about which warehouse to check first. Then write one sentence telling me your plan. Then think again "
+        "about whether Linz or Graz is the better first choice. Only then call get_inventory for it."
     ),
     (
-        "Now think about which warehouse to check next. Then write one sentence telling me your plan. Then think "
-        "again, carefully and at length, about whether Wels or Steyr is the better choice. Only then call "
-        "get_inventory for it."
+        "Think about which warehouse to check next. Then write one sentence telling me your plan. Then think again "
+        "about whether Wels or Steyr is the better choice. Only then call get_inventory for it."
     ),
     (
-        "Do not call any tool in this turn. First think about which of these cities suits a new warehouse. Then "
-        "write one sentence with your first impression. Then think again, carefully and at length, about transport "
-        "links and labour cost. Then write your final answer in two sentences."
+        "Do not call any tool in this turn. Think about which of these cities suits a new warehouse. Then write one "
+        "sentence with your first impression. Then think again about transport links and labour cost. Then write "
+        "your final answer in two sentences."
     ),
     "Thanks. Now say which city you picked in one word.",
 )
@@ -72,7 +70,8 @@ class ModelRefused(AssertionError):
 
 
 def _refused(response: Response) -> bool:
-    return any(
+    filtered: Final = response.incomplete_details is not None and response.incomplete_details.reason == "content_filter"
+    return filtered or any(
         part.type == "refusal"
         for item in response.output
         if isinstance(item, ResponseOutputMessage)
