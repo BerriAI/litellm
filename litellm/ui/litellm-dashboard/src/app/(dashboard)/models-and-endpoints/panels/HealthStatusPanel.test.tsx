@@ -1,14 +1,14 @@
 /* @vitest-environment jsdom */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, waitFor } from "@testing-library/react";
+import { render } from "@testing-library/react";
 import { withNuqsTestingAdapter } from "nuqs/adapters/testing";
 import type { ReactNode } from "react";
 import { describe, expect, it, vi } from "vitest";
 import HealthStatusPanel from "./HealthStatusPanel";
 
-const mockHealthCheckComponent = vi.fn((_props: { all_models_on_proxy?: string[] }) => null);
+const mockHealthCheckComponent = vi.fn((_props: { fetchAllModelIds: () => Promise<string[]> }) => null);
 vi.mock("@/components/model_dashboard/HealthCheckComponent", () => ({
-  default: (props: { all_models_on_proxy?: string[] }) => {
+  default: (props: { fetchAllModelIds: () => Promise<string[]> }) => {
     mockHealthCheckComponent(props);
     return null;
   },
@@ -46,13 +46,10 @@ const wrapper = ({ children }: { children: ReactNode }) => (
 );
 
 describe("HealthStatusPanel", () => {
-  it("passes the deployment id of every model on the proxy, not only the current page", async () => {
+  it("lists the deployment id of every model on the proxy, not only the current page", async () => {
     render(<HealthStatusPanel />, { wrapper });
 
-    await waitFor(() =>
-      expect(mockHealthCheckComponent.mock.lastCall?.[0].all_models_on_proxy).toEqual(
-        deployments.map((deployment) => deployment.model_info.id),
-      ),
-    );
+    const fetchAllModelIds = mockHealthCheckComponent.mock.lastCall?.[0].fetchAllModelIds;
+    expect(await fetchAllModelIds?.()).toEqual(deployments.map((deployment) => deployment.model_info.id));
   });
 });

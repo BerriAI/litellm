@@ -4,7 +4,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { PaginationState } from "@tanstack/react-table";
 import HealthCheckComponent from "@/components/model_dashboard/HealthCheckComponent";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { useAllDeploymentIds, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { fetchAllModelDeployments, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
 import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -14,13 +14,12 @@ import { useModelDetailRouting } from "@/app/(dashboard)/models-and-endpoints/de
 const HEALTH_PAGE_SIZE = 50;
 
 export default function HealthStatusPanel() {
-  const { accessToken } = useAuthorized();
+  const { accessToken, userId, userRole } = useAuthorized();
   const { data: teams } = useTeams();
   const { data: modelCostMapData } = useModelCostMap();
   const { openModel } = useModelDetailRouting();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: HEALTH_PAGE_SIZE });
   const { data: healthModelDataResponse, isLoading } = useModelsInfo(pagination.pageIndex + 1, pagination.pageSize);
-  const allDeploymentIds = useAllDeploymentIds();
 
   const getProviderFromModel = useCallback(
     (model: string) => {
@@ -39,11 +38,17 @@ export default function HealthStatusPanel() {
     return transformModelData(healthModelDataResponse, getProviderFromModel);
   }, [healthModelDataResponse, getProviderFromModel]);
 
+  const fetchAllModelIds = async (): Promise<string[]> => {
+    if (!accessToken || !userId || !userRole) return [];
+    const deployments = await fetchAllModelDeployments(accessToken, userId, userRole);
+    return deployments.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
+  };
+
   return (
     <HealthCheckComponent
       accessToken={accessToken}
       modelData={processedHealthModelData}
-      all_models_on_proxy={allDeploymentIds}
+      fetchAllModelIds={fetchAllModelIds}
       getDisplayModelName={getDisplayModelName}
       setSelectedModelId={openModel}
       teams={teams ?? null}

@@ -1,7 +1,8 @@
 /* @vitest-environment jsdom */
 import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import type { PaginationState } from "@tanstack/react-table";
-import { act, render, screen } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,12 +30,19 @@ const makeModel = (id: string, name = "gpt-4") => ({
 interface HarnessProps {
   modelData: { data: ReturnType<typeof makeModel>[] };
   allModelsOnProxy: string[];
+  fetchAllModelIds?: () => Promise<string[]>;
   rowCount?: number;
   onPageIndexChange?: (pageIndex: number) => void;
 }
 
 /** Holds pagination state so page changes exercise the real controlled wiring. */
-function Harness({ modelData, allModelsOnProxy, rowCount = 1, onPageIndexChange }: HarnessProps) {
+function Harness({
+  modelData,
+  allModelsOnProxy,
+  fetchAllModelIds = async () => allModelsOnProxy,
+  rowCount = 1,
+  onPageIndexChange,
+}: HarnessProps) {
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: 50 });
 
   return (
@@ -43,7 +51,7 @@ function Harness({ modelData, allModelsOnProxy, rowCount = 1, onPageIndexChange 
       <HealthCheckComponent
         accessToken="token"
         modelData={modelData}
-        all_models_on_proxy={allModelsOnProxy}
+        fetchAllModelIds={fetchAllModelIds}
         getDisplayModelName={getDisplayModelName}
         pagination={pagination}
         onPaginationChange={(updater) => {
@@ -59,13 +67,16 @@ function Harness({ modelData, allModelsOnProxy, rowCount = 1, onPageIndexChange 
   );
 }
 
-const renderHealthCheck = async (props: HarnessProps) => {
-  await act(async () => {
-    render(<Harness {...props} />);
-  });
+const renderHealthCheck = async (props: HarnessProps, queryClient = new QueryClient()) => {
+  const view = await act(async () =>
+    render(<Harness {...props} />, {
+      wrapper: ({ children }) => <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>,
+    }),
+  );
   await act(async () => {
     await new Promise((r) => setTimeout(r, 0));
   });
+  return view;
 };
 
 const numericDateTime: Intl.DateTimeFormatOptions = {
@@ -123,9 +134,10 @@ describe("HealthCheckComponent", () => {
   });
 
   it("should call individualModelHealthCheckCall with model id when run health check is triggered", async () => {
-    render(
-      <Harness modelData={{ data: [makeModel("deployment-abc-123")] }} allModelsOnProxy={["deployment-abc-123"]} />,
-    );
+    await renderHealthCheck({
+      modelData: { data: [makeModel("deployment-abc-123")] },
+      allModelsOnProxy: ["deployment-abc-123"],
+    });
 
     const runButtons = screen.getAllByTestId("run-health-check-btn");
     expect(runButtons.length).toBeGreaterThanOrEqual(1);
@@ -226,7 +238,7 @@ describe("HealthCheckComponent", () => {
           await act(async () => pending[index]());
         }
         expect(checkedIds()).toEqual(manyIds);
-        expect(screen.getByTestId("run-health-checks")).toBeEnabled();
+        await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
       });
 
       it("starts every selected check at once", async () => {
@@ -240,27 +252,86 @@ describe("HealthCheckComponent", () => {
         expect(checkedIds().sort()).toEqual([...manyIds].sort());
       });
 
-      it("does not allow a second run after changing the page mid-run", async () => {
+      it("keeps showing the run, and blocks a second one, after changing the page", async () => {
         holdHealthChecks();
-        await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: manyIds, rowCount: 120 });
+        await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: [...bothIds, ...manyIds], rowCount: 120 });
         const user = userEvent.setup();
 
         await user.click(screen.getByTestId("run-health-checks"));
         await user.click(screen.getByTestId("pagination-next"));
 
         expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+        screen.getAllByTestId("run-health-check-btn").forEach((button) => expect(button).toBeDisabled());
+      });
+
+      it("keeps showing the run, and blocks a second one, after leaving the tab and coming back", async () => {
+        const pending = holdHealthChecks();
+        const queryClient = new QueryClient();
+        const props = { modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 };
+        const firstVisit = await renderHealthCheck(props, queryClient);
+        const user = userEvent.setup();
+        await user.click(screen.getByTestId("run-health-checks"));
+        firstVisit.unmount();
+
+        const stored = { status: "healthy", checked_at: "2024-01-15T10:00:00Z", error_message: null };
+        mockLatestHealthChecksCall.mockResolvedValue({
+          latest_health_checks: { "id-alpha": stored, "id-beta": stored },
+        });
+        await renderHealthCheck(props, queryClient);
+        expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+
+        await act(async () => pending.forEach((finish) => finish()));
+        await waitFor(() => expect(screen.getByTestId("run-health-checks")).toBeEnabled());
+        expect(screen.getAllByText("healthy")).toHaveLength(2);
+      });
+
+      it("blocks a second run while the model list is loading, even after leaving the tab", async () => {
+        const fetchAllModelIds = vi.fn(() => new Promise<string[]>(() => {}));
+        const queryClient = new QueryClient();
+        const props = { modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 };
+        const firstVisit = await renderHealthCheck(props, queryClient);
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+        expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+        firstVisit.unmount();
+
+        await renderHealthCheck(props, queryClient);
+        expect(screen.getByTestId("run-health-checks")).toBeDisabled();
       });
     });
 
-    it("cannot run all checks until the proxy's models are known", async () => {
-      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: [], rowCount: 2 });
+    it("can be run again after the model list fails to load", async () => {
+      const fetchAllModelIds = vi.fn().mockRejectedValueOnce(new Error("down")).mockResolvedValue(bothIds);
+      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, fetchAllModelIds, rowCount: 2 });
       const user = userEvent.setup();
 
-      expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+      await user.click(screen.getByTestId("run-health-checks"));
+      expect(mockIndividualModelHealthCheckCall).not.toHaveBeenCalled();
 
-      await user.click(screen.getByTestId("datatable-select-row-id-beta"));
-      expect(screen.getByTestId("run-health-checks")).toBeEnabled();
+      await user.click(screen.getByTestId("run-health-checks"));
+      expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledTimes(2);
     });
+
+    it.each([
+      ["older", "2024-01-15T10:00:00Z", "healthy"],
+      ["newer", "2999-01-15T10:00:00Z", "unhealthy"],
+    ])(
+      "resolves a finished check against an %s stored result when the table reloads",
+      async (_age, checkedAt, shown) => {
+        const queryClient = new QueryClient();
+        const props = { modelData: { data: [makeModel("id-alpha")] }, allModelsOnProxy: ["id-alpha"] };
+        const firstVisit = await renderHealthCheck(props, queryClient);
+        await userEvent.setup().click(screen.getByTestId("run-health-checks"));
+        expect(await screen.findByText("healthy")).toBeInTheDocument();
+        firstVisit.unmount();
+
+        mockLatestHealthChecksCall.mockResolvedValue({
+          latest_health_checks: { "id-alpha": { status: "unhealthy", checked_at: checkedAt, error_message: "down" } },
+        });
+        await renderHealthCheck(props, queryClient);
+
+        expect(screen.getByText(shown)).toBeInTheDocument();
+      },
+    );
 
     it("treats a full page selection as running everything", async () => {
       await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 });
