@@ -483,27 +483,6 @@ def drop_params_env_flag(environ: Mapping[str, str], logger: logging.Logger) -> 
     return env_flag(environ, name, logger)
 
 
-def safe_divide(
-    numerator: float,
-    denominator: float,
-    default: float = 0,
-) -> int | float:
-    """
-    Safely divide two numbers, returning a default value if denominator is zero.
-
-    Args:
-        numerator: The number to divide
-        denominator: The number to divide by
-        default: Value to return if denominator is zero (defaults to 0)
-
-    Returns:
-        The result of numerator/denominator, or default if denominator is zero
-    """
-    if denominator == 0:
-        return default
-    return numerator / denominator
-
-
 def _is_litellm_limit_rejection(exception: BaseException) -> bool:
     from litellm.exceptions import RateLimitErrorCategory
 
@@ -658,8 +637,23 @@ _FINISH_REASON_MAP: Final[Mapping[str, OpenAIChatCompletionFinishReason]] = {
 }
 
 
-def map_finish_reason(finish_reason: str) -> OpenAIChatCompletionFinishReason:
-    mapped: Final = _FINISH_REASON_MAP.get(finish_reason)
+_GEMINI_PROMPT_ONLY_BLOCK_REASONS: Final = frozenset({"JAILBREAK", "MODEL_ARMOR"})
+
+CONTENT_FILTER_REASONS: Final = _GEMINI_PROMPT_ONLY_BLOCK_REASONS | frozenset(
+    native for native, mapped in _FINISH_REASON_MAP.items() if mapped == "content_filter"
+)
+
+
+def finish_reason_cuts_generation_short(finish_reason: object) -> bool:
+    return (
+        not isinstance(finish_reason, str)
+        or finish_reason not in _FINISH_REASON_MAP
+        or finish_reason == "network_error"
+    )
+
+
+def map_finish_reason(finish_reason: object) -> OpenAIChatCompletionFinishReason:
+    mapped: Final = _FINISH_REASON_MAP.get(finish_reason) if isinstance(finish_reason, str) else None
     if mapped is None:
         verbose_logger.warning("Unmapped finish_reason '%s', defaulting to 'stop'", finish_reason)
         return "stop"
@@ -1389,7 +1383,7 @@ def chunk_usage(chunk: object) -> object:
     return getattr(chunk, "usage", None)
 
 
-PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode_go"})
+PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS: Final = frozenset({"xai", "perplexity", "opencode", "opencode_go"})
 
 
 UPSTREAM_USAGE_COST: Final = "upstream_usage_cost"
@@ -1438,7 +1432,7 @@ def _billed_usage_block(response: object) -> object:
     return response.provider_usage if isinstance(response, RerankResponse) else _usage_field(response, "usage")
 
 
-_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode_go"})
+_MESSAGES_REPORTED_COST_PROVIDERS: Final = frozenset({"opencode", "opencode_go"})
 
 
 def reports_native_messages_cost(custom_llm_provider: object) -> bool:
@@ -1456,6 +1450,7 @@ def native_messages_reported_cost(usage: object, custom_llm_provider: object) ->
 def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None) -> float | None:
     """The request cost a provider states on its usage block, as a number or a breakdown with ``total_cost``.
 
+    OpenCode Console charges ``usage.cost`` (zero on free requests) and falls back to ``usage.opencode.list_cost``.
     OpenCode Go reports the model's list price (peak hours and long-context tiers included) under
     ``usage.opencode.list_cost``, while its ``usage.cost`` is what hit the prepaid balance, 0 inside the plan.
     EmpirioLabs reports the charge under ``usage.cost_usd``, fees for its built-in tools included, even where it
@@ -1463,6 +1458,13 @@ def provider_reported_usage_cost(usage: object, custom_llm_provider: str | None)
     """
     if custom_llm_provider == "opencode_go":
         return _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+    if custom_llm_provider == "opencode":
+        cost: Final = _reported_cost_value(_usage_field(usage, "cost"))
+        return (
+            cost
+            if cost is not None
+            else _reported_cost_value(_usage_field(_usage_field(usage, "opencode"), "list_cost"))
+        )
     if custom_llm_provider == "empiriolabs":
         return _reported_cost_value(_usage_field(usage, "cost_usd"))
     return _reported_cost_value(_usage_field(usage, "cost"))

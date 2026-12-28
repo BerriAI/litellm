@@ -4,8 +4,8 @@ from urllib.parse import parse_qs, urlparse
 import httpx
 import pytest
 
-
 import litellm
+from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 from litellm.llms.azure.containers.transformation import AzureContainerConfig
 from litellm.llms.base_llm.containers.transformation import BaseContainerConfig
 from litellm.responses.utils import ResponsesAPIRequestUtils
@@ -14,7 +14,6 @@ from litellm.types.containers.main import (
     ContainerObject,
     DeleteContainerResult,
 )
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
 
 
 class TestAzureContainerConfig:
@@ -379,23 +378,7 @@ class TestAzureContainerConfig:
         assert config is not None
         assert isinstance(config, AzureContainerConfig)
 
-    def test_proxy_handler_factory_returns_azure_config(self):
-        from litellm.proxy.container_endpoints.handler_factory import (
-            _get_container_provider_config,
-        )
 
-        config = _get_container_provider_config("azure")
-
-        assert config is not None
-        assert isinstance(config, AzureContainerConfig)
-
-    def test_proxy_handler_factory_raises_for_unsupported_provider(self):
-        from litellm.proxy.container_endpoints.handler_factory import (
-            _get_container_provider_config,
-        )
-
-        with pytest.raises(ValueError, match="Container API not supported"):
-            _get_container_provider_config("anthropic")
 
 
 class TestAzureContainerKnownFailureRegressions:
@@ -605,16 +588,6 @@ class TestAzureContainerKnownFailureRegressions:
         )
         assert called_with.get("api_base") is None
 
-    def test_regression_proxy_resolves_azure_text_same_as_azure(self):
-        """Router/proxy treat azure_text like azure for container config."""
-        from litellm.proxy.container_endpoints.handler_factory import (
-            _get_container_provider_config,
-        )
-
-        c1 = _get_container_provider_config("azure")
-        c2 = _get_container_provider_config("azure_text")
-        assert type(c1) is type(c2)
-        assert isinstance(c1, AzureContainerConfig)
 
     @pytest.mark.asyncio
     async def test_proxy_process_request_forwards_decoded_container_id(

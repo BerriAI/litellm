@@ -390,8 +390,9 @@ def calculate_prompt_caching_savings(
 ) -> float:
     """Read discount minus write premium, using the biller's rate and TTL resolution.
 
-    Missing reads and unpublished (missing/zero) writes claim no saving or premium;
-    explicit zero reads remain free. An unpublished 1h price uses the ordinary write rate.
+    Missing reads and unpublished (missing/zero) 5m writes claim no saving or premium;
+    explicit zero reads remain free. A 1h write with no price of its own claims the premium
+    it bills at, the larger of twice the input rate and 1.6 times the 5m write rate.
     ``billed_at`` is the request's completion time, so off-peak windows resolve as the
     biller saw them rather than at the later spend write.
     """

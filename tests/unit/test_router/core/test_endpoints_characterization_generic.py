@@ -456,6 +456,49 @@ async def test_an_ocr_fallback_tries_a_group_with_no_mode_when_another_group_lab
     assert host.deployments_called() == ["ocr", "shared-ocr"]
 
 
+@pytest.mark.parametrize(
+    "fallbacks",
+    [
+        ({"document-ocr": ["ocr2"]},),
+        ({"document-ocr": ["any-chat-model"]}, {"any-chat-model": ["ocr2"]}),
+    ],
+    ids=["named-by-the-primary", "named-by-a-chat-groups-own-fallbacks"],
+)
+async def test_an_ocr_fallback_named_by_deployment_id_is_tried_beside_a_chat_catch_all(
+    make_core: MakeCore, host: EndpointHost, fallbacks: tuple[dict[str, list[str]], ...]
+):
+    _fails(host, "ocr")
+    _fails(host, "catch-all")
+    core: Final = make_core(
+        model_list=[*_ocr_model_list(), deployment("*", "catch-all", model_info={"mode": "chat"})],
+        fallbacks=[*fallbacks],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called()[-1] == "ocr2"
+
+
+async def test_an_ocr_fallback_skips_a_chat_group_whose_name_is_also_an_ocr_deployments_id(
+    make_core: MakeCore, host: EndpointHost
+):
+    _fails(host, "ocr")
+    core: Final = make_core(
+        model_list=[
+            *_ocr_model_list(),
+            deployment("shared-name", "shared-chat", model_info={"mode": "chat"}),
+            deployment("other-ocr", "shared-name", model_info={"mode": "ocr"}),
+        ],
+        fallbacks=[{"document-ocr": ["shared-name", "ocr-fallback"]}],
+        num_retries=0,
+    )
+
+    await core.aocr(model="document-ocr", document={})
+
+    assert host.deployments_called() == ["ocr", "ocr2"]
+
+
 async def test_an_ocr_fallback_tries_the_callers_team_model_that_shares_a_chat_groups_name(
     make_core: MakeCore, host: EndpointHost
 ):
@@ -905,6 +948,29 @@ async def test_a_response_id_that_names_no_deployment_is_not_found(
     assert response_id in raised.value.message
     assert "cannot tell which deployment holds this response id" in raised.value.message
     assert host.calls == []
+
+
+class _RecordingLoggingObject:
+    def __init__(self) -> None:
+        self.dispatched: list[dict[str, object]] = []  # mutable-ok: the dispatches, in order
+
+    async def dispatch_failure_handlers(self, **kwargs: object) -> None:  # kwargs-ok: the dispatch arguments
+        self.dispatched.append(kwargs)
+
+
+@pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
+async def test_failure_callbacks_get_the_not_found_error_the_caller_gets_for_a_response_id_that_names_no_deployment(
+    make_core: MakeCore, endpoint: str
+):
+    core: Final = make_core(model_list=TWO_DEPLOYMENTS)
+    logging_obj: Final = _RecordingLoggingObject()
+    request: Final = {"response_id": "resp_plain", "model": None, "litellm_logging_obj": logging_obj}
+    with pytest.raises(litellm.NotFoundError) as raised:
+        await _call(core, endpoint, request)
+    for _ in range(3):
+        await asyncio.sleep(0)
+    logged: Final = [dispatched["exception"] for dispatched in logging_obj.dispatched]
+    assert logged == [raised.value], f"callbacks saw {logged!r}, the caller got {raised.value!r}"
 
 
 @pytest.mark.parametrize("endpoint", ["aget_responses", "acancel_responses", "adelete_responses", "alist_input_items"])
@@ -1441,6 +1507,18 @@ async def test_asearch_calls_the_named_search_tool_with_its_litellm_params(make_
     )
     assert _bucket(call.kwargs, "litellm_metadata")["model_group"] == "s"
     assert response._hidden_params["additional_headers"]["x-litellm-model-group"] == "s"  # pyright: ignore[reportAttributeAccessIssue]  # the scripted response
+
+
+@pytest.mark.parametrize("sent", [None, "", "another-cred"])
+async def test_asearch_keeps_the_tools_own_credential_name_over_the_requests(
+    make_core: MakeCore, host: EndpointHost, sent: str | None
+):
+    tools: Final = [
+        {"search_tool_name": "s", "litellm_params": {"search_provider": "tavily", "litellm_credential_name": "tool-cred"}}
+    ]
+    core: Final = make_core(model_list=[deployment("g", "d1")], search_tools=tools)
+    await core.asearch(model="s", query="q", litellm_credential_name=sent)
+    assert host.calls[0].kwargs["litellm_credential_name"] == "tool-cred"
 
 
 async def test_asearch_with_an_unknown_tool_raises_value_error(make_core: MakeCore, host: EndpointHost):

@@ -7,7 +7,7 @@ import os
 import queue
 import threading
 import unittest
-from collections.abc import AsyncIterator, Callable, Mapping, MutableMapping, Sequence
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, List, Literal, Optional, Tuple, cast, get_args
@@ -440,6 +440,13 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         (False, {"background": True, "additional_drop_params": ["background"]}),
         (False, {"extra_body": {"background": True}, "additional_drop_params": ["background"]}),
         (True, {"background": True}),
+        (
+            False,
+            {
+                "extra_body": {"background": True, "background_options": {"completion_window": "8h"}},
+                "drop_params": True,
+            },
+        ),
     ],
     ids=[
         "drop-params",
@@ -447,6 +454,7 @@ def test_bridged_chat_rejects_background_before_any_upstream_call(
         "additional-drop-params",
         "additional-drop-params-extra-body",
         "global-drop-params",
+        "drop-params-extra-body-background-options",
     ],
 )
 @_BRIDGED_PROVIDERS
@@ -470,7 +478,7 @@ def test_bridged_chat_serves_a_foreground_run_when_background_is_dropped_or_off(
 
     assert isinstance(response, ModelResponse)
     assert response.choices[0].message.content == "pong"
-    assert "background" not in json.loads(upstream.calls.last.request.content)
+    assert {"background", "background_options"}.isdisjoint(json.loads(upstream.calls.last.request.content))
 
 
 @pytest.mark.parametrize(
@@ -2658,8 +2666,117 @@ def test_extract_extra_body_params_reasoning_effort_override():
     # store should be extracted to top-level
     assert result["store"] is False
 
-    # extra_body should no longer be in optional_params (it was popped)
-    assert "extra_body" not in result
+    # Unsupported keys stay in extra_body
+    assert result["extra_body"] == {"custom_param": "will_stay_in_extra_body"}
+
+
+def test_transform_request_forwards_unknown_extra_body_keys_and_lifts_supported_params():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    caller_extra_body = {
+        "store": False,
+        "access_programs": {"cyber": "standard"},
+    }
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": caller_extra_body},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert caller_extra_body == {"store": False, "access_programs": {"cyber": "standard"}}
+
+
+def test_transform_request_omits_extra_body_when_all_keys_are_lifted():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": {"store": False}},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert "extra_body" not in request_data
+
+
+def test_transform_request_merges_litellm_params_and_optional_params_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "access_programs": {"cyber": "override"},
+                "request_flag": True,
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {
+                "access_programs": {"cyber": "standard"},
+                "deployment_flag": "kept",
+            },
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["extra_body"] == {
+        "access_programs": {"cyber": "override"},
+        "deployment_flag": "kept",
+        "request_flag": True,
+    }
+
+
+def test_transform_request_drops_reserved_keys_from_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "conversation": "conv_other_tenant",
+                "input": "bypassed_prompt",
+                "model": "hijacked-model",
+                "access_programs": {"cyber": "standard"},
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {"input": "deployment_injected", "conversation": "conv_deployment"},
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["model"] == "gpt-6-sol"
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert "conversation" not in request_data
+    assert request_data["input"] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3001,6 +3118,118 @@ class _ThreadRecordingEstimator:
             generated_reasoning=generated_reasoning,
             use_default_image_token_count=use_default_image_token_count,
         )
+
+
+class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.AsyncByteStream):
+    def __init__(self) -> None:
+        self.closed = False
+
+    @staticmethod
+    def _frames() -> tuple[bytes, ...]:
+        created: Final = {
+            "type": "response.created",
+            "sequence_number": 0,
+            "response": {
+                "id": "resp_cut",
+                "object": "response",
+                "created_at": 1700000000,
+                "model": "gpt-4o-mini",
+                "status": "in_progress",
+                "output": [],
+                "parallel_tool_calls": True,
+                "tool_choice": "auto",
+                "tools": [],
+            },
+        }
+        deltas: Final = tuple(
+            {
+                "type": "response.output_text.delta",
+                "sequence_number": sequence_number,
+                "item_id": "msg_cut",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": f"word {sequence_number} ",
+            }
+            for sequence_number in range(1, 50)
+        )
+        return tuple(
+            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas)
+        )
+
+    def __iter__(self) -> Iterator[bytes]:
+        yield from self._frames()
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        for frame in self._frames():
+            yield frame
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _bridged_chat_stream(provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool) -> CustomStreamWrapper:
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+    )
+    from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
+    from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+    from litellm.responses.streaming_iterator import (
+        ResponsesAPIStreamingIterator,
+        SyncResponsesAPIStreamingIterator,
+    )
+
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "tell me a story"}],
+        stream=True,
+        call_type="completion" if sync else "acompletion",
+        start_time=datetime.datetime(2026, 1, 1),
+        litellm_call_id="bridged-chat-cut",
+        function_id="bridged-chat-cut",
+    )
+    responses_stream_type: Final = SyncResponsesAPIStreamingIterator if sync else ResponsesAPIStreamingIterator
+    return CustomStreamWrapper(
+        completion_stream=OpenAiResponsesToChatCompletionStreamIterator(
+            streaming_response=responses_stream_type(
+                response=httpx.Response(200, stream=provider_stream),
+                model="gpt-4o-mini",
+                responses_api_provider_config=OpenAIResponsesAPIConfig(),
+                logging_obj=logging_obj,
+                request_data={"model": "gpt-4o-mini", "input": "tell me a story"},
+                custom_llm_provider="openai",
+            ),
+            sync_stream=sync,
+        ),
+        model="gpt-4o-mini",
+        custom_llm_provider="openai",
+        logging_obj=logging_obj,
+    )
+
+
+@pytest.mark.asyncio
+async def test_closing_a_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
+    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=False)
+
+    first_chunk: Final = await chat_stream.__anext__()
+    await chat_stream.aclose()
+
+    assert first_chunk.choices[0].delta.content == "word 1 "
+    assert provider_stream.closed is True
+
+
+def test_closing_a_sync_bridged_chat_stream_mid_answer_closes_the_provider_stream_it_relays() -> None:
+    provider_stream: Final = _ProviderStreamThatSendsItsWholeAnswerAtOnce()
+    chat_stream: Final = _bridged_chat_stream(provider_stream, sync=True)
+
+    first_chunk: Final = next(chat_stream)
+    chat_stream.close()
+
+    assert first_chunk.choices[0].delta.content == "word 1 "
+    assert provider_stream.closed is True
 
 
 async def _relayed(stream: AsyncIterator[object]) -> AsyncIterator[object]:
@@ -7150,6 +7379,32 @@ def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a
 
     assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
     assert assistant_message["content"] == [sent_reply, *expected_middle, sent_reply]
+
+
+@pytest.mark.parametrize(
+    ("carried", "expected_first"),
+    (({}, ()), ({"text": ""}, ()), ({"text": "carried"}, ({"type": "output_text", "text": "carried"},))),
+)
+def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a_reasoning_item_carries(
+    carried: dict[str, str], expected_first: tuple[dict[str, str], ...]
+) -> None:
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+        "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000,
+        **carried,
+    }
+
+    response, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [reasoning_item, {"type": "text", "text": "Hello"}]},
+        ]
+    )
+
+    assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
+    assert assistant_message["content"] == [*expected_first, {"type": "output_text", "text": "Hello"}]
 
 
 def _litellm_encoded_response_id(upstream_id: str) -> str:

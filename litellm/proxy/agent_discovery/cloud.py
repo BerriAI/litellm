@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import socket
 from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import import_module
@@ -10,7 +11,7 @@ from urllib.parse import urlencode
 import httpx
 
 from .agentcore import read_agentcore
-from .contracts import DiscoverySource, Page
+from .contracts import DiscoverySource, Page, ScopeMismatch
 from .pages import FoundryObjects, check_vertex_project, parse, unique_fields
 from .replies import RECORD, Retryable, TooLarge, response_payload
 
@@ -28,12 +29,18 @@ def _get(url: str, params: Mapping[str, str], token: str) -> Mapping[str, object
             return RECORD.validate_python(
                 json.loads(response_payload(response), object_pairs_hook=unique_fields), strict=True
             )
-    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout):
-        raise Retryable(0) from None
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as error:
+        raise Retryable(0) from error
     except httpx.TimeoutException:
         raise TimeoutError from None
     except httpx.HTTPError:
         raise OSError from None
+
+
+def _no_such_host(error: BaseException | None) -> bool:
+    while error is not None and not isinstance(error, socket.gaierror):
+        error = error.__cause__ or error.__context__  # rebind-ok: walks the chain of causes
+    return isinstance(error, socket.gaierror) and error.errno == socket.EAI_NONAME
 
 
 def _foundry(source: DiscoverySource, cursor: str | None) -> object:
@@ -62,6 +69,11 @@ def _foundry(source: DiscoverySource, cursor: str | None) -> object:
         return _get(url, {**params, "limit": "100"}, token)
     except TooLarge:
         return _get(url, {**params, "limit": "1"}, token)
+    except Retryable as error:
+        # The account names the host. A wrong scope is retried on schedule, so a private DNS fault still heals.
+        if _no_such_host(error.__cause__):
+            raise ScopeMismatch from None
+        raise
 
 
 @dataclass(frozen=True)
@@ -99,7 +111,7 @@ class _Credentials(Protocol):
 
 @runtime_checkable
 class _ServiceAccounts(Protocol):
-    def from_service_account_file(self, filename: str, *, scopes: tuple[str, ...]) -> object: ...
+    def from_service_account_info(self, info: object, *, scopes: tuple[str, ...]) -> object: ...
 
 
 def _vertex(source: DiscoverySource, cursor: str | None) -> object:
@@ -109,8 +121,8 @@ def _vertex(source: DiscoverySource, cursor: str | None) -> object:
     if not isinstance(factory, _ServiceAccounts):
         raise TypeError("Missing Google credentials")
     try:
-        credentials: Final = factory.from_service_account_file(
-            os.environ["GOOGLE_APPLICATION_CREDENTIALS"],
+        credentials: Final = factory.from_service_account_info(
+            json.loads(os.environ["GOOGLE_SERVICE_ACCOUNT_JSON"]),
             scopes=("https://www.googleapis.com/auth/cloud-platform",),
         )
         if not isinstance(credentials, _Credentials):

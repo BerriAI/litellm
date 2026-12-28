@@ -1051,6 +1051,59 @@ async def test_a_cached_chat_stream_a_guardrail_blocks_in_stream_keeps_its_free_
     ]
 
 
+async def _audited_text_completion_streams(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, call_id: str
+) -> int:
+    audit: Final = _AuditOnlyGuardrail()
+    monkeypatch.setattr(litellm, "callbacks", [audit])
+    monkeypatch.setattr(proxy_server, "proxy_logging_obj", ProxyLogging(user_api_key_cache=UserApiKeyCache()))
+    logging_obj: Final = Logging(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "hi"}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id=call_id,
+        function_id=call_id,
+    )
+    request_data: Final[dict[str, object]] = {"model": "gpt-4o-mini", "litellm_logging_obj": logging_obj}
+    user_api_key_dict: Final = UserAPIKeyAuth(request_route="/v1/completions")
+    response: Final = await litellm.atext_completion(
+        model="gpt-4o-mini", prompt="hi", stream=True, api_key="<API_KEY>", litellm_logging_obj=logging_obj
+    )
+    ProxyBaseLLMRequestProcessing(data=request_data)._arm_deferred_stream_dispatch(
+        response, "atext_completion", user_api_key_dict, logging_obj
+    )
+    GLOBAL_LOGGING_WORKER.start()
+    running_before: Final = frozenset(asyncio.all_tasks())
+    _ = [frame async for frame in proxy_server.async_data_generator(response, user_api_key_dict, request_data)]
+    await _settle_stream_logging(running_before)
+    return len(audit.audited)
+
+
+@pytest.mark.asyncio
+async def test_a_cached_text_completion_stream_still_reaches_the_after_delivery_guardrails(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    respx_mock.post("https://api.openai.com/v1/chat/completions").mock(return_value=_chat_sse_stream())
+    monkeypatch.setattr(
+        litellm,
+        "cache",
+        Cache(type=LiteLLMCacheType.LOCAL, supported_call_types=list(DEFAULT_CACHING_SUPPORTED_CALL_TYPES)),
+    )
+    await _audited_text_completion_streams(respx_mock, monkeypatch, "text-completion-fills-the-cache")
+
+    audited_on_the_cached_reply: Final = await _audited_text_completion_streams(
+        respx_mock, monkeypatch, "text-completion-cache-hit"
+    )
+
+    assert len(respx_mock.calls) == 1
+    assert audited_on_the_cached_reply == 1
+
+
 @pytest.mark.asyncio
 async def test_a_cached_anthropic_messages_stream_a_guardrail_blocks_in_stream_bills_no_failure_row(
     monkeypatch: pytest.MonkeyPatch,

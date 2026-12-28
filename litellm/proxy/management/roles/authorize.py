@@ -11,19 +11,18 @@ from typing_extensions import ParamSpec
 
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import attribute_or_none
-from litellm.models.role import HeldRole
 from litellm.proxy._types import UI_TEAM_ID, LitellmUserRoles, ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import get_request_route
 from litellm.proxy.db.db_lookup_gate import DBLookupStallTracker, bounded_db_lookup
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.proxy.management.roles.feature_flag import roles_enabled
 from litellm.proxy.management.roles.permissions import (
-    BUILT_IN_ROLES,
     Needs,
     NeedsPermissions,
     Permission,
     known_permissions,
 )
+from litellm.proxy.management.roles.role_reads import held_roles
 from litellm.repositories.role_repository import RoleRepository
 
 # Set on requests the gateway makes for an MCP client, which never use roles.
@@ -32,15 +31,26 @@ WITHOUT_ROLES_SCOPE_KEY: Final = "litellm_without_roles"
 _NOT_FOR_LIMITED_KEYS: Final = frozenset(
     {
         Permission.MCP_SERVER_READ,
+        Permission.MCP_SERVER_CONNECTION_UPDATE,
+        Permission.MCP_SERVER_CREATE,
         Permission.MCP_SERVER_HEALTH_RUN,
         Permission.MCP_SERVER_LIMITS_UPDATE,
         Permission.MCP_SERVER_METADATA_UPDATE,
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
+        Permission.MCP_TOOLSET_CREATE,
+        Permission.MCP_TOOLSET_UPDATE,
+        Permission.MCP_TOOLSET_DELETE,
+        Permission.MCP_SERVER_DELETE,
+        Permission.MCP_SUBMISSION_APPROVE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
-        Permission.GUARDRAIL_APPROVE,
+        Permission.GUARDRAIL_CREATE,
+        Permission.GUARDRAIL_UPDATE,
+        Permission.GUARDRAIL_DELETE,
+        Permission.GUARDRAIL_SUBMISSION_READ,
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
     }
 )
 # The table does not exist, or the gateway's database login was never given it.
@@ -70,11 +80,6 @@ def _warn_not_set_up() -> None:
     )
 
 
-def _granted(role: HeldRole) -> frozenset[Permission]:
-    built_in: Final = BUILT_IN_ROLES.get(role.role_id)
-    return built_in.permissions if built_in is not None else known_permissions(role.permissions or ())
-
-
 def _is_the_person(caller: UserAPIKeyAuth) -> bool:
     """Someone who signed in, or whom an admin's key acts for. No other virtual key carries a person's roles."""
     if caller.agent_id is not None:
@@ -95,7 +100,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
         return frozenset()
     try:
         roles: Final = await bounded_db_lookup(
-            RoleRepository(prisma_client).held_roles(caller.user_id), name="role", tracker=_STALLS
+            held_roles(RoleRepository(prisma_client), caller.user_id), name="role", tracker=_STALLS
         )
     except Exception as exc:  # noqa: BLE001  # whatever fails, a role must not change today's answer
         if PrismaDBExceptionHandler.postgres_sqlstate(exc) in _NOT_SET_UP:
@@ -105,7 +110,7 @@ async def permissions_from_roles(request: Request, caller: UserAPIKeyAuth) -> fr
                 "Could not read the caller's roles (%s), so they add nothing to this request", type(exc).__name__
             )
         return frozenset()
-    granted: Final = frozenset(chain.from_iterable(map(_granted, roles)))
+    granted: Final = frozenset(chain.from_iterable(known_permissions(role.permissions or ()) for role in roles))
     return granted - _NOT_FOR_LIMITED_KEYS if attribute_or_none(caller, "allowed_routes") else granted
 
 
@@ -193,7 +198,11 @@ def require(caller: UserAPIKeyAuth, needs: Needs) -> None:
         if not missing:
             return
         names: Final = ", ".join(sorted(permission.value for permission in missing))
-        refusal = f"Your roles do not include this. Missing: {names}"  # rebind-ok: one refusal per branch
-    else:
-        refusal = "Only a proxy admin can do this. No role includes it."  # rebind-ok: one refusal per branch
-    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail={"error": refusal})
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"error": f"Your roles do not include this. Missing: {names}"},
+        )
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail={"error": "Only a proxy admin can do this. No role includes it."},
+    )
