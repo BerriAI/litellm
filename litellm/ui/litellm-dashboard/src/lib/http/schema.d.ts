@@ -40939,6 +40939,11 @@ export interface components {
              * @default true
              */
             available_on_public_internet: boolean;
+            /**
+             * Awaits Client Registration
+             * @description True while a catalog server that registers its own OAuth client has none. Admins only.
+             */
+            awaits_client_registration?: boolean | null;
             /** Byok Api Key Help Url */
             byok_api_key_help_url?: string | null;
             /** Byok Description */
@@ -44063,6 +44068,17 @@ export interface components {
             allow_all_keys: boolean;
             /** Servers */
             servers: string[];
+        };
+        /** MCPCatalogInstallResponse */
+        MCPCatalogInstallResponse: {
+            /** Errors */
+            errors: components["schemas"]["MCPConnectorImportFailure"][];
+            /** Imported */
+            imported: components["schemas"]["MCPConnectorImportResult"][];
+            /** Skipped */
+            skipped: components["schemas"]["MCPConnectorImportSkipped"][];
+            /** Unregistered */
+            unregistered: components["schemas"]["MCPConnectorImportFailure"][];
         };
         /** MCPConnectorEntry */
         MCPConnectorEntry: {
@@ -96533,7 +96549,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["MCPConnectorImportResponse"];
+                    "application/json": components["schemas"]["MCPCatalogInstallResponse"];
                 };
             };
             /** @description Validation Error */

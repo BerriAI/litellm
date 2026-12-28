@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { MultiSelect } from "@/components/shared/MultiSelect";
 import { type DiscoverableMCPServer, isRefusal, type MCPServer } from "@/components/mcp_tools/types";
-import { installMCPServers, updateMCPServer } from "@/components/networking";
+import { installMCPServers, registerMcpOAuthClient, updateMCPServer } from "@/components/networking";
 import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { toast } from "@/lib/toast";
@@ -35,6 +35,13 @@ interface CatalogInstallOptions {
   onInstalled: () => Promise<{ data?: MCPServer[] } | undefined>;
 }
 
+const CLIENT_REGISTRATION = {
+  client_name: "LiteLLM Proxy",
+  grant_types: ["authorization_code", "refresh_token"],
+  response_types: ["code"],
+  token_endpoint_auth_method: "none",
+};
+
 const opensTo = (server: MCPServer, access: Access, groups: string[]) => {
   const saved = server.mcp_access_groups ?? [];
   if (server.allow_all_keys) return access === "everyone";
@@ -65,9 +72,29 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     };
   }, []);
   const [changeProblems, setChangeProblems] = useState<Readonly<Record<string, string>>>({});
+  const [signInProblems, setSignInProblems] = useState<Readonly<Record<string, string>>>({});
 
   const report = (name: string, problem: string | undefined) =>
     setProblems(({ [name]: _solved, ...others }) => (problem ? { ...others, [name]: problem } : others));
+  const registrationFailed = (vendor: string, reason: string) =>
+    t("mcpServers.catalogInstall.registrationFailed", { vendor, reason });
+  const reportSignIn = (server: DiscoverableMCPServer, problem: string | undefined) => {
+    const { name } = server;
+    setSignInProblems(({ [name]: _solved, ...others }) => (problem ? { ...others, [name]: problem } : others));
+    // The catalog was closed while this ran, so no row is left to say it
+    if (problem !== undefined && !isShown.current) toast.error(registrationFailed(server.title || name, problem));
+  };
+  const reportInstalled = (
+    server: DiscoverableMCPServer,
+    response: Awaited<ReturnType<typeof installMCPServers>>,
+    listed: MCPServer[],
+  ) => {
+    reportSignIn(server, response?.unregistered?.find((one) => one.name === server.name)?.error);
+    const isWaiting = namesakesOf(server, listed).some((one) => one.awaits_client_registration);
+    if (!isWaiting && isFreshInstall(server, response)) {
+      toast.success(t("mcpServers.catalogInstall.addedServer", { server: server.title || server.name }));
+    }
+  };
 
   /** True when the gateway has the server and the catalog is still open. A server already there counts. */
   const add = async (server: DiscoverableMCPServer): Promise<boolean> => {
@@ -86,7 +113,8 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     const list = refusal === undefined ? await onInstalled() : undefined;
     setAdding(null);
     // Skipped with no server of this name means another one has its address, so this is not installed
-    const isListed = namesakesOf(server, list?.data ?? []).length > 0;
+    const listed = list?.data ?? [];
+    const isListed = namesakesOf(server, listed).length > 0;
     const reason = refusal ?? (isListed ? undefined : response?.skipped[0]?.reason);
     const problem = response ? reason : t("mcpServers.catalogInstall.requestFailed", { servers: title });
     report(server.name, problem);
@@ -96,7 +124,7 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
       return false;
     }
     setAdded((current) => new Set([...current, server.name]));
-    if (isFreshInstall(server, response)) toast.success(t("mcpServers.catalogInstall.addedServer", { server: title }));
+    reportInstalled(server, response, listed);
     return isShown.current;
   };
 
@@ -123,6 +151,24 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     if (!failed) toast.success(t("mcpServers.catalogInstall.changed", { server: title }));
     // The catalog was closed while this ran, so no row is left to say it
     else if (!isShown.current) toast.error(failed.refusal === undefined ? problem : `${title}: ${failed.refusal}`);
+  };
+
+  const retrySignIn = async (server: DiscoverableMCPServer, saved: MCPServer) => {
+    if (!accessToken) return;
+    setAdding(server.name);
+    const refusal = await registerMcpOAuthClient(accessToken, saved.server_id, CLIENT_REGISTRATION).then(
+      () => undefined,
+      (error: unknown) => (error instanceof Error ? error.message : String(error)),
+    );
+    // A placeholder reply saves no client, so the list says whether there is one now
+    const list = await onInstalled();
+    setAdding(null);
+    const isWaiting = list?.data?.some((one) => one.server_id === saved.server_id && one.awaits_client_registration);
+    const isRegistered = list?.data !== undefined && !isWaiting;
+    const problem = isRegistered
+      ? undefined
+      : refusal ?? (isWaiting ? t("mcpServers.catalogInstall.noClient") : undefined);
+    reportSignIn(server, problem);
   };
 
   const hasAudience = access !== "groups" || groups.length > 0;
@@ -179,6 +225,9 @@ export const useCatalogInstall = ({ accessToken, accessGroups, onInstalled }: Ca
     adding,
     canAdd: accessToken !== null && adding === null && hasAudience,
     changeAccess,
+    retrySignIn,
+    signInProblemOf: (name: string, vendor: string) =>
+      signInProblems[name] && registrationFailed(vendor, signInProblems[name]),
     changeLabel: (saved: MCPServer) => {
       const offered = hasChosen && hasAudience;
       return offered && !saved.is_config && !opensTo(saved, access, groups) ? audience : undefined;

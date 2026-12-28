@@ -3,7 +3,12 @@ import userEvent from "@testing-library/user-event";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { MCPConnectorImportResponse } from "./ImportMCPServers/mapper";
 import MCPDiscovery from "./mcp_discovery";
-import { fetchDiscoverableMCPServers, installMCPServers, updateMCPServer } from "@/components/networking";
+import {
+  fetchDiscoverableMCPServers,
+  installMCPServers,
+  registerMcpOAuthClient,
+  updateMCPServer,
+} from "@/components/networking";
 import { ApiError } from "@/lib/http/client";
 import type { DiscoverableMCPServer, MCPServer } from "@/components/mcp_tools/types";
 import { renderWithProviders } from "../../../../../tests/test-utils";
@@ -19,6 +24,7 @@ import zh from "@/i18n/locales/zh-CN.json";
 vi.mock("@/components/networking", () => ({
   fetchDiscoverableMCPServers: vi.fn(),
   installMCPServers: vi.fn(),
+  registerMcpOAuthClient: vi.fn(),
   updateMCPServer: vi.fn(),
 }));
 
@@ -341,6 +347,81 @@ describe("MCPDiscovery", () => {
       expect(defaultProps.onInstalled).toHaveBeenCalledOnce();
       expect(toast.success).toHaveBeenCalledExactlyOnceWith("Notion installed");
       expect(defaultProps.onClose).not.toHaveBeenCalled();
+    });
+
+    it("registers a waiting server", async () => {
+      const waiting = onGateway("notion", { awaits_client_registration: true });
+      const registered = onGateway("notion");
+      vi.mocked(installMCPServers).mockResolvedValue({
+        ...added("notion"),
+        unregistered: [{ name: "notion", error: "The vendor took too long to answer." }],
+      });
+      vi.mocked(registerMcpOAuthClient).mockRejectedValueOnce(new Error("Vendor is down."));
+      const onInstalled = vi.fn().mockResolvedValue({ data: [waiting] });
+      const { rerender } = render(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} />);
+      await userEvent.click(await install("Notion"));
+      rerender(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} existing={[waiting]} />);
+
+      const notRegistered = "Not registered yet";
+      expect(await screen.findByText(notRegistered)).toBeInTheDocument();
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Couldn't register with Notion: The vendor took too long to answer.",
+      );
+      expect(toast.success).not.toHaveBeenCalled();
+
+      await userEvent.click(screen.getByRole("button", { name: "Retry Notion" }));
+      expect(await screen.findByText("Couldn't register with Notion: Vendor is down.")).toBeInTheDocument();
+
+      vi.mocked(registerMcpOAuthClient).mockResolvedValue({});
+      onInstalled.mockResolvedValue({ data: [registered] });
+      await userEvent.click(screen.getByRole("button", { name: "Retry Notion" }));
+      rerender(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} existing={[registered]} />);
+
+      const registration = {
+        client_name: "LiteLLM Proxy",
+        grant_types: ["authorization_code", "refresh_token"],
+        response_types: ["code"],
+        token_endpoint_auth_method: "none",
+      };
+      expect(registerMcpOAuthClient).toHaveBeenLastCalledWith("tok", "id-notion", registration);
+      await waitFor(() => expect(screen.queryByText(notRegistered)).not.toBeInTheDocument());
+      expect(screen.queryByRole("button", { name: /(Register|Retry) Notion/ })).not.toBeInTheDocument();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+    it("says installed and why sign-in is not ready when the list asks nothing of the admin", async () => {
+      vi.mocked(installMCPServers).mockResolvedValue({
+        ...added("notion"),
+        unregistered: [
+          {
+            name: "notion",
+            error: "PROXY_BASE_URL isn't set. Once it's set to this gateway's public URL, you can register.",
+          },
+        ],
+      });
+      const onInstalled = vi.fn().mockResolvedValue({ data: [onGateway("notion")] });
+      const { rerender } = render(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} />);
+      await userEvent.click(await install("Notion"));
+      rerender(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} existing={[onGateway("notion")]} />);
+
+      await waitFor(() => expect(toast.success).toHaveBeenCalledExactlyOnceWith("Notion installed"));
+      expect(screen.getByRole("alert")).toHaveTextContent(
+        "Couldn't register with Notion: PROXY_BASE_URL isn't set. Once it's set to this gateway's public URL, you can register.",
+      );
+      expect(screen.queryByRole("button", { name: /(Register|Retry) Notion/ })).not.toBeInTheDocument();
+    });
+
+    it("says so when registering saved no client", async () => {
+      const waiting = onGateway("notion", { awaits_client_registration: true });
+      vi.mocked(registerMcpOAuthClient).mockResolvedValue({});
+      const onInstalled = vi.fn().mockResolvedValue({ data: [waiting] });
+      render(<MCPDiscovery {...defaultProps} onInstalled={onInstalled} existing={[waiting]} />);
+      await userEvent.click(await screen.findByRole("button", { name: "Register Notion" }));
+
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Couldn't register with Notion: The vendor did not give LiteLLM an OAuth client",
+      );
+      expect(screen.getByRole("button", { name: "Retry Notion" })).toBeEnabled();
     });
 
     it("shows a server already on the gateway as installed", async () => {

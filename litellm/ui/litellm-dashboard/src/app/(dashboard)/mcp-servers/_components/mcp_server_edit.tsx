@@ -58,7 +58,12 @@ import { EVERY_GROUP, type EditGroup } from "./mcpAccess";
 import EnvVarsSection from "./EnvVarsSection";
 import { validateMCPServerUrl, validateMCPServerName, normalizeToolOverrideMap } from "./utils";
 import { AUTH_TYPES_REQUIRING_AUTH_VALUE } from "./createServerPayload";
-import { EditServerFormValues, buildEditServerPayload, editPayloadErrorMessage } from "./editServerPayload";
+import {
+  EditServerFormValues,
+  SIGN_IN_ADDRESSES,
+  buildEditServerPayload,
+  editPayloadErrorMessage,
+} from "./editServerPayload";
 import { buildPartialViewPayload } from "./editServerChanges";
 import { toolsFromRole } from "./toolsFromRole";
 import { DUPLICATE_IDENTIFIER_MESSAGE_KEY, findDuplicateMcpServer, mcpSubmitErrorReason } from "./duplicateServerCheck";
@@ -503,7 +508,18 @@ const ServerEditForm: React.FC<MCPServerEditProps> = ({
     }
   };
 
+  // The saved sign-in addresses belong to the saved URL, so untouched ones are blank while the URL differs.
+  const syncAddressesWithUrl = () => {
+    const moved = (form.getValues("url") || "") !== (mcpServer.url || "");
+    SIGN_IN_ADDRESSES.forEach((name) => {
+      const saved = mcpServer[name] ?? null;
+      const [from, to] = moved ? [saved, null] : [null, saved];
+      if ((form.getValues(name) ?? null) === from) form.setValue(name, to);
+    });
+  };
+
   const handleFormValuesChange = (changedValues: Record<string, unknown>) => {
+    if ("url" in changedValues) syncAddressesWithUrl();
     // Editing the client fields dismisses the "may not match upstream" warning; otherwise a url/endpoint
     // change while a declared app is present keeps the app but flags that it may not match the new
     // upstream (the "keep + warn" behavior). Mirrors the create form; independent of the held-token

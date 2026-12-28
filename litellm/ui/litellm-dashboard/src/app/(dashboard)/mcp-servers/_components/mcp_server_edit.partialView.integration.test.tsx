@@ -43,7 +43,6 @@ const FULL_BODY = {
   auth_type: "oauth2",
   oauth_flow_type: "interactive",
   oauth2_flow: "authorization_code",
-  issuer: "https://id.example.com",
   rpm: 30,
   static_headers: { "X-Key": "[hidden]" },
   env_vars: [],

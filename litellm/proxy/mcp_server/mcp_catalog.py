@@ -11,8 +11,8 @@ from urllib.parse import urlsplit, urlunsplit
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm._logging import verbose_proxy_logger
-from litellm.proxy.mcp_server.oauth_utils import get_cimd_client_id
-from litellm.types.mcp import MCPAuthType, MCPTokenEndpointAuthMethod
+from litellm.proxy.mcp_server.oauth_utils import configured_proxy_base_url, get_cimd_client_id
+from litellm.types.mcp import MCPAuth, MCPAuthType, MCPTokenEndpointAuthMethod
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _CATALOG_PATH: Final = Path(__file__).resolve().parents[1] / "mcp_registry.json"
@@ -91,22 +91,50 @@ def _client_entry_by_url() -> Mapping[str | None, str]:
     )
 
 
-def _vendor_client_entry(server: MCPServer) -> str | None:
-    """The catalog entry whose OAuth client the server has to be given by an admin, whether or not it has one.
+def registers_its_own_client(preset: CatalogPreset) -> bool:
+    return preset.get("auth_type") == MCPAuth.oauth2 and not preset.get("oauth_client")
 
-    A registration endpoint the vendor advertises does not count, since some vendors advertise one and accept only
-    partners on it. Only catalog URLs on the vendor's own authorization server count. An admin who set the authorization
-    server by hand may run one where a client named after the server really exists."""
+
+@functools.lru_cache(maxsize=1)
+def _self_registering_urls() -> frozenset[str | None]:
+    return frozenset(
+        mcp_url_key(preset.get("url"))
+        for preset in load_mcp_catalog()["servers"]
+        if registers_its_own_client(preset) and one_click_refusal(preset) is None
+    )
+
+
+def _signs_in_at_the_vendor(server: MCPServer) -> bool:
+    """Whether the gateway signs users in at the server's vendor, with a client it holds.
+
+    An admin who set an OAuth endpoint by hand runs their own, and a CIMD vendor needs no client."""
     if not (server.is_gateway_managed_oauth2 and server.needs_user_oauth_token):
-        return None
+        return False
     endpoints: Final = (
         server.configured_authorization_url,
         server.configured_token_url,
         server.configured_registration_url,
     )
-    if any(endpoints) or server.issuer_is_anchored:
-        return None
-    if get_cimd_client_id(server):
+    if any(endpoints):
+        return False
+    return not get_cimd_client_id(server)
+
+
+def awaits_client_registration(server: MCPServer) -> bool:
+    """Whether this catalog server registers its own OAuth client and an admin can have it do so now.
+
+    Without PROXY_BASE_URL the client would be bound to the admin's own address."""
+    if server.client_id or configured_proxy_base_url() is None:
+        return False
+    return _signs_in_at_the_vendor(server) and mcp_url_key(server.url) in _self_registering_urls()
+
+
+def _vendor_client_entry(server: MCPServer) -> str | None:
+    """The catalog entry whose OAuth client the server has to be given by an admin, whether or not it has one.
+
+    A registration endpoint the vendor advertises does not count, since some vendors advertise one and accept only
+    partners on it. An admin who set the authorization server by hand may run one where such a client does exist."""
+    if server.issuer_is_anchored or not _signs_in_at_the_vendor(server):
         return None
     return _client_entry_by_url().get(mcp_url_key(server.url))
 

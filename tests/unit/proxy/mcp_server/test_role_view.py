@@ -63,7 +63,7 @@ _SEEN_WITH_CONFIG_READ: Final = frozenset(
 _SEEN_IN_OUR_FORM: Final = frozenset({"mcp_info", "health_check_error"})
 _NEVER_SEEN: Final = frozenset(
     """credentials command args env pinned_tools oauth_identity_binding needs_oauth_client
-    can_add_to_toolset auth_profiles""".split()
+    can_add_to_toolset auth_profiles awaits_client_registration""".split()
 )
 
 
@@ -78,6 +78,7 @@ _FILLED: Final = {
     "server_id": "server",
     "is_config": True,
     "needs_oauth_client": "github",
+    "awaits_client_registration": True,
     "server_name": "srv",
     "alias": "al",
     "description": "d",

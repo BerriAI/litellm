@@ -463,6 +463,7 @@ export interface MCPServer {
   is_config?: boolean;
   needs_oauth_client?: string | null;
   can_add_to_toolset?: boolean | null;
+  awaits_client_registration?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;

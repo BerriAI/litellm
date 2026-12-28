@@ -67,6 +67,31 @@ const Row: React.FC<RowProps> = ({ server, logo, need, problem, onOpenForm, chil
   );
 };
 
+interface RegisterButtonProps {
+  title: string;
+  hasFailed: boolean;
+  isRegistering: boolean;
+  disabled: boolean;
+  onClick: () => void;
+}
+
+const RegisterButton: React.FC<RegisterButtonProps> = ({ title, hasFailed, isRegistering, disabled, onClick }) => {
+  const { t } = useTranslation();
+  const label = t(hasFailed ? "mcpServers.catalogInstall.retry" : "mcpServers.catalogInstall.register");
+  return (
+    <Button
+      size="xs"
+      variant="outline"
+      className="ml-2"
+      aria-label={`${label} ${title}`}
+      disabled={disabled}
+      onClick={onClick}
+    >
+      {isRegistering ? t("mcpServers.catalogInstall.registering") : label}
+    </Button>
+  );
+};
+
 interface SectionProps {
   title: string;
   description: string;
@@ -130,13 +155,17 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
     const only = namesakes.length === 1;
     const change = saved && only && isAtCatalogAddress(server, saved) ? install.changeLabel(saved) : undefined;
     const label = need ? "mcpServers.catalog.setUp" : "mcpServers.catalog.add";
+    const waiting = isDone(server) ? namesakes.find((one) => one.awaits_client_registration) : undefined;
+    const doneNeed = waiting && t("mcpServers.catalogInstall.unregistered");
+    const signInProblem = install.signInProblemOf(server.name, title);
+    const doneProblem = signInProblem || install.changeProblemOf(server.name);
     return (
       <Row
         key={server.name}
         server={server}
         logo={renderLogo(server)}
-        need={isDone(server) ? undefined : need}
-        problem={isDone(server) ? install.changeProblemOf(server.name) : install.problemOf(server.name)}
+        need={isDone(server) ? doneNeed : need}
+        problem={isDone(server) ? doneProblem : install.problemOf(server.name)}
         onOpenForm={() => onOpenForm(server)}
       >
         {isDone(server) ? (
@@ -156,6 +185,15 @@ export const CatalogServers: React.FC<CatalogServersProps> = (props) => {
               >
                 {install.adding === server.name ? t("mcpServers.catalogInstall.changing") : change}
               </Button>
+            )}
+            {waiting && (
+              <RegisterButton
+                title={title}
+                hasFailed={Boolean(signInProblem)}
+                isRegistering={install.adding === server.name}
+                disabled={install.adding !== null}
+                onClick={() => void install.retrySignIn(server, waiting)}
+              />
             )}
           </>
         ) : (
