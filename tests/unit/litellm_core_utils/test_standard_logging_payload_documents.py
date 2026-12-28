@@ -17,6 +17,7 @@ from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth
 from litellm.types.utils import Choices, Message, ModelResponse, StandardLoggingPayload, Usage
 
 FIXTURES: Final = Path(__file__).parents[3] / "litellm/rust/crates/standard-logging/tests/fixtures"
+KEY_THE_RUST_PAYLOAD_LACKS: Final = "litellm_version"
 MODEL: Final = "claude-unlisted"
 START: Final = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
 FIRST_TOKEN: Final = datetime(2026, 1, 1, 12, 0, 1, tzinfo=timezone.utc)
@@ -144,5 +145,8 @@ def test_the_builder_logs_the_document_the_rust_payload_is_pinned_to(
     fixture: str, build: Callable[[], StandardLoggingPayload | None]
 ) -> None:
     path: Final = FIXTURES / fixture
-    rendered: Final = json.dumps(build(), indent=2, sort_keys=True) + "\n"
+    payload: Final = build()
+    assert payload is not None
+    shared: Final = {key: value for key, value in payload.items() if key != KEY_THE_RUST_PAYLOAD_LACKS}
+    rendered: Final = json.dumps(shared, indent=2, sort_keys=True) + "\n"
     assert rendered == path.read_text(), f"regenerate {path} from {build.__name__}()"
