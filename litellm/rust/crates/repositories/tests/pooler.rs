@@ -59,21 +59,16 @@ async fn repositories(url: &str) -> Database {
 }
 
 async fn repositories_with_max_connections(url: &str, max_connections: u32) -> Database {
-    repositories_with_deadline(url, max_connections, None).await
+    let (pools, named) = repository_pools(url, max_connections).await;
+    Database::new(pools, Arc::new(NoEvents), None, named)
 }
 
-async fn repositories_with_deadline(
-    url: &str,
-    max_connections: u32,
-    socket_timeout: Option<Duration>,
-) -> Database {
+async fn repository_pools(url: &str, max_connections: u32) -> (Pools, bool) {
     let (endpoint, _) = interpret(WRITER_URL, url, &host_overlay(max_connections))
         .await
         .unwrap();
-    Database::new(
+    (
         Pools::new(&endpoint, None).unwrap(),
-        Arc::new(NoEvents),
-        socket_timeout,
         endpoint.names_statements(),
     )
 }
@@ -171,15 +166,23 @@ async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connec
     let pooler = Pooler::pgbouncer(PoolMode::Transaction, &postgres, 1)
         .await
         .unwrap();
-    let keys = Arc::new(KeyRepository::new(
-        repositories_with_deadline(
-            &format!("{}?pgbouncer=true", pooler.url()),
-            2,
-            Some(Duration::from_millis(300)),
-        )
-        .await,
-    ));
-    assert!(keys.find(&token, Side::Writer).await.unwrap().is_some());
+    let (pools, named) = repository_pools(&format!("{}?pgbouncer=true", pooler.url()), 2).await;
+    let keys = |timeout| {
+        KeyRepository::new(Database::new(
+            pools.clone(),
+            Arc::new(NoEvents),
+            timeout,
+            named,
+        ))
+    };
+    assert!(
+        keys(None)
+            .find(&token, Side::Writer)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let limited = Arc::new(keys(Some(Duration::from_millis(300))));
 
     let (endpoint, _) = interpret(WRITER_URL, pooler.url(), &host_overlay(1))
         .await
@@ -189,15 +192,25 @@ async fn operations_cut_off_while_pgbouncer_is_saturated_leave_its_server_connec
     simple_query(&mut holder, "BEGIN; SELECT 1").await.unwrap();
     let cut_off: JoinSet<_> = (0..16)
         .map(|attempt| {
-            let keys = Arc::clone(&keys);
+            let keys = Arc::clone(&limited);
             let token = token.clone();
             async move {
                 tokio::time::sleep(Duration::from_millis(100 * attempt)).await;
-                keys.find(&token, Side::Writer).await.is_err()
+                matches!(
+                    keys.find(&token, Side::Writer).await,
+                    Err(litellm_db::Error::Query(sqlx::Error::Io(error)))
+                        if error.kind() == std::io::ErrorKind::TimedOut
+                )
             }
         })
         .collect();
-    assert!(cut_off.join_all().await.into_iter().all(|failed| failed));
+    assert!(
+        cut_off
+            .join_all()
+            .await
+            .into_iter()
+            .all(|timed_out| timed_out)
+    );
     simple_query(&mut holder, "COMMIT").await.unwrap();
 
     let next = tokio::time::timeout(
