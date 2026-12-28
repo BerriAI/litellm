@@ -368,17 +368,12 @@ def _reads_prompt_cache_breakpoints(
 _PROVIDERS_CACHING_WITHOUT_BREAKPOINTS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
 
 
-def _text_mentions_json(value: object) -> bool:
-    """Whether any text or string content of these Responses input items holds the word json_object requires."""
-    if (items := as_object_list(value)) is not None:
-        return any(_text_mentions_json(item) for item in items)
-    if (mapping := as_str_mapping(value)) is None:
-        return False
-    return any(
-        "json" in part.lower() if isinstance(part, str) else _text_mentions_json(part)
-        for key in ("text", "content")
-        if (part := mapping.get(key)) is not None
-    )
+def _mention_json(items: Sequence[object]) -> bool:
+    """Whether the text of these Responses input messages holds the word json_object requires."""
+    contents: Final = [mapping.get("content") for item in items if (mapping := as_str_mapping(item)) is not None]
+    parts: Final = list(chain.from_iterable(as_object_list(content) or [content] for content in contents))
+    texts: Final = [part if isinstance(part, str) else (as_str_mapping(part) or {}).get("text") for part in parts]
+    return any(isinstance(text, str) and "json" in text.lower() for text in texts)
 
 
 def _is_system(message: Mapping[str, object]) -> bool:
@@ -1867,7 +1862,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             not converted_input_items
             or (
                 _payload_type(typed_optional_params.get("response_format")) == "json_object"
-                and not (system_prompt_changed and _text_mentions_json(converted_input_items))
+                and not (system_prompt_changed and _mention_json(converted_input_items))
             )
         )
         target_input_items: Final = (

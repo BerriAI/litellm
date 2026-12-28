@@ -349,11 +349,11 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
         (index for index, turn in enumerate(turns) if turn.get("role") == "assistant"), len(turns)
     )
     system_prompt: Final = _digest(
-        [_without_cache_marks(message.get("content")) for message in messages[:leading_system_count]]
+        [_content_without_cache_marks(message.get("content")) for message in messages[:leading_system_count]]
     )
     prefixes: Final = tuple(
         accumulate(
-            (_digest(_without_cache_marks(turn)) for turn in turns),
+            (_digest(_turn_without_cache_marks(turn)) for turn in turns),
             lambda so_far, turn: _digest_pair(so_far, turn),
         )
     )
@@ -373,13 +373,22 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     return changed
 
 
-def _without_cache_marks(value: object) -> object:
-    """``value`` without ``cache_control``, which callers move between turns and Bedrock Runtime never receives."""
-    if (mapping := as_str_mapping(value)) is not None:
-        return {key: _without_cache_marks(item) for key, item in mapping.items() if key != "cache_control"}
-    if (items := _as_object_sequence(value)) is not None:
-        return [_without_cache_marks(item) for item in items]
-    return value
+def _content_without_cache_marks(content: object) -> object:
+    """``content`` without ``cache_control``, which callers move between turns and Bedrock Runtime never receives."""
+    if (blocks := _as_object_sequence(content)) is None:
+        return content
+    return [
+        block if (fields := as_str_mapping(block)) is None else _without_key(fields, "cache_control")
+        for block in blocks
+    ]
+
+
+def _turn_without_cache_marks(turn: Mapping[str, object]) -> Mapping[str, object]:
+    return {**_without_key(turn, "cache_control"), "content": _content_without_cache_marks(turn.get("content"))}
+
+
+def _without_key(mapping: Mapping[str, object], dropped: str) -> Mapping[str, object]:
+    return {key: value for key, value in mapping.items() if key != dropped}
 
 
 def _is_new_to(earlier: bytes, prompt: bytes, *, has_reply: bool) -> bool:
