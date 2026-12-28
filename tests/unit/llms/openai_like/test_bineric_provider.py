@@ -382,7 +382,9 @@ class _ResponseCostRecorder(CustomLogger):
         self.response_cost: float | None = None
         self.logged_usage: Mapping[str, object] = {}
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         self.response_cost = kwargs.get("response_cost")
         logged_response: Final = kwargs["standard_logging_object"]["response"]
         self.logged_usage = logged_response.get("usage") or {} if isinstance(logged_response, Mapping) else {}

@@ -11745,7 +11745,9 @@ class _CostBreakdownRecorder(CustomLogger):
         self.logged: Final = asyncio.Event()
         self.payload: StandardLoggingPayload | None = None
 
-    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time):
+    async def async_log_success_event(
+        self, kwargs: dict[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
         self.payload = kwargs.get("standard_logging_object")
         self.logged.set()
 
