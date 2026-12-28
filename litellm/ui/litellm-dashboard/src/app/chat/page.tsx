@@ -10,6 +10,7 @@ import { useChatShell } from "@/contexts/ChatShellContext";
 import { getChatRoutes } from "@/components/chat/ChatShell";
 import ChatMessages from "@/components/chat/ChatMessages";
 import MCPConnectPicker from "@/components/chat/MCPConnectPicker";
+import { useChatToolDiscovery } from "@/components/chat/useChatToolDiscovery";
 import { fetchAvailableModels, type ModelGroup } from "@/components/llm_calls/fetch_models";
 import type { AssistantMessageUpdate, ChatAttachment, ChatMessage } from "@/components/chat/types";
 import ChatModelPicker, { isChatModel, modelChatMode, type ChatMode } from "@/components/chat/ChatModelPicker";
@@ -99,6 +100,7 @@ export default function ChatConversationPage() {
     updateLastAssistantMessage,
     truncateFromMessage,
   } = useChatShell();
+  const discoverTools = useChatToolDiscovery(accessToken);
 
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
   const [models, setModels] = useState<ModelGroup[]>([]);
@@ -616,12 +618,17 @@ export default function ChatConversationPage() {
                       </Button>
                     }
                   />
-                  <PopoverContent side="top" align="start" className="p-0 w-auto">
-                    <div className="border-b p-2">
+                  <PopoverContent
+                    side="top"
+                    align="start"
+                    aria-label={t("chat.page.tools")}
+                    className="chat-theme max-h-[min(26rem,var(--available-height))] w-80 max-w-[calc(100vw-2rem)] gap-0 p-1"
+                  >
+                    <div className="border-b pb-1">
                       <Button
                         variant="ghost"
                         size="sm"
-                        className="w-full justify-start"
+                        className="w-full justify-start gap-3 px-2"
                         aria-pressed={research}
                         disabled={!canResearch}
                         onClick={() => {
@@ -633,11 +640,13 @@ export default function ChatConversationPage() {
                         {t("chat.page.deepResearch")}
                       </Button>
                       {!canResearch && (
-                        <p className="max-w-64 px-2 pb-1 text-xs text-muted-foreground">{researchUnavailableReason}</p>
+                        <p className="pb-2 pl-9 pr-2 text-xs text-muted-foreground">{researchUnavailableReason}</p>
                       )}
                     </div>
                     <MCPConnectPicker
+                      key={accessToken}
                       accessToken={accessToken}
+                      discoverTools={discoverTools}
                       selectedServers={selectedMCPServers}
                       onChange={setSelectedMCPServers}
                     />

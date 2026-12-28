@@ -1,7 +1,9 @@
+import asyncio
 import base64
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from typing import Final
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -9,16 +11,63 @@ import responses
 import respx
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from fastapi import Request
 from fastapi.testclient import TestClient
 
 import litellm
 from litellm import Router
+from litellm.proxy import proxy_server
 from litellm.proxy._types import UserAPIKeyAuth
+from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import caller_headers_without_litellm_secrets
+from litellm.proxy.utils import hash_token
 from litellm.router import Deployment, LiteLLM_Params
 from tests._vcr_conftest_common import install_live_call_probe, record_vcr_outcome
 
 
 pytestmark: Final = pytest.mark.usefixtures("drained_logging_worker")
+
+
+@pytest.mark.asyncio
+async def test_caller_header_filter_strips_hashed_oauth_bearer_but_preserves_provider_key(monkeypatch):
+    monkeypatch.setitem(proxy_server.general_settings, "enable_oauth2_auth", True)
+    token = uuid4().hex
+    request = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {token}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    auth = UserAPIKeyAuth(api_key=hash_token(token))
+
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_native_passthrough_drops_a_separate_litellm_key(
+    rust_auth_stores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    key: Final = "-".join(("sk", uuid4().hex))
+    token_hash: Final = hash_token(key)
+    rust_auth_stores.key.rows[token_hash] = {"token": token_hash}
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
+    request: Final = Request(
+        {"type": "http", "headers": [(b"authorization", f"Bearer {key}".encode()), (b"x-api-key", b"provider-key")]}
+    )
+    request.state.iap_authenticated = True
+    auth: Final = UserAPIKeyAuth(user_id="iap-user")
+
+    assert await caller_headers_without_litellm_secrets(request, auth, frozenset()) == {"x-api-key": "provider-key"}
+
+
+@pytest.mark.asyncio
+async def test_iap_bedrock_drops_litellm_key_from_passthrough_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _bedrock_pass_through_headers
+
+    key: Final = uuid4().hex
+    monkeypatch.setattr(proxy_server, "master_key", key)
+    request: Final = Request(
+        {"type": "http", "headers": [(b"x-pass-custom-provider-key", key.encode()), (b"x-pass-name", "José".encode())]}
+    )
+    request.state.iap_authenticated = True
+
+    assert await _bedrock_pass_through_headers(request) == {"x-pass-name": "José"}
 
 
 @pytest.fixture
@@ -235,6 +284,84 @@ async def test_gemini_pass_through_endpoint_forwards_key_and_body(
     assert json.loads(outbound.content) == json.loads(body)
 
 
+_GOOGLE_QUOTA_ERROR: Final = {"error": {"code": 429, "message": "Quota exceeded", "status": "RESOURCE_EXHAUSTED"}}
+
+
+async def _reset_connection_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    raise httpx.ReadError("upstream reset the connection", request=request)
+
+
+async def _quota_error_array_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(429, content=json.dumps([_GOOGLE_QUOTA_ERROR], indent=2).encode(), request=request)
+
+
+async def _error_without_a_numeric_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(503, json={"error": {"message": "Overloaded", "status": "OVERLOADED"}}, request=request)
+
+
+async def _error_with_a_grpc_code_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    return httpx.Response(429, json={"error": {"code": 8, "message": "Quota exceeded"}}, request=request)
+
+
+async def _failure_naming_the_upstream_url_after_keepalive(request: httpx.Request) -> httpx.Response:
+    await asyncio.sleep(0.25)
+    raise httpx.RemoteProtocolError(f"Invalid header token, url='{request.url}'", request=request)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upstream_failure, expected_error",
+    [
+        (_reset_connection_after_keepalive, {"code": 500, "status": "INTERNAL"}),
+        (_quota_error_array_after_keepalive, _GOOGLE_QUOTA_ERROR["error"]),
+        (
+            _error_without_a_numeric_code_after_keepalive,
+            {"code": 503, "status": "OVERLOADED", "message": "Overloaded"},
+        ),
+        (
+            _error_with_a_grpc_code_after_keepalive,
+            {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Quota exceeded"},
+        ),
+        (_failure_naming_the_upstream_url_after_keepalive, {"code": 500, "status": "INTERNAL"}),
+    ],
+)
+async def test_gemini_stream_ends_an_upstream_failure_after_keepalive_pings_with_one_bare_google_error_chunk(
+    upstream_failure: Callable[[httpx.Request], Awaitable[httpx.Response]],
+    expected_error: Mapping[str, object],
+    respx_mock: respx.MockRouter,
+    httpx_transport: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for #58160: Google's `:streamGenerateContent?alt=sse` has no `data: [DONE]` frame and its SDK
+    only raises on an `error` object with a numeric `code`, so OpenAI frames or a raw JSON body made
+    `@google/genai` fail with a JSON parse error."""
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-test-key")
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    endpoint: Final = "v1beta/models/gemini-2.5-pro:streamGenerateContent"
+    respx_mock.post(url__startswith=f"https://generativelanguage.googleapis.com/{endpoint}").mock(
+        side_effect=upstream_failure
+    )
+
+    response: Final = await _call_gemini_pass_through(
+        "POST", endpoint, body=b'{"contents": []}', query_string=b"alt=sse"
+    )
+    collected: Final = [chunk async for chunk in response.body_iterator]
+
+    after_pings: Final = [chunk for chunk in collected if chunk != b": ping\n\n"]
+    assert collected[0] == b": ping\n\n", collected
+    assert len(after_pings) == 1, after_pings
+    bare_chunk: Final = after_pings[0].decode()
+    assert bare_chunk.endswith("\n\n") and bare_chunk.count("\n") == 2, bare_chunk
+    error: Final = json.loads(bare_chunk)["error"]
+    assert {key: error[key] for key in expected_error} == expected_error, bare_chunk
+    assert isinstance(error["message"], str) and error["message"], bare_chunk
+    assert "gemini-test-key" not in bare_chunk, bare_chunk
+
+
 class _DenyingFileAccessGuard:
     def __init__(self) -> None:
         self.checked: tuple[str, ...] = ()
@@ -247,7 +374,11 @@ class _DenyingFileAccessGuard:
 
 
 async def _call_gemini_pass_through(
-    method: str, endpoint: str, override_header: str | None = None, body: bytes | None = None
+    method: str,
+    endpoint: str,
+    override_header: str | None = None,
+    body: bytes | None = None,
+    query_string: bytes = b"key=sk-9876",
 ) -> object:
     from fastapi import Request, Response
 
@@ -261,7 +392,7 @@ async def _call_gemini_pass_through(
         "path": f"/gemini/{endpoint}",
         "raw_path": f"/gemini/{endpoint}".encode(),
         "root_path": "",
-        "query_string": b"key=sk-9876",
+        "query_string": query_string,
         "headers": [
             (b"content-type", b"application/json"),
             *([(override_header.encode(), b"DELETE")] if override_header else []),
@@ -633,6 +764,42 @@ async def test_router_passthrough_keeps_mapped_baggage_tags_outside_upstream_bod
     assert await read_request_body(request) == {"model": "qa-model"}
 
 
+def test_router_model_passthrough_metadata_carries_the_verified_ai_tool_budget_tags() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    request: Final = Request({"type": "http", "method": "POST", "path": "/bedrock/model/m/invoke", "headers": []})
+    request.state.litellm_baggage_mapped_tags = ("usecase:a",)
+    request.state.litellm_ai_tool_budget_tags = ("LITELLM_AI_TOOL:claude-code:team:platform",)
+
+    metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
+
+    assert metadata["tags"] == ["usecase:a", "LITELLM_AI_TOOL:claude-code:team:platform"]
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ([(b"x-litellm-spend-logs-metadata", b'{"feature": "router-pt"}')], {"feature": "router-pt"}),
+        ([(b"x-litellm-spend-logs-metadata", b"not-json")], None),
+        ([], None),
+    ],
+)
+def test_router_model_passthrough_metadata_reads_spend_logs_metadata_header(
+    headers: list[tuple[bytes, bytes]],
+    expected: dict[str, object] | None,
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    request: Final = Request({"type": "http", "method": "POST", "path": "/vllm/v1/completions", "headers": headers})
+
+    metadata: Final = get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key"), request)
+
+    assert metadata.get("spend_logs_metadata") == expected
+    assert get_passthrough_router_request_metadata(UserAPIKeyAuth(api_key="qa-key")).get("spend_logs_metadata") is None
+
+
 _VERTEX_DEPLOYMENT_PATH: Final = (
     "v1/projects/deployment-project/locations/global/publishers/anthropic/models/claude-sonnet-4-5:rawPredict"
 )
@@ -983,6 +1150,29 @@ def test_vertex_gemini_pass_through_forwards_the_body_untouched_with_the_setting
 
     assert response.status_code == 200
     assert list(json.loads(upstream.calls.last.request.content).items()) == list(body.items())
+
+
+@pytest.mark.usefixtures("search_team_caller")
+def test_vertex_gemini_stream_ends_an_upstream_error_after_keepalive_pings_with_one_bare_google_error_chunk(
+    vertex_proxy: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    respx_mock.post(url__startswith=f"https://aiplatform.googleapis.com/{_VERTEX_GEMINI_MODEL_PATH}:").mock(
+        side_effect=_quota_error_array_after_keepalive
+    )
+
+    response: Final = vertex_proxy.post(
+        f"/vertex_ai/{_VERTEX_GEMINI_MODEL_PATH}:streamGenerateContent",
+        json={"contents": [{"role": "user", "parts": [{"text": "hi"}]}]},
+        headers={"x-litellm-api-key": "sk-caller"},
+    )
+
+    frames: Final = response.text.split("\n\n")
+    assert frames[0] == ": ping", response.text
+    assert [frame for frame in frames if frame != ": ping"] == [
+        json.dumps(_GOOGLE_QUOTA_ERROR),
+        "",
+    ], frames
 
 
 @pytest.mark.usefixtures("search_team_caller")
@@ -1541,6 +1731,7 @@ async def _create_batch_through_azure_model_group(
     caller: UserAPIKeyAuth,
     monkeypatch: pytest.MonkeyPatch,
     input_file_id: str = _TEAM_A_BATCH_INPUT_FILE,
+    model_group: str = "azgroup",
 ) -> tuple[object, _RecordingAzureRouter]:
     """What ``caller`` gets back, and what the router relayed, creating a batch on the ``azgroup`` model group"""
     from fastapi import Request, Response
@@ -1563,7 +1754,7 @@ async def _create_batch_through_azure_model_group(
     monkeypatch.setattr(proxy_server.proxy_logging_obj, "get_proxy_hook", lambda name: hook)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(
-        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == "azgroup"
+        llm_passthrough_endpoints, "is_azure_router_model_group", lambda llm_router, part: part == model_group
     )
     monkeypatch.setattr(llm_passthrough_endpoints, "foreign_azure_deployment", lambda *args: None)
     body: Final = json.dumps(
@@ -1599,7 +1790,24 @@ async def _create_batch_through_azure_model_group(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "endpoint",
-    ["azgroup/openai/batches", "openai/deployments/azgroup/batches", "azgroup/openai/%62atches"],
+    [
+        "azgroup/openai/batches",
+        "openai/deployments/azgroup/batches",
+        "azgroup/openai/%62atches",
+        "azgroup/openai/batches/x%2F../..",
+        "openai/deployments/azgroup/batches/x%2F../..",
+        "azgroup/openai/batches/x%252F../..",
+        "azgroup/openai/%62atches/a%2Fb/..",
+        "openai/deployments/azgroup/%62atches/a%2Fb/..",
+        "/azgroup/openai/%62atches/a%2Fb/..",
+        "/azgroup/openai/v1/batches//..",
+        "azgroup/openai/batches/x/y/../..",
+        "azgroup/openai/batches%2F/%2E.",
+        "openai/deployments/azgroup/batches%2F/%2E.",
+        "azgroup/batches%252F/%252E.",
+        "/batches/azgroup/..",
+        "/batches/openai/deployments/azgroup/../../..",
+    ],
 )
 async def test_azure_model_group_batch_create_refuses_an_input_file_another_team_uploaded(
     endpoint: str, monkeypatch: pytest.MonkeyPatch
@@ -1615,6 +1823,50 @@ async def test_azure_model_group_batch_create_refuses_an_input_file_another_team
 
     assert refused.value.status_code == 403
     assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+_SEGMENT_ENCODED_TOO_MANY_TIMES: Final = f"%{'25' * 9}41"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        f"azgroup/openai/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+        f"openai/deployments/azgroup/{_SEGMENT_ENCODED_TOO_MANY_TIMES}/../batches",
+    ],
+)
+async def test_azure_model_group_batch_create_rejects_a_path_encoded_too_many_times(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import HTTPException
+
+    from litellm.proxy import proxy_server
+
+    with pytest.raises(HTTPException) as rejected:
+        await _create_batch_through_azure_model_group(
+            endpoint, UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"), monkeypatch
+        )
+
+    assert rejected.value.status_code == 400
+    assert proxy_server.llm_router.relayed == (), "the batch must not reach the provider"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("endpoint", ["/azgroup:prod/chat/completions", "/azgroup:prod/openai/batches"])
+async def test_azure_model_group_relays_a_double_slash_path_whose_first_segment_has_a_colon(
+    endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    response, router = await _create_batch_through_azure_model_group(
+        endpoint,
+        UserAPIKeyAuth(user_id="team-b-caller", team_id="team-b"),
+        monkeypatch,
+        input_file_id="file-notTracked",
+        model_group="azgroup:prod",
+    )
+
+    assert response.status_code == 200
+    assert len(router.relayed) == 1
 
 
 @pytest.mark.asyncio
@@ -1636,3 +1888,54 @@ async def test_azure_model_group_batch_create_relays_an_input_file_the_caller_ma
 
     assert response.status_code == 200
     assert [relayed["json"]["input_file_id"] for relayed in router.relayed] == [input_file_id]
+
+
+def test_router_model_passthrough_metadata_keeps_key_and_team_spend_logs_metadata() -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        metadata={"spend_logs_metadata": {"from_key": "key", "shared_with_team": "key", "shared_with_header": "key"}},
+        team_metadata={"spend_logs_metadata": {"from_team": "team", "shared_with_team": "team"}},
+    )
+    header: Final = (b"x-litellm-spend-logs-metadata", b'{"from_header": "header", "shared_with_header": "header"}')
+    request: Final = Request({"type": "http", "method": "POST", "path": "/vllm/v1/completions", "headers": [header]})
+
+    assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == {
+        "from_team": "team",
+        "from_key": "key",
+        "shared_with_team": "key",
+        "from_header": "header",
+        "shared_with_header": "header",
+    }
+    assert get_passthrough_router_request_metadata(caller)["spend_logs_metadata"] == {
+        "from_team": "team",
+        "from_key": "key",
+        "shared_with_team": "key",
+        "shared_with_header": "key",
+    }
+
+
+@pytest.mark.parametrize(("header", "expected"), [(b"[1, 2]", [1, 2]), (b'"s"', "s"), (b"7", 7), (b"false", False)])
+def test_router_model_passthrough_metadata_keeps_non_object_spend_logs_metadata_header(
+    header: bytes, expected: object
+) -> None:
+    from litellm.proxy._types import UserAPIKeyAuth
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import get_passthrough_router_request_metadata
+
+    caller: Final = UserAPIKeyAuth(
+        api_key="qa-key",
+        metadata={"spend_logs_metadata": {"from_key": "key"}},
+        team_metadata={"spend_logs_metadata": {"from_team": "team"}},
+    )
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/vllm/v1/completions",
+            "headers": [(b"x-litellm-spend-logs-metadata", header)],
+        }
+    )
+
+    assert get_passthrough_router_request_metadata(caller, request)["spend_logs_metadata"] == expected

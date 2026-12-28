@@ -14,13 +14,16 @@ from litellm._logging import verbose_logger
 from litellm.a2a_protocol.litellm_completion_bridge.handler import (
     A2A_USER_API_KEY_HASH_PARAM,
 )
+from litellm.a2a_protocol.providers.bedrock_agentcore.caller_token import CallerTokenParams, token_headers
 from litellm.a2a_protocol.utils import (
     get_session_id_from_a2a_params,
     scope_session_to_principal,
 )
 from litellm.exceptions import BadRequestError
+from litellm.llms.bedrock.base_aws_llm import bedrock_bearer_token
 from litellm.llms.bedrock.chat.agentcore.transformation import AmazonAgentCoreConfig
 from litellm.llms.custom_httpx.sse_lines import aiter_sse_lines
+from litellm.utils import load_credentials_from_list
 
 RUNTIME_SESSION_ID_MIN_LENGTH: Final = 33
 RUNTIME_SESSION_ID_MAX_LENGTH: Final = 256
@@ -129,6 +132,25 @@ def _validate_runtime_session_id(session_id: str, model: str) -> str:
     )
 
 
+_AWS_ROLE_PARAMS: Final = frozenset({"aws_role_name", "aws_web_identity_token"})
+_AWS_IDENTITY_PARAMS: Final = _AWS_ROLE_PARAMS | {"aws_access_key_id", "aws_secret_access_key", "aws_profile_name"}
+_AWS_LOGIN_PARAMS: Final = _AWS_IDENTITY_PARAMS | {"api_key", "aws_session_token"}
+
+
+def _with_named_credential(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    """The params as completion() would send them: a named credential fills what the agent leaves blank."""
+    if not litellm_params.get("litellm_credential_name"):
+        return litellm_params
+    filled: Final = dict(litellm_params)
+    load_credentials_from_list(filled)
+    own: Final = frozenset(key for key in _AWS_LOGIN_PARAMS if litellm_params.get(key))
+    if not own:
+        return filled
+    # A login is not assembled from two places. An agent that only names a role still needs the keys to assume it.
+    withheld: Final = (frozenset({"api_key"}) if own <= _AWS_ROLE_PARAMS else _AWS_LOGIN_PARAMS) - own
+    return {key: value for key, value in filled.items() if key not in withheld}
+
+
 def _agentcore_model_name(litellm_params: Mapping[str, object]) -> str:
     model: Final = litellm_params.get("model", "")
     if isinstance(model, str):
@@ -177,18 +199,26 @@ class BedrockAgentCoreA2ATransformation:
         Returns:
             Tuple of (url, signed_headers, signed_body_bytes)
         """
+        resolved_params: Final = _with_named_credential(litellm_params)
+
         # Extract model and strip the "bedrock/" prefix
         # "bedrock/agentcore/arn:aws:..." → "agentcore/arn:aws:..."
-        model: Final = _agentcore_model_name(litellm_params)
+        model: Final = _agentcore_model_name(resolved_params)
         agentcore_model: Final = model.removeprefix("bedrock/")
 
         # Build optional_params from litellm_params (everything except model and custom_llm_provider)
-        optional_params: Final = {k: v for k, v in litellm_params.items() if k not in ("model", "custom_llm_provider")}
+        optional_params: Final = {k: v for k, v in resolved_params.items() if k not in ("model", "custom_llm_provider")}
 
         configured_api_base: Final = optional_params.get("api_base")
         configured_api_key: Final = optional_params.get("api_key")
+        has_aws_identity: Final = any(optional_params.get(key) for key in _AWS_IDENTITY_PARAMS)
+        # "" signs with SigV4. None would let the server's AWS_BEARER_TOKEN_BEDROCK replace the agent's identity.
         signing_api_key: Final = (
-            configured_api_key if configured_api_key is None or isinstance(configured_api_key, str) else ""
+            configured_api_key
+            if isinstance(configured_api_key, str)
+            else ""
+            if configured_api_key is not None or has_aws_identity
+            else None
         )
 
         agentcore_config: Final = AmazonAgentCoreConfig()
@@ -199,7 +229,7 @@ class BedrockAgentCoreA2ATransformation:
             api_key=signing_api_key,
             model=agentcore_model,
             optional_params=optional_params,
-            litellm_params=litellm_params,
+            litellm_params=resolved_params,
             stream=stream,
         )
 
@@ -215,7 +245,7 @@ class BedrockAgentCoreA2ATransformation:
         # which we skip because it also builds {"prompt": "..."})
         headers: Final[dict[str, str]] = {}
         session_id: Final = _validate_runtime_session_id(
-            _request_scoped_runtime_session_id(params, litellm_params)
+            _request_scoped_runtime_session_id(params, resolved_params)
             or agentcore_config.get_runtime_session_id(optional_params),
             model=model,
         )
@@ -230,6 +260,20 @@ class BedrockAgentCoreA2ATransformation:
         safe_extra_headers: Final = _filter_reserved_headers(agent_extra_headers)
         if safe_extra_headers:
             headers.update(safe_extra_headers)
+
+        if isinstance(litellm_params, CallerTokenParams):
+            approved_model: Final = agentcore_model == f"agentcore/{litellm_params.runtime_arn}"
+            sigv4: Final = configured_api_key in (None, "") and not bedrock_bearer_token(signing_api_key)
+            if not approved_model or optional_params.get("aws_bedrock_runtime_endpoint") or not sigv4:
+                raise BadRequestError(
+                    message="AgentCore caller-token forwarding requires the approved AWS runtime and SigV4",
+                    model=model,
+                    llm_provider="bedrock",
+                )
+            try:
+                headers.update(token_headers(litellm_params.token))
+            except ValueError as exc:
+                raise BadRequestError(message=str(exc), model=model, llm_provider="bedrock") from None
 
         # Sign the request (SigV4 or JWT depending on api_key presence)
         signed_headers, signed_body = agentcore_config.sign_request(
@@ -249,7 +293,9 @@ class BedrockAgentCoreA2ATransformation:
         return url, signed_headers, signed_body
 
     @staticmethod
-    async def parse_sse_events(response: _SSELineSource) -> AsyncIterator[dict[str, object]]:
+    async def parse_sse_events(
+        response: _SSELineSource, *, log_invalid_data: bool = True
+    ) -> AsyncIterator[dict[str, object]]:
         """
         Parse SSE events from an httpx streaming response.
 
@@ -257,6 +303,7 @@ class BedrockAgentCoreA2ATransformation:
 
         Args:
             response: httpx streaming response
+            log_invalid_data: Include malformed event text in debug output.
 
         Yields:
             Parsed JSON dicts from SSE data lines
@@ -274,5 +321,6 @@ class BedrockAgentCoreA2ATransformation:
                     event = json.loads(data_str)
                     yield event
                 except json.JSONDecodeError:
-                    verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
+                    if log_invalid_data:
+                        verbose_logger.debug("BedrockAgentCore A2A: Skipping non-JSON SSE line: %s", data_str[:100])
                     continue

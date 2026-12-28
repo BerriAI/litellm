@@ -23,6 +23,7 @@ import litellm
 from litellm.caching.caching import DualCache
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.caching.redis_cache import RedisCache
+from litellm.litellm_core_utils.litellm_logging import Logging as LitellmLogging
 from litellm.responses.utils import ResponseAPILoggingUtils
 from litellm.router import Router
 from litellm.router_strategy.lowest_latency import LowestLatencyLoggingHandler, RoutingArgs
@@ -121,6 +122,72 @@ def _chat_response(completion_tokens: int) -> litellm.ModelResponse:
             total_tokens=10 + completion_tokens,
         ),
     )
+
+
+_LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE = {
+    "metadata": {"usage_object": {"prompt_tokens_details": {"cached_tokens": 45}}}
+}
+
+
+def _chat_response_reading_30_of_50_tokens_from_cache() -> litellm.ModelResponse:
+    return litellm.ModelResponse(
+        model="gpt-4o-mini",
+        choices=[litellm.Choices(finish_reason="stop", index=0, message=litellm.Message(content="hi"))],
+        usage=litellm.Usage(
+            prompt_tokens=45,
+            completion_tokens=5,
+            total_tokens=50,
+            prompt_tokens_details={"cached_tokens": 30},
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+@pytest.mark.parametrize(
+    ("deployment_setting", "parallel_call_metadata", "minute_tokens"),
+    [
+        pytest.param({}, {}, 50, id="unset-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": True}, {}, 50, id="true-counts-cache-reads"),
+        pytest.param({"tpm_counts_cached_tokens": False}, {}, 20, id="false-leaves-cache-reads-out"),
+        pytest.param(
+            {},
+            {"tpm_counts_cached_tokens": False, "model_info": {"id": "parallel", "tpm_counts_cached_tokens": False}},
+            50,
+            id="unset-counts-cache-reads-when-shared-metadata-names-a-parallel-deployment-that-excludes-them",
+        ),
+    ],
+)
+async def test_tpm_counts_cached_tokens_decides_whether_cache_reads_count_in_latency_routing_tpm(
+    deployment_setting: dict[str, bool],
+    parallel_call_metadata: dict[str, object],
+    minute_tokens: int,
+    use_async: bool,
+):
+    cache = DualCache()
+    handler = LowestLatencyLoggingHandler(router_cache=cache)
+    call_args = {
+        "kwargs": {
+            "standard_logging_object": _LOGGED_USAGE_OF_A_FAILED_ATTEMPT_READING_45_FROM_CACHE,
+            "litellm_params": {
+                **KWARGS["litellm_params"],
+                "metadata": {**KWARGS["litellm_params"]["metadata"], **parallel_call_metadata},
+                "model_info": {**KWARGS["litellm_params"]["model_info"], **deployment_setting},
+            },
+        },
+        "response_obj": _chat_response_reading_30_of_50_tokens_from_cache(),
+        "start_time": datetime(2026, 1, 1, 12, 0, 0),
+        "end_time": datetime(2026, 1, 1, 12, 0, 2),
+    }
+
+    if use_async:
+        await handler.async_log_success_event(**call_args)
+    else:
+        handler.log_success_event(**call_args)
+
+    minutes = (cache.get_cache(key="gemini-embedding-001_map") or {})[DEPLOYMENT_ID]
+    counted = [minute for name, minute in minutes.items() if name not in ("latency_normalized", "latency")]
+    assert counted == [{"tpm": minute_tokens, "rpm": 1}], minutes
 
 
 @pytest.mark.asyncio
@@ -1750,6 +1817,58 @@ async def test_speech_clip_the_caller_hung_up_on_counts_its_request_but_not_its_
     assert sum(minute["rpm"] for minute in recorded.values() if isinstance(minute, dict)) == 2
 
 
+def test_request_supplied_cache_hit_still_records_the_provider_call() -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    model_group: Final = "forged-cache-hit"
+    start: Final = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    end: Final = start + timedelta(seconds=2)
+    logging_obj: Final = LitellmLogging(
+        model="gpt-4o-mini",
+        messages=[],
+        stream=False,
+        call_type="completion",
+        start_time=start,
+        litellm_call_id="forged-cache-hit",
+        function_id="forged-cache-hit",
+    )
+    logging_obj.update_environment_variables(
+        model="gpt-4o-mini",
+        optional_params={"cache_hit": True},
+        custom_llm_provider="openai",
+        litellm_params={"metadata": {"model_group": model_group}, "model_info": {"id": DEPLOYMENT_ID}},
+    )
+    response: Final = _chat_response(completion_tokens=5)
+    logging_obj.prepare_response_cost(response, end)
+
+    logging_obj._success_handler_helper_fn(result=response, start_time=start, end_time=end)
+    handler.log_success_event(logging_obj.model_call_details, response, start, end)
+
+    recorded: Final = cache.get_cache(key=f"{model_group}_map")[DEPLOYMENT_ID]
+    assert recorded["latency_normalized"] == [pytest.approx(2.0 / 5)]
+    assert [minute for minute in recorded.values() if isinstance(minute, dict)] == [{"tpm": 15, "rpm": 1}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+async def test_response_cache_hit_adds_no_latency_sample_and_no_deployment_usage(sync_mode: bool) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    model_group: Final = "cached-chat"
+    kwargs: Final = {"litellm_params": {"metadata": {"model_group": model_group}, "model_info": {"id": DEPLOYMENT_ID}}}
+    provider_call: Final = (kwargs, _chat_response(completion_tokens=5), 0.0, 2.0)
+    cache_hit: Final = ({**kwargs, "cache_hit": True}, _chat_response(completion_tokens=5), 0.0, 0.001)
+    for logged in (provider_call, cache_hit, cache_hit):
+        if sync_mode:
+            handler.log_success_event(*logged)
+        else:
+            await handler.async_log_success_event(*logged)
+
+    recorded: Final = cache.get_cache(key=f"{model_group}_map")[DEPLOYMENT_ID]
+    assert recorded["latency_normalized"] == [pytest.approx(2.0 / 5)]
+    assert [minute for minute in recorded.values() if isinstance(minute, dict)] == [{"tpm": 15, "rpm": 1}]
+
+
 CAPPED_GROUP: Final = "capped-latency-group"
 FAST_CAPPED_ID: Final = "fast-capped"
 SLOW_SPARE_ID: Final = "slow-spare"
@@ -2026,3 +2145,33 @@ async def test_workers_in_different_timezones_share_one_count_for_the_same_minut
     await _log_successes(serving, FAST_CAPPED_ID, 3, seconds=1.0, sync_mode=sync_mode)
 
     assert await _picked(routing, _capped_deployments(limits), sync_mode) == expected
+
+
+@pytest.mark.parametrize("limit", ["rpm", "tpm"])
+@pytest.mark.parametrize("configured_on", ["deployment", "litellm_params", "model_info"])
+@pytest.mark.parametrize("messages", [[{"role": "user", "content": "hi"}], None], ids=["with-tokens", "tokenless"])
+async def test_a_deployment_limited_to_zero_is_skipped_even_when_it_is_the_fastest(
+    limit: str, configured_on: str, messages: list[dict[str, str]] | None
+) -> None:
+    cache: Final = DualCache()
+    handler: Final = LowestLatencyLoggingHandler(router_cache=cache)
+    cache.set_cache(
+        key="group_map",
+        value={"zero-limit": {"latency_normalized": [0.01]}, "no-limit": {"latency_normalized": [5.0]}},
+    )
+    zero_limit: Final[dict[str, dict[str, object]]] = {
+        "deployment": {},
+        "litellm_params": {"model": "openai/gpt-4o"},
+        "model_info": {"id": "zero-limit"},
+    }
+    zero_limit[configured_on][limit] = 0
+    selected: Final = await handler.async_get_available_deployments(
+        model_group="group",
+        healthy_deployments=[
+            {**zero_limit["deployment"], "litellm_params": zero_limit["litellm_params"], "model_info": zero_limit["model_info"]},
+            {"litellm_params": {"model": "openai/gpt-4o"}, "model_info": {"id": "no-limit"}},
+        ],
+        messages=messages,
+    )
+    assert selected is not None
+    assert selected["model_info"]["id"] == "no-limit"

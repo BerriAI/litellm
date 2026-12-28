@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use litellm_host::call::CallOutput;
+use litellm_llms::prompt_cache::{CacheLimits, Policy};
 use litellm_llms::{
     ErrorDetail,
     base_llm::messages::context::{MessagesModelCapabilities, MessagesShapeOptions},
@@ -63,6 +64,13 @@ pub struct MessagesShaping {
     pub capabilities: MessagesModelCapabilities,
     #[serde(default)]
     pub vertex: VertexShaping,
+    /// The prompt cache breakpoints the route places on the normalized request. The Python host
+    /// places its own before the call, so it projects none.
+    #[serde(skip)]
+    pub cache_policy: Policy,
+    /// What the deployment's model allows those breakpoints, from its cost map entry.
+    #[serde(skip)]
+    pub cache_limits: CacheLimits,
     #[serde(flatten)]
     pub settings: MessagesSettings,
 }
@@ -142,11 +150,14 @@ impl MessagesSettings {
     }
 
     /// Python's Bedrock Messages relay keeps reading the provider stream after its client leaves,
-    /// for at most this long and in at most this many calls at once.
+    /// for at most this long and in at most this many calls at once. A limit of 0 disables
+    /// detached draining so the host aborts the upstream immediately on disconnect without
+    /// waiting for the next chunk.
     pub fn detached_drain(&self) -> Option<litellm_host::protocol::DetachedDrain> {
+        let limit = self.detached_drain_limit.filter(|&limit| limit > 0)?;
         Some(litellm_host::protocol::DetachedDrain {
             timeout: Duration::try_from_secs_f64(self.detached_drain_timeout?).ok()?,
-            limit: self.detached_drain_limit?,
+            limit,
         })
     }
 
@@ -205,8 +216,10 @@ mod tests {
         json!({
             "capabilities": {
                 "supports_reasoning": true,
+                "known_non_reasoning": true,
                 "supports_adaptive_thinking": true,
                 "thinking_always_on": false,
+                "thinking_on_by_default": true,
                 "supports_legacy_thinking": false,
                 "supports_output_config": true,
                 "supports_sampling_params": false,
@@ -221,6 +234,8 @@ mod tests {
         }),
         MessagesShaping {
             vertex: VertexShaping::default(),
+            cache_policy: Default::default(),
+            cache_limits: Default::default(),
             settings: MessagesSettings {
                 drop_params: true,
                 reasoning_auto_summary: true,
@@ -231,10 +246,11 @@ mod tests {
             },
             capabilities: MessagesModelCapabilities {
                 supports_reasoning: true,
+                known_non_reasoning: true,
                 supports_adaptive_thinking: true,
                 thinking_always_on: false,
                 supports_between_tools_thinking: false,
-                thinking_on_by_default: false,
+                thinking_on_by_default: true,
                 supports_legacy_thinking: false,
                 supports_output_config: true,
                 supports_sampling_params: false,
@@ -280,5 +296,30 @@ mod tests {
             serialized["capabilities"],
             serde_json::to_value(expected.capabilities).unwrap()
         );
+    }
+
+    #[rstest]
+    #[case::disabled_when_limit_zero(Some(600.0), Some(0), None)]
+    #[case::disabled_when_limit_unset(Some(600.0), None, None)]
+    #[case::disabled_when_timeout_unset(None, Some(100), None)]
+    #[case::enabled_with_positive_limit(
+        Some(600.0),
+        Some(100),
+        Some(litellm_host::protocol::DetachedDrain {
+            timeout: Duration::from_secs(600),
+            limit: 100,
+        })
+    )]
+    fn detached_drain_disables_when_limit_is_zero(
+        #[case] timeout: Option<f64>,
+        #[case] limit: Option<usize>,
+        #[case] expected: Option<litellm_host::protocol::DetachedDrain>,
+    ) {
+        let settings = MessagesSettings {
+            detached_drain_timeout: timeout,
+            detached_drain_limit: limit,
+            ..MessagesSettings::default()
+        };
+        assert_eq!(settings.detached_drain(), expected);
     }
 }

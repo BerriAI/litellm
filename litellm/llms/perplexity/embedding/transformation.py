@@ -9,6 +9,8 @@ Supports models:
 
 Perplexity returns embeddings as base64-encoded signed int8 values by default.
 This module decodes them into float arrays for OpenAI-compatible responses.
+With encoding_format="base64_binary" each embedding is one packed bit per dimension,
+which is returned as the base64 string Perplexity sent.
 """
 
 import base64
@@ -104,7 +106,7 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         for k, v in non_default_params.items():
             if k == "dimensions":
                 optional_params["dimensions"] = v
-            elif k == "encoding_format":
+            elif k == "encoding_format" and v != "float":
                 optional_params["encoding_format"] = v
         return optional_params
 
@@ -180,10 +182,12 @@ class PerplexityEmbeddingConfig(BaseEmbeddingConfig):
         model_response.object = response_data.get("object", "list")
 
         raw_data: Final = response_data.get("data", [])
+        returns_packed_binary: Final = request_data.get("encoding_format") == "base64_binary"
         decoded_data: Final[list[dict[str, object]]] = []
         for item in raw_data:
             decoded_item = dict(_JSON_OBJECT.validate_python(item))
-            decoded_item["embedding"] = self._decode_base64_embedding(decoded_item.get("embedding"))
+            if not returns_packed_binary:
+                decoded_item["embedding"] = self._decode_base64_embedding(decoded_item.get("embedding"))
             decoded_data.append(decoded_item)
         model_response.data = decoded_data
 

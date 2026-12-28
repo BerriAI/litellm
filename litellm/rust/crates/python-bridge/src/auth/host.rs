@@ -3,8 +3,8 @@ use std::{fmt, sync::Arc, time::Duration};
 use litellm_config::LitellmRole;
 use litellm_coroutine::{Co, Reply};
 use litellm_gateway_auth_core::{
-    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, KeyHash, OperatorHooks, Refreshed, Rows,
-    Token,
+    AgentIdentityFailure, AuthHost, BudgetExceeded, Error, JsonFetch, KeyHash, OperatorHooks,
+    Refreshed, Rows, Token,
     authn::{
         jwt::{KeyMappingRow, KeyMappingWrite, MappedClaim, MappedKey},
         key::Keyed,
@@ -229,7 +229,7 @@ pub(crate) enum AuthHostCall {
 
     FetchJson {
         url: String,
-        reply: Reply<Option<Value>>,
+        reply: Reply<JsonFetch>,
     },
     FetchUserinfo {
         endpoint: String,
@@ -568,7 +568,7 @@ impl AuthHost for PythonAuthHost {
             .await
     }
 
-    async fn fetch_json(&self, url: &str) -> Result<Option<Value>, Error> {
+    async fn fetch_json(&self, url: &str) -> Result<JsonFetch, Error> {
         let url = url.to_owned();
         self.call_host(|reply| AuthHostCall::FetchJson { url, reply })
             .await

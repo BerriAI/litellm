@@ -13,6 +13,8 @@ constructs a ``UserAPIKeyAuth`` from them. The fix has two parts:
    ``"proxy_admin"`` into ``LitellmUserRoles.PROXY_ADMIN``.
 """
 
+from collections.abc import Callable
+from typing import Final
 
 import pytest
 from fastapi import Request
@@ -24,6 +26,7 @@ from litellm.proxy.auth.oauth2_proxy_hook import (
     ALLOWED_OAUTH2_PROXY_FIELDS,
     handle_oauth2_proxy_request,
 )
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 
 
 def _request_with_headers(headers: dict, *, client_host: str = "127.0.0.1") -> Request:
@@ -73,6 +76,36 @@ async def test_returns_auth_for_simple_user_id_mapping(configure_proxy):
 
     assert auth.user_id == "alice"
     assert auth.user_role is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("identity_headers", "attribution_headers", "logged_key"),
+    [
+        ({"x-user-id": "alice"}, {}, "jwt-session-alice"),
+        ({"x-user-id": "alice"}, {"x-attribution": "bob"}, "jwt-session-bob"),
+        ({"x-team-id": "team-corp"}, {}, None),
+        ({"x-team-id": "team-corp"}, {"x-attribution": "bob"}, "jwt-session-bob"),
+        ({}, {"x-attribution": "bob"}, None),
+        ({"x-models": "gpt-5"}, {"x-attribution": "bob"}, None),
+    ],
+)
+async def test_a_header_login_is_logged_under_the_session_key_of_its_rows_user(
+    configure_proxy: Callable[..., None],
+    identity_headers: dict[str, str],
+    attribution_headers: dict[str, str],
+    logged_key: str | None,
+) -> None:
+    configure_proxy(mappings={"user_id": "x-user-id", "team_id": "x-team-id", "models": "x-models"})
+    signed_in: Final = await handle_oauth2_proxy_request(_request_with_headers(identity_headers))
+
+    caller: Final = LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
+        {"user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]},
+        signed_in,
+        attribution_headers,
+    )
+
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(caller) == logged_key
 
 
 @pytest.mark.asyncio

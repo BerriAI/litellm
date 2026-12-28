@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use litellm_callbacks::{CallFacts, Callback, ErasedCallback, FieldValues, HookInput};
 use litellm_callbacks_model_capacity::{
     CapacityError, Facts, Frame, HostTransport, JsonHost, KeyFacts, KeyInputs, ModelCapacity,
-    SharedStash, StoreLimiter, UsageTokens,
+    SharedStash, SocketTurn, StoreLimiter, UsageTokens,
 };
 use litellm_callbacks_parallel_request_limiter::{Engine, Settings};
 use litellm_callbacks_python::RustCallback;
@@ -218,22 +218,67 @@ impl PyModelCapacity {
         let redis = request.map(|request| request.0.clone());
         let in_memory = !self.rate_limits.has_redis();
         limiter_admission(py, in_memory, async move {
-            let response = match inner
+            let frame = inner
                 .enforce_frame(connection.as_ref(), &key, &model, redis.as_ref(), &facts)
-                .await
-            {
-                Ok(Frame::Allow) => json!({"allowed": true}),
-                Ok(Frame::Refuse(refusal)) => json!({"refused": {
-                    "detail": refusal.detail,
-                    "headers": refusal.headers,
-                    "rate_limit_type": refusal.rate_limit_type,
-                    "model": refusal.model,
-                }}),
-                Ok(Frame::Unverifiable(error)) => {
-                    let mut response = failure(&error);
-                    response["unverifiable"] = json!(true);
-                    response
-                }
+                .await;
+            Ok(Pythonized(frame_response(frame)))
+        })
+    }
+
+    #[pyo3(signature = (connection, key, model, turn, history_tokens, call_type, facts, request = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_turn<'py>(
+        &self,
+        py: Python<'py>,
+        connection: PyRef<'py, ModelCapacityState>,
+        key: &Bound<'py, PyAny>,
+        model: String,
+        turn: String,
+        history_tokens: i64,
+        call_type: Option<String>,
+        facts: &Bound<'py, PyAny>,
+        request: Option<PyRef<'py, PyRequestRedis>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let key = key_facts(key)?;
+        let facts = self::facts(facts)?;
+        let inner = Arc::clone(&self.inner);
+        let connection = Arc::clone(&connection.0);
+        let redis = request.map(|request| request.0.clone());
+        let in_memory = !self.rate_limits.has_redis();
+        limiter_admission(py, in_memory, async move {
+            let frame = inner
+                .reserve_turn(
+                    &connection,
+                    &key,
+                    &model,
+                    SocketTurn {
+                        id: &turn,
+                        history_tokens,
+                    },
+                    call_type.as_deref(),
+                    redis.as_ref(),
+                    &facts,
+                )
+                .await;
+            Ok(Pythonized(frame_response(frame)))
+        })
+    }
+
+    #[pyo3(signature = (connection, turn, request = None))]
+    fn refund_turn<'py>(
+        &self,
+        py: Python<'py>,
+        connection: PyRef<'py, ModelCapacityState>,
+        turn: String,
+        request: Option<PyRef<'py, PyRequestRedis>>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let inner = Arc::clone(&self.inner);
+        let connection = Arc::clone(&connection.0);
+        let redis = request.map(|request| request.0.clone());
+        let in_memory = !self.rate_limits.has_redis();
+        limiter_admission(py, in_memory, async move {
+            let response = match inner.refund_turn(&connection, &turn, redis.as_ref()).await {
+                Ok(()) => json!({}),
                 Err(error) => failure(&error),
             };
             Ok(Pythonized(response))
@@ -282,6 +327,25 @@ impl PyModelCapacity {
             };
             Ok(Pythonized(response))
         })
+    }
+}
+
+fn frame_response(frame: Result<Frame, CapacityError>) -> Value {
+    match frame {
+        Ok(Frame::Allow) => json!({"allowed": true}),
+        Ok(Frame::Reserved) => json!({"allowed": true, "reserved": true}),
+        Ok(Frame::Refuse(refusal)) => json!({"refused": {
+            "detail": refusal.detail,
+            "headers": refusal.headers,
+            "rate_limit_type": refusal.rate_limit_type,
+            "model": refusal.model,
+        }}),
+        Ok(Frame::Unverifiable(error)) => {
+            let mut response = failure(&error);
+            response["unverifiable"] = json!(true);
+            response
+        }
+        Err(error) => failure(&error),
     }
 }
 
