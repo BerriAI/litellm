@@ -236,3 +236,48 @@ class TestCallAgenticCompletionHooksWrapping:
         result = await _run_hooks(self.handler, logging_obj)
 
         assert isinstance(result, dict)
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_clears_stale_converted_stream_flag_on_reused_logging_obj():
+    from litellm.llms.anthropic.messages.native.handler import anthropic_messages
+
+    logging_obj = MagicMock()
+    logging_obj.model_call_details = {"websearch_interception_converted_stream": True}
+
+    result = anthropic_messages(
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        stream=True,
+        api_key="synthetic-key",
+        litellm_logging_obj=logging_obj,
+        mock_response="ok",
+    )
+    if hasattr(result, "__await__"):
+        await result
+
+    assert logging_obj.model_call_details["websearch_interception_converted_stream"] is False
+
+
+@pytest.mark.asyncio
+async def test_anthropic_messages_sets_converted_stream_flag_when_request_converted():
+    from litellm.llms.anthropic.messages.native.handler import anthropic_messages
+
+    logging_obj = MagicMock()
+    logging_obj.model_call_details = {}
+
+    result = anthropic_messages(
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        model="bedrock/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        stream=False,
+        api_key="synthetic-key",
+        litellm_logging_obj=logging_obj,
+        mock_response="ok",
+        _websearch_interception_converted_stream=True,
+    )
+    if hasattr(result, "__await__"):
+        await result
+
+    assert logging_obj.model_call_details["websearch_interception_converted_stream"] is True
