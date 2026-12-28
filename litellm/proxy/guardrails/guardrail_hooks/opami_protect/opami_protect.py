@@ -128,7 +128,7 @@ _SENT_ON_PARAMS: Final = frozenset(
         "user_continue_message",
     )
 )
-# A caller may only name models here. An entry with its own request fields is refused, not walked.
+# A caller may only name configured models here. Anything else is refused, not walked.
 _FALLBACK_KEYS: Final = ("fallbacks", "context_window_fallbacks", "content_policy_fallbacks")
 _SEALED: Final = 0  # identifiers and metadata: never restored
 _PRIVILEGED: Final = 1  # what only the application wrote
@@ -583,24 +583,38 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
         yield value, functools.partial(write_field, holder, name)
 
 
-def _are_names(value: object) -> bool:
+def _configured_models(team_id: str | None) -> frozenset[str]:
+    """The model groups and aliases this proxy's router serves, none where it has no router."""
+    from litellm.proxy.proxy_server import llm_router
+
+    if llm_router is None:
+        return frozenset()
+    registry: Final = llm_router.registry()
+    return frozenset((*registry.names(team_id=team_id), *registry.aliases()))
+
+
+def _are_models(value: object, models: frozenset[str]) -> bool:
     entries: Final = as_array(value)
-    return entries is not None and all(isinstance(entry, str) for entry in entries)
+    return entries is not None and all(isinstance(entry, str) and entry in models for entry in entries)
 
 
-def _maps_model_groups(value: object) -> bool:
+def _maps_model_groups(value: object, models: frozenset[str]) -> bool:
     groups: Final = as_object(value)
-    return groups is not None and "model" not in groups and all(map(_are_names, groups.values()))
+    return groups is not None and all(
+        group in models and _are_models(targets, models) for group, targets in groups.items()
+    )
 
 
-def _names_models_only(value: object) -> bool:
-    """Whether a fallback setting holds model names only: strings, or model groups mapped to lists of them."""
-    if value is None or isinstance(value, str):
+def _names_models_only(value: object, models: frozenset[str]) -> bool:
+    """Whether a fallback setting names configured models only: names, or model groups mapped to lists of them."""
+    if value is None:
         return True
+    if isinstance(value, str):
+        return value in models
     entries: Final = as_array(value)
     if entries is None:
-        return _maps_model_groups(value)
-    return all(isinstance(entry, str) or _maps_model_groups(entry) for entry in entries)
+        return _maps_model_groups(value, models)
+    return all(entry in models if isinstance(entry, str) else _maps_model_groups(entry, models) for entry in entries)
 
 
 def _declared_binary(fields: Mapping[str, object], name: str, value: str) -> tuple[str, str]:
@@ -651,7 +665,6 @@ def _secret_params() -> frozenset[str]:
         _TEAM_CALLBACK_LIST_FIELDS,  # pyright: ignore[reportPrivateUsage]  # success_callback and its kin
     )
     from litellm.types.router import CredentialLiteLLMParams
-    from litellm.types.utils import secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
 
     return frozenset(
         itertools.chain(
@@ -661,9 +674,19 @@ def _secret_params() -> frozenset[str]:
             _supported_callback_params,
             _BANNED_REQUEST_BODY_PARAMS,
             _TEAM_CALLBACK_LIST_FIELDS,
+        )
+    )
+
+
+@functools.cache
+def _control_params() -> frozenset[str]:
+    """Headers, server credentials and the proxy's own copies of a request. Refused inside `extra_body`."""
+    from litellm.types.utils import secret_bearing_wif_litellm_params, server_owned_wif_litellm_params
+
+    return frozenset(
+        itertools.chain(
             server_owned_wif_litellm_params,
             secret_bearing_wif_litellm_params,
-            # headers and the proxy's own copies of the request, which carry keys
             ("default_headers", "extra_headers", "extra_query", "headers", "provider_specific_header"),
             ("proxy_server_request", "secret_fields"),
         )
@@ -682,7 +705,7 @@ def _owned_params() -> frozenset[str]:
     registries: Final = itertools.chain(
         all_litellm_params, GenericLiteLLMParams.model_fields, _UNTRUSTED_ROOT_CONTROL_FIELDS
     )
-    return frozenset(registries) - _SENT_ON_PARAMS | _secret_params()
+    return frozenset(registries) - _SENT_ON_PARAMS | _secret_params() | _control_params()
 
 
 def _callback_params() -> frozenset[str]:
@@ -1113,17 +1136,26 @@ class OpamiProtectGuardrail(CustomGuardrail):
             for node in sorted(found, key=lambda node: order.index(min(node.sink, _VISIBLE)))
         )
 
+    def _check_request_form(self, data: MutableRequest, team_id: str | None) -> None:
+        """Refuses the rare forms that would need a walk of their own, before anything reaches the API."""
+        extra: Final = as_object(data.get("extra_body"))
+        refused: Final = sorted((_control_params() | {"extra_body"}).intersection(extra or ()))
+        if refused:
+            raise self._refusal(f"it does not take `extra_body.{refused[0]}`")
+        models: Final = _configured_models(team_id)
+        payloads: Final = (data, extra) if extra else (data,)
+        for payload, name in itertools.product(payloads, _FALLBACK_KEYS):
+            if not _names_models_only(payload.get(name), models):
+                raise self._refusal("it takes fallbacks only as models this proxy has configured")
+
     async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
-        payloads: Final = tuple(payload for payload in (data, as_object(data.get("extra_body"))) if payload)
         try:
             if call_type not in _CHECKED_CALL_TYPES:
                 raise self._refusal(
                     "it does not check this route, only chat completions, messages, responses and completions"
                 )
-            settings: Final = itertools.product(payloads, _FALLBACK_KEYS)
-            if not all(_names_models_only(payload.get(name)) for payload, name in settings):
-                raise self._refusal("it takes fallbacks only as model names")
+            self._check_request_form(data, user_api_key_dict.team_id)
             return await self._hide_texts(data, key_hash)
         except BaseException:
             _withhold(data, key_hash)

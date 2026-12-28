@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 import litellm
+import litellm.proxy.proxy_server
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -166,6 +167,13 @@ class Proxy:
                 response=upstream(), user_api_key_dict=self.auth, request_data=data
             )
         ]
+
+
+def _configure_models(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A proxy that serves the model groups `m`, `m2` and `m3` and the alias `short`."""
+    models = [{"model_name": name, "litellm_params": {"model": f"openai/{name}"}} for name in ("m", "m2", "m3")]
+    router = litellm.Router(model_list=models, model_group_alias={"short": "m2"})
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
 
 
 def _chat(*contents: str) -> dict:
@@ -1707,7 +1715,7 @@ def _shapes() -> list[tuple[str, str, dict]]:
             "mock_response": "r",
             "fallbacks": ["m2"],
         },
-        "fallbacks": ["m2", {"group": ["m3"]}],
+        "fallbacks": ["m2", {"m": ["m3"]}],
     }
     responses = {
         "model": "m",
@@ -1752,7 +1760,7 @@ def _shapes() -> list[tuple[str, str, dict]]:
 # The protocol positions: the model needs these as sent, so a name standing there is not hidden.
 _PROTOCOL_POSITIONS = re.compile(
     r"^(model|previous_response_id)$"
-    r"|(^|\.)fallbacks\.\d+(\.group\.\d+)?$"  # the models to fall back to
+    r"|(^|\.)fallbacks\.\d+(\.m\.\d+)?$"  # the models to fall back to
     r"|^(messages|input)\.\d+\.(role|type|id|call_id|tool_call_id|status)$"
     r"|^messages\.3\.name$"  # the function name of a tool message
     r"|(content|output|outputs|summary|system)\.\d+\.(type|id|tool_use_id)$"
@@ -1783,6 +1791,7 @@ def _marked(body: dict, path: tuple) -> dict:
 
 @pytest.mark.asyncio
 async def test_a_name_in_any_string_position_reaches_neither_the_model_nor_a_failure_record(monkeypatch):
+    _configure_models(monkeypatch)
     leaked, kept_on_refusal = [], []
     for route, call_type, body in _shapes():
         for path in _strings_of(body):
@@ -1832,21 +1841,7 @@ def _with_credentials() -> list[tuple[str, str, dict]]:
     server = {"type": "url", "name": "n", "url": _SECRET, "authorization_token": _SECRET}
     hello = [{"role": "user", "content": "hello"}]
     extra = {
-        **params,
-        **dict.fromkeys(
-            (
-                "anthropic_identity_token",
-                "default_headers",
-                "github_copilot_app_private_key",
-                "headers",
-                "oauth_client_secret",
-                "openai_identity_token_file",
-                "provider_specific_header",
-                "proxy_server_request",
-                "secret_fields",
-            ),
-            {"value": _SECRET},
-        ),
+        **{name: value for name, value in params.items() if name not in ("extra_headers", "extra_query")},
         "metadata": {"langfuse_secret_key": _SECRET},
         "litellm_metadata": {"langsmith_api_key": _SECRET},
         "tools": [mcp],
@@ -2012,26 +2007,54 @@ async def test_every_prompt_option_of_litellm_is_hidden_or_named_as_not_sent(mon
         [{"model": "m2", "messages": [{"role": "user", "content": "Ana Silva"}]}],
         ["m2", {"model": "m3"}],
         [{"metadata": {"note": "Ana Silva"}}],
-        [{"group": [{"model": "m2", "api_key": "k"}]}],
-        {"group": "m2"},
+        [{"m": [{"model": "m2", "api_key": "k"}]}],
+        {"m": "m2"},
         [["m2"]],
+        ["Ana Silva"],
+        "Ana Silva",
+        [{"m": ["Ana Silva"]}],
+        [{"Ana Silva": ["m2"]}],
+        [{"metadata": ["m2"]}],
     ],
-    ids=["own_messages", "own_model", "own_metadata", "rich_group", "group_not_a_list", "nested_list"],
+    ids=[
+        "own_messages",
+        "own_model",
+        "own_metadata",
+        "rich_group",
+        "group_not_a_list",
+        "nested_list",
+        "unknown_model",
+        "unknown_string",
+        "unknown_target",
+        "unknown_group",
+        "request_parameter_as_group",
+    ],
 )
-async def test_a_fallback_with_its_own_fields_is_refused(monkeypatch, key, value):
+async def test_a_fallback_that_is_not_a_configured_model_is_refused(monkeypatch, key, value):
+    _configure_models(monkeypatch)
     for body in ({key: value}, {"extra_body": {key: value}}):
         api = FakeOpami()
         proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
 
-        with pytest.raises(GuardrailRaisedException, match="fallbacks only as model names"):
+        with pytest.raises(GuardrailRaisedException, match="fallbacks only as models this proxy has configured"):
             await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)})
 
         assert api.requests == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "m2", ["m2", "m3"], [{"group": ["m2"]}], {"group": ["m2", "m3"]}])
-async def test_fallbacks_that_only_name_models_pass_unchanged(monkeypatch, value):
+async def test_a_fallback_is_refused_where_the_proxy_has_no_model_list(monkeypatch):
+    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", None)
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    with pytest.raises(GuardrailRaisedException, match="configured"):
+        await proxy.hide({**_chat("hello"), "fallbacks": ["m2"]})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [None, "m2", ["m2", "short"], [{"m": ["m2"]}], {"m": ["m2", "m3"]}])
+async def test_fallbacks_to_configured_models_pass_unchanged(monkeypatch, value):
+    _configure_models(monkeypatch)
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
 
@@ -2039,3 +2062,33 @@ async def test_fallbacks_that_only_name_models_pass_unchanged(monkeypatch, value
 
     assert sent["extra_body"]["context_window_fallbacks"] == value
     assert api.texts == ["hello"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name",
+    [
+        "anthropic_identity_token",
+        "default_headers",
+        "extra_body",
+        "extra_headers",
+        "extra_query",
+        "github_copilot_app_private_key",
+        "headers",
+        "oauth_client_secret",
+        "openai_identity_token_file",
+        "provider_specific_header",
+        "proxy_server_request",
+        "secret_fields",
+    ],
+)
+async def test_a_header_secret_or_nested_extra_body_in_extra_body_is_refused(monkeypatch, name):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    data = {**_chat("hello"), "extra_body": {name: {"any": "Ana Silva"}}}
+
+    with pytest.raises(GuardrailRaisedException, match=f"`extra_body.{name}`"):
+        await proxy.hide(data)
+
+    assert api.requests == []
+    assert "Ana Silva" not in repr(data)
