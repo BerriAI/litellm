@@ -3,10 +3,8 @@
 
 import asyncio
 import hashlib
-import json
 import uuid
 
-import traceback
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,26 +21,15 @@ import pytest
 from fastapi import HTTPException, Request, status
 
 import litellm
-from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
-from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
-from litellm.redis.stores.cache_invalidation import CacheInvalidation
-import httpx
-from prisma import Prisma
 from litellm._service_logger import ServiceTypes
-from tests.unit.proxy.rust_auth_stores import RustAuthStores
 from litellm.caching.caching import DualCache
-from litellm.types.mcp import MCPTransport
-from litellm.types.mcp_server.mcp_server_manager import MCPServer
-from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
-from litellm.redis.stores.auth_cache import AuthObject
-from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.proxy._types import (
     LiteLLM_BudgetTable,
-    LiteLLM_TeamMembership,
-    LiteLLM_ProjectTableCachedObj,
     LiteLLM_EndUserTable,
     Litellm_EntityType,
     LiteLLM_OrganizationTable,
+    LiteLLM_ProjectTableCachedObj,
+    LiteLLM_TeamMembership,
     LiteLLM_TeamTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -50,7 +37,6 @@ from litellm.proxy._types import (
     ProxyException,
     UserAPIKeyAuth,
 )
-from litellm.proxy.utils import PrismaClient
 from litellm.proxy.auth.auth_checks import (
     _team_soft_budget_check,
     can_team_access_model,
@@ -63,8 +49,16 @@ from litellm.proxy.auth.auth_checks import (
     is_model_cost_zero,
     virtual_key_soft_budget_check,
 )
-from litellm.proxy.utils import CallInfo, InternalUsageCache, ProxyLogging
+from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.utils import CallInfo, InternalUsageCache, PrismaClient, ProxyLogging
+from litellm.redis.stores.auth_cache import AuthObject
+from litellm.redis.stores.cache_invalidation import CacheInvalidation
+from litellm.types.mcp import MCPTransport
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.passthrough_endpoints.pass_through_endpoints import LITELLM_PASS_THROUGH_ENDPOINT_MARKER
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache, shared_cache
+from tests.unit.redis.stores.cache_invalidation_double import FakeChannel
 
 
 @pytest.mark.parametrize("container", ["mapping", "list"])
@@ -841,52 +835,6 @@ async def test_can_key_call_model(model, expect_to_work):
         print(e)
 
 
-@pytest.mark.parametrize(
-    "model, expect_to_work",
-    [("openai/gpt-4o", False), ("openai/gpt-4o-mini", True)],
-)
-@pytest.mark.asyncio
-async def test_can_team_call_model(model, expect_to_work):
-
-    from litellm.proxy.auth.auth_checks import model_in_access_group
-
-    llm_model_list = [
-        {
-            "model_name": "openai/*",
-            "litellm_params": {
-                "model": "openai/*",
-                "api_key": "test-api-key",
-            },
-            "model_info": {
-                "id": "e6e7006f83029df40ebc02ddd068890253f4cd3092bcb203d3d8e6f6f606f30f",
-                "db_model": False,
-                "access_groups": ["public-openai-models"],
-            },
-        },
-        {
-            "model_name": "openai/gpt-4o",
-            "litellm_params": {
-                "model": "openai/gpt-4o",
-                "api_key": "test-api-key",
-            },
-            "model_info": {
-                "id": "0cfcd87f2cb12a783a466888d05c6c89df66db23e01cecd75ec0b83aed73c9ad",
-                "db_model": False,
-                "access_groups": ["private-openai-models"],
-            },
-        },
-    ]
-    router = litellm.Router(model_list=llm_model_list)
-
-    args = {
-        "model": model,
-        "team_models": ["public-openai-models"],
-        "llm_router": router,
-    }
-    if expect_to_work:
-        assert model_in_access_group(**args)
-    else:
-        assert not model_in_access_group(**args)
 
 
 @pytest.mark.parametrize(

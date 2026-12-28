@@ -638,6 +638,73 @@ describe("MCPServers with roles", () => {
     },
   );
 
+  it.each([
+    { permissions: ["mcp.server.delete"], transport: "http", offered: true },
+    { permissions: ["mcp.server.delete"], transport: "stdio", offered: false },
+    { permissions: ["mcp.server.read"], transport: "http", offered: false },
+  ])(
+    "offers Delete on a $transport server to someone holding $permissions: $offered",
+    async ({ permissions, transport, offered }) => {
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([{ ...urlServers[0], transport }]);
+      stubPermissions(() => jsonResponse({ permissions }));
+
+      renderPage("", { userRole: "Internal User" });
+      await screen.findByText("Alpha");
+      await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+
+      expect((await cardMenuItems()).includes("Delete")).toBe(offered);
+    },
+  );
+
+  it.each([
+    { userRole: "Internal User", told: true },
+    { userRole: "Admin", told: false },
+  ])("tells $userRole why a delete was refused: $told", async ({ userRole, told }) => {
+    const refusal = new Error("Only a proxy admin can do this.");
+    vi.mocked(networking.deleteMCPServer).mockRejectedValue(refusal);
+    const shown = vi.spyOn(toast, "fromError");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    stubPermissions(() => jsonResponse({ permissions: ["mcp.server.delete"] }));
+
+    renderPage("", { userRole });
+    await screen.findByText("Alpha");
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+    await userEvent.click(screen.getAllByRole("button", { name: /actions/i })[0]);
+    await userEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: /delete/i }));
+
+    await waitFor(() => expect(networking.deleteMCPServer).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(shown.mock.calls.map(([error]) => error)).toEqual(told ? [refusal] : []);
+    expect(screen.getByText("Alpha")).toBeInTheDocument();
+  });
+
+  it.each([
+    { permissions: ["mcp.server.read"], own: false, offered: [] },
+    { permissions: ["mcp.server.read", "mcp.server.delete"], own: false, offered: ["Delete"] },
+    { permissions: ["mcp.server.read"], own: true, offered: ["Test Connection"] },
+    { permissions: ["mcp.server.read", "mcp.server.health.run"], own: false, offered: ["Test Connection"] },
+    { permissions: [], own: false, offered: ["Test Connection"] },
+  ])(
+    "offers someone holding $permissions, with own access to the server: $own, the actions $offered",
+    async ({ permissions, own, offered }) => {
+      vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue(
+        own ? [{ server_id: "alpha", status: "healthy" }] : [],
+      );
+      vi.mocked(networking.fetchMCPServers).mockResolvedValue([urlServers[0]]);
+      stubPermissions(() => jsonResponse({ permissions }));
+
+      renderPage("", { userRole: "Internal User" });
+      await screen.findByText("Alpha");
+      await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+
+      await waitFor(() =>
+        expect(screen.queryAllByRole("button", { name: /actions/i })).toHaveLength(offered.length === 0 ? 0 : 1),
+      );
+      expect(await cardMenuItems()).toEqual(offered);
+    },
+  );
+
   it("shows the settings of a server to someone who may see its configuration", async () => {
     stubPermissions(() => jsonResponse({ permissions: ["mcp.server.read", "mcp.server.config.read"] }));
 
@@ -730,7 +797,7 @@ describe("MCPServers activity tab", () => {
 
     renderPage("?tab=activity", { userRole: "Internal User" });
 
-    expect(await screen.findByRole("heading", { name: "Tool calls" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /^Tool calls.*Beta$/ })).toBeInTheDocument();
   });
 
   it.each(["org_admin", "Internal User"])("offers no tool calls to %s without the permission", async (userRole) => {
@@ -742,5 +809,62 @@ describe("MCPServers activity tab", () => {
     await waitFor(() => expect(permissionRequests()).toHaveLength(1));
     expect(screen.queryByRole("tab", { name: "Activity" })).not.toBeInTheDocument();
     expect(logRequests()).toEqual([]);
+  });
+});
+
+describe("MCPServers settings with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  it.each([
+    { permissions: ["mcp.server.read", "mcp.server.config.read"], offered: false },
+    { permissions: ["mcp.server.read", "mcp.server.limits.update"], offered: true },
+  ])("lets someone holding $permissions edit the settings: $offered", async ({ permissions, offered }) => {
+    stubPermissions(() => jsonResponse({ permissions }));
+
+    renderPage("?server=alpha&server_tab=settings", { userRole: "Internal User" });
+    const edit = await screen.findByRole("button", { name: "Edit Settings" });
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+
+    await waitFor(() => (offered ? expect(edit).toBeEnabled() : expect(edit).toBeDisabled()));
+  });
+});
+
+describe("MCPServers adding a server with roles", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    window.sessionStorage.clear();
+    vi.mocked(networking.fetchMCPServers).mockResolvedValue(urlServers);
+    vi.mocked(networking.fetchMCPServerHealth).mockResolvedValue([]);
+    vi.mocked(networking.getUiSettings).mockResolvedValue({ enable_roles: true });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.mocked(networking.getUiSettings).mockResolvedValue({});
+  });
+
+  it.each([
+    { userRole: "Internal User", permissions: ["mcp.server.create"], buttons: ADMIN_BUTTONS },
+    { userRole: "org_admin", permissions: [], buttons: ["+ Submit MCP Server"] },
+    { userRole: "Admin", permissions: [], buttons: ADMIN_BUTTONS },
+  ])("offers $userRole holding $permissions $buttons", async ({ userRole, permissions, buttons }) => {
+    stubPermissions(() => jsonResponse({ permissions }));
+
+    renderPage("", { userRole });
+    await screen.findByText("Alpha");
+
+    await waitFor(() => expect(permissionRequests()).toHaveLength(1));
+    await waitFor(() => expect(headerButtons()).toEqual(buttons));
   });
 });

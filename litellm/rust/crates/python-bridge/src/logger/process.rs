@@ -378,7 +378,7 @@ mod tests {
 
     fn event(level: litellm_tracing::Level, target: &'static str) -> bool {
         let floors = super::Floors::new();
-        floors.refresh([20, 40, 10]);
+        floors.refresh([20, 40, 10, 40]);
         let callsite = tracing::callsite::Identifier(&CALLSITE);
         let fields = tracing::field::FieldSet::new(&[], callsite);
         let metadata = litellm_tracing::Metadata::new(
@@ -545,8 +545,10 @@ import logging
 import sys
 import time
 sys.path.insert(0, repo_root)
-sys.modules['litellm.rust_bridge._rust'] = rust
+sys.modules['litellm_runtime._rust'] = rust
 import litellm
+from litellm.rust_bridge import _rust
+assert _rust is rust
 from litellm._logging import verbose_logger, verbose_proxy_logger, session_id_var, trace_id_var
 
 class Capture(logging.Handler):

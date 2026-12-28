@@ -1,20 +1,36 @@
-"""The private switch that keeps roles hidden while they ship in parts."""
+"""The general setting that turns roles on. Roles are in beta and off until an admin sets it."""
 
-import os
+from collections.abc import Callable
+from typing import Final
 
 from typing_extensions import override
 
+from litellm.proxy.common_utils.general_settings_flag import general_setting_is_on
 from litellm.proxy.common_utils.switched_route import SwitchedRoute
-from litellm.secret_managers.main import str_to_bool
+
+_BETA_NOTE: Final = "Beta: answers 404 unless `general_settings.enable_roles` is true."
 
 
 def roles_enabled() -> bool:
-    """Roles ship in parts, so everything roles-related stays hidden unless this is on."""
-    return str_to_bool(os.getenv("LITELLM_ENABLE_ROLES")) is True
+    return general_setting_is_on("enable_roles")
 
 
 class RolesGatedRoute(SwitchedRoute):
-    """A route that does not exist while roles are off, and that no API docs or generated types list until release."""
+    """A route that does not exist while roles are off."""
+
+    listed = True
+    ui_setting = "enable_roles"
+
+    def __init__(
+        self,
+        path: str,
+        endpoint: Callable[..., object],
+        **options: object,  # kwargs-ok: passes FastAPI's own route options through
+    ) -> None:
+        super().__init__(path, endpoint, **options)
+        # Including a router builds its routes again from their descriptions, so the note is added once.
+        if not self.description.endswith(_BETA_NOTE):
+            self.description = f"{self.description}\n\n{_BETA_NOTE}".lstrip()
 
     @property
     @override

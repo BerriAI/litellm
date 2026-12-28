@@ -630,22 +630,6 @@ def daily_activity_scope(
     )
 
 
-async def get_api_key_metadata(
-    prisma_client: PrismaClient, api_keys: AbstractSet[str], spend_logs_window: SpendLogsWindow | None = None
-) -> Mapping[str, _KeyMetadataDict]:
-    rows: Final = await daily_activity_repository(prisma_client).key_metadata(frozenset(api_keys), spend_logs_window)
-    return {
-        key: {
-            "key_alias": value.key_alias,
-            "team_id": value.team_id,
-            "user_id": value.user_id,
-            "user_email": value.user_email,
-            "key_exists": value.key_exists,
-        }
-        for key, value in rows.items()
-    }
-
-
 def _aggregate_spend_records_sync(
     *,
     records: Sequence[DailySpendRecord],
