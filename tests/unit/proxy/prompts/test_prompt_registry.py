@@ -226,7 +226,17 @@ def test_parse_prompt_version_accepts_integers_and_json_strings(raw_version: obj
     assert parse_prompt_version(raw_version) == expected
 
 
-@pytest.mark.parametrize("raw_version", ["²", "１²", "①", pytest.param("9" * (sys.get_int_max_str_digits() + 1), id="over_int_digit_limit")])
+@pytest.mark.parametrize("raw_version", ["²", "１²", "①"])
 def test_parse_prompt_version_ignores_digit_strings_int_cannot_parse(raw_version: str) -> None:
     assert raw_version.isdigit()
     assert parse_prompt_version(raw_version) is None
+
+
+def test_parse_prompt_version_ignores_digit_strings_over_the_int_digit_limit() -> None:
+    digit_limit = 640
+    previous_limit = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(digit_limit)
+    try:
+        assert parse_prompt_version("9" * (digit_limit + 1)) is None
+    finally:
+        sys.set_int_max_str_digits(previous_limit)
