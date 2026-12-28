@@ -127,6 +127,7 @@ IGNORE_FUNCTIONS = [
     "_schema_json_bytes",  # vertex batch json_schema filler size: walks a filler copied from a schema _nests_deeper_than already capped.
     "_holds_schema_lists",  # vertex batch json_schema union check: max depth set (DEFAULT_MAX_RECURSE_DEPTH); returns True at the cap.
     "_filler_skeleton",  # vertex batch json_schema filler: copies part of a schema _nests_deeper_than already capped at DEFAULT_MAX_RECURSE_DEPTH.
+    "_json_texts",  # Purview OCR reply text: max depth set (DEFAULT_MAX_RECURSE_DEPTH); deeper values go to Purview as their JSON text.
 ]
 
 

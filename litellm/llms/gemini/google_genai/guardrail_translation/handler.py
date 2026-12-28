@@ -348,6 +348,10 @@ def _response_part_slots(response: object) -> tuple[_TextSlot, ...]:
     return (*filterfalse(_is_text_part_slot, slots), *filter(_is_text_part_slot, slots))
 
 
+def is_generate_content_response(response: object) -> bool:
+    return _field(response, "candidates") is not None
+
+
 def generate_content_response_texts(response: object) -> tuple[str, ...]:
     call_groups: Final = _function_call_groups(_function_calls_in_response(response))
     return (
