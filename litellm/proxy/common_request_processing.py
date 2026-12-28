@@ -1664,6 +1664,7 @@ def _local_rate_limit_fallback_target(
             model=served_model,
             route=get_request_route(request),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError:
         return None
