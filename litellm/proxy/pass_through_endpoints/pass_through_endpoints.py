@@ -2486,21 +2486,21 @@ async def pass_through_request(
             return StreamingResponse(
                 wrap_passthrough_sse_bytes_with_keepalive_pings(
                     stream=_own_streamed_managed_ids(
-                            stream=_relay_reporting_failures(
-                                stream=_stream_with_post_call_guardrails(
-                                    stream=PassThroughStreamingHandler.chunk_processor(
-                                        response=relay_response,
-                                        request_body=_parsed_body,
-                                        litellm_logging_obj=logging_obj,
-                                        endpoint_type=endpoint_type,
-                                        start_time=start_time,
-                                        passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                        url_route=str(url),
-                                    ),
-                                    request_data=_parsed_body,
-                                    user_api_key_dict=user_api_key_dict,
-                                    url=url,
+                        stream=_relay_reporting_failures(
+                            stream=_stream_with_post_call_guardrails(
+                                stream=PassThroughStreamingHandler.chunk_processor(
+                                    response=relay_response,
+                                    request_body=_parsed_body,
+                                    litellm_logging_obj=logging_obj,
+                                    endpoint_type=endpoint_type,
+                                    start_time=start_time,
+                                    passthrough_success_handler_obj=pass_through_endpoint_logging,
+                                    url_route=str(url),
                                 ),
+                                request_data=_parsed_body,
+                                user_api_key_dict=user_api_key_dict,
+                                url=url,
+                            ),
                             upstream_status=relay_response.status_code,
                             user_api_key_dict=user_api_key_dict,
                             request_payload=_build_passthrough_failure_request_payload(
@@ -2612,21 +2612,21 @@ async def pass_through_request(
             return StreamingResponse(
                 wrap_passthrough_sse_bytes_with_keepalive_pings(
                     stream=_own_streamed_managed_ids(
-                            stream=_relay_reporting_failures(
-                                stream=_stream_with_post_call_guardrails(
-                                    stream=PassThroughStreamingHandler.chunk_processor(
-                                        response=detected_relay_response,
-                                        request_body=_parsed_body,
-                                        litellm_logging_obj=logging_obj,
-                                        endpoint_type=endpoint_type,
-                                        start_time=start_time,
-                                        passthrough_success_handler_obj=pass_through_endpoint_logging,
-                                        url_route=str(url),
-                                    ),
-                                    request_data=_parsed_body,
-                                    user_api_key_dict=user_api_key_dict,
-                                    url=url,
+                        stream=_relay_reporting_failures(
+                            stream=_stream_with_post_call_guardrails(
+                                stream=PassThroughStreamingHandler.chunk_processor(
+                                    response=detected_relay_response,
+                                    request_body=_parsed_body,
+                                    litellm_logging_obj=logging_obj,
+                                    endpoint_type=endpoint_type,
+                                    start_time=start_time,
+                                    passthrough_success_handler_obj=pass_through_endpoint_logging,
+                                    url_route=str(url),
                                 ),
+                                request_data=_parsed_body,
+                                user_api_key_dict=user_api_key_dict,
+                                url=url,
+                            ),
                             upstream_status=detected_relay_response.status_code,
                             user_api_key_dict=user_api_key_dict,
                             request_payload=_build_passthrough_failure_request_payload(

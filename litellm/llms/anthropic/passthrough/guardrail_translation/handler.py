@@ -156,9 +156,7 @@ def _source_indexes_of_type(
     block_types: frozenset[str],
 ) -> tuple[int, ...]:
     return tuple(
-        index
-        for index, block in enumerate(source_blocks)
-        if _started_block_type(started, block) in block_types
+        index for index, block in enumerate(source_blocks) if _started_block_type(started, block) in block_types
     )
 
 
