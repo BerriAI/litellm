@@ -611,7 +611,7 @@ def test_gemini_image_generation_merges_size_image_config_and_flat_settings(
         ({"imageConfig": {"aspectRatio": "banana", "imageSize": "2K"}}, {"imageSize": "2K"}),
         ({"size": "2048x2048", "aspect_ratio": "banana"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
         ({"size": "2048x2048", "imageConfig": {"aspectRatio": "banana"}}, {"aspectRatio": "1:1", "imageSize": "2K"}),
-        ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"aspectRatio": "3:2"}),
+        ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"aspectRatio": "3:2", "imageSize": "1536x1024"}),
     ),
 )
 def test_gemini_image_generation_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_under_drop_params(
@@ -628,30 +628,18 @@ def test_gemini_image_generation_sends_an_unknown_aspect_ratio_as_asked_without_
     }
 
 
-@pytest.mark.parametrize("model", ("gemini/gemini-2.5-flash-image", "vertex_ai/gemini-2.5-flash-image"))
-def test_gemini_image_generation_drops_an_aspect_ratio_or_image_size_the_model_lacks_under_drop_params(model: str) -> None:
-    assert _sent_image_config(model, aspect_ratio="1:8", drop_params=True) is None
-    assert _sent_image_config(model, aspect_ratio="21:9", image_size="2K", drop_params=True) == {"aspectRatio": "21:9"}
-
-
 @pytest.mark.parametrize("prefix", ("gemini/", "vertex_ai/"))
 @pytest.mark.parametrize(
-    ("model", "image_size", "image_config"),
+    ("model", "params", "image_config"),
     (
-        ("gemini-nano-banana-3", "512", None),
-        ("gemini-nano-banana-3", "8K", {"imageSize": "8K"}),
-        ("gemini-nano-banana-3", "2k", {"imageSize": "2k"}),
-        ("gemini-3-pro-image", "8K", None),
-        ("gemini-3-pro-image", "4K", {"imageSize": "4K"}),
-        ("gemini-3.1-flash-image", "512", {"imageSize": "512"}),
-        ("gemini-3.1-flash-image", "512px", {"imageSize": "512px"}),
-        ("gemini-nano-banana-3", "1024x1024", None),
-        ("gemini-3.1-flash-lite-image", "2K", None),
-        ("gemini-3.1-flash-lite-image", "1K", {"imageSize": "1K"}),
+        ("gemini-2.5-flash-image", {"aspect_ratio": "1:8"}, {"aspectRatio": "1:8"}),
+        ("gemini-3-pro-image", {"aspect_ratio": "4:1", "image_size": "8K"}, {"aspectRatio": "4:1", "imageSize": "8K"}),
+        ("gemini-nano-banana-3", {"image_size": "512"}, {"imageSize": "512"}),
+        ("gemini-nano-banana-3", {"image_size": "2k"}, {"imageSize": "2k"}),
+        ("gemini-3.1-flash-image", {"image_size": "512px"}, {"imageSize": "512px"}),
     ),
 )
-def test_gemini_image_generation_keeps_only_an_image_size_tier_the_model_takes_under_drop_params(
-    prefix: str, model: str, image_size: str, image_config: object
+def test_gemini_image_generation_leaves_a_well_formed_setting_to_google_under_drop_params(
+    prefix: str, model: str, params: Mapping[str, object], image_config: object
 ) -> None:
-    """Tiers per model and the 512P and 512PX spellings as of 2026-12-28, from Google's 400s for an image size a model lacks."""
-    assert _sent_image_config(prefix + model, image_size=image_size, drop_params=True) == image_config
+    assert _sent_image_config(prefix + model, **params, drop_params=True) == image_config

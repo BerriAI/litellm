@@ -288,16 +288,12 @@ def _parse_openai_image_size(size: str) -> tuple[int, int] | None:
     return width, height
 
 
-def gemini_image_aspect_ratios(model: str) -> tuple[str, ...]:
-    return tuple(
+def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) -> str:
+    aspect_ratios: Final = tuple(
         ratio
         for ratio in GEMINI_IMAGE_ASPECT_RATIOS
         if _GEMINI_2_5_FLASH_MODEL_FAMILY not in model or ratio not in _GEMINI_2_5_FLASH_UNSUPPORTED_ASPECT_RATIOS
     )
-
-
-def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) -> str:
-    aspect_ratios: Final = gemini_image_aspect_ratios(model)
     known_ratio: Final = GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height))
     if known_ratio is not None and known_ratio in aspect_ratios:
         return known_ratio
@@ -306,20 +302,6 @@ def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) 
     return min(
         aspect_ratios,
         key=lambda aspect_ratio: abs(math.log(GEMINI_IMAGE_ASPECT_RATIOS[aspect_ratio] / requested_ratio)),
-    )
-
-
-def gemini_image_size_tiers(model: str) -> tuple[str, ...]:
-    if not supports_gemini_image_size(model):
-        return ()
-    if _GEMINI_1K_ONLY_IMAGE_SIZE_MODEL in model:
-        return ("1K",)
-    return (
-        *(("512",) if _GEMINI_512_IMAGE_SIZE_MODEL in model else ()),
-        "1K",
-        "2K",
-        "4K",
-        *(("8K",) if _gemini_max_image_size(model) == "8K" else ()),
     )
 
 
