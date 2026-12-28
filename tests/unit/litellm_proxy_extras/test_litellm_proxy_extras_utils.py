@@ -2,6 +2,7 @@ import glob
 import logging
 import os
 import re
+import secrets
 import subprocess
 import sys
 import threading
@@ -2039,6 +2040,29 @@ class TestStripPrismaQueryParamsClientIdentity:
             str(identity.p12) in record.getMessage() and "cryptography could not be imported" in record.getMessage()
             for record in caplog.records
         )
+
+    def test_the_key_passphrase_comes_from_openssl_never_from_os_randomness(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        identity: Final = _client_identity(tmp_path, "p12-pass")
+
+        def outside_openssl(*_: object) -> NoReturn:
+            raise AssertionError("the FIPS image needs this passphrase from OpenSSL, not os.urandom or secrets")
+
+        monkeypatch.setattr(os, "urandom", outside_openssl)
+        for name in ("token_bytes", "token_hex", "token_urlsafe"):
+            monkeypatch.setattr(secrets, name, outside_openssl)
+
+        pairs: Final = dict(
+            with_client_identity(
+                (("sslmode", "require"), ("sslidentity", str(identity.p12)), ("sslpassword", "p12-pass")),
+                (("sslmode", "require"),),
+            )
+        )
+
+        key: Final = load_pem_private_key(Path(pairs["sslkey"]).read_bytes(), pairs["sslpassword"].encode())
+        assert key.public_key() == identity.client_public_key
+        assert pairs["sslpassword"] != "p12-pass"
 
     @pytest.mark.skipif(sys.platform != "linux", reason="only Linux has in-memory files libpq can open by path")
     def test_on_linux_the_converted_files_live_in_memory_and_no_folder_holds_them(self, tmp_path: Path) -> None:

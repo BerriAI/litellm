@@ -1,8 +1,8 @@
 import atexit
 import functools
 import os
-import secrets
 import shutil
+import ssl
 import sys
 import tempfile
 import threading
@@ -81,7 +81,7 @@ def _convert(
         )
         if key is None or cert is None:
             return "the file holds no client certificate and private key"
-        key_passphrase: Final = secrets.token_urlsafe(32)
+        key_passphrase: Final = ssl.RAND_bytes(32).hex()
         cert_pem: Final = b"".join(c.public_bytes(Encoding.PEM) for c in (cert, *chain))
         key_pem: Final = key.private_bytes(
             Encoding.PEM, PrivateFormat.PKCS8, BestAvailableEncryption(key_passphrase.encode())
