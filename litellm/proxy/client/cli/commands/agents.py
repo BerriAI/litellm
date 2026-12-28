@@ -389,6 +389,37 @@ def _claude_settings_override_proxy(
     return saved is not None and saved.rstrip("/") != base_url.rstrip("/")
 
 
+_CLAUDE_MODEL_ENV_KEYS: Final[tuple[str, ...]] = (
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+)
+
+
+def _claude_settings_override_model(
+    read_settings: Callable[[Path], Mapping[str, JsonValue]],
+    environ: Mapping[str, str],
+    project_dir: Path,
+) -> bool:
+    """Whether Claude Code's settings files pin a model or tier env var that conflicts with this launch's env."""
+    desired: Final = {key: environ[key] for key in _CLAUDE_MODEL_ENV_KEYS if environ.get(key)}
+    if not desired:
+        return False
+    files: Final = _readable_settings_files(read_settings, environ, project_dir)
+    if "ANTHROPIC_MODEL" in desired:
+        saved_models: Final = (settings.get("model") for settings in files if isinstance(settings.get("model"), str))
+        saved_model: Final = next((value for value in saved_models if value), None)
+        if saved_model is not None and saved_model != desired["ANTHROPIC_MODEL"]:
+            return True
+    for key, expected in desired.items():
+        saved_values = (_settings_env(settings).get(key) for settings in files)
+        saved_value = next((value for value in saved_values if value is not None), None)
+        if saved_value is not None and saved_value != expected:
+            return True
+    return False
+
+
 def _launch_key_overlay_args(
     command: Sequence[str],
     base_url: str,
@@ -404,12 +435,18 @@ def _launch_key_overlay_args(
         return (), tuple(command[1:])
     user_value, rest = _split_settings_flags(tuple(command[1:]))
     base: Final[Mapping[str, JsonValue]] = _load_settings_override(user_value) if user_value is not None else {}
+    forced_model_env: Final = {key: environ[key] for key in _CLAUDE_MODEL_ENV_KEYS if environ.get(key)}
+    overlay_model: Final[Mapping[str, JsonValue]] = (
+        {"model": environ["ANTHROPIC_MODEL"]} if environ.get("ANTHROPIC_MODEL") else {}
+    )
     overlay: Final = {
         API_KEY_HELPER_KEY: "",
+        **overlay_model,
         **base,
         ENV_KEY: {
             ANTHROPIC_AUTH_TOKEN_ENV: api_key,
             ANTHROPIC_BASE_URL_ENV: base_url.rstrip("/"),
+            **forced_model_env,
             **_settings_env(base),
         },
     }
@@ -1933,6 +1970,7 @@ def run_agent(
             or _claude_settings_blank_auth_token(read_settings, env_before_sync, project)
             or _claude_settings_override_auth_token(read_settings, env_before_sync, project, api_key)
             or _claude_settings_override_proxy(read_settings, env_before_sync, project, base_url)
+            or _claude_settings_override_model(read_settings, env_before_sync, project)
         )
     )
     synced: Final = (
@@ -2053,6 +2091,12 @@ class _LaunchTarget:
     launcher: Callable[[str, Sequence[str], Mapping[str, str]], None]
 
 
+def _loopback_get_fn() -> Callable[..., requests.Response]:
+    from .local_proxy import loopback_get
+
+    return loopback_get
+
+
 def _resolve_launch_target(
     ctx: click.Context,
     binary: str,
@@ -2156,17 +2200,51 @@ def _launch(
     )
 
     try:
-        run_agent(
-            target.base_url,
-            target.api_key,
-            [binary, *target.launch_args],
-            skip_verify=target.skip_verify,
-            subscription=use_subscription,
-            base_env=base_env_override,
-            launcher=target.launcher,
-            reattach_terminal=(_restore_controlling_terminal if started_interactive else None),
-            key_from_stored_login=target.key_from_stored_login,
-        )
+        if local:
+            local_get: Final = _loopback_get_fn()
+
+            def _verify_local(url: str, key: str) -> None:
+                verify_proxy_key(url, key, get=local_get)
+
+            def _sync_local_models(
+                resolved_binary: str,
+                env_map: Mapping[str, str],
+                url: str,
+                key: str,
+                skip: bool,
+                cmd_args: Sequence[str],
+            ) -> ModelSyncResult:
+                return agent_model_sync_env(resolved_binary, env_map, url, key, skip, cmd_args, get=local_get)
+
+            def _prepare_local_pi(url: str, key: str, env_map: Mapping[str, str]) -> tuple[str, ...]:
+                return prepare_pi(url, key, env_map, get=local_get)
+
+            run_agent(
+                target.base_url,
+                target.api_key,
+                [binary, *target.launch_args],
+                skip_verify=target.skip_verify,
+                subscription=use_subscription,
+                base_env=base_env_override,
+                verify=_verify_local,
+                sync_models=_sync_local_models,
+                preparers=MappingProxyType({"pi": _prepare_local_pi}),
+                launcher=target.launcher,
+                reattach_terminal=(_restore_controlling_terminal if started_interactive else None),
+                key_from_stored_login=target.key_from_stored_login,
+            )
+        else:
+            run_agent(
+                target.base_url,
+                target.api_key,
+                [binary, *target.launch_args],
+                skip_verify=target.skip_verify,
+                subscription=use_subscription,
+                base_env=base_env_override,
+                launcher=target.launcher,
+                reattach_terminal=(_restore_controlling_terminal if started_interactive else None),
+                key_from_stored_login=target.key_from_stored_login,
+            )
     except AgentRunError as e:
         if target.spawned_proxy is not None:
             from .local_proxy import stop_local_proxy as _stop_proxy

@@ -294,3 +294,52 @@ def test_ephemeral_token_and_rendezvous_roundtrip(tmp_path: Path) -> None:
     if hasattr(os, "getuid"):
         os.chmod(path, 0o644)
         assert read_local_proxy_rendezvous(4312, environ=env) is None
+
+
+def test_local_mode_ignored_db_env_vars_clears_database_user_and_read_replicas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.local_mode import LOCAL_MODE_IGNORED_DB_ENV_VARS
+    from litellm.proxy.utils import construct_database_url_from_env_vars
+
+    monkeypatch.setenv("DATABASE_HOST", "localhost")
+    monkeypatch.setenv("DATABASE_USER", "postgres")
+    monkeypatch.setenv("DATABASE_USERNAME", "postgres")
+    monkeypatch.setenv("DATABASE_PASSWORD", "test-pass")
+    monkeypatch.setenv("DATABASE_NAME", "litellm")
+    monkeypatch.setenv("DATABASE_HOST_READ_REPLICA", "replica.internal")
+    monkeypatch.setenv("DATABASE_USER_READ_REPLICA", "replica-user")
+    assert construct_database_url_from_env_vars() is not None
+
+    for env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert construct_database_url_from_env_vars() is None
+    assert "DATABASE_USER" in LOCAL_MODE_IGNORED_DB_ENV_VARS
+    assert "DATABASE_HOST_READ_REPLICA" in LOCAL_MODE_IGNORED_DB_ENV_VARS
+
+
+def test_unmatched_local_mode_model_matches_prefix_patterns_like_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.route_llm_request import _unmatched_local_mode_model
+
+    monkeypatch.setenv("LITELLM_LOCAL_MODE", "true")
+    patterns = {r"openai/": "openai/*"}
+
+    assert (
+        _unmatched_local_mode_model(
+            requested_model="openai/gpt-4o-mini",
+            default_deployment=None,
+            patterns=patterns,
+        )
+        is None
+    )
+    assert (
+        _unmatched_local_mode_model(
+            requested_model="anthropic/claude-sonnet-4-6",
+            default_deployment=None,
+            patterns=patterns,
+        )
+        == "anthropic/claude-sonnet-4-6"
+    )

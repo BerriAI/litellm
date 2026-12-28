@@ -388,7 +388,7 @@ def _unmatched_local_mode_model(
 
     if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
         return None
-    if any(re.fullmatch(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
+    if any(re.match(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
         return None
     return requested_model
 
@@ -1489,6 +1489,8 @@ async def _route_request_single_attempt(
                     patterns=llm_router.registry().patterns().patterns,  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped router patterns
                 )
                 if unmatched_local_model is not None:
+                    if data["model"] in llm_router.registry().names(kind="deployment_names"):
+                        return _named_endpoint(llm_router, route_type)(**data, specific_deployment=True)
                     local_route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
                     available_names: Final = _visible_local_model_names(
                         router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union

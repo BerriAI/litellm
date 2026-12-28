@@ -34,7 +34,7 @@ def test_is_local_proxy_running_returns_true_on_healthy_liveliness() -> None:
 
     def fake_get(url: str, *, timeout: float) -> MagicMock:
         calls.append(url)
-        return _response(200, text="\"I'm alive!\"")
+        return _response(200, text='"I\'m alive!"')
 
     assert is_local_proxy_running("http://127.0.0.1:4000", get=fake_get) is True
     assert calls == ["http://127.0.0.1:4000/health/liveliness"]
@@ -93,9 +93,7 @@ def test_ensure_local_proxy_fails_with_uvx_hint_when_cli_only() -> None:
         )
 
 
-def test_ensure_local_proxy_spawns_and_waits_for_readiness(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: object
-) -> None:
+def test_ensure_local_proxy_spawns_and_waits_for_readiness(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
     from pathlib import Path
 
     assert isinstance(tmp_path, Path)
@@ -535,3 +533,60 @@ def test_user_connection_rejects_explicit_local_port() -> None:
     result = runner.invoke(cli, ["claude", "--user-connection", "work", "--local-port", "4123"])
     assert result.exit_code != 0
     assert "Use --user-connection NAME alone" in result.output
+
+
+def test_claude_settings_model_pin_triggers_overlay_and_strip_helper(tmp_path: object) -> None:
+    import json
+    from pathlib import Path
+
+    from litellm.proxy.client.cli.commands.agents import (
+        _claude_settings_override_model,
+        _launch_key_overlay_args,
+    )
+    from litellm.proxy.client.cli.commands.up import _strip_claude_model_pins
+
+    assert isinstance(tmp_path, Path)
+    saved = {
+        "model": "claude-opus-4-6",
+        "theme": "dark",
+        "env": {
+            "ANTHROPIC_MODEL": "claude-opus-4-6",
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
+            "CUSTOM_FLAG": "1",
+        },
+    }
+    stripped = _strip_claude_model_pins(saved)
+    assert "model" not in stripped
+    assert stripped["theme"] == "dark"
+    assert stripped["env"] == {"CUSTOM_FLAG": "1"}
+
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps(saved), encoding="utf-8")
+    env = {
+        "CLAUDE_CONFIG_DIR": str(tmp_path),
+        "ANTHROPIC_MODEL": "openai/gpt-4o-mini",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL": "openai/gpt-4o-mini",
+    }
+    assert (
+        _claude_settings_override_model(lambda p: json.loads(p.read_text()) if p.exists() else {}, env, tmp_path)
+        is True
+    )
+
+    written: dict[str, str] = {}
+
+    def _capture_overlay(name: str, text: str, _env: object) -> Path:
+        written[name] = text
+        return tmp_path / name
+
+    args, _rest = _launch_key_overlay_args(
+        ["claude"],
+        "http://127.0.0.1:4000",
+        "local-tok",
+        True,
+        env,
+        _capture_overlay,
+    )
+    assert args[0] == "--settings"
+    overlay_payload = json.loads(next(iter(written.values())))
+    assert overlay_payload["model"] == "openai/gpt-4o-mini"
+    assert overlay_payload["env"]["ANTHROPIC_MODEL"] == "openai/gpt-4o-mini"

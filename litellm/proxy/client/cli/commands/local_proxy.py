@@ -4,6 +4,7 @@ import atexit
 import importlib
 import importlib.util
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -53,7 +54,7 @@ def local_proxy_url(port: int = DEFAULT_LOCAL_PORT) -> str:
     return f"http://{DEFAULT_LOCAL_HOST}:{port}"
 
 
-def _loopback_get(
+def loopback_get(
     url: str,
     *,
     headers: Mapping[str, str] | None = None,
@@ -63,6 +64,9 @@ def _loopback_get(
     with requests.Session() as session:
         session.trust_env = False
         return session.get(url, headers=headers, timeout=timeout)
+
+
+_loopback_get: Final = loopback_get
 
 
 def _is_models_list_response(response: requests.Response) -> bool:
@@ -452,14 +456,51 @@ def local_model_launch_overrides(binary: str, model: str) -> tuple[Mapping[str, 
     return ({}, ())
 
 
-def _run_subprocess_exit_code(binary: str, argv: Sequence[str], env: Mapping[str, str]) -> int:
+def _termination_signals() -> tuple[signal.Signals, ...]:
+    candidates: Final[tuple[signal.Signals | None, ...]] = (
+        getattr(signal, "SIGTERM", None),
+        getattr(signal, "SIGHUP", None),
+    )
+    return tuple(sig for sig in candidates if isinstance(sig, signal.Signals))
+
+
+def _run_subprocess_exit_code(
+    binary: str,
+    argv: Sequence[str],
+    env: Mapping[str, str],
+    managed_proxy: subprocess.Popen[bytes] | None = None,
+) -> int:
     command: Final[str | tuple[str, ...]] = _managed_command(binary, argv)
     proc: Final = subprocess.Popen(command, env=dict(env))
-    while True:
-        try:
-            return proc.wait()
-        except KeyboardInterrupt:
-            continue
+    terminated_signal: int | None = None  # rebind-ok: recorded from signal handler
+
+    def _handle_termination(signum: int, _frame: object) -> None:
+        nonlocal terminated_signal
+        terminated_signal = signum  # rebind-ok: recorded from signal handler
+        if proc.poll() is None:
+            proc.terminate()
+        if managed_proxy is not None:
+            stop_local_proxy(managed_proxy)
+
+    saved_handlers: Final[tuple[tuple[signal.Signals, object], ...]] = (
+        tuple((sig, signal.signal(sig, _handle_termination)) for sig in _termination_signals())
+        if managed_proxy is not None
+        else ()
+    )
+    try:
+        while True:
+            try:
+                code = proc.wait()
+                return 128 + terminated_signal if terminated_signal is not None else code
+            except KeyboardInterrupt:
+                continue
+    finally:
+        for sig, previous in saved_handlers:
+            try:
+                if callable(previous) or isinstance(previous, int):
+                    signal.signal(sig, previous)
+            except (OSError, ValueError):
+                pass
 
 
 def _managed_command(binary: str, argv: Sequence[str]) -> str | tuple[str, ...]:
@@ -477,7 +518,7 @@ def run_managed_subprocess(
     proc: subprocess.Popen[bytes],
 ) -> None:
     try:
-        exit_code: Final = _run_subprocess_exit_code(binary, argv, env)
+        exit_code: Final = _run_subprocess_exit_code(binary, argv, env, managed_proxy=proc)
     finally:
         stop_local_proxy(proc)
     click.get_current_context().exit(exit_code)
