@@ -21,6 +21,7 @@ from litellm.litellm_core_utils.get_llm_provider_logic import (
 )
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
 from litellm.llms.fireworks_ai.common_utils import resolve_fireworks_resource_name
+from litellm.types.llms.base import HiddenParams
 from litellm.types.utils import LlmProvidersSet, ModelInfo, ModelInfoBase, is_server_derived_pricing_key
 from litellm.utils import (
     ModelInfoLookupMiss,
@@ -81,7 +82,7 @@ def get_provider_for_cost_calc(
 
 
 def get_hidden_str_for_cost_calc(hidden_params: object, key: str) -> str | None:
-    if not isinstance(hidden_params, Mapping):
+    if not isinstance(hidden_params, (Mapping, HiddenParams)):
         return None
     value: Final[object] = hidden_params.get(key)
     return value if isinstance(value, str) and value else None
