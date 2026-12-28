@@ -251,3 +251,35 @@ def test_guardrail_block_on_an_unstreamed_request_reaches_claude_code_as_an_anth
         "type": "error",
         "error": {"type": "invalid_request_error", "message": "Blocked by policy", "litellm_call_id": "call-1"},
     }, response.text
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"),
+    [(["pii"], {"pii": None}), ({"pii": {"request_fields": ["messages"]}}, {"pii": {"request_fields": ["messages"]}})],
+)
+def test_relay_runs_the_guardrails_of_a_configured_anthropic_pass_through_endpoint(
+    connected, monkeypatch, configured, expected
+):
+    client, headers, _, _, upstream = connected
+    route = {
+        "endpoint_id": "dlp",
+        "path": "/anthropic",
+        "type": "subpath",
+        "methods": ["POST"],
+        "auth": True,
+        "passthrough_params": {"guardrails": configured},
+    }
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.pass_through_endpoints._registered_pass_through_routes",
+        {"dlp:subpath:/anthropic:POST": route},
+    )
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"})
+    assert response.status_code == 204, response.text
+    assert upstream.await_args.kwargs["guardrails_config"] == expected
+
+
+def test_relay_runs_no_pass_through_guardrails_when_none_are_configured(connected):
+    client, headers, _, _, upstream = connected
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"})
+    assert response.status_code == 204, response.text
+    assert upstream.await_args.kwargs["guardrails_config"] is None

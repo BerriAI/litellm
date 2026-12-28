@@ -15593,3 +15593,15 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+def test_clean_headers_never_forwards_the_claude_code_connection_token():
+    headers = Headers({"x-litellm-claude-connection-token": "grant", "content-type": "application/json"})
+    result = clean_headers(
+        headers=headers,
+        litellm_key_header_name="x-litellm-api-key",
+        forward_llm_provider_auth_headers=True,
+        authenticated_with_header="authorization",
+    )
+    assert "x-litellm-claude-connection-token" not in result
+    assert result.get("content-type") == "application/json"

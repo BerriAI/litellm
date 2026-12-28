@@ -2369,6 +2369,7 @@ SENTRY_DENYLIST: Final = [
     "x-goog-api-key",
     "ocp-apim-subscription-key",
     "x-litellm-api-key",
+    "x-litellm-claude-connection-token",
     "x-mcp-auth",
     "cookie",
     "set-cookie",

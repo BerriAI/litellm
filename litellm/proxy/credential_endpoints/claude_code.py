@@ -21,6 +21,7 @@ from .user_provider_credentials import get_claude_connection
 
 _MARKER: Final = "claude_subscription_per_user"
 _INFO: Final = TypeAdapter(dict[str, object])
+_NAMES: Final = TypeAdapter(tuple[str, ...])
 _NAME: Final = re.compile(r"[a-zA-Z0-9_-]{1,128}")
 _GRANT: Final = "x-litellm-claude-connection-token"
 _ALLOWED: Final = frozenset(
@@ -80,6 +81,21 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
     grant: Final = await get_claude_connection(prisma_client, user_id, name)
     if grant is None or len(grants) != 1 or not hmac.compare_digest(grant.grant_hash, hash_token(grants[0])):
         raise HTTPException(403, "Connect your own Claude Code client in User connections.")
+
+
+def _configured_guardrails(
+    request: Request,
+) -> dict[str, object] | None:  # mutable-ok: pass_through_request takes its guardrails as a dict
+    """The guardrails of the configured pass-through endpoint this request falls under, which the relay must still run."""
+    from litellm.proxy.pass_through_endpoints.pass_through_endpoints import InitPassThroughEndpointHelpers
+
+    configured: Final = InitPassThroughEndpointHelpers.get_registered_pass_through_route(
+        route=request.url.path, method=request.method
+    )
+    guardrails: Final = configured["passthrough_params"].get("guardrails") if configured else None
+    if isinstance(guardrails, list):
+        return _INFO.validate_python(dict.fromkeys(_NAMES.validate_python(guardrails)))
+    return _INFO.validate_python(guardrails) if isinstance(guardrails, dict) else None
 
 
 def _guardrail_block(produced: object) -> str | None:
@@ -159,6 +175,7 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
             user_api_key_dict=auth,
             stream=stream,
             custom_llm_provider="anthropic",
+            guardrails_config=_configured_guardrails(request),
             follow_redirects=False,
         ),
         ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds if stream else None,
