@@ -105,8 +105,8 @@ from litellm.proxy._types import (
     SpendLogsPayload,
 )
 from litellm.proxy.auth.auth_utils import (
+    body_skips_comma_batch,
     carried_aws_fields,
-    credentials_skip_comma_batch,
     model_name_holds_a_newline,
     runs_as_comma_batch,
     unopted_aws_field_error,
@@ -2731,7 +2731,9 @@ def _reject_caller_aws_fields_the_template_model_does_not_opt_in(
         current_general_settings(),
         llm_router,
         caller.team_id,
-        runs_as_batch=runs_as_comma_batch(caller.request_route, credentials_skip_comma_batch(request_fields)),
+        runs_as_batch=runs_as_comma_batch(
+            caller.request_route, body_skips_comma_batch(caller.request_route, request_fields)
+        ),
     )
     if error is not None:
         raise ProxyException(

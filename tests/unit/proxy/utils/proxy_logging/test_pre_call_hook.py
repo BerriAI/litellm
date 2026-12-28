@@ -1099,6 +1099,13 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         ("model: region-optin,pinned-bedrock", "aresponses", "/v1/responses", {"aws_region_name": "us-west-2"}, True),
         (
             "model: region-optin,pinned-bedrock",
+            "aresponses",
+            "/cursor/chat/completions",
+            {"aws_region_name": "us-west-2"},
+            True,
+        ),
+        (
+            "model: region-optin,pinned-bedrock",
             "acompletion",
             "/queue/chat/completions",
             {"aws_region_name": "us-west-2"},
@@ -1114,6 +1121,7 @@ async def test_stored_prompt_on_responses_logs_role_less_input_items(
         "chat_batches_a_comma_template_model_into_a_pinned_member",
         "chat_batches_a_comma_template_model_when_the_body_api_key_is_blank",
         "responses_serves_a_comma_named_opted_in_group_whole",
+        "cursor_responses_body_serves_a_comma_named_opted_in_group_whole",
         "queued_chat_serves_a_comma_named_opted_in_group_whole",
     ],
 )
