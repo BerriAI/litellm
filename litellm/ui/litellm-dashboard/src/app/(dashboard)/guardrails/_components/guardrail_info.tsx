@@ -47,6 +47,7 @@ import {
 import {
   buildGuardrailUpdatePayload,
   guardrailInfoToFormValues,
+  hasVisibleJudgeSettings,
   withLatestOptionalParams,
 } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
@@ -86,11 +87,12 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
   const isLlmJudge = guardrailProvider === "llm_as_a_judge";
+  const showJudgeSettings = hasVisibleJudgeSettings(guardrailData?.litellm_params);
   const isToolPermission = guardrailProvider === "tool_permission";
-  const showProviderSettings = isToolPermission || isLlmJudge || guardrailProviderSpecificParams;
+  const showProviderSettings = isToolPermission || showJudgeSettings || (!isLlmJudge && guardrailProviderSpecificParams);
   const [availableJudgeModels, setAvailableJudgeModels] = useState<string[]>([]);
   useEffect(() => {
-    if (!isLlmJudge || !isEditing || !accessToken) return;
+    if (!showJudgeSettings || !isEditing || !accessToken) return;
     let current = true;
     modelAvailableCall(accessToken, "", "")
       .then((response) => {
@@ -100,17 +102,18 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     return () => {
       current = false;
     };
-  }, [isLlmJudge, isEditing, accessToken]);
+  }, [showJudgeSettings, isEditing, accessToken]);
   const storedJudgeModel = asText(guardrailData?.litellm_params?.judge_model);
   const judgeModels = [...new Set([storedJudgeModel, ...availableJudgeModels].filter(Boolean))];
   const schema = useMemo(
     () =>
       createGuardrailInfoSchema({
         guardrailProvider,
+        showJudgeSettings,
         providerParams: guardrailProviderSpecificParams,
         t,
       }),
-    [guardrailProvider, guardrailProviderSpecificParams, t],
+    [guardrailProvider, guardrailProviderSpecificParams, showJudgeSettings, t],
   );
   const form = useZodForm(schema, { defaultValues: {} });
   const [selectedPiiEntities, setSelectedPiiEntities] = useState<string[]>([]);
@@ -310,7 +313,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const handleGuardrailUpdate = async (values: GuardrailFormValues) => {
     try {
       if (!accessToken) return;
-      if (isLlmJudge) {
+      if (showJudgeSettings) {
         const problem = llmJudgeCriteriaProblem(values.criteria ?? [], t, LLM_JUDGE_SAVED_WEIGHT_TOLERANCE);
         if (problem) {
           toast.error(problem);
@@ -691,7 +694,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         {isToolPermission && (
                           <ToolPermissionRulesEditor value={toolPermissionConfig} onChange={setToolPermissionConfig} />
                         )}
-                        {isLlmJudge && <LLMJudgeFields availableModels={judgeModels} control={form.control} isEdit />}
+                        {showJudgeSettings && <LLMJudgeFields availableModels={judgeModels} control={form.control} isEdit />}
                         {!isToolPermission && !isLlmJudge && (
                           <>
                             {/* Provider-specific fields */}

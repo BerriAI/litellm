@@ -274,3 +274,28 @@ it.each([
     });
   }
 });
+
+it("allows an authorized default-on edit on role-filtered judge details without changing hidden settings", async () => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.modelAvailableCall).mockReset().mockResolvedValue({ data: [] });
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue({});
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  const roleFilteredJudge = {
+    guardrail_id: "123",
+    guardrail_name: "Test Guardrail",
+    guardrail_info: {},
+    litellm_params: { guardrail: "llm_as_a_judge", mode: "post_call", default_on: true },
+  };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue(roleFilteredJudge);
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+  await user.click(await screen.findByLabelText("Default On"));
+  await user.click(await screen.findByRole("option", { name: "No" }));
+  await user.click(screen.getByText("Save Changes"));
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({ litellm_params: { default_on: false } });
+  expect(networking.modelAvailableCall).not.toHaveBeenCalled();
+  expect(screen.queryByLabelText("Judge Model")).not.toBeInTheDocument();
+});

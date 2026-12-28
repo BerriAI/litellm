@@ -11,11 +11,12 @@ import {
 
 interface GuardrailInfoSchemaOptions {
   guardrailProvider: string | null;
+  showJudgeSettings: boolean;
   providerParams: GuardrailProviderParamsMap | null;
   t: TFunction;
 }
 
-export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t }: GuardrailInfoSchemaOptions) =>
+export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, showJudgeSettings, t }: GuardrailInfoSchemaOptions) =>
   z.looseObject({}).superRefine((values, ctx) => {
     if (isBlankGuardrailValue(values.guardrail_name)) {
       ctx.addIssue({
@@ -26,7 +27,7 @@ export const createGuardrailInfoSchema = ({ guardrailProvider, providerParams, t
     }
 
     if (guardrailProvider === "llm_as_a_judge") {
-      validateLlmJudgeFields(values, t, ctx, false);
+      if (showJudgeSettings) validateLlmJudgeFields(values, t, ctx, false);
       return;
     }
 

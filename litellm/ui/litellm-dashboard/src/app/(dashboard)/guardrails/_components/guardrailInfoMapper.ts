@@ -76,6 +76,10 @@ const runningParams = (storedParams: Record<string, unknown>): Record<string, un
 
 const blankToNull = (value: unknown): unknown => (value === undefined || value === "" ? null : value);
 
+export const hasVisibleJudgeSettings = (params: Record<string, unknown> | undefined): boolean =>
+  params?.guardrail === "llm_as_a_judge" &&
+  ["judge_model", "overall_threshold", "on_failure", "criteria"].some((name) => Object.hasOwn(params, name));
+
 export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValues => {
   const storedParams = guardrailData.litellm_params;
   const values: GuardrailFormValues = {
@@ -89,6 +93,7 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     guardrail_info: guardrailData.guardrail_info ? JSON.stringify(guardrailData.guardrail_info, null, 2) : "",
   };
   if (storedParams?.guardrail === "llm_as_a_judge") {
+    if (!hasVisibleJudgeSettings(storedParams)) return values;
     return {
       ...values,
       judge_model: storedParams.judge_model,
@@ -256,27 +261,29 @@ export const buildGuardrailUpdatePayload = ({
 
   const isToolPermissionGuardrail = guardrailData.litellm_params?.guardrail === "tool_permission";
   if (guardrailData.litellm_params?.guardrail === "llm_as_a_judge") {
-    const shown = guardrailInfoToFormValues(guardrailData);
-    const judgeParams = {
-      judge_model: values.judge_model,
-      overall_threshold: values.overall_threshold ?? 80,
-      on_failure: values.on_failure ?? "block",
-      criteria: values.criteria?.map(({ name, weight, description, ...rest }) => ({
-        ...rest,
-        ...(name == null ? {} : { name }),
-        ...(weight == null ? {} : { weight: Number(weight) }),
-        ...(description == null ? {} : { description }),
-      })),
-    };
-    Object.entries(judgeParams).forEach(([name, value]) => {
-      if (
-        values[name] !== undefined &&
-        value !== undefined &&
-        JSON.stringify(values[name]) !== JSON.stringify(shown[name])
-      ) {
-        updateData.litellm_params[name] = value;
-      }
-    });
+    if (hasVisibleJudgeSettings(guardrailData.litellm_params)) {
+      const shown = guardrailInfoToFormValues(guardrailData);
+      const judgeParams = {
+        judge_model: values.judge_model,
+        overall_threshold: values.overall_threshold ?? 80,
+        on_failure: values.on_failure ?? "block",
+        criteria: values.criteria?.map(({ name, weight, description, ...rest }) => ({
+          ...rest,
+          ...(name == null ? {} : { name }),
+          ...(weight == null ? {} : { weight: Number(weight) }),
+          ...(description == null ? {} : { description }),
+        })),
+      };
+      Object.entries(judgeParams).forEach(([name, value]) => {
+        if (
+          values[name] !== undefined &&
+          value !== undefined &&
+          JSON.stringify(values[name]) !== JSON.stringify(shown[name])
+        ) {
+          updateData.litellm_params[name] = value;
+        }
+      });
+    }
   } else if (guardrailProviderSpecificParams && currentProvider && !isToolPermissionGuardrail) {
     const providerKey = guardrail_provider_map[currentProvider]?.toLowerCase();
     const providerSpecificParams = guardrailProviderSpecificParams[providerKey] || {};
