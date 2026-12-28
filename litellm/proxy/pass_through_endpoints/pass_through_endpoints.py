@@ -78,6 +78,7 @@ from litellm.constants import (
 from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     guardrail_request_data_with_streaming,
+    route_without_during_call_step,
     stamp_request_team_id,
     without_server_streaming_classification,
 )
@@ -259,6 +260,7 @@ from .upstream_usage_headers import (
 
 if TYPE_CHECKING:
     from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.proxy.utils import ProxyLogging
 
 router: Final = APIRouter()
 
@@ -1601,10 +1603,11 @@ def _client_metadata_to_forward(
     url: str,
     has_pre_call_guardrails: Callable[[Mapping[str, object]], bool],
 ) -> Mapping[str, object] | None:
-    user_id: Final = _anthropic_user_id_to_forward(hooked_body, url, has_pre_call_guardrails)
-    if user_id is not None:
-        return {"user_id": user_id}
-    return _mistral_metadata_to_forward(client_metadata, hooked_body, url, has_pre_call_guardrails)
+    with route_without_during_call_step():
+        user_id: Final = _anthropic_user_id_to_forward(hooked_body, url, has_pre_call_guardrails)
+        if user_id is not None:
+            return {"user_id": user_id}
+        return _mistral_metadata_to_forward(client_metadata, hooked_body, url, has_pre_call_guardrails)
 
 
 def _with_client_metadata(
@@ -1884,6 +1887,18 @@ def _guardrail_context_fields(body: object, context: GuardrailRequestContext) ->
     return {"proxy_server_request": context, **with_headers}
 
 
+async def _run_pre_call_hook(
+    proxy_logging: "ProxyLogging",
+    auth: UserAPIKeyAuth,
+    data: dict[str, object],  # mutable-ok: pre-call hooks rewrite the request dict in place
+    endpoint_type: EndpointType,
+) -> dict[str, object]:  # mutable-ok: the hooked request dict
+    with route_without_during_call_step():
+        return await proxy_logging.pre_call_hook(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # hook data is an untyped dict
+            user_api_key_dict=auth, data=data, call_type="pass_through_endpoint", endpoint_type=endpoint_type
+        )
+
+
 async def pass_through_request(
     request: Request,
     target: str,
@@ -2098,11 +2113,11 @@ async def pass_through_request(
         stamp_request_team_id(guardrail_body, user_api_key_dict.team_id)
 
         ### CALL HOOKS ### - modify incoming data / reject request before calling the model
-        _parsed_body = await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=_parsed_body,
-            call_type="pass_through_endpoint",
-            endpoint_type=endpoint_type,
+        _parsed_body = await _run_pre_call_hook(
+            proxy_logging_obj,
+            user_api_key_dict,
+            _parsed_body,  # pyright: ignore[reportUnknownArgumentType]  # hook data is an untyped dict
+            endpoint_type,
         )
         _check_customer_passthrough_model_access(
             request, TypeAdapter(Mapping[str, object]).validate_python(_parsed_body), user_api_key_dict, llm_router
@@ -4123,11 +4138,12 @@ async def websocket_passthrough_request(
     )
     stamp_request_team_id(websocket_hook_data, user_api_key_dict.team_id)
     try:
-        await proxy_logging_obj.pre_call_hook(
-            user_api_key_dict=user_api_key_dict,
-            data=websocket_hook_data,
-            call_type="pass_through_endpoint",
-        )
+        with route_without_during_call_step():
+            await proxy_logging_obj.pre_call_hook(
+                user_api_key_dict=user_api_key_dict,
+                data=websocket_hook_data,
+                call_type="pass_through_endpoint",
+            )
     except Exception:
         await proxy_logging_obj.arelease_refused_responses_websocket_slot(user_api_key_dict)
         raise

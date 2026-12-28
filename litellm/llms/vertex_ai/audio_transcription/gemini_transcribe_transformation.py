@@ -9,6 +9,7 @@ from pydantic import TypeAdapter
 import litellm
 from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.audio_utils.utils import (
+    audio_bytes_duration_seconds,
     normalize_transcription_language_to_bcp47,
     parse_google_duration_seconds,
     process_audio_file,
@@ -62,6 +63,11 @@ _KEYWORD_ENTRIES: Final = TypeAdapter(tuple[object, ...])
 _VERTEX_MAX_CUSTOM_VOCABULARY_TERMS: Final = 1000
 # The vocabulary counts toward the model's input token limit, which the audio shares.
 _MAX_CUSTOM_VOCABULARY_CHARACTERS: Final = 10_000
+# Past this length Vertex drops passages from the transcript, or repeats itself until it runs out
+# of output, more often once customVocabulary is set, and its reply does not say so.
+_MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS: Final = 30 * 60
+# An encoder pads a recording cut at the limit by a few frames, so an MP3 of it measures slightly over.
+_ENCODER_PADDING_SECONDS: Final = 1
 
 
 class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexBase):
@@ -188,7 +194,7 @@ class VertexGeminiAudioTranscriptionConfig(BaseAudioTranscriptionConfig, VertexB
                     model,
                     optional_params.get("language"),
                     optional_params.get("timestamp_granularities"),
-                    optional_params.get("keywords"),
+                    _keywords_for_audio(optional_params.get("keywords"), processed_audio.file_content),
                 )
             ),
         )
@@ -269,6 +275,18 @@ def _custom_vocabulary(keywords: object) -> tuple[str, ...]:
     )
     sizes: Final = itertools.accumulate(len(term) for term in terms)
     return tuple(term for term, size in zip(terms, sizes) if size <= _MAX_CUSTOM_VOCABULARY_CHARACTERS)
+
+
+def _keywords_for_audio(keywords: object, audio: bytes) -> object:
+    """The caller's keywords, or None for audio measured as longer than Vertex transcribes in full with them.
+
+    Audio whose length cannot be read keeps its keywords, and audio sent without any is not measured.
+    """
+    if not _custom_vocabulary(keywords):
+        return None
+    duration: Final = audio_bytes_duration_seconds(audio)
+    longest_with_keywords: Final = _MAX_CUSTOM_VOCABULARY_AUDIO_SECONDS + _ENCODER_PADDING_SECONDS
+    return None if duration is not None and duration > longest_with_keywords else keywords
 
 
 def _audio_transcription_config(

@@ -13,6 +13,7 @@
         </p>
     </p>
 <h4 align="center"><a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">LiteLLM Proxy Server (AI Gateway)</a> | <a href="https://docs.litellm.ai/docs/enterprise#hosted-litellm-proxy" target="_blank"> Hosted Proxy</a> | <a href="https://litellm.ai/enterprise"target="_blank">Enterprise Tier</a> | <a href="https://www.litellm.ai/ai-gateway" target="_blank">Website</a></h4>
+<p align="center"><b>English</b> | <a href="./.github/README_zh.md">简体中文</a> | <a href="./.github/README_ja.md">日本語</a></p>
 <h4 align="center">
     <a href="https://pypi.org/project/litellm/" target="_blank">
         <img src="https://img.shields.io/pypi/v/litellm.svg" alt="PyPI Version">
@@ -40,7 +41,7 @@
     </a>
 </h4>
 
-<img alt="LiteLLM AI Gateway" src="https://github.com/user-attachments/assets/c5ee0412-6fb5-4fb6-ab5b-bafae4209ca6" />
+<img alt="LiteLLM AI Gateway" src="https://raw.githubusercontent.com/BerriAI/litellm/main/.github/litellm-ai-gateway.jpg" />
 
 ---
 
@@ -672,9 +673,19 @@ The Terraform modules live at [`litellm/deploy/terraform/litellm/aws/`](./litell
 1. Navigate to `litellm/ui/litellm-dashboard` (dependencies were already installed w/ `make bootstrap`)
 2. Start dashboard: `npm run dev`
 
-### Verify Docker Image Signatures
+### Supply-Chain Security & Release Verification
 
-All LiteLLM Docker images published to GHCR are signed with [cosign](https://docs.sigstore.dev/cosign/). Releases published since November 15, 2026 use keyless signing tied to our release workflow:
+Official LiteLLM releases are built and published from our isolated release repository (`BerriAI/project-releaser`) using short-lived OIDC identities rather than stored release keys. See the [Supply-Chain Security Guide](https://docs.litellm.ai/docs/proxy/security/supply_chain) for full PyPI, Docker, and Helm verification instructions, the wheel-vs-tag audit script, and our hardening status.
+
+**PyPI packages** carry [PEP 740](https://peps.python.org/pep-0740/) Trusted Publishing attestations bound to `BerriAI/project-releaser`:
+
+```bash
+uvx pypi-attestations==0.0.32 verify pypi \
+  --repository https://github.com/BerriAI/project-releaser \
+  litellm-<version>-<wheel-or-sdist>
+```
+
+**Docker images and Helm charts** published to GHCR since November 15, 2026 are signed with keyless [cosign](https://docs.sigstore.dev/cosign/) (Docker images also carry Buildx provenance and SBOMs; pin by `@sha256:<digest>` in production):
 
 ```bash
 cosign verify \

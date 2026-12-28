@@ -2,7 +2,6 @@ import asyncio
 import re
 import zlib
 from collections.abc import AsyncIterator, Mapping, Sequence
-from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from itertools import chain, groupby
@@ -35,6 +34,11 @@ from litellm.repositories.daily_activity_sql import (
     build_user_page_sql,
 )
 from litellm.repositories.prisma_protocols import TableActions
+from litellm.repositories.repeatable_read_transaction import (
+    RepeatableReadConnection,
+    RepeatableReadTransaction,
+    repeatable_read_transaction,
+)
 from litellm.types.repositories.daily_activity import (
     AggregatedRows,
     CustomerTeamRollupRow,
@@ -110,7 +114,7 @@ class _DailyActivityDatabase(Protocol):
 
 class DailyActivityDatabase(Protocol):
     @property
-    def read_db(self) -> "_ReadConnection": ...
+    def read_db(self) -> RepeatableReadConnection: ...
 
     @property
     def db(self) -> _DailyActivityDatabase: ...
@@ -313,16 +317,6 @@ class PackedDailyRollups(Generic[_ReportRow]):
         return tuple(chain.from_iterable(chunks))
 
 
-class _ReadTransaction(Protocol):
-    async def query_raw(self, query: str, /, *args: object) -> Sequence[Mapping[str, object]] | None: ...
-
-    async def execute_raw(self, query: str, /, *args: object) -> int: ...
-
-
-class _ReadConnection(Protocol):
-    def tx(self, *, max_wait: timedelta, timeout: timedelta) -> AbstractAsyncContextManager[_ReadTransaction]: ...
-
-
 @dataclass(frozen=True, slots=True)
 class _PackedPage:
     day: str | None
@@ -341,7 +335,7 @@ def _pack_page(day: str | None, rows: tuple[_CursorRow, ...]) -> _PackedPage:
 
 
 async def _read_rollup_pages(
-    transaction: _ReadTransaction, query: SqlQuery, with_entity_ids: bool
+    transaction: RepeatableReadTransaction, query: SqlQuery, with_entity_ids: bool
 ) -> AsyncIterator[_PackedPage]:
     from litellm.proxy.db.db_span import db_span
     from litellm.proxy.db.prisma_query_span import sql_relation
@@ -365,7 +359,7 @@ async def _read_rollup_pages(
 
 
 async def _pack_rollups(
-    transaction: _ReadTransaction,
+    transaction: RepeatableReadTransaction,
     query: SqlQuery,
     adapter: TypeAdapter[tuple[_ReportRow, ...]],
     *,
@@ -414,12 +408,13 @@ class DailyActivityRepository:
         from litellm.proxy.db.db_span import db_span
         from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 
-        async with self._prisma_client.read_db.tx(
+        async with repeatable_read_transaction(
+            self._prisma_client.read_db,
             max_wait=timedelta(seconds=constants.SPEND_LOG_READ_STATEMENT_TIMEOUT_SECONDS),
             timeout=timedelta(minutes=5),
         ) as transaction:
             async with db_span("daily_activity_transaction", None):
-                await transaction.execute_raw("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+                await transaction.execute_raw("SET TRANSACTION READ ONLY")
             groups: Final = await _pack_rollups(
                 transaction, build_aggregated_sql(scope, api_key_limit=api_key_limit), _GROUPING_ADAPTER
             )

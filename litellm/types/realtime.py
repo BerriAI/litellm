@@ -222,6 +222,7 @@ class RealtimeInputAudioTranscriptionTokenUsage(TypedDict):
 class RealtimeInputAudioTranscriptionDurationUsage(TypedDict):
     type: ReadOnly[Literal["duration"]]
     seconds: ReadOnly[float]
+    input_text_tokens: NotRequired[ReadOnly[int]]
 
 
 RealtimeInputAudioTranscriptionUsage = (
