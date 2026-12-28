@@ -294,7 +294,8 @@ nothing here imports outside it:
   `baggage_promoted_keys` / `baggage_metadata_keys` /
   `baggage_team_metadata_keys` (YAML lists) under `callback_settings.otel` in
   `config.yaml` — the latter reach the config through the logger's constructor
-  kwargs. `baggage_team_metadata_keys` is empty by default, so none of a team's
+  kwargs. The vendor presets read the same three YAML lists, but there an env var
+  that is set wins. `baggage_team_metadata_keys` is empty by default, so none of a team's
   free-form metadata is promoted until each sub-key is explicitly allowlisted.
   To suppress service spans that would start their own trace, set `LITELLM_OTEL_EMIT_BACKGROUND_SERVICE_SPANS=false`
   or `emit_background_service_spans: false` under `callback_settings.otel`. That covers background jobs with no

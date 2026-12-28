@@ -406,6 +406,9 @@ def preset_config(
     }
     for name in _BAGGAGE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
+    for name in ("service_callback", "input_callback", "_async_success_callback", "_async_failure_callback"):
+        monkeypatch.setattr(litellm, name, [])
+    monkeypatch.setattr("litellm.proxy.proxy_server.open_telemetry_logger", None)
     is_otel_v2_enabled.cache_clear()
 
     def build(callback_name: str, otel_settings: Mapping[str, object]) -> OpenTelemetryV2Config:

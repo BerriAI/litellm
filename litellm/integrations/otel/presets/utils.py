@@ -26,6 +26,8 @@ def config_with_yaml_baggage_keys(yaml_settings: object) -> OpenTelemetryV2Confi
         for name in _BAGGAGE_KEY_SETTINGS
         if settings.get(name) is not None and name not in env_config.model_fields_set
     }
+    if not overrides:
+        return env_config
     try:
         return OpenTelemetryV2Config.model_validate(overrides)
     except ValidationError as e:
