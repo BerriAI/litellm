@@ -315,7 +315,7 @@ def _without_web_search_the_region_rejects(
     )
 
 
-_TRACKED_REQUESTS: Final = 10_000
+_TRACKED_REQUESTS: Final = 20_000
 _TRACKED_PROMPTS_PER_REQUEST: Final = 8
 
 # For the conversation up to some message, each system prompt it was sent with and whether that prompt had changed.
@@ -353,8 +353,6 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
         seen: Final = _seen_requests.pop(request, None) or {}
         earlier: Final = next((prefix for prefix in reversed(prefixes[:-1]) if prefix in _seen_requests), None)
         changed: Final = seen.get(system_prompt, earlier is not None and system_prompt not in _seen_requests[earlier])
-        if earlier is not None and len(_seen_requests[earlier]) == 1:
-            del _seen_requests[earlier]
         _seen_requests[request] = dict(tuple({**seen, system_prompt: changed}.items())[-_TRACKED_PROMPTS_PER_REQUEST:])
         if len(_seen_requests) > _TRACKED_REQUESTS:
             _seen_requests.popitem(last=False)

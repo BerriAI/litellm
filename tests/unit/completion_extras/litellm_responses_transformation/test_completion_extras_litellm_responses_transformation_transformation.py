@@ -8660,6 +8660,33 @@ def test_bedrock_chats_that_share_their_history_keep_their_own_stable_system_pro
     } == {"system"}
 
 
+def test_bedrock_changing_system_prompt_is_detected_on_both_branches_of_a_regenerated_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    opening: Final = {"role": "user", "content": "a question whose reply gets regenerated"}
+
+    def continue_branch(reply: str, system: str) -> dict[str, object]:
+        return _bridged_transform_request(
+            "qa-native",
+            [
+                {"role": "system", "content": system},
+                opening,
+                {"role": "assistant", "content": reply},
+                {"role": "user", "content": "go on"},
+            ],
+            {"custom_llm_provider": "bedrock"},
+        )
+
+    _ = _bridged_transform_request(
+        "qa-native", [{"role": "system", "content": "Request 1."}, opening], {"custom_llm_provider": "bedrock"}
+    )
+    assert [
+        continue_branch(reply, system).get("instructions")
+        for reply, system in (("first reply", "Request 2."), ("regenerated reply", "Request 3."))
+    ] == ["Request 2.", "Request 3."]
+
+
 def _payload_role(item: object) -> object:
     return cast(dict[str, object], item).get("role")  # cast-ok: the bridge emits input items as mappings
 
