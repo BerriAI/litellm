@@ -744,10 +744,12 @@
       "title": "Discovered",
       "registered": "Registered",
       "search": "Search agents or accounts",
-      "views": {
+      "filters": {
+        "status": "Status",
+        "cloud": "Cloud",
         "all": "All",
-        "unmatched": "Unmatched",
-        "removed": "Removed"
+        "added": "Added",
+        "removed": "Removed from cloud"
       },
       "accounts": "Cloud accounts",
       "sync": "Scan now",
@@ -763,18 +765,13 @@
         "lastSeen": "Last seen",
         "actions": "Actions"
       },
-      "noneFound": "None found",
       "model": "Model",
-      "possible": "Possible",
       "unchecked": "Couldn't check",
       "versioned": "{{name}} (version {{version}})",
       "listSeparator": ", ",
       "add": "Add",
       "addAgent": "Add {{name}}",
       "actionsFor": "Actions for {{name}}",
-      "copyId": "Copy ID",
-      "copied": "ID copied",
-      "openAgent": "Open agent",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -821,12 +818,13 @@
         "noAccountsHint": "Connect one with the API.",
         "docs": "Read the docs",
         "noAgents": "No agents found",
-        "allMatched": "Every agent is matched",
+        "allMatched": "Every agent is in LiteLLM",
         "noRemoved": "No removed agents",
         "noMatch": "No matching agents",
         "scanning": "Scanning your accounts",
         "scanFailed": "Couldn't scan your accounts"
       },
+      "notAdded": "Not added",
       "accountsHint": "LiteLLM scans these accounts for agents.",
       "problem": {
         "one": "Couldn't scan {{name}}",

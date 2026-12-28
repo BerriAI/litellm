@@ -1,41 +1,44 @@
-import { Bot, Cloud, ExternalLink, Info, Search, TriangleAlert, X } from "lucide-react";
+import { Bot, Cloud, ExternalLink, Info, TriangleAlert } from "lucide-react";
 import { useMemo, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import type { Agent } from "@/components/agents/types";
 import type { Team } from "@/components/key_team_helpers/key_list";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import { DataTable, useUrlTableState, type UrlTableStateOptions } from "@/components/shared/DataTable";
+import {
+  DataTable,
+  DataTableToolbar,
+  useUrlTableState,
+  type UrlTableStateOptions,
+} from "@/components/shared/DataTable";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import { InputGroup, InputGroupAddon, InputGroupButton, InputGroupInput } from "@/components/ui/input-group";
 import { Spinner } from "@/components/ui/spinner";
-import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { toast } from "@/lib/toast";
 import { filterBySearchTerm } from "@/utils/searchUtils";
 
 import AddAgentForm from "./add_agent_form";
 import { DiscoveredAccounts } from "./DiscoveredAccounts";
+import { DiscoveredFilters, filterChoices, filterName, FILTERS, type Filter } from "./DiscoveredFilters";
 import { getAgentColumns, type AgentRow } from "./DiscoveredTableColumns";
 import { addAgentPrefill } from "./discoveryPrefill";
 import { isUnmatched, matchOf } from "./discoveryMatch";
 import { accountStatus } from "./discoveryRows";
 import type { Source } from "./discoveryTypes";
-import { type Controls, SyncIcon, useScanning } from "./ScanControls";
+import { type Controls, useScanning } from "./ScanControls";
 import { useDiscovery, type Discovery } from "./useDiscovery";
 
 const DOCS_URL = "https://docs.litellm.ai/docs/a2a_agent_discovery";
-
-const VIEWS = ["all", "unmatched", "removed"] as const;
-type View = (typeof VIEWS)[number];
 
 const TABLE_STATE = {
   sortFields: ["agent", "account", "litellm", "last_seen"],
   defaultSort: { id: "litellm", desc: false },
   defaultPageSize: 25,
-  filterColumns: ["view"],
+  filterColumns: FILTERS,
   keyPrefix: "discovered_",
-} satisfies UrlTableStateOptions<"view">;
+} satisfies UrlTableStateOptions<Filter>;
+
+const keeps = (wanted: string, actual?: string) => !wanted || wanted === actual;
 
 function NoAccounts() {
   const { t } = useTranslation();
@@ -124,13 +127,11 @@ function Outdated({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-function SyncAll({ sources, discovery }: { sources: readonly Source[]; discovery: Discovery }) {
+function useScanAll(sources: readonly Source[], discovery: Discovery) {
   const { t } = useTranslation();
   const active = sources.filter((s) => s.state === "active");
-  const spinning = sources.some(discovery.isSyncing);
 
-  // A refused or delayed check leaves nothing to see on this button, so say why.
-  async function syncAll() {
+  async function scan() {
     const results = await Promise.all(active.map((s) => discovery.sync(s.source_id)));
     const refused = results.flatMap((r) => (r && "refused" in r ? [r.refused] : []))[0];
     if (refused) return void toast.error(t(`agents.discovery.errors.${refused}`));
@@ -140,18 +141,8 @@ function SyncAll({ sources, discovery }: { sources: readonly Source[]; discovery
       toast.info(t("agents.discovery.queued", { time: new Date(first).toLocaleTimeString() }));
   }
 
-  return (
-    <Button
-      variant="outline"
-      className="data-disabled:cursor-not-allowed data-disabled:opacity-50"
-      disabled={spinning || !active.length || discovery.health?.stopped}
-      focusableWhenDisabled
-      onClick={() => void syncAll()}
-    >
-      <SyncIcon spinning={spinning} />
-      <span className="max-lg:sr-only">{t("agents.discovery.sync")}</span>
-    </Button>
-  );
+  const possible = active.length > 0 && !discovery.health?.stopped;
+  return { scanAll: possible ? () => void scan() : undefined, scanning: sources.some(discovery.isSyncing) };
 }
 
 function ScanProblems({ failed, onOpen }: { failed: readonly { name: string; reason: string }[]; onOpen: () => void }) {
@@ -178,62 +169,6 @@ function ScanProblems({ failed, onOpen }: { failed: readonly { name: string; rea
   );
 }
 
-interface ToolbarProps {
-  search: string;
-  onSearch: (value: string) => void;
-  view: View;
-  onView: (view: View) => void;
-  counts?: Record<"all" | "unmatched", number>;
-}
-
-function Segments({ view, onView, counts }: Pick<ToolbarProps, "view" | "onView" | "counts">) {
-  const { t } = useTranslation();
-  return (
-    <ToggleGroup
-      variant="outline"
-      spacing={0}
-      value={[view]}
-      onValueChange={(next) => {
-        const chosen = VIEWS.find((value) => value === next[0]);
-        if (chosen) onView(chosen);
-      }}
-    >
-      {VIEWS.map((value) => (
-        <ToggleGroupItem key={value} value={value} className="gap-1.5 aria-pressed:text-foreground">
-          {t(`agents.discovery.views.${value}`)}
-          {value !== "removed" && counts && (
-            <span className="text-xs font-normal text-muted-foreground tabular-nums">{counts[value]}</span>
-          )}
-        </ToggleGroupItem>
-      ))}
-    </ToggleGroup>
-  );
-}
-
-function SearchInput({ search, onSearch }: Pick<ToolbarProps, "search" | "onSearch">) {
-  const { t } = useTranslation();
-  return (
-    <InputGroup className="w-64 max-lg:w-full">
-      <InputGroupAddon>
-        <Search className="size-4 text-muted-foreground" />
-      </InputGroupAddon>
-      <InputGroupInput
-        aria-label={t("agents.discovery.search")}
-        placeholder={t("agents.discovery.search")}
-        value={search}
-        onChange={(e) => onSearch(e.target.value)}
-      />
-      {search && (
-        <InputGroupAddon align="inline-end">
-          <InputGroupButton size="icon-xs" aria-label={t("agents.table.clearSearch")} onClick={() => onSearch("")}>
-            <X />
-          </InputGroupButton>
-        </InputGroupAddon>
-      )}
-    </InputGroup>
-  );
-}
-
 interface DiscoveredAgentsProps {
   token: string;
   canWrite: boolean;
@@ -247,9 +182,10 @@ interface DiscoveredAgentsProps {
 export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, onAgentAdded }: DiscoveredAgentsProps) {
   const { t } = useTranslation();
   const url = useUrlTableState(TABLE_STATE);
-  const filter = (column: string) => String(url.columnFilters.find((f) => f.id === column)?.value ?? "");
-  const view = VIEWS.find((value) => value === filter("view")) ?? "all";
-  const discovery = useDiscovery(token, view === "removed");
+  const filter = (column: Filter) => String(url.columnFilters.find((f) => f.id === column)?.value ?? "");
+  const [status, cloud, account] = FILTERS.map(filter);
+  const removed = status === "removed";
+  const discovery = useDiscovery(token, removed);
   const [adding, setAdding] = useState<ReturnType<typeof addAgentPrefill>>();
   const { health, listed, now, failed, revoked } = discovery;
 
@@ -259,23 +195,28 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
   );
   const controls = canWrite ? { token, onChanged: discovery.changed, onAccessLost: discovery.accessLost } : undefined;
 
-  const setView = (next: View) => url.onColumnFiltersChange(() => [{ id: "view", value: next === "all" ? "" : next }]);
   const [accountsOpen, setAccountsOpen] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const choices = filterChoices(sources, t);
 
-  const list = view === "removed" ? discovery.missing : listed;
+  const list = removed ? discovery.missing : listed;
   const rows = useMemo<AgentRow[]>(() => {
     const byId = new Map(sources.map((s) => [s.source_id, s]));
-    const all = list ?? [];
-    const shown = view === "unmatched" ? all.filter(isUnmatched) : all;
-    const named = shown.map((agent) => ({ agent, source: byId.get(agent.source_id) }));
+    const named = (list ?? [])
+      .map((agent) => ({ agent, source: byId.get(agent.source_id) }))
+      .filter(({ agent, source }) => {
+        const inStatus = removed || keeps(status, isUnmatched(agent) ? "unmatched" : matchOf(agent));
+        return inStatus && keeps(cloud, source?.provider) && keeps(account, agent.source_id);
+      });
     // Sorting is stable, so agents that tie on the sorted column stay in name order.
     return filterBySearchTerm(named, url.search, ({ agent, source }) => [
       agent.name,
       agent.external_id,
       source?.name,
     ]).toSorted((a, b) => a.agent.name.localeCompare(b.agent.name));
-  }, [list, sources, view, url.search]);
+  }, [list, sources, status, removed, cloud, account, url.search]);
 
+  const { scanAll, scanning } = useScanAll(sources, discovery);
   const problems = sources.flatMap((source) => {
     const { tone, text } = accountStatus(source, discovery.isSyncing(source), now, t);
     if (tone !== "error") return [];
@@ -284,29 +225,25 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
     return [{ name: source.name, reason }];
   });
 
-  const counts = useMemo(() => {
-    if (!listed) return undefined;
-    return { all: listed.length, unmatched: listed.filter(isUnmatched).length };
-  }, [listed]);
-
   const columns = useMemo(() => {
-    const canAdd = canWrite && view !== "removed";
+    const canAdd = canWrite && !removed;
     const add = ({ agent, source }: Required<AgentRow>) => setAdding(addAgentPrefill(agent, source));
     const agentId = (name: string) => agents.find((a) => a.agent_name === name)?.agent_id;
     const deps = { now, agentId, onOpenAgent, onAdd: canAdd ? add : undefined };
     return getAgentColumns(deps);
-  }, [now, agents, onOpenAgent, canWrite, view]);
+  }, [now, agents, onOpenAgent, canWrite, removed]);
 
   function emptyTitle() {
-    if (url.search) return t("agents.discovery.empty.noMatch");
-    if (view === "removed") return t("agents.discovery.empty.noRemoved");
-    const checked = list?.length && !list.some((agent) => matchOf(agent) === "unchecked");
-    if (view === "unmatched" && checked) return t("agents.discovery.empty.allMatched");
+    if (url.search || cloud || account) return t("agents.discovery.empty.noMatch");
+    if (removed) return t("agents.discovery.empty.noRemoved");
+    if (status === "unmatched" && list?.length && list.every((agent) => matchOf(agent) === "matched"))
+      return t("agents.discovery.empty.allMatched");
+    if (status && list?.length) return t("agents.discovery.empty.noMatch");
     return t("agents.discovery.empty.noAgents");
   }
 
   function emptyRows() {
-    const unfiltered = view !== "removed" && !url.search;
+    const unfiltered = !removed && !url.search;
     const nothingFound = unfiltered && list && !list.length;
     const waiting = nothingFound ? firstScan(sources, health?.stopped ?? false) : undefined;
     if (waiting === "scanning")
@@ -337,6 +274,9 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
         sortingMode="client"
         sorting={url.sorting}
         onSortingChange={url.onSortingChange}
+        filterMode="server"
+        columnFilters={url.columnFilters}
+        onColumnFiltersChange={url.onColumnFiltersChange}
         paginationMode="client"
         pagination={url.pagination}
         onPaginationChange={url.onPaginationChange}
@@ -346,22 +286,29 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
         onRetry={() => discovery.changed()}
         noDataMessage={emptyRows()}
         size="compact"
-        toolbar={() => (
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2 max-lg:contents">
-              <SearchInput search={url.search} onSearch={url.setSearch} />
-              <Segments view={view} onView={setView} counts={counts} />
-            </div>
-            <div className="ml-auto flex flex-wrap items-center gap-2">
+        toolbar={(table) => (
+          <>
+            <DataTableToolbar
+              table={table}
+              searchValue={url.search}
+              onSearchChange={url.setSearch}
+              searchPlaceholder={t("agents.discovery.search")}
+              onRefresh={canWrite ? scanAll : undefined}
+              isRefreshing={scanning}
+              showViewOptions={false}
+              onOpenFilters={() => setFiltersOpen(true)}
+              filterLabels={Object.fromEntries(FILTERS.map((id) => [id, choices[id].label]))}
+              formatFilterValue={(id, value) => filterName(choices, id, value)}
+            >
               {health && (
-                <Button variant="outline" onClick={() => setAccountsOpen(true)}>
-                  <Cloud className="max-lg:hidden" />
+                <Button variant="outline" size="sm" onClick={() => setAccountsOpen(true)}>
+                  <Cloud />
                   {t("agents.discovery.accounts")}
                 </Button>
               )}
-              {canWrite && health && <SyncAll sources={sources} discovery={discovery} />}
-            </div>
-          </div>
+            </DataTableToolbar>
+            <DiscoveredFilters table={table} choices={choices} open={filtersOpen} onOpenChange={setFiltersOpen} />
+          </>
         )}
       />
       {health && (
