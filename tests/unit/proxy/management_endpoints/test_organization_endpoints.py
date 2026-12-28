@@ -2740,6 +2740,8 @@ class _FailingOrgMemberTables(_OrgMemberTables):
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
         if self.failure == "membership":
             raise UniqueViolationError({}, message="Unique constraint failed")
+        if self.failure == "membership outage":
+            raise ClientNotConnectedError()
         return await super()._create_membership(data)
 
     async def insert_data(self, data: dict[str, object], table_name: str) -> LiteLLM_UserTable:
@@ -2754,8 +2756,11 @@ class _FailingOrgMemberTables(_OrgMemberTables):
 
 
 @pytest.mark.asyncio
-async def test_a_member_list_stops_on_a_database_outage(monkeypatch: pytest.MonkeyPatch) -> None:
-    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure="outage")
+@pytest.mark.parametrize("failure", ["outage", "membership outage"], ids=["saving the budget", "saving the membership"])
+async def test_a_database_outage_is_a_503_and_not_an_existing_member(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    tables: Final = _FailingOrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"),), failure=failure)
 
     with pytest.raises(ProxyException) as exc_info:
         await _add_org_members(
@@ -2763,6 +2768,20 @@ async def test_a_member_list_stops_on_a_database_outage(monkeypatch: pytest.Monk
         )
 
     assert (exc_info.value.type, exc_info.value.code) == (ProxyErrorTypes.no_db_connection, "503")
+
+
+@pytest.mark.asyncio
+async def test_a_member_list_names_an_existing_member_by_email_when_only_that_was_sent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1", user_email="known@example.com"),))
+    await tables.join("u1")
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(monkeypatch, tables, member=[{"role": "org_admin", "user_email": "known@example.com"}])
+
+    _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == "User known@example.com is already a member of this organization"
 
 
 @pytest.mark.asyncio

@@ -250,6 +250,11 @@ test.each([
     shown: "Failed to add organization member",
   },
   {
+    name: "the generic error when a gateway refuses with its own page",
+    error: new ApiError("<html>403 Forbidden</html>", 403, "<html>403 Forbidden</html>"),
+    shown: "Failed to add organization member",
+  },
+  {
     name: "the generic error when the proxy is unreachable",
     error: new TypeError("Failed to fetch"),
     shown: "Failed to add organization member",
