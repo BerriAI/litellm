@@ -9719,3 +9719,59 @@ def test_streamed_bedrock_reasoning_signature_carries_its_origin_so_it_replays_o
             "index": 0,
         }
     ]
+
+
+@pytest.mark.parametrize(
+    "target_provider,target_model,replayed",
+    [
+        ("bedrock", "us.openai.gpt-5.6-sol", ["gAAAA-bedrock-reasoning"]),
+        ("bedrock", "us.openai.gpt-6.1-sol", []),
+        ("openai", "gpt-6.2-sol", []),
+    ],
+)
+def test_bedrock_reasoning_stored_with_a_tool_search_replays_only_to_the_model_that_minted_it(
+    target_provider: str, target_model: str, replayed: list[str]
+):
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+        ReasoningReplayTarget,
+        reasoning_origin_for,
+    )
+
+    minted_by: Final = reasoning_origin_for("bedrock", "us.openai.gpt-5.6-sol")
+    search_call: Final = {
+        "type": "tool_search_call",
+        "id": "ts_1",
+        "call_id": "call_search",
+        "arguments": {"query": "weather"},
+        "status": "completed",
+        "execution": "server",
+    }
+    input_items, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "weather in Oslo"},
+            {
+                "role": "assistant",
+                "content": None,
+                "provider_specific_fields": {
+                    "tool_search_items": [
+                        {
+                            "type": "reasoning",
+                            "id": "rs_1",
+                            "summary": [],
+                            "encrypted_content": f"{minted_by}gAAAA-bedrock-reasoning",
+                        },
+                        search_call,
+                    ]
+                },
+            },
+            {"role": "user", "content": "and Bergen"},
+        ],
+        replay_tool_search=True,
+        replay_to=ReasoningReplayTarget(origin=reasoning_origin_for(target_provider, target_model)),
+    )
+
+    assert [
+        item["encrypted_content"] for item in input_items if isinstance(item, dict) and item.get("type") == "reasoning"
+    ] == replayed
+    assert search_call in input_items

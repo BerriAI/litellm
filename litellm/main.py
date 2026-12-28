@@ -4923,7 +4923,16 @@ def _responses_bridge_request_params(
     if not may_bridge_to_responses_api or not (serves_responses_api or bridges_bedrock):
         return None
     bridge_optional_params, bridge_litellm_params = (
-        bedrock_responses_bridge_call_params(optional_params, litellm_params, api_base)
+        bedrock_responses_bridge_call_params(
+            AmazonConverseConfig.without_extra_body_fields(
+                optional_params,
+                frozenset(
+                    _ADDITIONAL_DROP_PARAMS_ADAPTER.validate_python(routing_kwargs.get("additional_drop_params") or ())
+                ),
+            ),
+            litellm_params,
+            api_base,
+        )
         if bridges_bedrock
         else (optional_params, litellm_params)
     )

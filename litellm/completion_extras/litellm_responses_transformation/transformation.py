@@ -782,8 +782,13 @@ def _reasoning_ids(items: Sequence[Mapping[str, object]]) -> frozenset[str]:
 def _assistant_replay_items(
     msg: "AllMessageValues", replay_tool_search: bool, replay_to: ReasoningReplayTarget | None
 ) -> tuple[Mapping[str, object], ...]:
-    searched: Final = _tool_search_input_items(msg) if replay_tool_search else ()
-    searched_reasoning_ids: Final = _reasoning_ids(searched)
+    stored_search: Final = _tool_search_input_items(msg) if replay_tool_search else ()
+    searched: Final = (
+        stored_search
+        if replay_to is None
+        else tuple(kept for item in stored_search if (kept := _replayable_reasoning_item(item, replay_to)) is not None)
+    )
+    searched_reasoning_ids: Final = _reasoning_ids(stored_search)
     reasoning: Final = (item for item in _reasoning_input_items(msg) if item.get("id") not in searched_reasoning_ids)
     replayable: Final = (
         reasoning

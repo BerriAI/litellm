@@ -3149,3 +3149,30 @@ _PROJECT_DENIAL: Final = (
 def test_only_a_responses_project_denial_is_retried_on_converse(status_code: int, message: str, denied: bool) -> None:
     error: Final = BedrockError(status_code=status_code, message=message)
     assert is_bedrock_responses_project_access_denial(error) is denied
+
+
+@pytest.mark.parametrize(
+    "store_param,dropped",
+    [
+        ({"store": True}, ["store"]),
+        ({"extra_body": {"store": True}}, ["store"]),
+        ({"extra_body": {"store": True}}, ["extra_body.store"]),
+        ({"extra_body": {"store": True}}, ["extra_body"]),
+    ],
+)
+async def test_tools_with_reasoning_bridge_never_stores_when_the_deployment_drops_store(
+    local_cost_map, fake_aws_env, store_param, dropped
+):
+    requests, client = _async_recording_client(json={**RESPONSES_TOOL_CALL_JSON, "model": "global.openai.gpt-6-sol"})
+    await litellm.acompletion(
+        model="bedrock/global.openai.gpt-6-sol",
+        messages=[{"role": "user", "content": "weather in Paris"}],
+        tools=[GET_WEATHER_TOOL],
+        reasoning_effort="low",
+        additional_drop_params=dropped,
+        client=client,
+        **store_param,
+    )
+
+    assert [request.url.raw_path for request in requests] == [b"/openai/v1/responses"]
+    assert json.loads(requests[0].content)["store"] is False
