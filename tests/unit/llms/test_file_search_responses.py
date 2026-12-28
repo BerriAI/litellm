@@ -1220,7 +1220,7 @@ def _serve_early_end(
     respx_mock: respx.MockRouter,
     monkeypatch: pytest.MonkeyPatch,
     rounds: list[httpx.Response | Callable[[httpx.Request], Coroutine[object, object, httpx.Response]]],
-    searches: list[httpx.Response] | None = None,
+    searches: list[httpx.Response | Callable[[httpx.Request], Coroutine[object, object, httpx.Response]]] | None = None,
 ) -> respx.Route:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     monkeypatch.setenv("DISABLE_AIOHTTP_TRANSPORT", "True")
@@ -1308,21 +1308,27 @@ async def test_emulated_file_search_bills_the_paid_first_round_when_the_follow_u
 
 
 @pytest.mark.asyncio
-async def test_emulated_file_search_bills_the_paid_first_round_when_the_request_is_cancelled_during_the_follow_up(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("stalled", [pytest.param("vector search", id="cut during the vector search"), pytest.param("follow-up", id="cut during the follow-up round")])
+async def test_emulated_file_search_bills_the_paid_first_round_when_the_request_is_cancelled_after_it(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, stalled: str
 ):
-    """A client disconnect or an expired stream_ttft_timeout cancels the request while the answer round is in flight."""
-    follow_up_sent: Final = asyncio.Event()
+    """A client disconnect or an expired stream_ttft_timeout cancels the request once the first round answered."""
+    stall_reached: Final = asyncio.Event()
 
-    async def answer_never_arrives(request: httpx.Request) -> httpx.Response:
-        follow_up_sent.set()
+    async def never_answers(request: httpx.Request) -> httpx.Response:
+        stall_reached.set()
         await asyncio.Event().wait()
-        return _answer_round((900, 40))
+        return httpx.Response(504)
 
-    _serve_early_end(respx_mock, monkeypatch, [_search_round("msg_search", (610, 71)), answer_never_arrives])
+    _serve_early_end(
+        respx_mock,
+        monkeypatch,
+        [_search_round("msg_search", (610, 71)), never_answers if stalled == "follow-up" else _answer_round((900, 40))],
+        searches=[never_answers] if stalled == "vector search" else None,
+    )
     logging_obj: Final = _early_end_logging_obj("fs-early-end-cancelled")
     request: Final = asyncio.ensure_future(_early_end_request(logging_obj))
-    await asyncio.wait_for(follow_up_sent.wait(), timeout=30)
+    await asyncio.wait_for(stall_reached.wait(), timeout=30)
 
     request.cancel()
     with pytest.raises(asyncio.CancelledError):
