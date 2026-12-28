@@ -51,6 +51,12 @@ impl fmt::Debug for Object {
     }
 }
 
+pub(crate) fn when_present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Python's callback shorthand: one entry or a list of them, kept as the values written.
 pub(crate) fn one_or_many<'de, D: Deserializer<'de>>(
     deserializer: D,

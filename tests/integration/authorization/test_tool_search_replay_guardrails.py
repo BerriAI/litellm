@@ -72,6 +72,7 @@ def _config(directory: Path, model: str, upstream: str, shell: str) -> Path:
                         "host": "os.environ/REDIS_HOST",
                         "port": "os.environ/REDIS_PORT",
                         "max_messages": None,
+                        "exact_cache_scope": "team",
                     },
                 },
                 "guardrails": [
@@ -251,9 +252,11 @@ def test_tool_policy_refuses_a_replay_whose_answer_an_exempt_key_cached(guarded:
     marker: Final = uuid.uuid4().hex
     body: Final = _blocked_load_body(guarded, marker)
     with guarded.proxy.scenario() as scenario:
-        exempt: Final = scenario.key(models=[guarded.model], metadata={"disable_global_guardrails": True})
+        team: Final = scenario.team(models=[guarded.model])
+        exempt: Final = scenario.key(team_id=team, models=[guarded.model], metadata={"disable_global_guardrails": True})
+        restricted: Final = scenario.key(team_id=team, models=[guarded.model])
         _cache(guarded, marker, body, key=exempt)
-        refused: Final = guarded.proxy.request("POST", "/v1/chat/completions", body)
+        refused: Final = guarded.proxy.request("POST", "/v1/chat/completions", body, key=restricted)
         _assert_refused(refused, guarded.wire, marker, "Violated tool policy", guarded.blocked)
 
 

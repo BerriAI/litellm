@@ -242,6 +242,7 @@ impl SpendLogRow {
             ("call_type", text(&self.call_type)),
             ("api_key", text(&self.api_key)),
             ("startTime", text(&self.start_time)),
+            ("endTime", text(&self.end_time)),
             ("model", text(&self.model)),
             ("user", text(&self.user)),
             ("team_id", resolved(&ledger.team_id, &self.team_id)),
@@ -273,14 +274,12 @@ impl SpendLogRow {
                 optional_text(self.mcp_namespaced_tool_name.as_deref()),
             ),
         ];
-        let mut columns: Vec<_> = columns.into();
-        columns.extend(self.ai_tool.as_deref().map(|tool| ("ai_tool", text(tool))));
         debug_assert!(
             columns
                 .iter()
                 .all(|(name, _)| ACCOUNTING_FIELDS.contains(name))
         );
-        columns
+        columns.into()
     }
 
     /// The row as the writer stores it on the ledger path: spend set to the billable cost, a

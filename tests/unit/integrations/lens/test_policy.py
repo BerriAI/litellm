@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import Mock
@@ -7,6 +8,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from litellm.constants import LITELLM_PROXY_MASTER_KEY_ALIAS
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.policy import (
     LENS_LOGGING_POLICY_PARAM,
     LensLoggingPolicy,
@@ -175,3 +177,101 @@ async def test_peer_reuses_shared_allow_and_deny_locally_until_its_configured_tt
     clock.return_value = 26.0
     assert await blocked_lens_owners(owners) == {"allowed"}
     assert len(store.commands) == 2
+
+
+@pytest.mark.parametrize(("key_metadata", "expected"), (({}, True), ({"lens_enabled": False}, False)))
+def test_a_gateway_with_no_saved_default_keeps_each_keys_own_switch(
+    key_metadata: dict[str, object], expected: bool, lens_collection: Callable[..., CollectionState]
+) -> None:
+    lens_collection(CollectionSettings(message_content=True, rules={"user:user-1": False}))
+    policy: Final = lens_policy_for_auth(UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", metadata=key_metadata))
+    assert (policy.enabled, policy.message_content) == (expected, None)
+
+
+def test_nothing_is_collected_until_a_worker_has_read_the_saved_settings(
+    lens_collection: Callable[..., CollectionState],
+) -> None:
+    lens_collection(read=False)
+    assert not lens_policy_for_auth(UserAPIKeyAuth(api_key="hashed-key")).enabled
+
+
+@pytest.mark.parametrize(
+    ("settings", "caller", "expected"),
+    (
+        (CollectionSettings(mode="everyone"), UserAPIKeyAuth(api_key="hashed-key"), (True, False)),
+        (
+            CollectionSettings(mode="everyone", message_content=True),
+            UserAPIKeyAuth(api_key="hashed-key", metadata={"lens_enabled": False}),
+            (False, True),
+        ),
+        (
+            CollectionSettings(mode="selected"),
+            UserAPIKeyAuth(api_key="hashed-key", team_id="team-1", team_metadata={"lens_enabled": True}),
+            (True, False),
+        ),
+        (
+            CollectionSettings(mode="selected"),
+            UserAPIKeyAuth(api_key="hashed-key", team_id="team-2"),
+            (False, False),
+        ),
+        (
+            CollectionSettings(mode="selected", rules={"organization:org-1": True, "user:user-1": False}),
+            UserAPIKeyAuth(api_key="hashed-key", org_id="org-1", user_id="user-1"),
+            (False, False),
+        ),
+        (
+            CollectionSettings(mode="selected", rules={"user:user-1": False}),
+            UserAPIKeyAuth(api_key="hashed-key", user_id="user-1", metadata={"lens_enabled": True}),
+            (True, False),
+        ),
+        (
+            CollectionSettings(mode="paused"),
+            UserAPIKeyAuth(api_key="hashed-key", metadata={"lens_enabled": True}),
+            (False, False),
+        ),
+    ),
+    ids=(
+        "everyone",
+        "key-switched-off",
+        "team-switched-on",
+        "team-without-a-switch",
+        "user-rule-beats-organization-rule",
+        "key-switch-beats-user-rule",
+        "paused",
+    ),
+)
+def test_a_saved_default_decides_collection_and_message_capture_for_each_caller(
+    settings: CollectionSettings,
+    caller: UserAPIKeyAuth,
+    expected: tuple[bool, bool],
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(settings)
+    policy: Final = lens_policy_for_call({"litellm_params": {"metadata": {"user_api_key_auth": caller}}})
+    assert (policy.enabled, policy.message_content) == expected
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    (
+        (CollectionSettings(), (True, None)),
+        (CollectionSettings(mode="everyone", message_content=True), (True, True)),
+        (CollectionSettings(mode="everyone"), (True, False)),
+        (CollectionSettings(mode="selected", message_content=True), (False, True)),
+        (CollectionSettings(mode="paused"), (False, False)),
+        (None, (False, None)),
+    ),
+    ids=("no-saved-default", "everyone-with-capture", "everyone", "selected", "paused", "settings-not-read-yet"),
+)
+def test_a_call_with_no_authenticated_key_follows_the_gateway_default_once_one_is_saved(
+    settings: CollectionSettings | None,
+    expected: tuple[bool, bool | None],
+    lens_collection: Callable[..., CollectionState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(settings, read=settings is not None)
+    policy: Final = lens_policy_for_call({"litellm_params": {"metadata": {}}})
+    assert (policy.enabled, policy.message_content) == expected

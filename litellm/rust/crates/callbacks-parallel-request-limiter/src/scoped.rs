@@ -3,6 +3,8 @@
 //! Skills Hub. Each builds its descriptors with the pre-call's builder from the same typed key
 //! records, then reads, charges or reserves them on the shared engine.
 
+use std::collections::BTreeSet;
+
 use litellm_callbacks::{Abort, CallbackError, KeyIdentity, KeyLimits, LimiterRequest};
 use litellm_redis_store::RequestRedis;
 use serde::Deserialize;
@@ -14,9 +16,10 @@ use crate::{
     engine::{Ctx, Unverifiable},
     limiter::{
         ParallelRequestLimiter, PolicyFacts, agent_policy, auth_members, customer_scopes,
-        python_int_error, request_facts,
+        min_tpm_limit, python_int_error, request_facts,
     },
     refusal,
+    socket_turn::{ReservedTurn, TurnTokens, reserved_turn, turn_amounts},
     state::LimiterState,
     status::Response,
 };
@@ -57,6 +60,8 @@ pub enum Action {
     },
     /// Reserve a router fallback target's per-model limits, recording the model on the request.
     FallbackTarget { model: String },
+    /// Reserve one Responses WebSocket turn on every token window, the PTU share weighted.
+    ReserveSocketTurn(TurnTokens),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -75,9 +80,10 @@ pub struct ScopedInputs {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    Built,
+    Built { min_tpm_limit: Option<i64> },
     Checked(Result<Response, Unverifiable>),
     Allowed(bool),
+    ReservedTurn(Result<ReservedTurn, Unverifiable>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,12 +96,19 @@ fn decode_error(what: &str, error: impl std::fmt::Display) -> CallbackError {
     CallbackError::Failed(format!("the scoped limiter {what} do not decode: {error}"))
 }
 
+/// The descriptors an entry point checks and the team model scopes that count cached tokens.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Selected {
+    pub descriptors: Vec<Descriptor>,
+    pub cached_counting_scopes: BTreeSet<(String, String)>,
+}
+
 impl ParallelRequestLimiter {
     /// The descriptors an entry point checks, or the Python error the Python builder raised.
     pub fn scoped_descriptors(
         &self,
         inputs: &ScopedInputs,
-    ) -> Result<Result<Vec<Descriptor>, Abort>, CallbackError> {
+    ) -> Result<Result<Selected, Abort>, CallbackError> {
         let limits = inputs.key_limits.clone();
         let (rpm_limit_type, tpm_limit_type, model_has_failures) = match inputs.selection {
             Selection::Batch { .. } => (None, None, false),
@@ -142,7 +155,7 @@ impl ParallelRequestLimiter {
             .requested_model
             .as_deref()
             .filter(|model| !model.is_empty());
-        let built = match (Request {
+        let builder = Request {
             auth: &auth,
             rpm_limit_type: rpm_limit_type.as_deref(),
             tpm_limit_type: tpm_limit_type.as_deref(),
@@ -151,9 +164,8 @@ impl ParallelRequestLimiter {
             request: &request,
             requested_model,
             window_size: self.engine().settings().window_size,
-        })
-        .select(&inputs.selection)
-        {
+        };
+        let built = match builder.select(&inputs.selection) {
             Ok(built) => built,
             Err(BuildError::Python { exception, message }) => {
                 return Ok(Err(refusal::python_error(&exception, &message)));
@@ -161,7 +173,10 @@ impl ParallelRequestLimiter {
             Err(error) => return Err(CallbackError::Failed(error.to_string())),
         };
         match serde_json::from_value(Value::Array(built)) {
-            Ok(descriptors) => Ok(Ok(descriptors)),
+            Ok(descriptors) => Ok(Ok(Selected {
+                descriptors,
+                cached_counting_scopes: builder.cached_counting_scopes(),
+            })),
             Err(error) => {
                 let message = error.to_string();
                 match python_int_error(&message) {
@@ -180,8 +195,11 @@ impl ParallelRequestLimiter {
         state: Option<&LimiterState>,
         request: Option<&RequestRedis>,
     ) -> Result<Result<Scoped, Abort>, CallbackError> {
-        let descriptors = match self.scoped_descriptors(&inputs)? {
-            Ok(descriptors) => descriptors,
+        let Selected {
+            descriptors,
+            cached_counting_scopes,
+        } = match self.scoped_descriptors(&inputs)? {
+            Ok(selected) => selected,
             Err(abort) => return Ok(Err(abort)),
         };
         let ctx = Ctx {
@@ -189,8 +207,30 @@ impl ParallelRequestLimiter {
             request,
         };
         let empty = descriptors.is_empty();
+        let ceiling = inputs.lookups.ptu_ceiling.as_ref();
         let outcome = match inputs.action {
-            Action::Build => Outcome::Built,
+            Action::Build => Outcome::Built {
+                min_tpm_limit: min_tpm_limit(&descriptors, ceiling),
+            },
+            Action::ReserveSocketTurn(turn) => {
+                let amounts =
+                    match turn_amounts(&descriptors, ceiling, turn, &cached_counting_scopes) {
+                        Ok(amounts) => amounts,
+                        Err(abort) => return Ok(Err(*abort)),
+                    };
+                let increments: Vec<(i64, i64)> =
+                    amounts.iter().map(|amount| (0, *amount)).collect();
+                let response = self
+                    .engine()
+                    .atomic_check_and_increment(&descriptors, &increments, ctx)
+                    .await;
+                Outcome::ReservedTurn(reserved_turn(
+                    response,
+                    &descriptors,
+                    &amounts,
+                    self.engine().settings().window_size,
+                ))
+            }
             Action::FallbackTarget { model } => {
                 match self
                     .fallback_target_allowed(

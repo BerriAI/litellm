@@ -32,8 +32,8 @@ from claude_code.cli_driver import (
 
 AZURE_MODELS = [
     "claude-haiku-5-5-azure",
-    "claude-sonnet-5-5-azure",
-    "claude-opus-5-5-azure",
+    "claude-sonnet-5-6-azure",
+    "claude-opus-5-6-azure",
     "claude-fable-5-2-azure",
 ]
 
