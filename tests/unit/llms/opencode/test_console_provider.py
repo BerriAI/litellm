@@ -1504,7 +1504,6 @@ NATIVE_GEMINI_REPLY: Final[Mapping[str, object]] = {
 
 NATIVE_GEMINI_ROUTES: Final = [
     ("opencode", "https://opencode.ai/inference/google/v1beta/models/fixture-gemini", 0.0123),
-    ("opencode_go", "https://opencode.ai/inference/go/google/v1beta/models/fixture-gemini", 0.0456),
 ]
 
 
@@ -1570,7 +1569,7 @@ async def test_native_stream_generate_content_relays_upstream_events_and_bills_t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+@pytest.mark.parametrize("provider", ["opencode"])
 @pytest.mark.parametrize(
     ("session_args", "expected"),
     [
@@ -1586,6 +1585,36 @@ async def test_native_generate_content_only_sends_a_session_the_caller_supplied(
         route: Final = transport.post().mock(return_value=httpx.Response(200, json=NATIVE_GEMINI_REPLY))
         await agenerate_content(**_native_gemini_call_args(provider), **session_args)
     assert route.calls.last.request.headers.get("x-opencode-session") == expected
+
+
+@pytest.mark.asyncio
+async def test_go_generate_content_signs_an_open_tool_call_the_caller_sent_without_a_thought_signature(
+    opencode_catalog: None,
+) -> None:
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(200, json=upstream_reply("gemini", "fixture-gemini"))
+        )
+        await agenerate_content(
+            model="opencode_go/fixture-gemini",
+            contents=[
+                {"role": "user", "parts": [{"text": "Weather in Paris?"}]},
+                {"role": "model", "parts": [{"functionCall": {"name": "lookup", "args": {"city": "Paris"}}}]},
+                {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"temp": 21}}}]},
+            ],
+            tools=NATIVE_GEMINI_REQUEST["tools"],
+            api_key="console-key",
+            extra_headers={"x-opencode-session": "conversation-1"},
+        )
+    sent_parts: Final = [
+        part for content in json.loads(route.calls.last.request.content)["contents"] for part in content["parts"]
+    ]
+    signatures: Final = [
+        part.get("thoughtSignature") or part.get("thought_signature")
+        for part in sent_parts
+        if "functionCall" in part or "function_call" in part
+    ]
+    assert len(signatures) == 1 and signatures[0], sent_parts
 
 
 @pytest.mark.asyncio
