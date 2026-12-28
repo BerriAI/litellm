@@ -21,6 +21,8 @@ from .common_utils import (
     filter_claude_platform_request_body,
     resolve_unsupported_override,
 )
+from .messages_transformation import BedrockClaudePlatformMessagesConfig
+from .transformation import BedrockClaudePlatformConfig
 
 _CLAUDE_PLATFORM: Final = BedrockClaudePlatformMixin()
 _SIGNED_HEADERS: Final = TypeAdapter(dict[str, str])
@@ -83,7 +85,11 @@ class ClaudePlatformCountUpstream:
 
 class ClaudePlatformTokenCounter(BaseTokenCounter):
     def __init__(self) -> None:
-        self._counter: Final = AnthropicTokenCounter(upstream=ClaudePlatformCountUpstream())
+        self._counter: Final = AnthropicTokenCounter(
+            upstream=ClaudePlatformCountUpstream(),
+            chat_translator=BedrockClaudePlatformConfig(),
+            messages_translator=BedrockClaudePlatformMessagesConfig(),
+        )
 
     def should_use_token_counting_api(self, custom_llm_provider: str | None = None) -> bool:
         return self._counter.should_use_token_counting_api(custom_llm_provider)

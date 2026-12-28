@@ -1108,6 +1108,9 @@ async def _count_on_claude_platform(
     respond: GatewayResponder = _fake_claude_platform_count_gateway,
     context_management: object = None,
     model_to_use: str = "claude_platform/claude-sonnet-4-6",
+    messages: list[dict] | None = None,
+    tools: list[dict] | None = None,
+    messages_format: str = "anthropic",
 ):
     from litellm.llms.anthropic.count_tokens import handler as anthropic_count_tokens_handler
     from litellm.types.utils import CountContextManagement, LlmProviders
@@ -1123,10 +1126,12 @@ async def _count_on_claude_platform(
     ):
         result: Final = await counter.count_tokens(
             model_to_use=model_to_use,
-            messages=[{"role": "user", "content": "hello"}],
+            messages=messages or [{"role": "user", "content": "hello"}],
             contents=None,
             deployment={"litellm_params": {"model": "bedrock/claude_platform/claude-sonnet-4-6", **params}},
             request_model="claude-platform",
+            tools=tools,
+            messages_format=messages_format,
             context_management=(
                 None
                 if context_management is None
@@ -1297,6 +1302,66 @@ def test_chat_completion_claude_platform_signs_in_the_region_its_host_names():
 
     assert len(requests) == 1, requests
     assert "/eu-central-1/aws-external-anthropic/aws4_request" in requests[0]["headers"]["Authorization"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_chat_format_count_sends_the_messages_and_tools_chat_sends():
+    import litellm
+
+    chat_messages: Final = [
+        {"role": "user", "content": "What is the weather in Lyon?"},
+        {"role": "assistant", "content": "Let me check."},
+        {"role": "system", "content": "Answer in one sentence."},
+        {"role": "user", "content": "Go ahead."},
+    ]
+    strict_tool: Final = {
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Get the weather for a city",
+            "strict": True,
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
+        },
+    }
+    chat_requests: list[dict] = []
+    litellm.completion(
+        model="bedrock/claude_platform/claude-sonnet-4-6",
+        messages=chat_messages,
+        tools=[strict_tool],
+        max_tokens=10,
+        client=_sync_gateway_client(chat_requests, lambda url, headers, data: _anthropic_response(url)),
+        workspace_id="wrkspc_test",
+        **SIGV4_KWARGS,
+    )
+
+    result, count_requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        messages=chat_messages,
+        tools=[strict_tool],
+        messages_format="openai",
+    )
+
+    assert result.error is False
+    chat_body: Final = chat_requests[0]["body"]
+    count_body: Final = count_requests[0]["body"]
+    assert count_body["messages"] == chat_body["messages"]
+    assert count_body.get("system") == chat_body.get("system")
+    assert count_body["tools"] == chat_body["tools"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("claude_platform_count_env")
+async def test_claude_platform_count_keeps_a_region_written_in_the_model_id_as_inference_does():
+    result, requests = await _count_on_claude_platform(
+        {"workspace_id": "wrkspc_test", **SIGV4_KWARGS},
+        lambda url, headers, data: httpx.Response(200, json={"input_tokens": 12}, request=httpx.Request("POST", url)),
+        model_to_use="us-west-2/claude_platform/claude-sonnet-4-6",
+    )
+
+    assert result.error is False
+    assert requests[0]["body"]["model"] == "us-west-2/claude-sonnet-4-6"
 
 
 @pytest.mark.asyncio

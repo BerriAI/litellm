@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from types import MappingProxyType
-from typing import Final, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
 from pydantic import JsonValue
 
@@ -30,6 +30,10 @@ from litellm.llms.base_llm.base_utils import (
     optional_str,
 )
 from litellm.types.utils import CountContextManagement, LlmProviders, TokenCountMessagesFormat, TokenCountResponse
+
+if TYPE_CHECKING:
+    from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+    from litellm.llms.anthropic.messages.native.transformation import AnthropicMessagesConfig
 
 # Global handler instance - reuse across all token counting requests
 anthropic_count_tokens_handler: Final = AnthropicCountTokensHandler()
@@ -86,12 +90,21 @@ class AnthropicTokenCounter(BaseTokenCounter):
         self,
         client_oauth_token: str | None = None,
         upstream: AnthropicCountUpstream = ANTHROPIC_API_COUNT_UPSTREAM,
+        chat_translator: "AnthropicConfig | None" = None,
+        messages_translator: "AnthropicMessagesConfig | None" = None,
     ) -> None:
         self.client_oauth_token: Final = client_oauth_token
         self._upstream: Final = upstream
+        self._chat_translator: Final = chat_translator
+        self._messages_translator: Final = messages_translator
 
     def with_client_oauth_token(self, client_oauth_token: str) -> "AnthropicTokenCounter":
-        return AnthropicTokenCounter(client_oauth_token=client_oauth_token, upstream=self._upstream)
+        return AnthropicTokenCounter(
+            client_oauth_token=client_oauth_token,
+            upstream=self._upstream,
+            chat_translator=self._chat_translator,
+            messages_translator=self._messages_translator,
+        )
 
     def should_use_token_counting_api(
         self,
@@ -135,7 +148,13 @@ class AnthropicTokenCounter(BaseTokenCounter):
 
         litellm_params: Final = deployment_litellm_params(deployment)
         match translated := await anthropic_count_fields(
-            model_to_use, messages, system, tools, messages_format, AnthropicConfig(), chat_params
+            model_to_use,
+            messages,
+            system,
+            tools,
+            messages_format,
+            self._chat_translator or AnthropicConfig(),
+            chat_params,
         ):
             case ChatCountTranslationError():
                 return translated.response(request_model, model_to_use, "anthropic_api")
@@ -157,7 +176,7 @@ class AnthropicTokenCounter(BaseTokenCounter):
             return malformed.response(request_model, model_to_use, "anthropic_api")
 
         match options := await asyncify(messages_count_options)(
-            AnthropicMessagesConfig(),
+            self._messages_translator or AnthropicMessagesConfig(),
             model_to_use,
             messages,
             count_options,

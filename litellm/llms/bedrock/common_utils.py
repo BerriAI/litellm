@@ -2622,8 +2622,7 @@ class BedrockModelInfo(BaseLLMModelInfo):
         """
         Strip the Claude Platform route prefix from a Bedrock model name.
         """
-        _, route, platform_model = model.partition("claude_platform/")
-        return platform_model if route else model
+        return model.removeprefix("bedrock/").replace("claude_platform/", "", 1)
 
     @staticmethod
     def map_claude_platform_auth_params(passed_params: Mapping[str, object], optional_params: dict) -> dict:
