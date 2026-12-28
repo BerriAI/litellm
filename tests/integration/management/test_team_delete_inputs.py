@@ -187,6 +187,35 @@ def test_duplicate_ids_delete_once(gateway: Gateway, record_property: RecordProp
         assert len(tombstones) == 1, f"tombstone rows for {team}: {len(tombstones)}; {state}"
 
 
+def test_deleting_a_team_with_a_backslash_in_its_id_removes_its_deployment(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        name: Final = f"integration-{uuid.uuid4().hex}"
+        team: Final = _own_team(scenario, team_id=rf"{name}\sales", models=[])
+        created: Final = gateway.post(
+            "/model/new",
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": f"openai/{name}",
+                    "api_base": f"{gateway.upstream_url}/v1",
+                    "api_key": uuid.uuid4().hex,
+                },
+                "model_info": {"team_id": team},
+            },
+        )
+        model_id: Final = string_value(object_value(created["model_info"])["id"])
+        lookup: Final = 'SELECT model_id FROM "LiteLLM_ProxyModelTable" WHERE model_id = %s'
+        try:
+            assert read_rows(lookup, (model_id,)) == [{"model_id": model_id}]
+            response: Final = _delete(gateway, [team])
+            assert response.status_code == 200, response.text
+            assert _team_rows(team) == []
+            assert read_rows(lookup, (model_id,)) == []
+        finally:
+            if read_rows(lookup, (model_id,)):
+                scenario.delete_model(model_id)
+
+
 def test_missing_authorization_is_401(gateway: Gateway) -> None:
     response: Final = gateway.client.post("/team/delete", json={"team_ids": [UNKNOWN_TEAM]})
     assert response.status_code == 401, f"{response.status_code} {response.text}"

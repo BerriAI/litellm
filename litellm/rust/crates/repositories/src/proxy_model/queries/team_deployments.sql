@@ -5,4 +5,4 @@ SELECT to_jsonb(r) || jsonb_build_object(
     'updated_at', to_char(r."updated_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"')
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_ProxyModelTable" AS r
-WHERE r.model_name LIKE $1 || '%'
+WHERE starts_with(r.model_name, $1)
