@@ -269,8 +269,10 @@ def _warn_ip_allowlist_trusts_loopback_forwarders() -> None:
     )
 
 
-def warn_if_ip_allowlist_trusts_loopback_forwarders(environ: Mapping[str, str]) -> None:
-    if not any(name in environ for name in _FORWARDER_TRUST_ENV_VARS):
+def warn_if_ip_allowlist_trusts_loopback_forwarders(
+    environ: Mapping[str, str], use_x_forwarded_for: bool | None
+) -> None:
+    if use_x_forwarded_for is not True and not any(name in environ for name in _FORWARDER_TRUST_ENV_VARS):
         _warn_ip_allowlist_trusts_loopback_forwarders()
 
 
@@ -282,7 +284,7 @@ def enforce_key_ip_allowlist(
     if not allowed_ips:
         return
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ)
+    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
     client_ip: Final = get_request_ip_address(request, use_x_forwarded_for)
     try:
         client_address: Final = _parse_client_address(client_ip)
@@ -314,7 +316,7 @@ def _check_valid_ip(
     if allowed_ips is None:  # if not set, assume true
         return True, None
 
-    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ)
+    warn_if_ip_allowlist_trusts_loopback_forwarders(os.environ, use_x_forwarded_for)
     # if general_settings.get("use_x_forwarded_for") is True then use x-forwarded-for
     client_ip: Final = get_request_ip_address(request=request, use_x_forwarded_for=use_x_forwarded_for)
 

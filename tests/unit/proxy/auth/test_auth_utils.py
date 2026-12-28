@@ -155,13 +155,15 @@ LOOPBACK_FORWARDER_WARNING: Final = "allowed_ips is set and FORWARDED_ALLOW_IPS 
 
 
 @pytest.mark.parametrize(
-    ("environ", "allowlist", "warnings_seen"),
+    ("environ", "allowlist", "use_xff", "warnings_seen"),
     [
-        ({}, ["192.0.2.7"], 1),
-        ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], 0),
-        ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], 0),
-        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], 0),
-        ({}, None, 0),
+        ({}, ["192.0.2.7"], False, 1),
+        ({}, ["192.0.2.7"], None, 1),
+        ({}, ["192.0.2.7"], True, 0),
+        ({"FORWARDED_ALLOW_IPS": ""}, ["192.0.2.7"], False, 0),
+        ({"FORWARDED_ALLOW_IPS": "127.0.0.1,::1"}, ["192.0.2.7"], False, 0),
+        ({"UVICORN_FORWARDED_ALLOW_IPS": "127.0.0.1"}, ["192.0.2.7"], False, 0),
+        ({}, None, False, 0),
     ],
 )
 @pytest.mark.parametrize("check", ["general", "key"])
@@ -171,6 +173,7 @@ def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trust
     check: str,
     environ: Mapping[str, str],
     allowlist: list[str] | None,
+    use_xff: bool | None,
     warnings_seen: int,
 ) -> None:
     for name in ("FORWARDED_ALLOW_IPS", "UVICORN_FORWARDED_ALLOW_IPS"):
@@ -183,9 +186,9 @@ def test_ip_allowlist_tells_the_operator_once_when_loopback_forwarders_are_trust
     with caplog.at_level(logging.WARNING, logger="LiteLLM Proxy"):
         for _ in range(3):
             if check == "general":
-                assert _check_valid_ip(allowlist, request)[0] is True
+                assert _check_valid_ip(allowlist, request, use_xff)[0] is True
             else:
-                assert enforce_key_ip_allowlist(allowlist, request) is None
+                assert enforce_key_ip_allowlist(allowlist, request, use_xff) is None
 
     warnings: Final = [record for record in caplog.records if LOOPBACK_FORWARDER_WARNING in record.message]
     assert len(warnings) == warnings_seen
