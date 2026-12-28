@@ -162,6 +162,7 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
+import { maskFreeTeamPatch } from "./teamSavePatch";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
@@ -1056,7 +1057,12 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   };
 
   const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>) => {
-    await teamUpdateCall(token, updateData);
+    const patch = maskFreeTeamPatch(teamData?.team_info.metadata, updateData);
+    if (patch === null) {
+      await teamUpdateCall(token, updateData);
+    } else {
+      await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: patch });
+    }
     void queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     void invalidateTeamQueries(queryClient);
   };
