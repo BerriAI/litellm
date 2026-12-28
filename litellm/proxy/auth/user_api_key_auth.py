@@ -38,6 +38,7 @@ from litellm.constants import (
     LITELLM_PROXY_BUDGET_NAME,
     MODEL_GROUP_ALIAS_RESOLVED_SCOPE_KEY,
     URL_MODEL_ALIAS_TARGET_SCOPE_KEY,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
 )
 from litellm.integrations.otel.model.config import is_otel_v2_enabled
 from litellm.integrations.otel.runtime import (
@@ -1751,12 +1752,11 @@ def _reject_disallowed_iap_origin(request: Request, settings: Mapping[str, objec
 
 
 def _websocket_subprotocol_api_key(protocols: str) -> str | None:
-    prefix: Final = "openai-insecure-api-key."
     return next(
         (
-            protocol.removeprefix(prefix)
+            protocol.removeprefix(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
             for protocol in map(str.strip, protocols.split(","))
-            if protocol.startswith(prefix)
+            if protocol.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
         ),
         None,
     )
@@ -4029,18 +4029,18 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     """
     try:
         from litellm.integrations.otel.logger import fan_out_provider
-        from litellm.integrations.otel.plumbing.context import set_request_destinations
-        from litellm.integrations.otel.plumbing.providers import deliverable_destinations
+        from litellm.integrations.otel.plumbing.context import set_request_destinations, set_request_sampled_out
+        from litellm.integrations.otel.plumbing.providers import deliverable_destinations, sampled_out_destinations
         from litellm.proxy.litellm_pre_call_utils import (
             resolve_tenant_otel_destinations,
         )
 
-        set_request_destinations(
-            deliverable_destinations(
-                resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
-                fan_out_provider(),
-            )
+        destinations: Final = deliverable_destinations(
+            resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
+            fan_out_provider(),
         )
+        set_request_destinations(destinations)
+        set_request_sampled_out(*sampled_out_destinations(destinations, fan_out_provider()))
     except Exception as exc:  # noqa: BLE001  # telemetry routing is best-effort and must never break authentication
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 

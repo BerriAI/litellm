@@ -77,6 +77,7 @@ from litellm.llms.base_llm.bridges.completion_transformation import (
     CompletionTransformationBridge,
 )
 from litellm.llms.custom_httpx.sse_lines import split_sse_lines
+from litellm.llms.custom_httpx.stream_close import aclose_if_supported, close_if_supported
 from litellm.llms.vertex_ai.responses.transformation import is_vertex_muse_model
 from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.responses.instructions_length import with_long_instructions_in_input
@@ -263,6 +264,7 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
 
 
 _LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
 _REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
 
 
@@ -457,6 +459,12 @@ def _is_thinking_part(part: object) -> bool:
 
 def _is_replayed_as_reasoning(part: object, role: str) -> bool:
     return role == "assistant" and _is_thinking_part(part)
+
+
+def _is_reasoning_item_without_text(part: object) -> bool:
+    """A Responses API reasoning item replayed in message content, which has no content part to be sent as."""
+    fields: Final = as_str_mapping(part) or {}
+    return fields.get("type") == "reasoning" and not fields.get("text")
 
 
 def _thinking_parts_in_content(msg: object) -> tuple[object, ...]:
@@ -1755,7 +1763,7 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     llm_provider=_served_provider(litellm_params),
                 )
             verbose_logger.debug("Chat provider: dropping extra_body=%r under drop_params", sent_extra_body)
-        optional_params = self._extract_extra_body_params(optional_params)
+        optional_params = dict(self._extract_extra_body_params(optional_params))
         provider: Final = _served_provider(litellm_params)
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
@@ -1860,6 +1868,22 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         verbose_logger.debug("Chat provider: Final request model=%s, input_items=%s", api_model, len(input_items))
 
         self._merge_responses_api_request_into_request_data(request_data, responses_api_request)
+
+        remaining_extra_body: Final = as_str_mapping(typed_optional_params.get("extra_body"))
+        existing_extra_body: Final = as_str_mapping(request_data.get("extra_body"))
+        if remaining_extra_body or existing_extra_body:
+            merged_extra_body: Final = {
+                **{
+                    key: value
+                    for key, value in (existing_extra_body or {}).items()
+                    if key not in _RESERVED_EXTRA_BODY_PARAMS
+                },
+                **(remaining_extra_body or {}),
+            }
+            if merged_extra_body:
+                request_data["extra_body"] = merged_extra_body
+            else:
+                request_data.pop("extra_body", None)
 
         if headers:
             request_data["extra_headers"] = headers
@@ -2347,7 +2371,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     converted = self._convert_content_str_to_input_text(item, role)
                     result.append(converted)
                     verbose_logger.debug("Chat provider:   -> %s", converted)
-                elif is_unrendered_block_without_text(item) or _is_replayed_as_reasoning(item, role):
+                elif (
+                    is_unrendered_block_without_text(item)
+                    or _is_replayed_as_reasoning(item, role)
+                    or _is_reasoning_item_without_text(item)
+                ):
                     verbose_logger.debug("Chat provider:   block has no text to render; skipped")
                 elif isinstance(item, dict):
                     # Handle multimodal content
@@ -2480,18 +2508,24 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         return cast(list["ALL_RESPONSES_API_TOOL_PARAMS"], responses_tools)
 
-    def _extract_extra_body_params(self, optional_params: dict):
+    def _extract_extra_body_params(self, optional_params: Mapping[str, object]) -> Mapping[str, object]:
         """
         Extract extra_body from optional_params and separate supported Responses API params
         from unsupported ones. Supported params are moved to top-level optional_params,
         unsupported params remain in extra_body.
         """
         lifted: Final = _extra_body_params_to_lift(optional_params)
-        extra_body: Final = optional_params.pop("extra_body", None) or {}
-        for key in lifted:
-            extra_body.pop(key)
-        optional_params.update(lifted)
-        return optional_params
+        extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
+        remaining: Final = {
+            key: value
+            for key, value in extra_body.items()
+            if key not in lifted and key not in _RESERVED_EXTRA_BODY_PARAMS
+        }
+        return {
+            **{key: value for key, value in optional_params.items() if key != "extra_body"},
+            **lifted,
+            **({"extra_body": remaining} if remaining else {}),
+        }
 
     def map_reasoning_effort(
         self, reasoning_effort: object, model: str | None = None, custom_llm_provider: str | None = None
@@ -2625,20 +2659,6 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
 
         return result if result else None
 
-    def _map_responses_status_to_finish_reason(self, status: str | None) -> str:
-        """Map responses API status to chat completion finish_reason"""
-        if not status:
-            return "stop"
-
-        status_mapping: Final = {
-            "completed": "stop",
-            "incomplete": "length",
-            "failed": "stop",
-            "cancelled": "stop",
-        }
-
-        return status_mapping.get(status, "stop")
-
 
 class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
     def __init__(
@@ -2651,6 +2671,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         streams_reasoning_signatures: bool = False,
     ):
         super().__init__(streaming_response, sync_stream, json_mode)
+        self._relayed_stream: Final = streaming_response
         self._usage_counts_filler: Final = (
             streaming_response if isinstance(streaming_response, FillsMissingUsageCounts) else None
         )
@@ -2667,6 +2688,18 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._tool_arguments_streamed_outputs: frozenset[int] = frozenset()
         self._streamed_content_length: int = 0
         self._content_part_offsets: Mapping[tuple[int, int], int] = MappingProxyType({})
+
+    async def aclose(self) -> None:
+        try:
+            await aclose_if_supported(self._relayed_stream)
+        finally:
+            await super().aclose()
+
+    def close(self) -> None:
+        try:
+            close_if_supported(self._relayed_stream)
+        finally:
+            super().close()
 
     def _handle_string_chunk(
         self, str_line: Union[str, "BaseModel"]

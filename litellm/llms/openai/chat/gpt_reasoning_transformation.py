@@ -205,11 +205,6 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
         return "gpt-5" in model and "search" in model
 
     @classmethod
-    def is_model_gpt_5_codex_model(cls, model: str) -> bool:
-        """Check if the model is specifically a GPT-5 Codex variant."""
-        return "gpt-5-codex" in model
-
-    @classmethod
     def is_model_gpt_5_2_model(cls, model: str) -> bool:
         """Check if the model is a gpt-5.2 variant (including pro)."""
         model_name: Final = model.split("/")[-1]
@@ -311,10 +306,6 @@ class OpenAIGPT5Config(OpenAIGPTConfig):
             custom_llm_provider=None,
             key=f"supports_{level}_reasoning_effort",
         )
-
-    @classmethod
-    def _is_reasoning_effort_level_explicitly_disabled(cls, model: str, level: str) -> bool:
-        return cls.is_reasoning_effort_level_explicitly_disabled(model, level)
 
     @classmethod
     def row_declared_reasoning_efforts(cls, model: str) -> tuple[str, ...] | None:

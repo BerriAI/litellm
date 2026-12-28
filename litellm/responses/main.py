@@ -100,6 +100,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    routes_to_snowflake,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -133,6 +134,7 @@ from litellm.types.llms.openai import (
 if TYPE_CHECKING:
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -650,6 +652,7 @@ async def aresponses_api_with_mcp(
                         tool_results=tool_results,
                         original_input=input,
                         preserve_reasoning=not chains_on_first_round,
+                        text_before_reasoning=routes_to_snowflake(model, custom_llm_provider),
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)
@@ -2103,6 +2106,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,
@@ -3508,6 +3512,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_socket_model_check: "ResponsesWsModelCheck | None" = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3619,5 +3624,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        socket_model_check=responses_ws_socket_model_check,
         **remaining_kwargs,
     )

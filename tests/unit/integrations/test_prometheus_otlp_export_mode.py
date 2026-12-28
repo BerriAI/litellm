@@ -1,5 +1,6 @@
 """PrometheusLogger with ``prometheus_metrics_export_mode`` set to push over OTLP."""
 
+import asyncio
 import json
 import os
 import shutil
@@ -16,7 +17,9 @@ from prometheus_client.metrics_core import Metric
 
 import litellm
 from litellm.integrations.prometheus import PrometheusLogger
+from litellm.integrations.prometheus_helpers.event_loop_lag import EVENT_LOOP_LAG_METRIC, sample_event_loop_lag
 from litellm.integrations.prometheus_helpers.metrics_export_mode import store_prometheus_startup_settings
+from litellm.integrations.prometheus_helpers.otlp_push_metrics import PushedSeriesStore, pushed_metric_classes
 from litellm.proxy import proxy_server
 from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 from litellm.proxy.proxy_cli import ProxyInitializationHelpers
@@ -104,6 +107,52 @@ async def test_closing_the_proxy_pushes_the_last_window_and_ends_the_push_thread
 
     assert [value for push in exporter.pushes for _, value in _points(push, name)] == [3]
     assert logger.otlp_metrics_pusher.wait_until_stopped(timeout=5)
+
+
+def _lag_samplers() -> frozenset[asyncio.Task[object]]:
+    return frozenset(
+        task
+        for task in asyncio.all_tasks()
+        if getattr(task.get_coro(), "__name__", "") == sample_event_loop_lag.__name__
+    )
+
+
+async def test_otlp_mode_samples_the_event_loop_lag_for_every_logger_built_on_one_loop(
+    pushing_logger: PushingLogger,
+) -> None:
+    before: Final = _lag_samplers()
+
+    first, _ = pushing_logger("otlp")
+    second, _ = pushing_logger("otlp")
+    started: Final = _lag_samplers() - before
+    await first.async_close_proxy()
+    await second.async_close_proxy()
+    await asyncio.sleep(0)
+
+    assert len(started) == 2
+    assert all(sampler.cancelled() for sampler in started)
+    assert REGISTRY.get_sample_value(EVENT_LOOP_LAG_METRIC) is None
+
+
+async def test_a_pushed_only_gauge_carries_the_sampled_event_loop_lag_to_the_next_push() -> None:
+    store: Final = PushedSeriesStore(gauge_ttl_seconds=None)
+    gauge: Final = pushed_metric_classes(store, keeps_prometheus=False).gauge(
+        EVENT_LOOP_LAG_METRIC, "lag", multiprocess_mode="liveall"
+    )
+    clock: Final = iter((10.0, 13.5, 13.5))
+    samples_left: Final = iter(range(1))
+
+    async def sleep_until_the_readings_run_out(seconds: float) -> None:
+        if next(samples_left, None) is None:
+            raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await sample_event_loop_lag(
+            gauge, interval_seconds=1.0, clock=lambda: next(clock), sleep=sleep_until_the_readings_run_out
+        )
+
+    assert store.drain().gauges == {EVENT_LOOP_LAG_METRIC: {(): 2.5}}
+    assert REGISTRY.get_sample_value(EVENT_LOOP_LAG_METRIC) is None
 
 
 def test_default_mode_creates_no_pusher_and_serves_the_scrape() -> None:
