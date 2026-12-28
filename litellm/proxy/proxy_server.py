@@ -18650,6 +18650,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -23357,6 +23358,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }

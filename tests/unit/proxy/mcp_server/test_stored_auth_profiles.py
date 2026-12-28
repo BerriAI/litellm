@@ -219,7 +219,7 @@ def test_rows_that_do_not_parse_after_encryption_are_refused() -> None:
     assert encrypt_auth_profiles(
         "tickets", [_STATIC], None, signing_key=_KEY, encrypt=encrypt_to_a_number
     ) == InvalidAuthProfiles(
-        "additional_auth[0].authentication_token of MCP server 'tickets' is invalid: Input should be a valid string"
+        "auth_profiles[0].authentication_token of MCP server 'tickets' is invalid: Input should be a valid string"
     )
 
 
@@ -250,7 +250,7 @@ def test_a_stored_set_that_cannot_be_read_inherits_nothing_but_does_not_block_a_
     assert encrypt_auth_profiles("tickets", [], stored, signing_key=_KEY) == ()
 
 
-_NOT_A_LIST: Final = "additional_auth of MCP server 'tickets' must be a list"
+_NOT_A_LIST: Final = "auth_profiles of MCP server 'tickets' must be a list"
 
 
 @pytest.mark.parametrize(
@@ -260,7 +260,7 @@ _NOT_A_LIST: Final = "additional_auth of MCP server 'tickets' must be a list"
         (None, _NOT_A_LIST),
         (
             [{"id": "Read", "auth_type": "future_type"}],
-            "additional_auth[0] of MCP server 'tickets' is invalid: Unknown auth type",
+            "auth_profiles[0] of MCP server 'tickets' is invalid: Unknown auth type",
         ),
     ),
 )
@@ -300,13 +300,13 @@ def test_a_column_with_no_profiles_decrypts_to_no_profiles() -> None:
 
 def test_a_malformed_stored_set_refuses_the_read() -> None:
     assert decrypt_auth_profiles("tickets", False, signing_key=_KEY) == InvalidAuthProfiles(
-        "additional_auth of MCP server 'tickets' must be a list"
+        "auth_profiles of MCP server 'tickets' must be a list"
     )
 
 
 def test_an_entry_whose_accounts_were_never_read_is_unreadable_until_a_read_succeeds() -> None:
     server: Final = MCPServer(server_id="tickets", name="tickets", transport="http")
     unread: Final = with_stored_auth_profiles(server, None, None)
-    assert (unread.additional_auth, unread.auth_profiles_unreadable) == (None, True)
+    assert (unread.auth_profiles, unread.auth_profiles_unreadable) == (None, True)
     read: Final = with_stored_auth_profiles(unread, {}, unread)
-    assert (read.additional_auth, read.auth_profiles_unreadable) == (None, False)
+    assert (read.auth_profiles, read.auth_profiles_unreadable) == (None, False)

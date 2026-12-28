@@ -554,6 +554,15 @@
       "add": "添加",
       "addAgent": "添加 {{name}}",
       "actionsFor": "{{name}} 的操作",
+      "openAgent": "打开智能体",
+      "added": "已添加 {{name}}",
+      "nameTaken": "已存在名为 {{name}} 的智能体",
+      "typesUnavailable": "无法加载智能体类型",
+      "name": "名称",
+      "callKey": "凭据（可选）",
+      "callKeyHint": "LiteLLM 用它调用此智能体。如果跳过，LiteLLM 将使用服务器自己的 {{cloud}} 访问权限。",
+      "mayBe": "LiteLLM 中可能已有此智能体：{{names}}。",
+      "moreOptions": "更多选项",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -613,7 +622,10 @@
         "many": "无法扫描 {{count}} 个账户",
         "denied": "访问被拒绝。请检查凭据 {{credential}} 是否有权列出智能体。",
         "view": "查看账户"
-      }
+      },
+      "addTitle": "添加智能体",
+      "from": "来自 {{account}} 的 {{name}}",
+      "callKeyPlaceholder": "选择凭据"
     },
     "killSwitchConfig": {
       "authTypes": {
@@ -3308,6 +3320,7 @@
           "organization": "组织预算",
           "user": "用户预算"
         },
+        "windowScope": "{{scope}}（每 {{duration}}）",
         "throttlesInstead": "{{scope}}，限流而非拦截",
         "throttled": "已限流",
         "blocking": "正在拦截请求",
@@ -10224,7 +10237,8 @@
         "user": "用户"
       },
       "memberAlias": "{{team}} 中的 {{member}}",
-      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算："
+      "intro": "此密钥未单独设置预算，但其费用仍计入以下预算：",
+      "introWithKeyBudget": "此密钥的费用还计入以下预算："
     },
     "appliedBudgets": {
       "title": "适用的预算",
@@ -10335,7 +10349,9 @@
         "memberBudget": "· {{spend}} / ${{budget}}（团队成员）",
         "ofBudget": "/ ${{budget}}",
         "meterValue": "{{spend}} / ${{budget}}",
-        "memberSpend": "团队成员费用 {{spend}}"
+        "memberSpend": "团队成员费用 {{spend}}",
+        "windowBudget": "· {{spend}} / ${{budget}}（每 {{duration}}）",
+        "windowLimit": "· ${{budget}}（每 {{duration}}）"
       },
       "userPopoverCell": {
         "userAlias": "用户别名",
@@ -14059,7 +14075,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "你的角色允许修改其中部分设置，其他设置为只读。",
+      "roleNotice": "你的角色涵盖其中部分设置，其他设置为只读。",
       "toasts": {
         "conflict": "你编辑的设置已被其他人更改。请重新打开服务器，查看最新设置后再保存。",
         "noChanges": "没有需要保存的更改",
@@ -14502,7 +14518,7 @@
       "description": "任何能访问网关的人都可在没有 LiteLLM 密钥的情况下调用此服务器。调用方的 Authorization 请求头会原样转发至上游，密钥和团队级速率限制及费用追踪不再适用，认证完全由上游负责。如果仍需 LiteLLM 认证，请选择 OAuth 委托。"
     },
     "servers": {
-      "permissionsUnavailable": "无法加载您的权限。您的角色允许的某些操作可能未显示。请重新加载页面重试。",
+      "permissionsUnavailable": "无法加载您的权限。某些操作可能未显示。请重新加载页面重试。",
       "sort": {
         "label": "排序",
         "options": {
@@ -15463,6 +15479,7 @@
       "authRequired": "需要身份认证",
       "authenticateToView": "认证后查看可用工具",
       "authenticateUpstream": "通过上游提供商认证后查看可用工具",
+      "viewOnly": "你可以查看此工具，但不能调用。调用它需要有此服务器的访问权限。",
       "authorize": "授权",
       "searchPlaceholder": "搜索工具…",
       "loading": "正在加载工具…",
@@ -22436,8 +22453,8 @@
     "roles": {
       "gone": "此角色已不存在。",
       "intro": "可在用户页面分配的权限组合。仅在用户处于登录状态时生效，绝不通过 API 密钥生效。",
-      "trusted": "高信任",
-      "trustedHint": "高信任权限可实际控制网关，请谨慎授予。",
+      "sensitive": "敏感",
+      "sensitiveHint": "敏感权限可实际控制网关，请谨慎授予。",
       "loading": "正在加载角色",
       "delete": "删除",
       "columns": {

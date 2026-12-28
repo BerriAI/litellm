@@ -19,7 +19,7 @@ export const groupByArea = <T>(items: readonly T[], areaOfItem: (item: T) => Per
     (group) => group.items.length > 0,
   );
 
-export const roleAreas = (role: { permissions: readonly string[] }) =>
+export const roleAreas = <Name extends string>(role: { permissions: readonly Name[] }) =>
   groupByArea(
     role.permissions.map((name) => ({ name, area: areaOf(name) })),
     ({ area }) => area,

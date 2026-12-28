@@ -122,6 +122,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -3063,6 +3064,10 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
+    is_proxy_admin: Final = user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN
+    stored_credential_name_rejection: Final = getattr(request.state, "stored_credential_name_rejection", None)
+    if not sub_call and isinstance(stored_credential_name_rejection, str) and not is_proxy_admin:
+        raise StoredCredentialNameRejected(stored_credential_name_rejection)
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
         is_request_body_safe(
@@ -3073,6 +3078,7 @@ async def run_centralized_common_checks(
             route=route,
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            admits_stored_credential_name=is_proxy_admin,
         )
 
     # Public routes (e.g. /health/liveness) are exempt from
@@ -4036,18 +4042,18 @@ def _seed_request_destinations(user_api_key_dict: UserAPIKeyAuth, request: Reque
     """
     try:
         from litellm.integrations.otel.logger import fan_out_provider
-        from litellm.integrations.otel.plumbing.context import set_request_destinations
-        from litellm.integrations.otel.plumbing.providers import deliverable_destinations
+        from litellm.integrations.otel.plumbing.context import set_request_destinations, set_request_sampled_out
+        from litellm.integrations.otel.plumbing.providers import deliverable_destinations, sampled_out_destinations
         from litellm.proxy.litellm_pre_call_utils import (
             resolve_tenant_otel_destinations,
         )
 
-        set_request_destinations(
-            deliverable_destinations(
-                resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
-                fan_out_provider(),
-            )
+        destinations: Final = deliverable_destinations(
+            resolve_tenant_otel_destinations(user_api_key_dict, safe_get_request_headers(request)),
+            fan_out_provider(),
         )
+        set_request_destinations(destinations)
+        set_request_sampled_out(*sampled_out_destinations(destinations, fan_out_provider()))
     except Exception as exc:  # noqa: BLE001  # telemetry routing is best-effort and must never break authentication
         verbose_proxy_logger.debug("OTel V2: tenant destination resolution failed: %s", exc)
 

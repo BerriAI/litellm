@@ -39,15 +39,18 @@ _NOT_FOR_LIMITED_KEYS: Final = frozenset(
         Permission.MCP_SUBMISSION_READ,
         Permission.MCP_AUDIT_READ,
         Permission.MCP_TOOLSET_READ,
-        Permission.MCP_TOOLSET_WRITE,
+        Permission.MCP_TOOLSET_CREATE,
+        Permission.MCP_TOOLSET_UPDATE,
+        Permission.MCP_TOOLSET_DELETE,
         Permission.MCP_SERVER_DELETE,
-        Permission.MCP_SUBMISSION_DECIDE,
+        Permission.MCP_SUBMISSION_APPROVE,
         Permission.GUARDRAIL_READ,
         Permission.GUARDRAIL_TEST,
         Permission.GUARDRAIL_CREATE,
         Permission.GUARDRAIL_UPDATE,
         Permission.GUARDRAIL_DELETE,
-        Permission.GUARDRAIL_APPROVE,
+        Permission.GUARDRAIL_SUBMISSION_READ,
+        Permission.GUARDRAIL_SUBMISSION_APPROVE,
     }
 )
 # The table does not exist, or the gateway's database login was never given it.

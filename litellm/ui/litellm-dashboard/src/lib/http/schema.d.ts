@@ -7526,7 +7526,10 @@ export interface paths {
         put?: never;
         /**
          * Approve Guardrail Submission
-         * @description Approve a pending guardrail submission: set status to active and initialize in memory (admin only).
+         * @description Approve a pending guardrail submission: set status to active and initialize in memory.
+         *
+         *     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
+         *     ``enable_roles``).
          */
         post: operations["approve_guardrail_submission_guardrails_submissions__guardrail_id__approve_post"];
         delete?: never;
@@ -7546,7 +7549,10 @@ export interface paths {
         put?: never;
         /**
          * Reject Guardrail Submission
-         * @description Reject a guardrail submission (admin only).
+         * @description Reject a guardrail submission.
+         *
+         *     For proxy admins, and users holding a role with ``guardrail.submission.approve`` (roles are in beta and need
+         *     ``enable_roles``).
          */
         post: operations["reject_guardrail_submission_guardrails_submissions__guardrail_id__reject_post"];
         delete?: never;
@@ -11039,6 +11045,62 @@ export interface paths {
         patch: operations["update_customer_team_management_v1_customer_teams__customer_team_id__patch"];
         trace?: never;
     };
+    "/management/v1/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Roles
+         * @description List the roles, the templates to start one from and every permission a role can contain. Proxy admins only.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        get: operations["list_roles_management_v1_roles_get"];
+        put?: never;
+        /**
+         * Create Role
+         * @description Create a role from a list of permissions. Proxy admins only, and it needs an enterprise license.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        post: operations["create_role_management_v1_roles_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/roles/{role_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Update Role
+         * @description Replace a role's name, description and permissions. Refused if it changed since `version`.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        put: operations["update_role_management_v1_roles__role_id__put"];
+        post?: never;
+        /**
+         * Delete Role
+         * @description Delete a role that nobody holds. Proxy admins only.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        delete: operations["delete_role_management_v1_roles__role_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/management/v1/spend_logs/end_users": {
         parameters: {
             query?: never;
@@ -11297,6 +11359,78 @@ export interface paths {
         put?: never;
         post?: never;
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/users/me/permissions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get My Permissions
+         * @description What the dashboard offers the signed-in user. A proxy admin holds everything.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        get: operations["get_my_permissions_management_v1_users_me_permissions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/users/{user_id}/roles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List User Roles
+         * @description List the roles a user holds and who gave them. Proxy admins only.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        get: operations["list_user_roles_management_v1_users__user_id__roles_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/management/v1/users/{user_id}/roles/{role_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Assign Role
+         * @description Give a user a role. Proxy admins only, and it needs an enterprise license.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        put: operations["assign_role_management_v1_users__user_id__roles__role_id__put"];
+        post?: never;
+        /**
+         * Unassign Role
+         * @description Take a role from a user. Proxy admins only. Needs no license, so power can always be taken away.
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        delete: operations["unassign_role_management_v1_users__user_id__roles__role_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -23551,6 +23685,28 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/mcp/logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch Mcp Tool Calls
+         * @description Everyone's MCP tool calls, newest first, without arguments or results
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        get: operations["fetch_mcp_tool_calls_v1_mcp_logs_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/mcp/make_public": {
         parameters: {
             query?: never;
@@ -23813,7 +23969,7 @@ export interface paths {
         get?: never;
         /**
          * Approve Mcp Server Submission
-         * @description Approve a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/approve.
+         * @description Approve a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/approve.
          */
         put: operations["approve_mcp_server_submission_v1_mcp_server__server_id__approve_put"];
         post?: never;
@@ -23901,9 +24057,31 @@ export interface paths {
         get?: never;
         /**
          * Reject Mcp Server Submission
-         * @description Reject a pending MCP server submission (admin only). Mirrors PUT /guardrails/{id}/reject.
+         * @description Reject a pending MCP server submission, as a proxy admin or with mcp.submission.approve (roles are in beta and need `enable_roles`). Mirrors PUT /guardrails/{id}/reject.
          */
         put: operations["reject_mcp_server_submission_v1_mcp_server__server_id__reject_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/mcp/server/{server_id}/tools": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Fetch Mcp Server Tools
+         * @description The tools a registered server serves, for callers who manage MCP rather than call it
+         *
+         *     Beta: answers 404 unless `general_settings.enable_roles` is true.
+         */
+        get: operations["fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get"];
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -28733,7 +28911,6 @@ export interface components {
         };
         /** AdminNewMCPServerRequest */
         AdminNewMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -28752,6 +28929,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -30492,6 +30670,30 @@ export interface components {
          * @enum {string}
          */
         ArtifactVisibility: "private" | "team" | "org" | "everyone" | "public";
+        /** AssignedRoleResponse */
+        AssignedRoleResponse: {
+            /** Assigned By */
+            assigned_by: string;
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Known
+             * @description False when no role has this id. It grants nothing
+             */
+            known: boolean;
+            /** Name */
+            name: string | null;
+            /** Role Id */
+            role_id: string;
+        };
+        /** AssignedRolesResponse */
+        AssignedRolesResponse: {
+            /** Roles */
+            roles: components["schemas"]["AssignedRoleResponse"][];
+        };
         /**
          * AttachmentImpactResponse
          * @description Response for estimating the impact of a policy attachment.
@@ -34820,6 +35022,12 @@ export interface components {
              */
             enable_public_model_hub: boolean;
             /**
+             * Enable Roles
+             * @description Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.
+             * @default false
+             */
+            enable_roles: boolean;
+            /**
              * Enforce Fallback Model Access
              * @description If True, router fallbacks configured in router_settings are only attempted when the calling key (and its team and project) is allowed to call the fallback model; unauthorized fallback targets are skipped and the primary model's error is returned. Default is True. Set False to disable fallback model access enforcement.
              */
@@ -36154,6 +36362,18 @@ export interface components {
             key?: string | null;
             /** Token */
             token?: string | null;
+        };
+        /** CreateRoleRequest */
+        CreateRoleRequest: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: components["schemas"]["Permission"][];
         };
         /** CreateSearchToolRequest */
         CreateSearchToolRequest: {
@@ -39115,6 +39335,20 @@ export interface components {
             ip: string;
         };
         /**
+         * Icon
+         * @description An optionally-sized icon for display in a user interface (2025-11-25+).
+         */
+        Icon: {
+            /** Mimetype */
+            mimeType?: string | null;
+            /** Sizes */
+            sizes?: string[] | null;
+            /** Src */
+            src: string;
+            /** Theme */
+            theme?: ("light" | "dark") | null;
+        };
+        /**
          * ImageGeneration
          * @description A tool that generates images using the GPT image models.
          */
@@ -40012,6 +40246,38 @@ export interface components {
             self: string;
         };
         /**
+         * ListMCPToolsRestAPIResponseObject
+         * @description Object returned by the /tools/list REST API route.
+         */
+        ListMCPToolsRestAPIResponseObject: {
+            /** Meta */
+            _meta?: {
+                [key: string]: unknown;
+            } | null;
+            annotations?: components["schemas"]["ToolAnnotations"] | null;
+            /** Description */
+            description?: string | null;
+            execution?: components["schemas"]["ToolExecution"] | null;
+            /** Icons */
+            icons?: components["schemas"]["Icon"][] | null;
+            /** Inputschema */
+            inputSchema: {
+                [key: string]: unknown;
+            };
+            /** Mcp Info */
+            mcp_info?: {
+                [key: string]: unknown;
+            } | null;
+            /** Name */
+            name: string;
+            /** Outputschema */
+            outputSchema?: {
+                [key: string]: unknown;
+            } | null;
+            /** Title */
+            title?: string | null;
+        };
+        /**
          * ListMeta
          * @description Page-mode counterpart to `PageMeta`: an entity list pays for the COUNT(*) so the table can show a page count.
          */
@@ -40647,6 +40913,8 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            /** Auth Profiles */
+            auth_profiles?: components["schemas"]["ProfileView"][] | "unreadable" | null;
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -40660,6 +40928,11 @@ export interface components {
             byok_api_key_help_url?: string | null;
             /** Byok Description */
             byok_description?: string[];
+            /**
+             * Can Add To Toolset
+             * @description Whether the caller's roles let them put a tool of this server in a toolset. Set only for a caller who changes toolsets through a role.
+             */
+            can_add_to_toolset?: boolean | null;
             /** Command */
             command?: string | null;
             /** Connected App Reachable */
@@ -43756,6 +44029,11 @@ export interface components {
              */
             value: string;
         };
+        /**
+         * MCPAuth
+         * @enum {string}
+         */
+        MCPAuth: "none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate";
         /** MCPCatalogInstallRequest */
         MCPCatalogInstallRequest: {
             /**
@@ -45373,6 +45651,11 @@ export interface components {
             /** Source */
             source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
         };
+        /** MyPermissionsResponse */
+        MyPermissionsResponse: {
+            /** Permissions */
+            permissions: components["schemas"]["Permission"][];
+        };
         /**
          * NamespaceTool
          * @description Groups function/custom tools under a shared namespace.
@@ -45540,7 +45823,6 @@ export interface components {
         };
         /** NewMCPServerRequest */
         NewMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -45559,6 +45841,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -47886,6 +48169,23 @@ export interface components {
             traffic: components["schemas"]["AlertThreshold"];
         };
         /**
+         * Permission
+         * @description One operation. A released name never changes meaning: new power is a new name.
+         * @enum {string}
+         */
+        Permission: "mcp.server.read" | "mcp.server.config.read" | "mcp.toolset.read" | "mcp.server.health.run" | "mcp.server.limits.update" | "mcp.server.metadata.update" | "mcp.server.connection.update" | "mcp.server.create" | "mcp.server.delete" | "mcp.toolset.create" | "mcp.toolset.update" | "mcp.toolset.delete" | "mcp.submission.read" | "mcp.submission.approve" | "mcp.logs.read" | "mcp.audit.read" | "guardrail.read" | "guardrail.test" | "guardrail.create" | "guardrail.update" | "guardrail.delete" | "guardrail.submission.read" | "guardrail.submission.approve";
+        /** PermissionResponse */
+        PermissionResponse: {
+            /** Description */
+            description: string;
+            name: components["schemas"]["Permission"];
+            /**
+             * Sensitive
+             * @description Gives real power over the gateway, so grant it with care
+             */
+            sensitive: boolean;
+        };
+        /**
          * PiiAction
          * @enum {string}
          */
@@ -48803,6 +49103,23 @@ export interface components {
                 number,
                 number
             ];
+        };
+        /**
+         * ProfileView
+         * @description A named account as answers show it: never a secret or a client id.
+         */
+        ProfileView: {
+            auth_type: components["schemas"]["MCPAuth"];
+            /** Id */
+            id: string;
+            /** Oauth2 Flow */
+            oauth2_flow?: "client_credentials" | null;
+            /** Scopes */
+            scopes?: string[] | null;
+            /** Token Endpoint Auth Method */
+            token_endpoint_auth_method?: ("client_secret_basic" | "client_secret_post") | null;
+            /** Token Url */
+            token_url?: string | null;
         };
         /** Prompt */
         Prompt: {
@@ -51902,6 +52219,43 @@ export interface components {
                 [key: string]: string[];
             };
         };
+        /** RoleResponse */
+        RoleResponse: {
+            /** Description */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: components["schemas"]["Permission"][];
+            /** Role Id */
+            role_id: string;
+            /**
+             * Version
+             * @description Send it back to change the role
+             */
+            version: number;
+        };
+        /** RoleTemplateResponse */
+        RoleTemplateResponse: {
+            /** Description */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: components["schemas"]["Permission"][];
+        };
+        /** RolesResponse */
+        RolesResponse: {
+            /** Permissions */
+            permissions: components["schemas"]["PermissionResponse"][];
+            /** Roles */
+            roles: components["schemas"]["RoleResponse"][];
+            /**
+             * Templates
+             * @description Starting points for a new role. They grant nothing
+             */
+            templates: components["schemas"]["RoleTemplateResponse"][];
+        };
         /** RouterFieldsResponse */
         RouterFieldsResponse: {
             /**
@@ -52689,6 +53043,11 @@ export interface components {
             search_tool_name?: string | null;
             /** Timeout */
             timeout?: number | null;
+        };
+        /** ServerToolsResponse */
+        ServerToolsResponse: {
+            /** Tools */
+            tools: components["schemas"]["ListMCPToolsRestAPIResponseObject"][];
         };
         /** ServiceConnection */
         ServiceConnection: {
@@ -55967,6 +56326,70 @@ export interface components {
             total_tokens: number;
         };
         /**
+         * ToolAnnotations
+         * @description Additional properties describing a Tool to clients.
+         *
+         *     NOTE: all properties in ToolAnnotations are **hints**.
+         *     They are not guaranteed to provide a faithful description of
+         *     tool behavior (including descriptive properties like `title`).
+         *
+         *     Clients should never make tool use decisions based on ToolAnnotations
+         *     received from untrusted servers.
+         */
+        ToolAnnotations: {
+            /** Destructivehint */
+            destructiveHint?: boolean | null;
+            /** Idempotenthint */
+            idempotentHint?: boolean | null;
+            /** Openworldhint */
+            openWorldHint?: boolean | null;
+            /** Readonlyhint */
+            readOnlyHint?: boolean | null;
+            /** Title */
+            title?: string | null;
+        };
+        /** ToolCall */
+        ToolCall: {
+            /**
+             * Ended At
+             * Format: date-time
+             */
+            ended_at: string;
+            /** Error Code */
+            error_code: string | null;
+            /**
+             * Error Message
+             * @description Why the call failed, in the gateway's words
+             */
+            error_message: string | null;
+            /** Request Id */
+            request_id: string;
+            /** Server Id */
+            server_id: string | null;
+            /** Server Name */
+            server_name: string | null;
+            /**
+             * Started At
+             * Format: date-time
+             */
+            started_at: string;
+            /** Status */
+            status: string;
+            /** Team Id */
+            team_id: string | null;
+            /** Tool */
+            tool: string | null;
+            /** User Id */
+            user_id: string | null;
+        };
+        /** ToolCallPage */
+        ToolCallPage: {
+            /** Calls */
+            calls: components["schemas"]["ToolCall"][];
+            /** Next Cursor */
+            next_cursor: string | null;
+        };
+        /**
          * ToolChoiceAllowedParam
          * @description Constrains the tools available to the model to a pre-defined set.
          */
@@ -56089,6 +56512,14 @@ export interface components {
             user_email?: string | null;
             /** User Id */
             user_id: string;
+        };
+        /**
+         * ToolExecution
+         * @description Execution-related properties for a tool (2025-11-25 only).
+         */
+        ToolExecution: {
+            /** Tasksupport */
+            taskSupport?: ("forbidden" | "optional" | "required") | null;
         };
         /** ToolFunction */
         ToolFunction: {
@@ -56851,6 +57282,12 @@ export interface components {
              * @default false
              */
             enable_change_requests: boolean;
+            /**
+             * Enable Roles
+             * @description Beta. Whether `general_settings.enable_roles` is on
+             * @default false
+             */
+            enable_roles: boolean;
             /** Field Schema */
             field_schema: {
                 [key: string]: unknown;
@@ -57243,7 +57680,6 @@ export interface components {
         };
         /** UpdateMCPServerRequest */
         UpdateMCPServerRequest: {
-            additional_auth?: components["schemas"]["JsonValue"];
             /** Alias */
             alias?: string | null;
             /**
@@ -57257,6 +57693,7 @@ export interface components {
             args?: string[];
             /** Audience */
             audience?: string | null;
+            auth_profiles?: components["schemas"]["JsonValue"];
             /** Auth Type */
             auth_type?: ("none" | "api_key" | "bearer_token" | "basic" | "authorization" | "oauth2" | "aws_sigv4" | "token" | "oauth2_token_exchange" | "oauth2_id_jag" | "true_passthrough" | "oauth_delegate") | null;
             /** Authorization Url */
@@ -57545,6 +57982,20 @@ export interface components {
              * @description List of model group names to make public
              */
             model_groups: string[];
+        };
+        /** UpdateRoleRequest */
+        UpdateRoleRequest: {
+            /**
+             * Description
+             * @default
+             */
+            description: string;
+            /** Name */
+            name: string;
+            /** Permissions */
+            permissions: components["schemas"]["Permission"][];
+            /** Version */
+            version: number;
         };
         /**
          * UpdateRouterConfig
@@ -72210,7 +72661,10 @@ export interface operations {
     };
     approve_guardrail_submission_guardrails_submissions__guardrail_id__approve_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 guardrail_id: string;
@@ -72241,7 +72695,10 @@ export interface operations {
     };
     reject_guardrail_submission_guardrails_submissions__guardrail_id__reject_post: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 guardrail_id: string;
@@ -77346,6 +77803,123 @@ export interface operations {
             };
         };
     };
+    list_roles_management_v1_roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RolesResponse"];
+                };
+            };
+        };
+    };
+    create_role_management_v1_roles_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    update_role_management_v1_roles__role_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRoleRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RoleResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    delete_role_management_v1_roles__role_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     list_spend_log_end_users_management_v1_spend_logs_end_users_get: {
         parameters: {
             query: {
@@ -77615,6 +78189,117 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CurrentUserResponse"];
+                };
+            };
+        };
+    };
+    get_my_permissions_management_v1_users_me_permissions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MyPermissionsResponse"];
+                };
+            };
+        };
+    };
+    list_user_roles_management_v1_users__user_id__roles_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssignedRolesResponse"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    assign_role_management_v1_users__user_id__roles__role_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    unassign_role_management_v1_users__user_id__roles__role_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+                role_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
@@ -95427,6 +96112,47 @@ export interface operations {
             };
         };
     };
+    fetch_mcp_tool_calls_v1_mcp_logs_get: {
+        parameters: {
+            query: {
+                start_date: string;
+                end_date: string;
+                user_id?: string | null;
+                team_id?: string | null;
+                /** @description A server's name or id */
+                server?: string | null;
+                tool?: string | null;
+                status?: ("success" | "failure") | null;
+                page_size?: number;
+                /** @description next_cursor of the previous page */
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ToolCallPage"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     make_mcp_servers_public_v1_mcp_make_public_post: {
         parameters: {
             query?: never;
@@ -95887,7 +96613,10 @@ export interface operations {
     };
     approve_mcp_server_submission_v1_mcp_server__server_id__approve_put: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 server_id: string;
@@ -96083,7 +96812,10 @@ export interface operations {
     };
     reject_mcp_server_submission_v1_mcp_server__server_id__reject_put: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description The submission's `updated_at` as you reviewed it. Required unless you are a proxy admin, and then the call answers 409 if the submission has changed since. Ignored for proxy admins. */
+                expected_updated_at?: string | null;
+            };
             header?: never;
             path: {
                 server_id: string;
@@ -96103,6 +96835,40 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["LiteLLM_MCPServerTable"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    fetch_mcp_server_tools_v1_mcp_server__server_id__tools_get: {
+        parameters: {
+            query?: {
+                /** @description Also return the tools the server's allowlist turns off. */
+                include_disabled_tools?: boolean;
+            };
+            header?: never;
+            path: {
+                server_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServerToolsResponse"];
                 };
             };
             /** @description Validation Error */
