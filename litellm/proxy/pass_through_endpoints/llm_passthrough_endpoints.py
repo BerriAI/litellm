@@ -53,6 +53,7 @@ from litellm.constants import (
     AZURE_SPEECH_SUBSCRIPTION_KEY_HEADER,
     BEDROCK_AGENT_RUNTIME_PASS_THROUGH_ROUTES,
     PASS_THROUGH_HEADER_PREFIX,
+    REDACTED_HEADER_VALUE,
 )
 from litellm.cost.image.providers.fal_ai import (
     fal_ai_passthrough_bills_from_result,
@@ -125,7 +126,7 @@ from litellm.proxy.auth.auth_checks import (
     key_model_aliases_for_auth_check,
     team_model_aliases_for_auth_check,
 )
-from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params
+from litellm.proxy.auth.auth_utils import deployment_clientside_auth_params, get_request_route
 from litellm.proxy.auth.route_checks import RouteChecks
 from litellm.proxy.auth.user_api_key_auth import (  # noqa: F401  # legacy module exports
     _get_bearer_token,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
@@ -153,7 +154,9 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401  # leg
     _safe_set_request_parsed_body,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     get_form_data,
     get_request_body,
+    is_assemblyai_upload,
     is_json_content_type,
+    parse_json_route_body,
     read_request_body,
     safe_get_request_headers,
     safe_set_request_parsed_body,
@@ -450,6 +453,24 @@ _STR_TUPLE_ADAPTER: Final = TypeAdapter(tuple[str, ...])
 _OBJECT_TUPLE_ADAPTER: Final = TypeAdapter(tuple[object, ...])
 
 
+def _json_object(value: object) -> Mapping[str, object]:
+    return _METADATA_ADAPTER.validate_python(value) if isinstance(value, dict) else MappingProxyType({})
+
+
+def _spend_logs_metadata_with_key_and_team_defaults(
+    user_api_key_dict: UserAPIKeyAuth, request_values: object
+) -> object:
+    """Team values are the defaults, the key's values replace them, and the request's own values win."""
+    team_metadata: Final[object] = getattr(user_api_key_dict, "team_metadata", None)
+    key_metadata: Final[object] = getattr(user_api_key_dict, "metadata", None)
+    defaults: Final = {
+        **_json_object(_json_object(team_metadata).get("spend_logs_metadata")),
+        **_json_object(_json_object(key_metadata).get("spend_logs_metadata")),
+    }
+    merged: Final = {**defaults, **_json_object(request_values)}
+    return merged if merged and isinstance(request_values, dict | None) else request_values
+
+
 def get_passthrough_router_request_metadata(
     user_api_key_dict: UserAPIKeyAuth, request: Request | None = None
 ) -> Mapping[str, object]:
@@ -484,11 +505,18 @@ def get_passthrough_router_request_metadata(
     if request is not None:
         LiteLLMProxyRequestSetup.apply_authenticated_baggage_tags(request, request_data)
     metadata: Final = _METADATA_ADAPTER.validate_python(request_data["litellm_metadata"])
+    spend_logs_metadata: Final = _spend_logs_metadata_with_key_and_team_defaults(
+        user_api_key_dict,
+        LiteLLMProxyRequestSetup.get_spend_logs_metadata_from_request_headers(request.headers)
+        if request is not None
+        else None,
+    )
     ai_tool_tags: Final[object] = getattr(getattr(request, "state", None), "litellm_ai_tool_budget_tags", ())
     verified_tags: Final = _STR_TUPLE_ADAPTER.validate_python(ai_tool_tags if isinstance(ai_tool_tags, tuple) else ())
     existing_tags: Final = metadata.get("tags")
     return {
         **metadata,
+        **({"spend_logs_metadata": spend_logs_metadata} if spend_logs_metadata is not None else {}),
         **(
             {
                 "tags": [
@@ -946,27 +974,37 @@ async def vllm_proxy_route(
                 team_id=user_api_key_dict.team_id,
             ),
         )
-        result: Final = cast(
-            httpx.Response,
-            await llm_router.allm_passthrough_route(
-                model=request_body.get("model"),
-                method=request.method,
-                endpoint=endpoint,
-                request_query_params=request.query_params,
-                request_headers=await passthrough_request_headers(
-                    request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+        try:
+            result: Final = cast(
+                httpx.Response,
+                await llm_router.allm_passthrough_route(
+                    model=request_body.get("model"),
+                    method=request.method,
+                    endpoint=endpoint,
+                    request_query_params=request.query_params,
+                    request_headers=await passthrough_request_headers(
+                        request, BasePassthroughUtils.client_header_text(safe_get_request_headers(request))
+                    ),
+                    stream=is_streaming_request,
+                    content=None,
+                    data=None,
+                    files=None,
+                    json=(relay.body if is_json_request else None),
+                    params=None,
+                    headers=None,
+                    cookies=None,
+                    litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
                 ),
-                stream=is_streaming_request,
-                content=None,
-                data=None,
-                files=None,
-                json=(relay.body if is_json_request else None),
-                params=None,
-                headers=None,
-                cookies=None,
-                litellm_metadata=get_passthrough_router_request_metadata(user_api_key_dict, request),
-            ),
-        )
+            )
+        except httpx.HTTPStatusError as upstream_error:
+            if not is_provider_error(upstream_error):
+                raise
+            verbose_proxy_logger.warning(
+                "vLLM pass-through relayed status %s from the deployment for %s",
+                upstream_error.response.status_code,
+                endpoint,
+            )
+            return await _relay_upstream_response(upstream_error.response)
 
         if is_streaming_request:
             upstream_bytes: Final = _relay_response_bytes(result)
@@ -2837,19 +2875,28 @@ async def assemblyai_proxy_route(
         region_name=assembly_region,
     )
 
+    is_upload: Final = is_assemblyai_upload(get_request_route(request), request.headers.get("content-type", ""))
+    upload_content_type: Final = request.headers.get("content-type") if is_upload else None
+
     ## check for streaming
     is_streaming_request = False
     # assemblyai is streaming when 'stream' = True is in the body
     if request.method == "POST":
-        _request_body: Final = await _json_request_body(request)
-        if _request_body.get("stream"):
-            is_streaming_request = True
+        if is_upload:
+            setattr(request.state, LITELLM_PASS_THROUGH_RAW_BODY_STATE_KEY, await request.body())
+        else:
+            _request_body: Final = require_get(_DECODED_JSON.validate_python(await parse_json_route_body(request)))
+            if _request_body.get("stream"):
+                is_streaming_request = True
 
     ## CREATE PASS-THROUGH
     endpoint_func: Final = create_pass_through_route(
         endpoint=endpoint,
         target=str(updated_url),
-        custom_headers={"Authorization": f"{assemblyai_api_key}"},
+        custom_headers={
+            "Authorization": f"{assemblyai_api_key}",
+            **({"Content-Type": upload_content_type} if upload_content_type is not None else {}),
+        },
         is_streaming_request=is_streaming_request,
     )  # dynamically construct pass-through endpoint based on incoming path
     received_value: Final = await endpoint_func(
@@ -3637,6 +3684,22 @@ def _is_authenticated_caller_secret(value: str, user_api_key_dict: UserAPIKeyAut
     )
 
 
+def _caller_key_header_names() -> frozenset[str]:
+    return frozenset((_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names()))
+
+
+def redact_caller_secrets(headers: Mapping[str, str], user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    key_headers: Final = _caller_key_header_names()
+    return {
+        name: REDACTED_HEADER_VALUE
+        if name.lower() in key_headers
+        or name.lower().startswith(PASS_THROUGH_HEADER_PREFIX)
+        or _is_authenticated_caller_secret(value, user_api_key_dict)
+        else value
+        for name, value in headers.items()
+    }
+
+
 async def caller_headers_without_litellm_secrets(
     request: Request, user_api_key_dict: UserAPIKeyAuth, never_forwarded: frozenset[str]
 ) -> Mapping[str, str]:
@@ -3644,9 +3707,7 @@ async def caller_headers_without_litellm_secrets(
     from litellm.proxy.proxy_server import general_settings_view
 
     incoming: Final = safe_get_request_headers(request)
-    dropped_by_name: Final = never_forwarded.union(
-        (_MAPPED_ROUTE_CALLER_KEY_HEADER, *_operator_configured_caller_key_header_names())
-    )
+    dropped_by_name: Final = never_forwarded | _caller_key_header_names()
     caller_headers: Final = {
         name: value
         for name, value in incoming.items()

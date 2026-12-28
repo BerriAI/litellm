@@ -1,11 +1,16 @@
 import math
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import httpx
 from pydantic import TypeAdapter
 
+import litellm
+from litellm.constants import NADIR_DEFAULT_API_BASE
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, set_response_cost_in_hidden_params
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
+from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse
 
@@ -75,3 +80,10 @@ class NadirConfig(OpenAIGPTConfig):
         )
         set_response_cost_in_hidden_params(transformed, _reported_cost_usd(raw_response))
         return transformed
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=target.api_base or litellm.api_base or get_secret_str("NADIR_API_BASE") or NADIR_DEFAULT_API_BASE,
+            headers=target.headers or litellm.headers,
+        )

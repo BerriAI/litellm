@@ -12,6 +12,7 @@ import tracemalloc
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
+from datetime import datetime
 from itertools import chain
 from typing import Final, Literal
 from unittest.mock import MagicMock, patch
@@ -28,6 +29,7 @@ import litellm
 from litellm import mock_completion
 from litellm.caching.caching import DualCache
 from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.anthropic.chat.guardrail_translation.handler import AnthropicMessagesHandler
 from litellm.llms.anthropic.messages.stream_assembly import anthropic_sse_started_blocks
 from litellm.llms.base_llm.guardrail_translation.utils import stream_item_field
@@ -67,6 +69,8 @@ from litellm.types.utils import (
     Message,
     ModelResponse,
     StreamingChoices,
+    TextChoices,
+    TextCompletionResponse,
 )
 
 
@@ -2498,6 +2502,60 @@ async def test_apply_to_output_streaming_chat_chunks_are_masked_as_one_response(
     assert collected[-1].choices[0].finish_reason == "stop"
 
 
+def _text_completion_chunk(text: str, finish_reason: str | None = None) -> TextCompletionResponse:
+    return TextCompletionResponse(
+        id="cmpl-out-mask",
+        choices=[TextChoices(index=0, text=text, finish_reason=finish_reason)],
+        created=1,
+        model="gpt-4",
+        object="text_completion",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cache_hit", "delivered"),
+    [(True, "my card is <CREDIT_CARD>"), (False, "my card is 4111 1111 1111 1111")],
+    ids=["cached_reply_is_masked", "live_reply_stays_as_it_always_was"],
+)
+async def test_apply_to_output_streaming_cached_text_completion_chunks_are_masked_as_one_response(
+    cache_hit: bool, delivered: str
+) -> None:
+    logging_obj: Final = Logging(
+        model="gpt-4",
+        messages=[{"role": "user", "content": "what is my card"}],
+        stream=True,
+        call_type="atext_completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="text-completion-output-mask",
+        function_id="text-completion-output-mask",
+    )
+    logging_obj.caching_details = {"cache_hit": cache_hit}
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(
+        mock_testing=True,
+        apply_to_output=True,
+        mock_redacted_text={"text": "my card is <CREDIT_CARD>"},
+    )
+
+    async def cached_completions_stream() -> AsyncIterator[TextCompletionResponse]:
+        yield _text_completion_chunk("my card is 4111")
+        yield _text_completion_chunk(" 1111 1111 1111")
+        yield _text_completion_chunk("", finish_reason="stop")
+
+    collected: Final = [
+        chunk
+        async for chunk in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=UserAPIKeyAuth(api_key="test-key"),
+            response=cached_completions_stream(),
+            request_data={"prompt": "what is my card", "litellm_logging_obj": logging_obj},
+        )
+    ]
+
+    assert all(isinstance(chunk, TextCompletionResponse) for chunk in collected)
+    assert "".join(chunk.choices[0].text or "" for chunk in collected) == delivered
+    assert collected[-1].choices[0].finish_reason == "stop"
+
+
 @pytest.mark.asyncio
 async def test_apply_to_output_streaming_bytes_after_chat_chunks_are_passed_through_in_order():
     """
@@ -3168,6 +3226,49 @@ async def test_apply_to_output_streaming_anthropic_sse_tool_input_without_pii_is
         collected: Final = [chunk async for chunk in _post_call_stream(guardrail, upstream)]
 
     assert collected == list(upstream)
+
+
+def _responses_completed_event_with_phone() -> ResponseCompletedEvent:
+    return ResponseCompletedEvent(
+        type="response.completed",
+        response=ResponsesAPIResponse.model_validate(
+            {
+                "id": "resp_1",
+                "created_at": 1,
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_1",
+                        "status": "completed",
+                        "role": "assistant",
+                        "content": [{"type": "output_text", "text": f"Call {_PHONE}.", "annotations": []}],
+                    }
+                ],
+            }
+        ),
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("call_type", "kwargs"),
+    [
+        ("aresponses", {"input": "hi"}),
+        ("acompletion", {"messages": [{"role": "user", "content": "hi"}]}),
+    ],
+    ids=["responses_stream", "chat_stream_served_by_the_responses_api"],
+)
+async def test_logging_hook_masks_the_reply_of_a_streamed_responses_api_terminal_event_and_hands_back_the_event(
+    call_type: str, kwargs: dict[str, object]
+):
+    event: Final = _responses_completed_event_with_phone()
+
+    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
+        _, logged = await guardrail.async_logging_hook(kwargs=kwargs, result=event, call_type=call_type)
+
+    assert isinstance(logged, ResponseCompletedEvent)
+    assert logged.response.output_text == "Call <PHONE_NUMBER>."
+    assert event.response.output_text == f"Call {_PHONE}."
 
 
 def _masked_phone(chunks: Iterable[bytes]) -> list[bytes]:
@@ -5085,16 +5186,19 @@ async def test_output_parse_pii_streaming_responses_events_passthrough(
 
 
 @pytest.mark.asyncio
-async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
-    mock_user_api_key,
+@pytest.mark.parametrize(
+    ("incomplete", "text", "expected"),
+    [
+        (False, "Reach me at <EMAIL_ADDRESS_1> today.", "Reach me at john@example.com today."),
+        (True, "<EMAIL_ADDRESS_1> <EMAIL_ADDRESS_", "john@example.com john@example.com"),
+    ],
+)
+async def test_output_parse_pii_streaming_responses_terminal_event_unmasked(
+    mock_user_api_key, incomplete: bool, text: str, expected: str
 ):
-    """
-    When output_parse_pii=True, a /v1/responses ``response.completed`` event
-    (a Pydantic ResponseCompletedEvent, as produced in production) must have its
-    output text unmasked in-place before being forwarded to the client.
-    """
     from litellm.types.llms.openai import (
         ResponseCompletedEvent,
+        ResponseIncompleteEvent,
         ResponsesAPIResponse,
         ResponsesAPIStreamEvents,
     )
@@ -5105,8 +5209,11 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         output_parse_pii=True,
     )
 
-    completed_event = ResponseCompletedEvent(
-        type=ResponsesAPIStreamEvents.RESPONSE_COMPLETED,
+    event_class = ResponseIncompleteEvent if incomplete else ResponseCompletedEvent
+    terminal_event = event_class(
+        type=(
+            ResponsesAPIStreamEvents.RESPONSE_INCOMPLETE if incomplete else ResponsesAPIStreamEvents.RESPONSE_COMPLETED
+        ),
         response=ResponsesAPIResponse(
             id="resp_1",
             created_at=1,
@@ -5114,12 +5221,12 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
                 GenericResponseOutputItem(
                     type="message",
                     id="msg_1",
-                    status="completed",
+                    status="incomplete" if incomplete else "completed",
                     role="assistant",
                     content=[
                         OutputText(
                             type="output_text",
-                            text="Reach me at <EMAIL_ADDRESS_1> today.",
+                            text=text,
                             annotations=[],
                         )
                     ],
@@ -5132,7 +5239,7 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
     )
 
     async def mock_stream():
-        yield completed_event
+        yield terminal_event
 
     collected = []
     async for chunk in guardrail.async_post_call_streaming_iterator_hook(
@@ -5141,13 +5248,14 @@ async def test_output_parse_pii_streaming_responses_completed_event_unmasked(
         request_data={
             "metadata": {
                 "pii_tokens": {"<EMAIL_ADDRESS_1>": "john@example.com"},
+                "presidio_reused_tokens": {"<EMAIL_ADDRESS_1>": 2} if incomplete else {},
             }
         },
     ):
         collected.append(chunk)
 
-    assert collected == [completed_event]
-    assert collected[0].response.output[0].content[0].text == "Reach me at john@example.com today."
+    assert collected == [terminal_event]
+    assert collected[0].response.output[0].content[0].text == expected
 
 
 @pytest.mark.asyncio
@@ -5205,6 +5313,54 @@ def _chat_text_chunk(text: str | None, finish_reason: str | None = None, **delta
         created=1,
         choices=[StreamingChoices(index=0, delta=Delta(content=text, **delta), finish_reason=finish_reason)],
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("names", "reply", "expected"),
+    [
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee\nAnn Lee", "<PERSON_1> <PERSON", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Ann Lee", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Ann Lee"),
+        ("Ann Lee Bob Ray Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray Bob Ray"),
+        ("Ann Lee Bob Ray Ann Lee", "<PERSON_1> <PERSON", "Ann Lee Bob Ray"),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1>", "Ann Lee Ann Lee"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON", "Ann Lee Bob Ray <PERSON"),
+        ("Ann Lee Bob Ray Ann Lee Bob Ray", "<PERSON_1> <PERSON_2> <PERSON_2", "Ann Lee Bob Ray Bob Ray"),
+        (
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+            "<PERSON_1> <PERSON_2> <PERSON_1> <PERSON",
+            "Ann Lee Bob Ray Ann Lee Bob Ray",
+        ),
+        ("Ann Lee Ann Lee", "<PERSON_1> <PERSON_1> <PERSON", "Ann Lee Ann Lee <PERSON"),
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True])
+async def test_cut_off_reused_placeholder_restores_the_repeated_name(
+    names: str, reply: str, expected: str, stream: bool
+) -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    request: Final[dict[str, object]] = {}
+    for message in names.splitlines():
+        guardrail._finalize_presidio_anonymize_numbered_tokens(message, _person_spans(message), request, {})
+    user: Final = UserAPIKeyAuth()
+    if stream:
+
+        async def upstream() -> AsyncIterator[ModelResponseStream]:
+            prefix, _, tail = reply.rpartition(" ")
+            yield _chat_text_chunk(prefix + " ")
+            yield _chat_text_chunk(tail, "length")
+
+        chunks: Final = guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=user, response=upstream(), request_data=request
+        )
+        restored = "".join([chunk.choices[0].delta.content or "" async for chunk in chunks])
+    else:
+        response: Final = ModelResponse(choices=[Choices(message=Message(content=reply), finish_reason="length")])
+        await guardrail.async_post_call_success_hook(data=request, user_api_key_dict=user, response=response)
+        restored = response.choices[0].message.content
+
+    assert restored == expected
 
 
 @pytest.mark.asyncio
@@ -6338,6 +6494,61 @@ def test_numbered_tokens_collapse_overlapping_detections_into_one_token_per_run(
             {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray", "<PERSON_3>": "John Smith"},
             id="spare-number-starts-above-every-earlier-part",
         ),
+        pytest.param(
+            (
+                (
+                    "Ann Lee leads, Bob Ray executes.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 15, "end": 22, "score": 0.85},
+                    ],
+                ),
+                ("Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+            ),
+            ("<PERSON_1> leads, <PERSON_2> executes.", "<PERSON_2> called."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_2>": "Bob Ray"},
+            id="same-value-at-another-position-keeps-its-token",
+        ),
+        pytest.param(
+            (
+                ("Ann Lee.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}]),
+                (
+                    "Bob Ray and Ann Lee.",
+                    [
+                        {"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 12, "end": 19, "score": 0.85},
+                    ],
+                ),
+                ("Cy Dee.", [{"entity_type": "PERSON", "start": 0, "end": 6, "score": 0.85}]),
+            ),
+            ("<PERSON_1>.", "<PERSON_3> and <PERSON_1>.", "<PERSON_4>."),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray", "<PERSON_4>": "Cy Dee"},
+            id="spare-number-skips-a-token-numbered-above-the-map-size",
+        ),
+        pytest.param(
+            (
+                ("Fax 555-0100.", [{"entity_type": "PHONE_NUMBER", "start": 4, "end": 12, "score": 0.9}]),
+                ("Call 555-0100.", [{"entity_type": "PHONE", "start": 5, "end": 13, "score": 0.9}]),
+            ),
+            ("Fax <PHONE_NUMBER_1>.", "Call <PHONE_1>."),
+            {"<PHONE_NUMBER_1>": "555-0100", "<PHONE_1>": "555-0100"},
+            id="reuse-matches-the-exact-entity-type-not-a-prefix",
+        ),
+        pytest.param(
+            (
+                (
+                    "Call Ann Lee. Ann Lee will confirm with Bob Ray.",
+                    [
+                        {"entity_type": "PERSON", "start": 5, "end": 12, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 14, "end": 21, "score": 0.85},
+                        {"entity_type": "PERSON", "start": 40, "end": 47, "score": 0.85},
+                    ],
+                ),
+            ),
+            ("Call <PERSON_1>. <PERSON_1> will confirm with <PERSON_3>.",),
+            {"<PERSON_1>": "Ann Lee", "<PERSON_3>": "Bob Ray"},
+            id="value-repeated-in-one-part-keeps-its-first-token",
+        ),
     ],
 )
 def test_numbered_tokens_stay_unique_across_parts_of_one_request(
@@ -6358,6 +6569,18 @@ def test_numbered_tokens_stay_unique_across_parts_of_one_request(
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(" | ".join(masked), expected_tokens) == " | ".join(
         text for text, _ in parts
     )
+
+
+def test_numbered_token_a_client_sent_with_a_non_text_value_does_not_break_masking() -> None:
+    guardrail: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request_data: Final = {"metadata": {"pii_tokens": {"<PERSON_1>": ["Ann Lee"]}}}
+
+    masked: Final = guardrail._finalize_presidio_anonymize_numbered_tokens(
+        "Bob Ray called.", [{"entity_type": "PERSON", "start": 0, "end": 7, "score": 0.85}], request_data, {}
+    )
+
+    assert masked == "<PERSON_2> called."
+    assert request_data["metadata"]["pii_tokens"] == {"<PERSON_1>": ["Ann Lee"], "<PERSON_2>": "Bob Ray"}
 
 
 @pytest.mark.asyncio
