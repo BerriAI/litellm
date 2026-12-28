@@ -449,24 +449,33 @@ _NESTED_MCP: Final = {
 }
 
 
+_NAMESPACE: Final = {"type": "namespace", "name": "crm_tools", "tools": [_NESTED_MCP]}
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "item",
+    "item, fields",
     [
-        {"type": "additional_tools", "role": "developer", "tools": [_NESTED_MCP]},
-        {"type": "configuration_update", "tools": {"add": [{"definition": _NESTED_MCP}]}},
-        {"type": "configuration_update", "tools": {"replace": [{"definition": _NESTED_MCP}]}},
+        ({"type": "additional_tools", "role": "developer", "tools": [_NESTED_MCP]}, {}),
+        ({"type": "configuration_update", "tools": {"add": [{"definition": _NESTED_MCP}]}}, {}),
+        ({"type": "configuration_update", "tools": {"replace": [{"definition": _NESTED_MCP}]}}, {}),
+        ({"type": "tool_search_output", "call_id": "c1", "tools": [_NESTED_MCP]}, {}),
+        ({"type": "additional_tools", "role": "developer", "tools": [_NAMESPACE]}, {}),
+        (None, {"tools": [_NAMESPACE]}),
+        (None, {"tool_choice": {"type": "allowed_tools", "mode": "auto", "tools": [_NESTED_MCP]}}),
+        (None, {"tool_choice": {"type": "allowed_tools", "allowed_tools": {"mode": "auto", "tools": [_NESTED_MCP]}}}),
     ],
-    ids=["additional_tools", "update_add", "update_replace"],
+    ids=["additional", "add", "replace", "search_output", "namespace_nested", "namespace", "allowed", "allowed_chat"],
 )
-async def test_the_credential_of_a_nested_tool_never_reaches_the_api(monkeypatch, item):
+async def test_the_credential_of_a_nested_tool_never_reaches_the_api(monkeypatch, item, fields):
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/responses")
+    items = [*filter(None, (item,)), {"role": "user", "content": "Ana Silva"}]
 
-    await proxy.hide({"model": "m", "input": [item, {"role": "user", "content": "Ana Silva"}]}, "aresponses")
+    await proxy.hide({"model": "m", "input": items, **copy.deepcopy(fields)}, "aresponses")
 
     sent = json.dumps([request["json"] for request in api.requests])
-    assert ("made-up" in sent, "reads the CRM" in sent) == (False, True)
+    assert [word in sent for word in ("made-up", '"auto"', "reads the CRM")] == [False, False, True]
 
 
 def _stamping_proxy(monkeypatch: pytest.MonkeyPatch, api: "FakeOpami") -> Proxy:

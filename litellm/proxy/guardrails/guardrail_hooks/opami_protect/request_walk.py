@@ -145,12 +145,14 @@ _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
             },
         ),
         "tool": _shape(
-            "id index name server_label type !authorization !authorization_token !headers !server_url",
+            "id index mode name server_label type !authorization !authorization_token !headers !server_url",
             {
+                "allowed_tools": "tool",
                 "cache_control": "options",
                 "custom": "function",
                 "function": "function",
                 "provider_specific_fields": "provider",
+                "tools": "tool",
             },
         ),
         "mcp_server": _shape("name type !authorization_token !headers !url"),
@@ -219,6 +221,7 @@ _TYPED: Final[Mapping[str, _Shape]] = MappingProxyType(
         "reasoning": _shape("id status type ~encrypted_content", {"content": "part", "summary": "part"}),
         "redacted_thinking": _shape("type ~data"),
         "thinking": _shape("type ~signature"),
+        "tool_search_output": _shape("call_id execution id status type", {"tools": "tool"}),
         "url": _shape("media_type type ^url"),
         "web_search_result": _shape("type ~encrypted_content"),
         "web_search_result_location": _shape("type ~encrypted_index"),
