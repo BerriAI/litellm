@@ -144,29 +144,6 @@ def is_anthropic_web_search_tool(tool: Mapping[str, object]) -> bool:
     )
 
 
-def create_tool_name_mapping(
-    tools: Sequence[Mapping[str, object]],
-) -> dict[str, str]:
-    """
-    Create a mapping of truncated tool names to original names.
-
-    Args:
-        tools: List of tool definitions with 'name' field
-
-    Returns:
-        Dict mapping truncated names to original names (only for truncated tools)
-    """
-    mapping: Final[dict[str, str]] = {}
-    for tool in tools:
-        original_name = tool.get("name", "")
-        if not isinstance(original_name, str):
-            continue
-        truncated_name = truncate_tool_name(original_name)
-        if truncated_name != original_name:
-            mapping[truncated_name] = original_name
-    return mapping
-
-
 from openai.types.chat.chat_completion_chunk import Choice as OpenAIStreamingChoice
 
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
@@ -1143,7 +1120,6 @@ class LiteLLMAnthropicMessagesAdapter:
             case "auto":
                 return "auto"
             case "tool":
-                # Truncate tool name if it exceeds OpenAI's 64-char limit
                 truncated_name: Final = truncate_tool_name(tool_choice.get("name", ""))
                 tc_function_param: Final = ChatCompletionToolChoiceFunctionParam(name=truncated_name)
                 return ChatCompletionToolChoiceObjectParam(type="function", function=tc_function_param)

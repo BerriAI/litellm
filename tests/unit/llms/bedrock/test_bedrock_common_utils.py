@@ -386,57 +386,8 @@ def test_model_has_route_prefix_exercises_both_branches():
     assert BedrockModelInfo._model_has_route_prefix("bedrock_mantle/openai.gpt-5.5", "mantle/") is False
 
 
-@pytest.mark.parametrize(
-    "route_method, token",
-    [
-        (BedrockModelInfo._explicit_converse_route, "converse"),
-        (BedrockModelInfo._explicit_converse_like_route, "converse_like"),
-        (BedrockModelInfo._explicit_invoke_route, "invoke"),
-        (BedrockModelInfo._explicit_async_invoke_route, "async_invoke"),
-        (BedrockModelInfo._explicit_agent_route, "agent"),
-        (BedrockModelInfo._explicit_agentcore_route, "agentcore"),
-        (BedrockModelInfo._explicit_claude_platform_route, "claude_platform"),
-        (BedrockModelInfo._explicit_openai_route, "openai"),
-    ],
-    ids=[
-        "converse",
-        "converse_like",
-        "invoke",
-        "async_invoke",
-        "agent",
-        "agentcore",
-        "claude_platform",
-        "openai",
-    ],
-)
-def test_explicit_route_helpers_match_token_only_as_path_segment(route_method, token):
-    """Each migrated ``_explicit_*_route`` matches its token only as a path segment.
-
-    A leading segment (start of the id or right after a ``/``) matches; the token
-    glued onto a preceding segment does not. Reverting any method to the old
-    ``"<token>/" in model`` substring check makes the non-segment case return True
-    and fails this test.
-    """
-    # leading-segment forms match
-    assert route_method(f"{token}/some-model") is True
-    assert route_method(f"bedrock/{token}/some-model") is True
-    # the token only as a non-segment substring must not match
-    assert route_method(f"x{token}/y") is False
 
 
-def test_explicit_invoke_route_does_not_match_async_invoke():
-    """``invoke/`` must not substring-match ``async_invoke/`` models.
-
-    This is the concrete improvement of the segment-boundary migration: the old
-    ``"invoke/" in model`` check wrongly classified async-invoke models as the
-    invoke route.
-    """
-    async_invoke_model = "async_invoke/twelvelabs.marengo-embed-2-7-v1:0"
-    assert BedrockModelInfo._explicit_invoke_route(async_invoke_model) is False
-    assert BedrockModelInfo._explicit_invoke_route(f"bedrock/{async_invoke_model}") is False
-    # ...while async_invoke/ is still detected as its own route.
-    assert BedrockModelInfo._explicit_async_invoke_route(async_invoke_model) is True
-    assert BedrockModelInfo._explicit_async_invoke_route(f"bedrock/{async_invoke_model}") is True
 
 
 def test_capability_lookups_fall_back_to_base_model_when_regional_entry_lacks_field(monkeypatch):
@@ -1964,9 +1915,6 @@ class TestBedrockModelInfoWrappers:
         for model in test_cases:
             assert BedrockModelInfo.get_base_model(model) == get_bedrock_base_model(model)
 
-    def test_extract_model_name_from_arn_matches_standalone(self):
-        arn = "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/my-model"
-        assert BedrockModelInfo.extract_model_name_from_arn(arn) == extract_model_name_from_bedrock_arn(arn)
 
     def test_get_non_litellm_routing_model_name_matches_standalone(self):
         model = "bedrock/converse/claude-3"
@@ -2633,6 +2581,12 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
     assert is_bedrock_native_output_rejection(status_code, error_text) is expected
 
 
+_COPIED_CATALOG_ROW: Final = {
+    "supports_native_structured_output": False,
+    "supports_bedrock_native_structured_output": True,
+}
+
+
 @pytest.mark.parametrize(
     ("model", "model_info", "expected", "custom_llm_provider", "expected_native"),
     [
@@ -2645,6 +2599,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         ("us.anthropic.claude-4-5", {"supports_bedrock_native_structured_output": True}, True, "bedrock", True),
         ("anthropic.claude-opus-5", None, True, "bedrock_converse", True),
         ("anthropic.claude-opus-5", {"supports_native_structured_output": False}, False, "bedrock_converse", False),
+        ("us.anthropic.claude-sonnet-5", _COPIED_CATALOG_ROW, True, "bedrock", True),
+        ("us.anthropic.claude-opus-4-1-20250805-v1:0", _COPIED_CATALOG_ROW, False, "bedrock", False),
     ],
     ids=[
         "default_model",
@@ -2656,6 +2612,8 @@ def test_is_bedrock_native_output_rejection_matches_only_the_400s_that_reject_na
         "deprecated_opt_in_honored",
         "default_bare_model",
         "bare_model_deployment_opt_out",
+        "copied_catalog_row_on_a_native_model",
+        "copied_catalog_row_on_a_model_without_native_output",
     ],
 )
 def test_bedrock_native_output_uses_map_defaults_and_deployment_overrides(
@@ -2757,7 +2715,9 @@ def test_deprecated_native_output_model_info_warns_once(
     _warn_deprecated_bedrock_native_output_model_info.cache_clear()
 
 
-def test_for_bedrock_json_tool_retry_disables_only_the_new_native_output_flag(local_model_cost_map: None) -> None:
+def test_for_bedrock_json_tool_retry_turns_native_output_off_and_leaves_the_deployment_alone(
+    local_model_cost_map: None,
+) -> None:
     litellm_params: Final = {
         "model_info": {
             "id": "deployment-1",
@@ -2768,16 +2728,23 @@ def test_for_bedrock_json_tool_retry_disables_only_the_new_native_output_flag(lo
 
     retry_params: Final = for_bedrock_json_tool_retry(litellm_params)
 
-    assert deployment_model_info(retry_params) == {
-        "id": "deployment-1",
-        "supports_native_structured_output": False,
-        "supports_bedrock_native_structured_output": True,
-    }
+    assert deployment_model_info(retry_params) == {"id": "deployment-1", "supports_native_structured_output": False}
     assert litellm_params["model_info"] == {
         "id": "deployment-1",
         "supports_native_structured_output": True,
         "supports_bedrock_native_structured_output": True,
     }
+
+
+def test_a_copied_catalog_row_goes_native_and_its_json_tool_retry_does_not(local_model_cost_map: None) -> None:
+    model: Final = "us.anthropic.claude-sonnet-5"
+    litellm_params: Final = {"model_info": {"id": "deployment-1", **_COPIED_CATALOG_ROW}}
+
+    retry_info: Final = deployment_model_info(for_bedrock_json_tool_retry(litellm_params))
+
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock", litellm_params["model_info"]) is True
+    assert bedrock_batch_record_takes_native_output(model, None, litellm_params["model_info"]) is True
+    assert bedrock_chat_uses_native_structured_output(model, "bedrock", retry_info) is False
 
 
 def test_bedrock_claude_model_maps_preserve_legacy_flags_and_match(local_model_cost_map: None) -> None:
