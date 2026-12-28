@@ -11613,6 +11613,22 @@ async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_i
     assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
 
 
+def test_a_cost_the_route_already_set_is_billed_once_with_the_failed_attempt_it_rescued() -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.record_served_rounds_for_failure(((Usage(prompt_tokens=9, total_tokens=9), 0.5),))
+    logging_obj.carry_failed_attempt_usage()
+    logging_obj.model_call_details["response_cost"] = 0.25
+    reply: Final = _upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rescued")
+
+    for _ in range(2):
+        logging_obj._success_handler_helper_fn(result=dict(reply))
+        payload = logging_obj.model_call_details["standard_logging_object"]
+        assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
+        assert payload["response_cost"] == pytest.approx(0.75)
+
+
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:
     return {
         **({} if message_id is None else {"id": message_id}),

@@ -4919,7 +4919,8 @@ class Logging(LiteLLMLoggingBaseClass):
             # Preserve response_cost if already calculated (e.g., by pass-through
             # handlers like Gemini/Vertex which call completion_cost directly).
             # Do not preserve 0 from failure_handler on intermediate router retries.
-            pass
+            if not self.failed_attempts_billed_on_success:
+                self._add_failed_attempts_spend(_billed_usage(logging_result))
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
             self._add_failed_attempts_spend(_billed_usage(logging_result))
