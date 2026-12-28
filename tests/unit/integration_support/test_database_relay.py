@@ -81,6 +81,21 @@ def test_statement_scanner_matches_bound_parameter_markers() -> None:
     assert scanner.executions == 0
 
 
+def test_a_page_query_can_be_counted_by_its_bound_team_without_arming_a_sql_outage() -> None:
+    team: Final = b"team-under-test"
+    prepare: Final = _message(b"P", b"s1\x00SELECT $1\x00\x00\x00")
+    data: Final = b"\x00s1\x00\x00\x00\x00\x01" + len(team).to_bytes(4, "big") + team + b"\x00\x00"
+    matching: Final = _message(b"B", data)
+    other: Final = _message(b"B", data.replace(team, b"x" * len(team)))
+    counter: Final = StatementMarkerScanner((team,), include_parameters=True)
+    outage: Final = StatementMarkerScanner((team,))
+    for scanner in (outage, counter):
+        assert not scanner.executed(STARTUP + prepare + other + matching[:-1])
+    assert counter.executed(matching[-1:] + other + matching)
+    assert counter.executions == 2
+    assert not outage.executed(matching[-1:] + other + matching)
+
+
 def test_an_outage_can_target_a_reused_query_prepared_before_it_was_armed() -> None:
     scanner: Final = StatementMarkerScanner((TRIGGER, b"another query"))
     assert not scanner.executed(STARTUP + PARSE)

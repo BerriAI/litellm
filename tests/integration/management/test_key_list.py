@@ -105,7 +105,7 @@ async def test_key_list_reads_permissions_in_bulk_and_keeps_each_keys_restrictio
     markers: Final = (team.encode(), *(string_value(row["object_permission_id"]).encode() for row in ids))
     database: Final = proxy_database_environment().get("DATABASE_URL", os.environ["DATABASE_URL"])
     with (
-        execution_counting_relay(database, markers) as (relay, url),
+        execution_counting_relay(database, markers, include_parameters=True) as (relay, url),
         owned_proxy(
             gateway,
             tmp_path,
@@ -127,6 +127,7 @@ async def test_key_list_reads_permissions_in_bulk_and_keeps_each_keys_restrictio
             string_value(row["token"]): object_value(row["object_permission"] or {}).get("blocked_tools") or []
             for row in entries
         } == expected
+        assert middle > before
         assert 0 < after - middle <= middle - before + 1
 
 

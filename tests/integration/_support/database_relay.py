@@ -167,8 +167,9 @@ class HeldStatementRelay:
 
 
 class StatementMarkerScanner:
-    def __init__(self, markers: tuple[bytes, ...]) -> None:
+    def __init__(self, markers: tuple[bytes, ...], *, include_parameters: bool = False) -> None:
         self._markers: Final = markers
+        self._include_parameters: Final = include_parameters
         self._statements: Final[dict[bytes, frozenset[bytes]]] = {}
         self._buffer = b""
         self._startup = True
@@ -202,8 +203,9 @@ class StatementMarkerScanner:
             elif message[:1] == b"B":
                 fields: Final = payload.split(b"\x00", 2)
                 prepared: Final = self._statements.get(fields[1], frozenset()) if len(fields) > 1 else frozenset()
-                self.executions += bool(prepared)
-                yield prepared | self._matches(payload)
+                parameters: Final = self._matches(fields[2]) if len(fields) == 3 else frozenset[bytes]()
+                self.executions += bool(prepared or (self._include_parameters and parameters))
+                yield prepared | parameters
             elif message[:1] == b"Q":
                 self._statements.pop(b"", None)
                 simple: Final = self._matches(payload)
@@ -217,13 +219,16 @@ class StatementMarkerScanner:
 
 
 class ExecutionCountingRelay:
-    """Counts how often a named prepared statement carrying any marker is run, however often it was prepared."""
+    """Count matching executions, including repeated binds of a prepared statement."""
 
-    def __init__(self, upstream_host: str, upstream_port: int, markers: tuple[bytes, ...]) -> None:
+    def __init__(
+        self, upstream_host: str, upstream_port: int, markers: tuple[bytes, ...], *, include_parameters: bool = False
+    ) -> None:
         self.port: Final = allocate_port()
         self._upstream_host: Final = upstream_host
         self._upstream_port: Final = upstream_port
         self._markers: Final = markers
+        self._include_parameters: Final = include_parameters
         self._server: Final = LoopbackServer(self.port, self._serve)
         self._scanners: tuple[StatementMarkerScanner, ...] = ()
 
@@ -239,7 +244,7 @@ class ExecutionCountingRelay:
 
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
-        scanner: Final = StatementMarkerScanner(self._markers)
+        scanner: Final = StatementMarkerScanner(self._markers, include_parameters=self._include_parameters)
         self._scanners = (*self._scanners, scanner)
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
@@ -567,11 +572,11 @@ def held_statement_relay(
 
 @contextmanager
 def execution_counting_relay(
-    database_url: str, markers: tuple[bytes, ...]
+    database_url: str, markers: tuple[bytes, ...], *, include_parameters: bool = False
 ) -> Generator[tuple[ExecutionCountingRelay, str]]:
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
-    relay: Final = ExecutionCountingRelay(parts.hostname, parts.port, markers)
+    relay: Final = ExecutionCountingRelay(parts.hostname, parts.port, markers, include_parameters=include_parameters)
     try:
         relay.start()
         yield relay, plaintext_database_url(_relayed_url(database_url, relay.port))
