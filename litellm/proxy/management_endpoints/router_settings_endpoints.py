@@ -105,7 +105,7 @@ class RouterSettingsUpdateRequest(LiteLLMBaseModel):
     "/router/settings",
     tags=["Router Settings"],
     operation_id="update_router_settings_router_settings_patch",
-    openapi_extra=route_category(RouteCategory.DATAPLANE_LOCAL),
+    openapi_extra={**route_category(RouteCategory.DATAPLANE_LOCAL), "x-litellm-admin-mcp": True},
 )
 async def update_router_settings(
     data: RouterSettingsUpdateRequest,

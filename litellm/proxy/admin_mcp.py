@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, unquote, urlsplit
@@ -66,136 +66,7 @@ class Operation:
 
     @property
     def read_only(self) -> bool:
-        return self.name in {"get_budgets", "get_organization_legacy"} or (
-            self.method == "GET" and self.path not in {"/cache/ping", "/health/readiness"}
-        )
-
-
-# Preserve public names and existing client allowlists. New routes need no entry.
-_ALIASES: Final = MappingProxyType(
-    {
-        ("POST", "/model/new"): "add_model",
-        ("GET", "/v2/model/info"): "list_models",
-        ("GET", "/v1/model/info"): "get_model",
-        ("POST", "/key/generate"): "create_key",
-        ("POST", "/key/service-account/generate"): "create_service_account_key",
-        ("POST", "/key/update"): "update_key",
-        ("POST", "/key/bulk_update"): "bulk_update_keys",
-        ("POST", "/team/key/bulk_update"): "bulk_update_team_keys",
-        ("POST", "/key/delete"): "delete_keys",
-        ("GET", "/key/info"): "get_key",
-        ("POST", "/key/regenerate"): "regenerate_key",
-        ("POST", "/key/{key}/regenerate"): "regenerate_key_by_id",
-        ("POST", "/key/{key}/reset_spend"): "reset_key_spend",
-        ("GET", "/key/list"): "list_keys",
-        ("GET", "/key/aliases"): "list_key_aliases",
-        ("POST", "/key/block"): "block_key",
-        ("POST", "/key/unblock"): "unblock_key",
-        ("POST", "/key/health"): "check_key_health",
-        ("GET", "/user/info"): "get_user",
-        ("GET", "/user/list"): "list_users",
-        ("GET", "/user/daily/activity"): "get_user_activity",
-        ("POST", "/team/new"): "create_team",
-        ("POST", "/team/update"): "update_team",
-        ("PATCH", "/team/{team_id}"): "patch_team",
-        ("POST", "/team/member_add"): "add_team_member",
-        ("POST", "/team/member_delete"): "remove_team_member",
-        ("POST", "/team/member_update"): "update_team_member",
-        ("POST", "/team/{team_id}/member/{user_id}/reset_spend"): "reset_team_member_spend",
-        ("POST", "/team/{team_id}/member/{user_id}/reset_budget"): "reset_team_member_budget",
-        ("POST", "/team/bulk_member_add"): "bulk_add_team_members",
-        ("POST", "/team/delete"): "delete_teams",
-        ("GET", "/team/info"): "get_team",
-        ("GET", "/team/{team_id}/members/me"): "get_my_team_membership",
-        ("POST", "/team/block"): "block_team",
-        ("POST", "/team/unblock"): "unblock_team",
-        ("GET", "/team/metadata_schema"): "get_team_metadata_schema",
-        ("GET", "/team/available"): "list_available_teams",
-        ("GET", "/team/list"): "list_teams",
-        ("POST", "/team/model/add"): "add_team_model",
-        ("POST", "/team/model/delete"): "remove_team_model",
-        ("GET", "/team/permissions_list"): "list_team_permissions",
-        ("POST", "/team/permissions_update"): "update_team_permissions",
-        ("POST", "/team/permissions_bulk_update"): "bulk_update_team_permissions",
-        ("GET", "/team/daily/activity"): "get_team_activity",
-        ("GET", "/team/daily/activity/aggregated"): "get_team_activity_aggregated",
-        ("GET", "/team/spend/by_user"): "get_team_spend_by_user",
-        ("GET", "/organization/daily/activity"): "get_organization_activity",
-        ("GET", "/organization/list"): "list_organizations",
-        ("GET", "/organization/info"): "get_organization",
-        ("POST", "/organization/info"): "get_organization_legacy",
-        ("GET", "/global/spend/report"): "get_spend_report",
-        ("GET", "/key/spend/report"): "get_key_spend_report",
-        ("GET", "/team/spend/report"): "get_team_spend_report",
-        ("GET", "/spend/logs/v2"): "list_request_logs_v2",
-        ("GET", "/spend/logs"): "list_request_logs",
-        ("POST", "/team/{team_id}/callback"): "add_team_callbacks",
-        ("GET", "/team/{team_id}/callback"): "get_team_callbacks",
-        ("DELETE", "/team/{team_id}/callback/{callback_name}"): "delete_team_callback",
-        ("POST", "/team/{team_id}/disable_logging"): "disable_team_logging",
-        ("POST", "/budget/new"): "create_budget",
-        ("POST", "/budget/update"): "update_budget",
-        ("POST", "/budget/info"): "get_budgets",
-        ("GET", "/budget/settings"): "get_budget_settings",
-        ("GET", "/budget/list"): "list_budgets",
-        ("POST", "/budget/delete"): "delete_budget",
-        ("GET", "/v1/mcp/server"): "list_mcp_servers",
-        ("GET", "/v1/mcp/server/{server_id}"): "get_mcp_server",
-        ("POST", "/v1/mcp/server"): "create_mcp_server",
-        ("PUT", "/v1/mcp/server"): "update_mcp_server",
-        ("DELETE", "/v1/mcp/server/{server_id}"): "delete_mcp_server",
-        ("POST", "/v1/mcp/server/import"): "import_mcp_servers",
-        ("POST", "/v1/mcp/server/register"): "register_mcp_server",
-        ("GET", "/v1/mcp/server/submissions"): "list_mcp_server_submissions",
-        ("PUT", "/v1/mcp/server/{server_id}/approve"): "approve_mcp_server",
-        ("PUT", "/v1/mcp/server/{server_id}/reject"): "reject_mcp_server",
-        ("GET", "/v1/mcp/discover"): "discover_mcp_servers",
-        ("GET", "/v1/mcp/server/health"): "get_mcp_server_health",
-        ("GET", "/v1/mcp/access_groups"): "list_mcp_access_groups",
-        ("GET", "/v1/mcp/tools"): "list_mcp_tools",
-        ("POST", "/v1/mcp/server/{server_id}/pin"): "pin_mcp_server_tools",
-        ("DELETE", "/v1/mcp/server/{server_id}/pin"): "unpin_mcp_server_tools",
-        ("GET", "/v1/mcp/server/{server_id}/oauth-user-credential/status"): "get_mcp_oauth_status",
-        ("GET", "/v1/mcp/user-credentials"): "list_mcp_connections",
-        ("GET", "/v1/mcp/toolset"): "list_mcp_toolsets",
-        ("GET", "/v1/mcp/toolset/{toolset_id}"): "get_mcp_toolset",
-        ("POST", "/v1/mcp/toolset"): "create_mcp_toolset",
-        ("PUT", "/v1/mcp/toolset"): "update_mcp_toolset",
-        ("DELETE", "/v1/mcp/toolset/{toolset_id}"): "delete_mcp_toolset",
-        ("GET", "/skill-hub/skills"): "list_skills",
-        ("GET", "/skill-hub/skills/{name}"): "get_skill",
-        ("POST", "/skill-hub/skills/upload"): "upload_skill",
-        ("POST", "/skill-hub/skills/import"): "import_skill",
-        ("POST", "/skill-hub/skills/scan"): "scan_skill",
-        ("PUT", "/skill-hub/skills/{name}"): "update_skill",
-        ("PUT", "/skill-hub/skills/{name}/upload"): "replace_skill_archive",
-        ("POST", "/skill-hub/skills/{name}/refresh"): "refresh_skill",
-        ("POST", "/skill-hub/skills/{name}/publish"): "publish_skill",
-        ("POST", "/skill-hub/skills/{name}/unpublish"): "unpublish_skill",
-        ("DELETE", "/skill-hub/skills/{name}"): "delete_skill",
-        ("GET", "/skill-hub/skills/{name}/content"): "get_skill_content",
-        ("GET", "/skill-hub/skills/{name}/archive"): "download_skill_archive",
-        ("GET", "/skill-hub/skills/{plugin_name}/downloads"): "get_skill_downloads",
-        ("GET", "/skill-hub/skills/{name}/downloads/export"): "export_skill_downloads",
-        ("GET", "/skill-hub/skills/{name}/versions"): "list_skill_versions",
-        ("GET", "/skill-hub/skills/{name}/versions/{version_id}"): "get_skill_version",
-        ("GET", "/skill-hub/skills/{name}/versions/{version_id}/archive"): "download_skill_version",
-        ("POST", "/skill-hub/skills/{name}/versions/{version_id}/restore"): "restore_skill_version",
-        ("GET", "/skill-hub/submissions"): "list_skill_submissions",
-        ("GET", "/skill-hub/submissions/{submission_id}"): "get_skill_submission",
-        ("PUT", "/skill-hub/submissions/{submission_id}"): "update_skill_submission",
-        ("PUT", "/skill-hub/submissions/{submission_id}/upload"): "replace_skill_submission_archive",
-        ("GET", "/skill-hub/submissions/{submission_id}/archive"): "download_skill_submission",
-        ("GET", "/skill-hub/submissions/{submission_id}/scan"): "get_skill_submission_scan",
-        ("POST", "/skill-hub/submissions/{submission_id}/scan"): "scan_skill_submission",
-        ("PUT", "/skill-hub/submissions/{submission_id}/approve"): "approve_skill_submission",
-        ("PUT", "/skill-hub/submissions/{submission_id}/reject"): "reject_skill_submission",
-        ("PUT", "/skill-hub/submissions/{submission_id}/withdraw"): "withdraw_skill_submission",
-        ("GET", "/skill-hub/refresh-schedule"): "get_skill_refresh_schedule",
-        ("POST", "/skill-hub/refresh-schedule"): "set_skill_refresh_schedule",
-        ("DELETE", "/skill-hub/refresh-schedule"): "delete_skill_refresh_schedule",
-    }
-)
+        return self.method == "GET"
 
 
 _REQUEST_HEADERS: Final = frozenset(
@@ -322,27 +193,25 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
 
 
 def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Operation"]:
-    def tool_name(method: str, path: str, route: APIRoute) -> str:
-        stem: Final = re.sub(r"[^a-z0-9]+", "_", (method + path).lower()).strip("_")
-        return route.name if path.startswith(("/fallback", "/router/")) or len(stem) > 56 else stem
-
     def eligible() -> Iterator[Operation]:
         for (method, path), route in routes.items():
             if not route.include_in_schema or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                 continue
             if (
-                (method, path) not in _ALIASES
-                and category_of(route) != RouteCategory.MANAGEMENT
-                and (method, path) != ("PATCH", "/router/settings")
+                category_of(route) == RouteCategory.MANAGEMENT
+                or (route.openapi_extra or {}).get("x-litellm-admin-mcp") is True
             ):
-                continue
-            if path.startswith("/public/"):
-                continue
-            yield Operation(_ALIASES.get((method, path), tool_name(method, path, route)), method, path, route.unique_id)
+                yield Operation(route.name, method, path, route.unique_id)
 
     generated: Final = tuple(eligible())
     counts: Final = Counter(op.name for op in generated)
-    return MappingProxyType({op.name: op for op in generated if counts[op.name] == 1})
+
+    def named(op: Operation) -> Operation:
+        if counts[op.name] == 1:
+            return op
+        return replace(op, name=re.sub(r"[^a-z0-9]+", "_", (op.method + op.path).lower()).strip("_")[:56])
+
+    return MappingProxyType({op.name: op for op in map(named, generated)})
 
 
 async def get_admin_mcp_permissions(
