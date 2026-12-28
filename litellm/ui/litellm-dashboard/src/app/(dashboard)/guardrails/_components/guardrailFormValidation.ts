@@ -112,7 +112,12 @@ export const validateOptionalParams = (
   }
 };
 
-export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunction, ctx: z.RefinementCtx) => {
+export const validateLlmJudgeFields = (
+  values: Record<string, unknown>,
+  t: TFunction,
+  ctx: z.RefinementCtx,
+  requireDescription = true,
+) => {
   if (isBlankGuardrailValue(values.judge_model)) {
     ctx.addIssue({
       code: "custom",
@@ -137,7 +142,7 @@ export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunc
         message: t("guardrails.llmJudge.criteria.weightRequired"),
       });
     }
-    if (isBlankGuardrailValue(item.description)) {
+    if (requireDescription && isBlankGuardrailValue(item.description)) {
       ctx.addIssue({
         code: "custom",
         path: ["criteria", index, "description"],
@@ -147,8 +152,16 @@ export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunc
   });
 };
 
-export const llmJudgeCriteriaProblem = (criteria: readonly GuardrailCriterion[], t: TFunction): string | null => {
+export const LLM_JUDGE_SAVED_WEIGHT_TOLERANCE = 0.5;
+
+export const llmJudgeCriteriaProblem = (
+  criteria: readonly GuardrailCriterion[],
+  t: TFunction,
+  weightTolerance = 0,
+): string | null => {
   if (criteria.length === 0) return t("guardrails.addForm.toasts.criterionRequired");
   const weightTotal = criteria.reduce((sum, criterion) => sum + (Number(criterion?.weight) || 0), 0);
-  return weightTotal === 100 ? null : t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal });
+  return Math.abs(weightTotal - 100) <= weightTolerance
+    ? null
+    : t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal });
 };

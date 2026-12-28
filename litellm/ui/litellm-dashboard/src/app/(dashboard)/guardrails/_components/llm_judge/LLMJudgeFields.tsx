@@ -27,10 +27,12 @@ import {
   type GuardrailFieldControlProps,
   type GuardrailFormControl,
 } from "../GuardrailFormField";
+import { LLM_JUDGE_SAVED_WEIGHT_TOLERANCE } from "../guardrailFormValidation";
 
 interface LLMJudgeFieldsProps {
   availableModels: string[];
   control: GuardrailFormControl;
+  isEdit?: boolean;
 }
 
 const DEFAULT_CRITERIA: GuardrailCriterion[] = [{ name: "", weight: 100, description: "" }];
@@ -62,6 +64,7 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
         id={id}
         name={name}
         type="number"
+        step="any"
         min={min}
         max={max}
         placeholder={placeholder}
@@ -78,7 +81,7 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
   );
 };
 
-const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control }) => {
+const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control, isEdit = false }) => {
   const { t } = useTranslation();
   const { field } = useController({ control, name: "criteria", defaultValue: DEFAULT_CRITERIA });
   const watchedCriteria = useWatch({ control, name: "criteria", defaultValue: field.value });
@@ -86,7 +89,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
   const setCriteria = field.onChange;
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);
-  const weightOk = weightTotal === 100;
+  const weightOk = Math.abs(weightTotal - 100) <= (isEdit ? LLM_JUDGE_SAVED_WEIGHT_TOLERANCE : 0);
   const onFailureItems = ON_FAILURE_ITEMS.map(({ labelKey, value }) => ({ label: t(labelKey), value }));
 
   return (
@@ -213,7 +216,7 @@ const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, contro
             <GuardrailField
               control={control}
               name={`criteria.${index}.description`}
-              rules={requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired"))}
+              rules={isEdit ? undefined : requiredRule(t("guardrails.llmJudge.criteria.descriptionRequired"))}
               className="mt-2"
             >
               {({ ref, value, ...field }) => (

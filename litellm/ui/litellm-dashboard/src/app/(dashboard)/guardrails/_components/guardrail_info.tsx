@@ -50,7 +50,7 @@ import {
   withLatestOptionalParams,
 } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
-import { llmJudgeCriteriaProblem } from "./guardrailFormValidation";
+import { LLM_JUDGE_SAVED_WEIGHT_TOLERANCE, llmJudgeCriteriaProblem } from "./guardrailFormValidation";
 import LLMJudgeFields from "./llm_judge/LLMJudgeFields";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
@@ -311,7 +311,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
     try {
       if (!accessToken) return;
       if (isLlmJudge) {
-        const problem = llmJudgeCriteriaProblem(values.criteria ?? [], t);
+        const problem = llmJudgeCriteriaProblem(values.criteria ?? [], t, LLM_JUDGE_SAVED_WEIGHT_TOLERANCE);
         if (problem) {
           toast.error(problem);
           return;
@@ -691,7 +691,7 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                         {isToolPermission && (
                           <ToolPermissionRulesEditor value={toolPermissionConfig} onChange={setToolPermissionConfig} />
                         )}
-                        {isLlmJudge && <LLMJudgeFields availableModels={judgeModels} control={form.control} />}
+                        {isLlmJudge && <LLMJudgeFields availableModels={judgeModels} control={form.control} isEdit />}
                         {!isToolPermission && !isLlmJudge && (
                           <>
                             {/* Provider-specific fields */}

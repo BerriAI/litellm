@@ -161,3 +161,58 @@ it("loads and saves the existing judge configuration without replacing untouched
     criteria: [{ name: "Accuracy", weight: 100, description: "Check every fact" }],
   });
 });
+
+it.each([
+  { threshold: 67.5, nextThreshold: 68.5, weight: 49.9 },
+  { threshold: 67, nextThreshold: 68, weight: 50 },
+])(
+  "saves threshold $nextThreshold without changing criteria that omit descriptions",
+  async ({ threshold, nextThreshold, weight }) => {
+    vi.mocked(networking.updateGuardrailCall).mockClear();
+    vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue({});
+    vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+    vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-stored" }] });
+    vi.mocked(networking.getGuardrailInfo).mockResolvedValue({
+      ...stored({}),
+      litellm_params: {
+        guardrail: "llm_as_a_judge",
+        mode: "post_call",
+        default_on: true,
+        judge_model: "judge-stored",
+        overall_threshold: threshold,
+        on_failure: "block",
+        criteria: [
+          { name: "Accuracy", weight },
+          { name: "Coverage", weight: 50 },
+        ],
+      },
+    });
+    const user = userEvent.setup({ delay: null });
+    render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+    await user.click(await screen.findByText("Settings"));
+    await user.click(await screen.findByText("Edit Settings"));
+    const thresholdInput = await screen.findByLabelText("Minimum Score to Pass");
+    expect(thresholdInput).toHaveValue(threshold);
+    expect(thresholdInput).toBeValid();
+    expect(screen.getAllByPlaceholderText("e.g. 50")[0]).toBeValid();
+    fireEvent.change(thresholdInput, { target: { value: String(nextThreshold) } });
+    await user.click(screen.getByText("Save Changes"));
+    await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2].litellm_params).toEqual({
+      overall_threshold: nextThreshold,
+    });
+
+    await user.click(await screen.findByText("Edit Settings"));
+    fireEvent.change(screen.getAllByPlaceholderText("What should the judge check for this criterion?")[0], {
+      target: { value: "Check the facts" },
+    });
+    await user.click(screen.getByText("Save Changes"));
+    await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(networking.updateGuardrailCall).mock.calls[1][2].litellm_params).toEqual({
+      criteria: [
+        { name: "Accuracy", weight, description: "Check the facts" },
+        { name: "Coverage", weight: 50 },
+      ],
+    });
+  },
+);

@@ -261,7 +261,7 @@ export const buildGuardrailUpdatePayload = ({
       criteria: values.criteria?.map(({ name, weight, description }) => ({
         name,
         weight: Number(weight),
-        description: description || "",
+        ...(description == null ? {} : { description }),
       })),
     };
     Object.entries(judgeParams).forEach(([name, value]) => {
