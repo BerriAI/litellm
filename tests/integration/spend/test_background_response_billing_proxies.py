@@ -257,7 +257,8 @@ def _keys_billed_in_langfuse(langfuse: Recorder, keys: Mapping[str, str]) -> tup
         for observation in observations
         if float(observation["attributes"].get("langfuse.observation.metadata.litellm_response_cost", 0)) > 0
     )
-    return tuple(name for name, key in keys.items() for _ in range(billed.count(hashed(key))))
+    names: Final = {hashed(key): name for name, key in keys.items()}
+    return tuple(sorted(names[key_hash] for key_hash in billed))
 
 
 @pytest.mark.timeout(OWNED_PROXY_SECONDS + 120)
