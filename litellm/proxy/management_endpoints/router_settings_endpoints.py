@@ -10,7 +10,7 @@ GET /router/fields - Get router settings field definitions without values (for U
 import inspect
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Final, Protocol, get_args
+from typing import Annotated, Final, Protocol, get_args
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import ConfigDict, Field
@@ -96,7 +96,7 @@ def _get_routing_strategies_from_router_class() -> list[str]:
 
 
 class RouterSettingsUpdateRequest(LiteLLMBaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", frozen=True)
 
     router_settings: UpdateRouterConfig = Field(description="Router settings to merge into the saved configuration")
 
@@ -110,13 +110,13 @@ class RouterSettingsUpdateRequest(LiteLLMBaseModel):
 async def update_router_settings(
     data: RouterSettingsUpdateRequest,
     request: Request,
-    user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
 ) -> Mapping[str, str]:
     """Update saved router settings as a proxy admin. Omitted settings stay unchanged."""
     from litellm.proxy.proxy_server import update_config
 
     return await update_config(
-        config_info=ConfigYAML(router_settings=data.router_settings),
+        config_info=ConfigYAML.model_validate({"router_settings": data.router_settings}),
         request=request,
         user_api_key_dict=user_api_key_dict,
     )
