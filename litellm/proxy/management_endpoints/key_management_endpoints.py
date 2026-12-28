@@ -690,6 +690,9 @@ def _regenerate_request_as_update_request(key: str, data: RegenerateKeyRequest) 
     return UpdateKeyRequest.model_validate(MappingProxyType({"key": key, **changed_fields}))
 
 
+_ROTATION_ONLY_FIELDS: Final = frozenset({"key", "new_key", "grace_period"})
+
+
 class _LegacyDumpable(Protocol):
     def dict(self) -> Mapping[str, object]: ...
 
@@ -7769,15 +7772,29 @@ async def regenerate_key_fn(
         )
 
         # check if user has ownership permission to regenerate key
+        is_ownerless_team_key: Final = _key_in_db.team_id is not None and not _key_in_db.user_id
+        sends_settings: Final = (
+            is_ownerless_team_key and data is not None and not data.model_fields_set <= _ROTATION_ONLY_FIELDS
+        )
         if not await can_modify_verification_token(
             key_info=_key_in_db,
             user_api_key_cache=user_api_key_cache,
             user_api_key_dict=user_api_key_dict,
             prisma_client=prisma_client,
+            team_member_route=(
+                KeyManagementRoutes.KEY_REGENERATE if is_ownerless_team_key and not sends_settings else None
+            ),
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail={"error": "You are not authorized to regenerate this key"},
+                detail={
+                    "error": (
+                        "Team members can regenerate a team key that has no owner, but cannot change its settings "
+                        "in the same request. Send only key, new_key, and grace_period."
+                        if sends_settings
+                        else "You are not authorized to regenerate this key"
+                    )
+                },
             )
         check_denied_passthrough_routes_caller_permission(
             data,

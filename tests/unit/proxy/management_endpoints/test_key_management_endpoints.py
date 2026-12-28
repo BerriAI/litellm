@@ -17231,6 +17231,110 @@ async def test_regenerate_applies_normalized_mcp_object_permission():
     assert regenerated_data.object_permission.mcp_servers == ["server-id"]
 
 
+def _regenerate_team(permissions: list[str]) -> LiteLLM_TeamTableCachedObj:
+    return LiteLLM_TeamTableCachedObj(
+        team_id="team-1",
+        members_with_roles=[
+            Member(user_id="team-admin", role="admin"),
+            Member(user_id="member", role="user"),
+            Member(user_id="teammate", role="user"),
+        ],
+        team_member_permissions=permissions,
+    )
+
+
+async def _regenerate_team_key(
+    caller: str, key_owner: str | None, permissions: list[str], body: dict[str, object]
+) -> object:
+    from litellm.proxy._types import RegenerateKeyRequest
+    from litellm.proxy.management_endpoints.key_management_endpoints import regenerate_key_fn
+
+    stored: Final = LiteLLM_VerificationToken(
+        token="hashed-shared", team_id="team-1", user_id=key_owner, rpm_limit=50, key_alias="shared"
+    )
+    repository: Final = MagicMock()
+    repository.table.find_unique = AsyncMock(return_value=stored)
+    get_team: Final = AsyncMock(return_value=_regenerate_team(permissions))
+    endpoints: Final = "litellm.proxy.management_endpoints.key_management_endpoints"
+    with (
+        patch("litellm.proxy.proxy_server.premium_user", True),
+        patch("litellm.proxy.proxy_server.master_key", None),
+        patch("litellm.proxy.proxy_server.prisma_client", AsyncMock()),
+        patch("litellm.proxy.proxy_server.proxy_logging_obj", MagicMock()),
+        patch("litellm.proxy.proxy_server.user_api_key_cache", MagicMock()),
+        patch(f"{endpoints}.VerificationTokenRepository", return_value=repository),
+        patch(f"{endpoints}.get_team_object", get_team),
+        patch("litellm.proxy.management_helpers.team_member_permission_checks.get_team_object", get_team),
+        patch(f"{endpoints}._execute_virtual_key_regeneration", AsyncMock(return_value="rotated")),
+    ):
+        return await regenerate_key_fn(
+            key=None,
+            data=RegenerateKeyRequest(key="hashed-shared", **body),
+            user_api_key_dict=UserAPIKeyAuth(
+                user_role=LitellmUserRoles.INTERNAL_USER, api_key="hashed-caller", user_id=caller
+            ),
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key_owner", [None, ""], ids=["null_owner", "empty_owner"])
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"new_key": "sk-chosen", "grace_period": "1h"},
+    ],
+    ids=["key_only", "rotation_options"],
+)
+async def test_member_with_the_regenerate_grant_rotates_a_team_key_nobody_owns(key_owner, body):
+    assert await _regenerate_team_key("member", key_owner, ["/key/regenerate"], body) == "rotated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"team_id": None},
+        {"team_id": "team-2"},
+        {"rpm_limit": 5000},
+        {"rpm_limit": None},
+        {"models": ["any-model"]},
+        {"duration": "365d"},
+        {"duration": None},
+        {"guardrails": []},
+        {"policies": []},
+        {"grace_period": "1h", "rpm_limit": 5000},
+    ],
+)
+async def test_member_cannot_change_settings_while_rotating_a_team_key_nobody_owns(body):
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key("member", None, ["/key/regenerate"], body)
+    assert exc.value.code == "403"
+    assert "cannot change its settings" in exc.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "caller, key_owner, permissions, code",
+    [
+        ("member", "teammate", ["/key/regenerate"], "403"),
+        ("member", None, ["/key/update", "/key/delete"], "401"),
+        ("outsider", None, ["/key/regenerate"], "401"),
+    ],
+    ids=["teammate_owned_key", "no_regenerate_grant", "not_in_the_team"],
+)
+async def test_regenerate_grant_stops_at_owned_keys_other_grants_and_other_teams(caller, key_owner, permissions, code):
+    with pytest.raises(ProxyException) as exc:
+        await _regenerate_team_key(caller, key_owner, permissions, {})
+    assert exc.value.code == code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller, key_owner", [("team-admin", None), ("team-admin", "teammate"), ("member", "member")])
+async def test_team_admins_and_owners_still_change_settings_while_rotating(caller, key_owner):
+    assert await _regenerate_team_key(caller, key_owner, ["/key/regenerate"], {"rpm_limit": 5000}) == "rotated"
+
+
 # ---------------------------------------------------------------------------
 # Regression tests for GHSA-q775-qw9r-2r4g: budget escalation via key/generate
 # ---------------------------------------------------------------------------
