@@ -513,6 +513,35 @@ def test_hosted_vllm_assistant_tool_use_content_becomes_tool_calls():
     ]
 
 
+@pytest.mark.parametrize(
+    "tool_input, expected_arguments",
+    [
+        ({"city": "กรุงเทพมหานคร"}, '{"city": "กรุงเทพมหานคร"}'),
+        ({"note": "ฝน \ud83d"}, '{"note": "ฝน \\ud83d"}'),
+    ],
+    ids=("thai", "lone-surrogate"),
+)
+def test_hosted_vllm_assistant_tool_use_keeps_non_ascii_input_readable(
+    tool_input: dict[str, str], expected_arguments: str
+) -> None:
+    transformed: Final = HostedVLLMChatConfig().transform_request(
+        model="hosted_vllm/gpt-oss-20b",
+        messages=[
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": tool_input}],
+            }
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    arguments: Final = transformed["messages"][0]["tool_calls"][0]["function"]["arguments"]
+    assert arguments == expected_arguments
+    assert json.loads(arguments.encode("utf-8")) == tool_input
+
+
 def test_hosted_vllm_assistant_tool_use_does_not_duplicate_existing_tool_calls():
     config = HostedVLLMChatConfig()
     messages = [
