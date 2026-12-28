@@ -27,12 +27,9 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.litellm_logging import _get_provider_request_id
 from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
-from litellm.llms.bedrock.application_inference_profile import FIRST_LOOKUP_WAIT_SECONDS
+from litellm.llms.bedrock.application_inference_profile import FIRST_LOOKUP_WAIT_SECONDS, PROFILE_LOOKUP_TIMEOUT
 from litellm.llms.bedrock.chat import inference_profile_pricing
-from litellm.llms.bedrock.chat.inference_profile_pricing import (
-    INFERENCE_PROFILE_CALL_WAIT_SECONDS,
-    application_profile_pricing,
-)
+from litellm.llms.bedrock.chat.inference_profile_pricing import application_profile_pricing
 from litellm.llms.bedrock.chat.invoke_handler import (
     AmazonAnthropicClaudeStreamDecoder,
     AmazonOpenAICompatibleStreamDecoder,
@@ -4197,6 +4194,7 @@ def test_a_responses_call_to_an_application_profile_arn_costs_what_its_model_cos
 
 
 _FIRST_OUTPUT_DEADLINE_SECONDS: Final = 5.0
+_DEADLINE_SHORTER_THAN_THE_LOOKUP_TIMEOUT_SECONDS: Final = 0.8 * PROFILE_LOOKUP_TIMEOUT
 _LONG_LOOKUP_WAIT_SECONDS: Final = 3 * _FIRST_OUTPUT_DEADLINE_SECONDS
 _HANG_GUARD_SECONDS: Final = 60.0
 
@@ -4287,18 +4285,14 @@ def test_a_profile_lookup_that_answers_after_the_wait_but_before_bedrock_answers
     assert len(lookups) == 1
 
 
-def _router_with_a_first_output_deadline(
-    model: str, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
-) -> litellm.Router:
+def _router_with_a_first_output_deadline(model: str, deadline: float) -> litellm.Router:
     return litellm.Router(
         model_list=[{"model_name": "deployment", "litellm_params": {"model": model, "stream_ttft_timeout": deadline}}],
         num_retries=0,
     )
 
 
-def _router_stream_cost(
-    model: str, transport: httpx.MockTransport, is_async: bool, deadline: float = INFERENCE_PROFILE_CALL_WAIT_SECONDS
-) -> object:
+def _router_stream_cost(model: str, transport: httpx.MockTransport, is_async: bool, deadline: float) -> object:
     return _routed_stream_cost(_router_with_a_first_output_deadline(model, deadline), transport, is_async)
 
 
@@ -4360,9 +4354,13 @@ def test_a_profile_lookup_slower_than_a_sync_streamed_calls_first_output_deadlin
         f"bedrock/converse/{_PROFILE_MODEL}", model_id_runtime, is_async=False, deadline=_FIRST_OUTPUT_DEADLINE_SECONDS
     )
     profile: Final = json.dumps({"models": [{"modelArn": _foundation_model_arn("us-east-1")}], "type": "APPLICATION"})
-    _, lookups = _bedrock_with_control_plane(arn, slow_upstream_answer(profile.encode()), respx_mock)
+    _, lookups = _bedrock_with_control_plane(
+        arn, slow_upstream_answer(profile.encode(), first_byte_seconds=PROFILE_LOOKUP_TIMEOUT), respx_mock
+    )
     respx_mock.post(path__startswith="/model/").mock(side_effect=_bedrock_runtime(arn))
-    router: Final = _router_with_a_first_output_deadline(f"bedrock/converse/{arn}")
+    router: Final = _router_with_a_first_output_deadline(
+        f"bedrock/converse/{arn}", _DEADLINE_SHORTER_THAN_THE_LOOKUP_TIMEOUT_SECONDS
+    )
     pricing: Final = application_profile_pricing(f"bedrock/converse/{arn}", {}, {}, None, None, None)
     assert pricing is not None
 
