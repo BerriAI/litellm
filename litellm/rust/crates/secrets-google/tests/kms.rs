@@ -1,7 +1,8 @@
+use std::sync::Arc;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use google_cloud_kms_v1::client::KeyManagementService;
-use litellm_env::Lookup;
-use litellm_secrets_google::{Error, GoogleKms, kms::validate_environment};
+use litellm_secrets_google::{Error, GoogleKms, load_google_kms};
 use rstest::rstest;
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
@@ -45,10 +46,10 @@ async fn google_kms_decrypts_using_the_configured_resource() {
 async fn disabled_google_kms_loader_does_not_read_environment_configuration(
     #[case] enabled: Option<bool>,
 ) {
-    use std::sync::Arc;
     assert!(
-        litellm_secrets_google::load_google_kms(
+        load_google_kms(
             enabled,
+            None,
             Arc::new(|name: &str| panic!("disabled Google KMS read {name}")),
         )
         .await
@@ -58,16 +59,21 @@ async fn disabled_google_kms_loader_does_not_read_environment_configuration(
 }
 
 #[rstest]
+#[case::from_the_environment(None, Some("projects/p/key"))]
+#[case::from_the_settings(Some("projects/p/key"), None)]
 #[tokio::test]
-async fn enabled_google_kms_loader_accepts_application_default_credentials() {
-    use std::sync::Arc;
-    let environment = Arc::new(|name: &str| {
-        (name == "GOOGLE_KMS_RESOURCE_NAME")
-            .then(|| "projects/project/locations/global/keyRings/ring/cryptoKeys/key".to_owned())
+async fn enabled_google_kms_loader_accepts_application_default_credentials(
+    #[case] setting: Option<&str>,
+    #[case] variable: Option<&'static str>,
+) {
+    let environment = Arc::new(move |name: &str| {
+        variable
+            .filter(|_| name == "GOOGLE_KMS_RESOURCE_NAME")
+            .map(str::to_owned)
     });
 
     assert!(
-        litellm_secrets_google::load_google_kms(Some(true), environment)
+        load_google_kms(Some(true), setting.map(str::to_owned), environment)
             .await
             .unwrap()
             .is_some()
@@ -75,35 +81,10 @@ async fn enabled_google_kms_loader_accepts_application_default_credentials() {
 }
 
 #[rstest]
-#[case::resource_missing(None, None, "GOOGLE_KMS_RESOURCE_NAME")]
-fn enabled_google_kms_requires_resource_name(
-    #[case] credentials: Option<&str>,
-    #[case] resource: Option<&str>,
-    #[case] missing: &'static str,
-) {
-    let environment = move |name: &str| match name {
-        "GOOGLE_APPLICATION_CREDENTIALS" => credentials.map(str::to_owned),
-        "GOOGLE_KMS_RESOURCE_NAME" => resource.map(str::to_owned),
-        _ => None,
-    };
-
+#[tokio::test]
+async fn enabled_google_kms_loader_requires_a_resource_name() {
     assert!(matches!(
-        validate_environment(&environment as &dyn Lookup),
-        Err(Error::MissingEnvironment(name)) if name == missing
+        load_google_kms(Some(true), None, Arc::new(|_: &str| None)).await,
+        Err(Error::MissingEnvironment("GOOGLE_KMS_RESOURCE_NAME"))
     ));
-}
-
-#[rstest]
-#[case::service_account_file(Some("credentials"))]
-#[case::application_default_credentials(None)]
-fn google_kms_environment_is_valid_without_required_credential_file(
-    #[case] credentials: Option<&str>,
-) {
-    let environment = |name: &str| match name {
-        "GOOGLE_APPLICATION_CREDENTIALS" => credentials.map(str::to_owned),
-        "GOOGLE_KMS_RESOURCE_NAME" => Some("resource".to_owned()),
-        _ => None,
-    };
-
-    assert!(validate_environment(&environment as &dyn Lookup).is_ok());
 }

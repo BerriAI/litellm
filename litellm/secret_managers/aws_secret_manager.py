@@ -23,6 +23,12 @@ from litellm.types.secret_managers.main import KeyManagementSystem
 _PARSED_LITERAL: Final = TypeAdapter(object)
 
 
+def aws_kms_client(region_name: str | None) -> object:
+    import boto3
+
+    return boto3.client("kms", region_name=region_name)
+
+
 def validate_environment():
     if "AWS_REGION_NAME" not in os.environ:
         raise ValueError("Missing required environment variable - AWS_REGION_NAME")
@@ -32,12 +38,9 @@ def load_aws_kms(use_aws_kms: bool | None):
     if use_aws_kms is None or use_aws_kms is False:
         return
     try:
-        import boto3
-
         validate_environment()
 
-        # Create a Secrets Manager client
-        kms_client: Final = boto3.client("kms", region_name=os.getenv("AWS_REGION_NAME"))
+        kms_client: Final = aws_kms_client(os.getenv("AWS_REGION_NAME"))
 
         litellm.secret_manager_client = kms_client
         litellm._key_management_system = KeyManagementSystem.AWS_KMS

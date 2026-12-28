@@ -18,27 +18,14 @@ from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 _GOOGLE_SECRET_MANAGER_LOCK: Final = threading.RLock()
-_LOOP_SYNC_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
-    weakref.WeakKeyDictionary()
-)
-_LOOP_GOOGLE_SECRET_MANAGER_LOCKS: Final[weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]] = (
-    weakref.WeakKeyDictionary()
-)
+_LOOP_CLIENT_LOCKS: Final[
+    weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, weakref.WeakValueDictionary[int, asyncio.Lock]]
+] = weakref.WeakKeyDictionary()
 
 
-def _get_loop_sync_lock(key_manager: str) -> asyncio.Lock:
-    locks: Final = (
-        _LOOP_GOOGLE_SECRET_MANAGER_LOCKS
-        if key_manager == KeyManagementSystem.GOOGLE_SECRET_MANAGER.value
-        else _LOOP_SYNC_LOCKS
-    )
-    loop: Final = asyncio.get_running_loop()
-    existing: Final = locks.get(loop)
-    if existing is not None:
-        return existing
-    lock: Final = asyncio.Lock()
-    locks[loop] = lock
-    return lock
+def _get_loop_client_lock(client: object) -> asyncio.Lock:
+    locks: Final = _LOOP_CLIENT_LOCKS.setdefault(asyncio.get_running_loop(), weakref.WeakValueDictionary())
+    return locks.setdefault(id(client), asyncio.Lock())
 
 
 class _AzureKeyVaultSecret(Protocol):
@@ -155,7 +142,8 @@ def get_secret_from_manager(
         google_kms_client: Final = require_attributes(client, _GoogleKmsClient, "decrypt")
         google_kms_response: Final = google_kms_client.decrypt(
             request={
-                "name": litellm._google_kms_resource_name,
+                "name": (key_management_settings and key_management_settings.google_kms_resource_name)
+                or litellm._google_kms_resource_name,
                 "ciphertext": ciphertext,
             }
         )
@@ -276,9 +264,8 @@ async def async_get_secret_from_manager(
 
     Uses native ``async_read_secret`` on secret managers whose async path is fully
     non-blocking and key-compatible (AWS Secrets Manager v2, CustomSecretManager),
-    and runs synchronous reads off the event loop. Per-loop locks keep waiting callers
-    out of worker threads. Google Secret Manager and the Vault/CyberArk group use
-    separate per-loop locks to serialize async reads within each group.
+    and runs synchronous reads off the event loop. A lock per loop and client keeps waiting
+    callers out of worker threads, and one secret manager that hangs never holds up another.
     """
     manager_type: Final = resolve_secret_manager_type(client, key_manager)
     if manager_type == KeyManagementSystem.AWS_SECRET_MANAGER.value:
@@ -319,7 +306,7 @@ async def async_get_secret_from_manager(
     if manager_type == KeyManagementSystem.LOCAL.value:
         return os.getenv(secret_name)
 
-    async with _get_loop_sync_lock(manager_type):
+    async with _get_loop_client_lock(client):
         return await asyncio.to_thread(
             get_secret_from_manager,
             client=client,

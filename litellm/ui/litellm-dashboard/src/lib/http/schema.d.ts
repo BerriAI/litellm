@@ -35787,6 +35787,11 @@ export interface components {
             /** @description litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5 */
             router_settings?: components["schemas"]["UpdateRouterConfig"] | null;
             /**
+             * Secret Managers
+             * @description Secret managers that services can name as their source, beside the one in key_management_system
+             */
+            secret_managers?: components["schemas"]["NamedSecretManager"][] | null;
+            /**
              * Services
              * @description APIs that agent sessions can call at /apis/{name}, with a key that LiteLLM adds on the way
              */
@@ -39924,11 +39929,62 @@ export interface components {
          * @enum {string}
          */
         KeyManagementRoutes: "/key/generate" | "/key/update" | "/key/delete" | "/key/regenerate" | "/key/service-account/generate" | "/key/{key_id}/regenerate" | "/key/block" | "/key/unblock" | "/key/bulk_update" | "/team/key/bulk_update" | "/team/key/bulk_generate" | "/key/{key_id}/reset_spend" | "/key/access_group_assignment" | "/auto_router/manage" | "/key/info" | "/key/health" | "/key/list" | "/key/aliases" | "/team/daily/activity" | "/team/daily/activity/aggregated" | "/team/daily/activity/aggregated/keys" | "/team/daily/activity/aggregated/search" | "/team/daily/activity/aggregated/model_top_keys" | "/team/daily/activity/export" | "/spend/logs" | "/spend/logs/v2";
+        /** KeyManagementSettings */
+        KeyManagementSettings: {
+            /**
+             * Access Mode
+             * @default read_only
+             * @enum {string}
+             */
+            access_mode: "read_only" | "write_only" | "read_and_write";
+            /** Aws External Id */
+            aws_external_id?: string | null;
+            /** Aws Profile Name */
+            aws_profile_name?: string | null;
+            /** Aws Region Name */
+            aws_region_name?: string | null;
+            /** Aws Role Name */
+            aws_role_name?: string | null;
+            /** Aws Session Name */
+            aws_session_name?: string | null;
+            /** Aws Sts Endpoint */
+            aws_sts_endpoint?: string | null;
+            /** Aws Web Identity Token */
+            aws_web_identity_token?: string | null;
+            /** Custom Secret Manager */
+            custom_secret_manager?: string | null;
+            /** Description */
+            description?: string | null;
+            /** Google Kms Resource Name */
+            google_kms_resource_name?: string | null;
+            /** Hosted Keys */
+            hosted_keys?: unknown[] | null;
+            /** Kms Key Id */
+            kms_key_id?: string | null;
+            /**
+             * Prefix For Stored Virtual Keys
+             * @default litellm/
+             */
+            prefix_for_stored_virtual_keys: string;
+            /** Primary Secret Name */
+            primary_secret_name?: string | null;
+            /** Replica Regions */
+            replica_regions?: string[] | null;
+            /**
+             * Store Virtual Keys
+             * @default false
+             */
+            store_virtual_keys: boolean | null;
+            /** Tags */
+            tags?: {
+                [key: string]: string;
+            } | null;
+        };
         /**
          * KeyManagementSystem
          * @enum {string}
          */
-        KeyManagementSystem: "google_kms" | "azure_key_vault" | "aws_secret_manager" | "google_secret_manager" | "hashicorp_vault" | "cyberark" | "local" | "aws_kms" | "custom";
+        KeyManagementSystem: "google_kms" | "azure_key_vault" | "aws_secret_manager" | "google_secret_manager" | "hashicorp_vault" | "cyberark" | "local" | "aws_kms" | "custom" | "onepassword_connect";
         /**
          * KeyMetadata
          * @description Metadata for a key
@@ -45713,6 +45769,33 @@ export interface components {
             gateway_default: ("selected" | "everyone" | "paused") | null;
             /** Source */
             source: ("gateway" | "key" | "user" | "team" | "organization" | "paused") | ("excluded" | "optedOut" | "unconfigured");
+        };
+        /**
+         * NamedSecretManager
+         * @description Any secret manager LiteLLM supports, set up like the proxy's own one.
+         */
+        NamedSecretManager: {
+            /**
+             * Environment
+             * @description Values for the environment variables this kind of manager is set up with, like `HCP_VAULT_ADDR`. When there are any, the ones of the proxy are not used, so no login is sent to the wrong manager
+             */
+            environment?: {
+                [key: string]: string;
+            };
+            /** @description Same settings as in `general_settings` */
+            key_management_settings?: components["schemas"]["KeyManagementSettings"];
+            /** @description Same values as in `general_settings` */
+            key_management_system: components["schemas"]["KeyManagementSystem"];
+            /**
+             * Name
+             * @description What a service writes as its `source`
+             */
+            name: string;
+            /**
+             * Prefixes
+             * @description Where the keys of services may be stored. End one with `/` to mean just that folder or vault
+             */
+            prefixes: string[];
         };
         /**
          * NamespaceTool
@@ -53169,11 +53252,10 @@ export interface components {
             name: string;
             /**
              * Source
-             * @description `default` for a key everyone shares, in the secret manager. `user` when each person connects theirs
+             * @description Where the key is. `default` for one everyone shares, in the proxy's own secret manager, or the name of a manager in `secret_managers`. `user` when each person connects theirs
              * @default default
-             * @enum {string}
              */
-            source: "default" | "user";
+            source: string;
             /**
              * Type
              * @default http

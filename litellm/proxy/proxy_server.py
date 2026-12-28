@@ -3421,21 +3421,9 @@ def load_from_azure_key_vault(use_azure_key_vault: bool = False):
         return
 
     try:
-        from azure.identity import DefaultAzureCredential
-        from azure.keyvault.secrets import SecretClient
+        from litellm.secret_managers.azure_key_vault import azure_key_vault_client
 
-        # Set your Azure Key Vault URI
-        KVUri: Final = os.getenv("AZURE_KEY_VAULT_URI", None)
-
-        if KVUri is None:
-            raise Exception("Error when loading keys from Azure Key Vault: AZURE_KEY_VAULT_URI is not set.")
-
-        credential: Final = DefaultAzureCredential()
-
-        # Create the SecretClient using the credential
-        client: Final = SecretClient(vault_url=KVUri, credential=credential)
-
-        litellm.secret_manager_client = client
+        litellm.secret_manager_client = azure_key_vault_client(os.getenv("AZURE_KEY_VAULT_URI"))
         litellm._key_management_system = KeyManagementSystem.AZURE_KEY_VAULT
     except Exception as e:
         _error_str: Final = str(e)
@@ -8448,7 +8436,8 @@ class ProxyConfig:
 
             global_agent_registry.load_agents_from_config(agent_config)
 
-        load_configured_services(_RESOLVED_CONFIG.validate_python(config).get("services"))
+        file_config: Final = _RESOLVED_CONFIG.validate_python(config)
+        load_configured_services(file_config.get("services"), file_config.get("secret_managers"), config_file_path)
 
         mcp_servers_config: Final = config.get("mcp_servers", None)
         if mcp_servers_config:
@@ -8615,6 +8604,11 @@ class ProxyConfig:
                 )
 
                 load_custom_secret_manager(config_file_path=config_file_path)
+            elif key_management_system == KeyManagementSystem.ONEPASSWORD_CONNECT.value:
+                from litellm.secret_managers.onepassword_connect import OnePasswordConnect
+
+                litellm.secret_manager_client = OnePasswordConnect.from_environ(os.environ)
+                litellm._key_management_system = KeyManagementSystem.CUSTOM
             else:
                 raise ValueError("Invalid Key Management System selected")
 

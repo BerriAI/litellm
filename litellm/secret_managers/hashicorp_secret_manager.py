@@ -17,7 +17,7 @@ from litellm.llms.custom_httpx.http_handler import (
 )
 from litellm.secret_managers.cache_write_guard import CacheWriteGuard
 from litellm.secret_managers.main import configured_key_management_settings
-from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
 
@@ -93,31 +93,35 @@ def _as_json_object(value: object) -> Mapping[str, object] | None:
 
 
 class HashicorpSecretManager(BaseSecretManager):
-    def __init__(self):
+    def __init__(self, environ: Mapping[str, str] | None = None, *, make_default: bool = True) -> None:
+        """``environ`` replaces the process environment as the only place settings come from. Without
+        ``make_default`` the proxy keeps the secret manager it has."""
         from litellm.proxy.proxy_server import CommonProxyErrors, premium_user
 
+        env: Final = os.environ if environ is None else environ
+
         # Vault-specific config
-        self.vault_addr = os.getenv("HCP_VAULT_ADDR", "http://127.0.0.1:8200")
-        self.vault_token = os.getenv("HCP_VAULT_TOKEN", "")
-        self.vault_namespace = os.getenv("HCP_VAULT_NAMESPACE", None)
-        self.login_namespace_override = os.getenv("HCP_VAULT_LOGIN_NAMESPACE", None)
-        self.secret_namespace_override = os.getenv("HCP_VAULT_SECRET_NAMESPACE", None)
+        self.vault_addr = env.get("HCP_VAULT_ADDR", "http://127.0.0.1:8200")
+        self.vault_token = env.get("HCP_VAULT_TOKEN", "")
+        self.vault_namespace = env.get("HCP_VAULT_NAMESPACE", None)
+        self.login_namespace_override = env.get("HCP_VAULT_LOGIN_NAMESPACE", None)
+        self.secret_namespace_override = env.get("HCP_VAULT_SECRET_NAMESPACE", None)
         # KV engine mount name (default: "secret")
         # If your KV engine is mounted somewhere other than "secret", set HCP_VAULT_MOUNT_NAME
-        self.vault_mount_name = os.getenv("HCP_VAULT_MOUNT_NAME", "secret")
+        self.vault_mount_name = env.get("HCP_VAULT_MOUNT_NAME", "secret")
         # Optional path prefix for secrets (e.g., "myapp" -> secret/data/myapp/{secret_name})
-        self.vault_path_prefix = os.getenv("HCP_VAULT_PATH_PREFIX", None)
-        self.vault_data_key = self._sanitize_plain_value(os.getenv("HCP_VAULT_DATA_KEY")) or "key"
+        self.vault_path_prefix = env.get("HCP_VAULT_PATH_PREFIX", None)
+        self.vault_data_key = self._sanitize_plain_value(env.get("HCP_VAULT_DATA_KEY")) or "key"
 
         # Optional config for TLS cert auth
-        self.tls_cert_path = os.getenv("HCP_VAULT_CLIENT_CERT", "")
-        self.tls_key_path = os.getenv("HCP_VAULT_CLIENT_KEY", "")
-        self.vault_cert_role = os.getenv("HCP_VAULT_CERT_ROLE", None)
+        self.tls_cert_path = env.get("HCP_VAULT_CLIENT_CERT", "")
+        self.tls_key_path = env.get("HCP_VAULT_CLIENT_KEY", "")
+        self.vault_cert_role = env.get("HCP_VAULT_CERT_ROLE", None)
 
         # Optional config for AppRole auth
-        self.approle_role_id = os.getenv("HCP_VAULT_APPROLE_ROLE_ID", "")
-        self.approle_secret_id = os.getenv("HCP_VAULT_APPROLE_SECRET_ID", "")
-        self.approle_mount_path = os.getenv("HCP_VAULT_APPROLE_MOUNT_PATH", "approle")
+        self.approle_role_id = env.get("HCP_VAULT_APPROLE_ROLE_ID", "")
+        self.approle_secret_id = env.get("HCP_VAULT_APPROLE_SECRET_ID", "")
+        self.approle_mount_path = env.get("HCP_VAULT_APPROLE_MOUNT_PATH", "approle")
 
         self._verify_required_credentials_exist()
 
@@ -126,9 +130,10 @@ class HashicorpSecretManager(BaseSecretManager):
                 f"Hashicorp secret manager is only available for premium users. {CommonProxyErrors.not_premium_user.value}"
             )
 
-        litellm.secret_manager_client = self
-        litellm._key_management_system = KeyManagementSystem.HASHICORP_VAULT
-        _refresh_interval = os.environ.get("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL)
+        if make_default:
+            litellm.secret_manager_client = self
+            litellm._key_management_system = KeyManagementSystem.HASHICORP_VAULT
+        _refresh_interval = env.get("HCP_VAULT_REFRESH_INTERVAL", SECRET_MANAGER_REFRESH_INTERVAL)
         _refresh_interval = int(_refresh_interval) if _refresh_interval else SECRET_MANAGER_REFRESH_INTERVAL
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
         self._cache_guard: Final = CacheWriteGuard()
@@ -444,9 +449,9 @@ class HashicorpSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from Hashicorp Vault: %s", e)
             return None
 
-    def forget_cached_secret(self, secret_name: str) -> None:
-        settings: Final = configured_key_management_settings()
-        primary_secret_name: Final = settings.primary_secret_name if settings is not None else None
+    def forget_cached_secret(self, secret_name: str, settings: KeyManagementSettings | None = None) -> None:
+        read_with: Final = settings or configured_key_management_settings()
+        primary_secret_name: Final = read_with.primary_secret_name if read_with is not None else None
         self._cache_guard.forget(self.cache, self._read_target(secret_name, None, primary_secret_name)["url"])
 
     def sync_read_secret(

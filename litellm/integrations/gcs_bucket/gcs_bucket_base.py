@@ -82,16 +82,16 @@ class GCSBucketBase(CustomBatchLogger):
 
         return headers
 
+    def _token_project(self) -> str | None:
+        return os.getenv("GOOGLE_SECRET_MANAGER_PROJECT_ID")
+
     def sync_construct_request_headers(self) -> dict[str, str]:
         """
         Construct request headers for GCS API calls
         """
         from litellm import vertex_chat_completion
 
-        # Get project_id from environment if available, otherwise None
-        # This helps support use of this library to auth to pull secrets
-        # from Secret Manager.
-        project_id: Final = os.getenv("GOOGLE_SECRET_MANAGER_PROJECT_ID")
+        project_id: Final = self._token_project()
 
         _auth_header, vertex_project = vertex_chat_completion.ensure_access_token(
             credentials=self.path_service_account_json,

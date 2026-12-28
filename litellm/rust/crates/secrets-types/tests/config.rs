@@ -44,6 +44,7 @@ fn config_preserves_defaults_nulls_and_serialized_names(default_settings: KeyMan
 #[case::cyberark("cyberark", KeyManagementSystem::Cyberark)]
 #[case::custom("custom", KeyManagementSystem::Custom)]
 #[case::local("local", KeyManagementSystem::Local)]
+#[case::onepassword_connect("onepassword_connect", KeyManagementSystem::OnepasswordConnect)]
 fn key_management_system_serialization_round_trips(
     #[case] name: &str,
     #[case] system: KeyManagementSystem,

@@ -22,16 +22,19 @@ def validate_environment():
         raise ValueError("Missing required environment variable - GOOGLE_KMS_RESOURCE_NAME")
 
 
+def google_kms_client() -> object:
+    from google.cloud import kms_v1
+
+    return kms_v1.KeyManagementServiceClient()
+
+
 def load_google_kms(use_google_kms: bool | None):
     if use_google_kms is None or use_google_kms is False:
         return
     try:
-        from google.cloud import kms_v1
-
         validate_environment()
 
-        # Create the KMS client
-        client: Final = kms_v1.KeyManagementServiceClient()
+        client: Final = google_kms_client()
         litellm.secret_manager_client = client
         litellm._key_management_system = KeyManagementSystem.GOOGLE_KMS
         litellm._google_kms_resource_name = os.getenv("GOOGLE_KMS_RESOURCE_NAME")

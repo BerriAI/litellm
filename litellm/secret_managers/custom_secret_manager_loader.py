@@ -33,9 +33,6 @@ def load_custom_secret_manager(config_file_path: str | None = None) -> None:
         ImportError: If the custom secret manager module cannot be loaded
     """
 
-    if not config_file_path:
-        raise ValueError("CustomSecretManagerException - config_file_path is required to load custom secret manager")
-
     # Get the custom_secret_manager class path from settings
     if litellm._key_management_settings is None:
         raise ValueError(
@@ -46,6 +43,23 @@ def load_custom_secret_manager(config_file_path: str | None = None) -> None:
         litellm._key_management_settings, "custom_secret_manager", None
     )
 
+    # Set it as the secret manager client
+    litellm.secret_manager_client = build_custom_secret_manager(custom_secret_manager_path, config_file_path)
+
+    # Set the key management system to CUSTOM so get_secret knows to use it
+    litellm._key_management_system = KeyManagementSystem.CUSTOM
+
+    verbose_proxy_logger.info(
+        "Successfully initialized custom secret manager: %s",
+        custom_secret_manager_path,
+    )
+
+
+def build_custom_secret_manager(
+    custom_secret_manager_path: str | None, config_file_path: str | None
+) -> CustomSecretManager:
+    if not config_file_path:
+        raise ValueError("CustomSecretManagerException - config_file_path is required to load custom secret manager")
     if not custom_secret_manager_path:
         raise ValueError(
             "CustomSecretManagerException - custom_secret_manager field is required in key_management_settings"
@@ -79,16 +93,4 @@ def load_custom_secret_manager(config_file_path: str | None = None) -> None:
     ):
         raise TypeError(f"CustomSecretManagerException - {_class_name} must be a subclass of CustomSecretManager")
 
-    # Instantiate the custom secret manager
-    _secret_manager_instance: Final = _secret_manager_class()
-
-    # Set it as the secret manager client
-    litellm.secret_manager_client = _secret_manager_instance
-
-    # Set the key management system to CUSTOM so get_secret knows to use it
-    litellm._key_management_system = KeyManagementSystem.CUSTOM
-
-    verbose_proxy_logger.info(
-        "Successfully initialized custom secret manager: %s",
-        custom_secret_manager_path,
-    )
+    return _secret_manager_class()

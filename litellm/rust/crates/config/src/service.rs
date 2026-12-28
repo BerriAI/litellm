@@ -34,14 +34,20 @@ pub enum ServiceKind {
 }
 
 /// Where the key is.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(
+    Clone, Debug, Default, strum::EnumString, serde_with::DeserializeFromStr, PartialEq, Eq,
+)]
 pub enum KeySource {
     /// One everyone shares, in the proxy's own secret manager.
     #[default]
+    #[strum(serialize = "default")]
     Default,
     /// Each person connects theirs.
+    #[strum(serialize = "user")]
     User,
+    /// One everyone shares, in the entry of `secret_managers` with this name.
+    #[strum(default)]
+    Named(String),
 }
 
 /// Requests a session may send. `*` stands for one path segment, or for everything below when it
@@ -199,6 +205,20 @@ mod tests {
                 prefix: None,
                 r#ref: None,
             }]
+        );
+    }
+
+    #[rstest]
+    #[case::the_proxys_own("default", KeySource::Default)]
+    #[case::each_persons("user", KeySource::User)]
+    #[case::a_named_one("team-vault", KeySource::Named("team-vault".to_owned()))]
+    fn a_source_is_reserved_or_the_name_of_a_manager(
+        #[case] written: &str,
+        #[case] expected: KeySource,
+    ) {
+        assert_eq!(
+            service(&format!("source: {written}")).unwrap().source,
+            expected
         );
     }
 

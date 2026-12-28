@@ -26,8 +26,7 @@ from litellm.proxy.services.catalog import (
 from litellm.proxy.services.configured import configured_services, find_service
 from litellm.proxy.services.connections import connect_url, given_for
 from litellm.proxy.services.dependencies import AdminOnly, Keys, Stored
-from litellm.proxy.services.keys import ref_allowed
-from litellm.proxy.services.runtime import SECRET_PREFIXES_SETTING, secret_prefixes
+from litellm.proxy.services.runtime import SECRET_PREFIXES_SETTING, key_source
 from litellm.repositories.service_repository import ServiceRepository
 from litellm.types.proxy.agent_sessions import OnBehalfOf
 from litellm.types.proxy.services import (
@@ -36,6 +35,7 @@ from litellm.types.proxy.services import (
     ServiceDefinition,
     ServicesResponse,
 )
+from litellm.types.secret_managers.named import DEFAULT_MANAGER
 
 router: Final = APIRouter(prefix=SERVICES_ROUTE, tags=["services"], dependencies=[Depends(require_agent_sessions)])
 
@@ -181,8 +181,17 @@ def _keys_go_elsewhere(before: ServiceDefinition, after: ServiceDefinition) -> b
 
 def _check_refs(service: ServiceDefinition) -> None:
     refs: Final = tuple(placement.ref for placement in service.auth if placement.ref is not None)
-    if not all(ref_allowed(ref, secret_prefixes()) for ref in refs):
+    if not refs:
+        return
+    source: Final = key_source(service.source)
+    if source is None:
         raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            {"error": f"Every ref has to start with one of general_settings.{SECRET_PREFIXES_SETTING}"},
+            status.HTTP_400_BAD_REQUEST, {"error": f"No secret manager in secret_managers is named {service.source}"}
         )
+    if not all(map(source.allows, refs)):
+        setting: Final = (
+            f"general_settings.{SECRET_PREFIXES_SETTING}"
+            if service.source == DEFAULT_MANAGER
+            else f"the prefixes of {service.source}"
+        )
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, {"error": f"Every ref has to start with one of {setting}"})

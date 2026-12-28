@@ -285,11 +285,17 @@ async def async_read_secret_without_env_fallback(secret_name: str) -> str | None
     if not secret_manager_would_be_consulted(secret_name):
         return None
     client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name) or (None, "", None)
+    return await async_read_fresh_secret(client, key_manager, key_management_settings, secret_name)
+
+
+async def async_read_fresh_secret(
+    client: object, key_manager: str, settings: KeyManagementSettings | None, secret_name: str
+) -> str | None:
+    """Read ``secret_name`` from ``client``, past any copy it cached. Raises what the manager raises."""
+    if isinstance(client, _CachesSecrets):
+        client.forget_cached_secret(secret_name, settings)
     return await async_get_secret_from_manager(
-        client=client,
-        key_manager=key_manager,
-        secret_name=secret_name,
-        key_management_settings=key_management_settings,
+        client=client, key_manager=key_manager, secret_name=secret_name, key_management_settings=settings
     )
 
 
@@ -524,7 +530,7 @@ def read_secret_from_manager(secret_name: str) -> str | None:
 
 @runtime_checkable
 class _CachesSecrets(Protocol):
-    def forget_cached_secret(self, secret_name: str) -> None: ...
+    def forget_cached_secret(self, secret_name: str, settings: KeyManagementSettings | None = None) -> None: ...
 
 
 def read_fresh_secret_from_manager(secret_name: str) -> str | None:

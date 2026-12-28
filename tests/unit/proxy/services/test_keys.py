@@ -1,5 +1,6 @@
 from litellm.proxy.agent_sessions.errors import SessionRefusal
 from litellm.proxy.services.keys import SharedKeys
+from litellm.proxy.services.sources import KeySource
 from litellm.types.proxy.services import ServiceDefinition
 
 SERVICE = ServiceDefinition.model_validate(
@@ -17,7 +18,7 @@ class Vault:
         self.secret: str | None = "first"
         self.failure: Exception | None = None
         self.read: list[str] = []
-        self.keys = SharedKeys(self.answer, lambda: ("agent/",), lambda: self.now)
+        self.keys = SharedKeys({"default": KeySource(self.answer, ("agent/",))}.get, lambda: self.now)
 
     async def answer(self, ref: str) -> str | None:
         self.read.append(ref)

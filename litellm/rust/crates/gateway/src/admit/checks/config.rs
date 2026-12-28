@@ -651,6 +651,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
         agents,
         agent_list,
         services,
+        secret_managers,
         policies,
         policy_attachments,
         additional_fields,
@@ -673,6 +674,7 @@ fn sections(config: &Config, companion: Companion) -> impl Iterator<Item = Box<s
             agents,
             agent_list,
             services,
+            secret_managers,
             policies,
             policy_attachments,
         ]
@@ -964,6 +966,10 @@ mod tests {
     #[case::a_service_of_agent_sessions(
         "services: [{name: a, url: 'https://a.example.com', auth: [{in: basic, ref: b}]}]\n",
         "services"
+    )]
+    #[case::a_secret_manager_with_a_name(
+        "secret_managers: [{name: a, key_management_system: cyberark, prefixes: [a/]}]\n",
+        "secret_managers"
     )]
     #[case::a_section_the_config_types_do_not_name("future_section: {}\n", "future_section")]
     #[case::a_callback_beside_the_dynamic_rate_limiter(

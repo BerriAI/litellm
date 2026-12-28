@@ -18,7 +18,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.secret_managers.cache_write_guard import CacheWriteGuard
-from litellm.types.secret_managers.main import KeyManagementSystem
+from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
 from .main import str_to_bool
@@ -28,23 +28,27 @@ CYBERARK_POLICY_LOAD_RETRY_DELAY_SECONDS: Final = 0.2
 
 
 class CyberArkSecretManager(BaseSecretManager):
-    def __init__(self):
+    def __init__(self, environ: Mapping[str, str] | None = None, *, make_default: bool = True) -> None:
+        """``environ`` replaces the process environment as the only place settings come from. Without
+        ``make_default`` the proxy keeps the secret manager it has."""
         from litellm.proxy.proxy_server import CommonProxyErrors, premium_user
 
+        env: Final = os.environ if environ is None else environ
+
         # CyberArk Conjur-specific config
-        self.conjur_addr = os.getenv("CYBERARK_API_BASE", "http://127.0.0.1:8080")
-        self.conjur_account = os.getenv("CYBERARK_ACCOUNT", "default")
-        self.conjur_username = os.getenv("CYBERARK_USERNAME", "admin")
-        self.conjur_api_key = os.getenv("CYBERARK_API_KEY", "")
+        self.conjur_addr = env.get("CYBERARK_API_BASE", "http://127.0.0.1:8080")
+        self.conjur_account = env.get("CYBERARK_ACCOUNT", "default")
+        self.conjur_username = env.get("CYBERARK_USERNAME", "admin")
+        self.conjur_api_key = env.get("CYBERARK_API_KEY", "")
         self._policy_load_lock: Final = asyncio.Lock()
 
         # Optional config for certificate-based auth
-        self.tls_cert_path = os.getenv("CYBERARK_CLIENT_CERT", "")
-        self.tls_key_path = os.getenv("CYBERARK_CLIENT_KEY", "")
+        self.tls_cert_path = env.get("CYBERARK_CLIENT_CERT", "")
+        self.tls_key_path = env.get("CYBERARK_CLIENT_KEY", "")
 
         # SSL verification - can be disabled for self-signed certificates
         # Set CYBERARK_SSL_VERIFY=false to disable SSL verification
-        ssl_verify_env: Final = str_to_bool(os.getenv("CYBERARK_SSL_VERIFY"))
+        ssl_verify_env: Final = str_to_bool(env.get("CYBERARK_SSL_VERIFY"))
         self.ssl_verify: bool = ssl_verify_env if ssl_verify_env is not None else True
 
         # Validate environment
@@ -53,11 +57,12 @@ class CyberArkSecretManager(BaseSecretManager):
                 "Missing CyberArk credentials. Please set CYBERARK_API_KEY or both CYBERARK_CLIENT_CERT and CYBERARK_CLIENT_KEY in your environment."
             )
 
-        litellm.secret_manager_client = self
-        litellm._key_management_system = KeyManagementSystem.CYBERARK
+        if make_default:
+            litellm.secret_manager_client = self
+            litellm._key_management_system = KeyManagementSystem.CYBERARK
 
         # Tokens expire after ~8 minutes, so we cache for 5 minutes to be safe
-        _refresh_interval: Final = int(os.environ.get("CYBERARK_REFRESH_INTERVAL", "300"))
+        _refresh_interval: Final = int(env.get("CYBERARK_REFRESH_INTERVAL", "300"))
         self.cache = InMemoryCache(default_ttl=_refresh_interval)
         self._cache_guard: Final = CacheWriteGuard()
 
@@ -231,7 +236,7 @@ class CyberArkSecretManager(BaseSecretManager):
             verbose_logger.exception("Error reading secret from CyberArk Conjur: %s", e)
             return None
 
-    def forget_cached_secret(self, secret_name: str) -> None:
+    def forget_cached_secret(self, secret_name: str, settings: KeyManagementSettings | None = None) -> None:
         self._cache_guard.forget(self.cache, secret_name)
 
     def sync_read_secret(
