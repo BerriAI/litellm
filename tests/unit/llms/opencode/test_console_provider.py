@@ -1680,8 +1680,13 @@ def test_character_priced_speech_returns_audio_when_the_caller_asks_opencode_for
 
 @pytest.mark.parametrize("stream", [False, True])
 def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_returned(
-    opencode_catalog: None, stream: bool
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch, stream: bool
 ) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        "opencode/fixture-chat",
+        {**litellm.model_cost["opencode/fixture-chat"], "supports_thinking_content_parts": True},
+    )
     with respx.mock(using="httpx") as transport:
         route: Final = transport.post("https://opencode.ai/inference/openai/v1/chat/completions").mock(
             return_value=httpx.Response(200, json=_BLOCK_CONTENT_REPLY)
@@ -1717,6 +1722,44 @@ def test_chat_sends_replayed_content_block_thinking_back_in_the_shape_opencode_r
     }
     assert sent[3] == {"role": "assistant", "content": "plain", "reasoning_content": "kept as the caller wrote it"}
     assert sent[5]["content"] == "from another model"
+
+
+@pytest.mark.parametrize("provider", ["opencode", "opencode_go"])
+def test_chat_model_without_thinking_content_parts_gets_replayed_reasoning_as_the_caller_sent_it(
+    opencode_catalog: None, provider: str
+) -> None:
+    reasoning_turn: Final = {
+        "role": "assistant",
+        "content": "42",
+        "reasoning_content": "41 plus one is 42",
+        "thinking_blocks": [{"type": "thinking", "thinking": "41 plus one is 42", "signature": "mistral"}],
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post(url__regex=r"https://opencode\.ai/inference/.*/chat/completions").mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": "fixture-chat",
+                    "choices": [
+                        {"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "52"}}
+                    ],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+            )
+        )
+        litellm.completion(
+            model=f"{provider}/fixture-chat",
+            messages=[
+                {"role": "user", "content": "My number is 41, plus one?"},
+                reasoning_turn,
+                {"role": "user", "content": "Add ten"},
+            ],
+            api_key="opencode-key",
+        )
+    sent: Final = json.loads(route.calls.last.request.content)["messages"][1]
+    assert (sent["content"], sent["reasoning_content"]) == ("42", "41 plus one is 42"), sent
 
 
 @pytest.mark.asyncio
