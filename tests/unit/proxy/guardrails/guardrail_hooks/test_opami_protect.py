@@ -61,8 +61,13 @@ def _status_error(status: int, headers: Mapping[str, str]) -> httpx.HTTPStatusEr
     return httpx.HTTPStatusError("refused", request=request, response=response)
 
 
+def _short_form(one: str, other: str) -> bool:
+    words, others = set(one.split()), set(other.split())
+    return words <= others or others <= words
+
+
 class FakeOpami:
-    """Answers `/v1/detect` like the Opami API: one label per spelling, carried in the caller's table."""
+    """Answers `/v1/detect` like the Opami API: a label per person, so a short form shares the label of its full name."""
 
     def __init__(
         self,
@@ -77,8 +82,12 @@ class FakeOpami:
         self.eats_marker = eats_marker
         self.requests: list[dict] = []
 
-    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
-        self.requests.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
+    async def post(
+        self, url: str, headers: dict, json: dict, timeout: object, follow_redirects: bool | None = None
+    ) -> httpx.Response:
+        self.requests.append(
+            {"url": url, "headers": headers, "json": json, "timeout": timeout, "follow_redirects": follow_redirects}
+        )
         if self.statuses:
             raise _status_error(self.statuses.pop(0), {"Retry-After": self.retry_after} if self.retry_after else {})
         if len(json["text"]) > 20_000:
@@ -93,7 +102,8 @@ class FakeOpami:
             if spelling not in known:
                 kind = self.names[spelling]
                 taken = [int(e["placeholder"][:-1].rsplit("_", 1)[1]) for e in table if f"[{kind}_" in e["placeholder"]]
-                known[spelling] = f"[{kind}_{max(taken, default=0) + 1}]"
+                same = [e["placeholder"] for e in table if _short_form(spelling, e["text"])]
+                known[spelling] = same[0] if same else f"[{kind}_{max(taken, default=0) + 1}]"
                 table.append({"placeholder": known[spelling], "text": spelling, "type": kind.lower()})
             found[known[spelling]] = spelling
             return known[spelling]
@@ -450,7 +460,7 @@ async def test_a_text_without_spaces_is_still_split(monkeypatch):
     sent = await proxy.hide(_chat("x" * 40_000))
 
     assert sent["messages"][0]["content"] == "x" * 40_000
-    assert list(map(len, api.texts)) == [18_000, 18_000, 4_000]
+    assert list(map(len, api.texts)) == [400, 400, 18_000, 18_000, 4_000]
 
 
 @pytest.mark.asyncio
@@ -500,8 +510,15 @@ async def test_nothing_is_kept_between_requests(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_only_names_the_caller_can_see_are_restored(monkeypatch):
-    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+@pytest.mark.parametrize(
+    "options, restored",
+    [
+        ({}, "Bruno Costa, Ana Silva, [PERSON_9]"),
+        ({"restore_system_values": False}, "[PERSON_1], Ana Silva, [PERSON_9]"),
+    ],
+)
+async def test_a_value_only_the_system_prompt_holds_is_restored_unless_strict(monkeypatch, options, restored):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(), **options), "/v1/chat/completions")
     data = {
         "messages": [
             {"role": "system", "content": "The owner is Bruno Costa. Ana Silva helps."},
@@ -514,7 +531,182 @@ async def test_only_names_the_caller_can_see_are_restored(monkeypatch):
     answer = await proxy.restore(data, _reply("[PERSON_1], [PERSON_2], [PERSON_9]"))
 
     assert sent["messages"][0]["content"] == "The owner is [PERSON_1]. [PERSON_2] helps."
-    assert answer.choices[0].message.content == "[PERSON_1], Ana Silva, [PERSON_9]"
+    assert answer.choices[0].message.content == restored
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"restore_system_values": False}])
+@pytest.mark.parametrize(
+    "system, user, own",
+    [("Patient on file: Ana Silva.", "Who is Ana?", "Ana"), ("Ana is the patient.", "Write to Ana Silva", "Ana Silva")],
+)
+async def test_a_caller_gets_their_own_spelling_back(monkeypatch, options, system, user, own):
+    api = FakeOpami({"Ana Silva": "PERSON", "Ana": "PERSON"})
+    proxy = Proxy(monkeypatch, _guardrail(api, **options), "/v1/chat/completions")
+    data = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]}
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("The patient is [PERSON_1]."))
+
+    assert answer.choices[0].message.content == f"The patient is {own}."
+
+
+def test_the_strict_setting_comes_from_the_config(monkeypatch):
+    assert _register(monkeypatch, api_key="<API_KEY>").restore_system_values is True
+    assert _register(monkeypatch, api_key="<API_KEY>", restore_system_values=False).restore_system_values is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "call_type, body",
+    [
+        ("agenerate_content", {"contents": [{"parts": [{"text": "Ana Silva"}]}], "systemInstruction": "Ana Silva"}),
+        ("arerank", {"query": "Ana Silva", "documents": ["Ana Silva"]}),
+        ("aembedding", {"input": "Ana Silva"}),
+        ("allm_passthrough_route", {"messages": [{"role": "user", "content": "Ana Silva"}]}),
+    ],
+)
+async def test_a_route_that_is_not_checked_is_refused(monkeypatch, call_type, body):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/other")
+    data = {"model": "m", **body}
+
+    with pytest.raises(GuardrailRaisedException, match="does not check this route"):
+        await proxy.hide(data, call_type)
+
+    assert api.requests == []
+    assert "Ana Silva" not in repr(data)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["aget_responses", "alist_batches", "adelete_responses", "afile_content"])
+async def test_a_route_that_only_reads_is_left_alone(monkeypatch, call_type):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/other")
+
+    sent = await proxy.hide({"response_id": "resp_1"}, call_type)
+
+    assert sent["response_id"] == "resp_1"
+    assert api.requests == []
+
+
+def _every_other_text_field() -> dict:
+    name = "Ana Silva"
+    return {
+        "model": "m",
+        "stop": [name],
+        "stop_sequences": [name],
+        "metadata": {"note": name, "requester_metadata": {"note": name}},
+        "messages": [
+            {"role": "assistant", "content": [name, {"type": "server_tool_use", "input": {"query": name}}]},
+            {"role": "assistant", "content": "ok", "reasoning_content": name, "audio": {"transcript": name}},
+            {"role": "user", "content": [{"type": "search_result", "title": name, "source": name, "content": []}]},
+            {"role": "user", "content": [{"type": "file", "file": {"filename": name, "file_id": "f"}}]},
+            {"role": "user", "content": [{"type": "input_file", "filename": name}]},
+        ],
+        "input": [
+            {"type": "web_search_call", "action": {"type": "search", "query": name}},
+            {"type": "shell_call", "action": {"commands": [name]}},
+            {"type": "computer_call", "actions": [{"type": "type", "text": name}]},
+            {"type": "mcp_call", "name": "f", "error": name},
+            {"type": "mcp_list_tools", "tools": [{"name": "f", "description": name}]},
+        ],
+        "tools": [{"type": "mcp", "server_description": name, "server_url": "https://mcp.test"}],
+        "extra_body": {"stop": name},
+    }
+
+
+@pytest.mark.asyncio
+async def test_every_other_text_field_is_hidden(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide(_every_other_text_field())
+
+    assert "Ana Silva" not in repr({k: v for k, v in sent.items() if k != "litellm_metadata"})
+
+
+@pytest.mark.asyncio
+async def test_every_other_text_field_is_withheld_on_refusal(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), "/v1/chat/completions")
+    data = _every_other_text_field()
+
+    with pytest.raises(GuardrailRaisedException):
+        await proxy.hide(data)
+
+    assert "Ana Silva" not in repr(data)
+
+
+BORDER_VALUES: Final = MappingProxyType(
+    {"Ana Silva": "PERSON", "DE89 3704 0044 0532 0130 00": "IBAN", "+351 912 345 678": "PHONE"}
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value, kind", BORDER_VALUES.items())
+@pytest.mark.parametrize("lead", ["word ", "A sentence. "])
+async def test_a_value_on_the_border_of_two_parts_is_hidden_whole(monkeypatch, value, kind, lead):
+    api = FakeOpami(BORDER_VALUES)
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    text = (lead * 4000)[: 18_000 - value.index(" ") - 2] + f" {value} and more"
+
+    sent = await proxy.hide(_chat(text))
+
+    assert sent["messages"][0]["content"] == text.replace(value, f"[{kind}_1]")
+    assert max(map(len, api.texts)) <= 18_000
+
+
+@pytest.mark.asyncio
+async def test_a_negative_retry_after_still_waits(monkeypatch):
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    api = FakeOpami(statuses=[429, 429], retry_after="-5")
+    proxy = Proxy(monkeypatch, _guardrail(api, sleep=sleep), "/v1/chat/completions")
+
+    await proxy.hide(_chat("hello"))
+
+    assert waits == [0.1, 0.1]
+
+
+def test_an_unencrypted_address_is_refused_except_on_this_machine():
+    with pytest.raises(ValueError, match="https"):
+        _guardrail(FakeOpami(), api_base="http://opami.test")
+
+    for address in ("http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000"):
+        assert _guardrail(FakeOpami(), api_base=address).api_base == address
+
+
+@pytest.mark.asyncio
+async def test_a_redirect_is_never_followed(monkeypatch):
+    api = FakeOpami()
+
+    await Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions").hide(_chat("hello"))
+
+    assert api.requests[0]["follow_redirects"] is False
+
+
+@pytest.mark.asyncio
+async def test_two_entries_on_one_request_still_restore_the_answer(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(api), _guardrail(api, guardrail_name="opami-again")])
+    data = _chat("Call Ana Silva")
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("Calling [PERSON_1]"))
+
+    assert answer.choices[0].message.content == "Calling Ana Silva"
+
+
+@pytest.mark.asyncio
+async def test_escapes_in_a_text_that_is_not_whole_json_are_read_before_detection(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat('log: {"who": "\\u0041na Silva", "q": "\\u0022'))
+
+    assert sent["messages"][0]["content"] == 'log: {"who": "[PERSON_1]", "q": "\\u0022'
 
 
 @pytest.mark.asyncio
@@ -618,7 +810,7 @@ class BrokenOpami(FakeOpami):
         super().__init__()
         self.outcome = outcome
 
-    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+    async def post(self, url: str, headers: dict, json: dict, timeout: object, **options: object) -> httpx.Response:
         if isinstance(self.outcome, Exception):
             raise self.outcome
         return httpx.Response(200, content=self.outcome, request=httpx.Request("POST", url))
@@ -646,7 +838,7 @@ async def test_no_answer_or_an_odd_answer_refuses_the_request(monkeypatch, outco
 
 
 class SilentOpami(FakeOpami):
-    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+    async def post(self, url: str, headers: dict, json: dict, timeout: object, **options: object) -> httpx.Response:
         await asyncio.Event().wait()
         raise AssertionError("never answers")
 
@@ -692,7 +884,7 @@ class CrowdedOpami(FakeOpami):
         self.running = 0
         self.most = 0
 
-    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+    async def post(self, url: str, headers: dict, json: dict, timeout: object, **options: object) -> httpx.Response:
         self.running += 1
         self.most = max(self.most, self.running)
         for _ in range(3):

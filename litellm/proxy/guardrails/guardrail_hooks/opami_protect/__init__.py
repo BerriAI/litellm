@@ -20,6 +20,7 @@ def initialize_guardrail(litellm_params: "LitellmParams", guardrail: "Guardrail"
         event_hook=litellm_params.mode,  # pyright: ignore[reportArgumentType]  # the parent validates the names
         default_on=bool(litellm_params.default_on),
         timeout=litellm_params.timeout,
+        restore_system_values=str(getattr(litellm_params, "restore_system_values", None)).lower() != "false",
     )
     litellm.logging_callback_manager.add_litellm_callback(callback)
     return callback

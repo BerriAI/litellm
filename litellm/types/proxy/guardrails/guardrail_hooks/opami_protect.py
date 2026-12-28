@@ -19,6 +19,13 @@ class OpamiProtectConfigModel(GuardrailConfigModel[BaseModel]):
         default=None,
         description="Opami Protect detection model. Defaults to `protect-v1`.",
     )
+    restore_system_values: bool = Field(
+        default=True,
+        description=(
+            "Put values that stand only in the system prompt or a tool definition back into the answer. "
+            "Set to false to leave their labels."
+        ),
+    )
 
     @staticmethod
     def ui_friendly_name() -> str:

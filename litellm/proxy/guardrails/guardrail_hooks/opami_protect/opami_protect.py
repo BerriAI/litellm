@@ -63,7 +63,28 @@ _DEFAULT_API_BASE: Final = "https://api-protect.opami.ai"
 _DEFAULT_MODEL: Final = "protect-v1"
 _DEFAULT_TIMEOUT_SECONDS: Final = 30.0
 _CONNECT_TIMEOUT_SECONDS: Final = 3.0
+_MIN_RETRY_WAIT_SECONDS: Final = 0.1
 _MAX_RETRY_WAIT_SECONDS: Final = 5.0
+_SEAM_CHARS: Final = 200
+_BREAKS: Final = (re.compile(r"\n"), re.compile(r"[.!?] |\u3002"), re.compile(r" "))
+_THIS_MACHINE: Final = frozenset(("localhost", "127.0.0.1", "::1"))
+_CHECKED_CALL_TYPES: Final = frozenset(
+    (
+        "completion",
+        "acompletion",
+        "text_completion",
+        "atext_completion",
+        "anthropic_messages",
+        "responses",
+        "aresponses",
+    )
+)
+_ONLY_READS: Final = re.compile(
+    r"^a?(get|list|retrieve|delete|cancel)_|^afile_|_(list|retrieve|delete|status)$|(file|video)_content$"
+)
+_ESCAPED_CHARACTER: Final = re.compile(
+    r"(?<!\\)(?:\\u[dD][89abAB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})"
+)
 _TABLE_TTL_SECONDS: Final = 900
 _MAX_TABLES: Final = 10_000
 _MAX_ENTRY_BYTES: Final = 1_000
@@ -137,6 +158,13 @@ def _placeholders() -> Mapping[str, object]:
             "user": _WITHHELD,
             "safety_identifier": _WITHHELD,
             "extra_body": {},
+            "stop": [],
+            "stop_sequences": [],
+            "contents": [],
+            "systemInstruction": {},
+            "system_instruction": {},
+            "query": _WITHHELD,
+            "documents": [],
         }
     )
 
@@ -159,7 +187,26 @@ def _withhold(data: MutableRequest, key_hash: str | None) -> None:
     for name, placeholder in _placeholders().items():
         if data.get(name) is not None and name not in kept:
             data[name] = placeholder  # rebind-ok: LiteLLM logs this same object
+    for _, write in _metadata_slots(data):
+        write(_WITHHELD)
     _update_logged_copies(data)
+
+
+def _restorable(
+    entries: Sequence[tuple[str, str]], caller_texts: str, caller_hidden: str, all_hidden: str, system_values: bool
+) -> Mapping[str, str]:
+    """What each label goes back to: the caller's own spelling where their texts name the person.
+
+    `system_values` decides the one other case, a value only the system prompt or a tool definition holds.
+    """
+    first: Final[dict[str, str]] = {}  # mutable-ok: first spelling of each label
+    own: Final[dict[str, str]] = {}  # mutable-ok: what the caller wrote, the longer form of a name
+    for label, spelling in entries:
+        first.setdefault(label, spelling)
+        if spelling in caller_texts and label in caller_hidden and own.get(label, "") in spelling:
+            own[label] = spelling
+    chosen: Final = {**first, **own} if system_values else own
+    return {label: value for label, value in chosen.items() if label != value and label in all_hidden}
 
 
 def _sendable(entry: _Entry) -> _Entry:
@@ -167,21 +214,24 @@ def _sendable(entry: _Entry) -> _Entry:
     return entry.model_copy(update={"text": text})
 
 
-def _split(text: str) -> Iterator[str]:
-    start = 0  # rebind-ok: walks the text
-    while len(text) - start > MAX_CHARS_PER_CALL:
-        limit = start + MAX_CHARS_PER_CALL
-        space = max(text.rfind(" ", start, limit), text.rfind("\n", start, limit))
-        end = space + 1 if space >= start else limit
-        yield text[start:end]
-        start = end
-    yield text[start:]
+def _cut_point(text: str) -> int:
+    """Where to end a part: after a line, else a sentence, else a word, in the second half of the limit."""
+    for pattern in _BREAKS:
+        ends = [match.end() for match in pattern.finditer(text, MAX_CHARS_PER_CALL // 2, MAX_CHARS_PER_CALL)]
+        if ends:
+            return ends[-1]
+    return MAX_CHARS_PER_CALL
 
 
-def _numbered_pieces(texts: Sequence[str]) -> Iterator[tuple[int, str]]:
-    for index, text in enumerate(texts):
-        for piece in _split(text):
-            yield index, piece
+def _clear_cut(text: str, cut: int, values: Sequence[str]) -> int:
+    """Moves a cut that falls inside a detected value back to where that value starts."""
+    while starts := [
+        start
+        for start in (text.find(value, max(cut - len(value) + 1, 0), cut + len(value) - 1) for value in values)
+        if 0 < start < cut
+    ]:
+        cut = min(starts)  # rebind-ok: moves left until no value is cut
+    return cut
 
 
 def _batches(pieces: Sequence[str]) -> Iterator[Sequence[str]]:
@@ -212,10 +262,17 @@ def _is_json_document(text: str) -> bool:
     return True
 
 
+def _character(match: re.Match[str]) -> str:
+    decoded: Final = _JSON_STRING.validate_python(json.loads(f'"{match.group(0)}"'))
+    return match.group(0) if decoded in '"\\' or not decoded.isprintable() else decoded
+
+
 def _readable(text: str) -> str:
     """JSON escapes such as \\u00e3 hide a name from detection, so a JSON document is rewritten without them."""
-    if "\\u" not in text or not _is_json_document(text):
+    if "\\u" not in text:
         return text
+    if not _is_json_document(text):
+        return _ESCAPED_CHARACTER.sub(_character, text)
     return json.dumps(json.loads(text), ensure_ascii=False)
 
 
@@ -269,12 +326,65 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
         yield value, functools.partial(write_field, holder, name)
 
 
-def _history_refusals(data: MutableRequest) -> Iterator[Slot]:
+def _list_slots(entries: object) -> Iterator[Slot]:
+    """Plain strings that stand directly in a list."""
+    listed: Final = as_array(entries)
+    if listed is None:
+        return
+    for index, entry in enumerate(listed):
+        if isinstance(entry, str) and entry:
+            yield entry, functools.partial(listed.__setitem__, index)
+
+
+def _metadata_slots(data: MutableRequest) -> Iterator[Slot]:
+    """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
+    own: Final = as_object(data.get("metadata"))
+    for name in ("metadata", "litellm_metadata"):
+        holder = as_object(data.get(name))
+        requester = as_object(holder.get("requester_metadata")) if holder else None
+        for key, value in tuple((requester or {}).items()):
+            yield from _text_slot(requester, key)
+            if own is not None and own.get(key) == value:
+                yield from _text_slot(own, key)
+
+
+def _part_slots(part: object) -> Iterator[Slot]:
+    kind: Final = read_field(part, "type")
+    named: Final = {"search_result": ("title", "source"), "input_file": ("filename",)}.get(str(kind), ())
+    for name in ("refusal", "transcript", *named):
+        yield from _text_slot(part, name)
+    yield from _text_slot(read_field(part, "file"), "filename")
+    if kind in ("server_tool_use", "mcp_tool_use"):
+        leaves: Final[list[Slot]] = []  # mutable-ok: the shared walker appends to it
+        collect_json_leaves(read_field(part, "input"), leaves, strict=True)
+        yield from leaves
+
+
+def _unwalked_slots(data: MutableRequest) -> tuple[Sequence[Slot], Sequence[Slot]]:
+    """Text the shared walker leaves out, split like it: what the caller can see, and what they cannot."""
+    visible: Final[list[Slot]] = []  # mutable-ok: the shared walkers append to it
+    privileged: Final = list(_metadata_slots(data))
     for payload in (data, as_object(data.get("extra_body"))):
+        for name in ("stop", "stop_sequences"):
+            privileged.extend(_text_slot(payload, name))
+            privileged.extend(_list_slots(read_field(payload, name)))
+        for tool in read_list(payload, "tools"):
+            privileged.extend(_text_slot(tool, "server_description"))
         for entry in (*read_list(payload, "messages"), *read_list(payload, "input")):
-            yield from _text_slot(entry, "refusal")
+            if isinstance(entry, str):
+                continue
+            for name in ("refusal", "reasoning_content", "error"):
+                visible.extend(_text_slot(entry, name))
+            visible.extend(_text_slot(read_field(entry, "audio"), "transcript"))
+            for name in ("action", "actions"):
+                collect_json_leaves(read_field(entry, name), visible, strict=True)
+            for tool in read_list(entry, "tools"):
+                privileged.extend(_text_slot(tool, "description"))
+            visible.extend(_list_slots(read_field(entry, "content")))
             for part in read_list(entry, "content"):
-                yield from _text_slot(part, "refusal")
+                if not isinstance(part, str):
+                    visible.extend(_part_slots(part))
+    return tuple(visible), tuple(privileged)
 
 
 def _message_slots(message: object) -> Iterator[Slot]:
@@ -419,8 +529,8 @@ class _StreamRestorer:
 class OpamiProtectGuardrail(CustomGuardrail):
     """Replaces private details with labels before the model is called and restores them in the answer.
 
-    Only texts are sent to the Opami Protect API. The label table of a request stays in this
-    process until its answer is restored.
+    Each call sends a text and the request's label table so far, which holds the real values, to the
+    Opami Protect API. This process keeps the table until the answer is restored.
     """
 
     use_native_lifecycle_hooks: ClassVar[bool] = True
@@ -438,13 +548,19 @@ class OpamiProtectGuardrail(CustomGuardrail):
         event_hook: GuardrailEventHooks | list[GuardrailEventHooks] | Mode | None = None,  # mutable-ok: parent's type
         default_on: bool = False,
         timeout: float | None = None,
+        restore_system_values: bool = True,
     ) -> None:
         key: Final = api_key or os.environ.get("OPAMI_API_KEY")
         if not key:
             raise ValueError("Opami Protect needs an API key. Set `api_key` or the OPAMI_API_KEY environment variable.")
         self.api_key: Final = key
         self.api_base: Final = (api_base or os.environ.get("OPAMI_BASE_URL") or _DEFAULT_API_BASE).rstrip("/")
+        address: Final = httpx.URL(self.api_base)
+        if address.scheme != "https" and address.host not in _THIS_MACHINE:
+            raise ValueError("Opami Protect needs an https `api_base`: the key and the texts must travel encrypted.")
         self.opami_model: Final = opami_model or _DEFAULT_MODEL
+        self.restore_system_values: Final = restore_system_values
+        self._ref_key: Final = f"{_REF_KEY}:{guardrail_name}"
         self.async_handler: Final = async_handler or get_async_httpx_client(
             llm_provider=httpxSpecialProvider.GuardrailCallback
         )
@@ -488,12 +604,14 @@ class OpamiProtectGuardrail(CustomGuardrail):
                         headers={"Authorization": f"Bearer {self.api_key}"},
                         json=body,
                         timeout=httpx.Timeout(seconds, connect=min(_CONNECT_TIMEOUT_SECONDS, seconds)),
+                        follow_redirects=False,
                     )
             except httpx.HTTPStatusError as error:
                 if error.response.status_code != 429:
                     raise
                 asked: object = error.response.headers.get("Retry-After", "1")  # pyright: ignore[reportAny]  # httpx header
-                await self._sleep(min(_SECONDS.validate_python(asked), _MAX_RETRY_WAIT_SECONDS))
+                seconds_asked = max(_SECONDS.validate_python(asked), _MIN_RETRY_WAIT_SECONDS)
+                await self._sleep(min(seconds_asked, _MAX_RETRY_WAIT_SECONDS))
 
     async def _detect(self, text: str, table: _Table, seconds: float) -> tuple[str, _Table]:
         sent: Final = table.model_copy(update={"entries": tuple(map(_sendable, table.entries))})
@@ -524,22 +642,38 @@ class OpamiProtectGuardrail(CustomGuardrail):
             hidden.append(text)
         return tuple(hidden), carried
 
+    async def _split(self, text: str, table: _Table, seconds: float) -> tuple[Sequence[str], _Table]:
+        """Cuts a long text into parts. The text around each cut is checked first, so no value is cut in two."""
+        parts: Final[list[str]] = []  # mutable-ok: one part per cut
+        rest = text  # rebind-ok: shrinks by one part per cut
+        carried = table  # rebind-ok: each check extends it
+        while len(rest) > MAX_CHARS_PER_CALL:
+            cut = _cut_point(rest)
+            _, carried = await self._detect(rest[cut - _SEAM_CHARS : cut + _SEAM_CHARS], carried, seconds)
+            cut = _clear_cut(rest, cut, tuple(entry.text for entry in carried.entries))
+            parts.append(rest[:cut])
+            rest = rest[cut:]
+        return (*parts, rest), carried
+
     async def _detect_all(
         self, texts: Sequence[str], typed: Sequence[str], seconds: float
-    ) -> tuple[Sequence[str], Mapping[str, str]]:
-        pieces: Final = tuple(_numbered_pieces(texts))
+    ) -> tuple[Sequence[str], Sequence[tuple[str, str]]]:
         table = _Table(  # rebind-ok: carried from one call to the next
             entries=tuple(_Entry(placeholder=label, text=label) for label in typed)
         )
+        pieces: Final[list[tuple[int, str]]] = []  # mutable-ok: the parts of every text, in order
+        for index, text in enumerate(texts):
+            parts, table = await self._split(text, table, seconds)
+            pieces.extend((index, part) for part in parts)
         hidden: Final[list[str]] = []  # mutable-ok: one result per piece, in order
         for batch in _batches(tuple(piece for _, piece in pieces)):
-            parts, table = await self._detect_batch(batch, table, seconds)
-            hidden.extend(parts)
+            done, table = await self._detect_batch(batch, table, seconds)
+            hidden.extend(done)
         owned: Final = itertools.groupby(zip(pieces, hidden), key=lambda pair: pair[0][0])
         joined: Final = tuple("".join(part for _, part in group) for _, group in owned)
-        return joined, MappingProxyType({entry.placeholder: entry.text for entry in reversed(table.entries)})
+        return joined, tuple((entry.placeholder, entry.text) for entry in table.entries)
 
-    async def _detect_within_time(self, texts: Sequence[str]) -> tuple[Sequence[str], Mapping[str, str]]:
+    async def _detect_within_time(self, texts: Sequence[str]) -> tuple[Sequence[str], Sequence[tuple[str, str]]]:
         typed: Final = tuple(dict.fromkeys(itertools.chain.from_iterable(map(_LABEL.findall, texts))))
         seconds: Final = self.timeout if isinstance(self.timeout, (int, float)) else _DEFAULT_TIMEOUT_SECONDS
         try:
@@ -556,16 +690,21 @@ class OpamiProtectGuardrail(CustomGuardrail):
             del data["user"]  # rebind-ok: put back below
         try:
             visible, privileged = locate_request_texts(data)
+            other_visible, other_privileged = _unwalked_slots(data)
         except RequestTooDeep:
             raise self._refusal("the request nests text too deep to check") from None
         finally:
             if key_hash is not None:
                 data["user"] = key_hash  # rebind-ok: put back as it was
-        return (*visible, *_history_refusals(data)), privileged
+        return (*visible, *other_visible), (*privileged, *other_privileged)
 
-    async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+    async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
         try:
+            if call_type not in _CHECKED_CALL_TYPES:
+                raise self._refusal(
+                    "it does not check this route, only chat completions, messages, responses and completions"
+                )
             return await self._hide_texts(data, key_hash)
         except BaseException:
             _withhold(data, key_hash)
@@ -578,17 +717,21 @@ class OpamiProtectGuardrail(CustomGuardrail):
         if not slots:
             return MappingProxyType({})
         texts: Final = tuple(_readable(text) for text, _ in slots)
-        replaced, values = await self._detect_within_time(texts)
+        replaced, entries = await self._detect_within_time(texts)
         checked: Final = tuple(map(self._checked, texts, replaced))
         for (_, write), text, replacement in zip(slots, texts, checked):
             if replacement != text:
                 write(replacement)
         _update_logged_copies(data)
-        shown: Final = SEPARATOR.join(checked[len(privileged) :])
-        plain: Final = SEPARATOR.join(text for text in texts if not _is_json_document(text))
-        return MappingProxyType(
-            {label: _unescaped(value, plain) for label, value in values.items() if label != value and label in shown}
+        values: Final = _restorable(
+            entries,
+            SEPARATOR.join(texts[len(privileged) :]),
+            SEPARATOR.join(checked[len(privileged) :]),
+            SEPARATOR.join(checked),
+            self.restore_system_values,
         )
+        plain: Final = SEPARATOR.join(text for text in texts if not _is_json_document(text))
+        return MappingProxyType({label: _unescaped(value, plain) for label, value in values.items()})
 
     def _checked(self, original: str, replacement: str) -> str:
         if replacement == original or not _is_json_document(original):
@@ -600,7 +743,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
 
     def _table(self, data: Mapping[str, object]) -> Mapping[str, str] | None:
         metadata: Final = as_object(data.get("litellm_metadata"))
-        ref: Final = metadata.get(_REF_KEY) if metadata else None
+        ref: Final = metadata.get(self._ref_key) if metadata else None
         if not isinstance(ref, str):
             return None
         found: Final[object] = self._tables.get_cache(ref)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # untyped cache
@@ -608,7 +751,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
 
     def _drop_ref(self, data: Mapping[str, object]) -> object:
         metadata: Final = as_object(data.get("litellm_metadata"))
-        return metadata.pop(_REF_KEY, None) if metadata else None
+        return metadata.pop(self._ref_key, None) if metadata else None
 
     def _forget(self, data: Mapping[str, object]) -> None:
         ref: Final = self._drop_ref(data)
@@ -625,14 +768,16 @@ class OpamiProtectGuardrail(CustomGuardrail):
     ) -> MutableRequest:
         if not self._runs(data, GuardrailEventHooks.pre_call):
             return data
+        if call_type not in _CHECKED_CALL_TYPES and _ONLY_READS.search(call_type):
+            return data
         self._drop_ref(data)
-        values: Final = await self._hide(data, user_api_key_dict)
+        values: Final = await self._hide(data, user_api_key_dict, call_type)
         if values and self._runs(data, GuardrailEventHooks.post_call):
             ref: Final = uuid.uuid4().hex
             self._tables.set_cache(ref, _Issued(values))  # pyright: ignore[reportUnknownMemberType]  # untyped cache
             metadata: Final = data.setdefault("litellm_metadata", {})
             if isinstance(metadata, dict):
-                metadata[_REF_KEY] = ref
+                metadata[self._ref_key] = ref
         return data
 
     async def async_post_call_success_hook(
