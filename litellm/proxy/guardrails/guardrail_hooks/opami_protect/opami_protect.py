@@ -112,46 +112,127 @@ _KEPT_ON_REFUSAL: Final = frozenset(
     )
 )
 _IDENTIFIERS: Final = ("user", "safety_identifier")
-_NEVER_TEXT_KEYS: Final = frozenset(
+# Skipped only on a message, an input item or a content part, never inside free-form JSON.
+_ENVELOPE_KEYS: Final = frozenset(
     (
+        "approval_request_id",
         "b64_json",
         "cache_control",
+        "call_id",
         "encrypted_content",
         "encrypted_index",
         "file_data",
+        "id",
         "image_url",
+        "index",
         "input_audio",
-        "provider_specific_fields",
+        "role",
         "signature",
+        "status",
         "thinking",
         "thinking_blocks",
-    )
-)
-_PROTOCOL_KEYS: Final = frozenset(
-    (
-        "approval_request_id",
-        "call_id",
-        "data",
-        "detail",
-        "file_id",
-        "file_url",
-        "format",
-        "id",
-        "logprobs",
-        "media_type",
-        "mime_type",
-        "model",
-        "name",
-        "role",
-        "server_label",
-        "status",
         "tool_call_id",
         "tool_use_id",
         "type",
-        "url",
     )
 )
-_PROTOCOL_MARKS: Final = ("type", "role", "arguments", "transcript")
+# What more is protocol in a part, by its `type`. A type not listed here is read like free-form JSON.
+_TYPED_PARTS: Final[Mapping[str, Sequence[str]]] = MappingProxyType(
+    {
+        **dict.fromkeys(
+            (
+                "compaction",
+                "computer_call",
+                "computer_call_output",
+                "content",
+                "custom_tool_call_output",
+                "document",
+                "file_search_call",
+                "function_call_output",
+                "image_url",
+                "input_audio",
+                "input_text",
+                "local_shell_call",
+                "local_shell_call_output",
+                "logs",
+                "message",
+                "reasoning",
+                "reasoning_text",
+                "refusal",
+                "search_result",
+                "shell_call",
+                "shell_call_output",
+                "summary_text",
+                "text",
+                "tool_result",
+                "web_search_call",
+            ),
+            (),
+        ),
+        **dict.fromkeys(
+            (
+                "bash_code_execution_tool_result",
+                "code_execution_tool_result",
+                "mcp_tool_result",
+                "text_editor_code_execution_tool_result",
+                "tool_search_tool_result",
+                "web_fetch_tool_result",
+                "web_search_tool_result",
+            ),
+            (),
+        ),
+        **dict.fromkeys(("custom_tool_call", "function_call", "server_tool_use", "tool_use"), ("name",)),
+        "apply_patch_call": (),
+        "base64": ("data", "media_type"),
+        "code_interpreter_call": ("container_id",),
+        "computer_screenshot": ("file_id",),
+        "file": ("file_id",),
+        "file_citation": ("file_id",),
+        "image": ("url",),
+        "image_generation_call": ("result",),
+        "input_file": ("file_id", "file_url"),
+        "input_image": ("detail", "file_id"),
+        "mcp_approval_request": ("name", "server_label"),
+        "mcp_approval_response": (),
+        "mcp_call": ("name", "server_label"),
+        "mcp_list_tools": ("server_label",),
+        "mcp_tool_use": ("name", "server_name"),
+        "output_text": ("logprobs",),
+        "url": ("media_type", "url"),
+        "url_citation": ("url",),
+        "web_search_result": ("url",),
+        "web_search_result_location": ("url",),
+    }
+)
+# What is protocol in a part that needs no `type`, by the key it stands under.
+_KEYED_PARTS: Final[Mapping[str, Sequence[str]]] = MappingProxyType(
+    {
+        "audio": ("data", "format"),
+        "custom": ("name",),
+        "file": ("file_id", "file_url", "format"),
+        "function": ("name",),
+        "function_call": ("name",),
+        "provider_specific_fields": ("thought_signature", "thought_signatures"),
+        "tool_calls": (),
+        "tools": ("name",),
+        "url_citation": ("url",),
+    }
+)
+_FREE_FORM_KEYS: Final = frozenset(
+    ("action", "actions", "arguments", "input", "input_schema", "operation", "parameters", "results")
+)
+_SPEND_ROW_KEYS: Final = frozenset(
+    (
+        "deployment",
+        "endpoint",
+        "inherited_tags",
+        "litellm_api_version",
+        "litellm_received_at",
+        "model_group",
+        "model_info",
+        "requester_ip_address",
+    )
+)
 _LABEL: Final = re.compile(r"\[[\w.\-]{1,48}_[0-9]{1,9}\]")
 _JSON_STRING_OR_LABEL: Final = re.compile(rf'("(?:\\.|[^"\\])*")|{_LABEL.pattern}')
 _CONTROL_CHARACTERS: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -252,17 +333,20 @@ def _emptied(value: object) -> object:
 
 
 def _withhold_metadata(data: MutableRequest) -> None:
-    """Empties what the caller put into metadata and leaves what LiteLLM put there itself."""
-    ours: Final = as_object(data.get("litellm_metadata")) or {}
-    theirs: Final = any(key == "requester_metadata" or key.startswith("user_api_key") for key in ours)
+    """Empties all of metadata but what LiteLLM stamps itself and the spend row needs."""
+    from litellm.proxy.litellm_pre_call_utils import (
+        _is_proxy_owned_metadata_key,  # pyright: ignore[reportPrivateUsage]  # the keys no caller can set
+    )
+
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         if holder is None:
             continue
-        requester = as_object(holder.get("requester_metadata"))
-        sent = (*requester, "requester_metadata") if requester is not None else ()
-        for key in tuple(holder) if name == "metadata" and theirs else sent:
-            if key in holder:
+        inherited = read_list(holder, "inherited_tags")
+        for key in tuple(holder):
+            if key == "tags":
+                holder[key] = [tag for tag in read_list(holder, key) if tag in inherited]
+            elif not (key in _SPEND_ROW_KEYS or _is_proxy_owned_metadata_key(key)):
                 holder[key] = _emptied(holder[key])
 
 
@@ -436,44 +520,58 @@ def _held_slots(
             yield from _text_slot(payload, name)
 
 
-def _children(node: object) -> Sequence[tuple[object, object, Callable[[str], None]]]:
-    """The entries of a JSON object or list worth reading: key, value and the write that replaces the value."""
+def _skipped_keys(fields: MutableRequest, key: object, free: bool) -> frozenset[str] | None:
+    """The protocol and binary keys of this object. None where it is free-form, so all of it is text."""
+    kind: Final = fields.get("type")
+    if not free and kind in ("thinking", "redacted_thinking"):
+        return frozenset(fields)
+    if not free and isinstance(key, str) and key in _KEYED_PARTS:
+        return _ENVELOPE_KEYS.union(_KEYED_PARTS[key])
+    if not free and isinstance(kind, str) and kind in _TYPED_PARTS:
+        return _ENVELOPE_KEYS.union(_TYPED_PARTS[kind])
+    if not free and key is None:
+        return _ENVELOPE_KEYS.union(("name",) if "role" in fields else ())  # the shared walker reads names
+    return None
+
+
+def _children(node: object, key: object, free: bool) -> Iterator[tuple[object, object, bool, Callable[[object], None]]]:
+    """What a JSON object or list holds: key, value, whether it is free-form and the write that replaces it."""
     fields: Final = as_object(node)
     if fields is not None:
-        if fields.get("type") in ("thinking", "redacted_thinking"):
-            return ()
-        protocol: Final = _PROTOCOL_KEYS if any(mark in fields for mark in _PROTOCOL_MARKS) else frozenset[str]()
-        image: Final = ("result",) if fields.get("type") == "image_generation_call" else ()
-        skipped: Final = _NEVER_TEXT_KEYS.union(protocol, image)
-        return tuple(
-            (key, value, functools.partial(fields.__setitem__, key))
-            for key, value in fields.items()
-            if key not in skipped
-        )
-    listed: Final = as_array(node)
-    if listed is None:
-        return ()
-    return tuple((None, value, functools.partial(listed.__setitem__, index)) for index, value in enumerate(listed))
+        skipped: Final = _skipped_keys(fields, key, free)
+        inline: Final = ("data",) if fields.get("type") == "base64" and "media_type" in fields else ()
+        for name, value in fields.items():
+            if name not in (inline if skipped is None else skipped):
+                unread = skipped is None or name in _FREE_FORM_KEYS
+                yield name, value, unread, functools.partial(fields.__setitem__, name)
+        return
+    entries: Final = as_array(node)
+    if entries is None:
+        return
+    for index, value in enumerate(entries):
+        yield key, value, free, functools.partial(entries.__setitem__, index)
 
 
 def _entry_slots(entry: object) -> Iterator[tuple[bool, Slot]]:
     """Every string of a message or input item except protocol and binary fields, and whether it is a tool
-    definition. Walks content and tool output of any shape, so a new kind of block is hidden too.
+    definition. What is not a known part is read as free-form JSON, so a new kind of block is hidden too.
     """
-    pending: Final[list[tuple[object, bool, int, int]]] = [(entry, False, 0, 0)]  # mutable-ok: local queue
+    pending: Final[list[tuple[object, object, bool, bool, int, int]]] = [  # mutable-ok: local queue
+        (entry, None, False, False, 0, 0)
+    ]
     cursor = 0  # rebind-ok: advances through the queue
     while cursor < len(pending):
-        node, definition, lists, depth = pending[cursor]
+        node, key, free, definition, lists, depth = pending[cursor]
         cursor += 1
-        nested = lists + (as_array(node) is not None)
+        nested = lists + (not free and as_array(node) is not None)
         if nested > MAX_CONTENT_DEPTH or depth > MAX_JSON_DEPTH:
             raise RequestTooDeep("content")
-        for key, value, write in _children(node):
-            private = definition or key == "tools"
+        for name, value, unread, write in _children(node, key, free):
+            private = definition or name == "tools"
             if isinstance(value, str) and value:
                 yield private, (value, write)
             elif value:
-                pending.append((value, private, nested, depth + 1))
+                pending.append((value, name, unread, private, nested, depth + 1))
 
 
 def _metadata_slots(data: MutableRequest) -> Iterator[Slot]:

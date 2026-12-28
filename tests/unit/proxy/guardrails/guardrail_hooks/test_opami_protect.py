@@ -1561,7 +1561,7 @@ async def test_a_refusal_leaves_no_field_of_the_caller_for_the_failure_logs(monk
     own = {"note": name, "deep": {"list": [name]}}
     holder = "metadata" if call_type == "acompletion" else "litellm_metadata"
     proxy = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), "/v1/chat/completions")
-    kept = {"user_api_key_alias": "team-key", "requester_metadata": copy.deepcopy(own)}
+    kept = {"user_api_key_alias": "team-key", "inherited_tags": ["team"], "requester_metadata": copy.deepcopy(own)}
     data = {
         "model": "m",
         "stream": True,
@@ -1572,7 +1572,7 @@ async def test_a_refusal_leaves_no_field_of_the_caller_for_the_failure_logs(monk
         "an_unknown_field": {"deep": [name]},
         "extra_body": {"anything": name},
         "metadata": copy.deepcopy(own),
-        holder: {**copy.deepcopy(own), **kept} if holder == "metadata" else kept,
+        holder: {**copy.deepcopy(own), **kept, "tags": ["team", name], "spend_logs_metadata": copy.deepcopy(own)},
     }
 
     with pytest.raises(GuardrailRaisedException):
@@ -1580,4 +1580,32 @@ async def test_a_refusal_leaves_no_field_of_the_caller_for_the_failure_logs(monk
 
     assert name not in repr(data)
     assert (data["model"], data["stream"], data["temperature"], data["litellm_call_id"]) == ("m", True, 0.5, "call-1")
-    assert data[holder]["user_api_key_alias"] == "team-key"
+    assert (data[holder]["user_api_key_alias"], data[holder]["tags"]) == ("team-key", ["team"])
+
+
+@pytest.mark.asyncio
+async def test_protocol_looking_keys_in_free_form_json_are_hidden(monkeypatch):
+    name = "Ana Silva"
+    record = {"type": "text", "role": "owner", "name": name, "id": name, "url": name, "call_id": name, "data": name}
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = {
+        "messages": [
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "f", "input": {"a": record}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [{"row": record}]}]},
+            {"role": "user", "content": [{**record, "type": "new_shape"}]},
+            {"role": "user", "content": [{"type": "new_shape", "file": {"type": "base64", "data": name}}]},
+        ],
+        "input": [
+            {"type": "function_call_output", "call_id": "c1", "output": {"owner": record}},
+            {"type": "web_search_call", "id": "w1", "action": record},
+            {"type": "computer_call", "call_id": "c2", "actions": [record]},
+            {"type": "mcp_call", "id": "m1", "name": "f", "server_label": "s", "arguments": record},
+            {"type": "file_search_call", "id": "f1", "results": [record]},
+        ],
+    }
+
+    sent = await proxy.hide(data)
+
+    assert name not in repr({k: v for k, v in sent.items() if k != "litellm_metadata"})
+    assert [item.get("name") for item in sent["input"]] == [None, None, None, "f", None]
+    assert sent["messages"][0]["content"][0]["name"] == "f"
