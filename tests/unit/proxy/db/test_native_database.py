@@ -1,6 +1,7 @@
 import asyncio
 import datetime as dt
 from collections.abc import Awaitable, Callable, Mapping
+from contextvars import Context, copy_context
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Final
@@ -13,7 +14,11 @@ from cryptography.hazmat.primitives.serialization import BestAvailableEncryption
 from cryptography.x509.oid import NameOID
 from pydantic import TypeAdapter
 
-from litellm._internal_context import set_request_parent_otel_span
+from litellm._internal_context import (
+    current_request_parent_otel_span,
+    service_call_for,
+    set_request_parent_otel_span,
+)
 from litellm._service_logger import ServiceLogging, ServiceTypes
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler, db_write_failure_is_requeue_safe
 from litellm.proxy.db.native_database import (
@@ -229,6 +234,8 @@ class _RecordingServiceLogging(ServiceLogging):
         super().__init__(mock_testing=True)
         self.events: tuple[tuple[str, str, float, Mapping[str, str] | None, str | None], ...] = ()
         self.parents: tuple[object, ...] = ()
+        self.ambient_parents: tuple[object, ...] = ()
+        self.traces_only: tuple[bool, ...] = ()
         self.arrived: Final = asyncio.Event()
 
     async def async_service_success_hook(
@@ -241,7 +248,11 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ) -> None:
+        self.traces_only = (*self.traces_only, traces_only)
+        self.ambient_parents = (*self.ambient_parents, current_request_parent_otel_span())
         self.events = (*self.events, (service.value, call_type, duration, event_metadata, None))
         self.parents = (*self.parents, parent_otel_span)
         self.arrived.set()
@@ -257,7 +268,11 @@ class _RecordingServiceLogging(ServiceLogging):
         end_time: datetime | float | None = None,
         event_metadata: dict[str, str] | None = None,
         caller: str | None = None,
+        *,
+        traces_only: bool = False,
     ) -> None:
+        self.traces_only = (*self.traces_only, traces_only)
+        self.ambient_parents = (*self.ambient_parents, current_request_parent_otel_span())
         self.events = (*self.events, (service.value, call_type, duration, event_metadata, str(error)))
         self.parents = (*self.parents, parent_otel_span)
         self.arrived.set()
@@ -322,6 +337,29 @@ async def test_service_logging_events_parent_under_the_recording_contexts_reques
     await asyncio.wait_for(logging.arrived.wait(), timeout=5)
 
     assert logging.parents == (request_span,)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [None, "pool timed out"])
+async def test_a_call_made_for_several_requests_is_counted_once_and_traced_in_each_of_them(failure: str | None) -> None:
+    logging: Final = _RecordingServiceLogging()
+    events: Final = ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: logging)
+    spans: Final = (object(), object(), object())
+
+    async def request_context(span: object) -> Context:
+        set_request_parent_otel_span(span)  # pyright: ignore[reportArgumentType]  # a sentinel stands in for the OTel span
+        return copy_context()
+
+    requests: Final = tuple([await asyncio.create_task(request_context(span)) for span in spans])
+    with service_call_for(requests):
+        await asyncio.to_thread(events.record, "insert", None, None, NOW.timestamp(), 0.1, failure)
+    await asyncio.wait_for(logging.arrived.wait(), timeout=5)
+    await asyncio.sleep(0)
+
+    assert logging.parents == spans
+    assert logging.ambient_parents == spans
+    assert logging.traces_only == (False, True, True)
+    assert logging.events == (("postgres", "insert", 0.1, {}, failure),) * 3
 
 
 async def _key_find(native: RustDatabase) -> object:

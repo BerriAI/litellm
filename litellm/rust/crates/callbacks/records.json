@@ -197,6 +197,7 @@
     "budget_throttle_pct": 42,
     "user_rpm_limit": 42,
     "user_tpm_limit": 42,
+    "user_max_parallel_requests": 42,
     "team_rpm_limit": 42,
     "team_tpm_limit": 42,
     "team_member_rpm_limit": 42,

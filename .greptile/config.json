@@ -10,6 +10,17 @@
         "**/schema.prisma"
       ],
       "rule": "For new or changed Prisma or SQL queries on large tables (end users, keys, teams, users, organizations, and spend logs), ask for EXPLAIN (ANALYZE, BUFFERS) on representative large data and which indexes support the filters. Flag unindexed filters and full-table reads unless the author shows why the broad scan is appropriate. Apply the same check when schema or migration changes remove or change a supporting index."
+    },
+    {
+      "id": "fips-mode-crypto",
+      "severity": "high",
+      "scope": [
+        "litellm/**/*.py",
+        "litellm/rust/**/*.rs",
+        "litellm/rust/**/Cargo.toml",
+        "litellm/deploy/docker/**"
+      ],
+      "rule": "Every cryptographic operation in the FIPS image, which always runs in fips_mode, must be FIPS 140-3 compliant. That means an approved algorithm run by the validated module, OpenSSL's FIPS provider in Python and aws-lc-rs with its fips feature in Rust, with keys of at least 112 bits and randomness from that module, as the FIPS section of litellm/AGENTS.md says. Flag new or changed code that breaks this on a path the FIPS image runs. Common breaks are hmac.new instead of hmac.digest, nonces, IVs, or salts from os.urandom or secrets, encryption keys not derived from LITELLM_SALT_KEY by the provider's KBKDF, MD5 used for security, BLAKE2b, scrypt, ChaCha20, PyNaCl, libsodium, TLS contexts built outside get_ssl_configuration, ring in Rust, RustCrypto crates used for anything but hashing values that protect nothing, and a new fips_mode branch with no test that runs it with fips_mode on. Do not flag code that only runs in a standard build."
     }
   ]
 }

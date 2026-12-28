@@ -11,11 +11,13 @@ import respx
 
 import litellm
 from litellm.litellm_core_utils.token_counter import token_counter
+from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import (
     BaseOpenAILLM,
     create_may_already_exist,
     drop_params_from_unprocessable_entity_error,
     is_openai_backed_api_base,
+    read_create_answer,
 )
 
 # Test parameters for different API functions
@@ -564,7 +566,7 @@ def _sdk_api_client(
     from litellm.llms.azure.common_utils import BaseAzureLLM
     from litellm.llms.openai.fine_tuning.handler import OpenAIFineTuningAPI
     from litellm.llms.openai.image_variations.handler import OpenAIImageVariationsHandler
-    from litellm.llms.openai.openai import OpenAIAssistantsAPI, OpenAIBatchesAPI, OpenAIFilesAPI
+    from litellm.llms.openai.openai import OpenAIBatchesAPI, OpenAIFilesAPI
 
     kwargs: Final = {
         "api_key": "transport-only",
@@ -574,13 +576,6 @@ def _sdk_api_client(
         "organization": None,
         "client": client,
     }
-    if api == "assistants":
-        assistant_factory: Final = OpenAIAssistantsAPI()
-        return (
-            assistant_factory.async_get_openai_client(**kwargs)
-            if is_async
-            else assistant_factory.get_openai_client(**kwargs)
-        )
     if api == "image_variations":
         variation_factory: Final = OpenAIImageVariationsHandler()
         return (
@@ -629,7 +624,7 @@ async def _list_model_ids(sdk_client: openai.OpenAI | openai.AsyncOpenAI) -> lis
     return [model.id for model in page.data]
 
 
-@pytest.mark.parametrize("api", ["files", "batches", "assistants", "fine_tuning", "image_variations", "azure_gateway"])
+@pytest.mark.parametrize("api", ["files", "batches", "fine_tuning", "image_variations", "azure_gateway"])
 @pytest.mark.parametrize("is_async", [False, True])
 @pytest.mark.asyncio
 async def test_sdk_api_factories_keep_httpx_transport_and_request_timeouts(api: str, is_async: bool) -> None:
@@ -770,6 +765,32 @@ def test_a_gateway_timeout_says_a_create_may_exist_only_when_it_answered_a_write
     response: Final = httpx.Response(504, request=httpx.Request(method, "https://files.example.invalid/v1/files"))
 
     assert create_may_already_exist(openai.APIStatusError("Gateway Timeout", response=response, body=None)) is may_exist
+
+
+@pytest.mark.parametrize(("operation", "may_exist"), [("fetchPredictOperation", False), ("predictLongRunning", True)])
+def test_a_vertex_post_that_timed_out_says_a_create_may_exist_only_when_it_was_not_an_operation_lookup(
+    operation: str, may_exist: bool
+) -> None:
+    sent: Final = httpx.Request(
+        "POST",
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1"
+        f"/publishers/google/models/veo-3.1-lite-generate-001:{operation}",
+    )
+
+    assert create_may_already_exist(httpx.ReadTimeout("no answer in time", request=sent)) is may_exist
+
+
+def test_a_create_answer_the_provider_config_reads_as_a_rejection_keeps_its_error() -> None:
+    rejection: Final = BaseLLMException(status_code=400, message="the provider did not return a video task id")
+
+    def read() -> object:
+        raise rejection
+
+    with pytest.raises(BaseLLMException) as raised:
+        read_create_answer(read)
+
+    assert raised.value is rejection
+    assert create_may_already_exist(raised.value) is False
 
 
 def test_a_gateway_timeout_on_a_followed_redirect_says_the_create_may_exist() -> None:

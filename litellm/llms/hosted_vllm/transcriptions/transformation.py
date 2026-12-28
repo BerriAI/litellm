@@ -5,27 +5,14 @@ Transformation logic for Hosted VLLM rerank
 from collections.abc import Mapping
 from typing import Final
 
-import httpx
-
 from litellm.litellm_core_utils.url_utils import ensure_api_route
 from litellm.llms.base_llm.audio_transcription.transformation import (
     AudioTranscriptionRequestData,
 )
-from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.transcriptions.whisper_transformation import (
     OpenAIWhisperAudioTranscriptionConfig,
 )
 from litellm.types.utils import FileTypes
-
-
-class HostedVLLMAudioTranscriptionError(BaseLLMException):
-    def __init__(
-        self,
-        status_code: int,
-        message: str,
-        headers: dict[str, str] | httpx.Headers | None = None,
-    ):
-        super().__init__(status_code=status_code, message=message, headers=headers)
 
 
 class HostedVLLMAudioTranscriptionConfig(OpenAIWhisperAudioTranscriptionConfig):

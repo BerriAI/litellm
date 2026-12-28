@@ -1,9 +1,11 @@
 import json
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Final
 
 import pytest
+import time_machine
 
 import litellm
 from litellm.litellm_core_utils.get_model_cost_map import AliasedCostEntry
@@ -35,7 +37,10 @@ PRICE_FIELDS: Final = (
 )
 PUBLISHED_DBU_PER_MILLION: Final = {
     "databricks/system.ai.gpt-6-2-astra": ("114.286", "571.429", "142.857", "5.714"),
+    "databricks/system.ai.gpt-6-3-astra": ("114.286", "571.429", "142.857", "5.714"),
     "databricks/system.ai.gpt-6-2-sol": ("28.571", "142.857", "35.714", "1.429"),
+    "databricks/system.ai.claude-opus-5-6": ("57.143", "285.714", "71.429", "2.857"),
+    "databricks/system.ai.claude-sonnet-5-6": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-claude-haiku-5-5": ("1.429", "7.143", "1.786", "0.143"),
     "databricks/databricks-claude-sonnet-5-5": ("28.571", "142.857", "35.714", "1.429"),
     "databricks/databricks-gpt-6-1-sol": ("28.571", "142.857", "35.714", "1.429"),
@@ -117,6 +122,18 @@ ENTRIES_STORING_LIST_RATE_DESPITE_PROMOTION: Final = (
     "databricks/databricks-gemini-3-1-flash-lite",
 )
 CACHE_FIELDS: Final = ("cache_creation_input_token_cost", "cache_read_input_token_cost")
+# https://www.databricks.com/product/pricing/proprietary-foundation-model-serving, read 2026-12-23: input and
+# cache write DBUs per 1M tokens, with "Cache write pricing for Gemini 4 Hydrogen and Gemini 4 Neon is effective as
+# of January 12, 2027". Helium shares the Hydrogen row and its 20% promotion "expires on Jan 31, 2027"
+CACHE_WRITE_DBU_EFFECTIVE_LATER: Final = {
+    "databricks/system.ai.gemini-4-hydrogen": ("26.786", "33.482"),
+    "databricks/system.ai.gemini-4-neon": ("53.571", "66.964"),
+    "databricks/system.ai.gemini-helium": ("26.786", "33.482"),
+}
+PRICES_READ: Final = datetime(2026, 12, 23, tzinfo=timezone.utc)
+GEMINI_FLASH_PROMOTION_ENDED: Final = datetime(2027, 1, 1, 8, tzinfo=timezone.utc)
+CACHE_WRITE_RATE_EFFECTIVE: Final = datetime(2027, 1, 12, 8, tzinfo=timezone.utc)
+GEMINI_HELIUM_PROMOTION_ENDED: Final = datetime(2027, 2, 1, 8, tzinfo=timezone.utc)
 
 
 def _model_info(model: str) -> ModelInfo:
@@ -209,8 +226,11 @@ def test_models_without_a_cache_discount_bill_cache_tokens_at_the_input_rate(
     assert prompt_cost > 8000 * info["input_cost_per_token"]
 
 
+@pytest.mark.parametrize(
+    "moment", (PRICES_READ, GEMINI_FLASH_PROMOTION_ENDED, CACHE_WRITE_RATE_EFFECTIVE, GEMINI_HELIUM_PROMOTION_ENDED)
+)
 def test_every_model_without_published_cache_dbu_bills_cache_writes_at_its_own_input_rate(
-    local_model_cost_map: None,
+    local_model_cost_map: None, moment: datetime
 ) -> None:
     without_published_rates: Final = [
         model
@@ -218,19 +238,57 @@ def test_every_model_without_published_cache_dbu_bills_cache_writes_at_its_own_i
         if model.startswith("databricks/")
         and info.get("input_cost_per_token")
         and model not in PUBLISHED_DBU_PER_MILLION
+        and model not in CACHE_WRITE_DBU_EFFECTIVE_LATER
         and not (isinstance(info, AliasedCostEntry) and info.names[0] != model)
     ]
 
-    for model in without_published_rates:
-        info = _model_info(model)
-        assert info["cache_creation_input_token_cost"] == pytest.approx(info["input_cost_per_token"]), model
+    with time_machine.travel(moment, tick=False):
+        for model in without_published_rates:
+            info = _model_info(model)
+            assert info["cache_creation_input_token_cost"] == pytest.approx(info["input_cost_per_token"]), model
 
 
-@pytest.mark.parametrize("model", ("databricks/system.ai.gpt-6-2-astra", "databricks/system.ai.gpt-6-2-sol"))
+@pytest.mark.parametrize(
+    ("model", "moment", "discount"),
+    [
+        ("databricks/system.ai.gemini-4-hydrogen", CACHE_WRITE_RATE_EFFECTIVE, 1.0),
+        ("databricks/system.ai.gemini-4-hydrogen", GEMINI_HELIUM_PROMOTION_ENDED, 1.0),
+        ("databricks/system.ai.gemini-4-neon", CACHE_WRITE_RATE_EFFECTIVE, 1.0),
+        ("databricks/system.ai.gemini-4-neon", GEMINI_HELIUM_PROMOTION_ENDED, 1.0),
+        ("databricks/system.ai.gemini-helium", CACHE_WRITE_RATE_EFFECTIVE, PROMOTIONAL_DISCOUNT),
+        ("databricks/system.ai.gemini-helium", GEMINI_HELIUM_PROMOTION_ENDED, 1.0),
+    ],
+)
+def test_a_cache_write_rate_effective_later_bills_at_the_input_rate_before_and_the_published_rate_after(
+    local_model_cost_map: None, model: str, moment: datetime, discount: float
+) -> None:
+    input_rate, write_rate = (_dollars_per_token(rate) * discount for rate in CACHE_WRITE_DBU_EFFECTIVE_LATER[model])
+
+    with time_machine.travel(CACHE_WRITE_RATE_EFFECTIVE - timedelta(hours=1), tick=False):
+        before: Final = _model_info(model)
+        assert before["cache_creation_input_token_cost"] == pytest.approx(before["input_cost_per_token"])
+    litellm.get_model_info.cache_clear()
+    with time_machine.travel(moment, tick=False):
+        after: Final = _model_info(model)
+        assert (after["input_cost_per_token"], after["cache_creation_input_token_cost"]) == pytest.approx(
+            (input_rate, write_rate), rel=1e-5
+        )
+
+
+@pytest.mark.parametrize(
+    "model",
+    (
+        "databricks/system.ai.gpt-6-2-astra",
+        "databricks/system.ai.gpt-6-3-astra",
+        "databricks/system.ai.gpt-6-2-sol",
+        "databricks/system.ai.claude-opus-5-6",
+        "databricks/system.ai.claude-sonnet-5-6",
+    ),
+)
 def test_unity_gateway_cache_billing_uses_published_dbu_rates(local_model_cost_map: None, model: str) -> None:
     """Standard short-context DBUs from
     https://www.databricks.com/product/pricing/proprietary-foundation-model-serving,
-    read 2026-11-19; cache writes have a published rate, not an input-rate fallback."""
+    read 2026-12-19 and 2026-12-23; cache writes have a published rate, not an input-rate fallback."""
     input_rate, output_rate, write_rate, read_rate = tuple(
         _dollars_per_token(rate) for rate in PUBLISHED_DBU_PER_MILLION[model]
     )

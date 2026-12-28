@@ -62,7 +62,7 @@ def session_keys_from_master_key(master_key: str) -> SessionKeys:
     ``master_key`` invalidates every outstanding session, which is the intended behavior
     for a signing-key change.
 
-    When general_settings.fips_mode is on, the key comes from :func:`derive_key_from_salt_key` with the master key as
+    When fips_mode is on, the key comes from :func:`derive_key_from_salt_key` with the master key as
     context instead.
     """
     if fips_mode_active():
