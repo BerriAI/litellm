@@ -59,6 +59,7 @@ const agentCardSchema = z.object(agentCardShape).passthrough();
 const agentPermissionShape = {
   agents: z.array(z.string()).nullish(),
   models: z.array(z.string()).nullish(),
+  services: z.array(z.string()).nullish(),
   mcp_servers: z.array(z.string()).nullish(),
   mcp_access_groups: z.array(z.string()).nullish(),
   mcp_toolsets: z.array(z.string()).nullish(),

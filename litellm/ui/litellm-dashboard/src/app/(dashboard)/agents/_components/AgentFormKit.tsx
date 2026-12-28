@@ -98,6 +98,7 @@ export interface AgentFormValues {
   entitlement_models?: string[];
   entitlement_agents?: string[];
   access_group_ids?: string[];
+  allowed_services?: string[];
   allowed_mcp_servers_and_groups?: McpServerSelection;
   mcp_tool_permissions?: Record<string, string[]>;
   defaultInputModes?: string[];

@@ -42,6 +42,7 @@ import {
   AppWindow,
   Building2,
   Boxes,
+  Cable,
   ChevronRight,
   Database,
   ExternalLink,
@@ -99,9 +100,10 @@ import { useGrantedApps } from "@/app/(dashboard)/apps/_components/useGrantedApp
 import { useLensService } from "@/components/lens/useLensService";
 import { NavLeafLabel } from "@/components/NavLeafLabel";
 import { useLensView } from "@/components/lens/lensView";
+import type { MenuGroup, MenuItem } from "@/components/menuItems";
 import type { MenuVisibilityContext } from "@/components/menuVisibilityContext";
 
-export type { MenuVisibilityContext };
+export type { MenuGroup, MenuItem, MenuVisibilityContext };
 import SidebarAccountMenu from "./SidebarAccountMenu/SidebarAccountMenu";
 import SidebarUsageCard from "./SidebarUsageCard";
 import { routeSegmentForPathname, uiHref } from "@/utils/uiHref";
@@ -114,26 +116,6 @@ interface SidebarProps {
   allowAgentsForTeamAdmins?: boolean;
   disableVectorStoresForInternalUsers?: boolean;
   allowVectorStoresForTeamAdmins?: boolean;
-}
-
-export interface MenuItem {
-  key: string;
-  page: string;
-  route?: string;
-  label: React.ReactNode;
-  untranslatedLabel?: string;
-  secondaryLabel?: "shell.nav.items.spendInsights";
-  badge?: React.ReactNode;
-  roles?: string[];
-  children?: MenuItem[];
-  icon?: React.ReactNode;
-  external_url?: string;
-}
-
-export interface MenuGroup {
-  groupLabel: string;
-  items: MenuItem[];
-  roles?: string[];
 }
 
 export const ORG_ADMIN_PAGES: ReadonlySet<string> = new Set(["organizations", "users"]);
@@ -303,6 +285,13 @@ const menuGroups: MenuGroup[] = [
             label: "shell.nav.items.workflowRuns",
             icon: <Workflow {...ICON} />,
             roles: rolesWithCapability("viewWorkflowRuns"),
+          },
+          {
+            key: "services",
+            page: "services",
+            label: "shell.nav.items.services",
+            icon: <Cable {...ICON} />,
+            roles: rolesWithCapability("manageServices"),
           },
           {
             key: "memory",

@@ -33,7 +33,9 @@ import {
   modelAvailableCall,
   AgentCreateInfo,
 } from "@/components/networking";
+import { useGrantableServices } from "@/app/(dashboard)/hooks/services/useServices";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
+import { MultiSelect } from "@/components/shared/MultiSelect";
 import { getModelDisplayName } from "@/components/key_team_helpers/fetch_available_models_team_key";
 import { Team } from "@/components/key_team_helpers/key_list";
 import TeamDropdown from "@/components/common_components/team_dropdown";
@@ -281,6 +283,7 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
   // Watch every form field so we can recompute the discovery plan whenever
   // the user types into a relevant credential field below.
   const watchedFormValues = useWatch({ control: form.control });
+  const grantableServices = useGrantableServices();
   const mcpSelection = useWatch({ control: form.control, name: "allowed_mcp_servers_and_groups" });
   const mcpToolPermissions = useWatch({ control: form.control, name: "mcp_tool_permissions" });
 
@@ -507,6 +510,23 @@ const AddAgentForm: React.FC<AddAgentFormProps> = ({ visible, onClose, accessTok
             />
           )}
         </AgentFormField>
+
+        {grantableServices && (
+          <AgentFormField
+            name="allowed_services"
+            label={labelWithHint(t("services.grant.label"), t("services.grant.agentHint"))}
+          >
+            {({ value, onChange, id }) => (
+              <MultiSelect
+                id={id}
+                options={grantableServices.map((name) => ({ label: name, value: name }))}
+                value={Array.isArray(value) ? (value as string[]) : []}
+                onValueChange={onChange}
+                placeholder={t("services.grant.placeholder")}
+              />
+            )}
+          </AgentFormField>
+        )}
       </FieldGroup>
 
       <div className="mt-4">
