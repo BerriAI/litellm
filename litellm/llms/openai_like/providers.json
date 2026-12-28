@@ -64,6 +64,12 @@
     "api_base_env": "ZEROGPU_API_BASE",
     "supported_endpoints": ["/v1/chat/completions", "/v1/responses"]
   },
+  "primalabs": {
+    "base_url": "https://api.primalabs.ai/v1",
+    "api_key_env": "PRIMALABS_API_KEY",
+    "api_base_env": "PRIMALABS_API_BASE",
+    "supported_endpoints": ["/v1/chat/completions", "/v1/responses", "/v1/messages"]
+  },
   "chutes": {
     "base_url": "https://llm.chutes.ai/v1/",
     "api_key_env": "CHUTES_API_KEY",
