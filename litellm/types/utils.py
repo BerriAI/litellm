@@ -4916,6 +4916,7 @@ class LlmProviders(str, Enum):
     ABLITERATION = "abliteration"
     AI21 = "ai21"
     BASETEN = "baseten"
+    BYPASSED = "bypassed"
     BLACK_FOREST_LABS = "black_forest_labs"
     AZURE = "azure"
     AZURE_TEXT = "azure_text"
