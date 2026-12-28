@@ -81,6 +81,40 @@ async def test_startup_adopts_the_winning_baseline_before_it_reaches_the_replica
 
 
 @pytest.mark.asyncio
+async def test_credential_reload_uses_the_latest_writer_row_while_ordinary_reads_still_use_the_replica(
+    writer: str, replica: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.proxy.proxy_server import ProxyConfig
+    from litellm.repositories.credentials_repository import CredentialsRepository
+
+    name: Final = uuid.uuid4().hex
+    monkeypatch.setattr(litellm, "credential_list", [])
+    for url, display in ((writer, "current"), (replica, "previous")):
+        write_rows(
+            """INSERT INTO "LiteLLM_CredentialsTable"
+               (credential_id,credential_name,display_name,credential_values,created_by,updated_by)
+               VALUES (%s,%s,%s,'{}','owner','owner')""",
+            (name, name, display),
+            database_url=url,
+        )
+    async with connected_proxy_database(writer, replica) as client:
+        config: Final = ProxyConfig()
+        stored: Final = CredentialsRepository()
+        previous: Final = await stored.find_by_name(name)
+        assert previous is not None and previous.display_name == "previous"
+        await config.get_credentials(client)
+        current: Final = CredentialAccessor.find_credential(name)
+        assert current is not None and current.display_name == "current"
+        write_rows('DELETE FROM "LiteLLM_CredentialsTable" WHERE credential_name = %s', (name,), database_url=writer)
+        await config.get_credentials(client)
+        assert CredentialAccessor.find_credential(name) is None
+        stale: Final = await stored.find_by_name(name)
+        assert stale is not None and stale.display_name == "previous"
+
+
+@pytest.mark.asyncio
 async def test_strict_toolset_reads_use_the_writer_only_during_refill(writer: str, replica: str) -> None:
     key: Final = uuid.uuid4().hex
     for url, origin in ((writer, "current"), (replica, "stale")):
