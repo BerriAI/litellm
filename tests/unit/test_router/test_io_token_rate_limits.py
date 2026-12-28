@@ -56,6 +56,7 @@ from litellm.router_utils.pre_call_checks.model_rate_limit_check import (
     ModelRateLimitingCheck,
 )
 from litellm.types.llms.openai import InputTokensDetails, ResponseAPIUsage, ResponsesAPIResponse
+from litellm.types.router import PreRoutingHookResponse, TaggedPreRoutingStrategy
 from litellm.types.utils import EmbeddingResponse, ModelResponse, Usage
 from litellm.utils import get_utc_datetime
 from tests.unit.redis.stores.router_usage_double import FakeUsageHandle, usage_store
@@ -3429,10 +3430,10 @@ async def test_an_image_too_big_for_one_deployment_of_an_order_tier_stays_in_tha
     assert answer.choices[0].message.content == "first-tier-roomy"
 
 
-def _tiers_whose_first_is_too_tight_for_the_image(second_tier_answer: str) -> Router:
+def _tiers_whose_first_is_too_tight_for_the_image(second_tier_answer: str, tight_in_first_tier: int = 1) -> Router:
     return Router(
         model_list=[
-            _weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1),
+            *(_weighted_deployment("tiers", "tight", weight=1, itpm=600, order=1) for _ in range(tight_in_first_tier)),
             _weighted_deployment("tiers", second_tier_answer, weight=1, itpm=1_000_000, order=2),
         ],
         optional_pre_call_checks=["enforce_model_rate_limits"],
@@ -3454,15 +3455,16 @@ async def _complete(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tight_in_first_tier", [1, 2], ids=["one-tight", "two-tight"])
 @pytest.mark.parametrize("request_settings", [{}, {"disable_fallbacks": True}], ids=["fallbacks-on", "fallbacks-off"])
 @pytest.mark.parametrize("sync", [False, True], ids=["async", "sync"])
 async def test_a_next_order_tier_that_fails_answers_with_its_own_error(
-    request_settings: Mapping[str, object], sync: bool, monkeypatch: pytest.MonkeyPatch
+    request_settings: Mapping[str, object], sync: bool, tight_in_first_tier: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(litellm, "user_url_validation", False)
     url: Final = f"https://images.example.com/{uuid4().hex}.png"
     messages, image_bytes = _image_messages_and_mock(url)
-    router: Final = _tiers_whose_first_is_too_tight_for_the_image("litellm.InternalServerError")
+    router: Final = _tiers_whose_first_is_too_tight_for_the_image("litellm.InternalServerError", tight_in_first_tier)
 
     with respx.mock(assert_all_called=True) as mock:
         mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
@@ -3511,6 +3513,97 @@ async def test_an_image_too_big_for_its_order_tier_goes_to_the_next_when_the_tie
         answer: Final = await _complete(router, messages, {"disable_fallbacks": True}, sync=sync)
 
     assert answer.choices[0].message.content == "second-tier"  # pyright: ignore[reportAttributeAccessIssue]  # a completion
+
+
+class _RoutesEverythingTo:
+    def __init__(self, group: str) -> None:
+        self.group: Final = group
+        self.calls: int = 0
+
+    async def async_pre_routing_hook(
+        self,
+        model: str,
+        request_kwargs: dict[str, object],
+        messages: list[dict[str, object]] | None = None,
+        input: object = None,
+        specific_deployment: bool = False,
+        call_type: str | None = None,
+    ) -> PreRoutingHookResponse:
+        self.calls += 1  # rebind-ok: the count the test reads
+        return PreRoutingHookResponse(
+            model=self.group,
+            messages=messages,
+            routing_decision={"router_model_name": "smart", "routed_model": self.group, "cause": "heuristic_scorer"},
+        )
+
+
+def _claude_code_request(session_id: str, agent_id: str | None) -> dict[str, object]:
+    headers: Final = {
+        "X-Claude-Code-Session-Id": session_id,
+        "x-app": "cli",
+        **({"x-claude-code-agent-id": agent_id} if agent_id is not None else {}),
+    }
+    return {"metadata": {"user_api_key_hash": "key-hash"}, "proxy_server_request": {"headers": headers}}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("first_tier_peer", "request_settings", "session_bound", "served_by"),
+    [
+        (True, {}, False, "first-tier-roomy"),
+        (True, {"disable_fallbacks": True}, False, "first-tier-roomy"),
+        (True, {}, True, "first-tier-roomy"),
+        (False, {"disable_fallbacks": True}, False, "second-tier"),
+        (False, {"disable_fallbacks": True}, True, "second-tier"),
+    ],
+    ids=[
+        "re-picked-fallbacks-on",
+        "re-picked-fallbacks-off",
+        "re-picked-for-a-session-bound-subagent",
+        "walked-fallbacks-off",
+        "walked-for-a-session-bound-subagent",
+    ],
+)
+async def test_a_routed_image_too_big_for_its_deployment_asks_the_router_once_and_keeps_its_decision(
+    first_tier_peer: bool,
+    request_settings: Mapping[str, object],
+    session_bound: bool,
+    served_by: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "user_url_validation", False)
+    url: Final = f"https://images.example.com/{uuid4().hex}.png"
+    messages, image_bytes = _image_messages_and_mock(url)
+    peer: Final = [_weighted_deployment("tiers", "first-tier-roomy", weight=1, itpm=1_000_000, order=1)]
+    router: Final = Router(
+        model_list=[
+            _weighted_deployment("tiers", "tight", weight=1_000_000, itpm=600, order=1),
+            *(peer if first_tier_peer else []),
+            _weighted_deployment("tiers", "second-tier", weight=1, itpm=1_000_000, order=2),
+            _weighted_deployment("plain", "plain", weight=1),
+        ],
+        optional_pre_call_checks=["enforce_model_rate_limits"],
+        num_retries=0,
+    )
+    hook: Final = _RoutesEverythingTo("tiers")
+    router.complexity_routers = {"smart": (TaggedPreRoutingStrategy(tags=(), strategy=hook),)}
+    session_id: Final = uuid4().hex
+    turn: Final = _claude_code_request(session_id, agent_id="agent-1" if session_bound else None)
+    if session_bound:
+        _ = await router.acompletion(
+            model="smart", messages=[{"role": "user", "content": "main turn"}], **_claude_code_request(session_id, None)
+        )
+    calls_before: Final = hook.calls
+
+    with respx.mock(assert_all_called=True) as mock:
+        mock.get(url).mock(return_value=httpx.Response(200, content=image_bytes))
+        answer: Final = await router.acompletion(
+            model="plain" if session_bound else "smart", messages=messages, **turn, **request_settings
+        )
+
+    assert answer.choices[0].message.content == served_by
+    assert hook.calls - calls_before == 1
+    assert turn["metadata"]["routing_decision"]["router_model_name"] == "smart"  # pyright: ignore[reportIndexIssue]  # the router stamps it
 
 
 async def _chat_text_with(router: Router, extra: Mapping[str, object]) -> object:

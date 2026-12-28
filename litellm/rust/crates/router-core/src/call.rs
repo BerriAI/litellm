@@ -162,7 +162,18 @@ struct Target {
     failover_excluded: Arc<[String]>,
     /// The group a pre-routing hook selected for the level's failed attempt, if it rewrote it.
     routed: Option<String>,
+    /// The group a session binding served the level's failed attempt as.
+    served_as: Option<String>,
+    /// What the hook picked for an earlier level of the request, which a re-pick or order walk
+    /// over one deployment's itpm resolves without running the hook again.
+    hook_pick: Option<HookPick>,
     last_resort: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct HookPick {
+    group: String,
+    served_as: Option<String>,
 }
 
 /// One level of the fallback chain as every step of it sees it: the call it belongs to, the
@@ -570,6 +581,8 @@ impl<H: RouterHost> Call<'_, H> {
             excluded: Arc::from([]),
             failover_excluded: Arc::from([]),
             routed: None,
+            served_as: None,
+            hook_pick: None,
             last_resort: false,
         };
         let level = Level {
@@ -675,6 +688,7 @@ impl<H: RouterHost> Call<'_, H> {
             });
         }
         level.target.routed = routed;
+        level.target.served_as = served_as.clone();
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
         level.target.failover_excluded =
             failed_in_order_levels(&level, level.target.routed.as_deref());
@@ -717,7 +731,11 @@ impl<H: RouterHost> Call<'_, H> {
                     return Err(raised);
                 }
                 // A request over one deployment's itpm re-picked what was left of its group.
-                Err(raised) if over_this_deployment && (fallbacks_off || order_path) => {
+                Err(raised)
+                    if over_this_deployment
+                        && (fallbacks_off || order_path)
+                        && !raised.as_ref().is_some_and(may_have_created) =>
+                {
                     re_picked_group = Some(raised);
                 }
                 Err(raised)
@@ -753,9 +771,7 @@ impl<H: RouterHost> Call<'_, H> {
                 }
             }
         }
-        if let Some(raised) = re_picked_group
-            && counted_fallbacks_off
-        {
+        if counted_fallbacks_off && let Some(raised) = re_picked_group {
             self.host.observe(&RouterEvent::OrderChainFailed {
                 level: at.level,
                 last_hop: raised.is_some(),
@@ -777,6 +793,14 @@ impl<H: RouterHost> Call<'_, H> {
             Ok(response) => return Ok(response),
             Err(Some(raised)) if ends_call(&raised) || level.chain.guardrail_blocked_a_retry => {
                 return Err(raised);
+            }
+            // The re-pick walked every tier left, so the level raises what it raised.
+            Err(None) if re_picked_group.as_ref().is_some_and(Option::is_some) => {
+                self.host.observe(&RouterEvent::OrderChainFailed {
+                    level: at.level,
+                    last_hop: true,
+                });
+                return Err(re_picked_group.flatten().unwrap_or(error));
             }
             Err(raised) => raised,
         };
@@ -1038,6 +1062,15 @@ impl<H: RouterHost> Call<'_, H> {
                     Next::Fallback(..) | Next::Order(..) => target.excluded.clone(),
                 };
                 let optional = matches!(next, Next::OrderPeers(..));
+                let hook_pick =
+                    target
+                        .routed
+                        .clone()
+                        .filter(|_| uncounted)
+                        .map(|routed| HookPick {
+                            group: routed,
+                            served_as: target.served_as.clone(),
+                        });
                 let next = Target {
                     group: group.clone(),
                     order,
@@ -1045,6 +1078,8 @@ impl<H: RouterHost> Call<'_, H> {
                     excluded,
                     failover_excluded: target.failover_excluded.clone(),
                     routed: None,
+                    served_as: None,
+                    hook_pick,
                     last_resort: false,
                 };
                 let parent = at;
@@ -1194,7 +1229,6 @@ impl<H: RouterHost> Call<'_, H> {
         if !excluded.iter().any(|id| id == failed_id) {
             excluded.push(failed_id.to_owned());
         }
-        // The group a pre-routing hook picked, so the re-pick does not run the hook again.
         let group = if over_this_deployment {
             target.routed.as_deref().unwrap_or(&target.group)
         } else {
@@ -1215,7 +1249,7 @@ impl<H: RouterHost> Call<'_, H> {
         let remaining = ids
             .iter()
             .any(|id| !excluded.contains(id) && !cooling.iter().any(|(cooled, _)| cooled == id));
-        Ok(remaining.then(|| Next::Failover(group.to_owned(), excluded.into())))
+        Ok(remaining.then(|| Next::Failover(target.group.clone(), excluded.into())))
     }
 
     /// The order tiers the level's first pick passed on its way to the one it served, that one
@@ -2075,23 +2109,33 @@ impl<H: RouterHost> Call<'_, H> {
         });
         let excluded_ids = union_of(&request.excluded_ids, &inputs.excluded_ids);
         let skipped_ids = union_of(&request.retry_skipped_ids, &inputs.skipped_ids);
-        let routed = self
-            .pre_routed(PreRoute {
-                op,
-                request,
-                name: &target.group,
-                fallback_depth: at.depth,
-                retry,
-                excluded_ids: &excluded_ids,
-                skipped_ids: &skipped_ids,
-                target_order: inputs
-                    .target_order
-                    .or(request.target_order.filter(|_| !inputs.fallback_hop)),
-            })
-            .await?;
+        let routed = match &target.hook_pick {
+            Some(pick) => PreRouted::Model(pick.group.clone()),
+            None => {
+                self.pre_routed(PreRoute {
+                    op,
+                    request,
+                    name: &target.group,
+                    fallback_depth: at.depth,
+                    retry,
+                    excluded_ids: &excluded_ids,
+                    skipped_ids: &skipped_ids,
+                    target_order: inputs
+                        .target_order
+                        .or(request.target_order.filter(|_| !inputs.fallback_hop)),
+                })
+                .await?
+            }
+        };
         let (routed, served_as) = match routed {
             PreRouted::Bound { model, group } => (PreRouted::Model(model), Some(group)),
-            other => (other, None),
+            other => (
+                other,
+                target
+                    .hook_pick
+                    .as_ref()
+                    .and_then(|pick| pick.served_as.clone()),
+            ),
         };
         match routed {
             PreRouted::Model(name) => {
