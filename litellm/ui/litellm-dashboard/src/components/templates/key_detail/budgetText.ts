@@ -29,7 +29,7 @@ export const headroomKey = (usedUp: boolean, throttles: boolean): ParseKeys => {
 
 export const keyBudgetResetAt = (budget: AppliedBudget, keyResetAt: string | null): string | null => {
   if (budget.scope !== "Key") return null;
-  return budget.resetAt === undefined ? keyResetAt : budget.resetAt;
+  return budget.window ? budget.resetAt ?? null : keyResetAt;
 };
 
 export const resetSentence = (budget: AppliedBudget, resetTime: string | null): TextRef => {

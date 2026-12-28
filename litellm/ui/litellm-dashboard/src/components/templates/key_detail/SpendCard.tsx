@@ -247,7 +247,11 @@ function BudgetRow({
   const { t, i18n } = useTranslation();
   const usage = budgetUsagePercent(budget);
   const throttles = budgetThrottles(budget, keyThrottlesOnBudget);
-  const scopeLabel = t(`keyDetail.overview.budgets.scopes.${SCOPE_KEYS[budget.scope]}` as ParseKeys);
+  const scopeName = t(`keyDetail.overview.budgets.scopes.${SCOPE_KEYS[budget.scope]}` as ParseKeys);
+  const scopeLabel =
+    budget.window && budget.budgetDuration
+      ? t("keyDetail.overview.budgets.windowScope", { scope: scopeName, duration: budget.budgetDuration })
+      : scopeName;
   const caption = resetCaption(
     budget,
     formatBudgetResetTime(keyBudgetResetAt(budget, budgetResetAt), t, i18n.language),

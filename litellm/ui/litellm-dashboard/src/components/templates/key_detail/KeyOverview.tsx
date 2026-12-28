@@ -6,7 +6,7 @@ import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/shared/Alert";
-import type { AppliedBudget } from "@/components/shared/appliedBudgets";
+import { type AppliedBudget, hasOwnKeyBudget } from "@/components/shared/appliedBudgets";
 import { mapInternalToDisplayNames } from "@/components/callback_info_helpers";
 import {
   extractLoggingSettings,
@@ -122,7 +122,7 @@ export function KeyOverview(props: KeyOverviewProps) {
         budgetDuration={keyData.budget_duration || null}
         budgetResetAt={keyData.budget_reset_at || null}
         createdAt={keyData.created_at || null}
-        hasOwnBudget={keyData.max_budget != null || (keyData.budget_limits?.length ?? 0) > 0}
+        hasOwnBudget={hasOwnKeyBudget(keyData)}
         budgets={budgets}
         keyThrottlesOnBudget={keyThrottlesOnBudget}
         alerts={budgetAlertRowsFromMetadata(metadata, KEY_MAX_BUDGET_ALERT_EMAILS_KEY)}

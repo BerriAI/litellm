@@ -12,7 +12,7 @@ export type CanStillSpend =
     };
 
 export const budgetThrottles = (budget: AppliedBudget, keyThrottlesOnBudget: boolean): boolean =>
-  budget.scope === "Key" && keyThrottlesOnBudget;
+  budget.scope === "Key" && !budget.window && keyThrottlesOnBudget;
 
 export const canStillSpend = (budgets: readonly AppliedBudget[], keyThrottlesOnBudget: boolean): CanStillSpend => {
   if (budgets.length === 0) return { kind: "noBudget" };

@@ -3602,6 +3602,7 @@
           "organization": "Organization budget",
           "user": "User budget"
         },
+        "windowScope": "{{scope}}, per {{duration}}",
         "throttlesInstead": "{{scope}}, throttles instead of blocking",
         "throttled": "Throttled",
         "blocking": "Blocking requests",

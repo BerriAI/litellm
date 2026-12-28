@@ -37,21 +37,17 @@ describe("appliedBudgets", () => {
   });
 
   it("lists each budget_limits window as a key budget with its own spend and reset", () => {
-    expect(
-      appliedBudgets(
-        {
-          max_budget: null,
-          spend: 12,
-          budget_limits: [
-            { budget_duration: "1d", max_budget: 5, reset_at: "2026-07-22T00:00:00+00:00" },
-            { budget_duration: "30d", max_budget: 10 },
-          ],
-          budget_limits_usage: { "1d": { current_spend: 1 } },
-        },
-        "ci-key",
-        [orgGate],
-      ),
-    ).toEqual([
+    const key = {
+      max_budget: null,
+      spend: 12,
+      budget_limits: [
+        { budget_duration: "1d", max_budget: 5, reset_at: "2026-07-22T00:00:00+00:00" },
+        { budget_duration: "30d", max_budget: 10 },
+      ],
+      budget_limits_usage: { "1d": { current_spend: 1 } },
+    };
+
+    expect(appliedBudgets(key, "ci-key", [orgGate])).toEqual([
       {
         scope: "Key",
         name: "ci-key",
@@ -59,8 +55,9 @@ describe("appliedBudgets", () => {
         spend: 1,
         budgetDuration: "1d",
         resetAt: "2026-07-22T00:00:00+00:00",
+        window: true,
       },
-      { scope: "Key", name: "ci-key", maxBudget: 10, spend: null, budgetDuration: "30d", resetAt: null },
+      { scope: "Key", name: "ci-key", maxBudget: 10, spend: null, budgetDuration: "30d", resetAt: null, window: true },
       { scope: "Organization", name: "Acme", maxBudget: 5000, spend: null, budgetDuration: null },
     ]);
   });

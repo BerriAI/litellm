@@ -89,7 +89,8 @@ export function SpendBudgetCell({
   const memberSpendValue =
     typeof teamMemberGate?.spend === "number" && !Number.isNaN(teamMemberGate.spend) ? teamMemberGate.spend : 0;
   const meterSpendValue = window?.spend ?? (usesTeamMemberBudget ? memberSpendValue : spendValue);
-  const hasBudget = typeof budget === "number" && budget > 0 && (window === null || window.spend != null);
+  const windowSpendKnown = window === null || window.spend != null;
+  const hasBudget = typeof budget === "number" && budget > 0 && windowSpendKnown;
   const pct = hasBudget ? (meterSpendValue / budget) * 100 : 0;
 
   const spendText = spendValue > 0 ? getSpendString(spendValue, spendDecimals) : "$0.00";

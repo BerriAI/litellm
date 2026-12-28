@@ -7,6 +7,7 @@ export interface AppliedBudget {
   spend: number | null;
   budgetDuration: string | null;
   resetAt?: string | null;
+  window?: true;
 }
 
 interface KeyBudgetWindowsSource {
@@ -28,7 +29,11 @@ export const keyBudgetWindows = (key: KeyBudgetWindowsSource, keyName: string): 
     spend: key.budget_limits_usage?.[window.budget_duration]?.current_spend ?? null,
     budgetDuration: window.budget_duration,
     resetAt: window.reset_at ?? null,
+    window: true as const,
   }));
+
+export const hasOwnKeyBudget = (key: KeyBudgetWindowsSource & { max_budget?: number | null }): boolean =>
+  key.max_budget != null || (key.budget_limits?.length ?? 0) > 0;
 
 export const nextBudgetWindowReset = (key: KeyBudgetWindowsSource): string | null =>
   (key.budget_limits ?? [])

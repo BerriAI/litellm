@@ -437,6 +437,7 @@ describe("KeyInfoView overview with budget_limits windows", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]).toHaveTextContent("$1.00 of $5.00");
     expect(rows[0]).toHaveTextContent("Resets Jul 22, 2026");
+    expect(rows[0]).toHaveTextContent("Key budget, per 1d");
     expect(rows[1]).toHaveTextContent("$12.00 of $10.00");
     expect(rows[1]).toHaveTextContent("Resets Aug 1, 2026");
     expect(canStillSpend()).toHaveTextContent("$0.00");

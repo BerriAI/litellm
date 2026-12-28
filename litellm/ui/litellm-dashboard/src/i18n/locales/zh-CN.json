@@ -3308,6 +3308,7 @@
           "organization": "组织预算",
           "user": "用户预算"
         },
+        "windowScope": "{{scope}}（每 {{duration}}）",
         "throttlesInstead": "{{scope}}，限流而非拦截",
         "throttled": "已限流",
         "blocking": "正在拦截请求",

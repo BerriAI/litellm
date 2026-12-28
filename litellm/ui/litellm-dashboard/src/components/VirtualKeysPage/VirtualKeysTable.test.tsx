@@ -562,19 +562,29 @@ it("renders KeyInfoView when the URL has ?key= for a key on the current page, wi
 it("loads window spend from /key/info for a listed key limited by budget_limits, which /key/list leaves out", async () => {
   const windows = [{ budget_duration: "30d", max_budget: 10, reset_at: "2026-12-01T00:00:00Z" }];
   mockUseKeys.mockReturnValue(keysResult([{ ...mockKey, max_budget: null, budget_limits: windows }]));
-  mockUseKeyInfo.mockReturnValue(
-    keyInfoResult({
-      ...mockKey,
-      max_budget: null,
-      budget_limits: windows,
-      budget_limits_usage: { "30d": { current_spend: 4 } },
-    }),
-  );
+  const keyInfo = {
+    ...mockKey,
+    max_budget: null,
+    budget_limits: windows,
+    budget_limits_usage: { "30d": { current_spend: 4 } },
+  };
+  mockUseKeyInfo.mockReturnValue(keyInfoResult(keyInfo));
 
   renderWithProviders(<VirtualKeysTable />, { searchParams: { key: mockKey.token } });
 
   expect(await screen.findByTestId("key-can-still-spend")).toHaveTextContent("$4.00 of $10.00 used");
   expect(mockUseKeyInfo).toHaveBeenLastCalledWith(mockKey.token, { enabled: true });
+});
+
+it("keeps the detail skeleton up for a listed key limited by budget_limits until /key/info returns its window spend", () => {
+  const windows = [{ budget_duration: "30d", max_budget: 10, reset_at: "2026-12-01T00:00:00Z" }];
+  mockUseKeys.mockReturnValue(keysResult([{ ...mockKey, max_budget: null, budget_limits: windows }]));
+  mockUseKeyInfo.mockReturnValue(keyInfoResult(undefined));
+
+  renderWithProviders(<VirtualKeysTable />, { searchParams: { key: mockKey.token } });
+
+  expect(screen.getByTestId("key-detail-skeleton")).toHaveAttribute("aria-busy", "true");
+  expect(screen.queryByTestId("key-can-still-spend")).not.toBeInTheDocument();
 });
 
 it("repoints ?key= to the rotated hash once the regenerate dialog is dismissed", async () => {
