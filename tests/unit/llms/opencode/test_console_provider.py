@@ -1788,6 +1788,10 @@ async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_re
         {"cachedContent": "cachedContents/abc"},
         {"safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_LOW_AND_ABOVE"}]},
         {"systemInstruction": {"parts": [{"text": "Answer in French"}, {"text": "Answer in one word"}]}},
+        {"config": {"seed": 7}},
+        {"config": {"topK": 5}},
+        {"labels": {"team": "search"}},
+        {"extra_body": {"cachedContent": "cachedContents/abc"}},
     ],
 )
 async def test_opencode_go_generate_content_with_a_native_only_control_stays_native_when_the_cache_is_on(
@@ -1882,6 +1886,69 @@ async def test_native_stream_that_fails_inside_a_200_reply_raises_and_is_logged_
     assert len(recorder.failures) == 1, recorder.failures
     assert "The model is overloaded." in recorder.failures[0]
     assert recorder.successes == []
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_generate_content_repeat_with_settings_the_chat_path_keeps_is_served_from_the_cache(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    call: Final = {
+        "model": "opencode_go/fixture-gemini",
+        "contents": [{"role": "user", "parts": [{"text": "ping"}]}],
+        "config": {"temperature": 0.2, "maxOutputTokens": 64, "topP": 0.9, "stopSequences": ["END"]},
+        "api_key": "console-key",
+    }
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(return_value=httpx.Response(200, json=upstream_reply("gemini", "")))
+        await agenerate_content(**call)
+        for _ in range(100):
+            if litellm.cache.cache.cache_dict:
+                break
+            await asyncio.sleep(0.02)
+        await agenerate_content(**call)
+    assert route.call_count == 1
+    sent: Final = json.loads(route.calls.last.request.content)["generationConfig"]
+    assert sent == {"max_output_tokens": 64, "stop_sequences": ["END"], "temperature": 0.2, "top_p": 0.9}, sent
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_prompt_from_the_request(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[{"role": "user", "parts": [{"text": "ping " * 50}]}],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert usage.prompt_tokens >= 50, usage
+    assert usage.completion_tokens >= 1, usage
 
 
 @pytest.mark.asyncio

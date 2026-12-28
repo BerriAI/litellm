@@ -19,6 +19,18 @@ _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
 _SSE_DATA_PREFIX: Final = "data:"
 _DEFAULT_STREAM_ERROR_STATUS: Final = 500
 _ASYNC_UNARY_ENTRYPOINT_MARKERS: Final = ("agenerate_content",)
+_CHAT_PATH_GENERATION_SETTINGS: Final = frozenset(
+    ("temperature", "maxOutputTokens", "max_output_tokens", "topP", "top_p", "stopSequences", "stop_sequences")
+)
+_NATIVE_ONLY_REQUEST_FIELDS: Final = (
+    "cachedContent",
+    "cached_content",
+    "safetySettings",
+    "safety_settings",
+    "labels",
+    "continuationToken",
+    "continuation_token",
+)
 
 
 def _entries(value: object) -> Sequence[object] | None:
@@ -98,12 +110,14 @@ def _has_several_system_parts(system_instruction: object) -> bool:
 
 
 def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]) -> bool:
-    """thinkingConfig, allowedFunctionNames, cachedContent, safetySettings and a system instruction of several
-    parts reach the model in full only on the native call."""
+    """Whether the request sets anything the chat path would drop. The chat path keeps the contents, plain tools,
+    a tool mode, a one-part system instruction and the generation settings in ``_CHAT_PATH_GENERATION_SETTINGS``.
+    Everything else, such as thinkingConfig, seed, topK, allowedFunctionNames, cachedContent, safetySettings,
+    labels and an ``extra_body``, reaches the model only on the native call."""
     return (
-        _first_present(generation_config, ("thinkingConfig", "thinking_config")) is not None
-        or _first_present(request_kwargs, ("cachedContent", "cached_content", "safetySettings", "safety_settings"))
-        is not None
+        any(key not in _CHAT_PATH_GENERATION_SETTINGS for key, value in generation_config.items() if value is not None)
+        or _first_present(request_kwargs, _NATIVE_ONLY_REQUEST_FIELDS) is not None
+        or bool(request_kwargs.get("extra_body"))
         or _has_several_system_parts(_first_present(request_kwargs, ("systemInstruction", "system_instruction")))
         or _allows_named_functions(_first_present(request_kwargs, ("toolConfig", "tool_config")))
     )

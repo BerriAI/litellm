@@ -142,6 +142,7 @@ class GenerateContentHelper:
         config: GenerateContentConfigDict | None = None,
         custom_llm_provider: str | None = None,
         tools: ToolConfigDict | None = None,
+        extra_body: Mapping[str, object] | None = None,
         **kwargs: object,
     ) -> GenerateContentSetupResult:
         """
@@ -153,6 +154,7 @@ class GenerateContentHelper:
             config: Optional configuration
             custom_llm_provider: Optional custom LLM provider
             tools: Optional tools
+            extra_body: Optional request fields the caller adds to the upstream body
             **kwargs: Additional keyword arguments
 
         Returns:
@@ -216,7 +218,8 @@ class GenerateContentHelper:
             None
             if native_provider_config is None
             or native_provider_config.answers_through_chat_completion(
-                _STR_KEYED_MAPPING.validate_python(kwargs), _STR_KEYED_MAPPING.validate_python(request_config or {})
+                {**_STR_KEYED_MAPPING.validate_python(kwargs), "extra_body": extra_body},
+                _STR_KEYED_MAPPING.validate_python(request_config or {}),
             )
             else native_provider_config
         )
@@ -772,6 +775,7 @@ def generate_content(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 
@@ -901,6 +905,7 @@ async def agenerate_content_stream(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 
@@ -1014,6 +1019,7 @@ def generate_content_stream(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 

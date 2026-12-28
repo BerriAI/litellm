@@ -113,6 +113,12 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
         self._record_partial_usage()
         return _mapped_custom_stream_error(error, self.model, self.custom_llm_provider)
 
+    def _count_request_prompt_tokens(self) -> int:
+        """The prompt's token count from the request, for a stream that failed before upstream reported one."""
+        from litellm.litellm_core_utils.token_counter import token_counter
+
+        return token_counter(model=self.model, text=json.dumps(self.request_body or {}, default=str))
+
     def _record_partial_usage(self) -> None:
         """The failure log bills the events the caller received before the failure event, the last one collected."""
         bodies: Final = [
@@ -124,7 +130,9 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
             return
         try:
             partial_response: Final = VertexPassthroughLoggingHandler.build_gemini_stream_response(
-                bodies, self.litellm_logging_obj
+                _bodies_billing_prompt_tokens(bodies, self._count_request_prompt_tokens),
+                self.litellm_logging_obj,
+                count_prompt_tokens=self._count_request_prompt_tokens,
             )
             usage: Final[object] = getattr(partial_response, "usage", None)
             if isinstance(usage, Usage):
