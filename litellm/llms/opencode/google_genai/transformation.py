@@ -94,8 +94,7 @@ def _allows_named_functions(tool_config: object) -> bool:
 
 
 def _has_several_system_parts(system_instruction: object) -> bool:
-    parts: Final = (as_str_mapping(system_instruction) or {}).get("parts")
-    return isinstance(parts, (list, tuple)) and len(parts) > 1
+    return len(_entries((as_str_mapping(system_instruction) or {}).get("parts")) or ()) > 1
 
 
 def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]) -> bool:
@@ -122,7 +121,9 @@ def _is_async_unary_call(request_kwargs: Mapping[str, object]) -> bool:
     entrypoints: Final = as_str_mapping(
         (as_str_mapping(getattr(logging_obj, "model_call_details", None)) or {}).get("litellm_params")
     )
-    return entrypoints is not None and any(entrypoints.get(marker) is True for marker in _ASYNC_UNARY_ENTRYPOINT_MARKERS)
+    return entrypoints is not None and any(
+        entrypoints.get(marker) is True for marker in _ASYNC_UNARY_ENTRYPOINT_MARKERS
+    )
 
 
 def _response_cache_serves(request_kwargs: Mapping[str, object]) -> bool:
