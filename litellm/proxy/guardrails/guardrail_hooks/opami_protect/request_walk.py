@@ -568,7 +568,7 @@ async def _proxy_runs_a_tool(tools: object) -> bool:
     return any(await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(mcp))
 
 
-def _run_by_this_proxy(payload: Mapping[str, object], on_responses: bool) -> str | None:
+def _run_by_this_proxy(payload: Mapping[str, object]) -> str | None:
     """A tool of this request that LiteLLM itself would run, sending the model its result unchecked."""
     from litellm.integrations.code_interpreter_interception.handler import CodeInterpreterInterceptionLogger
     from litellm.integrations.websearch_interception.handler import WebSearchInterceptionLogger
@@ -582,7 +582,7 @@ def _run_by_this_proxy(payload: Mapping[str, object], on_responses: bool) -> str
     configured: Final = litellm.logging_callback_manager.callback_is_active
     tools: Final = tuple(filter(None, map(as_object, as_array(payload.get("tools")) or ())))
     types: Final = tuple(tool.get("type") for tool in tools)
-    if on_responses and "file_search" in types:
+    if "file_search" in types:
         return "the `file_search` tool"
     searches: Final = (is_web_search_tool, is_web_search_tool_chat_completion, is_web_search_tool_responses)
     if configured(WebSearchInterceptionLogger) and (
@@ -607,7 +607,7 @@ def _from_websocket(data: Mapping[str, object]) -> bool:
     return any(holder and _stamped(holder) and str(holder.get("endpoint")).startswith("ws") for holder in holders)
 
 
-async def refused_form(data: MutableRequest, call_type: str) -> str | None:
+async def refused_form(data: MutableRequest) -> str | None:
     """Why a request of a form that cannot be checked is refused, before anything reaches the API."""
     if _from_websocket(data):
         return "it does not check the WebSocket form of /v1/responses (use HTTP)"
@@ -626,7 +626,7 @@ async def refused_form(data: MutableRequest, call_type: str) -> str | None:
             return "it does not take `domain_secrets`, which are credentials"
         if _has_key(payload.get("data_sources"), _DATA_SOURCE_KEYS):
             return "it does not take `data_sources` with keys"
-        if ran := _run_by_this_proxy(payload, call_type.endswith("responses")):
+        if ran := _run_by_this_proxy(payload):
             return f"this proxy would run {ran} itself and send the model a result it cannot check"
         if await _proxy_runs_a_tool(payload.get("tools")):
             return "it cannot check the results of MCP tools this proxy runs itself"

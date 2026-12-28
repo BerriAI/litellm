@@ -294,9 +294,18 @@ def test_a_setting_it_cannot_run_with_stops_the_proxy_instead_of_being_skipped(m
     assert "PRIVATEVALUE" not in "".join(traceback.format_exception(stopped.value))
 
 
-def test_another_guardrail_with_a_bad_setting_is_still_skipped(monkeypatch):
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"guardrail": "llm_shield_proxy", "default_on": "maybe"},
+        {"guardrail": ["llm_shield_proxy"]},
+        {"guardrail": {"llm_shield_proxy": 1}},
+    ],
+    ids=["bad_setting", "name_as_list", "name_as_dict"],
+)
+def test_another_guardrail_with_a_bad_setting_is_still_skipped(monkeypatch, params):
     monkeypatch.setattr(litellm, "callbacks", [])
-    broken = {"guardrail": "llm_shield_proxy", "mode": "pre_call", "default_on": "maybe"}
+    broken = {"mode": "pre_call", **params}
 
     init_guardrails_v2(all_guardrails=[{"guardrail_name": "shield", "litellm_params": broken}], config_file_path="")
 
@@ -1849,6 +1858,8 @@ _FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["v
     [
         (None, "aresponses", _FILE_SEARCH, "file_search"),
         (None, "aresponses", {"extra_body": _FILE_SEARCH}, "file_search"),
+        (None, "acompletion", _FILE_SEARCH, "file_search"),
+        (None, "anthropic_messages", _FILE_SEARCH, "file_search"),
         (WebSearchInterceptionLogger, "aresponses", {"tools": [{"type": "web_search"}]}, "web search"),
         (WebSearchInterceptionLogger, "acompletion", {"web_search_options": {}}, "web search"),
         (
@@ -1895,12 +1906,11 @@ async def test_a_tool_this_proxy_runs_itself_is_refused(monkeypatch, runner, cal
 @pytest.mark.parametrize(
     "call_type, body",
     [
-        ("acompletion", _FILE_SEARCH),
         ("acompletion", {"web_search_options": {}}),
         ("aresponses", {"tools": [{"type": "web_search"}, {"type": "code_interpreter"}]}),
         ("anthropic_messages", {"container": {"skills": [{"type": "anthropic", "skill_id": "xlsx"}]}}),
     ],
-    ids=["vector_store_on_chat", "providers_search", "providers_tools", "providers_skill"],
+    ids=["providers_search", "providers_tools", "providers_skill"],
 )
 async def test_a_tool_the_provider_runs_passes(monkeypatch, call_type, body):
     proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")

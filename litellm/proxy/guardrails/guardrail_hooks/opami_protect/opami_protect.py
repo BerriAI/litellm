@@ -631,7 +631,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
                 raise self._refusal(
                     "it does not check this route, only chat completions, messages, responses and completions"
                 )
-            reason: Final = await refused_form(data, call_type)
+            reason: Final = await refused_form(data)
             if reason:
                 raise self._refusal(reason)
             return await self._hide_texts(data, key_hash)

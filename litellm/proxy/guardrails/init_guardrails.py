@@ -28,7 +28,7 @@ Map guardrail_name: <pre_call>, <post_call>, during_call
 
 
 # These hide private data, so a bad setting stops startup instead of starting without them.
-_NEVER_SKIPPED: Final = frozenset((SupportedGuardrailIntegrations.OPAMI_PROTECT.value,))
+_NEVER_SKIPPED: Final = (SupportedGuardrailIntegrations.OPAMI_PROTECT.value,)
 
 
 class GuardrailInitializationError(Exception):
