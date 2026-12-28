@@ -1,19 +1,22 @@
 import importlib
 import ssl
-from collections.abc import Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from threading import Event
 from types import MappingProxyType
-from typing import Final, Protocol, TypeAlias, runtime_checkable
+from typing import Final, Protocol, TypeAlias, TypeVar, runtime_checkable
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, StrictStr, TypeAdapter
 
+from litellm._logging import verbose_proxy_logger
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.proxy.ldap_sync import LDAPSyncSettings
 
 _ITEMS: Final = TypeAdapter(Iterable[object])
 _STRINGS: Final = TypeAdapter(tuple[StrictStr, ...])
+_ReadT = TypeVar("_ReadT")
 _GROUP_CLASSES: Final = frozenset({"group", "groupofnames", "groupofuniquenames", "posixgroup"})
 _PERSON_CLASSES: Final = frozenset({"person", "organizationalperson", "inetorgperson", "user", "posixaccount"})
 
@@ -29,6 +32,14 @@ class DirectoryGroup:
 class DirectoryError:
     reason: str
     group_dn: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SharedIdentities:
+    """``shared`` are also carried by an account that is not disabled. ``unanswered`` could not be looked up."""
+
+    shared: frozenset[str]
+    unanswered: frozenset[str]
 
 
 DirectoryResult: TypeAlias = tuple[DirectoryGroup | DirectoryError, ...] | DirectoryError
@@ -249,9 +260,147 @@ def _read_group(
     return DirectoryGroup(team_id, name, tuple(identity for identity in identities if isinstance(identity, str)))
 
 
-def read_directory(
-    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
-) -> DirectoryResult:
+def _read_groups(client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event) -> DirectoryResult:
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.group_search_base,
+        search_filter=settings.group_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP group search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    group_ids: Final = tuple(
+        group_id for entry in entries if (group_id := _one(entry, settings.group_id_attribute)) is not None
+    )
+    if len(group_ids) != len(frozenset(group_ids)):
+        return DirectoryError("LDAP group IDs are not unique within the selected groups")
+    members: Final = MappingProxyType(
+        {
+            value: _resolve_member(client, settings, value, cancellation)
+            for value in dict.fromkeys(_member_values(settings, entries))
+        }
+    )
+    groups: Final = tuple(_read_group(settings, entry, members) for entry in entries)
+    _check_cancelled(cancellation)
+    return groups
+
+
+def _read_disabled_identities(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event
+) -> frozenset[str] | DirectoryError:
+    if settings.disabled_user_filter is None:
+        return frozenset()
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.user_search_base,
+        search_filter=settings.disabled_user_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.user_match_attribute, "objectClass"),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP disabled user search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    people: Final = tuple(
+        entry
+        for entry in entries
+        if frozenset(value.lower() for value in _values(entry, "objectClass")) & _PERSON_CLASSES
+    )
+    identities: Final = tuple((entry, _one(entry, settings.user_match_attribute)) for entry in people)
+    for entry, identity in identities:
+        if identity is None:
+            verbose_proxy_logger.warning(
+                "LDAP sync cannot match disabled user_dn=%s: %s is missing or multivalued",
+                entry.dn,
+                settings.user_match_attribute,
+            )
+    return frozenset(identity for _, identity in identities if identity is not None)
+
+
+def normalized_identity(identity: str, settings: LDAPSyncSettings) -> str:
+    """Emails match LiteLLM users without regard to case. ``user_id`` and ``sso_user_id`` match exactly."""
+    return identity.casefold() if settings.litellm_match_field == "user_email" else identity
+
+
+def _is_user_carrying(entry: _Entry, identity: str, settings: LDAPSyncSettings) -> bool:
+    """The directory already matched ``identity`` its own way, which is how emails match. Other fields match exactly."""
+    if not frozenset(value.lower() for value in _values(entry, "objectClass")) & _PERSON_CLASSES:
+        return False
+    return settings.litellm_match_field == "user_email" or identity in _values(entry, settings.user_match_attribute)
+
+
+def _user_dns(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, search_filter: str, identity: str
+) -> frozenset[str] | DirectoryError:
+    raw: Final = client.extend.standard.paged_search(
+        search_base=settings.user_search_base,
+        search_filter=search_filter,
+        search_scope="SUBTREE",
+        attributes=(settings.user_match_attribute, "objectClass"),
+        paged_size=500,
+        time_limit=settings.timeout_seconds,
+        generator=True,
+    )
+    items: Final = tuple(_checked_items(raw, cancellation))
+    _check_cancelled(cancellation)
+    if client.result.get("result") != 0:
+        return DirectoryError("LDAP shared identity search did not complete successfully")
+    entries: Final = _entries(items)
+    if isinstance(entries, DirectoryError):
+        return entries
+    return frozenset(entry.dn for entry in entries if _is_user_carrying(entry, identity, settings))
+
+
+def _is_shared(
+    client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event, identity: str
+) -> bool | DirectoryError:
+    """Whether a user entry ``disabled_user_filter`` does not select carries ``identity``.
+
+    Both searches select entries, so an account the filter cannot be evaluated on still counts as not disabled."""
+    carried: Final = f"({settings.user_match_attribute}={_escape_filter(identity)})"
+    everyone: Final = _user_dns(client, settings, cancellation, carried, identity)
+    if isinstance(everyone, DirectoryError):
+        return everyone
+    disabled: Final = _user_dns(
+        client, settings, cancellation, f"(&{carried}{settings.disabled_user_filter})", identity
+    )
+    if isinstance(disabled, DirectoryError):
+        return disabled
+    return bool(everyone - disabled)
+
+
+def _read_shared_identities(
+    identities: Sequence[str], client: LDAPConnection, settings: LDAPSyncSettings, cancellation: Event
+) -> SharedIdentities:
+    if settings.disabled_user_filter is None:
+        return SharedIdentities(shared=frozenset(), unanswered=frozenset())
+    outcomes: Final = tuple((identity, _is_shared(client, settings, cancellation, identity)) for identity in identities)
+    # One identity the directory cannot answer for must not keep the others from being deactivated.
+    return SharedIdentities(
+        shared=frozenset(identity for identity, outcome in outcomes if outcome is True),
+        unanswered=frozenset(identity for identity, outcome in outcomes if isinstance(outcome, DirectoryError)),
+    )
+
+
+def _read(
+    reader: Callable[[LDAPConnection, LDAPSyncSettings, Event], _ReadT | DirectoryError],
+    settings: LDAPSyncSettings,
+    connection: LDAPConnection | None,
+    stop: Event | None,
+) -> _ReadT | DirectoryError:
     cancellation: Final = stop if stop is not None else Event()
     try:
         _check_cancelled(cancellation)
@@ -265,37 +414,34 @@ def read_directory(
             if not client.bind():
                 return DirectoryError("LDAP bind failed")
             _check_cancelled(cancellation)
-            raw: Final = client.extend.standard.paged_search(
-                search_base=settings.group_search_base,
-                search_filter=settings.group_filter,
-                search_scope="SUBTREE",
-                attributes=(settings.group_id_attribute, settings.group_name_attribute, settings.member_attribute),
-                paged_size=500,
-                time_limit=settings.timeout_seconds,
-                generator=True,
-            )
-            items: Final = tuple(_checked_items(raw, cancellation))
-            _check_cancelled(cancellation)
-            if client.result.get("result") != 0:
-                return DirectoryError("LDAP group search did not complete successfully")
-            entries: Final = _entries(items)
-            if isinstance(entries, DirectoryError):
-                return entries
-            group_ids: Final = tuple(
-                group_id for entry in entries if (group_id := _one(entry, settings.group_id_attribute)) is not None
-            )
-            if len(group_ids) != len(frozenset(group_ids)):
-                return DirectoryError("LDAP group IDs are not unique within the selected groups")
-            members: Final = MappingProxyType(
-                {
-                    value: _resolve_member(client, settings, value, cancellation)
-                    for value in dict.fromkeys(_member_values(settings, entries))
-                }
-            )
-            groups: Final = tuple(_read_group(settings, entry, members) for entry in entries)
-            _check_cancelled(cancellation)
-            return groups
+            return reader(client, settings, cancellation)
         finally:
             _ = client.unbind()
     except Exception as exc:  # noqa: BLE001  # SDK errors must abort safely without exposing bind credentials
         return DirectoryError(f"LDAP read failed ({type(exc).__name__})")
+
+
+def read_directory(
+    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
+) -> DirectoryResult:
+    return _read(_read_groups, settings, connection, stop)
+
+
+def read_disabled_identities(
+    settings: LDAPSyncSettings, connection: LDAPConnection | None = None, stop: Event | None = None
+) -> frozenset[str] | DirectoryError:
+    """The ``user_match_attribute`` of every user entry ``disabled_user_filter`` selects under ``user_search_base``."""
+    return _read(_read_disabled_identities, settings, connection, stop)
+
+
+def read_shared_identities(
+    settings: LDAPSyncSettings,
+    connection: LDAPConnection | None = None,
+    stop: Event | None = None,
+    *,
+    identities: Sequence[str],
+) -> SharedIdentities | DirectoryError:
+    """Which of ``identities`` a user entry ``disabled_user_filter`` does not select also carries.
+
+    A rehired person's old disabled entry can keep the email of their new account, which must stay active."""
+    return _read(partial(_read_shared_identities, identities), settings, connection, stop)

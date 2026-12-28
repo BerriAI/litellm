@@ -18,7 +18,10 @@ from litellm.proxy._types import (
 from litellm.proxy.auth.auth_checks import get_key_object
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_lookup_gate import db_lookup_stall_tracker
-from litellm.proxy.mcp_server.auth.auth_profile_grants import caller_auth_profile_grants
+from litellm.proxy.mcp_server.auth.auth_profile_grants import (
+    OmittedCustomAuthGrants,
+    caller_auth_profile_grants,
+)
 from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import MCPRequestHandler
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
@@ -31,6 +34,7 @@ from tests.unit.proxy.rust_auth_stores import (
     RustStoreRows,
     install_rust_auth_stores,
 )
+from tests.unit.redis.stores.auth_cache_double import FakeAuthCache
 
 
 def _permission(permission_id: str, grants: Mapping[str, str] | None = None) -> LiteLLM_ObjectPermissionTable:
@@ -203,6 +207,37 @@ async def test_a_key_cached_without_its_permission_row_is_hydrated_by_id(
 async def test_a_key_naming_a_permission_row_that_cannot_be_found_has_unreadable_grants() -> None:
     caller: Final = UserAPIKeyAuth(api_key="hashed-key", object_permission_id="perm-missing")
     assert await caller_auth_profile_grants(caller) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "permission_id, custom, virtual, configured",
+    [
+        (None, True, False, True),
+        ("other", True, False, True),
+        ("link", False, False, False),
+        ("link", True, True, False),
+        ("link", True, False, True),
+    ],
+)
+async def test_incomplete_key_permissions_stay_unreadable_without_a_database_client(
+    monkeypatch: pytest.MonkeyPatch, permission_id: str | None, custom: bool, virtual: bool, configured: bool
+) -> None:
+    monkeypatch.setattr(proxy_server, "prisma_client", None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", configured)
+    permission: Final = LiteLLM_ObjectPermissionTable(object_permission_id=permission_id) if permission_id else None
+    caller: Final = UserAPIKeyAuth(object_permission_id="link", object_permission=permission)
+    caller.authenticated_by_custom_auth = custom
+    caller.via_virtual_key = virtual
+    assert await caller_auth_profile_grants(caller) == UnreadableGrants()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("rust_permission_rows")
+async def test_custom_auth_with_database_reads_omitted_assignments_from_storage() -> None:
+    caller: Final = _caller(key=LiteLLM_ObjectPermissionTable(object_permission_id="perm-key"), team_id=None)
+    caller.authenticated_by_custom_auth = True
+    assert await caller_auth_profile_grants(caller) == ({"tickets": "bots"},)
 
 
 @pytest.mark.asyncio
@@ -612,3 +647,114 @@ async def test_a_key_served_from_the_cache_needs_no_grant_query(
     cached: Final = await get_key_object("hashed-key", proxy_server.prisma_client, proxy_server.user_api_key_cache)
     assert await caller_auth_profile_grants(cached.model_copy(update={"team_id": None})) == (grants or {},)
     assert rows.lookups == [("perm-key", False)]
+
+
+def _custom_auth_caller(permission: LiteLLM_ObjectPermissionTable | None, *, fresh: bool = False) -> UserAPIKeyAuth:
+    caller: Final = UserAPIKeyAuth(object_permission=permission, requires_fresh_policy=fresh)
+    caller.authenticated_by_custom_auth = True
+    return caller
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fresh", [False, True])
+@pytest.mark.parametrize(("connected", "configured"), [(False, False), (False, True), (True, True)])
+@pytest.mark.parametrize(
+    ("permission", "expected"),
+    [
+        pytest.param(_permission("inline", {"tickets": "bots"}), ({"tickets": "bots"},), id="stated"),
+        pytest.param(
+            LiteLLM_ObjectPermissionTable.model_validate(
+                {"object_permission_id": "inline", "mcp_auth_profiles": ["Build"]}
+            ),
+            UnreadableGrants(),
+            id="malformed",
+        ),
+        pytest.param(LiteLLM_ObjectPermissionTable(object_permission_id="inline"), (), id="unstated"),
+        pytest.param(None, (), id="no-permission"),
+    ],
+)
+async def test_custom_auth_without_a_permission_id_grants_only_what_it_states(
+    monkeypatch: pytest.MonkeyPatch,
+    permission: LiteLLM_ObjectPermissionTable | None,
+    expected: tuple[Mapping[str, str], ...] | UnreadableGrants,
+    connected: bool,
+    configured: bool,
+    fresh: bool,
+) -> None:
+    rows: Final = RustStoreRows()
+    install_rust_auth_stores(monkeypatch, RustAuthStores(object_permission=rows))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock() if connected else None)
+    monkeypatch.setattr(proxy_server, "database_url_configured", configured)
+    assert await caller_auth_profile_grants(_custom_auth_caller(permission, fresh=fresh)) == expected
+    assert rows.lookups == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("marker", ["via_virtual_key", "is_session_token", "mcp_admitted_user_subject"])
+async def test_an_inline_grant_without_a_permission_id_is_only_honored_for_custom_auth_keys(marker: str) -> None:
+    caller: Final = _custom_auth_caller(_permission("inline", {"tickets": "bots"})).model_copy(update={marker: True})
+    assert await caller_auth_profile_grants(caller) == ()
+
+
+def _linked_custom_auth_caller(*, fresh: bool = False) -> UserAPIKeyAuth:
+    caller: Final = UserAPIKeyAuth(object_permission_id="linked").model_copy(update={"requires_fresh_policy": fresh})
+    caller.authenticated_by_custom_auth = True
+    return caller
+
+
+def _linked_rows(monkeypatch: pytest.MonkeyPatch, rows: RustStoreRows) -> RustStoreRows:
+    install_rust_auth_stores(monkeypatch, RustAuthStores(object_permission=rows))
+    monkeypatch.setattr(proxy_server, "prisma_client", MagicMock())
+    monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
+    return rows
+
+
+@pytest.mark.asyncio
+async def test_custom_auth_reads_a_permission_without_a_saved_row_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: Final = _linked_rows(monkeypatch, RustStoreRows())
+    found: Final = [await caller_auth_profile_grants(_linked_custom_auth_caller()) for _ in range(3)]
+    assert found == [OmittedCustomAuthGrants(other_carriers=())] * 3
+    assert rows.lookups == [("linked", True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [TimeoutError(), RuntimeError("database disconnected")])
+async def test_a_failed_permission_read_is_not_remembered_as_no_saved_row(
+    monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    rows: Final = _linked_rows(monkeypatch, RustStoreRows(writer={"linked": failure}))
+    db_lookup_stall_tracker.clear()
+    try:
+        assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == UnreadableGrants()
+    finally:
+        db_lookup_stall_tracker.clear()
+    rows.writer["linked"] = _permission("linked", TEAM)
+    assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == (TEAM,)
+
+
+@pytest.mark.asyncio
+async def test_a_permission_row_added_later_is_used_once_the_remembered_absence_expires(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows: Final = _linked_rows(monkeypatch, RustStoreRows())
+    now: Final = [0.0]
+    store: Final = FakeAuthCache(attached=False, clock=lambda: now[0])
+    monkeypatch.setattr(
+        proxy_server, "user_api_key_cache", UserApiKeyCache(default_in_memory_ttl=30, auth_cache=store.store)
+    )
+    absent: Final = OmittedCustomAuthGrants(other_carriers=())
+    assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == absent
+    rows.writer["linked"] = _permission("linked", TEAM)
+    now[0] = 29.0
+    assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == absent
+    now[0] = 30.0
+    assert await caller_auth_profile_grants(_linked_custom_auth_caller()) == (TEAM,)
+
+
+@pytest.mark.asyncio
+async def test_a_fresh_policy_caller_reads_past_a_remembered_missing_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    rows: Final = _linked_rows(monkeypatch, RustStoreRows())
+    _ = await caller_auth_profile_grants(_linked_custom_auth_caller())
+    rows.writer["linked"] = _permission("linked", TEAM)
+    assert await caller_auth_profile_grants(_linked_custom_auth_caller(fresh=True)) == (TEAM,)
+    assert rows.lookups == [("linked", True), ("linked", True)]

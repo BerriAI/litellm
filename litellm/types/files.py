@@ -172,10 +172,6 @@ def get_file_type_from_extension(extension: str) -> FileType:
     raise ValueError(f"Unknown file type for extension: {extension}")
 
 
-def get_file_extension_for_file_type(file_type: FileType) -> str:
-    return FILE_EXTENSIONS[file_type][0]
-
-
 def get_file_mime_type_for_file_type(file_type: FileType) -> str:
     return FILE_MIME_TYPES[file_type]
 

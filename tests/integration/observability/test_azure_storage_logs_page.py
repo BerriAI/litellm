@@ -1,5 +1,6 @@
 import hashlib
 import json
+import threading
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from integration._support.client import (
 from integration._support.process import owned_proxy
 from integration._support.tls import server_context, write_self_signed_cert
 from integration._support.wire import Reply, Request, wire_server
+from litellm.constants import _DEFAULT_TTL_FOR_HTTPX_CLIENTS
 
 WORKERS: Final = 2
 SURFACES: Final = ("chat", "chat_stream", "messages", "messages_stream", "responses", "responses_stream")
@@ -57,6 +59,9 @@ def _rig(
     root: Path,
     general_settings: dict[str, JsonValue] | None = None,
     litellm_settings: dict[str, JsonValue] | None = COLD_STORAGE,
+    *,
+    workers: int = WORKERS,
+    extra_environment: dict[str, str] | None = None,
 ) -> Iterator[Rig]:
     sink: Final = RecordingDataLakeSink()
     cert, cert_key = write_self_signed_cert(root, SINK_HOSTS)
@@ -65,10 +70,14 @@ def _rig(
         wire_server(surface_reply) as provider,
         wire_server(sink.respond, tls=server_context(cert, cert_key), keep_alive=True) as store,
     ):
-        environment: Final = {**azure_storage_environment(store.url, cert), "DEFAULT_FLUSH_INTERVAL_SECONDS": "1"}
+        environment: Final = {
+            **azure_storage_environment(store.url, cert),
+            "DEFAULT_FLUSH_INTERVAL_SECONDS": "1",
+            **(extra_environment or {}),
+        }
         config: Final = azure_storage_config(root, litellm_settings, general_settings=general_settings)
         with (
-            owned_proxy(gateway, root, environment, config=config, workers=WORKERS) as candidate,
+            owned_proxy(gateway, root, environment, config=config, workers=workers) as candidate,
             candidate.scenario() as scenario,
         ):
             yield Rig(
@@ -231,3 +240,52 @@ def test_logs_drawer_stays_empty_and_reads_nothing_without_the_cold_storage_sett
     assert _open_drawer(callback_only_rig, logged.request_id) == (200, NO_BODIES)
     assert callback_only_rig.sink.downloaded() == ()
     assert [path.rpartition("/")[2] for path in callback_only_rig.sink.stored()] == [f"{logged.request_id}.json"]
+
+
+@dataclass(frozen=True, slots=True)
+class ClockRig:
+    rig: Rig
+    clock_offset_file: Path
+
+
+@pytest.fixture(scope="module")
+def clock_rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[ClockRig]:
+    """One worker, so the row open and the upload go through that worker's one logger, with a clock the test can
+    move past the hour the logger keeps its upload client."""
+    directory: Final = tmp_path_factory.mktemp("azure-storage-clock")
+    clock_offset_file: Final = directory / "clock-offset-seconds"
+    for rig in _rig(
+        directory,
+        litellm_settings={**COLD_STORAGE, "callbacks": ["integration._support.azure_storage_clock.logger"]},
+        workers=1,
+        extra_environment={"AZURE_STORAGE_CLOCK_OFFSET_FILE": str(clock_offset_file)},
+    ):
+        yield ClockRig(rig=rig, clock_offset_file=clock_offset_file)
+
+
+def test_opening_a_row_once_the_storage_client_is_an_hour_old_keeps_the_upload_in_flight(clock_rig: ClockRig) -> None:
+    """A worker replaces its Data Lake client once the client is an hour old. A row opened on the Logs page at that
+    moment, while the callback is still uploading another request's log, shows its bodies and the other log still
+    lands."""
+    rig: Final = clock_rig.rig
+    opened: Final = _send(rig, "chat")
+    in_flight_marker: Final = f"logs-page-{uuid.uuid4().hex[:10]}"
+    in_flight_key: Final = rig.scenario.key(models=[rig.openai_model, rig.anthropic_model])
+    released: Final = threading.Event()
+    rig.sink.appends_released = released
+    try:
+        call_surface(rig.gateway, "chat", rig.openai_model, rig.anthropic_model, in_flight_key, in_flight_marker)
+        held: Final = eventually(rig.sink.held_appends, lambda paths: len(paths) == 1, seconds=60)
+        clock_rig.clock_offset_file.write_text(str(_DEFAULT_TTL_FOR_HTTPX_CLIENTS + 60))
+
+        status, detail = _open_drawer(rig, opened.request_id)
+
+        assert status == 200 and opened.marker in _bodies(detail), detail
+        assert rig.sink.held_appends() == held and held[0] not in rig.sink.stored(), "the upload was not in flight"
+    finally:
+        released.set()
+    eventually(
+        lambda: tuple(rig.sink.stored().values()),
+        lambda stored: any(in_flight_marker.encode() in body for body in stored),
+        seconds=60,
+    )

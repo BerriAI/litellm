@@ -13,6 +13,7 @@ import pytest
 import respx
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from starlette.requests import Request
 from starlette.responses import Response
 
@@ -22,10 +23,12 @@ from litellm.caching.caching import DualCache
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
+from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.models.team import LiteLLM_TeamTableCachedObj
 from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.guardrails.guardrail_hooks.bedrock_guardrails import BedrockGuardrail
 from litellm.proxy.image_endpoints import endpoints
 from litellm.proxy.proxy_server import PrismaClient, ProxyConfig
 from litellm.proxy.utils import ProxyLogging
@@ -1648,3 +1651,111 @@ def test_content_policy_violation_relays_provider_specific_fields_on_image_endpo
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["provider_specific_fields"] == details
+
+
+_MIRRORED_PROMPT: Final = TypeAdapter(list[dict[str, str]])
+
+
+class _EmailMaskingGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-email", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def apply_guardrail(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, inputs: Mapping[str, list[str]], **_: object
+    ) -> dict[str, list[str]]:
+        return {"texts": [text.replace("jane@example.com", "<EMAIL_ADDRESS>") for text in inputs["texts"]]}
+
+
+class _SsnMaskingMessagesGuardrail(CustomGuardrail):
+    def __init__(self) -> None:
+        super().__init__(guardrail_name="mask-ssn", default_on=True, event_hook=GuardrailEventHooks.pre_call)
+
+    async def async_pre_call_hook(  # pyright: ignore[reportIncompatibleMethodOverride]  # test double takes only what it reads
+        self, data: Mapping[str, object], **_: object
+    ) -> dict[str, object]:
+        masked: Final = [
+            {**message, "content": message["content"].replace("536-90-4399", "<US_SSN>")}
+            for message in _MIRRORED_PROMPT.validate_python(data["messages"])
+        ]
+        return {**data, "messages": masked}
+
+
+@pytest.mark.parametrize(
+    ("guardrails", "expected_prompt"),
+    [
+        pytest.param(
+            (_EmailMaskingGuardrail,),
+            "card for <EMAIL_ADDRESS> with SSN 536-90-4399",
+            id="prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_SsnMaskingMessagesGuardrail, _EmailMaskingGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="messages_masking_guardrail_then_prompt_masking_guardrail",
+        ),
+        pytest.param(
+            (_EmailMaskingGuardrail, _SsnMaskingMessagesGuardrail),
+            "card for <EMAIL_ADDRESS> with SSN <US_SSN>",
+            id="prompt_masking_guardrail_then_messages_masking_guardrail",
+        ),
+    ],
+)
+def test_image_prompt_masked_by_pre_call_guardrails_reaches_the_provider_masked(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    guardrails: tuple[type[CustomGuardrail], ...],
+    expected_prompt: str,
+) -> None:
+    monkeypatch.setattr(litellm, "callbacks", [guardrail() for guardrail in guardrails])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post(
+            "/v1/images/generations",
+            json={"model": "image-model", "prompt": "card for jane@example.com with SSN 536-90-4399"},
+        )
+
+    assert response.status_code == 200, response.text
+    sent_to_provider: Final = meteorjson.loads(upstream.calls.last.request.content)
+    assert (sent_to_provider["prompt"], "messages" in sent_to_provider) == (expected_prompt, False), sent_to_provider
+
+
+class _TextPartsPromptHook(CustomLogger):
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object]:
+        parts: Final = [{"type": "input_text", "text": "card for "}, {"text": "jane@example.com"}]
+        return {**data, "messages": [{"role": "user", "content": parts}]}
+
+
+def _bedrock_masking_emails(request: httpx.Request) -> httpx.Response:
+    texts: Final = [block["text"]["text"] for block in meteorjson.loads(request.content)["content"]]
+    outputs: Final = [{"text": text.replace("jane@example.com", "{EMAIL}")} for text in texts]
+    return httpx.Response(200, json={"action": "GUARDRAIL_INTERVENED", "outputs": outputs})
+
+
+def test_image_prompt_a_hook_splits_into_parts_reaches_the_provider_masked_by_a_latest_user_message_guardrail(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    bedrock: Final = BedrockGuardrail(
+        guardrail_name="bedrock-pre",
+        guardrailIdentifier="test-guardrail",
+        guardrailVersion="DRAFT",
+        aws_access_key_id="test-access-key",
+        aws_secret_access_key="test-secret-key",
+        aws_region_name="us-east-1",
+        async_handler=AsyncHTTPHandler(transport=httpx.MockTransport(_bedrock_masking_emails)),
+        experimental_use_latest_role_message_only=True,
+        default_on=True,
+        event_hook=GuardrailEventHooks.pre_call,
+    )
+    monkeypatch.setattr(litellm, "callbacks", [_TextPartsPromptHook(), bedrock])
+    with _streaming_image_client(monkeypatch, respx_mock, "generation") as client:
+        upstream: Final = respx_mock.post("https://openai.test/v1/images/generations").mock(
+            return_value=httpx.Response(200, json={"created": 1, "data": [{"url": "https://images.example/card.png"}]})
+        )
+        response: Final = client.post("/v1/images/generations", json={"model": "image-model", "prompt": "card"})
+
+    assert response.status_code == 200, response.text
+    assert meteorjson.loads(upstream.calls.last.request.content)["prompt"] == "card for {EMAIL}"
