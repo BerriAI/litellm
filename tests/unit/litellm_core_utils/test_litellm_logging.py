@@ -11613,12 +11613,24 @@ async def test_a_native_messages_reply_that_rescues_a_blocked_bridged_one_logs_i
     assert [usage.prompt_tokens for usage, _ in logging_obj.failed_attempts_owed_on_success] == [9]
 
 
-def test_a_cost_the_route_already_set_is_billed_once_with_the_failed_attempt_it_rescued() -> None:
+def _messages_call_after_a_discarded_reply(discarded_cost: float) -> LitellmLogging:
+    from litellm.utils import _schedule_async_success_logging
+
+    now: Final = datetime.datetime.now()
     logging_obj: Final = _anthropic_messages_logging_obj()
     logging_obj.stream = False
     logging_obj.optional_params = {}
-    logging_obj.record_served_rounds_for_failure(((Usage(prompt_tokens=9, total_tokens=9), 0.5),))
+    logging_obj.defer_async_logging = True
+    logging_obj.record_route_cost(discarded_cost)
+    refused: Final = ModelResponse(model="claude-haiku-5-5", usage=Usage(prompt_tokens=9, total_tokens=9))
+    _schedule_async_success_logging(logging_obj, refused, now, now, False)
     logging_obj.carry_failed_attempt_usage()
+    logging_obj.model_call_details.pop("response_cost", None)
+    return logging_obj
+
+
+def test_a_cost_the_route_already_set_is_billed_once_with_the_discarded_reply_it_rescued() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(0.5)
     logging_obj.model_call_details["response_cost"] = 0.25
     reply: Final = _upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}, "msg_rescued")
 
@@ -11627,6 +11639,29 @@ def test_a_cost_the_route_already_set_is_billed_once_with_the_failed_attempt_it_
         payload = logging_obj.model_call_details["standard_logging_object"]
         assert (payload["prompt_tokens"], payload["completion_tokens"]) == (21, 7)
         assert payload["response_cost"] == pytest.approx(0.75)
+
+
+def test_a_cost_the_route_already_set_stays_as_is_after_an_ordinary_error_fallback() -> None:
+    logging_obj: Final = _anthropic_messages_logging_obj()
+    logging_obj.stream = False
+    logging_obj.optional_params = {}
+    logging_obj.record_served_rounds_for_failure(((Usage(prompt_tokens=9, total_tokens=9), 0.5),))
+    logging_obj.carry_failed_attempt_usage()
+    logging_obj.model_call_details["response_cost"] = 0.25
+
+    logging_obj._success_handler_helper_fn(result=_upstream_messages_reply({"input_tokens": 12, "output_tokens": 7}))
+
+    payload: Final = logging_obj.model_call_details["standard_logging_object"]
+    assert (payload["prompt_tokens"], payload["completion_tokens"], payload["response_cost"]) == (12, 7, 0.25)
+
+
+def test_the_route_price_of_a_discarded_reply_does_not_price_the_answer_that_replaces_it() -> None:
+    logging_obj: Final = _messages_call_after_a_discarded_reply(0.5)
+    answer: Final = ModelResponse(model="gemini-2.5-flash", usage=Usage(prompt_tokens=9, total_tokens=9))
+    answer._hidden_params = {"custom_llm_provider": "gemini"}
+
+    assert [cost for _, cost in logging_obj.failed_attempts_owed_on_success] == [0.5]
+    assert logging_obj.response_cost_calculator(result=answer) != 0.5
 
 
 def _upstream_messages_reply(usage: Mapping[str, object], message_id: str | None = None) -> dict[str, object]:

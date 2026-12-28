@@ -1804,6 +1804,7 @@ class Logging(LiteLLMLoggingBaseClass):
         self._stash_failure_logged: bool = False
         self._stash_billed_by_continuation: bool = False
         self._failed_attempts_owed_on_success: tuple[ServedRound, ...] = ()
+        self._owes_discarded_success: bool = False
         self._failure_logged_cost_owed_on_success: float = 0.0
         self.failed_attempts_billed_on_success: tuple[ServedRound, ...] = ()
         self.shadow_eval_request_snapshot: GuardrailRequestSnapshot | None = None
@@ -4394,8 +4395,10 @@ class Logging(LiteLLMLoggingBaseClass):
             return False
         served: Final = self.served_round(parked[0])
         self.bridged_model_response = None
+        self._route_priced_cost = None
         if served is None:
             return True
+        self._owes_discarded_success = True
         self.model_call_details["failed_attempts_usage"] = (
             *self.model_call_details.get("failed_attempts_usage", ()),
             served,
@@ -4919,7 +4922,7 @@ class Logging(LiteLLMLoggingBaseClass):
             # Preserve response_cost if already calculated (e.g., by pass-through
             # handlers like Gemini/Vertex which call completion_cost directly).
             # Do not preserve 0 from failure_handler on intermediate router retries.
-            if not self.failed_attempts_billed_on_success:
+            if self._owes_discarded_success and not self.failed_attempts_billed_on_success:
                 self._add_failed_attempts_spend(_billed_usage(logging_result))
         else:
             self.model_call_details["response_cost"] = self.response_cost_calculator(result=logging_result)
