@@ -1127,12 +1127,51 @@ def _merge_parent(union: Mapping[str, JsonValue]) -> Mapping[str, object]:
     return {**_without_enum(_fields_for_anyof_branches(union)), **_type_branch(union, str(union.get("type")))}
 
 
-def _branch_bytes_cancel(definition: Mapping[str, JsonValue], union: Mapping[str, JsonValue]) -> bool:
+def _enum_value_types(definition: Mapping[str, JsonValue]) -> frozenset[str]:
+    match definition.get("enum"):
+        case list() as values:
+            return frozenset(chain.from_iterable(map(_types_holding, values)))
+        case _:
+            return frozenset()
+
+
+def _merge_keeps_branch(
+    definition: Mapping[str, JsonValue], union: Mapping[str, JsonValue], enum_types: AbstractSet[str]
+) -> bool:
+    parent: Final = _merge_parent(union)
+    json_type: Final = _merged_type(_branch_types(definition), str(parent.get("type")))
+    if json_type is None:
+        return False
+    const: Final = definition.get("const", parent.get("const"))
+    if isinstance(const, (bool, int, float, str)) and not _json_type_holds(json_type, const):
+        return False
+    if json_type not in _ENUM_VALUE_TYPES:
+        return True
+    if "enum" in definition:
+        return not isinstance(definition["enum"], list) or json_type in enum_types
+    if not isinstance(parent.get("enum"), list):
+        return True
+    return any(_json_type_holds(json_type, value) for value in _list_field(parent, "enum"))
+
+
+def _branch_bytes_cancel(
+    definition: Mapping[str, JsonValue], union: Mapping[str, JsonValue], enum_types: AbstractSet[str]
+) -> bool:
     return (
         not _is_vacuous(definition)
         and "anyOf" not in definition
         and "$ref" not in definition
-        and bool(_branches_for_types(definition, (_merge_parent(union),)))
+        and _merge_keeps_branch(definition, union, enum_types)
+    )
+
+
+def _keys_kept_whole(
+    definition: Mapping[str, JsonValue], unions: Sequence[Mapping[str, JsonValue]], enum_types: AbstractSet[str]
+) -> frozenset[str] | None:
+    if not all(_branch_bytes_cancel(definition, union, enum_types) for union in unions):
+        return None
+    return frozenset(definition).intersection(
+        {"enum", *_OBJECT_AND_ARRAY_FIELDS, *chain.from_iterable(map(_fields_for_anyof_branches, unions))}
     )
 
 
@@ -1140,12 +1179,34 @@ def _keys_a_merge_reads_whole(
     definition: JsonValue, unions: Sequence[Mapping[str, JsonValue]]
 ) -> frozenset[str] | None:
     match definition:
-        case dict() if all(_branch_bytes_cancel(definition, union) for union in unions):
-            return frozenset(definition).intersection(
-                {"enum", *_OBJECT_AND_ARRAY_FIELDS, *chain.from_iterable(map(_fields_for_anyof_branches, unions))}
-            )
+        case dict():
+            return _keys_kept_whole(definition, unions, _enum_value_types(definition))
         case _:
             return None
+
+
+def _resolved_branch(branch: JsonValue, defs: Mapping[str, JsonValue]) -> JsonValue:
+    match branch:
+        case {"$ref": str() as ref}:
+            return defs.get(ref.split("/")[-1])
+        case _:
+            return branch
+
+
+def _is_a_whole_branch(branch: JsonValue) -> bool:
+    match branch:
+        case dict():
+            return not _is_vacuous(branch) and "$ref" not in branch
+        case _:
+            return False
+
+
+def _merges_whole_branches(union: JsonValue, defs: Mapping[str, JsonValue]) -> bool:
+    return all(_is_a_whole_branch(_resolved_branch(branch, defs)) for branch in _union_branches(union))
+
+
+def _holds_local_defs(node: JsonValue) -> bool:
+    return isinstance(node, dict) and ("$defs" in node or "definitions" in node)
 
 
 def _pure_ref_branches(union: JsonValue) -> Iterator[tuple[str, Mapping[str, JsonValue]]]:
@@ -1154,6 +1215,14 @@ def _pure_ref_branches(union: JsonValue) -> Iterator[tuple[str, Mapping[str, Jso
             return ((name, union) for branch in branches if _is_pure_ref(branch) and (name := _ref_name(branch)))
         case _:
             return iter(())
+
+
+def _union_branches(union: JsonValue) -> Sequence[JsonValue]:
+    match union:
+        case {"anyOf": list() as branches}:
+            return branches
+        case _:
+            return ()
 
 
 def _use_name(use: tuple[str, Mapping[str, JsonValue]]) -> str:
@@ -1187,8 +1256,15 @@ class _DefsKeptAsWritten:
 def _defs_kept_as_written(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> _DefsKeptAsWritten:
     parts: Final = cast(JsonValue, [body, *defs.values()])  # cast-ok: the tool's schema parts are JSON
     marked: Final = tuple(_json_nodes_kept_as_written(parts))
+    splits: Final = not any(_holds_local_defs(node) for node, _, _ in marked)
+    unions: Final = tuple(
+        (node, splits and _merges_whole_branches(node, defs)) for node, _, own_union in marked if own_union
+    )
     uses: Final = sorted(
-        chain.from_iterable(_pure_ref_branches(node) for node, _, own_union in marked if own_union), key=_use_name
+        chain.from_iterable(_pure_ref_branches(union) for union, whole in unions if whole), key=_use_name
+    )
+    unsplit_refs: Final = _ref_names(
+        chain.from_iterable(_union_branches(union) for union, whole in unions if not whole)
     )
     unions_by_def: Final = {name: tuple(union for _, union in group) for name, group in groupby(uses, key=_use_name)}
     keys_by_def: Final = {
@@ -1196,7 +1272,9 @@ def _defs_kept_as_written(body: Mapping[str, JsonValue], defs: Mapping[str, Json
     }
     split: Final = {name: keys for name, keys in keys_by_def.items() if keys is not None}
     roots: Final = _ref_names(node for node, kept, _ in marked if kept).union(
-        frozenset(keys_by_def) - frozenset(split), *(_refs_under(defs.get(name), keys) for name, keys in split.items())
+        unsplit_refs,
+        frozenset(keys_by_def) - frozenset(split),
+        *(_refs_under(defs.get(name), keys) for name, keys in split.items()),
     )
     whole: Final = _defs_reached_from(roots, defs)
     return _DefsKeptAsWritten(

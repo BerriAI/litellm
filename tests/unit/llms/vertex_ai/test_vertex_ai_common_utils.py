@@ -20,7 +20,7 @@ from pydantic import JsonValue, TypeAdapter
 import litellm
 from litellm import anthropic_beta_headers_manager
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
-from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES
+from litellm.litellm_core_utils.prompt_templates.common_utils import DEFS_MAX_INLINED_BYTES, DefsInliningBudgetExceededError
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.llms.gemini.count_tokens import handler as gemini_count_tokens_handler
 from litellm.llms.vertex_ai.common_utils import (
@@ -2283,6 +2283,42 @@ def test_the_tools_limit_check_stays_linear_on_a_typed_union_over_a_long_chain_o
     growth: Final = _tools_limit_check_cost(
         _tool_with_a_typed_union_over_a_chain_of_one_branch_unions(16_000)
     ) / _tools_limit_check_cost(_tool_with_a_typed_union_over_a_chain_of_one_branch_unions(4_000))
+
+    assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
+
+
+def _tool_with_many_unions_over_one_long_enum(size: int) -> JsonValue:
+    return {
+        "type": "function",
+        "function": {
+            "name": "codes",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    f"code{index}": {"type": "string", "description": f"Code {index}.", "anyOf": [{"$ref": "#/$defs/Code"}]}
+                    for index in range(size)
+                },
+                "$defs": {"Code": {"enum": [*range(10 * size), "red"]}},
+            },
+        },
+    }
+
+
+def _tools_limit_refusal_cost(tool: JsonValue) -> float:
+    def once() -> float:
+        started: Final = time.perf_counter()
+        with pytest.raises(DefsInliningBudgetExceededError):
+            raise_if_tools_inline_defs_past_the_limit([tool])
+        return time.perf_counter() - started
+
+    return min(once() for _ in range(3))
+
+
+def test_the_tools_limit_refusal_stays_linear_on_many_unions_over_one_long_enum() -> None:
+    """4x the unions over a 4x longer enum must not cost 16x. The per-union enum scan this replaced grew 16x."""
+    growth: Final = _tools_limit_refusal_cost(_tool_with_many_unions_over_one_long_enum(2_000)) / _tools_limit_refusal_cost(
+        _tool_with_many_unions_over_one_long_enum(500)
+    )
 
     assert growth < 10.0, f"cost grew {growth:.1f}x for 4x the input"
 

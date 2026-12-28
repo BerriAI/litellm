@@ -892,6 +892,32 @@ def test_a_shared_def_a_typed_union_reaches_counts_as_written_so_extension_keys_
         mapped_codes(20_000)
 
 
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("any_value", [{}, True], ids=["empty-schema", "true"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_single_type_union_beside_an_any_value_ref_counts_its_shared_def_as_written_past_the_limit(
+    config: VertexGeminiConfig, any_value: object
+) -> None:
+    def mapped_codes(extension_size: int) -> Mapping[str, object]:
+        field: Final = {"type": "string", "anyOf": [{"$ref": "#/$defs/Any"}, {"$ref": "#/$defs/Code"}]}
+        code: Final = {"enum": ["red", "green", "blue", 0], "x-codes": list(range(extension_size))}
+        parameters: Final = {
+            "type": "object",
+            "properties": {f"code{index}": field for index in range(150)},
+            "$defs": {"Any": any_value, "Code": code},
+        }
+        return config.map_openai_params(
+            non_default_params={"tools": [_function_tool("codes", parameters)]},
+            optional_params={},
+            model="gemini-2.5-flash",
+            drop_params=False,
+        )["tools"][0]["function_declarations"][0]["parameters"]["properties"]
+
+    assert "code149" in mapped_codes(1)
+    with pytest.raises(litellm.ContextWindowExceededError, match="tool 'codes'"):
+        mapped_codes(20_000)
+
+
 _PAINT: Final = _function_tool(
     "paint",
     {
