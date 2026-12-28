@@ -632,7 +632,13 @@ def test_gemini_image_generation_sends_an_unknown_aspect_ratio_as_asked_without_
     }
 
 
-def _list_image_limits(monkeypatch: pytest.MonkeyPatch, model: str, aspect_ratios: tuple[str, ...]) -> None:
+def _list_image_limits(
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    aspect_ratios: tuple[str, ...],
+    image_sizes: tuple[str, ...] = ("512", "1K", "2K"),
+    custom_image_size: bool = False,
+) -> None:
     monkeypatch.setitem(
         litellm.model_cost,
         model,
@@ -640,8 +646,8 @@ def _list_image_limits(monkeypatch: pytest.MonkeyPatch, model: str, aspect_ratio
             "litellm_provider": model.split("/", 1)[0],
             "mode": "image_generation",
             "gemini_image_aspect_ratios": list(aspect_ratios),
-            "gemini_image_sizes": ["512", "1K", "2K"],
-            "gemini_supports_custom_image_size": False,
+            "gemini_image_sizes": list(image_sizes),
+            "gemini_supports_custom_image_size": custom_image_size,
         },
     )
 
@@ -690,3 +696,36 @@ def test_gemini_image_generation_leaves_the_size_derived_aspect_ratio_out_beside
     model: str, params: Mapping[str, object], image_config: object
 ) -> None:
     assert _sent_image_config(model, **params) == image_config
+
+
+@pytest.mark.parametrize(
+    ("custom_image_size", "image_config"),
+    ((True, {"imageSize": "1536x1024"}), (False, {"aspectRatio": "3:2", "imageSize": "1536x1024"})),
+)
+def test_gemini_image_generation_keeps_the_size_derived_aspect_ratio_when_the_model_takes_no_pixel_size(
+    monkeypatch: pytest.MonkeyPatch, custom_image_size: bool, image_config: object
+) -> None:
+    _list_image_limits(monkeypatch, "gemini/gemini-listed-image", ("1:1", "3:2"), custom_image_size=custom_image_size)
+
+    assert _sent_image_config("gemini/gemini-listed-image", size="1536x1024", image_size="1536x1024") == image_config
+
+
+@pytest.mark.parametrize("prefix", ("gemini/", "vertex_ai/"))
+def test_gemini_image_generation_maps_a_size_onto_an_aspect_ratio_the_models_row_lists(
+    monkeypatch: pytest.MonkeyPatch, prefix: str
+) -> None:
+    _list_image_limits(monkeypatch, f"{prefix}gemini-listed-image", ("1:1", "16:9"))
+
+    assert _sent_image_config(f"{prefix}gemini-listed-image", size="1024x4096") == {
+        "aspectRatio": "1:1",
+        "imageSize": "2K",
+    }
+
+
+def test_gemini_image_generation_drops_every_image_size_when_the_models_row_lists_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _list_image_limits(monkeypatch, "gemini/gemini-listed-image", ("1:1",), image_sizes=())
+
+    assert _sent_image_config("gemini/gemini-listed-image", image_size="2K", drop_params=True) is None
+    assert _sent_image_config("gemini/gemini-listed-image", image_size="2K") == {"imageSize": "2K"}

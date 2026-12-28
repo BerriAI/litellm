@@ -116,7 +116,7 @@ class TestGeminiImageEditTransformation:
         assert generation_config["imageConfig"]["aspectRatio"] == "16:9"
         assert generation_config["imageConfig"]["imageSize"] == "2K"
 
-    def test_transform_image_edit_request_omits_image_size_for_gemini_25(self) -> None:
+    def test_transform_image_edit_request_sends_the_image_size_as_asked_for_gemini_25(self) -> None:
         image = BytesIO(b"fake_image_data")
         optional_params = {
             "imageConfig": {"aspectRatio": "16:9", "imageSize": "2K"},
@@ -131,9 +131,7 @@ class TestGeminiImageEditTransformation:
             headers={},
         )
 
-        assert request_body["generationConfig"]["imageConfig"] == {
-            "aspectRatio": "16:9"
-        }
+        assert request_body["generationConfig"]["imageConfig"] == {"aspectRatio": "16:9", "imageSize": "2K"}
 
     def test_transform_image_edit_request_multiple_images(self) -> None:
         image_one = BytesIO(b"image_one")

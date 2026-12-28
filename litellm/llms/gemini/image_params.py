@@ -1,6 +1,6 @@
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from itertools import chain
 from types import MappingProxyType
 from typing import Final, NoReturn
@@ -72,12 +72,14 @@ def _image_config_object(value: object) -> Mapping[str, object] | None:
     return camel_case_keys(config)
 
 
-def _size_image_config(size: object, model: str, drop_params: bool) -> Mapping[str, object] | None:
+def _size_image_config(
+    size: object, model: str, drop_params: bool, aspect_ratios: Sequence[str] | None
+) -> Mapping[str, object] | None:
     if size == "auto":
         return _EMPTY
     if (
         not isinstance(size, str)
-        or (image_config := map_openai_size_to_gemini_image_config(size, model, drop_params)) is None
+        or (image_config := map_openai_size_to_gemini_image_config(size, model, drop_params, aspect_ratios)) is None
     ):
         return None
 
@@ -99,20 +101,21 @@ def _flat_image_settings(params: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
-def _listed(row: Mapping[str, object], field: str, default: tuple[str, ...]) -> tuple[str, ...]:
+def _listed(row: Mapping[str, object], field: str) -> tuple[str, ...] | None:
     values: Final = row.get(field)
-    return _STRINGS.validate_python(values) if isinstance(values, (list, tuple)) else default
+    return _STRINGS.validate_python(values) if isinstance(values, (list, tuple)) else None
 
 
 def _is_gemini_image_setting(field: str, value: object, row: Mapping[str, object]) -> bool:
     if not isinstance(value, str):
         return False
     if field == "aspectRatio":
-        return value in _listed(row, "gemini_image_aspect_ratios", tuple(GEMINI_IMAGE_ASPECT_RATIOS))
+        return value in (_listed(row, "gemini_image_aspect_ratios") or tuple(GEMINI_IMAGE_ASPECT_RATIOS))
     if _is_pixel_image_size(value):
         return row.get("gemini_supports_custom_image_size") is not False
     tier: Final = _GEMINI_IMAGE_SIZE_ALIASES.get(value.upper(), value.upper())
-    return tier in _listed(row, "gemini_image_sizes", _GEMINI_IMAGE_SIZE_TIERS)
+    listed_sizes: Final = _listed(row, "gemini_image_sizes")
+    return tier in (listed_sizes if listed_sizes is not None else _GEMINI_IMAGE_SIZE_TIERS)
 
 
 def _is_pixel_image_size(value: object) -> bool:
@@ -156,7 +159,12 @@ def map_gemini_image_params(
         (alias, _image_config_object(params[alias])) for alias in IMAGE_CONFIG_FIELDS if alias in params
     )
     unmappable_alias: Final = next((alias for alias, config in image_configs if config is None), None)
-    size_config: Final = _size_image_config(params["size"], model, drop_params) if "size" in params else _EMPTY
+    row: Final = gemini_image_row(model, llm_provider)
+    size_config: Final = (
+        _size_image_config(params["size"], model, drop_params, _listed(row, "gemini_image_aspect_ratios"))
+        if "size" in params
+        else _EMPTY
+    )
     openai_param_rejection: Final = _openai_image_param_rejection(params)
     if unmappable_alias is not None and not drop_params:
         return UnsupportedImageParam(unmappable_alias, "must be a JSON object")
@@ -165,12 +173,11 @@ def map_gemini_image_params(
     if openai_param_rejection is not None and not drop_params:
         return openai_param_rejection
     mapped_configs: Final = tuple(config for _, config in image_configs if config is not None)
-    row: Final = gemini_image_row(model, llm_provider) if drop_params else _EMPTY
     usable_explicit_config: Final = _usable_image_settings(
         dict(chain.from_iterable(config.items() for config in reversed(mapped_configs))), drop_params, row
     )
     usable_flat_settings: Final = _usable_image_settings(_flat_image_settings(params), drop_params, row)
-    pixel_size: Final = _is_pixel_image_size(
+    pixel_size: Final = row.get("gemini_supports_custom_image_size") is not False and _is_pixel_image_size(
         usable_flat_settings.get("imageSize", usable_explicit_config.get("imageSize"))
     )
     explicit_config: Final = _without_aspect_ratio(usable_explicit_config, pixel_size and drop_params)

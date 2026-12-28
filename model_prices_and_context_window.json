@@ -40633,13 +40633,8 @@
             "16:9",
             "21:9"
         ],
-        "gemini_image_sizes": [
-            "1K",
-            "2K",
-            "4K",
-            "8K"
-        ],
-        "gemini_supports_custom_image_size": true
+        "gemini_image_sizes": [],
+        "gemini_supports_custom_image_size": false
     },
     "gemini/gemini-3-pro-image": {
         "input_cost_per_image": 0.0011,
@@ -69510,11 +69505,7 @@
             "16:9",
             "21:9"
         ],
-        "gemini_image_sizes": [
-            "1K",
-            "2K",
-            "4K"
-        ],
+        "gemini_image_sizes": [],
         "gemini_supports_custom_image_size": false
     },
     "vertex_ai/gemini-3-pro-image": {
