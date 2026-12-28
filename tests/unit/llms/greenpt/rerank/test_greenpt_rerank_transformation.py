@@ -82,9 +82,9 @@ def test_calculate_rerank_cost():
     prompt_cost, completion_cost = GreenPTRerankConfig().calculate_rerank_cost(
         model="green-rerank",
         billed_units={"total_tokens": 1000},
-        model_info={"input_cost_per_token": 1.36524e-07},
+        model_info={"input_cost_per_token": 1.28124e-07},
     )
-    assert prompt_cost == pytest.approx(0.000136524)
+    assert prompt_cost == pytest.approx(0.000128124)
     assert completion_cost == 0.0
 
 
@@ -94,7 +94,7 @@ def test_public_rerank_cost_uses_token_pricing():
         custom_llm_provider=None,
         billed_units={"total_tokens": 1000},
     )
-    assert prompt_cost == pytest.approx(0.000136524)
+    assert prompt_cost == pytest.approx(0.000128124)
     assert completion_cost == 0.0
 
 
@@ -102,7 +102,7 @@ def test_public_rerank_cost_uses_token_pricing():
     ("billed_units", "model_info"),
     [
         (None, None),
-        ({}, {"input_cost_per_token": 1.36524e-07}),
+        ({}, {"input_cost_per_token": 1.28124e-07}),
         ({"total_tokens": 1000}, {}),
     ],
 )
@@ -136,4 +136,4 @@ def test_public_rerank_call_sends_request_and_costs_tokens():
     assert mock_post.call_args.kwargs["headers"]["Authorization"] == "Bearer test-key"
     assert json.loads(mock_post.call_args.kwargs["data"])["top_n"] == 2
     assert result.results[0]["index"] == 0
-    assert result._hidden_params["response_cost"] == pytest.approx(0.000136524)
+    assert result._hidden_params["response_cost"] == pytest.approx(0.000128124)

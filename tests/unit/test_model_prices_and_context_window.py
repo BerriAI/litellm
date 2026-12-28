@@ -64,6 +64,20 @@ def test_retired_deepseek_flash_names_point_to_the_live_model(prices: CostMap, r
 
 
 @pytest.mark.parametrize(
+    ("alias", "successor"),
+    (("glm-5.2", "glm-5.3"), ("kimi-k2.6", "kimi-k3.1-pro"), ("kimi-k2.7-code", "kimi-k3.1-pro")),
+)
+def test_greenpt_aliases_point_to_their_billed_models(prices: CostMap, alias: str, successor: str) -> None:
+    retired: Final = prices[f"greenpt/{alias}"]
+    live: Final = prices[f"greenpt/{successor}"]
+    assert retired["deprecation_date"] == "2027-01-04"
+    assert retired["successor_model"] == f"greenpt/{successor}"
+    assert live.get("deprecation_date") is None
+    for field in ("input_cost_per_token", "cache_read_input_token_cost", "output_cost_per_token"):
+        assert retired[field] == live[field]
+
+
+@pytest.mark.parametrize(
     ("model", "provider", "mode"),
     (
         ("groq/meta-models/muse-spark-open", "groq", "chat"),
