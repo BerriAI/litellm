@@ -1,5 +1,4 @@
 import math
-import re
 from collections.abc import Mapping
 from itertools import chain
 from types import MappingProxyType
@@ -25,7 +24,7 @@ _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _FLAT_IMAGE_SETTINGS: Final = MappingProxyType(
     {"aspectRatio": ("aspectRatio", "aspect_ratio"), "imageSize": ("imageSize", "image_size")}
 )
-_GEMINI_IMAGE_SIZE_DIMENSIONS: Final = re.compile(r"[1-9][0-9]*x[1-9][0-9]*")
+_GEMINI_IMAGE_SIZE_ALIASES: Final = MappingProxyType({"512P": "512", "512PX": "512"})
 _OPENAI_IMAGE_PARAM_NO_OPS: Final = MappingProxyType(
     {"background": ("auto", "opaque"), "moderation": ("auto",), "output_compression": (100,)}
 )
@@ -100,10 +99,9 @@ def _flat_image_settings(params: Mapping[str, object]) -> Mapping[str, object]:
 def _is_gemini_image_setting(field: str, value: object, model: str) -> bool:
     if field == "aspectRatio":
         return value in gemini_image_aspect_ratios(model)
-    tiers: Final = gemini_image_size_tiers(model)
-    return isinstance(value, str) and (
-        value.upper() in tiers or (bool(tiers) and _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None)
-    )
+    return isinstance(value, str) and _GEMINI_IMAGE_SIZE_ALIASES.get(
+        value.upper(), value.upper()
+    ) in gemini_image_size_tiers(model)
 
 
 def _usable_image_settings(config: Mapping[str, object], model: str, drop_params: bool) -> Mapping[str, object]:
