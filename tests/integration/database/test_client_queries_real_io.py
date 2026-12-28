@@ -150,11 +150,11 @@ async def test_missing_team_model_preserves_the_foreign_key_failure_and_the_orig
     async with connected_proxy_database(writer) as client:
         if existing:
             await client.insert_data(start, "team")
+        write: Final = (
+            client.update_data(team_id=owner, data=invalid) if existing else client.insert_data(invalid, "team")
+        )
         with pytest.raises(ForeignKeyViolation) as failure:
-            if existing:
-                await client.update_data(team_id=owner, data=invalid)
-            else:
-                await client.insert_data(invalid, "team")
+            await write
     assert (failure.value.sqlstate, failure.value.constraint) == ("23503", "LiteLLM_TeamTable_model_id_fkey")
     assert read_rows(
         'SELECT team_id, spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (owner,), database_url=writer
