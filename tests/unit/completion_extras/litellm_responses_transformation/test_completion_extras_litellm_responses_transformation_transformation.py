@@ -1593,9 +1593,7 @@ def test_bridged_chat_stream_carries_the_annotations_the_non_stream_reply_has(
         chunks: Final = list(litellm.completion(**request, stream=True))
 
     deltas: Final = [choice.delta for choice in itertools.chain.from_iterable(chunk.choices for chunk in chunks)]
-    streamed: Final = list(
-        itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas)
-    )
+    streamed: Final = list(itertools.chain.from_iterable(getattr(delta, "annotations", None) or () for delta in deltas))
     streamed_text: Final = "".join(delta.content or "" for delta in deltas)
     rebuilt: Final = litellm.stream_chunk_builder(chunks=chunks).choices[0].message
 
@@ -2666,8 +2664,117 @@ def test_extract_extra_body_params_reasoning_effort_override():
     # store should be extracted to top-level
     assert result["store"] is False
 
-    # extra_body should no longer be in optional_params (it was popped)
-    assert "extra_body" not in result
+    # Unsupported keys stay in extra_body
+    assert result["extra_body"] == {"custom_param": "will_stay_in_extra_body"}
+
+
+def test_transform_request_forwards_unknown_extra_body_keys_and_lifts_supported_params():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    caller_extra_body = {
+        "store": False,
+        "access_programs": {"cyber": "standard"},
+    }
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": caller_extra_body},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert caller_extra_body == {"store": False, "access_programs": {"cyber": "standard"}}
+
+
+def test_transform_request_omits_extra_body_when_all_keys_are_lifted():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": {"store": False}},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert "extra_body" not in request_data
+
+
+def test_transform_request_merges_litellm_params_and_optional_params_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "access_programs": {"cyber": "override"},
+                "request_flag": True,
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {
+                "access_programs": {"cyber": "standard"},
+                "deployment_flag": "kept",
+            },
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["extra_body"] == {
+        "access_programs": {"cyber": "override"},
+        "deployment_flag": "kept",
+        "request_flag": True,
+    }
+
+
+def test_transform_request_drops_reserved_keys_from_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "conversation": "conv_other_tenant",
+                "input": "bypassed_prompt",
+                "model": "hijacked-model",
+                "access_programs": {"cyber": "standard"},
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {"input": "deployment_injected", "conversation": "conv_deployment"},
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["model"] == "gpt-6-sol"
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert "conversation" not in request_data
+    assert request_data["input"] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -3043,9 +3150,7 @@ class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.A
             }
             for sequence_number in range(1, 50)
         )
-        return tuple(
-            f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas)
-        )
+        return tuple(f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode() for event in (created, *deltas))
 
     def __iter__(self) -> Iterator[bytes]:
         yield from self._frames()
@@ -3061,7 +3166,9 @@ class _ProviderStreamThatSendsItsWholeAnswerAtOnce(httpx.SyncByteStream, httpx.A
         self.closed = True
 
 
-def _bridged_chat_stream(provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool) -> CustomStreamWrapper:
+def _bridged_chat_stream(
+    provider_stream: _ProviderStreamThatSendsItsWholeAnswerAtOnce, sync: bool
+) -> CustomStreamWrapper:
     from litellm.completion_extras.litellm_responses_transformation.transformation import (
         OpenAiResponsesToChatCompletionStreamIterator,
     )
@@ -7272,6 +7379,32 @@ def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a
     assert assistant_message["content"] == [sent_reply, *expected_middle, sent_reply]
 
 
+@pytest.mark.parametrize(
+    ("carried", "expected_first"),
+    (({}, ()), ({"text": ""}, ()), ({"text": "carried"}, ({"type": "output_text", "text": "carried"},))),
+)
+def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a_reasoning_item_carries(
+    carried: dict[str, str], expected_first: tuple[dict[str, str], ...]
+) -> None:
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+        "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000,
+        **carried,
+    }
+
+    response, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [reasoning_item, {"type": "text", "text": "Hello"}]},
+        ]
+    )
+
+    assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
+    assert assistant_message["content"] == [*expected_first, {"type": "output_text", "text": "Hello"}]
+
+
 def _litellm_encoded_response_id(upstream_id: str) -> str:
     from litellm.responses.utils import ResponsesAPIRequestUtils
 
@@ -8448,95 +8581,59 @@ def test_system_input_is_limited_to_openai_family_bridges(provider: str | None, 
         ("qa-chat-only", None, False),
     ],
 )
-@pytest.mark.parametrize(("global_opt_in", "request_opt_in"), [(False, None), (False, True), (True, False)])
 def test_bedrock_system_prompt_follows_native_responses_capability(
-    model: str,
-    base_model: str | None,
-    native: bool,
-    global_opt_in: bool,
-    request_opt_in: bool | None,
-    monkeypatch: pytest.MonkeyPatch,
+    model: str, base_model: str | None, native: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", global_opt_in)
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-chat-only", {"supported_endpoints": ["/v1/chat/completions"]})
     request: Final = _bridged_transform_request(
         model,
         [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"}],
-        {"custom_llm_provider": "bedrock", "base_model": base_model, "enable_prompt_caching": request_opt_in},
+        {"custom_llm_provider": "bedrock", "base_model": base_model},
     )
-    cached: Final = native and (global_opt_in or request_opt_in is True)
-    assert request.get("instructions") == (None if cached else "Be brief.")
-    assert request["input"] == [*([_system_input_item("Be brief.")] if cached else []), _USER_HI]
-    assert "enable_prompt_caching" not in request
+    assert request.get("instructions") == (None if native else "Be brief.")
+    assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
 
 
-@pytest.mark.parametrize("surface", ["chat", "messages"])
+def _bedrock_turn(system: str, turns: int, first_question: str) -> dict[str, object]:
+    history: Final = [
+        message
+        for turn in range(1, turns)
+        for message in (
+            {"role": "user", "content": first_question if turn == 1 else f"question {turn}"},
+            {"role": "assistant", "content": f"answer {turn}"},
+        )
+    ]
+    last: Final = {"role": "user", "content": first_question if turns == 1 else f"question {turns}"}
+    return _bridged_transform_request(
+        "qa-native", [{"role": "system", "content": system}, *history, last], {"custom_llm_provider": "bedrock"}
+    )
+
+
 @pytest.mark.parametrize(
-    "case",
+    ("systems", "expected_in_input"),
     [
-        "default",
-        "opt-in",
-        "global",
-        "client-breakpoint",
-        "top-level",
-        "envelope",
-        "marked-system",
-        "marked-tool",
-        "one-shot-subagent",
+        (("Be brief.", "Be brief.", "Be brief.", "Be brief."), (True, True, True, True)),
+        (("Request 1.", "Request 2.", "Request 3.", "Request 4."), (True, True, False, False)),
+        (("Request 1.", "Request 2.", "Request 2.", "Request 2."), (True, True, True, True)),
     ],
 )
-@pytest.mark.asyncio
-async def test_bedrock_system_cache_policy_through_the_public_api(
-    surface: str, case: str, monkeypatch: pytest.MonkeyPatch
+def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cached_input_prefix(
+    systems: tuple[str, ...], expected_in_input: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
-    monkeypatch.setattr(litellm, "enable_anthropic_prompt_caching", case == "global")
-    model: Final = "bedrock/global.openai.gpt-6.2-sol"
-    prompt: Final = "x-anthropic-billing-header: cc_is_subagent=true;" if case == "one-shot-subagent" else "Be brief."
-    user: Final = (
-        [{"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}}]
-        if case == "client-breakpoint"
-        else "hi"
-    )
-    system: Final = (
-        [{"type": "text", "text": prompt, "cache_control": {"type": "ephemeral"}}]
-        if case == "marked-system"
-        else prompt
-    )
-    function: Final = {"name": "weather", "input_schema": {"type": "object", "properties": {}}}
-    tool: Final = (
-        function
-        if surface == "messages"
-        else {"type": "function", "function": {"name": "weather", "parameters": function["input_schema"]}}
-    )
-    params: Final = {
-        "model": model,
-        "model_info": {"mode": "responses"},
-        "api_key": "test-key",
-        "aws_region_name": "us-east-1",
-        "drop_params": True,
-        "proxy_server_request": {"headers": {"user-agent": "claude-cli/2.1.263 (external, cli)"}},
-        **({} if case == "default" else {"enable_prompt_caching": case != "global"}),
-        **({"cache_control": {"type": "ephemeral"}} if case == "top-level" else {}),
-        **({"extra_body": {"cache_control": {"type": "ephemeral"}}} if case == "envelope" else {}),
-        **({"tools": [{**tool, "cache_control": {"type": "ephemeral"}}]} if case == "marked-tool" else {}),
-    }
-    history: Final = [{"role": "user", "content": user}]
-    with respx.mock(assert_all_called=True) as router:
-        upstream: Final = router.post(
-            url__startswith="https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/responses"
-        ).mock(return_value=httpx.Response(200, json=_searched_responses_body(model)))
-        if surface == "messages":
-            await litellm.anthropic.messages.acreate(messages=history, system=system, max_tokens=64, **params)
-        else:
-            await litellm.acompletion(messages=[{"role": "system", "content": system}, *history], **params)
-    sent: Final = json.loads(upstream.calls.last.request.content)
-    assert "enable_prompt_caching" not in sent
-    assert b'"cache_control"' not in upstream.calls.last.request.content
-    cached: Final = case in ("opt-in", "global", "marked-system")
-    assert sent.get("instructions") == (None if cached else prompt)
-    assert sent["input"][0]["role"] == ("system" if cached else "user")
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+    first_question: Final = f"question about {systems}"
+    requests: Final = [
+        [_bedrock_turn(system, turn, first_question) for _retry in range(2)][-1]
+        for turn, system in enumerate(systems, 1)
+    ]
+    assert [request.get("instructions") for request in requests] == [
+        None if in_input else system for system, in_input in zip(systems, expected_in_input, strict=True)
+    ]
+    assert [
+        cast(list[object], request["input"])[0] == _system_input_item(system)
+        for request, system in zip(requests, systems, strict=True)
+    ] == list(expected_in_input)  # cast-ok: the bridge builds input as a list
 
 
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():

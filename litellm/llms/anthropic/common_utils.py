@@ -307,7 +307,7 @@ def verifies_claude_thinking_signatures(custom_llm_provider: str | None, model: 
     return upstream is None or not replays_unsigned_thinking(upstream)
 
 
-_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode_go"})
+_ANY_MODEL_ANTHROPIC_PROTOCOL_ROUTES: Final = frozenset({"anthropic", "opencode", "opencode_go"})
 
 
 def chat_target_keeps_unsigned_thinking(
@@ -784,7 +784,7 @@ def _is_claude_code_subagent_billing_system(system: object) -> bool:
 
 
 def is_claude_code_one_shot_subagent_request(
-    messages: Sequence[AllMessageValues],
+    messages: list[AllMessageValues],
     system: object,
     tools: object,
     user_agent: str | None,

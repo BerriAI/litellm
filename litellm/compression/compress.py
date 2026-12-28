@@ -123,10 +123,22 @@ def _readable_text(content: object) -> str | None:
         return None
     if not all(block.get("type") in _READABLE_RESULT_BLOCK_TYPES for block in blocks):
         return None
-    return " ".join(
-        _content_to_text(block.get("content", "") if block.get("type") == "search_result" else block)
-        for block in blocks
-    )
+    return " ".join(map(_result_block_text, blocks))
+
+
+def _result_block_text(block: Mapping[str, object]) -> str:
+    if block.get("type") != "search_result":
+        return _content_to_text(block)
+    labels: Final = (str(block[field]) for field in ("title", "source") if block.get(field))
+    return "\n".join((*labels, _content_to_text(block.get("content", ""))))
+
+
+def _has_search_result(content: object) -> bool:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return False
+    return any(block.get("type") == "search_result" for block in blocks)
 
 
 def _normalize_messages_for_compression(
@@ -563,8 +575,12 @@ def _get_dropped_tool_span_indices(kept_indices: set[int], tool_exchange_spans: 
     return dropped_tool_span_indices
 
 
-def _stubbable_result_text(block: Mapping[str, object], index: int) -> str | None:
+def _stubbable_result_text(block: Mapping[str, object], index: int, stubs_search_results: bool) -> str | None:
+    """A search result stays whole while the request is clear of the context window, since a stub can only be read
+    back as text and the model can no longer cite the source."""
     if block.get("type") != "tool_result":
+        return None
+    if not stubs_search_results and _has_search_result(block.get("content")):
         return None
     text: Final = _readable_text(block.get("content", ""))
     if text is None or len(stub_tool_result_text(text, f"message_{index}")) >= len(text):
@@ -610,7 +626,9 @@ def _stub_tool_results(
         return message, {}
     results: Final = {
         position: text
-        for position, text in enumerate(map(partial(_stubbable_result_text, index=index), blocks))
+        for position, text in enumerate(
+            map(partial(_stubbable_result_text, index=index, stubs_search_results=stubs_unreadable), blocks)
+        )
         if text is not None
     }
     claimed_keys: Final = set(taken_keys)
@@ -711,17 +729,19 @@ def _opening_request_crowded_out(
     model: str,
     compression_target: int,
     kept_tool_call_tokens: int,
-) -> frozenset[int]:
+    kept_indices: AbstractSet[int],
+) -> tuple[int, int] | None:
     """The first user message states the task and its standing rules. The tool calls a long session keeps can use up
-    the target before any message is ranked, so when they leave no room for it, it is kept ahead of the ranking."""
+    the target before any message is ranked, so when they leave no room for it, it is kept ahead of the ranking.
+    Returns its index and its tokens, which the caller adds to the target so the ranked messages keep their room."""
     opening: Final = next(
         (index for index, message in enumerate(normalized_messages) if message.get("role") == "user"), None
     )
-    if opening is None or _has_attachment(messages[opening].get("content")):
-        return frozenset()
+    if opening is None or opening in kept_indices or _has_attachment(messages[opening].get("content")):
+        return None
     tokens: Final = token_counter(model=model, text=str(normalized_messages[opening].get("content", "") or ""))
     crowded_out: Final = tokens <= compression_target < kept_tool_call_tokens + tokens
-    return frozenset({opening}) if crowded_out else frozenset()
+    return (opening, tokens) if crowded_out else None
 
 
 def _left_out_tool_results(
@@ -749,6 +769,35 @@ def _left_out_exchange_costs(
         token_counter(model=model, text=str(normalized_messages[index].get("content", "") or "")) for index in span
     )
     return dropped, 0
+
+
+def _whole_search_result_tokens(
+    model: str,
+    tool_exchange_spans: Sequence[AbstractSet[int]],
+    kept_indices: AbstractSet[int],
+    stubbed_tool_results: Mapping[int, _SentMessage],
+) -> int:
+    """Tokens of the left-out search results that are sent whole to keep their source links. Ranking cannot save
+    them, so the caller adds them to the target and the user's own messages keep their room."""
+    left_out_results: Final = (
+        stubbed_tool_results[max(span)][0]
+        for span in tool_exchange_spans
+        if not span & kept_indices and max(span) in stubbed_tool_results
+    )
+    texts: Final = chain.from_iterable(_whole_search_result_texts(result.get("content")) for result in left_out_results)
+    return sum(token_counter(model=model, text=text) for text in texts)
+
+
+def _whole_search_result_texts(content: object) -> tuple[str, ...]:
+    try:
+        blocks: Final = _MAPPING_LIST.validate_python(content)
+    except ValidationError:
+        return ()
+    return tuple(
+        _readable_text(block.get("content")) or _content_to_text(block.get("content"))
+        for block in blocks
+        if block.get("type") == "tool_result" and _has_search_result(block.get("content"))
+    )
 
 
 def _message_as_sent(
@@ -1002,21 +1051,29 @@ def compress(
         else _left_out_exchange_costs(original_messages, normalized_messages, span, model, stubbed_tool_results)
         for span in tool_exchange_spans
     )
-    if not drops_left_out_tool_exchanges and not any(0 in span for span in tool_exchange_spans):
-        kept_indices.update(
-            _opening_request_crowded_out(
-                original_messages,
-                normalized_messages,
-                model,
-                compression_target,
-                kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
-            )
+    ranking_target: Final = compression_target + _whole_search_result_tokens(
+        model, tool_exchange_spans, kept_indices, stubbed_tool_results
+    )
+    crowded_out_opening: Final = (
+        None
+        if drops_left_out_tool_exchanges or any(0 in span for span in tool_exchange_spans)
+        else _opening_request_crowded_out(
+            original_messages,
+            normalized_messages,
+            model,
+            ranking_target,
+            kept_tool_call_tokens=sum(left_out for _whole, left_out in tool_exchange_costs),
+            kept_indices=kept_indices,
         )
+    )
+    opening_tokens: Final = 0 if crowded_out_opening is None else crowded_out_opening[1]
+    if crowded_out_opening is not None:
+        kept_indices.add(crowded_out_opening[0])
     kept_indices, truncated_overrides = _select_kept_indices_for_budget(
         normalized_messages=normalized_messages,
         original_messages=original_messages,
         combined_scores=combined_scores,
-        compression_target=compression_target,
+        compression_target=ranking_target + opening_tokens,
         model=model,
         initial_kept_indices=kept_indices,
         tool_exchange_spans=tool_exchange_spans,

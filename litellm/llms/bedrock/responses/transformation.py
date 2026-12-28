@@ -35,10 +35,14 @@ inference profile, so the model is named ``us.openai.gpt-5.6-sol`` or
 """
 
 import asyncio
+import hashlib
+import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 from types import MappingProxyType
-from typing import Final
+from typing import Final, TypeAlias
 
 import httpx
 
@@ -310,6 +314,44 @@ def _without_web_search_the_region_rejects(
     )
 
 
+_TRACKED_CONVERSATIONS: Final = 10_000
+_SeenPrompt: TypeAlias = tuple[int, bytes, bytes | None]
+_system_prompt_by_conversation: Final[OrderedDict[bytes, _SeenPrompt]] = OrderedDict()  # mutable-ok: lock-guarded
+_system_prompt_lock: Final = threading.Lock()
+
+
+def _digest(value: object) -> bytes:
+    return hashlib.sha256(json.dumps(value, sort_keys=True, default=str).encode()).digest()
+
+
+def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+    """Whether this process last saw the same conversation with a different leading system prompt.
+
+    Bedrock Runtime caches ``input`` as a prefix and never caches ``instructions``, so a stable system prompt
+    is cached only at the start of ``input``, where one that changes every call stops the history after it
+    from being read. A conversation is its first non-system message plus the first assistant reply, and a request of the
+    same length with the same prompt is the same turn transformed again, so it gets the same answer.
+    """
+    leading_system_count: Final = next(
+        (index for index, message in enumerate(messages) if message.get("role") != "system"),
+        len(messages),
+    )
+    turns: Final = messages[leading_system_count:]
+    first_reply: Final = next((message for message in turns[1:] if message.get("role") == "assistant"), None)
+    if leading_system_count == 0 or first_reply is None:
+        return False
+    conversation: Final = _digest([turns[0], first_reply])
+    system_prompt: Final = _digest([message.get("content") for message in messages[:leading_system_count]])
+    with _system_prompt_lock:
+        seen: Final = _system_prompt_by_conversation.pop(conversation, None)
+        same_request: Final = seen is not None and seen[0] == len(messages) and seen[1] == system_prompt
+        previous: Final = seen[2] if seen is not None and same_request else seen[1] if seen is not None else None
+        _system_prompt_by_conversation[conversation] = (len(messages), system_prompt, previous)
+        if len(_system_prompt_by_conversation) > _TRACKED_CONVERSATIONS:
+            _system_prompt_by_conversation.popitem(last=False)
+    return previous is not None and previous != system_prompt
+
+
 class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     """Responses API config for the OpenAI models on the bedrock-runtime endpoint."""
 
@@ -328,18 +370,9 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
     def supports_model(model: str) -> bool:
         return bedrock_supports_openai_responses(_without_chat_completions_route(model), litellm.model_cost)
 
-    @classmethod
-    def serves_chat_bridge(
-        cls, model: str | None, provider: str | None, model_info: Mapping[str, object] | None
-    ) -> bool:
-        from litellm.responses.bridge_check import chat_completion_ends_in_responses_api
-
-        return (
-            model is not None
-            and (provider == "bedrock" or (provider is None and model.startswith("bedrock/")))
-            and cls.supports_model(model.removeprefix("bedrock/"))
-            and chat_completion_ends_in_responses_api(model, provider, model_info)
-        )
+    @staticmethod
+    def system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, object]]) -> bool:
+        return _system_prompt_changed_since_last_turn(messages)
 
     @classmethod
     def for_model(cls, model: str | None) -> "BedrockOpenAIResponsesConfig | None":

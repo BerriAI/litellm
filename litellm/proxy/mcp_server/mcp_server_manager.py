@@ -116,6 +116,7 @@ from litellm.proxy.mcp_server.auth.user_api_key_auth_mcp import (  # noqa: F401 
     MCPServerAccess,
     _is_mcp_admitted_user_subject,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     is_mcp_admitted_user_subject,
+    mcp_grant_user_id,
 )
 from litellm.proxy.mcp_server.auth_profile_selection import resolve_usable_server, takes_profiles, verify_profile_token
 from litellm.proxy.mcp_server.auth_profiles import InvalidAuthProfiles, parse_auth_profiles, profile_credentials_error
@@ -1919,6 +1920,27 @@ def _extract_upstream_auth_failure(
     ``__context__`` chain last. A response raised while handling the real failure can therefore never
     shadow the causal one."""
     return upstream_auth_challenge(exc)
+
+
+_TOKEN_RECHECK_SECONDS: Final = 5.0
+_TOKEN_RECHECK_RESERVE_SECONDS: Final = 1.0
+
+
+async def _upstream_still_lists_tools(client: MCPClient, seconds_left: float) -> bool:
+    """Whether the upstream answers a fresh listing with the token it just refused on one tool call.
+
+    A server that refuses a single tool with 401 has not rejected the token, so signing in again cannot help.
+    ``seconds_left`` is what remains of the tool call's own timeout: the recheck stops early enough that the
+    401 still goes out, and is skipped when no time is left for it."""
+    budget: Final = min(_TOKEN_RECHECK_SECONDS, seconds_left - _TOKEN_RECHECK_RESERVE_SECONDS)
+    if budget <= 0:
+        return False
+    try:
+        with anyio.fail_after(budget):
+            await client.list_tools_page(PaginatedRequestParams())
+    except Exception:  # noqa: BLE001  # a recheck that fails for any reason keeps the sign-in challenge
+        return False
+    return True
 
 
 def _upstream_failure_suffix(exc: BaseException) -> str:
@@ -4308,7 +4330,7 @@ class MCPServerManager:
     async def _get_active_submitted_mcp_server_ids_for_user(
         self, user_api_key_auth: UserAPIKeyAuth | None
     ) -> list[str]:
-        submitter_user_id: str | None = getattr(user_api_key_auth, "user_id", None) if user_api_key_auth else None
+        submitter_user_id: Final = mcp_grant_user_id(user_api_key_auth) if user_api_key_auth else None
         if not submitter_user_id:
             return []
 
@@ -7820,6 +7842,9 @@ class MCPServerManager:
             server_label: Final = mcp_server.name or mcp_server.server_name or mcp_server.alias or ""
 
             async def _call_tool_via_client(client: MCPClient, params: MCPCallToolRequestParams):
+                call_deadline: Final = anyio.current_time() + (
+                    mcp_server.timeout if mcp_server.timeout is not None else MCP_CLIENT_TIMEOUT
+                )
                 async with self._outbound_limit(mcp_server, persistent_session):
                     if not relays_upstream_auth and not managed_per_user:
                         return await client.call_tool(
@@ -7891,7 +7916,9 @@ class MCPServerManager:
                             status_code=401,
                             www_authenticate=www_authenticate,
                             server_name=server_label,
-                            client_reauth=True,
+                            client_reauth=not await _upstream_still_lists_tools(
+                                client, call_deadline - anyio.current_time()
+                            ),
                         ) from e
 
             tool_call_coro = _call_tool_via_client(client, call_tool_params)
