@@ -97,8 +97,7 @@ os.execvp("litellm", ["litellm", *sys.argv[1:]])' "$@"
         set -- python -m gateway.launch --workers "${NUM_WORKERS:-1}" --host 0.0.0.0 --port 4000 "$@"
         ;;
     backend)
-        set -- uvicorn litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 \
-            "--forwarded-allow-ips=${UVICORN_FORWARDED_ALLOW_IPS:-${FORWARDED_ALLOW_IPS-}}" "$@"
+        set -- uvicorn litellm.runtime.backend.main:app --host 0.0.0.0 --port 4001 "$@"
         ;;
     ui)
         ui_hook="$(dirname "$0")/ui/docker-entrypoint.d/40-litellm-runtime-config.sh"

@@ -39,7 +39,6 @@ class _UvicornRunner(Protocol):
         limit_concurrency: int | None = ...,
         log_config: str | dict[str, object] | None = ...,  # mutable-ok: Uvicorn accepts dict log configs
         log_level: int | None = ...,
-        forwarded_allow_ips: str | None = ...,
     ) -> None: ...
 
 
@@ -80,7 +79,6 @@ def _uvicorn(
         resolve_log_level,
     )
     from litellm.constants import DEFAULT_MAX_REQUEST_HEADER_SIZE
-    from litellm.proxy.server_listener import forwarded_allow_ips
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     keyfile: Final = None if tls is None else tls.keyfile
@@ -112,7 +110,6 @@ def _uvicorn(
         ssl_keyfile=keyfile,
         ssl_certfile=certfile,
         limit_concurrency=limit_concurrency,
-        forwarded_allow_ips=forwarded_allow_ips(environment),
     )
 
 
