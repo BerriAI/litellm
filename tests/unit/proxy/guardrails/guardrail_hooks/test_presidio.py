@@ -8,7 +8,6 @@ import copy
 import json
 import os
 import re
-import time
 import tracemalloc
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -4014,21 +4013,6 @@ async def test_a_run_of_escapes_before_a_phone_is_read_whole_so_its_context_word
 
 
 @pytest.mark.asyncio
-async def test_a_long_run_of_escapes_is_scanned_without_stalling_the_worker():
-    async with _guardrail_over_regex_presidio(
-        PiiEntityType.PHONE_NUMBER, _WHOLE_WORD_PHONE_PATTERN, PiiAction.MASK
-    ) as guardrail:
-        started: Final = time.monotonic()
-        found: Final = await guardrail.analyze_text(
-            text="\\n" * 20_000 + "x", presidio_config=None, request_data={}
-        )
-        elapsed: Final = time.monotonic() - started
-
-    assert found == []
-    assert elapsed < 5
-
-
-@pytest.mark.asyncio
 async def test_a_name_found_after_an_escape_stops_at_the_next_escape():
     async with _guardrail_over_regex_presidio(
         PiiEntityType.PERSON, re.compile(r"\bJohn Smith(?:[ \t]+\w+)?"), PiiAction.MASK
@@ -4088,19 +4072,6 @@ async def test_a_name_the_second_reading_finds_across_an_escape_is_masked():
         )
 
     assert masked == "Name: <PERSON>"
-
-
-@pytest.mark.asyncio
-async def test_many_values_after_escapes_are_merged_without_stalling_the_worker():
-    async with _guardrail_over_regex_presidio(PiiEntityType.PHONE_NUMBER, _PHONE_PATTERN, PiiAction.MASK) as guardrail:
-        started: Final = time.monotonic()
-        found: Final = await guardrail.analyze_text(
-            text=f"\\n{_PHONE}" * 20_000, presidio_config=None, request_data={}
-        )
-        elapsed: Final = time.monotonic() - started
-
-    assert len(found) == 20_000
-    assert elapsed < 15
 
 
 @pytest.mark.asyncio

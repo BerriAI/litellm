@@ -769,6 +769,30 @@ def _detection_score(item: PresidioAnalyzeResponseItem) -> float:
     return item.get("score") or 0.0
 
 
+def _escape_runs_before_a_value(text: str) -> tuple[tuple[int, int], ...]:
+    return tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
+
+
+def _merged_readings(
+    found: Sequence[PresidioAnalyzeResponseItem],
+    found_with_line_breaks: Sequence[PresidioAnalyzeResponseItem],
+    runs: Sequence[tuple[int, int]],
+) -> tuple[PresidioAnalyzeResponseItem, ...]:
+    run_starts: Final = tuple(run_start for run_start, _ in runs)
+    run_ends: Final = tuple(run_end for _, run_end in runs)
+    run_start_set: Final = frozenset(run_starts)
+    first: Final = tuple(_moved_past_its_escapes(item, runs, run_starts) for item in found)
+    added: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
+    candidates: Final = (*first, *added)
+    groups: Final = groupby(sorted(candidates, key=_detection_order), key=_detection_end)
+    kept_spans: Final = frozenset(
+        map(_detection_span, chain.from_iterable(_not_outscored_by_a_wider(tuple(group)) for _, group in groups))
+    )
+    kept: Final = tuple(item for item in candidates if _detection_span(item) in kept_spans)
+    best_by_span: Final = MappingProxyType({_detection_span(item): item for item in sorted(kept, key=_detection_score)})
+    return tuple(best_by_span[span] for span in dict.fromkeys(map(_detection_span, kept)))
+
+
 def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> tuple[_Detection, ...]:
     """
     Collapse each run of overlapping detections into one detection covering the whole run.
@@ -1062,28 +1086,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if self.mock_redacted_text is not None:
             return self.mock_redacted_text
 
-        runs: Final = tuple(escapes.span() for escapes in _ESCAPE_RUN.finditer(text) if _is_before_a_value(escapes))
+        runs: Final = _escape_runs_before_a_value(text)
         if not runs:
             return await self._analyze_text_once(text, presidio_config, request_data)
         found: Final = await self._analyze_text_once(text, presidio_config, request_data)
         decoded: Final = _escapes_decoded(text)
         found_in_decoded: Final = await self._analyze_text_once(decoded.text, presidio_config, request_data)
-        found_with_line_breaks: Final = tuple(map(decoded.at_original_offsets, found_in_decoded))
-        run_starts: Final = tuple(run_start for run_start, _ in runs)
-        run_ends: Final = tuple(run_end for _, run_end in runs)
-        run_start_set: Final = frozenset(run_starts)
-        first: Final = tuple(_moved_past_its_escapes(item, runs, run_starts) for item in found)
-        added: Final = (item for item in found_with_line_breaks if _touches_escapes(item, run_ends, run_start_set))
-        candidates: Final = (*first, *added)
-        groups: Final = groupby(sorted(candidates, key=_detection_order), key=_detection_end)
-        kept_spans: Final = frozenset(
-            map(_detection_span, chain.from_iterable(_not_outscored_by_a_wider(tuple(group)) for _, group in groups))
-        )
-        kept: Final = tuple(item for item in candidates if _detection_span(item) in kept_spans)
-        best_by_span: Final = MappingProxyType(
-            {_detection_span(item): item for item in sorted(kept, key=_detection_score)}
-        )
-        return [best_by_span[span] for span in dict.fromkeys(map(_detection_span, kept))]
+        return list(_merged_readings(found, tuple(map(decoded.at_original_offsets, found_in_decoded)), runs))
 
     async def _analyze_text_once(
         self,
