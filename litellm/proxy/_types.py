@@ -828,6 +828,7 @@ class LiteLLMRoutes(enum.Enum):
         "/spend/logs/v2",
         "/spend/logs/ui",
         "/spend/logs/ui/{request_id}",
+        "/spend/logs/ui/{request_id:path}",
         "/spend/logs/session/ui",
         "/key/spend/report",
         "/user/spend/report",
@@ -1587,6 +1588,8 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
+    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1710,6 +1713,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
+    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -3360,6 +3364,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
     )
+    mcp_user_permissions_mode: Literal["additive", "restrictive"] | None = Field(
+        None,
+        description="How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin sees every server, unless their key or sign-in session is limited to a team or to specific servers. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.",
+    )
     require_key_mcp_access_defined: bool | None = Field(
         None,
         description="When true, a virtual key that grants no MCP servers of its own inherits none from its team, so the team acts as a ceiling rather than a default and the key reaches no MCP servers until it grants some explicitly or through an access group. Keyless subjects admitted through a gateway or the dashboard are unaffected, since team membership is their only access path. Default false: such a key inherits every MCP server its team holds.",
@@ -3935,7 +3943,10 @@ class TokenCountRequest(LiteLLMPydanticObjectBase):
     allowed_openai_params: Annotated[JsonValue, WrapValidator(_none_when_invalid)] = None
     system: Any | None = None
     thinking: JsonValue = None
+    reasoning: JsonValue = None
     reasoning_effort: JsonValue = None
+    chat_template_kwargs: JsonValue = None
+    chat_template_args: JsonValue = None
     parallel_tool_calls: JsonValue = None
     response_format: JsonValue = None
     web_search_options: JsonValue = None
@@ -5604,7 +5615,8 @@ class LiteLLM_JWTAuth(LiteLLMPydanticObjectBase):
             "the single-team DB fallback (caller's only team membership) "
             "instead of raising. With team_id_upsert on, a caller without exactly "
             "one team membership gets a 401 when the claimed team, or the "
-            "team_id_default team when the token has no claim, cannot be created. "
+            "team_id_default team when the token has no claim, cannot be created, "
+            "unless the caller's user role is proxy admin. "
             "Default False preserves strict claim-based authorization."
         ),
     )
@@ -5906,6 +5918,8 @@ class SpendUpdateQueueItem(TypedDict, total=False):
     entity_type: Litellm_EntityType
     entity_id: str
     response_cost: float | None
+    billed_at: ReadOnly[datetime | None]
+    charges: ReadOnly[tuple[tuple[datetime | None, float], ...]]
 
 
 class ToolDiscoveryQueueItem(TypedDict, total=False):
