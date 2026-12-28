@@ -1228,4 +1228,29 @@ describe("TeamInfoView saving a team with masked secret manager credentials", ()
     expect(body.metadata).not.toHaveProperty("secret_manager_settings");
     expect(networking.teamUpdateCall).not.toHaveBeenCalled();
   });
+
+  it("keeps a team admin on POST /team/update, since the patch route turns them away", async () => {
+    const user = userEvent.setup({ delay: null });
+    vi.mocked(networking.teamUpdateCall).mockResolvedValue({ data: createMockTeamData().team_info, team_id: "123" });
+    vi.mocked(networking.teamInfoCall).mockResolvedValue(
+      createMockTeamData({
+        caller_edit_access: {
+          kind: "team_admin",
+          editable_fields: ["metadata"],
+          proxy_controlled_metadata_keys: ["secret_manager_settings"],
+        },
+        metadata: { region: "us", secret_manager_settings: { aws_secret_access_key: "***REDACTED***" } },
+      }),
+    );
+
+    renderWithProviders(<TeamInfoView {...props} is_proxy_admin={false} userModels={[]} />);
+    await user.click(await screen.findByRole("tab", { name: "Settings" }));
+    await user.click(await screen.findByRole("button", { name: /edit settings/i }));
+    fireEvent.change(await screen.findByDisplayValue("us"), { target: { value: "eu" } });
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+
+    await waitFor(() => expect(networking.teamUpdateCall).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(networking.teamUpdateCall).mock.calls[0][1].metadata).toMatchObject({ region: "eu" });
+    expect(teamPATCH).not.toHaveBeenCalled();
+  });
 });

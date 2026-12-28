@@ -1057,7 +1057,9 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
   };
 
   const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>) => {
-    const patch = maskFreeTeamPatch(teamData?.team_info.metadata, updateData);
+    // PATCH /team/{team_id} turns team admins away, so their saves stay on POST /team/update
+    const patch =
+      teamEditAccess.kind === "team_admin" ? null : maskFreeTeamPatch(teamData?.team_info.metadata, updateData);
     if (patch === null) {
       await teamUpdateCall(token, updateData);
     } else {
