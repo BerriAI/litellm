@@ -4,6 +4,58 @@ templates:
 values:
   - ./values/required.yaml
 tests:
+  - it: renders small token costs as numbers that PyYAML recognizes
+    set:
+      gateway.config.proxy_config.model_list:
+        - model_name: chart-cost-check
+          model_info:
+            description: "token cost: 4e-07"
+          litellm_params:
+            model: openai/chart-cost-check
+            input_cost_per_token: 0.000004
+            output_cost_per_token: 0.0000004
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'input_cost_per_token"?: (0\.000004|4\.0+e-0?6)(,|\s|$)'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: 'output_cost_per_token"?: (0\.0000004|4\.0+e-0?7)(,|\s|$)'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: "description: 'token cost: 4e-07'"
+  - it: renders large integer limits as integers instead of exponent text
+    set:
+      gateway.config.proxy_config.model_list:
+        - model_name: chart-limit-check
+          litellm_params:
+            model: openai/chart-limit-check
+            tpm: 1000000
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^ +tpm: 1000000$'
+  - it: keeps string values in plain YAML when small token costs are present
+    set:
+      gateway.config.proxy_config:
+        general_settings:
+          master_key: "<path:secret/data/litellm#master_key>"
+          alerting_url: "https://hooks.example.com/a?x=1&y=2"
+        model_list:
+          - model_name: chart-cost-check
+            litellm_params:
+              model: openai/chart-cost-check
+              input_cost_per_token: 0.000004
+    asserts:
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  master_key: <path:secret/data/litellm#master_key>$'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^  alerting_url: https://hooks\.example\.com/a\?x=1&y=2$'
+      - matchRegex:
+          path: data["config.yaml"]
+          pattern: '(?m)^ +input_cost_per_token: 4\.0e-06$'
   - it: should render only the common labels and no annotations by default
     asserts:
       - isKind:

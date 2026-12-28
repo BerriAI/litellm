@@ -338,6 +338,24 @@ def test_json_formatter_extra_component_not_overwritten():
     assert obj["component"] == "auth-service", f"User-supplied component was overwritten, got {obj['component']!r}"
 
 
+@pytest.mark.parametrize("level", (logging.DEBUG, logging.INFO, logging.WARNING, logging.ERROR, logging.CRITICAL))
+def test_json_formatter_severity_is_the_record_level(level: int):
+    """Cloud Run promotes a top-level `severity` to the entry's severity, so it must be the record's own level
+    even when the message or an extra carries a `severity` key of its own."""
+    record: Final = logging.LogRecord(
+        name="LiteLLM",
+        level=level,
+        pathname="",
+        lineno=0,
+        msg='{"severity": "NOTICE"}',
+        args=(),
+        exc_info=None,
+    )
+    record.severity = "ALERT"
+    obj: Final = json.loads(JsonFormatter().format(record))
+    assert (obj["level"], obj["severity"]) == (logging.getLevelName(level), logging.getLevelName(level))
+
+
 def test_initialize_loggers_with_handler_sets_propagate_false():
     """
     Test that the initialize_loggers_with_handler function sets propagate to False for all loggers
@@ -1195,8 +1213,8 @@ def test_stamped_record_is_not_scanned_again(monkeypatch):
 
 
 def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
-    """The stamp is a private sentinel, so a caller passing extra={"litellm_redacted": True}
-    still gets the full scrub, and only the filter's own stamp lets a later pass skip it."""
+    """The filter tracks scrubbed records itself, so a caller passing extra={"litellm_redacted": True}
+    still gets the full scrub, and only the filter's own pass lets a later one skip it."""
     counting = _CountingPattern(secret_redaction._SECRET_RE)
     monkeypatch.setenv("LITELLM_RUST", "0")
     monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
@@ -1210,6 +1228,40 @@ def test_caller_supplied_stamp_never_skips_the_scrub(monkeypatch):
 
     assert SecretRedactionFilter().filter(record) is True
     assert counting.calls == 1
+
+
+def test_scrubbed_record_gains_no_attribute_for_other_handlers_to_export(monkeypatch):
+    """Handlers outside litellm, such as OpenTelemetry's LoggingHandler, export every extra record
+    attribute as log data, so scrubbing must not add one, and the later pass still skips the rescan."""
+    counting = _CountingPattern(secret_redaction._SECRET_RE)
+    monkeypatch.setenv("LITELLM_RUST", "0")
+    monkeypatch.setattr(secret_redaction, "_SECRET_RE", counting)
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    record = _make_record(logging.INFO, "Application startup complete.")
+    attributes_before = set(vars(record))
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert set(vars(record)) == attributes_before
+    assert counting.calls == 1
+
+
+def test_record_class_without_a_hash_is_still_scrubbed(monkeypatch):
+    """A record factory may return a LogRecord subclass that defines __eq__ and so has no hash."""
+
+    class RecordWithEquality(logging.LogRecord):
+        def __eq__(self, other: object) -> bool:
+            return self is other
+
+    monkeypatch.setattr("litellm._logging._ENABLE_SECRET_REDACTION", True)
+    secret = "sk-" + "9876567890" + "abcdefghij"
+    record = RecordWithEquality("uvicorn.error", logging.INFO, __file__, 1, "api_key=%s", (secret,), None)
+
+    assert SecretRedactionFilter().filter(record) is True
+    assert SecretRedactionFilter().filter(record) is True
+
+    assert secret not in record.getMessage()
 
 
 def test_stack_info_is_scrubbed_before_the_plain_formatter(monkeypatch):
@@ -1965,6 +2017,47 @@ def test_print_startup_message_writes_the_banner_as_utf8_to_an_ascii_stdout(monk
     print_startup_message(f"\n{LITELLM_BANNER}\n")
 
     assert raw.getvalue().decode("utf-8") == f"\n{LITELLM_BANNER}\n\n"
+
+
+def test_print_startup_message_replaces_characters_a_cp1252_stdout_cannot_encode(monkeypatch: pytest.MonkeyPatch):
+    """A Windows proxy with redirected output writes stdout as cp1252, and a startup line that codec cannot
+    encode must not stop the boot."""
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    print_startup_message("    \u20ac5 caf\u00e9-\u6a21\u578b")
+
+    assert raw.getvalue().decode("cp1252") == "    \u20ac5 caf\u00e9-??\n"
+
+
+def test_print_startup_message_writes_the_fallback_to_a_stdout_that_cannot_encode_the_message(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(litellm, "json_logs", False)
+    monkeypatch.setattr(litellm, "suppress_startup_output", False)
+    raw: Final = BytesIO()
+    monkeypatch.setattr(sys, "stdout", TextIOWrapper(raw, encoding="cp1252", errors="strict"))
+
+    print_startup_message(f"\n{LITELLM_BANNER}\n", unencodable_fallback="\n\u20ac LiteLLM \u2588\n")
+
+    assert raw.getvalue().decode("cp1252") == "\n\u20ac LiteLLM ?\n\n"
+
+
+def test_print_startup_message_keeps_the_message_over_its_fallback_in_json_mode(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    """A JSON record escapes every non-ASCII character, so the output's encoding never forces the fallback."""
+    monkeypatch.setattr(litellm, "json_logs", True)
+    monkeypatch.setattr(sys, "excepthook", sys.excepthook)
+    turn_on_json()
+
+    print_startup_message(f"\n{LITELLM_BANNER}\n", unencodable_fallback="LiteLLM")
+
+    out, _ = capfd.readouterr()
+    lines: Final = [raw for raw in out.splitlines() if raw.strip()]
+    assert [json.loads(line)["message"] for line in lines] == [LITELLM_BANNER]
 
 
 @pytest.mark.parametrize("json_logs", [False, True])

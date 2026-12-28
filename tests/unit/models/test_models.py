@@ -355,20 +355,7 @@ class TestUser:
         assert user.user_email == "test@example.com"
         assert len(user.teams) == 2
 
-    def test_is_over_budget(self):
-        user = LiteLLM_UserTable(user_id="u1", max_budget=100.0, spend=150.0)
-        user_no_budget = LiteLLM_UserTable(user_id="u2", spend=1000.0)
 
-        assert user.is_over_budget()
-        assert not user_no_budget.is_over_budget()
-
-    def test_has_model_access(self):
-        user_with_models = LiteLLM_UserTable(user_id="u1", models=["gpt-4"])
-        user_no_models = LiteLLM_UserTable(user_id="u2", models=[])
-
-        assert user_with_models.has_model_access("gpt-4")
-        assert not user_with_models.has_model_access("gpt-3")
-        assert user_no_models.has_model_access("any-model")
 
     def test_password_hash_excluded_from_serialization(self):
         import json

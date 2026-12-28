@@ -93,6 +93,9 @@ class BaseTextToSpeechConfig(ABC):
         """
         return {}
 
+    def transform_caller_headers(self, headers: Mapping[str, object]) -> Mapping[str, object]:
+        return headers
+
     @abstractmethod
     def get_complete_url(
         self,

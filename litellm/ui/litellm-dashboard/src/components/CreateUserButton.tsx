@@ -2,7 +2,7 @@ import { availableRoleDisplayLabel } from "@/utils/roles";
 import { useQueryClient } from "@tanstack/react-query";
 import { useOrganizations } from "@/app/(dashboard)/hooks/organizations/useOrganizations";
 import { MultiSelect } from "@/components/shared/MultiSelect";
-import { FieldGroup } from "@/components/ui/field";
+import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { FormField } from "@/components/shared/form/FormField";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -15,10 +15,14 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import { Alert, AlertDescription, AlertTitle } from "@/components/shared/Alert";
 import { ChevronRight, CircleHelp, Info, UserPlus } from "lucide-react";
 import React, { useEffect, useState } from "react";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 import TeamDropdown from "./common_components/team_dropdown";
 import { getModelDisplayName } from "./key_team_helpers/fetch_available_models_team_key";
+import { BudgetWindowEntry, BudgetWindowsEditor } from "./key_team_helpers/BudgetWindowsEditor";
+import { hasIncompleteBudgetLimits } from "./key_team_helpers/budgetLimitsPayload";
+import { ModelMaxBudget, ModelMaxBudgetField } from "./key_team_helpers/ModelMaxBudgetEditor";
 import { toast } from "@/lib/toast";
 import {
   getProxyBaseUrl,
@@ -51,6 +55,7 @@ interface CreateuserProps {
   possibleUIRoles: null | Record<string, Record<string, string>>;
   onUserCreated?: (userId: string) => void;
   isEmbedded?: boolean;
+  premiumUser?: boolean;
 }
 
 // Define an interface for the UI settings
@@ -132,8 +137,10 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
   possibleUIRoles,
   onUserCreated,
   isEmbedded = false,
+  premiumUser = false,
 }) => {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const queryClient = useQueryClient();
   const [uiSettings, setUISettings] = useState<UISettings | null>(null);
   const defaultValues = isEmbedded ? EMBEDDED_DEFAULTS : STANDALONE_DEFAULTS;
@@ -142,6 +149,8 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
   const [isModalVisible, setIsModalVisible] = useState(false);
   const [apiuser, setApiuser] = useState<boolean>(false);
   const [userModels, setUserModels] = useState<string[]>([]);
+  const [budgetLimits, setBudgetLimits] = useState<BudgetWindowEntry[]>([]);
+  const [modelMaxBudget, setModelMaxBudget] = useState<ModelMaxBudget>({});
   const [isPersonalKeyOpen, setIsPersonalKeyOpen] = useState(false);
   const [isInvitationLinkModalVisible, setIsInvitationLinkModalVisible] = useState(false);
   const [invitationLinkData, setInvitationLinkData] = useState<InvitationLink | null>(null);
@@ -163,8 +172,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
           availableModels.push(model.id);
         }
         setUserModels(availableModels);
-        const uiSettingsResponse = await getProxyUISettings(accessToken);
-        setUISettings(uiSettingsResponse);
+        if (!controlPlane) setUISettings(await getProxyUISettings(accessToken));
       } catch (error) {
         console.error("Error fetching model data:", error);
       }
@@ -177,16 +185,43 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
   const handleCancel = () => {
     setIsModalVisible(false);
     setApiuser(false);
+    setBudgetLimits([]);
+    setModelMaxBudget({});
     form.reset(defaultValues);
   };
 
-  const handleCreate = async (formValues: CreateUserFormValues) => {
+  const showInvitationLink = (userId: string) => {
+    if (controlPlane) return;
+    if (uiSettings?.SSO_ENABLED) {
+      setInvitationLinkData(buildSsoInvitationLink(userId, userID));
+      setIsInvitationLinkModalVisible(true);
+    } else {
+      invitationCreateCall(accessToken, userId).then((data) => {
+        data.has_user_setup_sso = false;
+        setInvitationLinkData(data);
+        setIsInvitationLinkModalVisible(true);
+      });
+    }
+  };
+
+  const validateCreateInputs = (formValues: CreateUserFormValues): boolean => {
     if (formValues.supply_user_id && !formValues.user_id?.trim()) {
       form.setError("user_id", { message: t("users.createUser.fields.userIdRequired") }, { shouldFocus: true });
-      return;
+      return false;
     }
     if (formValues.supply_user_id && formValues.user_id?.includes("\u0000")) {
       form.setError("user_id", { message: t("users.createUser.fields.userIdContainsNul") }, { shouldFocus: true });
+      return false;
+    }
+    if (hasIncompleteBudgetLimits(budgetLimits)) {
+      toast.fromError(t("keyTeamHelpers.budgetWindowsEditor.incompleteError"));
+      return false;
+    }
+    return true;
+  };
+
+  const handleCreate = async (formValues: CreateUserFormValues) => {
+    if (!validateCreateInputs(formValues)) {
       return;
     }
     try {
@@ -194,7 +229,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
       if (!isEmbedded) {
         setIsModalVisible(true);
       }
-      const payload = buildCreateUserPayload(formValues, isPersonalKeyOpen);
+      const payload = buildCreateUserPayload(formValues, isPersonalKeyOpen, budgetLimits, modelMaxBudget);
       const response = await userCreateCall(accessToken, null, payload);
       await queryClient.invalidateQueries({ queryKey: ["userList"] });
       setApiuser(true);
@@ -202,22 +237,17 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
 
       if (onUserCreated && isEmbedded) {
         onUserCreated(user_id);
+        setBudgetLimits([]);
+        setModelMaxBudget({});
         form.reset(defaultValues);
         return;
       }
 
-      if (!uiSettings?.SSO_ENABLED) {
-        invitationCreateCall(accessToken, user_id).then((data) => {
-          data.has_user_setup_sso = false;
-          setInvitationLinkData(data);
-          setIsInvitationLinkModalVisible(true);
-        });
-      } else {
-        setInvitationLinkData(buildSsoInvitationLink(user_id, userID));
-        setIsInvitationLinkModalVisible(true);
-      }
+      showInvitationLink(user_id);
 
       toast.success(t("users.createUser.toasts.created"));
+      setBudgetLimits([]);
+      setModelMaxBudget({});
       form.reset(defaultValues);
       localStorage.removeItem("userData" + userID);
     } catch (error: any) {
@@ -339,7 +369,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
     return (
       <TooltipProvider>
         <form onSubmit={form.handleSubmit(handleCreate)}>
-          <EmailInvitationsNotice />
+          {!controlPlane && <EmailInvitationsNotice />}
           <FieldGroup>
             {userEmailField}
             {userIdField}
@@ -369,7 +399,7 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
           </DialogHeader>
           <div className="flex flex-col gap-3">
             <p className="mb-1 text-sm text-foreground">{t("users.createUser.subtitle")}</p>
-            <EmailInvitationsNotice />
+            {!controlPlane && <EmailInvitationsNotice />}
           </div>
           <TooltipProvider>
             <form onSubmit={form.handleSubmit(handleCreate)}>
@@ -416,6 +446,24 @@ export const CreateUserButton: React.FC<CreateuserProps> = ({
                     </Select>
                   )}
                 </FormField>
+
+                <Field>
+                  <FieldLabel>
+                    {labelWithHint(
+                      t("keyDetail.keyEditView.fields.budgetWindows"),
+                      t("keyDetail.keyEditView.fields.budgetWindowsHint"),
+                    )}
+                  </FieldLabel>
+                  <BudgetWindowsEditor value={budgetLimits} onChange={setBudgetLimits} />
+                </Field>
+
+                <ModelMaxBudgetField
+                  premiumUser={premiumUser}
+                  value={modelMaxBudget}
+                  onChange={setModelMaxBudget}
+                  availableModels={userModels}
+                  hint={t("users.editView.fields.modelMaxBudgetHint")}
+                />
 
                 {metadataField}
                 {sendInviteEmailField}

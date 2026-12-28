@@ -87,6 +87,10 @@ COMPACTED_HISTORY = [
             "data:application/pdf;base64,JVBERi0=",
             {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBERi0="}},
         ),
+        (
+            {"url": "data:image/png;base64,aW1hZ2U=", "audio_metadata": "bad", "video_metadata": 5},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aW1hZ2U="}},
+        ),
     ),
 )
 def test_count_translates_openai_images_without_mutating_input(
@@ -761,6 +765,43 @@ async def test_counter_sends_chat_tool_use_in_the_shape_chat_inference_sends(
         },
     )
     assert _CHAT_TOOL_TURNS == original
+
+
+_ECHOED_REASONING: Final = "The user wants SF weather, so I call get_weather."
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("httpx_transport_clients")
+@pytest.mark.parametrize(
+    "reasoning",
+    (
+        pytest.param({"reasoning_content": _ECHOED_REASONING}, id="reasoning_content"),
+        pytest.param(
+            {"thinking_blocks": [{"type": "thinking", "thinking": _ECHOED_REASONING, "signature": None}]},
+            id="unsigned_thinking_blocks",
+        ),
+    ),
+)
+async def test_counter_leaves_echoed_unsigned_reasoning_out_of_a_chat_count_since_a_count_is_never_resent(
+    reasoning: dict[str, JsonValue],
+) -> None:
+    tool: Final[dict[str, JsonValue]] = {
+        "type": "function",
+        "function": {"name": "get_weather", "description": "Look up the weather", "parameters": _WEATHER_SCHEMA},
+    }
+    with_reasoning: Final = [*_CHAT_TOOL_TURNS[:2], {**_CHAT_TOOL_TURNS[2], **reasoning}, _CHAT_TOOL_TURNS[3]]
+    count_endpoint: Final = "https://gateway.example/v1/messages/count_tokens"
+
+    result, counted = await _counted_body(
+        AnthropicTokenCounter, count_endpoint, with_reasoning, [tool], "openai", model="house-model"
+    )
+    _, without_reasoning = await _counted_body(
+        AnthropicTokenCounter, count_endpoint, _CHAT_TOOL_TURNS, [tool], "openai", model="house-model"
+    )
+
+    assert result is not None
+    assert result.error is not True
+    assert counted == without_reasoning
 
 
 _ANTHROPIC_TOOL_USE: Final[list[dict[str, JsonValue]]] = [

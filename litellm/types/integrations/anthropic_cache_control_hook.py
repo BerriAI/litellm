@@ -20,6 +20,7 @@ class CacheControlMessageInjectionPoint(TypedDict):
     _litellm_openai_dialect: NotRequired[ReadOnly[bool]]
     _litellm_external_breakpoints: NotRequired[ReadOnly[int]]
     _litellm_custom_llm_provider: NotRequired[ReadOnly[str]]
+    _litellm_base_model: NotRequired[ReadOnly[str]]
 
 
 class CacheControlToolConfigInjectionPoint(TypedDict):
@@ -30,6 +31,7 @@ class CacheControlToolConfigInjectionPoint(TypedDict):
     _litellm_openai_dialect: NotRequired[ReadOnly[bool]]
     _litellm_external_breakpoints: NotRequired[ReadOnly[int]]
     _litellm_custom_llm_provider: NotRequired[ReadOnly[str]]
+    _litellm_base_model: NotRequired[ReadOnly[str]]
 
 
 CacheControlInjectionPoint = CacheControlMessageInjectionPoint | CacheControlToolConfigInjectionPoint

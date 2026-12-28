@@ -63,6 +63,9 @@ AuthorizationCodeTokenOutcome: TypeAlias = (
     AuthorizationCodeTokenSuccess | AuthorizationCodeTokenDenied | AuthorizationCodeTokenUnreachable
 )
 TokenEndpointPost: TypeAlias = Callable[[str, dict[str, str], dict[str, str]], Awaitable[AuthorizationCodeTokenOutcome]]
+ServerTokenEndpointPost: TypeAlias = Callable[
+    ["MCPServer", str, dict[str, str], dict[str, str]], Awaitable[AuthorizationCodeTokenOutcome]
+]
 
 
 class CredentialPersist(Protocol):
@@ -121,6 +124,7 @@ class AuthorizationCodeRefresher:
         revoke: CredentialRevoker | None = None,
         clock: Callable[[], float] = time.time,
         identity_validator: BindingValidator = enforce_oauth_identity_binding,
+        post_for_server: ServerTokenEndpointPost | None = None,
     ) -> None:
         self._server_lookup = server_lookup
         self._token_endpoint = token_endpoint
@@ -128,6 +132,7 @@ class AuthorizationCodeRefresher:
         self._revoke = revoke
         self._clock = clock
         self._identity_validator = identity_validator
+        self._post_for_server = post_for_server
 
     async def refresh(self, user_id: str, server_id: str, token: OAuthToken) -> Result[OAuthToken, CredError]:
         try:
@@ -174,7 +179,11 @@ class AuthorizationCodeRefresher:
             "refresh_token": token.refresh_token,
             **token_request.body,
         }
-        outcome: Final = await self._token_endpoint(token_url, form, token_request.headers)
+        outcome: Final = (
+            await self._post_for_server(server, token_url, form, token_request.headers)
+            if self._post_for_server is not None
+            else await self._token_endpoint(token_url, form, token_request.headers)
+        )
         match outcome:
             case AuthorizationCodeTokenUnreachable():
                 return Error(
@@ -274,7 +283,8 @@ class AuthorizationCodeRefresher:
             )
         is_http_200_error: Final = status_code == 200 and (bool(error) or body.get("ok") is False)
         is_explicit_401_error: Final = status_code == 401 and bool(error)
-        if status_code == 400 or is_explicit_401_error or is_http_200_error:
+        is_forbidden_invalid_grant: Final = status_code == 403 and error_code == "invalid_grant"
+        if any((status_code == 400, is_explicit_401_error, is_http_200_error, is_forbidden_invalid_grant)):
             return (
                 CredError.of_unauthorized("The upstream OAuth grant is no longer valid; sign in again."),
                 True,

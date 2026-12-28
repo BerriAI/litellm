@@ -109,9 +109,9 @@ def test_anthropic_count_tokens_forwards_body_and_refuses_a_key_without_model_ac
             assert len(requests) == 1, requests
 
             restricted_client: Final = _client(gateway, restricted_key)
-            with pytest.raises(anthropic.PermissionDeniedError) as raised:
+            with pytest.raises(anthropic.NotFoundError) as raised:
                 _sdk_count(restricted_client, model, spelling, _COUNT_BETA)
-            assert raised.value.status_code == 403, raised.value.response.text
+            assert raised.value.status_code == 404, raised.value.response.text
             assert model in raised.value.message, raised.value.message
             assert wire.drain() == ()
 

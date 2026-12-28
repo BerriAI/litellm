@@ -4,6 +4,7 @@ import HomeLanding from "@/app/(dashboard)/home/_components/HomeLanding";
 import LoadingScreen from "@/components/common_components/LoadingScreen";
 import { getRuntimeBackendBaseUrl, getUiPageUrl, proxyBaseUrl } from "@/components/networking";
 import { useAuth } from "@/contexts/AuthContext";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
 import {
   buildLoginUrlWithReturn,
   consumeReturnUrl,
@@ -18,6 +19,7 @@ import { Suspense, useEffect, useRef } from "react";
 
 function CreateKeyPageContent() {
   const { authLoading, token } = useAuth();
+  const controlPlane = useControlPlane();
 
   const router = useRouter();
   const searchParams = useSearchParams()!;
@@ -25,7 +27,7 @@ function CreateKeyPageContent() {
   // Track if we've already attempted a return URL redirect to prevent race conditions
   const hasAttemptedReturnRedirectRef = useRef(false);
 
-  const redirectToLogin = authLoading === false && token === null;
+  const redirectToLogin = !controlPlane && authLoading === false && token === null;
 
   useEffect(() => {
     if (redirectToLogin) {

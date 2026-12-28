@@ -17,17 +17,21 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// These counts over `earlier` ones, a count this event does not carry kept from them.
+    /// These counts over `earlier` ones, a count this event does not carry kept from them. A later prompt count of 0
+    /// is a gateway's placeholder for one it does not carry, where a later output count of 0 is the output.
     pub(crate) fn over(self, earlier: Self) -> Self {
+        let prompt = |later: Option<u64>, earlier| later.filter(|count| *count > 0).or(earlier);
         Self {
-            input_tokens: self.input_tokens.or(earlier.input_tokens),
+            input_tokens: prompt(self.input_tokens, earlier.input_tokens),
             output_tokens: self.output_tokens.or(earlier.output_tokens),
-            cache_creation_input_tokens: self
-                .cache_creation_input_tokens
-                .or(earlier.cache_creation_input_tokens),
-            cache_read_input_tokens: self
-                .cache_read_input_tokens
-                .or(earlier.cache_read_input_tokens),
+            cache_creation_input_tokens: prompt(
+                self.cache_creation_input_tokens,
+                earlier.cache_creation_input_tokens,
+            ),
+            cache_read_input_tokens: prompt(
+                self.cache_read_input_tokens,
+                earlier.cache_read_input_tokens,
+            ),
         }
     }
 
@@ -121,6 +125,40 @@ mod tests {
 
     /// A stream cut short reports `message_start`'s placeholder of 2 output tokens, which the
     /// output its meter counted replaces, so the spend log and the limits count what was billed.
+    #[rstest]
+    #[case::a_final_usage_zeroing_the_prompt_counts(Some(0), Some(50), Some(1_000), Some(50))]
+    #[case::a_final_usage_without_the_prompt_counts(None, Some(50), Some(1_000), Some(50))]
+    #[case::a_final_usage_restating_the_prompt_counts(Some(1_200), Some(50), Some(1_200), Some(50))]
+    #[case::a_final_usage_reporting_no_output(None, Some(0), Some(1_000), Some(0))]
+    fn a_later_usage_keeps_the_prompt_counts_it_does_not_carry(
+        #[case] later_prompt: Option<u64>,
+        #[case] later_output: Option<u64>,
+        #[case] prompt: Option<u64>,
+        #[case] output: Option<u64>,
+    ) {
+        let started = Counts {
+            input_tokens: Some(1_000),
+            output_tokens: Some(2),
+            cache_creation_input_tokens: Some(1_000),
+            cache_read_input_tokens: Some(1_000),
+        };
+        let later = Counts {
+            input_tokens: later_prompt,
+            output_tokens: later_output,
+            cache_creation_input_tokens: later_prompt,
+            cache_read_input_tokens: later_prompt,
+        };
+        assert_eq!(
+            later.over(started),
+            Counts {
+                input_tokens: prompt,
+                output_tokens: output,
+                cache_creation_input_tokens: prompt,
+                cache_read_input_tokens: prompt,
+            }
+        );
+    }
+
     #[rstest]
     #[case::a_meter_that_counted_the_output(Some(metered(Some(11))), Some(11))]
     #[case::a_meter_that_names_no_output(Some(metered(None)), Some(2))]

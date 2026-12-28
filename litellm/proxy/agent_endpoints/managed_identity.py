@@ -17,9 +17,10 @@ from litellm.types.proxy.agent_identity import (
     AgentSubject,
     EntraIdentityConfig,
     OktaIdentityConfig,
+    is_okta_custom_issuer,
 )
 
-_MODE: Final = TypeAdapter(AgentExecutionMode)
+_MODE: Final[TypeAdapter[AgentExecutionMode]] = TypeAdapter(AgentExecutionMode)
 
 
 class IdentityFields(TypedDict, total=False):
@@ -28,6 +29,7 @@ class IdentityFields(TypedDict, total=False):
     client_id: ReadOnly[str]
     issuer: ReadOnly[str]
     service_principal_id: ReadOnly[str | None]
+    workload_principal_id: ReadOnly[str | None]
     required_roles: ReadOnly[tuple[str, ...]]
     required_scopes: ReadOnly[tuple[str, ...]]
     active: ReadOnly[bool]
@@ -57,7 +59,7 @@ class IdentityHistoryEntry(IdentityHistoryKey):
 
 
 class IdentityHistoryWrite(TypedDict):
-    create: ReadOnly[IdentityHistoryEntry]
+    create: ReadOnly[tuple[IdentityHistoryEntry, ...]]
 
 
 class ManagedWriteFields(TypedDict, total=False):
@@ -78,8 +80,6 @@ def _configuration_failure(
     enabling_without_binding: bool,
 ) -> AgentIdentityFailure | None:
     provider: Final = identity.provider if identity is not None else None
-    if provider == "okta" and mode != "autonomous":
-        return AgentIdentityFailure(message="Okta agent identities support autonomous mode only")
     service_principal: Final = (
         identity.service_principal_id if isinstance(identity, (EntraIdentityConfig, AgentIdentityBinding)) else None
     )
@@ -92,6 +92,16 @@ def _configuration_failure(
     ):
         return AgentIdentityFailure(message="Bind an identity before enabling this managed agent")
     return None
+
+
+def _cannot_sign_in(
+    identity: EntraIdentityConfig | OktaIdentityConfig | AgentIdentityBinding | None, mode: AgentExecutionMode
+) -> bool:
+    if identity is None or identity.provider != "okta" or mode != "autonomous":
+        return False
+    if isinstance(identity, AgentIdentityBinding) and not identity.active:
+        return False
+    return not is_okta_custom_issuer(identity.issuer)
 
 
 def managed_write_fields(
@@ -123,6 +133,16 @@ def managed_write_fields(
         identity_fields: Final = _identity_write(identity, existing, okta_orgs) if "identity" in incoming else empty
         if isinstance(identity_fields, AgentIdentityFailure):
             return identity_fields
+        if _cannot_sign_in(current_identity, mode) and not (
+            existing is not None and _cannot_sign_in(existing.identity, existing.execution_mode)
+        ):
+            return AgentIdentityFailure(
+                message=(
+                    "Autonomous mode requires a custom Okta authorization server issuer "
+                    "(https://<org>/oauth2/<id>). Use one, or set execution_mode to "
+                    "delegated (on behalf of a user) or both"
+                )
+            )
         result: Final[ManagedWriteFields] = {
             **({"enabled": incoming["enabled"] is True} if "enabled" in incoming else {}),
             **({"execution_mode": mode} if "execution_mode" in incoming else {}),
@@ -149,6 +169,18 @@ def _tenant(
     return org
 
 
+def is_unchanged_active_identity(
+    identity: EntraIdentityConfig | OktaIdentityConfig, existing: AgentResponse | None
+) -> bool:
+    fields: Final[Mapping[str, object]] = identity.model_dump()
+    return bool(
+        existing
+        and existing.identity
+        and existing.identity.active
+        and all(getattr(existing.identity, name) == value for name, value in fields.items())
+    )
+
+
 def _identity_write(
     identity: EntraIdentityConfig | OktaIdentityConfig | None,
     existing: AgentResponse | None,
@@ -164,26 +196,29 @@ def _identity_write(
             **({"identity_managed": True, "enabled": False} if existing and existing.identity_managed else {}),
         }
         return unbind
+    unchanged_fields: Final = is_unchanged_active_identity(identity, existing)
     tenant: Final = _tenant(identity, okta_orgs)
     if isinstance(tenant, AgentIdentityFailure):
+        if unchanged_fields:
+            unchanged_removed: Final[ManagedWriteFields] = {}
+            return unchanged_removed
         return tenant
-    if (
-        existing
-        and existing.identity
-        and existing.identity.active
-        and all(
-            getattr(existing.identity, name) == value
-            for name, value in {**identity.model_dump(), "tenant_id": tenant}.items()
-        )
-    ):
+    if unchanged_fields and existing and existing.identity and existing.identity.tenant_id == tenant:
         unchanged: Final[ManagedWriteFields] = {}
         return unchanged
     entra: Final = identity if isinstance(identity, EntraIdentityConfig) else None
+    okta: Final = identity if isinstance(identity, OktaIdentityConfig) else None
+    client_ids: Final = (
+        tuple(dict.fromkeys((identity.client_id, okta.workload_principal_id)))
+        if okta is not None and okta.workload_principal_id is not None
+        else (identity.client_id,)
+    )
     binding: Final[IdentityFields] = {
         "provider": identity.provider,
         "tenant_id": tenant,
         "client_id": identity.client_id,
         "service_principal_id": entra.service_principal_id if entra else None,
+        "workload_principal_id": okta.workload_principal_id if okta else None,
         "required_roles": entra.required_roles if entra else (),
         "required_scopes": identity.required_scopes,
         "issuer": identity.issuer,
@@ -193,12 +228,12 @@ def _identity_write(
     }
     result: Final[ManagedWriteFields] = {
         "retired_identities": {
-            "create": {
-                "provider": identity.provider,
-                "issuer": identity.issuer,
-                "tenant_id": tenant,
-                "client_id": identity.client_id,
-            }
+            "create": tuple(
+                IdentityHistoryEntry(
+                    provider=identity.provider, issuer=identity.issuer, tenant_id=tenant, client_id=client
+                )
+                for client in client_ids
+            )
         },
         "identity_managed": True,
         "identity": {"upsert": {"create": binding, "update": binding}} if existing else {"create": binding},

@@ -339,6 +339,7 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
     {
         "aws_batch_role_arn": "arn:aws:iam::000000000000:role/wire",
         "aws_bedrock_control_plane_endpoint": "https://bedrock.wire.invalid",
+        "aws_bedrock_control_plane_regional_fallback": False,
         "s3_bucket_name": "wire-bucket",
         "s3_region_name": "us-east-1",
         "s3_endpoint_url": "https://s3.wire.invalid",
@@ -356,7 +357,9 @@ WALK_SEEDS: Final[Mapping[str, object]] = MappingProxyType(
         "rpd": 7,
         "tpd": 7,
         "daily_reset_time": "00:00",
+        "tpm_counts_cached_tokens": False,
         "kubernetes_pod_discovery": True,
+        "check_provider_endpoint": True,
         "default_api_key_rpm_limit": 7,
         "default_api_key_tpm_limit": 7,
         "max_parallel_requests": 1,
@@ -524,22 +527,26 @@ BEDROCK_ROUTES: Final = MappingProxyType(
         "agent": _bedrock("agent/AGENTID/ALIASID"),
         "agentcore": _bedrock("agentcore/arn:aws:bedrock-agentcore:us-east-1:000000000000:runtime/wire"),
         **{f"invoke/{family}": _bedrock(f"invoke/{model}") for family, model in BEDROCK_INVOKE_MODELS.items()},
+        "invoke/qwen_openai_chat_body": _bedrock("invoke/qwen.qwen3-32b-v1:0"),
+        "invoke/mistral_openai_chat_body": _bedrock("invoke/mistral.mistral-large-3-675b-instruct"),
     }
 )
 BEDROCK_ROUTES_WITHOUT_CHAT: Final = MappingProxyType({"async_invoke": "starts an async job instead of a chat call"})
 
 API_BASE_CHAT_PROVIDERS: Final = (
     "abliteration", "ai21", "ai21_chat", "aiand", "aiml", "aiohttp_openai", "amazon_nova", "anthropic",
+    "anthropic_google_cloud",
     "anthropic_text", "apertis", "assemblyai", "azure_ai", "baseten", "bigmodel", "cerebras", "charity_engine",
     "chatgpt", "chutes", "clf_ai_gateway", "cloudflare", "codestral", "cognition", "cohere", "cohere_chat",
-    "cometapi", "compactifai", "coralbricks", "cortecs", "custom", "custom_openai", "darkbloom", "dashscope",
+    "cometapi", "compactifai", "coralbricks", "coreweave", "cortecs", "custom", "custom_openai", "cysuo",
+    "darkbloom", "dashscope",
     "databricks", "databricks_agent", "datarobot", "deepinfra", "deepseek", "docker_model_runner", "edenai",
     "empiriolabs", "empower", "featherless_ai", "fireworks_ai", "friendliai", "galadriel", "gemini", "github",
     "groq", "helicone", "heroku", "hosted_vllm", "hostinger_router", "huawei_maas", "huggingface", "hyperbolic",
     "inception", "inferenceapis", "kyma", "lambda_ai", "langflow", "langgraph", "lemonade", "libertai", "litellm_proxy",
     "llamafile", "lm_studio", "lyceum", "maritalk", "meta", "meta_llama", "minimax", "mistral", "modelscope",
-    "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "ollama",
-    "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
+    "moonshot", "morph", "nadir", "nano-gpt", "nebius", "neosantara", "novita", "nscale", "nvidia_nim", "oathbreaker",
+    "ollama", "ollama_chat", "oobabooga", "openai", "opencode_go", "openinfer", "openrouter", "ovhcloud", "parasail",
     "perplexity", "perplexity_orchestrator", "petals",
     "pinstripes", "poe", "prism", "publicai", "qwen_ai_platform", "qwencloud", "refuseless", "reka", "resetdata", "sail",
     "sambanova", "sarvam", "scaleway", "scx-ai", "snowflake", "streamlake", "synthetic", "tencent", "tensormesh",

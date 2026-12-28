@@ -4,7 +4,7 @@ import type { MCPServer, MCPTool, MCPToolset } from "@/components/mcp_tools/type
 import {
   fetchMCPServers,
   fetchMCPToolsets,
-  getGuardrailsList,
+  getUsableGuardrailsList,
   getPoliciesList,
   listMCPTools,
   tagListCall,
@@ -100,7 +100,9 @@ export function useGuardrailOptions(uiToken: string | null) {
   return useQuery<readonly PickerOption[]>({
     queryKey: ["playground", "guardrails", uiToken],
     queryFn: async () => {
-      const response: { guardrails?: { guardrail_name?: string | null }[] } = await getGuardrailsList(uiToken ?? "");
+      const response: { guardrails?: { guardrail_name?: string | null }[] } = await getUsableGuardrailsList(
+        uiToken ?? "",
+      );
       return (response.guardrails ?? []).flatMap((guardrail) =>
         guardrail.guardrail_name ? [{ value: guardrail.guardrail_name, label: guardrail.guardrail_name }] : [],
       );
