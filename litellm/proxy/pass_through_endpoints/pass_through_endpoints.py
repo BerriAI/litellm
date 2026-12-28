@@ -1142,17 +1142,18 @@ def _passthrough_google_model(url_route: str, google_provider: str | None) -> st
             return None
 
 
-async def _mark_refused_registration_failed(
+async def _failure_kwargs_for_refused_call(
     proxy_logging: "ProxyLogging",
     parsed_body: Mapping[str, object] | None,
-    upstream_kwargs_built: bool,
+    kwargs: Mapping[str, object] | None,
     logging_obj: LiteLLMLoggingObj | None,
-) -> None:
-    if upstream_kwargs_built or logging_obj is None:
-        return
-    await proxy_logging.update_request_status(
-        litellm_call_id=(parsed_body or {}).get("litellm_call_id", MISSING_CALL_ID), status="fail"
-    )
+    litellm_call_id: str,
+) -> Mapping[str, object]:
+    if kwargs is None and logging_obj is not None:
+        await proxy_logging.update_request_status(
+            litellm_call_id=(parsed_body or {}).get("litellm_call_id", MISSING_CALL_ID), status="fail"
+        )
+    return kwargs or {"litellm_call_id": litellm_call_id}
 
 
 def _build_passthrough_failure_request_payload(
@@ -2897,12 +2898,11 @@ async def pass_through_request(
         # Monitoring: Trigger post_call_failure_hook
         # for pass through endpoint failure
         #########################################################
-        await _mark_refused_registration_failed(
-            proxy_logging_obj, _RELAY_METADATA.validate_python(_parsed_body), kwargs is not None, logging_obj
-        )
         request_payload: Final = _build_passthrough_failure_request_payload(
             parsed_body=_parsed_body,
-            kwargs=kwargs or {"litellm_call_id": litellm_call_id},
+            kwargs=await _failure_kwargs_for_refused_call(
+                proxy_logging_obj, _RELAY_METADATA.validate_python(_parsed_body), kwargs, logging_obj, litellm_call_id
+            ),
             logging_obj=logging_obj,
             custom_llm_provider=custom_llm_provider,
             url=url,
