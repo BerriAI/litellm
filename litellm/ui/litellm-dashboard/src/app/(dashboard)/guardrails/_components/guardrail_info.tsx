@@ -3,6 +3,7 @@ import {
   getGuardrailInfo,
   getGuardrailProviderSpecificParams,
   getGuardrailUISettings,
+  modelAvailableCall,
   updateGuardrailCall,
 } from "@/components/networking";
 import { copyToClipboard as utilCopyToClipboard } from "@/utils/dataUtils";
@@ -49,6 +50,8 @@ import {
   withLatestOptionalParams,
 } from "./guardrailInfoMapper";
 import { createGuardrailInfoSchema } from "./guardrailInfoSchema";
+import { llmJudgeCriteriaProblem } from "./guardrailFormValidation";
+import LLMJudgeFields from "./llm_judge/LLMJudgeFields";
 import { GuardrailStreamScopeCaption, StreamScopeFormField } from "./StreamScopeFields";
 import GuardrailOptionalParams from "./guardrail_optional_params";
 import GuardrailProviderFields from "./guardrail_provider_fields";
@@ -82,6 +85,24 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const [loading, setLoading] = useState(true);
   const [isEditing, setIsEditing] = useState(false);
   const guardrailProvider = guardrailData?.litellm_params?.guardrail ?? null;
+  const isLlmJudge = guardrailProvider === "llm_as_a_judge";
+  const isToolPermission = guardrailProvider === "tool_permission";
+  const showProviderSettings = isToolPermission || isLlmJudge || guardrailProviderSpecificParams;
+  const [availableJudgeModels, setAvailableJudgeModels] = useState<string[]>([]);
+  useEffect(() => {
+    if (!isLlmJudge || !isEditing || !accessToken) return;
+    let current = true;
+    modelAvailableCall(accessToken, "", "")
+      .then((response) => {
+        if (current && response?.data) setAvailableJudgeModels(response.data.map((model: { id: string }) => model.id));
+      })
+      .catch(() => {});
+    return () => {
+      current = false;
+    };
+  }, [isLlmJudge, isEditing, accessToken]);
+  const storedJudgeModel = asText(guardrailData?.litellm_params?.judge_model);
+  const judgeModels = [...new Set([storedJudgeModel, ...availableJudgeModels].filter(Boolean))];
   const schema = useMemo(
     () =>
       createGuardrailInfoSchema({
@@ -289,6 +310,13 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
   const handleGuardrailUpdate = async (values: GuardrailFormValues) => {
     try {
       if (!accessToken) return;
+      if (isLlmJudge) {
+        const problem = llmJudgeCriteriaProblem(values.criteria ?? [], t);
+        if (problem) {
+          toast.error(problem);
+          return;
+        }
+      }
 
       const updateParams = {
         values,
@@ -536,7 +564,10 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                   <GuardrailSettingsActions
                     guardrail={guardrailData}
                     isEditing={isEditing}
-                    onEdit={() => setIsEditing(true)}
+                    onEdit={() => {
+                      if (isLlmJudge) form.reset(guardrailInfoToFormValues(guardrailData));
+                      setIsEditing(true);
+                    }}
                     onEditCode={() => setCustomCodeModalVisible(true)}
                     accessToken={accessToken}
                     onDeleted={onDeleted}
@@ -653,14 +684,15 @@ const GuardrailInfoView: React.FC<GuardrailInfoProps> = ({ guardrailId, onClose,
                           onUnsavedChanges={setHasUnsavedContentFilterChanges}
                         />
 
-                        {(guardrailData.litellm_params?.guardrail === "tool_permission" ||
-                          guardrailProviderSpecificParams) && (
+                        {showProviderSettings && (
                           <SectionHeading>{t("guardrails.info.settings.sections.providerSettings")}</SectionHeading>
                         )}
 
-                        {guardrailData.litellm_params?.guardrail === "tool_permission" ? (
+                        {isToolPermission && (
                           <ToolPermissionRulesEditor value={toolPermissionConfig} onChange={setToolPermissionConfig} />
-                        ) : (
+                        )}
+                        {isLlmJudge && <LLMJudgeFields availableModels={judgeModels} control={form.control} />}
+                        {!isToolPermission && !isLlmJudge && (
                           <>
                             {/* Provider-specific fields */}
                             <GuardrailProviderFields

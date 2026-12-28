@@ -3,7 +3,7 @@
 import type { ParseKeys } from "i18next";
 import { Plus, X } from "lucide-react";
 import React from "react";
-import { useController } from "react-hook-form";
+import { useController, useWatch } from "react-hook-form";
 import { Trans, useTranslation } from "react-i18next";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Button } from "@/components/ui/button";
@@ -81,7 +81,8 @@ const BoundedNumberInput: React.FC<BoundedNumberInputProps> = ({ control, min, m
 const LLMJudgeFields: React.FC<LLMJudgeFieldsProps> = ({ availableModels, control }) => {
   const { t } = useTranslation();
   const { field } = useController({ control, name: "criteria", defaultValue: DEFAULT_CRITERIA });
-  const criteria: GuardrailCriterion[] = Array.isArray(field.value) ? field.value : [];
+  const watchedCriteria = useWatch({ control, name: "criteria", defaultValue: field.value });
+  const criteria: GuardrailCriterion[] = Array.isArray(watchedCriteria) ? watchedCriteria : [];
   const setCriteria = field.onChange;
 
   const weightTotal = criteria.reduce((sum, entry) => sum + (Number(entry?.weight) || 0), 0);

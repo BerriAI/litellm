@@ -10,6 +10,7 @@ vi.mock("@/components/networking", () => ({
   getGuardrailUISettings: vi.fn(),
   getGuardrailProviderSpecificParams: vi.fn(),
   updateGuardrailCall: vi.fn(),
+  modelAvailableCall: vi.fn(),
 }));
 
 const stored = (nested: Record<string, unknown>) => ({
@@ -109,4 +110,54 @@ it("keeps a value typed before the page's own field list arrives", async () => {
   fireEvent.change(input, { target: { value: "9" } });
   await act(async () => pageList.resolve(providerParams));
   expect(screen.getByPlaceholderText("Sampling rate")).toHaveValue(9);
+});
+
+it("loads and saves the existing judge configuration without replacing untouched fields", async () => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue({});
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-new" }] });
+  const judge = {
+    ...stored({}),
+    litellm_params: {
+      guardrail: "llm_as_a_judge",
+      mode: "post_call",
+      default_on: true,
+      judge_model: "judge-stored",
+      overall_threshold: 67,
+      on_failure: "block",
+      criteria: [{ name: "Accuracy", weight: 100, description: "Check the facts" }],
+    },
+  };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue(judge);
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+
+  expect(await screen.findByLabelText("Judge Model")).toHaveValue("judge-stored");
+  expect(screen.getByLabelText("Minimum Score to Pass")).toHaveValue(67);
+  expect(screen.getByPlaceholderText("Criterion name (e.g. Policy accuracy)")).toHaveValue("Accuracy");
+  expect(screen.getByPlaceholderText("What should the judge check for this criterion?")).toHaveValue("Check the facts");
+
+  const weight = screen.getByPlaceholderText("e.g. 50");
+  await user.clear(weight);
+  await user.type(weight, "90");
+  expect(weight).toHaveValue(90);
+  await user.click(screen.getByText("Save Changes"));
+  expect(weight).toHaveValue(90);
+  expect(await screen.findByText(/Weights total: 90%/)).toBeVisible();
+  expect(networking.updateGuardrailCall).not.toHaveBeenCalled();
+  fireEvent.change(weight, { target: { value: "100" } });
+
+  fireEvent.change(screen.getByLabelText("Minimum Score to Pass"), { target: { value: "75" } });
+  fireEvent.change(screen.getByPlaceholderText("What should the judge check for this criterion?"), {
+    target: { value: "Check every fact" },
+  });
+  await user.click(screen.getByText("Save Changes"));
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2].litellm_params).toEqual({
+    overall_threshold: 75,
+    criteria: [{ name: "Accuracy", weight: 100, description: "Check every fact" }],
+  });
 });

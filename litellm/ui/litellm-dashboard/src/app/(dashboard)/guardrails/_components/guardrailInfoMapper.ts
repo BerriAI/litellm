@@ -88,6 +88,15 @@ export const guardrailInfoToFormValues = (guardrailData: any): GuardrailFormValu
     stream_scope_by_mode: streamScopeByModeFromConfig(storedParams?.stream_scope, toModeArray(storedParams?.mode)),
     guardrail_info: guardrailData.guardrail_info ? JSON.stringify(guardrailData.guardrail_info, null, 2) : "",
   };
+  if (storedParams?.guardrail === "llm_as_a_judge") {
+    return {
+      ...values,
+      judge_model: storedParams.judge_model,
+      overall_threshold: storedParams.overall_threshold ?? 80,
+      on_failure: storedParams.on_failure ?? "block",
+      criteria: storedParams.criteria ?? [],
+    };
+  }
   if (!storedParams?.optional_params) {
     return values;
   }
@@ -243,7 +252,28 @@ export const buildGuardrailUpdatePayload = ({
   );
 
   const isToolPermissionGuardrail = guardrailData.litellm_params?.guardrail === "tool_permission";
-  if (guardrailProviderSpecificParams && currentProvider && !isToolPermissionGuardrail) {
+  if (guardrailData.litellm_params?.guardrail === "llm_as_a_judge") {
+    const shown = guardrailInfoToFormValues(guardrailData);
+    const judgeParams = {
+      judge_model: values.judge_model,
+      overall_threshold: values.overall_threshold ?? 80,
+      on_failure: values.on_failure ?? "block",
+      criteria: values.criteria?.map(({ name, weight, description }) => ({
+        name,
+        weight: Number(weight),
+        description: description || "",
+      })),
+    };
+    Object.entries(judgeParams).forEach(([name, value]) => {
+      if (
+        values[name] !== undefined &&
+        value !== undefined &&
+        JSON.stringify(values[name]) !== JSON.stringify(shown[name])
+      ) {
+        updateData.litellm_params[name] = value;
+      }
+    });
+  } else if (guardrailProviderSpecificParams && currentProvider && !isToolPermissionGuardrail) {
     const providerKey = guardrail_provider_map[currentProvider]?.toLowerCase();
     const providerSpecificParams = guardrailProviderSpecificParams[providerKey] || {};
 

@@ -8,6 +8,7 @@ import {
 } from "./guardrail_info_helpers";
 import {
   isBlankGuardrailValue,
+  validateLlmJudgeFields,
   validateOptionalParams,
   validateProviderFields,
   type GuardrailProviderParamsMap,
@@ -21,41 +22,6 @@ interface AddGuardrailSchemaOptions {
   isToolPermissionProvider: boolean;
   t: TFunction;
 }
-
-const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunction, ctx: z.RefinementCtx) => {
-  if (isBlankGuardrailValue(values.judge_model)) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["judge_model"],
-      message: t("guardrails.llmJudge.judgeModel.required"),
-    });
-  }
-  const criteria = Array.isArray(values.criteria) ? values.criteria : [];
-  criteria.forEach((criterion, index) => {
-    const item = (criterion ?? {}) as Record<string, unknown>;
-    if (isBlankGuardrailValue(item.name)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["criteria", index, "name"],
-        message: t("guardrails.llmJudge.criteria.nameRequired"),
-      });
-    }
-    if (isBlankGuardrailValue(item.weight)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["criteria", index, "weight"],
-        message: t("guardrails.llmJudge.criteria.weightRequired"),
-      });
-    }
-    if (isBlankGuardrailValue(item.description)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["criteria", index, "description"],
-        message: t("guardrails.llmJudge.criteria.descriptionRequired"),
-      });
-    }
-  });
-};
 
 const validateStepZero = (
   values: Record<string, unknown>,

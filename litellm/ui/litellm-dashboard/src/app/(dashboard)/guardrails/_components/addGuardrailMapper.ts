@@ -21,7 +21,7 @@ import {
   decisionChecksProblem,
   type DecisionModelCheckDraft,
 } from "./decision_model/buildDecisionModelParams";
-import type { GuardrailProviderParamsMap } from "./guardrailFormValidation";
+import { llmJudgeCriteriaProblem, type GuardrailProviderParamsMap } from "./guardrailFormValidation";
 
 interface ContentFilterPatternInput {
   id: string;
@@ -225,16 +225,8 @@ export const buildAddGuardrailPayload = ({
 
   if (guardrailProvider === "llm_as_a_judge") {
     const criteria: GuardrailCriterion[] = (values.criteria as GuardrailCriterion[] | undefined) ?? [];
-    if (criteria.length === 0) {
-      return { ok: false, errorMessage: t("guardrails.addForm.toasts.criterionRequired") };
-    }
-    const weightTotal = criteria.reduce((sum, c) => sum + (Number(c?.weight) || 0), 0);
-    if (weightTotal !== 100) {
-      return {
-        ok: false,
-        errorMessage: t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal }),
-      };
-    }
+    const criteriaProblem = llmJudgeCriteriaProblem(criteria, t);
+    if (criteriaProblem) return { ok: false, errorMessage: criteriaProblem };
     guardrailData.litellm_params.judge_model = values.judge_model;
     guardrailData.litellm_params.overall_threshold = values.overall_threshold ?? 80;
     guardrailData.litellm_params.on_failure = values.on_failure ?? "block";

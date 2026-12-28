@@ -1,6 +1,6 @@
 import type { TFunction } from "i18next";
 import { z } from "zod";
-import { readRecord } from "./GuardrailFormField";
+import { readRecord, type GuardrailCriterion } from "./GuardrailFormField";
 import { shouldRenderContentFilterConfigSettings } from "./guardrail_info_helpers";
 
 const isPlainObject = (value: unknown): value is Record<string, unknown> =>
@@ -110,4 +110,45 @@ export const validateOptionalParams = (
       }
     }
   }
+};
+
+export const validateLlmJudgeFields = (values: Record<string, unknown>, t: TFunction, ctx: z.RefinementCtx) => {
+  if (isBlankGuardrailValue(values.judge_model)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["judge_model"],
+      message: t("guardrails.llmJudge.judgeModel.required"),
+    });
+  }
+  const criteria = Array.isArray(values.criteria) ? values.criteria : [];
+  criteria.forEach((criterion, index) => {
+    const item = (criterion ?? {}) as Record<string, unknown>;
+    if (isBlankGuardrailValue(item.name)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["criteria", index, "name"],
+        message: t("guardrails.llmJudge.criteria.nameRequired"),
+      });
+    }
+    if (isBlankGuardrailValue(item.weight)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["criteria", index, "weight"],
+        message: t("guardrails.llmJudge.criteria.weightRequired"),
+      });
+    }
+    if (isBlankGuardrailValue(item.description)) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["criteria", index, "description"],
+        message: t("guardrails.llmJudge.criteria.descriptionRequired"),
+      });
+    }
+  });
+};
+
+export const llmJudgeCriteriaProblem = (criteria: readonly GuardrailCriterion[], t: TFunction): string | null => {
+  if (criteria.length === 0) return t("guardrails.addForm.toasts.criterionRequired");
+  const weightTotal = criteria.reduce((sum, criterion) => sum + (Number(criterion?.weight) || 0), 0);
+  return weightTotal === 100 ? null : t("guardrails.addForm.toasts.criterionWeights", { total: weightTotal });
 };
