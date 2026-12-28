@@ -1308,6 +1308,18 @@ def _mapped_reasoning_effort(model: str, effort: str | Mapping[str, str], drop_p
     return mapped.get("reasoning_effort")
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_gpt_5_chat_without_a_cost_map_row_is_a_non_reasoning_model_like_on_openai(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delitem(litellm.model_cost, "snowflake/openai-gpt-5-chat", raising=False)
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort("openai-gpt-5-chat", "low", drop_params=False)
+    assert _mapped_reasoning_effort("openai-gpt-5-chat", "low", drop_params=True) is None
+    assert "stop" in SnowflakeConfig().get_supported_openai_params("openai-gpt-5-chat")
+
+
 def _tool_call_delta(index: int, name: str, arguments: str) -> dict[str, object]:
     return {
         "index": index,

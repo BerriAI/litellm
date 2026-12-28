@@ -136,10 +136,10 @@ def is_snowflake_claude_model(model: str) -> bool:
 
 
 def _is_openai_reasoning_model(name: str) -> bool:
-    """Without a cost map flag only GPT-4 is non-reasoning, so an unlisted model gets OpenAI's current behavior."""
+    """Without a cost map flag only GPT-4 and gpt-5-chat are non-reasoning, so an unlisted model gets OpenAI's current behavior."""
     row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
     flag: Final = row.get("supports_reasoning")
-    return flag if isinstance(flag, bool) else not name.startswith("openai-gpt-4")
+    return flag if isinstance(flag, bool) else not name.startswith(("openai-gpt-4", "openai-gpt-5-chat"))
 
 
 def _with_accepted_reasoning_effort(
