@@ -490,5 +490,23 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "iteracompute": {
+    "base_url": "https://api.iteracompute.com/v1",
+    "api_key_env": "ITERACOMPUTE_API_KEY",
+    "api_base_env": "ITERACOMPUTE_API_BASE",
+    "constraints": {
+      "cache_control_ttl": true
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    },
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ]
   }
 }
