@@ -34,12 +34,13 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
-from litellm.litellm_core_utils.core_helpers import finite_cost
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, finite_cost
 from litellm.llms.gemini.empty_image_response import is_answer_without_an_image
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.common_utils.proxy_rate_limit_error import ProxyRateLimitError
 from litellm.proxy.hooks.rate_limiter_utils import resolve_llm_provider_for_rate_limit
 from litellm.router_strategy.budget_limiter import cost_left_after_failed_attempts
+from litellm.types.utils import CallTypes
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import InternalUsageCache as _InternalUsageCache
@@ -147,7 +148,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         """
         max_budget = self._get_max_budget_per_session(user_api_key_dict)
 
-        session_id: Final = self._get_session_id(data)
+        session_id: Final = self._get_session_id(data, call_type)
 
         if max_budget is None or session_id is None:
             return None
@@ -243,19 +244,22 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
     ) -> None:
         await self.async_log_success_event(kwargs, response_obj, start_time, end_time)  # pyright: ignore[reportUnknownMemberType]  # the success hook keeps CustomLogger's unannotated signature
 
-    def _get_session_id(self, data: dict) -> str | None:
-        """Extract the session_id the call will be charged to, which the proxy keeps in litellm_metadata when present."""
-        litellm_metadata: Final = data.get("litellm_metadata") or {}
-        session_id = litellm_metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        metadata: Final = data.get("metadata") or {}
-        session_id = metadata.get("session_id")
-        if session_id is not None:
-            return str(session_id)
-
-        return None
+    def _get_session_id(self, data: Mapping[str, object], call_type: str) -> str | None:
+        """Extract the session_id the call will be charged to: pass-through lets metadata win, other routes litellm_metadata."""
+        buckets: Final = (
+            ("metadata", "litellm_metadata")
+            if call_type == CallTypes.pass_through.value
+            else ("litellm_metadata", "metadata")
+        )
+        return next(
+            (
+                str(session_id)
+                for bucket in buckets
+                if (metadata := as_str_mapping(data.get(bucket))) is not None
+                and (session_id := metadata.get("session_id")) is not None
+            ),
+            None,
+        )
 
     def _get_max_budget_per_session(self, user_api_key_dict: UserAPIKeyAuth) -> float | None:
         """Extract max_budget_per_session from agent litellm_params."""
