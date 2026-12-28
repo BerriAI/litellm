@@ -50,7 +50,7 @@ import httpx
 import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.aws_partition import get_bedrock_host_region
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
     convert_url_to_base64,
@@ -348,9 +348,14 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
     first_reply: Final = next(
         (index for index, turn in enumerate(turns) if turn.get("role") == "assistant"), len(turns)
     )
-    system_prompt: Final = _digest([message.get("content") for message in messages[:leading_system_count]])
+    system_prompt: Final = _digest(
+        [_without_cache_marks(message.get("content")) for message in messages[:leading_system_count]]
+    )
     prefixes: Final = tuple(
-        accumulate((_digest(turn) for turn in turns), lambda so_far, turn: _digest_pair(so_far, turn))
+        accumulate(
+            (_digest(_without_cache_marks(turn)) for turn in turns),
+            lambda so_far, turn: _digest_pair(so_far, turn),
+        )
     )
     request: Final = prefixes[-1]
     with _seen_requests_lock:
@@ -366,6 +371,15 @@ def _system_prompt_changed_since_last_turn(messages: Sequence[Mapping[str, objec
         if len(_seen_requests) > _TRACKED_REQUESTS:
             _seen_requests.popitem(last=False)
     return changed
+
+
+def _without_cache_marks(value: object) -> object:
+    """``value`` without ``cache_control``, which callers move between turns and Bedrock Runtime never receives."""
+    if (mapping := as_str_mapping(value)) is not None:
+        return {key: _without_cache_marks(item) for key, item in mapping.items() if key != "cache_control"}
+    if (items := _as_object_sequence(value)) is not None:
+        return [_without_cache_marks(item) for item in items]
+    return value
 
 
 def _is_new_to(earlier: bytes, prompt: bytes, *, has_reply: bool) -> bool:

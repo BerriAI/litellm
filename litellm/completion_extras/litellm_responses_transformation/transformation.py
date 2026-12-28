@@ -368,6 +368,19 @@ def _reads_prompt_cache_breakpoints(
 _PROVIDERS_CACHING_WITHOUT_BREAKPOINTS: Final = frozenset({LlmProviders.BEDROCK_MANTLE.value})
 
 
+def _text_mentions_json(value: object) -> bool:
+    """Whether any text or string content of these Responses input items holds the word json_object requires."""
+    if (items := as_object_list(value)) is not None:
+        return any(_text_mentions_json(item) for item in items)
+    if (mapping := as_str_mapping(value)) is None:
+        return False
+    return any(
+        "json" in part.lower() if isinstance(part, str) else _text_mentions_json(part)
+        for key in ("text", "content")
+        if (part := mapping.get(key)) is not None
+    )
+
+
 def _is_system(message: Mapping[str, object]) -> bool:
     return message.get("role") == "system"
 
@@ -1849,8 +1862,13 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         # Keep the system text in input instead of instructions when the Responses API needs it there.
         # It rejects an empty input, and json_object requires the word "json" in input, ignoring instructions.
         typed_optional_params: Final = cast("Mapping[str, object]", optional_params)  # cast-ok: untyped dict
+        # A changed Bedrock system prompt stays in instructions when the conversation already has the word.
         system_goes_in_input: Final = converted_instructions is not None and (
-            not converted_input_items or _payload_type(typed_optional_params.get("response_format")) == "json_object"
+            not converted_input_items
+            or (
+                _payload_type(typed_optional_params.get("response_format")) == "json_object"
+                and not (system_prompt_changed and _text_mentions_json(converted_input_items))
+            )
         )
         target_input_items: Final = (
             _without_audio_input_parts(converted_input_items)

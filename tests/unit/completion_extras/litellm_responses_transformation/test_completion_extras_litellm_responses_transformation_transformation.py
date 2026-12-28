@@ -8707,6 +8707,53 @@ def test_bedrock_first_message_shared_by_chats_stops_marking_their_stable_system
     ] == ["You serve tenant B.", None, None]
 
 
+def test_bedrock_changing_system_prompt_is_detected_when_the_caller_moves_its_cache_mark_to_the_newest_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+
+    def user(text: str, *, marked: bool) -> dict[str, object]:
+        block: Final = {"type": "text", "text": text}
+        return {"role": "user", "content": [{**block, "cache_control": {"type": "ephemeral"}} if marked else block]}
+
+    def send(system: str, *history: dict[str, object], last: str) -> dict[str, object]:
+        return _bridged_transform_request(
+            "qa-native",
+            [{"role": "system", "content": system}, *history, user(last, marked=True)],
+            {"custom_llm_provider": "bedrock"},
+        )
+
+    opening: Final = "a first question whose cache mark moves on"
+    _ = send("Request 1.", last=opening)
+    second: Final = send(
+        "Request 2.", user(opening, marked=False), {"role": "assistant", "content": "answer"}, last="question 2"
+    )
+    assert second.get("instructions") == "Request 2."
+
+
+def test_bedrock_changing_system_prompt_stays_in_instructions_in_json_mode_when_the_history_holds_the_word_json(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
+
+    def second_turn(opening: str) -> dict[str, object]:
+        def send(system: str, *later: dict[str, str]) -> dict[str, object]:
+            return _bridged_transform_request(
+                "qa-native",
+                [{"role": "system", "content": system}, {"role": "user", "content": opening}, *later],
+                {"custom_llm_provider": "bedrock"},
+                {"response_format": {"type": "json_object"}},
+            )
+
+        _ = send("Request 1.")
+        return send("Request 2.", {"role": "assistant", "content": "{}"}, {"role": "user", "content": "again"})
+
+    assert [
+        second_turn(opening).get("instructions")
+        for opening in ("Reply in JSON to this question.", "A question that never names the format.")
+    ] == ["Request 2.", None]
+
+
 def _payload_role(item: object) -> object:
     return cast(dict[str, object], item).get("role")  # cast-ok: the bridge emits input items as mappings
 
