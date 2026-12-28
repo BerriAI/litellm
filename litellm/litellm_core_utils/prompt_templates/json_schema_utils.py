@@ -20,6 +20,7 @@ _DEFS_CONTAINERS: Final = ("$defs", "definitions")
 _DEFINITION_BLOCKS: Final = frozenset({"$defs", "definitions", "components"})
 _REFERENCE_KEYWORDS: Final = frozenset({"$ref", *_DYNAMIC_REF_KEYWORDS})
 _NOT: Final = frozenset({"not"})
+_NO_NAMES: Final[frozenset[str]] = frozenset()
 
 
 def _schema_properties(schema: Mapping[str, object]) -> Mapping[str, object]:
@@ -402,8 +403,8 @@ def cap_schema_keywords(schema: Mapping[str, object], keywords: frozenset[str], 
     """
     if _any_uncapped_subschema_holds_reference(schema):
         return schema
-    rewrite: Final = partial(_node_with_capped_keywords, keywords=keywords, maximum=maximum)
-    rebuild: Final = partial(_schema_rebuilt, rewrite=rewrite, subschemas=_subschemas_safe_to_cap)
+    rewrite: Final = partial(_node_with_capped_keywords, root=schema, keywords=keywords, maximum=maximum)
+    rebuild: Final = partial(_schema_rebuilt, rewrite=rewrite, subschemas=partial(_subschemas_safe_to_cap, root=schema))
     return _with_component_schemas_rebuilt(rebuild(schema), rebuild)
 
 
@@ -612,27 +613,56 @@ def _subschemas_outside_not(node: Mapping[str, object]) -> Iterator[Mapping[str,
     return _subschemas({key: value for key, value in node.items() if key != "not"} if "not" in node else node)
 
 
-def _subschemas_safe_to_cap(node: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
-    uncapped: Final = _keywords_kept_uncapped(node)
+def _subschemas_safe_to_cap(node: Mapping[str, object], root: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    uncapped: Final = _keywords_kept_uncapped(node, root)
     return _subschemas({key: value for key, value in node.items() if key not in uncapped})
 
 
-def _keywords_kept_uncapped(node: Mapping[str, object]) -> frozenset[str]:
-    return _LOOSER_WHEN_CAPPED if _one_of_is_exclusive(node) else _LOOSER_WHEN_CAPPED | {"oneOf"}
+def _keywords_kept_uncapped(node: Mapping[str, object], root: Mapping[str, object]) -> frozenset[str]:
+    return _LOOSER_WHEN_CAPPED if _one_of_is_exclusive(node, root) else _LOOSER_WHEN_CAPPED | {"oneOf"}
 
 
-def _one_of_is_exclusive(node: Mapping[str, object]) -> bool:
-    branch_types: Final = tuple(map(_declared_types, _list_at(node, "oneOf")))
-    names: Final = tuple(chain.from_iterable(branch_types))
-    return "discriminator" in node or (all(branch_types) and len(names) == len(frozenset(names)))
+def _one_of_is_exclusive(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
+    """Whether the declared types, or a tag every object branch requires, show that no value matches two branches."""
+    if "oneOf" not in node:
+        return True
+    branches: Final = tuple(_branch_with_ref_resolved(branch, root) for branch in _list_at(node, "oneOf"))
+    tags: Final = next((names for branch in branches if (names := _schema_required_names(branch))), _NO_NAMES)
+    return any(_branches_are_disjoint(branches, tag) for tag in (None, *tags))
 
 
-def _declared_types(branch: object) -> tuple[str, ...]:
-    if not isinstance(branch, dict):
-        return ()
-    declared: Final = _JSON_OBJECT.validate_python(branch).get("type")
-    names: Final = _SCHEMA_LIST.validate_python(declared) if isinstance(declared, list) else (declared,)
-    return tuple(name for name in names if isinstance(name, str))
+def _branch_with_ref_resolved(branch: object, root: Mapping[str, object]) -> Mapping[str, object]:
+    held: Final = _schema_at({"branch": branch}, "branch") or _EMPTY_SCHEMA
+    ref: Final = held.get("$ref")
+    if not isinstance(ref, str):
+        return held
+    target: Final = _resolve_local_schema_ref(root, ref)
+    return _EMPTY_SCHEMA if target is None or "$ref" in target else target
+
+
+def _branches_are_disjoint(branches: tuple[Mapping[str, object], ...], tag: str | None) -> bool:
+    kinds: Final = tuple(_value_kinds(branch, tag) for branch in branches)
+    return all(kinds) and sum(map(len, kinds)) == len(frozenset(chain.from_iterable(kinds)))
+
+
+def _value_kinds(branch: Mapping[str, object], tag: str | None) -> frozenset[tuple[str, str | None]]:
+    declared: Final = _list_at(branch, "type") or (branch.get("type"),)
+    types: Final = frozenset(name for name in declared if isinstance(name, str))
+    if tag is None or "object" not in types:
+        return frozenset((name, None) for name in types)
+    tag_values: Final = _required_tag_values(branch, tag)
+    if not tag_values:
+        return frozenset()
+    return frozenset((name, None) for name in types - {"object"}) | {("object", value) for value in tag_values}
+
+
+def _required_tag_values(branch: Mapping[str, object], tag: str) -> frozenset[str]:
+    tag_schema: Final = _schema_at(_schema_properties(branch), tag)
+    if tag_schema is None or tag not in _schema_required_names(branch):
+        return frozenset()
+    values: Final = (tag_schema["const"],) if "const" in tag_schema else _list_at(tag_schema, "enum")
+    names: Final = frozenset(value for value in values if isinstance(value, str))
+    return names if all(isinstance(value, str) for value in values) else frozenset()
 
 
 def _node_without_rejected_regex(
@@ -671,10 +701,11 @@ def _node_without_keywords(
 def _node_with_capped_keywords(
     node: Mapping[str, object],
     rebuilt: Mapping[int, Mapping[str, object]],
+    root: Mapping[str, object],
     keywords: frozenset[str],
     maximum: int,
 ) -> Mapping[str, object]:
-    uncapped: Final = _keywords_kept_uncapped(node)
+    uncapped: Final = _keywords_kept_uncapped(node, root)
     capped: Final = {
         key: value
         if key in uncapped
@@ -690,19 +721,16 @@ def _any_uncapped_subschema_holds_reference(schema: Mapping[str, object]) -> boo
     components: Final = _schema_at(schema, "components")
     named: Final = _named_schemas(None if components is None else _schema_at(components, "schemas"))
     nodes: Final = chain(_schema_nodes(schema), *(_schema_nodes(body) for _, body in named))
-    return any(map(_uncapped_subschema_holds_reference, nodes))
+    return any(_uncapped_subschema_holds_reference(node, schema) for node in nodes)
 
 
-def _uncapped_subschema_holds_reference(node: Mapping[str, object]) -> bool:
-    return any(_holds_reference(node.get(key)) for key in _keywords_kept_uncapped(node))
+def _uncapped_subschema_holds_reference(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
+    uncapped: Final = {key: node[key] for key in _keywords_kept_uncapped(node, root) if key in node}
+    return any(not _REFERENCE_KEYWORDS.isdisjoint(sub) for sub in _schema_nodes(uncapped))
 
 
 def _not_holds_reference(node: Mapping[str, object]) -> bool:
-    return _holds_reference(node.get("not"))
-
-
-def _holds_reference(value: object) -> bool:
-    return any(not _REFERENCE_KEYWORDS.isdisjoint(sub) for sub in _json_objects(value))
+    return any(not _REFERENCE_KEYWORDS.isdisjoint(sub) for sub in _json_objects(node.get("not")))
 
 
 def _rejects_no_regex(pattern: str) -> bool:

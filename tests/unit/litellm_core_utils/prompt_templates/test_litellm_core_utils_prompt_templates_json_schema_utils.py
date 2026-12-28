@@ -19,6 +19,7 @@ from litellm.litellm_core_utils.prompt_templates.json_schema_utils import (
 _ARTIFACT_FIELD_PATTERN: Final = r'^(?!__.*__$)[^\p{Cc}\p{Cf}\p{Zl}\p{Zp}"\\./[\]]{1,200}$'
 _ARTIFACT_DATA_ID_PATTERN: Final = r"^(?!\.\.?(?:\/|$))[A-Za-z0-9_\-.~:@+]{1,200}$"
 
+
 class TestFlattenTopLevelSchemaCombinators:
     def _customer_anyof_schema(self):
         return {
@@ -768,23 +769,66 @@ def _object_with(properties: Mapping[str, object], **defs: Mapping[str, object])
     ("schema", "unresolvable"),
     [
         (_object_with({"a": {"type": "string"}}), False),
-        (_object_with({"a": {"$ref": "#/$defs/A"}, "b": {"$ref": "#/$defs/A"}}, **{"$defs": {"A": {"type": "string"}}}), False),
-        (_object_with({"a": {"$ref": "#/definitions/A"}}, definitions={"A": {"$ref": "#/definitions/B"}, "B": {"type": "integer"}}), False),
-        (_object_with({"a": {"$ref": "/$defs/A"}}, **{"$defs": {"A": {"items": {"$ref": "/$defs/B"}}, "B": {"type": "string"}}}), False),
+        (
+            _object_with(
+                {"a": {"$ref": "#/$defs/A"}, "b": {"$ref": "#/$defs/A"}}, **{"$defs": {"A": {"type": "string"}}}
+            ),
+            False,
+        ),
+        (
+            _object_with(
+                {"a": {"$ref": "#/definitions/A"}},
+                definitions={"A": {"$ref": "#/definitions/B"}, "B": {"type": "integer"}},
+            ),
+            False,
+        ),
+        (
+            _object_with(
+                {"a": {"$ref": "/$defs/A"}},
+                **{"$defs": {"A": {"items": {"$ref": "/$defs/B"}}, "B": {"type": "string"}}},
+            ),
+            False,
+        ),
         (_object_with({"a": {"$ref": "#/$defs/Missing"}}, **{"$defs": {"A": {"type": "string"}}}), True),
         (_object_with({"a": {"$ref": "other.json#/A"}}), True),
         (_object_with({"parent": {"$ref": "#"}}), True),
-        (_object_with({"a": {"$ref": "#/$defs/A"}}, **{"$defs": {"A": {"type": "array", "items": {"$ref": "#/$defs/A"}}}}), True),
-        (_object_with({"a": {"$ref": "/$defs/A"}}, **{"$defs": {"A": {"type": "array", "items": {"$ref": "/$defs/A"}}}}), True),
+        (
+            _object_with(
+                {"a": {"$ref": "#/$defs/A"}}, **{"$defs": {"A": {"type": "array", "items": {"$ref": "#/$defs/A"}}}}
+            ),
+            True,
+        ),
+        (
+            _object_with(
+                {"a": {"$ref": "/$defs/A"}}, **{"$defs": {"A": {"type": "array", "items": {"$ref": "/$defs/A"}}}}
+            ),
+            True,
+        ),
         (
             _object_with(
                 {"a": {"$ref": "#/$defs/A"}},
-                **{"$defs": {"A": {"properties": {"b": {"$ref": "#/$defs/B"}}}, "B": {"properties": {"a": {"$ref": "#/$defs/A"}}}}},
+                **{
+                    "$defs": {
+                        "A": {"properties": {"b": {"$ref": "#/$defs/B"}}},
+                        "B": {"properties": {"a": {"$ref": "#/$defs/A"}}},
+                    }
+                },
             ),
             True,
         ),
     ],
-    ids=["no-refs", "shared-def", "chained-definitions", "root-path-defs", "missing-def", "external", "root", "self-cycle", "root-path-self-cycle", "mutual-cycle"],
+    ids=[
+        "no-refs",
+        "shared-def",
+        "chained-definitions",
+        "root-path-defs",
+        "missing-def",
+        "external",
+        "root",
+        "self-cycle",
+        "root-path-self-cycle",
+        "mutual-cycle",
+    ],
 )
 def test_schema_has_unresolvable_ref_flags_refs_that_cannot_be_inlined(schema, unresolvable):
     assert schema_has_unresolvable_ref(schema) is unresolvable
@@ -793,7 +837,11 @@ def test_schema_has_unresolvable_ref_flags_refs_that_cannot_be_inlined(schema, u
 @pytest.mark.parametrize(
     ("schema", "properties", "branches"),
     [
-        (_object_with({"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}}, required=["a"]), 3, 8),
+        (
+            _object_with({"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}}, required=["a"]),
+            3,
+            8,
+        ),
         (
             _object_with(
                 {"x": {"$ref": "#/$defs/Pair"}, "y": {"$ref": "#/$defs/Pair"}},
@@ -1028,6 +1076,14 @@ class TestWithSanitizedSchemaAt:
 _CAPPED_KEYWORDS: Final = frozenset({"maxItems", "maxLength"})
 
 
+def _tagged(tag: dict[str, object], **properties: object) -> dict[str, object]:
+    return {"type": "object", "properties": {"kind": tag, **properties}, "required": ["kind"]}
+
+
+def _discriminated(*branches: object) -> dict[str, object]:
+    return {"discriminator": {"propertyName": "kind"}, "oneOf": list(branches)}
+
+
 def _bounded_schema(bound: int) -> dict[str, object]:
     text: Final = {"type": "string", "minLength": 1, "maxLength": bound}
     return {
@@ -1115,10 +1171,33 @@ class TestCapSchemaKeywords:
             lambda tags: {
                 "oneOf": [{"type": "object", "properties": {"tags": tags}}, {"type": "object", "required": ["tags"]}]
             },
+            lambda tags: _discriminated(tags, {"type": "array"}),
+            lambda tags: _discriminated(_tagged({"const": "a"}, tags=tags), _tagged({"enum": ["a", "b"]})),
+            lambda tags: _discriminated(_tagged({"const": "a"}, tags=tags), _tagged({"type": "string"})),
+            lambda tags: _discriminated(
+                {**_tagged({"const": "a"}, tags=tags), "required": []}, {**_tagged({"const": "b"}), "required": []}
+            ),
+            lambda tags: _discriminated(
+                {"properties": {"kind": {"const": "a"}, "tags": tags}, "required": ["kind"]},
+                {"properties": {"kind": {"const": "b"}}, "required": ["kind"]},
+            ),
             lambda tags: {"if": tags, "then": {"minItems": 1}},
             lambda tags: {"type": "array", "contains": tags, "maxContains": 1},
         ],
-        ids=["same_type", "shared_type", "untyped", "boolean", "nested", "if", "contains"],
+        ids=[
+            "same_type",
+            "shared_type",
+            "untyped",
+            "boolean",
+            "nested",
+            "discriminator_over_arrays",
+            "shared_tag",
+            "open_tag",
+            "optional_tag",
+            "untyped_tagged",
+            "if",
+            "contains",
+        ],
     )
     def test_keeps_a_limit_as_sent_where_lowering_it_would_allow_what_the_caller_ruled_out(self, union):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
@@ -1140,21 +1219,39 @@ class TestCapSchemaKeywords:
             lambda bound: {"oneOf": [{"type": "array", "maxItems": bound}, {"type": "null"}]},
             lambda bound: {"oneOf": [{"type": ["array", "null"], "maxItems": bound}, {"type": "string"}]},
             lambda bound: {
-                "discriminator": {"propertyName": "kind"},
-                "oneOf": [{"$ref": "#/$defs/Many"}, {"$ref": "#/$defs/One"}],
+                "oneOf": [{"$ref": "#/$defs/Tags"}, {"type": "null"}],
+                "$defs": {"Tags": {"type": "array", "maxItems": bound}},
+            },
+            lambda bound: {
+                **_discriminated({"$ref": "#/$defs/Many"}, {"$ref": "#/$defs/One"}, {"type": "null"}),
                 "$defs": {
-                    "Many": {
-                        "type": "object",
-                        "properties": {"kind": {"const": "many"}, "tags": {"type": "array", "maxItems": bound}},
-                    },
-                    "One": {"type": "object", "properties": {"kind": {"const": "one"}}},
+                    "Many": _tagged({"const": "many"}, tags={"type": "array", "maxItems": bound}),
+                    "One": _tagged({"enum": ["one", "single"]}),
                 },
             },
+            lambda bound: {
+                "oneOf": [
+                    _tagged({"const": "many"}, tags={"type": "array", "maxItems": bound}),
+                    _tagged({"const": "one"}),
+                ]
+            },
         ],
-        ids=["nullable", "type_list", "discriminated"],
+        ids=["nullable", "type_list", "nullable_ref", "tagged_refs", "tagged_without_discriminator"],
     )
     def test_lowers_a_one_of_whose_branches_cannot_both_match(self, schema):
         from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
+
+    @pytest.mark.parametrize("keyword", ["if", "not", "contains"])
+    def test_lowers_a_schema_whose_example_data_or_property_names_look_like_a_reference(self, keyword):
+        from litellm.litellm_core_utils.prompt_templates.json_schema_utils import cap_schema_keywords
+
+        def schema(bound: int) -> dict[str, object]:
+            return {
+                keyword: {"examples": [{"$ref": "#/$defs/Tags"}], "properties": {"$ref": {"type": "string"}}},
+                "properties": {"tags": {"type": "array", "maxItems": bound}},
+            }
 
         assert cap_schema_keywords(schema(20_000), _CAPPED_KEYWORDS, 10_000) == schema(10_000)
 
