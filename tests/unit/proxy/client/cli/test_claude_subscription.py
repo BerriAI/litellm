@@ -77,6 +77,8 @@ def _model(name: str, credential: str | None, model_id: str, upstream: str | Non
 def _proxy(credentials: tuple[dict[str, object], ...] = (), models: tuple[dict[str, object], ...] = ()) -> None:
     responses.get(f"{PROXY}/credentials", json={"success": True, "credentials": list(credentials)})
     responses.get(f"{PROXY}/v1/model/info", json={"data": list(models)})
+    wildcards: Final = [model for model in models if "*" in str(model["model_name"])]
+    responses.get(f"{PROXY}/v2/model/info", json={"data": wildcards, "total_pages": 1})
 
 
 def _writes() -> tuple[tuple[str, str, object], ...]:
@@ -312,6 +314,45 @@ def test_connect_says_when_a_chosen_name_leaves_a_metered_wildcard_group(
 
     notice: Final = f"anthropic/claude-fable-5 was served by the {groups[0]} group. Requests for anthropic/claude-fable-5 now go only to work."
     assert (notice in capsys.readouterr().out) is warned
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("chosen", "public"),
+    (("anthropic/claude-fable-5", "anthropic/claude-fable-5"), ("anthropic/fast=claude-fable-5", "anthropic/fast")),
+    ids=("same-name", "chosen-name"),
+)
+def test_connect_sees_a_wildcard_group_the_proxy_lists_as_the_models_it_serves(
+    chosen: str, public: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`/v1/model/info` lists a wildcard group as one row per model it serves, all with the group's id."""
+    responses.get(f"{PROXY}/credentials", json={"success": True, "credentials": []})
+    responses.get(f"{PROXY}/v1/model/info", json={"data": [_model("anthropic/claude-fable-5", None, "wild")]})
+    responses.get(
+        f"{PROXY}/v2/model/info",
+        json={"data": [_model("anthropic/*", None, "wild")], "total_pages": 1},
+        match=[responses.matchers.query_param_matcher({"wildcard_only": "true", "page": "1", "size": "500"})],
+    )
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", (chosen,), paste=False)
+
+    assert f"{public} was served by the anthropic/* group. Requests for {public} now go only to work." in (
+        capsys.readouterr().out
+    )
+
+
+@responses.activate
+def test_a_default_connect_never_asks_for_wildcard_groups() -> None:
+    responses.get(f"{PROXY}/credentials", json={"success": True, "credentials": []})
+    responses.get(f"{PROXY}/v1/model/info", json={"data": []})
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", (), paste=False)
+
+    assert not any("/v2/model/info" in str(call.request.url) for call in responses.calls)
 
 
 @responses.activate
@@ -556,3 +597,17 @@ def test_every_other_claude_argument_still_reaches_claude(
 
     assert result.exit_code == 0, result.output
     assert launched == [("claude", forwarded)]
+
+
+def test_the_lite_shell_runs_a_subscription_command_instead_of_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The shell calls `main` on the command, which invokes it directly rather than through the parent group."""
+    from litellm.proxy.client.cli.main import cli
+
+    monkeypatch.setenv("LITELLM_PROXY_URL", "http://gateway.example.com")
+    with pytest.raises(click.ClickException, match="would send your Claude token unencrypted"):
+        cli.commands["claude"].main(
+            ["connect", "work", "--paste"],
+            prog_name="claude",
+            standalone_mode=False,
+            obj={"base_url": "http://gateway.example.com", "api_key": "sk-test"},
+        )

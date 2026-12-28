@@ -193,6 +193,12 @@ class Gateway:
     def deployments(self) -> tuple[_Model, ...]:
         return _MODELS.validate_python(self.models.info())
 
+    def wildcard_groups(self) -> tuple[_Model, ...]:
+        """The wildcard groups by their own pattern, which `deployments` lists as the models each one serves."""
+        return tuple(
+            group for group in _MODELS.validate_python(self.models.wildcard_groups()) if "*" in group.model_name
+        )
+
 
 def _require_private_upload(base_url: str) -> None:
     if is_https_url_with_host(base_url):
@@ -249,18 +255,21 @@ def _serves(group: str, model: str) -> bool:
 
 
 def _replaced_wildcards(
-    models: Sequence[str], deployments: Sequence[_Model], subscriptions: frozenset[str]
+    models: Sequence[str], named: frozenset[str], wildcards: Sequence[_Model], subscriptions: frozenset[str]
 ) -> tuple[tuple[str, str], ...]:
     """Each model no group serves by name yet, with the wildcard group on other billing that serves it until now."""
-    names: Final = frozenset(deployment.model_name for deployment in deployments)
     metered: Final = tuple(
-        deployment.model_name
-        for deployment in deployments
-        if deployment.litellm_params.litellm_credential_name not in subscriptions
+        group.model_name for group in wildcards if group.litellm_params.litellm_credential_name not in subscriptions
     )
     return tuple(
-        (model, group) for model, group in product(models, metered) if model not in names and _serves(group, model)
+        (model, group) for model, group in product(models, metered) if model not in named and _serves(group, model)
     )
+
+
+def _named_groups(deployments: Sequence[_Model], wildcards: Sequence[_Model]) -> frozenset[str]:
+    """The names a deployment of its own serves, leaving out the rows the proxy lists for a wildcard group's models."""
+    expanded: Final = frozenset(group.model_info.id for group in wildcards)
+    return frozenset(deployment.model_name for deployment in deployments if deployment.model_info.id not in expanded)
 
 
 def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models: Sequence[str], *, paste: bool) -> None:
@@ -268,6 +277,7 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     try:
         existing: Final = gateway.all_credentials()
         deployments: Final = gateway.deployments()
+        wildcards: Final = gateway.wildcard_groups() if models else ()
     except _API_ERRORS as error:
         raise _failure(error) from None
     if any(credential.credential_name == name for credential in existing):
@@ -304,7 +314,8 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
             f"Run `lite claude disconnect {name}` and connect again."
         ) from None
     click.echo(f"Connected {name}. Models: {', '.join(starmap(_served, chosen.items()))}. {_SYNC_HINT}")
-    for model, wildcard in _replaced_wildcards(tuple(map(str.strip, models)), deployments, subscriptions):
+    named: Final = _named_groups(deployments, wildcards)
+    for model, wildcard in _replaced_wildcards(tuple(chosen) if models else (), named, wildcards, subscriptions):
         click.echo(f"{model} was served by the {wildcard} group. Requests for {model} now go only to {name}.")
 
 

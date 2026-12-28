@@ -2303,6 +2303,11 @@ class _ClaudeCommand(click.Command):
 
         return claude_subscription_group.make_context(info_name, args, parent, **extra)
 
+    def invoke(self, ctx: click.Context) -> object:
+        """`main`, which the `lite` shell calls, invokes this command even when the context is the group's."""
+        result: Final[object] = super().invoke(ctx) if ctx.command is self else ctx.command.invoke(ctx)
+        return result
+
 
 def _make_agent_command(binary: str, display_name: str) -> click.Command:
     @click.command(
