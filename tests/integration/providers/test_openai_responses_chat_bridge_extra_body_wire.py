@@ -147,3 +147,36 @@ def test_chat_to_responses_bridge_request_extra_body_overrides_deployment_extra_
         assert body["access_programs"] == {"cyber": "override"}, body
         assert body["request_flag"] == "yes", body
         assert "extra_body" not in body, body
+
+
+def test_chat_to_responses_bridge_drops_reserved_extra_body_keys(gateway: Gateway) -> None:
+    with wire_server(_reply) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(
+            model=f"openai/responses/{_UPSTREAM_MODEL}",
+            api_base=f"{wire.url}/v1",
+            api_key="synthetic-openai-key",
+        )
+        response: Final = gateway.request(
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": model,
+                "messages": [{"role": "user", "content": "hi"}],
+                "extra_body": {
+                    "conversation": "conv_other_tenant",
+                    "input": "bypassed_prompt",
+                    "access_programs": {"cyber": "standard"},
+                },
+            },
+            key=scenario.key(),
+        )
+
+        assert response.status_code == 200, response.text
+        path, body = _only_post(wire)
+        assert path == "/v1/responses", path
+        assert body["access_programs"] == {"cyber": "standard"}, body
+        assert "conversation" not in body, body
+        assert body["input"] == [
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+        ], body
+        assert "extra_body" not in body, body

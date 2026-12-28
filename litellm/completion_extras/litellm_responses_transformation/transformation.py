@@ -264,6 +264,7 @@ def _effort_with_requested_summary(nested_effort: object, top_level_effort: obje
 
 
 _LIFTED_EXTRA_BODY_PARAMS: Final = frozenset({*ResponsesAPIOptionalRequestParams.__annotations__, "reasoning_effort"})
+_RESERVED_EXTRA_BODY_PARAMS: Final = frozenset({"conversation", "input", "model"})
 _REASONING_PARAMS: Final = frozenset({"reasoning", "reasoning_effort"})
 
 
@@ -1869,9 +1870,20 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         self._merge_responses_api_request_into_request_data(request_data, responses_api_request)
 
         remaining_extra_body: Final = as_str_mapping(typed_optional_params.get("extra_body"))
-        if remaining_extra_body:
-            existing_extra_body: Final = as_str_mapping(request_data.get("extra_body")) or {}
-            request_data["extra_body"] = {**existing_extra_body, **remaining_extra_body}
+        existing_extra_body: Final = as_str_mapping(request_data.get("extra_body"))
+        if remaining_extra_body or existing_extra_body:
+            merged_extra_body: Final = {
+                **{
+                    key: value
+                    for key, value in (existing_extra_body or {}).items()
+                    if key not in _RESERVED_EXTRA_BODY_PARAMS
+                },
+                **(remaining_extra_body or {}),
+            }
+            if merged_extra_body:
+                request_data["extra_body"] = merged_extra_body
+            else:
+                request_data.pop("extra_body", None)
 
         if headers:
             request_data["extra_headers"] = headers
@@ -2504,7 +2516,11 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         """
         lifted: Final = _extra_body_params_to_lift(optional_params)
         extra_body: Final = as_str_mapping(optional_params.get("extra_body")) or {}
-        remaining: Final = {key: value for key, value in extra_body.items() if key not in lifted}
+        remaining: Final = {
+            key: value
+            for key, value in extra_body.items()
+            if key not in lifted and key not in _RESERVED_EXTRA_BODY_PARAMS
+        }
         return {
             **{key: value for key, value in optional_params.items() if key != "extra_body"},
             **lifted,

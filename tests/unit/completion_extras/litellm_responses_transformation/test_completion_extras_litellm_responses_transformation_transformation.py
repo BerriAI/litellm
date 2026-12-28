@@ -1169,7 +1169,7 @@ async def test_bridged_chat_stream_keeps_the_upstream_headers_when_its_output_ca
         ({"extra_body": {"store": False}}, {"store": False}, False),
         ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
         ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
-        ({"store": False, "conversation": "conv_prior"}, {"store": False, "conversation": "conv_prior"}, False),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False}, False),
         ({"store": False, "truncation": "auto"}, {"store": False, "truncation": "auto"}, True),
         ({"previous_response_id": None}, {}, False),
         ({"previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]}, {}, False),
@@ -2744,6 +2744,39 @@ def test_transform_request_merges_litellm_params_and_optional_params_extra_body(
         "deployment_flag": "kept",
         "request_flag": True,
     }
+
+
+def test_transform_request_drops_reserved_keys_from_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "conversation": "conv_other_tenant",
+                "input": "bypassed_prompt",
+                "model": "hijacked-model",
+                "access_programs": {"cyber": "standard"},
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {"input": "deployment_injected", "conversation": "conv_deployment"},
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["model"] == "gpt-6-sol"
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert "conversation" not in request_data
+    assert request_data["input"] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    ]
 
 
 @pytest.mark.parametrize(
