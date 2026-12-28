@@ -65,7 +65,7 @@ from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm import CustomLLM
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.types.caching import EMBEDDING_CACHE_FORMAT_VERSION
-from litellm.types.utils import PromptTokensDetailsWrapper
+from litellm.types.utils import ChatCompletionTokenLogprob, Choices, Message, PromptTokensDetailsWrapper, RebuiltStreamLogprobs
 from litellm.utils import token_counter
 from types import MappingProxyType
 from litellm.litellm_core_utils.hidden_params import served_from_cache
@@ -4618,6 +4618,31 @@ def _replayed_logprob_tokens(cached_reply: dict[str, object]) -> list[str]:
         getattr(getattr(choice, "logprobs", None), "content", None) or () for choice in choices
     )
     return [entry.token for entry in entries]
+
+
+def _stream_rebuilt_reply() -> ModelResponse:
+    logprobs: Final = RebuiltStreamLogprobs(
+        content=[ChatCompletionTokenLogprob(token="Yes", logprob=-0.1, bytes=None, top_logprobs=[])]
+    )
+    return ModelResponse(
+        id="chatcmpl-1",
+        model="gpt-4o-mini",
+        choices=[Choices(finish_reason="stop", index=0, message=Message(content="Yes"), logprobs=logprobs)],
+    )
+
+
+def test_stream_rebuilt_logprobs_are_cached_outside_the_response_an_older_proxy_replays() -> None:
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    request: Final = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}], "stream": True}
+
+    cache.add_cache(_stream_rebuilt_reply(), **request)
+
+    entry: Final = cache.cache.get_cache(cache.get_cache_key(**request))
+    assert json.loads(entry["response"])["choices"][0]["logprobs"] is None, (
+        "an older proxy sends every logprob in the response on its first chunk, ahead of its stream guardrail"
+    )
+    hit: Final = cache.get_cache(**request)
+    assert [token["token"] for token in hit["choices"][0]["logprobs"]["content"]] == ["Yes"]
 
 
 def test_cached_reply_replayed_as_a_stream_keeps_its_logprobs(monkeypatch: pytest.MonkeyPatch) -> None:
