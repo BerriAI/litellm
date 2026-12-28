@@ -275,7 +275,7 @@ def provider_edge_base(mount: str) -> str | None:
     )
 
 
-STREAM_MIN_LEAD_SECONDS: Final = 1.0
+STREAM_MIN_LEAD_SHARE: Final = 0.01
 
 
 def provider_paces_stream() -> bool:

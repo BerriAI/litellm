@@ -11,6 +11,14 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from python_multipart.multipart import parse_options_header
 from starlette.datastructures import FormData, UploadFile
 
+from litellm.decisions.google_format import (
+    GOOGLE_REQUEST_KEY,
+    GoogleDecisionsRequest,
+    GoogleDecisionsResponse,
+    InvalidGoogleDecisionsRequest,
+    google_response,
+    systemone_request,
+)
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.token_counter import get_image_type
 from litellm.llms.base_llm.decisions.transformation import without_raw_prompt_cache_breakpoints
@@ -53,6 +61,7 @@ _OPENAI_DECISION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[OpenAIDecisionRequestBo
     OpenAIDecisionRequestBody
 )
 _EXTRACTION_REQUEST_BODY_ADAPTER: Final[TypeAdapter[ExtractionRequestBody]] = TypeAdapter(ExtractionRequestBody)
+_DECISIONS_RESPONSE_ADAPTER: Final[TypeAdapter[DecisionsResponse]] = TypeAdapter(DecisionsResponse)
 _GENERAL_SETTINGS_ADAPTER: Final[TypeAdapter[dict[str, object]]] = TypeAdapter(dict[str, object])
 _OPTIONAL_STRING_ADAPTER: Final[TypeAdapter[str | None]] = TypeAdapter(str | None)
 _OPTIONAL_FLOAT_ADAPTER: Final[TypeAdapter[float | None]] = TypeAdapter(float | None)
@@ -102,6 +111,35 @@ _DECISIONS_REQUEST_BODY: Final = inline_request_body(
         ],
     },
 )
+_GOOGLE_REQUEST_BODY: Final = inline_request_body(
+    GoogleDecisionsRequest,
+    {
+        "model": "gemini-decision-2",
+        "input": [
+            {
+                "type": "text",
+                "text": "Customer wrote: I was charged twice for order #4411 and want one charge refunded.",
+            }
+        ],
+        "questions": {
+            "is_refund_request": {
+                "type": "noul",
+                "instructions": "Is the customer asking for a refund?",
+                "criteria": {"true_description": "asks for money back", "false_description": "anything else"},
+            },
+            "urgency": {
+                "type": "choice",
+                "instructions": "How urgent is this?",
+                "criteria": {"low": "can wait a week", "high": "needs action today"},
+            },
+            "frustration": {
+                "type": "score",
+                "instructions": "How frustrated is the customer?",
+                "criteria": ["calm", "mildly annoyed", "angry"],
+            },
+        },
+    },
+)
 _EXTRACTION_REQUEST_BODY: Final = inline_request_body(
     ExtractionRequest,
     {
@@ -145,7 +183,16 @@ async def _invalid_request(
 
 
 _FIELDS_CHECKED_AFTER_ROUTING: Final = frozenset(
-    {"safety_identifier", "prompt_cache_key", "prompt_cache_options", "images", "assets", "audio", "videos"}
+    {
+        "safety_identifier",
+        "prompt_cache_key",
+        "prompt_cache_options",
+        "images",
+        "assets",
+        "audio",
+        "videos",
+        "documents",
+    }
 )
 
 
@@ -161,7 +208,7 @@ def _fields_checked_before_routing(data: Mapping[str, object], route_type: _Rout
     )
 
 
-_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy"})
+_DEPLOYMENT_ONLY_FIELDS: Final = frozenset({"model_info", "use_litellm_proxy", GOOGLE_REQUEST_KEY})
 _FALLBACK_FIELDS: Final = frozenset({"fallbacks", "context_window_fallbacks", "content_policy_fallbacks"})
 
 
@@ -397,6 +444,26 @@ async def _process_decisions(
     route_type: _RouteType,
     form_body: _SystemOneFormBody,
 ) -> object:
+    return await _process_decisions_data(
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        body_adapter=body_adapter,
+        route_type=route_type,
+        data=await _request_data(request, form_body, user_api_key_dict, route_type),
+    )
+
+
+async def _process_decisions_data(
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: UserAPIKeyAuth,
+    body_adapter: (
+        TypeAdapter[DecisionsRequestBody] | TypeAdapter[OpenAIDecisionRequestBody] | TypeAdapter[ExtractionRequestBody]
+    ),
+    route_type: _RouteType,
+    data: Mapping[str, JsonValue],
+) -> object:
     from litellm.proxy.proxy_server import (
         general_settings as proxy_general_settings,
     )
@@ -418,7 +485,6 @@ async def _process_decisions(
         user_temperature as proxy_user_temperature,
     )
 
-    data: Final = await _request_data(request, form_body, user_api_key_dict, route_type)
     try:
         body_adapter.validate_python(_fields_checked_before_routing(data, route_type))
     except ValidationError as error:
@@ -553,6 +619,49 @@ async def decisions(
         route_type="adecisions",
         form_body=None,
     )
+
+
+@router.post(
+    "/v1beta/decisions",
+    dependencies=[Depends(user_api_key_auth)],
+    response_class=MeteorJSONResponse,  # pyright: ignore[reportDeprecated]  # required endpoint contract
+    tags=["decisions"],
+    summary="Ask named questions about an input (Google Decisions format)",
+    responses={200: {"model": GoogleDecisionsResponse}},
+    openapi_extra={"requestBody": _GOOGLE_REQUEST_BODY},
+)
+async def google_decisions(
+    request: Request,
+    fastapi_response: Response,
+    user_api_key_dict: Annotated[UserAPIKeyAuth, Depends(user_api_key_auth)],
+) -> Mapping[str, JsonValue]:
+    """
+    Judge an `input` against named `questions` the way Google's Decisions API does, so a google-genai client works
+    by pointing its `base_url` at the proxy.
+
+    `model` is any decision model in the proxy model list. Gemini models get the request as sent. Decision models of
+    other providers take this format too, and LiteLLM joins the text blocks in order, puts the media after them, and
+    translates the answers back. For those, a `document` block, a block field such as `resolution`, or an audio or
+    video block given by `uri` is refused with a 400 unless the request, the deployment or the proxy sets
+    `drop_params` or `best_effort`. Streaming is not supported.
+
+    [Docs](https://docs.litellm.ai/docs/decisions)
+    """
+    data: Final = _without_deployment_only_fields(await _json_request_data(request, user_api_key_dict, "asystemone"))
+    translated: Final = systemone_request(data)
+    if isinstance(translated, InvalidGoogleDecisionsRequest):
+        raise await _invalid_request(
+            raw_data=data, error=translated.error, user_api_key_dict=user_api_key_dict, route_type="asystemone"
+        )
+    response: Final = await _process_decisions_data(
+        request=request,
+        fastapi_response=fastapi_response,
+        user_api_key_dict=user_api_key_dict,
+        body_adapter=_DECISIONS_REQUEST_BODY_ADAPTER,
+        route_type="asystemone",
+        data=translated,
+    )
+    return google_response(_DECISIONS_RESPONSE_ADAPTER.validate_python(response))
 
 
 @router.post(

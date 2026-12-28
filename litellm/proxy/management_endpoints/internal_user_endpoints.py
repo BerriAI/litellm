@@ -48,6 +48,7 @@ from litellm.proxy.auth.auth_utils import (
     enforce_vector_store_index_grants_are_admin_only,
 )
 from litellm.proxy.auth.host.facts import deactivated
+from litellm.proxy.auth.litellm_license import LicenseCheck
 from litellm.proxy.auth.password_policy import (
     validate_password_not_breached,
     validate_password_policy,
@@ -122,7 +123,6 @@ from litellm.repositories.budget_limits_repository import (
     rebase_budget_limits_update,
 )
 from litellm.repositories.chunked_in import find_many_in, update_many_in
-from litellm.repositories.organization_repository import OrganizationRepository
 from litellm.repositories.prisma_protocols import TableActions
 from litellm.repositories.table_repositories import (
     OrganizationMembershipRepository,
@@ -221,15 +221,6 @@ def _organization_membership_table(
         OrganizationMembershipRepository(prisma_client).table
     )
     return membership_table
-
-
-def _organization_table(
-    prisma_client: "PrismaClient | None",
-) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
-    organization_table: Final[TableActions[prisma_models.LiteLLM_OrganizationTable]] = OrganizationRepository(
-        prisma_client
-    ).table
-    return organization_table
 
 
 async def _hash_password_in_dict(
@@ -550,13 +541,15 @@ async def _memberships_on_team_member_budget(
     )
 
 
-async def _raise_if_over_seat_limit(prisma_client: "PrismaClient", added_users: int) -> None:
-    from litellm.proxy.proxy_server import _license_check
+async def _raise_if_reenabling_exceeds_seat_limit(prisma_client: "PrismaClient") -> None:
+    from litellm.proxy.proxy_server import (
+        _license_check,  # pyright: ignore[reportPrivateUsage]  # same proxy license singleton /user/new reads
+    )
 
     if _license_check.user_seat_limit() is None:
         return
     billable_users: Final = await UserRepository(prisma_client).count_billable_users()
-    if _license_check.is_over_limit(total_users=billable_users + added_users):
+    if _license_check.is_over_limit(total_users=billable_users + 1):
         raise HTTPException(
             status_code=403,
             detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
@@ -585,6 +578,13 @@ def enforce_user_semantic_cache_admin(caller: UserAPIKeyAuth, requested: object,
             detail={"error": "Only proxy admins can change metadata.cache_params on a user."},
         )
     validate_semantic_cache_metadata(requested, stored)
+
+
+async def _license_blocks_new_user(license_check: LicenseCheck, prisma_client: "PrismaClient") -> bool:
+    if license_check.user_seat_limit() is None:
+        return False
+    billable_users: Final = await UserRepository(prisma_client).count_billable_users()
+    return billable_users > 0 and license_check.is_over_limit(total_users=billable_users)
 
 
 @router.post(
@@ -640,7 +640,7 @@ async def new_user(
     - duration: Optional[str] - Duration for the key auto-created on `/user/new`. Default is None.
     - key_alias: Optional[str] - Alias for the key auto-created on `/user/new`. Default is None.
     - sso_user_id: Optional[str] - The id of the user in the SSO provider.
-    - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
+    - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
     - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
     - organizations: List[str] - List of organization id's the user is a member of
     - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
@@ -668,7 +668,7 @@ async def new_user(
         validated_customer_key_metadata(data.metadata, None, actor)
     try:
         enforce_user_semantic_cache_admin(user_api_key_dict, attribute_or_none(data, "metadata"), None)
-        from litellm.proxy.proxy_server import prisma_client
+        from litellm.proxy.proxy_server import _license_check, prisma_client
 
         if prisma_client is None:
             raise HTTPException(status_code=400, detail=CommonProxyErrors.db_not_connected_error.value)
@@ -679,7 +679,12 @@ async def new_user(
         await _check_duplicate_user_id(data.user_id, prisma_client)
         await _check_duplicate_user_email(data.user_email, prisma_client)
 
-        await _raise_if_over_seat_limit(prisma_client, added_users=0)
+        # Check if license is over limit
+        if await _license_blocks_new_user(_license_check, prisma_client):
+            raise HTTPException(
+                status_code=403,
+                detail="License is over limit. Please contact support@berri.ai to upgrade your license.",
+            )
 
         # Only proxy admins can create administrative users
         # Check if user_api_key_dict is actually a UserAPIKeyAuth instance (not a Depends object)
@@ -1953,7 +1958,7 @@ async def _update_single_user_helper(
     )
     was_deactivated: Final = isinstance(existing_user_row, LiteLLM_UserTable) and deactivated(existing_user_row)
     if user_request.blocked is False and was_deactivated:
-        await _raise_if_over_seat_limit(prisma_client, added_users=1)
+        await _raise_if_reenabling_exceeds_seat_limit(prisma_client)
     scim_active: Final = _scim_active_after(user_request.blocked, was_deactivated)
     if scim_active is not None:
         non_default_values["metadata"] = {
@@ -2144,7 +2149,7 @@ async def user_update(
         - team_id: Optional[str] - [DEPRECATED PARAM] The team id of the user. Default is None.
         - duration: Optional[str] - [NOT IMPLEMENTED].
         - key_alias: Optional[str] - [NOT IMPLEMENTED].
-        - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds. IF null or {} then no object permission.
+        - object_permission: Optional[LiteLLM_ObjectPermissionBase] - internal user-specific object permission. Example - {"vector_stores": ["vector_store_1"], "mcp_servers": ["github"], "mcp_tool_permissions": {"github": ["list_issues"]}}. The MCP grants act as a ceiling on every key this user holds, or only add access when `mcp_user_permissions_mode` is `additive`. IF null or {} then no object permission.
         - prompts: Optional[List[str]] - List of allowed prompts for the user. If specified, the user will only be able to use these specific prompts.
         - budget_limits: Optional[list] - Budget windows the user carries at the same time. Each window has a budget_duration and a max_budget, and whichever window runs out first blocks the user. Example - [{"budget_duration": "1h", "max_budget": 1.0}, {"budget_duration": "1mo", "max_budget": 100.0}].
 
@@ -2637,7 +2642,7 @@ async def get_user_key_counts(
     user_ids: list[str] | None = None,
 ) -> Mapping[str, int]:
     """
-    Helper function to get the count of keys for each user using Prisma's count method.
+    Helper function to get the count of keys for each user in one grouped query.
 
     Args:
         prisma_client: The Prisma client instance
@@ -2651,29 +2656,28 @@ async def get_user_key_counts(
     if not user_ids or len(user_ids) == 0:
         return {}
 
-    result: Final[dict[str, int]] = {}
-
-    # Get count for each user_id individually
-    for user_id in user_ids:
-        count = await _verification_token_table(prisma_client).count(
+    grouped: Final = cast(  # cast-ok: prisma group_by returns one row per `by` key with `count=` nested under "_count"
+        "Sequence[Mapping[str, Mapping[str, int]]]",
+        await _verification_token_table(prisma_client).group_by(
+            by=["user_id"],
             where={
-                "user_id": user_id,
+                # bounded-ok: the only caller passes one /user/list page, capped at 100 by the route
+                "user_id": {"in": user_ids},
                 "OR": [
                     {"team_id": None},
                     {"team_id": {"not": UI_SESSION_TOKEN_TEAM_ID}},
                 ],
-            }
-        )
-        result[user_id] = count
-
-    return result
+            },
+            count={"user_id": True},
+        ),
+    )
+    counted: Final = {str(row["user_id"]): row.get("_count", {}).get("user_id", 0) for row in grouped}
+    return {user_id: counted.get(user_id, 0) for user_id in user_ids}
 
 
 def _validate_sort_params(
     sort_by: str | None, sort_order: str
 ) -> Mapping[str, object] | Sequence[Mapping[str, object]] | None:
-    order_by: Final[dict[str, str]] = {}
-
     if sort_by is None:
         return None
     # Validate sort_by is a valid column
@@ -2708,9 +2712,9 @@ def _validate_sort_params(
     if sort_by in {"max_budget", "updated_at", "sso_user_id"}:
         nulls: Final = "first" if sort_by == "max_budget" and sort_order.lower() == "desc" else "last"
         return ({sort_by: {"sort": sort_order.lower(), "nulls": nulls}}, {"user_id": "asc"})
-    order_by[sort_by] = sort_order.lower()
-
-    return order_by
+    if sort_by == "user_id":
+        return {"user_id": sort_order.lower()}
+    return ({sort_by: sort_order.lower()}, {"user_id": "asc"})
 
 
 async def _authorize_user_list_request(
@@ -2956,7 +2960,7 @@ async def get_users(
         where={"AND": (where, {"user_id": {"in": sorted_ids}})} if computed_sort else where,
         skip=0 if computed_sort else skip,
         take=page_size,
-        order=order_by if order_by else {"created_at": "desc"},
+        order=order_by if order_by else ({"created_at": "desc"}, {"user_id": "asc"}),
     )
     positions: Final = {user_id: index for index, user_id in enumerate(sorted_ids)}
     users: Final = sorted(page_users, key=lambda user: positions[user.user_id]) if computed_sort else page_users
@@ -3135,52 +3139,6 @@ async def delete_user(
                 )
             )
     return deleted_users
-
-
-async def add_internal_user_to_organization(
-    user_id: str,
-    organization_id: str,
-    user_role: LitellmUserRoles,
-) -> "prisma_models.LiteLLM_OrganizationMembership":
-    """
-    Helper function to add an internal user to an organization
-
-    Adds the user to LiteLLM_OrganizationMembership table
-
-    - Checks if organization_id exists
-
-    Raises:
-    - Exception if database not connected
-    - Exception if user_id or organization_id not found
-    """
-    from litellm.proxy.proxy_server import prisma_client
-
-    if prisma_client is None:
-        raise Exception("Database not connected")
-
-    try:
-        # Check if organization_id exists
-        organization_row: Final = await _organization_table(prisma_client).find_unique(
-            where={"organization_id": organization_id}
-        )
-        if organization_row is None:
-            raise Exception(f"Organization not found, passed organization_id={organization_id}")
-
-        # Create a new organization membership entry
-        new_membership: Final[prisma_models.LiteLLM_OrganizationMembership] = await OrganizationMembershipRepository(
-            prisma_client
-        ).table.create(
-            data={
-                "user_id": user_id,
-                "organization_id": organization_id,
-                "user_role": user_role,
-                # Note: You can also set budget within an organization if needed
-            }
-        )
-
-        return new_membership
-    except Exception as e:
-        raise Exception(f"Failed to add user to organization: {e}")
 
 
 async def _resolve_org_filter_for_user_search(
@@ -3380,7 +3338,7 @@ async def ui_view_users(
             where=where,
             skip=skip,
             take=page_size,
-            order={"created_at": "desc"},
+            order=({"created_at": "desc"}, {"user_id": "asc"}),
         )
 
         if not users:

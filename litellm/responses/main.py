@@ -1,6 +1,7 @@
 import asyncio
 import contextvars
 import json
+import time
 from collections.abc import Callable, Coroutine, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -99,6 +100,7 @@ from litellm.responses.litellm_completion_transformation.handler import (
     LiteLLMCompletionTransformationHandler,
 )
 from litellm.responses.litellm_completion_transformation.transformation import (
+    routes_to_snowflake,
     with_compaction_items_as_params,
 )
 from litellm.responses.mcp.request_context import MCPRequestContext, resolve_inference_mcp_auth
@@ -132,6 +134,7 @@ from litellm.types.llms.openai import (
 if TYPE_CHECKING:
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -142,6 +145,7 @@ else:
 from litellm.litellm_core_utils.get_litellm_params import get_litellm_params
 from litellm.litellm_core_utils.get_llm_provider_logic import is_openai_compatible_endpoint
 from litellm.llms.openai.data_residency import infer_openai_data_residency
+from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
 from litellm.types.litellm_params import (
     PROMPT_TEMPLATE_APPLIED,
     params_the_prompt_hook_changed,
@@ -184,6 +188,7 @@ from .retrieve_stream_query import (
 )
 from .streaming_iterator import (
     BaseResponsesAPIStreamingIterator,
+    MockResponsesAPIStreamingIterator,
     ResponsesAPIStreamingIterator,
     SyncResponsesAPIStreamingIterator,
 )
@@ -287,6 +292,50 @@ def mock_responses_api_response(
             "metadata": {},
         }
     )
+
+
+def _mocked_result(
+    *,
+    mock_response: str,
+    stream: bool | None,
+    is_async: bool,
+    model: str,
+    custom_llm_provider: str | None,
+    logging_obj: LiteLLMLoggingObj,
+    request_kwargs: Mapping[str, object],
+) -> (
+    ResponsesAPIResponse
+    | MockResponsesAPIStreamingIterator
+    | Coroutine[object, object, ResponsesAPIResponse | MockResponsesAPIStreamingIterator]
+):
+    response: Final = mock_responses_api_response(mock_response=mock_response)
+    result: Final = (
+        MockResponsesAPIStreamingIterator(
+            response=httpx.Response(200, content=response.model_copy(update={"model": model}).model_dump_json()),
+            model=model,
+            responses_api_provider_config=OpenAIResponsesAPIConfig(),
+            logging_obj=logging_obj,
+            litellm_metadata=_metadata_dict_of(request_kwargs.get("litellm_metadata")),
+            custom_llm_provider=custom_llm_provider,
+            call_type=CallTypes.responses.value,
+        )
+        if stream
+        else response
+    )
+    mock_delay: Final = request_kwargs.get("mock_delay")
+    if not isinstance(mock_delay, (int, float)):
+        return result
+    if is_async:
+        return _return_after(mock_delay, result)
+    time.sleep(mock_delay)
+    return result
+
+
+async def _return_after(
+    delay_seconds: float, result: ResponsesAPIResponse | MockResponsesAPIStreamingIterator
+) -> ResponsesAPIResponse | MockResponsesAPIStreamingIterator:
+    await asyncio.sleep(delay_seconds)
+    return result
 
 
 _STR_MAPPING: Final = TypeAdapter(Mapping[str, object])
@@ -588,6 +637,7 @@ async def aresponses_api_with_mcp(
                         MappingProxyType({**kwargs, "metadata": metadata, "model": model})
                     ),
                     request_trace_id=_langfuse_request_trace_id(request_kwargs, tool_trace_id),
+                    request_logging_obj=logging_obj,
                 )
 
                 if tool_results:
@@ -602,6 +652,7 @@ async def aresponses_api_with_mcp(
                         tool_results=tool_results,
                         original_input=input,
                         preserve_reasoning=not chains_on_first_round,
+                        text_before_reasoning=routes_to_snowflake(model, custom_llm_provider),
                     )
 
                     # Prepare parameters for follow-up call (restores original stream setting)
@@ -715,6 +766,7 @@ def _bridges_to_chat_completions(
 
 
 _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED: Final = frozenset({"client_metadata"})
+_BACKGROUND_FIELDS_THE_BRIDGE_DROPS: Final = frozenset({"background_options"})
 
 
 def follows_a_bridged_model_router_turn(
@@ -780,12 +832,30 @@ def _bridge_kwargs(
     forwarded_keys: Final = _chat_completion_request_fields(allowed_openai_params)
     if responses_api_provider_config is not None:
         return MappingProxyType({key: value for key, value in kwargs.items() if key in forwarded_keys})
-    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(forwarded_keys, _explicitly_dropped_fields(kwargs))
+    background_fields: Final = _BACKGROUND_FIELDS_THE_BRIDGE_DROPS.difference(forwarded_keys)
+    candidate_keys: Final = _RESPONSES_REQUEST_FIELDS.difference(
+        forwarded_keys, _explicitly_dropped_fields(kwargs), background_fields
+    )
     untranslatable: Final = tuple(sorted(key for key in candidate_keys if kwargs.get(key) is not None))
     if untranslatable and not drops_unsupported_params(kwargs.get("drop_params")):
         return _UntranslatableResponsesFields(untranslatable)
-    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable)
+    dropped_keys: Final = _RESPONSES_ONLY_REQUEST_FIELDS_NEVER_BRIDGED.union(untranslatable, background_fields)
     return MappingProxyType({key: value for key, value in kwargs.items() if key not in dropped_keys})
+
+
+def _without_top_logprobs_the_bridged_reply_loses(
+    bridge_kwargs: Mapping[str, object], custom_llm_provider: str | None, allowed_openai_params: Sequence[str] | None
+) -> Mapping[str, object] | _UntranslatableResponsesFields:
+    if custom_llm_provider != "databricks" or bridge_kwargs.get("top_logprobs") is None:
+        return bridge_kwargs
+    if "top_logprobs" in (
+        *_explicitly_dropped_fields(bridge_kwargs),
+        *allowed_openai_param_names(allowed_openai_params),
+    ):
+        return bridge_kwargs
+    if not drops_unsupported_params(bridge_kwargs.get("drop_params")):
+        return _UntranslatableResponsesFields(("top_logprobs",))
+    return MappingProxyType({key: value for key, value in bridge_kwargs.items() if key != "top_logprobs"})
 
 
 def _raise_untranslatable_responses_fields(
@@ -813,7 +883,14 @@ def _chat_completions_bridge_kwargs(
     custom_llm_provider: str | None,
     prompt_kwargs: Mapping[str, object],
 ) -> Mapping[str, object]:
-    bridge_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    translatable_kwargs: Final = _bridge_kwargs(kwargs, responses_api_provider_config, allowed_openai_params)
+    bridge_kwargs: Final = (
+        translatable_kwargs
+        if isinstance(translatable_kwargs, _UntranslatableResponsesFields)
+        else _without_top_logprobs_the_bridged_reply_loses(
+            translatable_kwargs, custom_llm_provider, allowed_openai_params
+        )
+    )
     if isinstance(bridge_kwargs, _UntranslatableResponsesFields):
         _raise_untranslatable_responses_fields(bridge_kwargs, model, custom_llm_provider)
     chat_kwargs: Final = bridged_audio_output_request({**bridge_kwargs, **prompt_kwargs}, model, custom_llm_provider)
@@ -2033,6 +2110,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,
@@ -2049,7 +2127,15 @@ def responses(
         # MOCK RESPONSE LOGIC
         #########################################################
         if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
-            return mock_responses_api_response(mock_response=litellm_params.mock_response)
+            return _mocked_result(
+                mock_response=litellm_params.mock_response,
+                stream=stream,
+                is_async=_is_async,
+                model=model,
+                custom_llm_provider=custom_llm_provider,
+                logging_obj=litellm_logging_obj,
+                request_kwargs=request_kwargs,
+            )
 
         model, custom_llm_provider = _resolve_model_provider_for_responses(
             model=model,
@@ -2293,9 +2379,12 @@ def responses(
         if not _is_router_deployment(deployment_model_info):
             litellm_logging_obj.custom_cost_per_token = _per_call_cost_per_token(litellm_params)
             litellm_logging_obj.custom_cost_per_second = litellm_params.cost_per_second
-        elif custom_llm_provider is not None and request_set_prices(request_kwargs):
+        elif custom_llm_provider is not None:
+            sets_prices: Final = request_set_prices(request_kwargs)
             litellm_logging_obj.set_per_call_pricing(
-                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"), True
+                per_call_model_info(model, custom_llm_provider, request_kwargs, "chat"),
+                sets_prices,
+                beats_provider_total=sets_prices,
             )
         # Decode any litellm-encoded encrypted-content item IDs back to their original IDs
         input = cast(  # cast-ok: LiteLLM's deadline items are plain Responses input items
@@ -3427,6 +3516,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_socket_model_check: "ResponsesWsModelCheck | None" = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3538,5 +3628,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        socket_model_check=responses_ws_socket_model_check,
         **remaining_kwargs,
     )

@@ -206,6 +206,41 @@ async def test_route_request_returns_403_when_model_is_fully_blocked(monkeypatch
     assert "Model is blocked" in exc_info.value.message
 
 
+@pytest.mark.parametrize("blank", [None, ""])
+@pytest.mark.asyncio
+async def test_route_request_returns_403_for_a_blocked_model_when_the_api_key_is_blank(monkeypatch, blank):
+    from litellm.proxy.route_llm_request import route_request
+
+    router = litellm.Router(
+        model_list=[
+            {
+                "model_name": "gpt-4o",
+                "litellm_params": {"model": "openai/gpt-4o", "api_key": "deployment-key"},
+                "model_info": {"id": "dep-0", "blocked": True},
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "litellm.proxy.route_llm_request.add_shared_session_to_data",
+        AsyncMock(return_value=None),
+    )
+
+    with pytest.raises(litellm.PermissionDeniedError) as exc_info:
+        await route_request(
+            data={
+                "model": "gpt-4o",
+                "data_source_config": {"type": "custom"},
+                "testing_criteria": [],
+                "api_key": blank,
+            },
+            llm_router=router,
+            user_model=None,
+            route_type="acreate_eval",
+        )
+
+    assert exc_info.value.status_code == 403
+
+
 @pytest.mark.asyncio
 async def test_model_block_surfaces_wholesale_reload_failure(monkeypatch):
     """The write endpoints owe the caller an error when the pod failed to reload at all;

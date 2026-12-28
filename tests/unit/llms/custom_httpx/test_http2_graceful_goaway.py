@@ -730,7 +730,7 @@ def test_searches_reading_large_answers_at_once_on_one_connection_each_get_their
     listener.bind(str(path))
     listener.listen()
     all_asking: Final = threading.Barrier(SEARCHES_AT_ONCE)
-    timeouts: Final = {"timeout": {"read": SEARCHES_FINISH_WITHIN}}
+    timeouts: Final = {"timeout": {"read": SEARCHES_FINISH_WITHIN, "write": SEARCHES_FINISH_WITHIN}}
 
     with listener, httpcore.ConnectionPool(http1=False, http2=True, uds=str(path)) as pool:
         _AnswersInManyFramesPeer(listener)

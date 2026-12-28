@@ -6,9 +6,26 @@ from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from litellm.constants import REDACTED_BY_LITELM_STRING
-from litellm.proxy.agent_endpoints.agent_fields import is_public, public_address, public_text, public_url
+from litellm.proxy.agent_endpoints.agent_fields import (
+    Leaf,
+    is_public,
+    leaves,
+    name_of,
+    public_url,
+    shown,
+)
+from litellm.proxy.agent_endpoints.agent_snapshot import MAX_NESTING_DEPTH, AgentSnapshot
+from tests.unit.proxy.agent_endpoints.agent_examples import SECRET, agent, agents, strings
 
 MARKER: Final = REDACTED_BY_LITELM_STRING
+
+
+def public_text(text: str) -> object:
+    return Leaf(("agent_card_params", "description"), text).display
+
+
+def public_address(text: str) -> object:
+    return Leaf(("agent_card_params", "url"), text).display
 
 
 def _login(password: str, user: str = "user") -> str:
@@ -68,6 +85,14 @@ def test_only_settings_listed_as_public_may_leave_the_proxy(path: tuple[str, ...
             f"See https://a.example.com/?{MARKER} and https://b.example.com/ now",
         ),
         ("https://a.example.com:notaport/v1", MARKER),
+        ("http://a.example.com:080/v1", "http://a.example.com:080/v1"),
+        ("https://a.example.com:0443", "https://a.example.com:0443"),
+        ("http://a.example.com:/v1", "http://a.example.com:/v1"),
+        ("http://[2001:db8::1]:080/v1", "http://[2001:db8::1]:080/v1"),
+        ("//a.example.com:080/v1", "//a.example.com:080/v1"),
+        ("http://a.example.com:080/v1?sig=abc", f"http://a.example.com:080/v1?{MARKER}"),
+        (f"http://{LOGIN}a.example.com:080/v1", MARKER),
+        ("http://a.example.com:99999/v1", MARKER),
         ("file:///etc/passwd", MARKER),
         (f"https://a.example.com/x,https://{LOGIN}b.example.com/y", MARKER),
         (
@@ -289,3 +314,101 @@ def test_a_sign_in_is_hidden_however_its_address_starts(start: str) -> None:
 )
 def test_text_without_a_sign_in_or_parameters_stays_readable(text: str) -> None:
     assert public_text(text) == text
+
+
+@given(agents)
+def test_no_setting_displays_a_secret_and_one_that_hides_something_says_so(snapshot: AgentSnapshot) -> None:
+    for leaf in leaves(snapshot).values():
+        assert [text for text in strings(leaf.display) if SECRET in text] == []
+        assert leaf.hides_something or leaf.display == leaf.value
+
+
+@pytest.mark.parametrize(
+    ("path", "value", "display"),
+    [
+        (("litellm_params", "model"), "m", "m"),
+        (("litellm_params", "agent_card_path"), "card.json", "card.json"),
+        (("litellm_params", "agent_card_path"), "card.json?token=t", f"card.json?{MARKER}"),
+        (("litellm_params", "api_key"), "k", MARKER),
+        (("litellm_params", "api_key"), "", MARKER),
+        (("litellm_params", "api_key"), None, None),
+        (("litellm_params", "extra_body"), {}, {}),
+        (("litellm_params", "model"), "", ""),
+        (("litellm_params", "a_setting_nobody_has_listed"), "v", MARKER),
+        (("static_headers", "X-Internal"), "v", MARKER),
+        (("kill_switch", "url"), "https://a.example.com", MARKER),
+    ],
+)
+def test_only_settings_listed_as_public_are_displayed(
+    path: tuple[str, ...], value: str | None, display: object
+) -> None:
+    assert Leaf(path, value).display == display
+
+
+@pytest.mark.parametrize("path", [("litellm_params", "api_base"), ("agent_card_params", "url")])
+@pytest.mark.parametrize("value", ["user:pw@a.example.com/v1", "https://user:12 34@a.example.com/v1"])
+def test_a_displayed_address_hides_a_sign_in_of_any_form(path: tuple[str, ...], value: str) -> None:
+    assert Leaf(path, value).display == MARKER
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("model", {"api_key": "k"}),
+        ("guardrails", [{"g": {"api_key": "k"}}]),
+        ("guardrails", "one-guardrail"),
+        ("timeout", "soon"),
+        ("max_tokens", ["k"]),
+        ("is_public", {"api_key": "k"}),
+        ("databricks_oauth", "k"),
+        ("databricks_oauth", ["k"]),
+        ("databricks_oauth", {"scope": {"api_key": "k"}}),
+    ],
+)
+def test_a_public_setting_of_an_unexpected_shape_is_hidden(name: str, value: object) -> None:
+    found: Final = leaves(agent(litellm_params={name: value}))
+    assert [leaf.display for path, leaf in found.items() if path[0] == "litellm_params"] == [MARKER]
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("timeout", 30),
+        ("timeout", "2.5"),
+        ("stream", "False"),
+        ("max_retries", 0),
+        ("api_version", 1),
+        ("guardrails", ("one", "two")),
+    ],
+)
+def test_a_public_setting_of_its_own_shape_is_displayed(name: str, value: object) -> None:
+    assert Leaf(("litellm_params", name), value).display == value
+
+
+def test_lists_and_empty_objects_are_single_settings() -> None:
+    found: Final = leaves(
+        agent(litellm_params={"tags": ["a", "b"], "extra_body": {}, "databricks_oauth": {"scope": "s"}})
+    )
+    params: Final = {path[1:]: leaf.value for path, leaf in found.items() if path[0] == "litellm_params"}
+    assert params == {("tags",): ("a", "b"), ("extra_body",): {}, ("databricks_oauth", "scope"): "s"}
+
+
+def test_urls_are_cleaned_at_every_depth_of_a_value() -> None:
+    skills: Final = agent(
+        agent_card_params={"skills": [{"tags": ["https://a.example.com/x?token=t", 1, None, {}]}, "plain"]}
+    )
+    cleaned: Final = leaves(skills)[("agent_card_params", "skills")].display
+    assert cleaned == ({"tags": (f"https://a.example.com/x?{MARKER}", 1, None, {})}, "plain")
+
+
+def test_a_value_as_deep_as_a_snapshot_allows_is_cleaned() -> None:
+    nested: object = "https://a.example.com/x?token=t"
+    for _ in range(MAX_NESTING_DEPTH - 2):
+        nested = {"n": nested}
+    value: Final = (agent(agent_card_params={"skills": nested}).agent_card_params or {})["skills"]
+    assert [text for text in strings(shown(value)) if "token" in text] == []
+
+
+def test_a_dot_inside_a_name_does_not_read_as_a_path() -> None:
+    assert name_of(("static_headers", "a.b")) != name_of(("static_headers", "a", "b"))
+    assert name_of(("static_headers", "a\\", "b")) != name_of(("static_headers", "a.b"))

@@ -262,7 +262,12 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
         return request
     from litellm.litellm_core_utils.core_helpers import as_str_mapping
     from litellm.llms.base_llm.auth.provider_oauth import oauth_credential_free_headers
-    from litellm.llms.claude_subscription import subscription_token, subscription_url, validate_anthropic_auth_type
+    from litellm.llms.claude_subscription import (
+        subscription_token,
+        subscription_url,
+        validate_anthropic_auth_type,
+        with_subscription_billing_attribution,
+    )
     from litellm.utils import with_named_credential
 
     try:
@@ -285,6 +290,7 @@ def _subscription_credentials(request: Mapping[str, object], *, refused_by_logge
         "anthropic_auth_type": "claude_subscription",
         "api_base": subscription_url(optional_str(params.get("api_base")), model),
         "api_key": subscription_token(optional_str(params.get("api_key")), model),
+        "system": with_subscription_billing_attribution(params.get("system")),
         **{
             key: oauth_credential_free_headers(as_str_mapping(params.get(key)))
             for key in ("headers", "extra_headers")
