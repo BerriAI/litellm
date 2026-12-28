@@ -6,7 +6,6 @@ from types import MappingProxyType
 from typing import Any, Final, Literal  # noqa: TID251  # allowed_routes and metadata stay Any for existing callers
 
 from pydantic import (
-    ConfigDict,
     Field,
     PositiveInt,
     StrictBool,
@@ -17,7 +16,10 @@ from pydantic import (
 )
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the raw payload a before-validator receives
 
-from litellm.types.proxy.management_endpoints.request_base import GenerateRequestBase, LiteLLM_ObjectPermissionBase
+from litellm.types.proxy.management_endpoints.request_base import (
+    GenerateRequestBase,
+    PermissionWithAccounts,
+)
 from litellm.types.router import ContentPolicyFallbackRules, UpdateRouterConfig
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
@@ -106,24 +108,12 @@ class LiteLLMKeyType(str, enum.Enum):
     DEFAULT = "default"  # Uses default allowed routes
 
 
-class NewKeyPermission(LiteLLM_ObjectPermissionBase):
-    model_config = ConfigDict(frozen=True)
-
-    # Only the atomic key writer can persist grants. Keep them out of ordinary permission writes.
-    mcp_auth_profiles: Mapping[str, str] | None = Field(
-        default=None,
-        max_length=256,
-        exclude=True,
-        description="Proxy admins can map a listed MCP server ID to a configured profile or default. Omit to inherit.",
-    )
-
-
 class GenerateKeyRequest(KeyRequestBase):
-    @field_validator("object_permission", mode="before", json_schema_input_type=NewKeyPermission | None)
+    @field_validator("object_permission", mode="before", json_schema_input_type=PermissionWithAccounts | None)
     @classmethod
     def parse_new_key_permission(cls, value: object) -> object:
         if _is_mapping(value) and "mcp_auth_profiles" in value:
-            return NewKeyPermission.model_validate(value)
+            return PermissionWithAccounts.model_validate(value)
         return value
 
     tpm_limit: int | None = Field(default=None, ge=0)
