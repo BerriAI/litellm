@@ -167,14 +167,14 @@ async def test_plugin_decisions_config_serves_systemone(
 
     result: Final = (
         await litellm.asystemone(
-            model="deciderplugin/decider-1", state=state, questions=questions, api_key="sk-your-key"
+            model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>"
         )
         if use_async
-        else litellm.systemone(model="deciderplugin/decider-1", state=state, questions=questions, api_key="sk-your-key")
+        else litellm.systemone(model="deciderplugin/decider-1", state=state, questions=questions, api_key="<API_KEY>")
     )
 
     assert result.answers["is_refund"].model_dump(mode="json") == {"type": "noul", "noul": 0.93}
-    assert route.calls.last.request.headers["Authorization"] == "Bearer sk-your-key"
+    assert route.calls.last.request.headers["Authorization"] == "Bearer <API_KEY>"
     assert json.loads(route.calls.last.request.content) == {
         "model": "decider-1",
         "state": state,
