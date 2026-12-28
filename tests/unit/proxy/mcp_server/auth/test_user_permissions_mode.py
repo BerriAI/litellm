@@ -33,6 +33,8 @@ from litellm.types.mcp_server.mcp_server_manager import MCPServer
 from litellm.types.mcp_server.tool_registry import MCPTool
 from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
+pytestmark = pytest.mark.usefixtures("row_stores")
+
 ALL: Final = frozenset({"t1", "t2", "t3"})
 SERVERS: Final = ("a", "b", "c", "x")
 CEILING: Final = frozenset({"a", "x"})
@@ -1322,7 +1324,12 @@ async def test_a_cancelled_listing_stops_its_reads(world: World) -> None:
             await _servers(_key(team_id="team"))
 
     running: Final = asyncio.create_task(listing())
-    await started.wait()
+    read: Final = asyncio.create_task(started.wait())
+    await asyncio.wait((running, read), return_when=asyncio.FIRST_COMPLETED)
+    if running.done():
+        read.cancel()
+        await running
+        pytest.fail("The listing finished without waiting for the group lookup")
     running.cancel()
     with pytest.raises(asyncio.CancelledError):
         await running
