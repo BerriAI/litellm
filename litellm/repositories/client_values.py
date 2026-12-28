@@ -15,7 +15,7 @@ _MATH: Final = ("increment", "decrement", "multiply", "divide", "set")
 
 
 @dataclass(frozen=True, slots=True)
-class WriteFields:
+class ClientFields:
     identity: str
     text: tuple[str, ...]
     floats: tuple[str, ...]
@@ -45,6 +45,9 @@ class WriteFields:
     def create_fields(self) -> tuple[str, ...]:
         return (self.identity, *self.update_fields)
 
+    def scalar(self, field: str, value: object) -> object:
+        return _operand(self, field, "set", value)
+
     def assignments(self, values: Mapping[str, object], *, creating: bool) -> dict[str, object]:
         from prisma.errors import FieldNotFoundError, MissingRequiredValueError
 
@@ -68,7 +71,7 @@ class WriteFields:
         from prisma.errors import DataError, FieldNotFoundError
 
         try:
-            return _operand(self, field, "set", value)
+            return self.scalar(field, value)
         except DataError as error:
             if not creating or value is None or field not in self.required:
                 raise
@@ -77,7 +80,7 @@ class WriteFields:
             raise FieldNotFoundError({}, message=f"Invalid value for {field} on creation") from error
 
 
-USER: Final = WriteFields(
+USER: Final = ClientFields(
     identity="user_id",
     text=(
         "user_alias",
@@ -100,7 +103,7 @@ USER: Final = WriteFields(
     required=("user_id", "spend"),
 )
 
-KEY: Final = WriteFields(
+KEY: Final = ClientFields(
     identity="token",
     text=(
         "key_id",
@@ -148,7 +151,7 @@ KEY: Final = WriteFields(
     required=("token", "soft_budget_cooldown", "spend", "total_spend"),
 )
 
-TEAM: Final = WriteFields(
+TEAM: Final = ClientFields(
     identity="team_id",
     text=("team_alias", "organization_id", "object_permission_id", "budget_duration"),
     floats=("max_budget", "soft_budget", "spend"),
@@ -177,7 +180,7 @@ TEAM: Final = WriteFields(
 )
 
 
-SPEND: Final = WriteFields(
+SPEND: Final = ClientFields(
     identity="request_id",
     text=(
         "call_type",
@@ -225,7 +228,7 @@ SPEND: Final = WriteFields(
     on_create=("call_type", "startTime", "endTime"),
 )
 
-USER_NOTIFICATION: Final = WriteFields(
+USER_NOTIFICATION: Final = ClientFields(
     identity="request_id",
     text=("user_id", "justification", "status"),
     floats=(),
@@ -239,7 +242,7 @@ USER_NOTIFICATION: Final = WriteFields(
     on_create=("user_id", "justification", "status"),
 )
 
-BUDGET: Final = WriteFields(
+BUDGET: Final = ClientFields(
     identity="budget_id",
     text=("name", "budget_duration", "cap_policy", "created_by", "updated_by"),
     floats=("rollover_max_budget", "max_budget", "soft_budget", "temp_budget_increase"),
@@ -253,7 +256,7 @@ BUDGET: Final = WriteFields(
     on_create=("created_by", "updated_by"),
 )
 
-END_USER: Final = WriteFields(
+END_USER: Final = ClientFields(
     identity="user_id",
     text=("alias", "spend_reset_window", "allowed_model_region", "default_model", "budget_id", "object_permission_id"),
     floats=("spend",),
@@ -276,7 +279,7 @@ def team_assignments(values: Mapping[str, object], *, creating: bool) -> dict[st
     return TEAM.assignments(payload, creating=creating)
 
 
-def _number(columns: WriteFields, field: str, value: object) -> float | int:
+def _number(columns: ClientFields, field: str, value: object) -> float | int:
     from prisma.errors import DataError
 
     if (
@@ -326,7 +329,7 @@ def _time(field: str, value: object) -> str | datetime:
     raise DataError({}, message=f"Invalid date for {field}")
 
 
-def _operand(columns: WriteFields, field: str, operation: str, value: object) -> object:
+def _operand(columns: ClientFields, field: str, operation: str, value: object) -> object:
     from prisma import Json
     from prisma.errors import DataError, MissingRequiredValueError
 

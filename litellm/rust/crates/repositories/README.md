@@ -91,6 +91,8 @@ COPY uses the SQL from the checked query macro and streams escaped text on that 
 
 ## Query metadata
 
+The generic user, key, config, and spend reads reuse the projection from each indexed ID lookup. Edit `src/templates/client_filter.sql.in` for the shared predicate and `crates/db-testing/src/bin/sqlx-prepare/filters.rs` for the list of generated queries. The client validates scalar and list operands before binding them. The SQL compares those operands and combines the results using a JSON path containing only positions, Boolean literals, and logical operators. Keep caller input out of the expression. Exercise both a match and a near miss through `tests/integration/database/test_client_queries_real_io.py`.
+
 For daily activity, edit `src/daily_activity/templates/*.sql.in` and the source list in `crates/db-testing/src/bin/sqlx-prepare/activity.rs`. Each output names just the tables that report needs. From `litellm/rust`, run `cargo run -p litellm-db-testing --locked --bin sqlx-prepare -- --queries-only` to expand the templates without PostgreSQL. Add `--check` to verify the files without writing. The full prepare and check below also handle the generated statements.
 
 `.sqlx/` at the crate root holds the checked metadata for every query in every folder. The macros read it offline, so a build needs no database. After adding or changing a query, refresh it against a migrated Postgres container from the repository root:

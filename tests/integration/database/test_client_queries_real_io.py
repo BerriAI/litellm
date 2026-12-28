@@ -770,6 +770,177 @@ async def test_requests_keep_the_original_payload_and_health_checks_keep_structu
 
 
 @pytest.mark.asyncio
+async def test_a_submillisecond_cutoff_selects_only_overdue_budgets(writer: str) -> None:
+    owner, later = uuid.uuid4().hex, uuid.uuid4().hex
+    stamp: Final = datetime(2025, 2, 3, 4, 5, 6, 120000)
+    for name, due in ((owner, stamp), (later, stamp + timedelta(milliseconds=1))):
+        write_rows(
+            'INSERT INTO "LiteLLM_UserTable" (user_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
+            (name, "1d", due),
+            database_url=writer,
+        )
+        write_rows(
+            'INSERT INTO "LiteLLM_TeamTable" (team_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
+            (name, "1d", due),
+            database_url=writer,
+        )
+        write_rows(
+            'INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by,budget_duration,budget_reset_at) '
+            "VALUES (%s,%s,%s,%s,%s)",
+            (name, name, name, "1d", due),
+            database_url=writer,
+        )
+        write_rows(
+            'INSERT INTO "LiteLLM_VerificationToken" (token,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
+            (name, "1d", due),
+            database_url=writer,
+        )
+    async with connected_proxy_database(writer) as client:
+        for shift, expected in ((0, set()), (1, {owner}), (999, {owner}), (1000, {owner})):
+            cutoff: Final = stamp + timedelta(microseconds=shift)
+            rows: Final = await client.get_data(table_name="user", query_type="find_all", reset_at=cutoff)
+            assert {r.user_id for r in rows} & {owner, later} == expected
+            teams: Final = await client.get_data(table_name="team", query_type="find_all", reset_at=cutoff)
+            assert {r.team_id for r in teams} & {owner, later} == expected
+            budgets: Final = await client.get_data(
+                table_name="budget", query_type="find_all", reset_at=cutoff.replace(tzinfo=timezone.utc)
+            )
+            assert {r.budget_id for r in budgets} & {owner, later} == expected
+            keys: Final = await client.get_data(
+                table_name="key", query_type="find_all", reset_at=cutoff, expires=cutoff
+            )
+            assert {r.token for r in keys} & {owner, later} == expected
+
+
+@pytest.mark.asyncio
+async def test_user_filter_keeps_the_instant_and_both_bounds(writer: str) -> None:
+    owner, other = uuid.uuid4().hex, uuid.uuid4().hex
+    instant: Final = datetime(2025, 4, 3, 1, 2, 3, 120000, tzinfo=timezone.utc)
+    offset: Final = instant.astimezone(timezone(timedelta(hours=-5)))
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id,budget_reset_at) VALUES (%s,%s),(%s,%s)',
+        (owner, instant.replace(tzinfo=None), other, instant.replace(tzinfo=None) + timedelta(milliseconds=1)),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        for value in (instant.replace(tzinfo=None), offset, offset.isoformat()):
+            rows: Final = await client.get_data(
+                table_name="user", query_type="find_all", key_val={"user_id": owner, "budget_reset_at": value}
+            )
+            assert [row.user_id for row in rows] == [owner]
+        between: Final = offset.replace(microsecond=120999)
+        for value in (between, between.isoformat()):
+            exact: Final = await client.get_data(
+                table_name="user", query_type="find_all", key_val={"user_id": owner, "budget_reset_at": value}
+            )
+            assert exact == []
+            before: Final = await client.get_data(
+                table_name="user",
+                query_type="find_all",
+                key_val={"user_id": {"in": [owner, other]}, "budget_reset_at": {"lt": value}},
+            )
+            assert [row.user_id for row in before] == [owner]
+        window: Final = await client.get_data(
+            table_name="user",
+            query_type="find_all",
+            key_val={
+                "user_id": {"in": [owner, other]},
+                "budget_reset_at": {"gt": offset, "lte": offset + timedelta(milliseconds=1)},
+            },
+        )
+        assert [row.user_id for row in window] == [other]
+
+
+@pytest.mark.asyncio
+async def test_user_filter_combines_alternatives_without_broadening_the_result(writer: str) -> None:
+    import json
+
+    owner, other, marker = (uuid.uuid4().hex for _ in range(3))
+    email: Final = f"{marker}@example.invalid"
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id,user_email,models,metadata) VALUES (%s,%s,%s,%s),(%s,%s,%s,%s)',
+        (
+            owner,
+            email,
+            [owner, other],
+            json.dumps({"owner": owner}),
+            other,
+            email,
+            [other],
+            json.dumps({"owner": other}),
+        ),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        rows: Final = await client.get_data(
+            table_name="user",
+            query_type="find_all",
+            key_val={
+                "user_email": {"contains": marker.upper(), "mode": "insensitive"},
+                "OR": [{"user_id": {"in": []}}, {"models": {"hasEvery": [owner, other]}}],
+                "NOT": {"user_id": other},
+            },
+        )
+        assert [row.user_id for row in rows] == [owner]
+        by_json: Final = await client.get_generic_data(
+            "metadata", {"path": ["owner"], "equals": json.dumps(other)}, "users"
+        )
+        assert by_json.user_id == other
+        assert (
+            await client.get_data(
+                table_name="user", query_type="find_all", key_val={"user_id": owner, "user_alias": {"not": other}}
+            )
+            == []
+        )
+
+
+@pytest.mark.asyncio
+async def test_read_validation_distinguishes_unknown_fields_nulls_and_invalid_operands(writer: str) -> None:
+    from prisma.errors import DataError, FieldNotFoundError, MissingRequiredValueError
+
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(FieldNotFoundError):
+            await client.get_generic_data("budget_reset_at", "invalid", "users")
+        with pytest.raises(FieldNotFoundError):
+            await client.get_generic_data("unknown_filter", "invalid", "users")
+        with pytest.raises(FieldNotFoundError):
+            await client.get_generic_data("models", [], "users")
+        with pytest.raises(MissingRequiredValueError):
+            await client.get_data(table_name="user", query_type="find_all", key_val={"user_id": {"in": [None]}})
+        with pytest.raises(DataError):
+            await client.get_generic_data("spend", {"equals": "1.5"}, "users")
+
+
+@pytest.mark.asyncio
+async def test_generic_filters_find_only_the_matching_key_config_and_charge(writer: str) -> None:
+    marker: Final = uuid.uuid4().hex
+    write_rows(
+        'INSERT INTO "LiteLLM_VerificationToken" (token,key_alias) VALUES (%s,%s)',
+        (marker, f"prefix-{marker}"),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_Config" (param_name) VALUES (%s)',
+        (marker,),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogs" (request_id,call_type,"startTime","endTime",model) VALUES (%s,%s,now(),now(),%s)',
+        (marker, "test", marker),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        key: Final = await client.get_generic_data("key_alias", {"endsWith": marker}, "keys")
+        assert key.token == marker
+        config: Final = await client.get_generic_data("param_name", {"startsWith": marker}, "config")
+        assert config.param_name == marker
+        charges: Final = await client.get_data(
+            table_name="spend", query_type="find_all", key_val={"key": "model", "value": {"in": [marker]}}
+        )
+        assert [charge.request_id for charge in charges] == [marker]
+
+
+@pytest.mark.asyncio
 async def test_unsupported_client_filters_cannot_silently_return_an_unrelated_row(writer: str) -> None:
     from prisma.errors import FieldNotFoundError, MissingRequiredValueError, UnknownRelationalFieldError
 

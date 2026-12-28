@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import client_values, directory_values, rust_database
+from litellm.repositories import client_filters, client_values, directory_values, rust_database
 from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -304,10 +304,7 @@ class UserRowsRepository:
         from prisma.models import LiteLLM_UserTable
 
         stored: Final = await self._repository.matching_users(
-            encode_fields(
-                criteria,
-                client_values.USER.create_fields,
-            ),
+            client_filters.encode(client_values.USER, criteria),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
@@ -328,7 +325,7 @@ class UserRowsRepository:
         from prisma.models import LiteLLM_UserTable
 
         stored: Final = await self._repository.due_for_reset(
-            rust_database.utc(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
+            rust_database.utc_instant(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_UserTable.model_validate_json(row) for row in stored]
 
@@ -350,10 +347,7 @@ class UserRowsRepository:
         from prisma.models import LiteLLM_UserTable
 
         stored: Final = await self._repository.first_matching_record(
-            encode_fields(
-                criteria,
-                client_values.USER.create_fields,
-            ),
+            client_filters.encode(client_values.USER, criteria),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.decode(LiteLLM_UserTable, stored)

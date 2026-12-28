@@ -8,10 +8,15 @@ use sqlx::Executor;
 
 #[path = "sqlx-prepare/activity.rs"]
 mod activity;
+#[path = "sqlx-prepare/filters.rs"]
+mod filters;
 
 #[tokio::main]
 async fn main() -> Result<ExitCode, Error> {
-    if !activity::prepare(env::args().any(|arg| arg == "--check")).map_err(Error::Prepare)? {
+    let check = env::args().any(|arg| arg == "--check");
+    if !activity::prepare(check).map_err(Error::Prepare)?
+        || !filters::prepare(check).map_err(Error::Prepare)?
+    {
         return Ok(ExitCode::FAILURE);
     }
     if env::args().any(|arg| arg == "--queries-only") {

@@ -318,7 +318,7 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         stored: Final = await self._repository.due_for_reset(
-            rust_database.utc(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
+            rust_database.utc_instant(reset_at), take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_TeamTable.model_validate_json(row) for row in stored]
 

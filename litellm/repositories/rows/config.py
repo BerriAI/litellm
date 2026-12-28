@@ -6,7 +6,7 @@ from typing import Final
 
 from pydantic import BaseModel, Json, JsonValue
 
-from litellm.repositories import rust_database
+from litellm.repositories import client_filters, rust_database
 from litellm.repositories.row_values import encode_fields
 from litellm.rust_bridge._rust import RustConfigRepository
 
@@ -196,7 +196,7 @@ class ConfigRowsRepository:
         self, criteria: Mapping[str, object], *, use_writer: bool = False
     ) -> ConfigRow | None:
         stored: Final = await self._repository.first_matching_record(
-            encode_fields(criteria, ("param_name", "param_value", "last_run_at", "reload_revision")),
+            client_filters.encode(client_filters.CONFIG, criteria),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.decode(ConfigRow, stored)

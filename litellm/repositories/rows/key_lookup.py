@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple
 
 from pydantic import TypeAdapter
 
-from litellm.repositories import client_values, rust_database
+from litellm.repositories import client_filters, client_values, rust_database
 from litellm.repositories.directory_values import KeyListFilters
 from litellm.repositories.row_values import encode_fields
 from litellm.repositories.rust_database import utc
@@ -474,8 +474,8 @@ class KeyLookupRowsRepository:
         from prisma.models import LiteLLM_VerificationToken
 
         stored: Final = await self._repository.expiring_budget_keys(
-            rust_database.utc(expires),
-            rust_database.utc(reset_at),
+            rust_database.utc_instant(expires),
+            rust_database.utc_instant(reset_at),
             take,
             use_writer=rust_database.read_from_writer(use_writer),
         )
@@ -497,7 +497,7 @@ class KeyLookupRowsRepository:
         from prisma.models import LiteLLM_VerificationToken
 
         stored: Final = await self._repository.first_matching_record(
-            encode_fields(criteria, client_values.KEY.create_fields),
+            client_filters.encode(client_values.KEY, criteria),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return rust_database.decode(LiteLLM_VerificationToken, stored)

@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import client_values, rust_database
+from litellm.repositories import client_filters, client_values, rust_database
 from litellm.repositories.row_values import encode_fields
 from litellm.repositories.spend_log_filters import SpendLogFilters
 from litellm.repositories.spend_log_insert import encode_cost_update, encode_spend_logs
@@ -809,47 +809,7 @@ class SpendLogRowsRepository:
         from prisma.models import LiteLLM_SpendLogs
 
         stored: Final = await self._repository.matching_spend_logs(
-            encode_fields(
-                criteria,
-                (
-                    "request_id",
-                    "call_type",
-                    "api_key",
-                    "spend",
-                    "total_tokens",
-                    "prompt_tokens",
-                    "completion_tokens",
-                    "startTime",
-                    "endTime",
-                    "request_duration_ms",
-                    "completionStartTime",
-                    "model",
-                    "model_id",
-                    "model_group",
-                    "custom_llm_provider",
-                    "api_base",
-                    "user",
-                    "metadata",
-                    "cache_hit",
-                    "cache_key",
-                    "request_tags",
-                    "team_id",
-                    "organization_id",
-                    "end_user",
-                    "requester_ip_address",
-                    "messages",
-                    "response",
-                    "session_id",
-                    "status",
-                    "mcp_namespaced_tool_name",
-                    "billing_agent_id",
-                    "agent_id",
-                    "proxy_server_request",
-                    "litellm_call_id",
-                    "created_at",
-                    "updated_at",
-                ),
-            ),
+            client_filters.encode(client_values.SPEND, criteria),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_SpendLogs.model_validate_json(row) for row in stored]
