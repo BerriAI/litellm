@@ -496,7 +496,7 @@ async def test_a_failure_the_provider_billed_uses_up_the_session_budget():
 
 @pytest.mark.asyncio
 async def test_the_session_a_call_is_charged_to_is_the_one_checked_when_the_body_names_another():
-    handler = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
+    handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
     request: Final = {
         "metadata": {"session_id": "session-from-body"},
         "litellm_metadata": {"session_id": "session-from-header", "agent_id": "agent-budget-123"},
@@ -516,7 +516,7 @@ async def test_the_session_a_call_is_charged_to_is_the_one_checked_when_the_body
         )
         with pytest.raises(HTTPException) as exc_info:
             await handler.async_pre_call_hook(
-                user_api_key_dict=UserAPIKeyAuth(api_key="sk-test-key-budget", agent_id="agent-budget-123"),
+                user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123"),
                 cache=DualCache(),
                 data=request,
                 call_type="aresponses",
