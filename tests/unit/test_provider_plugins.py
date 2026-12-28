@@ -212,7 +212,7 @@ def test_router_keeps_plugin_deployment_that_serves_decisions(monkeypatch: pytes
 
 
 def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.decisions.call import validate_router_connection
+    from litellm.decisions.call import get_decisions_provider_config, validate_router_connection
     from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
 
     class Config(BaseDecisionsConfig):
@@ -221,7 +221,7 @@ def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monk
 
     class Decider(litellm.CustomLLM):
         def decisions_config(self, model: str) -> BaseDecisionsConfig | None:
-            return Config() if model == "decider-1" else None
+            return Config() if model in ("decider-1", "deciderplugin/native") else None
 
     monkeypatch.setattr(
         litellm, "custom_provider_map", [{"provider": "deciderplugin", "custom_handler": Decider(), "is_plugin": True}]
@@ -232,3 +232,4 @@ def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monk
         validate_router_connection(
             "deciderplugin/decider-1", "deciderplugin", {"api_base": "https://decider.example/v1"}
         )
+    assert get_decisions_provider_config("deciderplugin/native", "deciderplugin").__class__ is Config
