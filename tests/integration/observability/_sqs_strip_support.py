@@ -84,17 +84,19 @@ class Seen:
 
 @dataclass(slots=True)
 class Outage:
-    """The queue endpoint answers 503 while `down` is set."""
+    """The queue endpoint answers 503 while `down` is set, and keeps the body of every request it accepts."""
 
     down: threading.Event = field(default_factory=threading.Event)
+    accepted: list[bytes] = field(default_factory=list)  # mutable-ok: appended once per accepted request
 
-    def respond(self, _: Request) -> Reply:
+    def respond(self, request: Request) -> Reply:
         if self.down.is_set():
             return Reply(
                 status=503,
                 body=b"<ErrorResponse><Error><Code>ServiceUnavailable</Code></Error></ErrorResponse>",
                 content_type="text/xml",
             )
+        self.accepted.append(request.body)
         return Reply(body=b"<SendMessageResponse/>", content_type="text/xml")
 
 

@@ -66,6 +66,119 @@ async def test_async_send_batch_dispatches_queued_payload(
     assert json.loads(parse_qs(route.calls.last.request.content.decode())["MessageBody"][0]) == payload
 
 
+def _queued_payload(request_id: str) -> StandardLoggingPayload:
+    return cast(StandardLoggingPayload, {"id": request_id})
+
+
+def _sent_id(request: httpx.Request) -> str:
+    return json.loads(parse_qs(request.content.decode())["MessageBody"][0])["id"]
+
+
+def _flushable_logger(monkeypatch: pytest.MonkeyPatch, queue_url: str | None, batch_size: int = 512) -> SQSLogger:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    return SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+        sqs_batch_size=batch_size,
+    )
+
+
+@pytest.mark.asyncio
+async def test_flush_queue_resends_only_the_failed_events_and_keeps_events_queued_mid_flush(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = _flushable_logger(monkeypatch, queue_url)
+    outcomes: Final = {
+        "accepted": [httpx.Response(200)],
+        "unavailable": [httpx.Response(503), httpx.Response(200)],
+        "timed-out": [httpx.ReadTimeout("no answer"), httpx.Response(200)],
+        "late": [httpx.Response(200)],
+    }
+    sent: Final[list[str]] = []
+
+    async def respond(request: httpx.Request) -> httpx.Response:
+        request_id: Final = _sent_id(request)
+        if not sent:
+            logger.log_queue.append(_queued_payload("late"))
+        sent.append(request_id)
+        outcome: Final = outcomes[request_id].pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    respx_mock.post(queue_url).mock(side_effect=respond)
+    logger.log_queue = [_queued_payload(request_id) for request_id in ("accepted", "unavailable", "timed-out")]
+
+    await logger.flush_queue()
+    assert [payload["id"] for payload in logger.log_queue] == ["unavailable", "timed-out", "late"]
+
+    await logger.flush_queue()
+    assert logger.log_queue == []
+    assert sorted(sent) == ["accepted", "late", "timed-out", "timed-out", "unavailable", "unavailable"]
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "kept"),
+    [
+        (400, "RequestThrottled", True),
+        (400, "ThrottlingException", True),
+        (400, "InvalidMessageContents", False),
+        (403, "AccessDenied", False),
+    ],
+)
+@pytest.mark.asyncio
+async def test_flush_queue_keeps_a_throttled_event_and_drops_one_sqs_will_always_reject(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, status: int, code: str, kept: bool
+) -> None:
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = _flushable_logger(monkeypatch, queue_url)
+    respx_mock.post(queue_url).mock(
+        return_value=httpx.Response(status, text=f"<ErrorResponse><Error><Code>{code}</Code></Error></ErrorResponse>")
+    )
+    payload: Final = _queued_payload("rejected")
+    logger.log_queue = [payload]
+
+    await logger.flush_queue()
+
+    assert logger.log_queue == ([payload] if kept else [])
+
+
+@pytest.mark.asyncio
+async def test_flush_queue_does_not_hold_events_when_no_queue_url_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logger: Final = _flushable_logger(monkeypatch, queue_url=None)
+    logger.log_queue = [_queued_payload("nowhere-to-go")]
+
+    await logger.flush_queue()
+
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_flush_queue_stops_after_a_batch_with_no_delivery_and_keeps_the_backlog_in_order(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = _flushable_logger(monkeypatch, queue_url, batch_size=2)
+    route: Final = respx_mock.post(queue_url).mock(return_value=httpx.Response(503))
+    backlog: Final = [_queued_payload(str(index)) for index in range(5)]
+    logger.log_queue = list(backlog)
+
+    await logger.flush_queue()
+    assert route.call_count == 2
+    assert logger.log_queue == backlog
+
+    route.mock(return_value=httpx.Response(200))
+    await logger.flush_queue()
+    assert route.call_count == 7
+    assert logger.log_queue == []
+
+
 def test_sqs_logger_init_without_encryption(monkeypatch):
     monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
     monkeypatch.setattr(asyncio, "create_task", MagicMock())
