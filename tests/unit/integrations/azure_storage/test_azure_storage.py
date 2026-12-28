@@ -1201,6 +1201,23 @@ async def test_storage_outage_stops_the_flush_after_a_few_failed_uploads_and_hol
 
 
 @pytest.mark.asyncio
+async def test_long_outage_drops_the_oldest_retried_logs_before_any_newer_log(data_lake):
+    logger, store = _logger_holding_a_token(), data_lake
+    old_ids: Final = tuple(f"chatcmpl-old-{number}" for number in range(_MAX_LOGS_HELD_FOR_RETRY))
+    new_ids: Final = tuple(f"chatcmpl-new-{number}" for number in range(5))
+    store.busy_once.extend(f"{payload_id}.json" for payload_id in (*old_ids, *new_ids))
+    first_failed_at: Final = time.time() - 60
+    logger.log_queue.extend(
+        replace(_queued_log(*event), first_failed_at=first_failed_at) for event in _chat_events(*old_ids)
+    )
+    logger.log_queue.extend(_queued_log(*event) for event in _chat_events(*new_ids))
+
+    await logger.flush_queue()
+
+    assert [item.payload["id"] for item in logger.log_queue] == [*old_ids[len(new_ids) :], *new_ids]
+
+
+@pytest.mark.asyncio
 async def test_logs_given_up_on_after_an_hour_still_stop_the_flush_after_three_failed_uploads(data_lake):
     logger: Final = AzureBlobStorageLogger(clock=lambda: 4_000.0)
     logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
