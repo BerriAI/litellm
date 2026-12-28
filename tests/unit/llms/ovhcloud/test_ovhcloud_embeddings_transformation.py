@@ -141,6 +141,17 @@ def test_ovhcloud_embedding_rejects_or_drops_dimensions_for_a_fixed_size_model(r
     assert _sent_body(route) == {"model": "bge-m3", "input": ["hi"]}
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("model", ["Qwen3-Embedding-8B", "bge-m3"])
+def test_ovhcloud_embedding_omits_dimensions_of_none(respx_mock: respx.MockRouter, model: str) -> None:
+    route: Final = _mock_embeddings_route(respx_mock)
+
+    litellm.embedding(model=f"ovhcloud/{model}", input=["hi"], api_key="test-key", dimensions=None)
+
+    assert _sent_body(route) == {"model": model, "input": ["hi"]}
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
 @pytest.mark.parametrize(("flag", "expected"), [(True, ["dimensions"]), (False, [])], ids=["flag-set", "flag-unset"])
 def test_ovhcloud_embedding_reads_dimensions_support_from_the_cost_map(
     monkeypatch: pytest.MonkeyPatch, flag: bool, expected: list[str]
