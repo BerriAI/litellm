@@ -6,6 +6,7 @@ Tests the GET and PATCH endpoints for managing cost discount configuration.
 
 import asyncio
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,14 +19,17 @@ from pydantic import ValidationError
 
 import litellm
 from litellm._internal_context import pinned_billing_time
-from litellm.proxy._types import CostEstimateRequest
+from litellm.proxy._types import CostEstimateRequest, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.management_endpoints.cost_tracking_settings import (
+    BlockUnpricedModelsRequest,
     get_cost_margin_config,
     router,
+    update_block_requests_for_models_without_pricing,
     update_cost_discount_config,
     update_cost_margin_config,
 )
 from litellm.proxy.proxy_server import app
+from tests.unit.proxy.fake_config_table import ConfigRows, FirstSaveHangs
 
 client = TestClient(app)
 
@@ -1468,32 +1472,48 @@ class TestCostEstimateRequestTokenSubsets:
         assert "cannot exceed input_tokens" in response.text
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("path", "body", "setting", "unchanged"),
+    ("save", "setting", "unchanged"),
     [
-        ("/config/cost_discount_config", {"openai": 0.01}, "cost_discount_config", {}),
-        ("/config/block_requests_for_models_without_pricing", {"enabled": True}, "block_requests_for_models_without_pricing", False),
+        (
+            partial(
+                update_cost_discount_config,
+                {"openai": 0.01},
+                user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
+            ),
+            "cost_discount_config",
+            {},
+        ),
+        (
+            partial(update_block_requests_for_models_without_pricing, BlockUnpricedModelsRequest(enabled=True)),
+            "block_requests_for_models_without_pricing",
+            False,
+        ),
     ],
     ids=["cost-discount", "block-unpriced-models"],
 )
-def test_a_settings_save_the_proxy_is_too_busy_for_answers_a_retryable_503(path, body, setting, unchanged):
-    busy = HTTPException(
-        status_code=503,
-        detail="Other saves to litellm_settings are still running on this proxy, so this one was not saved. Retry it",
-        headers={"Retry-After": "1"},
-    )
-    mock_proxy_config = AsyncMock()
-    mock_proxy_config.get_config = AsyncMock(return_value={"litellm_settings": {}})
-    mock_proxy_config.save_config = AsyncMock(side_effect=busy)
+async def test_a_settings_save_the_proxy_is_too_busy_for_answers_a_retryable_503(
+    monkeypatch, save, setting, unchanged
+):
+    from litellm.proxy import proxy_server
 
-    with (
-        patch("litellm.proxy.proxy_server.prisma_client", MagicMock()),
-        patch("litellm.proxy.proxy_server.proxy_config", mock_proxy_config),
-        patch("litellm.proxy.proxy_server.store_model_in_db", True),
-        patch.object(litellm, setting, unchanged),
-    ):
-        response = client.patch(path, json=body, headers={"Authorization": "Bearer sk-9876"})
+    rows: Final = ConfigRows({"litellm_settings": {}})
+    stalled: Final = FirstSaveHangs(rows)
+    proxy_config: Final = proxy_server.ProxyConfig()
+    monkeypatch.setattr(proxy_server, "prisma_client", stalled)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "proxy_config", proxy_config)
+    monkeypatch.setattr(proxy_server, "_SECTION_SAVE_QUEUE_SECONDS", 0.05)
+    monkeypatch.setattr(litellm, setting, unchanged)
 
-        assert response.status_code == 503
-        assert response.headers["retry-after"] == "1"
-        assert getattr(litellm, setting) == unchanged
+    first: Final = asyncio.create_task(proxy_config.save_config({"litellm_settings": {"num_retries": 3}}))
+    await stalled.first_save_entered.wait()
+    with pytest.raises(HTTPException) as busy:
+        await asyncio.wait_for(save(), timeout=5)
+    stalled.let_first_save_finish.set()
+    await first
+
+    assert (busy.value.status_code, busy.value.headers) == (503, {"Retry-After": "1"})
+    assert getattr(litellm, setting) == unchanged
+    assert rows.stored("litellm_settings") == {"num_retries": 3}
