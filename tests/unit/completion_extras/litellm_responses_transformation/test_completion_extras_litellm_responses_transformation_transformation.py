@@ -2777,8 +2777,117 @@ def test_extract_extra_body_params_reasoning_effort_override():
     # store should be extracted to top-level
     assert result["store"] is False
 
-    # extra_body should no longer be in optional_params (it was popped)
-    assert "extra_body" not in result
+    # Unsupported keys stay in extra_body
+    assert result["extra_body"] == {"custom_param": "will_stay_in_extra_body"}
+
+
+def test_transform_request_forwards_unknown_extra_body_keys_and_lifts_supported_params():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    caller_extra_body = {
+        "store": False,
+        "access_programs": {"cyber": "standard"},
+    }
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": caller_extra_body},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert caller_extra_body == {"store": False, "access_programs": {"cyber": "standard"}}
+
+
+def test_transform_request_omits_extra_body_when_all_keys_are_lifted():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": {"store": False}},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert "extra_body" not in request_data
+
+
+def test_transform_request_merges_litellm_params_and_optional_params_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "access_programs": {"cyber": "override"},
+                "request_flag": True,
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {
+                "access_programs": {"cyber": "standard"},
+                "deployment_flag": "kept",
+            },
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["extra_body"] == {
+        "access_programs": {"cyber": "override"},
+        "deployment_flag": "kept",
+        "request_flag": True,
+    }
+
+
+def test_transform_request_drops_reserved_keys_from_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "conversation": "conv_other_tenant",
+                "input": "bypassed_prompt",
+                "model": "hijacked-model",
+                "access_programs": {"cyber": "standard"},
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {"input": "deployment_injected", "conversation": "conv_deployment"},
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["model"] == "gpt-6-sol"
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert "conversation" not in request_data
+    assert request_data["input"] == [
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    ]
 
 
 @pytest.mark.parametrize(
@@ -7381,6 +7490,32 @@ def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a
 
     assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
     assert assistant_message["content"] == [sent_reply, *expected_middle, sent_reply]
+
+
+@pytest.mark.parametrize(
+    ("carried", "expected_first"),
+    (({}, ()), ({"text": ""}, ()), ({"text": "carried"}, ({"type": "output_text", "text": "carried"},))),
+)
+def test_convert_chat_completion_messages_to_responses_api_sends_only_the_text_a_reasoning_item_carries(
+    carried: dict[str, str], expected_first: tuple[dict[str, str], ...]
+) -> None:
+    reasoning_item: Final = {
+        "type": "reasoning",
+        "id": "rs_1",
+        "summary": [{"type": "summary_text", "text": "Compare both prices first."}],
+        "encrypted_content": "gAAAA" + "Q9xZ7bK2" * 2_000,
+        **carried,
+    }
+
+    response, _ = LiteLLMResponsesTransformationHandler().convert_chat_completion_messages_to_responses_api(
+        [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": [reasoning_item, {"type": "text", "text": "Hello"}]},
+        ]
+    )
+
+    assistant_message: Final = next(item for item in response if item.get("role") == "assistant")
+    assert assistant_message["content"] == [*expected_first, {"type": "output_text", "text": "Hello"}]
 
 
 def _litellm_encoded_response_id(upstream_id: str) -> str:

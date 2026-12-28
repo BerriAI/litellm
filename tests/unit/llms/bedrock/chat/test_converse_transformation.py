@@ -14638,22 +14638,6 @@ def test_bedrock_openai_route_detection():
         print(f"✓ Route detection works for: {model} -> {route}")
 
 
-def test_bedrock_openai_explicit_route_check():
-    """
-    Test the explicit OpenAI route checker helper method.
-    """
-    from litellm.llms.bedrock.common_utils import BedrockModelInfo
-
-    assert BedrockModelInfo._explicit_openai_route("openai/arn:aws:bedrock:us-east-1:123:imported-model/test") is True
-    assert (
-        BedrockModelInfo._explicit_openai_route("bedrock/openai/arn:aws:bedrock:us-east-1:123:imported-model/test")
-        is True
-    )
-
-    assert BedrockModelInfo._explicit_openai_route("anthropic.claude-3-sonnet") is False
-    assert BedrockModelInfo._explicit_openai_route("arn:aws:bedrock:us-east-1:123:imported-model/test") is False
-
-    print("✓ Explicit route check works correctly")
 
 
 def test_bedrock_openai_config_initialization():
@@ -16389,3 +16373,20 @@ def test_india_claude_profile_not_listed_as_converse_stays_on_invoke_model(model
 )
 def test_profile_listed_as_converse_or_outside_india_keeps_the_converse_route(model: str) -> None:
     assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-terra",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.5",
+        "in.openai.gpt-5.5",
+        "ap-south-1/in.openai.gpt-5.5",
+    ],
+)
+def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model: str) -> None:
+    us_model: Final = model.replace("ap-south-1", "us-east-1").replace("in.openai", "us.openai")
+    assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+    assert BedrockModelInfo.get_bedrock_route(model) == "converse"

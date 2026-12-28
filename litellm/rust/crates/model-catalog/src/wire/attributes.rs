@@ -54,16 +54,20 @@ attributes! {
     aliases: Vec<String>,
     /// What a Claude model does on every API that serves it.
     anthropic_chat_model_config: AnthropicChatModelCostMapConfig,
+    anthropic_computer_use_tool_type: ComputerToolVersion,
     /// What depends on the Anthropic API serving the model.
     anthropic_provider_config: AnthropicProviderCostMapConfig,
     audio_transcription_config: String,
     bedrock_converse_reasoning_signer: String,
+    bedrock_converse_supports_sampling_params: bool,
     bedrock_converse_supports_strict_tools: bool,
     bedrock_invoke_takes_openai_chat_body: bool,
     /// Highest reasoning effort the Bedrock output_config accepts for this model.
     bedrock_output_config_effort_ceiling: EffortLevel,
     /// What depends on Amazon Bedrock serving the model.
     bedrock_provider_config: BedrockProviderCostMapConfig,
+    /// Whether Bedrock Converse takes a tool schema `maxItems` above 10000 for this model.
+    bedrock_supports_converse_tool_max_items_above_10000: bool,
     /// Whether Bedrock Converse serves the ultrafast service tier for this model.
     bedrock_supports_converse_ultrafast_service_tier: bool,
     /// Whether Bedrock Converse takes the model's unsigned reasoning back as reasoningContent in history.
@@ -123,6 +127,8 @@ attributes! {
     openai_chat_model_config: OpenaiChatModelCostMapConfig,
     /// What depends on the OpenAI API serving the model.
     openai_provider_config: OpenaiProviderCostMapConfig,
+    /// Whether OpenCode takes a replayed reasoning turn as thinking content parts for this model.
+    opencode_supports_thinking_content_parts: bool,
     /// Databricks units, not USD.
     output_dbu_cost_per_token: Dbu,
     /// Embedding dimension for embedding models.
@@ -323,6 +329,7 @@ provider_config! {
 chat_model_config! {
     /// A row's `anthropic_chat_model_config`. An absent key leaves that behavior to the row's flat field.
     AnthropicChatModelCostMapConfig {
+        computer_use_tool_type: ComputerToolVersion,
         supports_adaptive_thinking: bool,
         supports_between_tools_thinking: bool,
         supports_forced_tool_use: bool,
@@ -367,6 +374,7 @@ provider_config! {
         supports_compaction: bool,
         supports_converse_cache_point: bool,
         supports_converse_reasoning_effort_block: bool,
+        supports_converse_tool_max_items_above_10000: bool,
         supports_converse_tool_result_images: bool,
         supports_converse_ultrafast_service_tier: bool,
         supports_converse_unsigned_reasoning_replay: bool,
@@ -494,6 +502,10 @@ pub enum TokenCountThinkingSwitch {
     ChatTemplateThinking,
     #[serde(rename = "chat_template_kwargs.enable_thinking")]
     ChatTemplateEnableThinking,
+    #[serde(rename = "chat_template_args.thinking")]
+    ChatTemplateArgsThinking,
+    #[serde(rename = "chat_template_args.enable_thinking")]
+    ChatTemplateArgsEnableThinking,
 }
 
 /// Grok chat template whose tool rendering counts this entry's tools.
@@ -557,6 +569,27 @@ impl<'de> Deserialize<'de> for Dbu {
     }
 }
 
+/// A Claude computer tool version, written `computer_` and a YYYYMMDD date.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct ComputerToolVersion(String);
+
+impl<'de> Deserialize<'de> for ComputerToolVersion {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let version = String::deserialize(deserializer)?;
+        let dated = version
+            .strip_prefix("computer_")
+            .is_some_and(|date| date.len() == 8 && date.bytes().all(|byte| byte.is_ascii_digit()));
+        if dated {
+            return Ok(Self(version));
+        }
+        Err(de::Error::invalid_value(
+            de::Unexpected::Str(&version),
+            &"a Claude computer tool version written computer_YYYYMMDD",
+        ))
+    }
+}
+
 /// A calendar date written YYYY-MM-DD.
 #[derive(
     Clone,
@@ -612,7 +645,7 @@ mod schema {
 
     use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
-    use super::{Dbu, IsoDate};
+    use super::{ComputerToolVersion, Dbu, IsoDate};
 
     impl JsonSchema for IsoDate {
         fn inline_schema() -> bool {
@@ -627,6 +660,18 @@ mod schema {
                 "format": "date",
                 "pattern": r"^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$"
             })
+        }
+    }
+
+    impl JsonSchema for ComputerToolVersion {
+        fn inline_schema() -> bool {
+            true
+        }
+        fn schema_name() -> Cow<'static, str> {
+            "ComputerToolVersion".into()
+        }
+        fn json_schema(_: &mut SchemaGenerator) -> Schema {
+            json_schema!({"type": "string", "pattern": r"^computer_[0-9]{8}$"})
         }
     }
 
@@ -678,6 +723,9 @@ mod tests {
     #[case::invoke_chat_body_not_a_flag("bedrock_invoke_takes_openai_chat_body", json!("yes"), false)]
     #[case::bedrock_native_output_default_v2("bedrock_supports_native_structured_output_by_default_v2", json!(true), true)]
     #[case::bedrock_native_output_default_v2_not_a_flag("bedrock_supports_native_structured_output_by_default_v2", json!("false"), false)]
+    #[case::bedrock_tool_max_items("bedrock_supports_converse_tool_max_items_above_10000", json!(true), true)]
+    #[case::bedrock_tool_max_items_not_a_flag("bedrock_supports_converse_tool_max_items_above_10000", json!("yes"), false)]
+    #[case::bedrock_tool_max_items_in_provider_config("bedrock_provider_config", json!({"supports_converse_tool_max_items_above_10000": true}), true)]
     #[case::bedrock_unsigned_reasoning_replay("bedrock_supports_converse_unsigned_reasoning_replay", json!(true), true)]
     #[case::bedrock_unsigned_reasoning_replay_not_a_flag("bedrock_supports_converse_unsigned_reasoning_replay", json!("yes"), false)]
     #[case::bedrock_unsigned_reasoning_replay_in_provider_config("bedrock_provider_config", json!({"supports_converse_unsigned_reasoning_replay": true}), true)]
@@ -688,12 +736,18 @@ mod tests {
     #[case::gemini_global_media_resolution("gemini_supports_global_media_resolution", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue("elevenlabs_supports_realtime_dialogue", json!(true), true)]
     #[case::elevenlabs_realtime_dialogue_not_a_flag("elevenlabs_supports_realtime_dialogue", json!("yes"), false)]
+    #[case::opencode_thinking_content_parts("opencode_supports_thinking_content_parts", json!(true), true)]
+    #[case::opencode_thinking_content_parts_not_a_flag("opencode_supports_thinking_content_parts", json!("yes"), false)]
     #[case::mistral_expressiveness("mistral_supports_expressiveness", json!(false), true)]
     #[case::mistral_phoneme_hints_not_a_flag("mistral_supports_phoneme_hints", json!("yes"), false)]
     #[case::gemini_max_image_size("gemini_max_image_size", json!("8K"), true)]
     #[case::gemini_max_image_size_unknown_tier("gemini_max_image_size", json!("16K"), false)]
     #[case::anthropic_chat_model_config("anthropic_chat_model_config", json!({"supports_adaptive_thinking": true, "thinking_always_on": false}), true)]
     #[case::anthropic_chat_model_config_empty("anthropic_chat_model_config", json!({}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20250124"}), true)]
+    #[case::anthropic_chat_model_config_later_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_20260801"}), true)]
+    #[case::anthropic_chat_model_config_computer_use_tool_type_not_text("anthropic_chat_model_config", json!({"computer_use_tool_type": 20250124}), false)]
+    #[case::anthropic_chat_model_config_misspelled_computer_use_tool_type("anthropic_chat_model_config", json!({"computer_use_tool_type": "computer_2025124"}), false)]
     #[case::anthropic_chat_model_config_provider_key("anthropic_chat_model_config", json!({"supports_mid_conversation_system": true}), false)]
     #[case::anthropic_chat_model_config_openai_key("anthropic_chat_model_config", json!({"reasoning_modes": ["pro"]}), false)]
     #[case::anthropic_chat_model_config_not_a_flag("anthropic_chat_model_config", json!({"supports_output_config": "yes"}), false)]
@@ -840,6 +894,12 @@ mod tests {
     #[case::deprecation_source_not_a_url_string("deprecation_source", json!(7), false)]
     #[case::thinking_on_by_default("thinking_on_by_default", json!(true), true)]
     #[case::thinking_on_by_default_not_a_flag("thinking_on_by_default", json!("yes"), false)]
+    #[case::anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20251124"), true)]
+    #[case::later_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_20260801"), true)]
+    #[case::anthropic_computer_use_tool_type_not_text("anthropic_computer_use_tool_type", json!(20250124), false)]
+    #[case::misspelled_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("computer_2025124"), false)]
+    #[case::empty_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!(""), false)]
+    #[case::other_tool_as_anthropic_computer_use_tool_type("anthropic_computer_use_tool_type", json!("bash_20250124"), false)]
     #[case::reasoning_contexts("reasoning_contexts", json!(["reasoning", "non_reasoning"]), true)]
     #[case::reasoning_modes("reasoning_modes", json!(["none", "adaptive"]), true)]
     #[case::reasoning_context_not_a_list("reasoning_contexts", json!("reasoning"), false)]
@@ -918,6 +978,14 @@ mod tests {
     #[case::chat_template_enable_thinking(
         "chat_template_kwargs.enable_thinking",
         TokenCountThinkingSwitch::ChatTemplateEnableThinking
+    )]
+    #[case::chat_template_args_thinking(
+        "chat_template_args.thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsThinking
+    )]
+    #[case::chat_template_args_enable_thinking(
+        "chat_template_args.enable_thinking",
+        TokenCountThinkingSwitch::ChatTemplateArgsEnableThinking
     )]
     fn each_thinking_switch_reads_and_writes_its_field_name(
         #[case] name: &str,

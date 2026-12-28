@@ -50,7 +50,15 @@ from litellm.types.utils import (
     generate_id,
 )
 
-from ..common_utils import OllamaError, OllamaModelInfo, convert_image, ollama_think, reject_input_audio
+from ..common_utils import (
+    OllamaError,
+    OllamaModelInfo,
+    cached_prompt_tokens_details,
+    convert_image,
+    done_chunk_usage,
+    ollama_think,
+    reject_input_audio,
+)
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj
@@ -404,6 +412,9 @@ class OllamaConfig(BaseConfig):
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
                 total_tokens=prompt_tokens + completion_tokens,
+                prompt_tokens_details=cached_prompt_tokens_details(
+                    response_json.get("prompt_eval_cached_count"), response_json.get("prompt_eval_count")
+                ),
             ),
         )
         return model_response
@@ -607,11 +618,7 @@ class OllamaTextCompletionResponseIterator(BaseModelResponseIterator):
 
                 usage: ChatCompletionUsageBlock | None = None
                 if prompt_eval_count is not None and eval_count is not None:
-                    usage = ChatCompletionUsageBlock(
-                        prompt_tokens=prompt_eval_count,
-                        completion_tokens=eval_count,
-                        total_tokens=prompt_eval_count + eval_count,
-                    )
+                    usage = done_chunk_usage(chunk, prompt_eval_count, eval_count)
                 if self.held_content:
                     return self._flush_held_content(usage)
                 return GenericStreamingChunk(
