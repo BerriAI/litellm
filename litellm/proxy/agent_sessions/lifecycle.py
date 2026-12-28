@@ -158,7 +158,7 @@ class AgentSessions:
         starter: Final = kind.starter
         if team_id not in starter.act_for.teams:
             return SessionRefusal("session_start_not_allowed", "This agent may not act for this team")
-        party: Final = await self._person(on_behalf_of)
+        party: Final = await self.find_person(on_behalf_of) if on_behalf_of else SessionParty(user_id=None)
         if isinstance(party, SessionRefusal):
             return party
         standing: Final = await self.repository.find_standing(starter.agent_id, team_id, party.user_id, None, services)
@@ -213,9 +213,7 @@ class AgentSessions:
         logs: Final = await self.repository.find_logs(session.key_hash, _LOG_LIMIT)
         return SessionLogsResponse(id=session_id, logs=tuple(_log_entry(log) for log in logs))
 
-    async def _person(self, person: OnBehalfOf | None) -> SessionParty | SessionRefusal:
-        if person is None:
-            return SessionParty(user_id=None)
+    async def find_person(self, person: OnBehalfOf) -> SessionParty | SessionRefusal:
         kind, value = person.reference
         matches: Final = await self.repository.find_up_to_two_people(kind, value)
         if len(matches) > 1:

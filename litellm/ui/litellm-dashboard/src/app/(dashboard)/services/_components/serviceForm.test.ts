@@ -19,8 +19,8 @@ const HTTP: ServiceDefinition = {
     { in: "query", name: "key", ref: "ops/query" },
   ],
   allow: [
-    { methods: ["GET", "HEAD"], paths: ["/*", "/v1/*/lines"] },
-    { methods: ["POST"], paths: ["/v1/charges"] },
+    { methods: ["GET", "HEAD"], paths: ["/*", "/v1/*/lines"], approval: null },
+    { methods: ["POST"], paths: ["/v1/charges"], approval: "required" },
   ],
 };
 
@@ -72,7 +72,7 @@ describe("service form values", () => {
     expect(toDefinition(toFormValues(null))).toMatchObject({
       type: "http",
       enabled: true,
-      allow: [{ methods: ["GET", "HEAD"], paths: ["/*"] }],
+      allow: [{ methods: ["GET", "HEAD"], paths: ["/*"], approval: null }],
     });
   });
 });
@@ -119,7 +119,7 @@ describe("service form checks", () => {
   });
 
   it("want a method and paths that start with a slash in every rule", () => {
-    const rule = { methods: ["GET" as const], paths: "/ok" };
+    const rule = { methods: ["GET" as const], paths: "/ok", needsApproval: false };
     const rules = [rule, { ...rule, methods: [] }, { ...rule, paths: "/ok\nv1" }, { ...rule, paths: "\n" }];
     expect(problems(HTTP, { rules })).toEqual(["rules.1.methods", "rules.2.paths", "rules.3.paths"]);
   });

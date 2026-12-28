@@ -4,7 +4,7 @@
 //! spend logs and their ledger deliveries, and the gateway request repository adds the daily gateway request counts. The agent session
 //! repository owns the sessions agent platforms open and the lifetime of each session's key, and the service
 //! repository holds the APIs those sessions may reach, with the keys people connected for them in the service
-//! connection repository.
+//! connection repository, and the answers people gave before a risky call in the agent approval repository.
 //!
 //! Each repository is a folder that owns its queries, the shaping of their rows into what their callers consume,
 //! and any memory tier private to that object. Queries are private to their folder, so every read goes through a
@@ -17,6 +17,7 @@ macro_rules_attribute::attribute_alias! {
 }
 
 mod access_group;
+mod agent_approval;
 mod agent_identity;
 mod agent_session;
 mod audit_log;
@@ -51,6 +52,9 @@ mod user;
 mod utc_timestamp;
 
 pub use access_group::{AccessGroup, AccessGroupRepository};
+pub use agent_approval::{
+    AgentApproval, AgentApprovalRepository, ApprovalClaim, ApprovalDecision, ApprovalRequest,
+};
 pub use agent_identity::AgentIdentityRepository;
 pub use agent_session::{
     AgentSession, AgentSessionLog, AgentSessionRepository, NewAgentSession, PersonRef,

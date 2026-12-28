@@ -317,6 +317,23 @@ model LiteLLM_AgentSession {
   @@index([agent_id, ended_at, expires_at])
 }
 
+// One question to a person: may this exact request of an agent session go to this service. A yes is used once.
+model LiteLLM_AgentApproval {
+  approval_id  String   @id
+  agent_id     String
+  team_id      String
+  user_id      String
+  service_id   String
+  request_hash String // Keyed hash of the request, which itself is never stored
+  status       String // pending, approved, denied, or used
+  decided_by   String?
+  created_at   DateTime @default(now())
+  expires_at   DateTime
+
+  // SELECT ... WHERE request_hash = $1 AND user_id = $2
+  @@index([request_hash, user_id])
+}
+
 // An API that agent sessions reach through /apis/{name}, with the key LiteLLM adds. Services in the config file are not here.
 model LiteLLM_ServiceTable {
   service_id  String   @id

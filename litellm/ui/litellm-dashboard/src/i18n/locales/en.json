@@ -2509,6 +2509,7 @@
       "passwordRef": "Secret name of the password",
       "methods": "Methods",
       "paths": "Paths",
+      "needsApproval": "Ask the person before each request",
       "howToUse": "Instructions for the agent",
       "enabled": "Turned on"
     },

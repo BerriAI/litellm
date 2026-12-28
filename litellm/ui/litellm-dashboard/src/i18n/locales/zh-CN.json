@@ -2259,6 +2259,7 @@
       "passwordRef": "密码的密钥名称",
       "methods": "方法",
       "paths": "路径",
+      "needsApproval": "每次请求前先询问用户",
       "howToUse": "给智能体的说明",
       "enabled": "开启"
     },

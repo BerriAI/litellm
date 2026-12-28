@@ -41,8 +41,8 @@ pub use response_cache::{CacheMode, ResponseCacheSettings, Unread};
 pub use routes::{AddressList, RouteList};
 pub use secret_manager::NamedSecretManager;
 pub use service::{
-    DatabaseLogin, DatabaseTls, HttpService, KeySource, Placement, PostgresService, Service,
-    ServiceMethod, ServiceRule,
+    Approval, DatabaseLogin, DatabaseTls, HttpService, KeySource, Placement, PostgresService,
+    Service, ServiceMethod, ServiceRule,
 };
 pub use settings::{
     AccountingMode, ClickHouseStoreSettings, GeneralSettings, IsTrueFlag, LiteLlmSettings,
