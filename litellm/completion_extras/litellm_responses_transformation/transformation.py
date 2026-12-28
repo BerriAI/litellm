@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils i
     with_prompt_cache_breakpoint,
 )
 from litellm.litellm_core_utils.prompt_templates.reasoning_utils import (
+    REASONING_ORIGIN_PREFIX,
     responses_reasoning_items_from_thinking_blocks,
     thinking_blocks_from_reasoning_items,
 )
@@ -323,6 +324,18 @@ def _served_provider(litellm_params: Mapping[str, object]) -> str | None:
     return custom_llm_provider if isinstance(custom_llm_provider, str) else None
 
 
+def _is_a_bedrock_turn_of_reasoning_alone(
+    status: object, output_items: Sequence[object], litellm_params: Mapping[str, object]
+) -> bool:
+    """Bedrock's OpenAI models can finish a turn with reasoning and no answer, which Converse returns as an
+    empty message, so the bridge returns the same instead of failing a request Converse serves."""
+    return (
+        _served_provider(litellm_params) == "bedrock"
+        and status == "completed"
+        and len(_reasoning_items_from_output_items(output_items)) == len(output_items)
+    )
+
+
 _HISTORY_REPLAY_PROVIDERS: Final = frozenset({"openai", "azure"})
 _SYSTEM_INPUT_PROVIDERS: Final = frozenset({"openai", "azure", "azure_ai", "bedrock_mantle"})
 _PREVIOUS_RESPONSE_ID_UNSUPPORTED: Final = (
@@ -559,7 +572,7 @@ def _reasoning_items_from_output_items(
     )
 
 
-_REASONING_ORIGIN_PREFIX: Final = "litellm_reasoning_origin:"
+_REASONING_ORIGIN_PREFIX: Final = REASONING_ORIGIN_PREFIX
 
 
 @dataclass(frozen=True, slots=True)
@@ -2330,7 +2343,15 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
                     _served_provider(litellm_params),
                     started=True,
                 )
-            raise ValueError(f"Unknown items in responses API response: {output_items}")
+            if not _is_a_bedrock_turn_of_reasoning_alone(raw_response.status, tagged_output_items, litellm_params):
+                raise ValueError(f"Unknown items in responses API response: {output_items}")
+            choices.append(
+                self._build_empty_choice(
+                    tagged_output_items,
+                    "stop",
+                    keeps_raw_reasoning_text=serves_anthropic_messages(logging_obj),
+                )
+            )
 
         if response_is_incomplete:
             incomplete_finish_reason: Final = _map_incomplete_reason_to_finish_reason(incomplete_reason)

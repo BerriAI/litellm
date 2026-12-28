@@ -3195,3 +3195,80 @@ async def test_a_responses_output_cap_keeps_converse_so_it_cannot_exceed_the_res
 
     assert [request.url.raw_path for request in requests] == [b"/model/global.openai.gpt-6-sol/converse"]
     assert json.loads(requests[0].content)["inferenceConfig"]["maxTokens"] == 16
+
+
+_SOL_REASONING: Final = {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "gAAAA-sol-reasoning"}
+_MESSAGES_WEATHER_TOOL: Final = {
+    "name": "get_weather",
+    "description": "Look up the weather",
+    "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}},
+}
+
+
+async def _bridged_messages_turn(model: str, messages: list[dict[str, object]], output: list[dict[str, object]]):
+    requests, client = _async_recording_client(
+        json={**RESPONSES_TOOL_CALL_JSON, "model": model.split("/", 1)[1], "output": output}
+    )
+    response = await litellm.anthropic.messages.acreate(
+        model=model,
+        messages=messages,
+        max_tokens=4000,
+        tools=[_MESSAGES_WEATHER_TOOL],
+        thinking={"type": "enabled", "budget_tokens": 2000},
+        client=client,
+    )
+    return response, requests
+
+
+async def _sol_turn_one_history() -> list[dict[str, object]]:
+    turn_one, _ = await _bridged_messages_turn(
+        "bedrock/us.openai.gpt-5.6-sol",
+        [{"role": "user", "content": "weather in Oslo"}],
+        [_SOL_REASONING, RESPONSES_TOOL_CALL_JSON["output"][0]],
+    )
+    tool_use_id: Final = next(block["id"] for block in turn_one["content"] if block["type"] == "tool_use")
+    return [
+        {"role": "user", "content": "weather in Oslo"},
+        {"role": "assistant", "content": turn_one["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_use_id, "content": "sunny"}]},
+    ]
+
+
+@pytest.mark.parametrize(
+    "target_model,replayed",
+    [
+        ("bedrock/us.openai.gpt-5.6-sol", ["gAAAA-sol-reasoning"]),
+        ("bedrock/us.openai.gpt-5.6-terra", []),
+        ("openai/gpt-5.4-mini", []),
+    ],
+)
+async def test_messages_replay_sends_bedrock_reasoning_only_to_the_model_that_minted_it(
+    local_cost_map, fake_aws_env, monkeypatch, target_model, replayed
+):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-your-key")
+    history: Final = await _sol_turn_one_history()
+
+    _, requests = await _bridged_messages_turn(target_model, history, RESPONSES_TOOL_CALL_JSON["output"])
+
+    assert len(requests) == 1
+    assert requests[0].url.path.endswith("/v1/responses")
+    assert [
+        item["encrypted_content"]
+        for item in json.loads(requests[0].content)["input"]
+        if item.get("type") == "reasoning"
+    ] == replayed
+    assert b"litellm_reasoning_origin" not in requests[0].content
+
+
+@pytest.mark.parametrize("output", [[_SOL_REASONING], []])
+async def test_bridged_turn_that_ends_with_reasoning_and_no_answer_returns_an_empty_answer(
+    local_cost_map, fake_aws_env, output
+):
+    response, _ = await _bridged_messages_turn(
+        "bedrock/us.openai.gpt-5.6-sol", [{"role": "user", "content": "weather in Oslo"}], output
+    )
+
+    assert response["stop_reason"] == "end_turn"
+    assert [block["type"] for block in response["content"] if block["type"] != "text"] == [
+        "redacted_thinking" for _ in output
+    ]
