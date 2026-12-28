@@ -869,6 +869,7 @@ class _DataLakeOverRest:
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
+        self.create_reply_lost_once: Final[list[str]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
 
@@ -884,6 +885,10 @@ class _DataLakeOverRest:
         if "If-Match" in headers and headers["If-Match"] != self.etags.get(file_path):
             return httpx.Response(412, request=request)
         self.etags[file_path] = f'"created-{len(self.created)}"'
+        self.files[file_path] = b""
+        if file_path.rsplit("/", 1)[-1] in self.create_reply_lost_once:
+            self.create_reply_lost_once.remove(file_path.rsplit("/", 1)[-1])
+            raise httpx.ReadTimeout("the reply to the create was lost", request=request)
         return httpx.Response(201, headers={"ETag": self.etags[file_path]}, request=request)
 
     async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
@@ -921,6 +926,7 @@ class _DataLakeOverSdk:
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
+        self.create_reply_lost_once: Final[list[str]] = []
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
@@ -951,6 +957,9 @@ class _SdkFile:
             raise ResourceModifiedError(self.file_path)
         self.files[self.file_path] = b""
         self.store.etags[self.file_path] = f'"created-{len(self.store.created)}"'
+        if self.file_path.rsplit("/", 1)[-1] in self.store.create_reply_lost_once:
+            self.store.create_reply_lost_once.remove(self.file_path.rsplit("/", 1)[-1])
+            raise TimeoutError("the reply to the create was lost")
         return {"etag": self.store.etags[self.file_path]}
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
@@ -1368,6 +1377,22 @@ async def test_retry_leaves_a_file_that_already_held_a_log_before_the_failed_try
     await logger.flush_queue()
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
+    assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_a_create_whose_reply_was_lost_does_not_write_over_the_file_storage_holds(data_lake):
+    """Storage made the file but the worker never saw the reply, so it cannot tell that empty file from another
+    worker's upload in progress. The retry leaves the file alone and the log is dropped, as it was before the retry"""
+    logger: Final = _logger_holding_a_token()
+    data_lake.create_reply_lost_once.append("chatcmpl-1.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert list(data_lake.files.values()) == [b""]
+    assert len(data_lake.created) == 2
     assert logger.log_queue == []
 
 
