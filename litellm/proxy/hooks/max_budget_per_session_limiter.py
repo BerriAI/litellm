@@ -193,9 +193,10 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         After a successful LLM call, increment the session spend by the response cost.
         """
         try:
-            litellm_params: Final = kwargs.get("litellm_params") or {}
-            metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = self._get_session_id(litellm_params, str(kwargs.get("call_type")))
+            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
+            litellm_params: Final = as_str_mapping(callback_fields.get("litellm_params")) or {}
+            metadata: Final = as_str_mapping(litellm_params.get("metadata")) or {}
+            session_id: Final = self._get_session_id(litellm_params, str(callback_fields.get("call_type")))
             if session_id is None:
                 return
 
@@ -216,7 +217,6 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
             if max_budget is None:
                 return
 
-            callback_fields: Final = _CALLBACK_FIELDS.validate_python(kwargs)
             response_cost: Final = cost_left_after_failed_attempts(
                 callback_fields, finite_cost(charged_poll_cost(callback_fields)) or 0.0
             )
