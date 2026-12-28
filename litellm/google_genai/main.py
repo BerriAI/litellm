@@ -177,6 +177,7 @@ class GenerateContentHelper:
         config: GenerateContentConfigDict | None = None,
         custom_llm_provider: str | None = None,
         tools: ToolConfigDict | None = None,
+        extra_body: Mapping[str, object] | None = None,
         **kwargs: object,
     ) -> GenerateContentSetupResult:
         """
@@ -188,6 +189,7 @@ class GenerateContentHelper:
             config: Optional configuration
             custom_llm_provider: Optional custom LLM provider
             tools: Optional tools
+            extra_body: Optional request fields the caller adds to the upstream body
             **kwargs: Additional keyword arguments
 
         Returns:
@@ -237,8 +239,21 @@ class GenerateContentHelper:
             )
 
         custom_handler: Final = _custom_generate_content_handler(custom_llm_provider)
-        generate_content_provider_config: Final = _native_generate_content_config(
-            model, custom_llm_provider, litellm_params
+        native_provider_config: Final = _native_generate_content_config(model, custom_llm_provider, litellm_params)
+        routed_request: Final[Mapping[str, object]] = {
+            **_STR_KEYED_MAPPING.validate_python(kwargs),
+            "extra_body": extra_body,
+            "contents": _request_json(contents),  # pyright: ignore[reportUnknownArgumentType]  # GenerateContentContentListUnionDict is Any without google-genai installed
+            "tools": _request_json(tools),  # pyright: ignore[reportUnknownArgumentType]  # ToolConfigDict is Any without google-genai installed
+        }
+        generate_content_provider_config: Final = (
+            None
+            if native_provider_config is None
+            or native_provider_config.answers_through_chat_completion(
+                routed_request,
+                _STR_KEYED_MAPPING.validate_python(request_config or {}),
+            )
+            else native_provider_config
         )
 
         if generate_content_provider_config is None:
@@ -792,6 +807,7 @@ def generate_content(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 
@@ -834,6 +850,7 @@ def generate_content(
                 litellm_params=setup_result.litellm_params,
                 extra_headers=extra_headers,
                 custom_logging_obj=setup_result.litellm_logging_obj if custom_handler is not None else None,
+                timeout=timeout,
                 **kwargs,
             )
             if custom_handler is not None:
@@ -919,6 +936,7 @@ async def agenerate_content_stream(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 
@@ -959,6 +977,7 @@ async def agenerate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 
@@ -1032,6 +1051,7 @@ def generate_content_stream(
             config=config,
             custom_llm_provider=custom_llm_provider,
             tools=tools,
+            extra_body=extra_body,
             **kwargs,
         )
 
@@ -1072,6 +1092,7 @@ def generate_content_stream(
                 stream=True,
                 extra_headers=extra_headers,
                 custom_logging_obj=_custom_adapter_logging_obj(setup_result),
+                timeout=timeout,
                 **kwargs,
             )
 

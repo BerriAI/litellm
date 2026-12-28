@@ -167,6 +167,11 @@ describe("ProposalEditor", () => {
     write("Cost per request (USD)", "free");
 
     expect(screen.getByRole("status")).toHaveTextContent("Check the field: Cost per request (USD).");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.blur(box("Cost per request (USD)"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the field: Cost per request (USD).");
+    expect(box("Cost per request (USD)")).toHaveAttribute("aria-invalid", "true");
+    expect(box("Cost per request (USD)")).toHaveAccessibleDescription("Check the field: Cost per request (USD).");
     expect(send()).toBeDisabled();
     expect(network).not.toHaveBeenCalled();
   });
@@ -175,6 +180,38 @@ describe("ProposalEditor", () => {
     renderWithProviders(<Editor team="team-1" onSent={vi.fn()} />);
 
     expect(box("Name")).toHaveValue("");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Check the field: Name.");
+    fireEvent.blur(box("Name"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Check the field: Name.");
     expect(screen.getByRole("checkbox", { name: "Supports streaming" })).not.toBeChecked();
+  });
+
+  it("keeps the form still until a click that leaves a field has finished", async () => {
+    renderWithProviders(<Editor team="team-1" agent={agent} onSent={vi.fn()} />);
+
+    write("Cost per request (USD)", "free");
+    fireEvent.pointerDown(screen.getByRole("button", { name: "More settings" }));
+    fireEvent.blur(box("Cost per request (USD)"));
+
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.pointerUp(screen.getByRole("button", { name: "More settings" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "More settings" }));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Check the field: Cost per request (USD).");
+  });
+
+  it("names the field in the way when it is inside closed settings", async () => {
+    renderWithProviders(<Editor team="team-1" agent={agent} onSent={vi.fn()} />);
+    const user = userEvent.setup();
+
+    await user.click(screen.getByRole("button", { name: "More settings" }));
+    write("Skills", "{");
+    await user.click(screen.getByRole("button", { name: "More settings" }));
+
+    expect(screen.queryByRole("textbox", { name: "Skills" })).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Check the field: Skills.");
+    expect(send()).toBeDisabled();
   });
 });
