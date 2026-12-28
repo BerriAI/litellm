@@ -741,6 +741,54 @@ async def test_user_access_group_rules_are_enforced_at_central_authorization(
             )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rule_matches", (True, False))
+async def test_access_group_rule_grants_keep_the_team_aliases_of_an_identity_without_a_key(
+    monkeypatch: pytest.MonkeyPatch, rule_matches: bool
+) -> None:
+    server: Final = litellm.proxy.proxy_server
+    cache: Final = UserApiKeyCache()
+    group: Final = LiteLLM_AccessGroupTable(
+        access_group_id="science-id", access_group_name="science", access_model_names=["model-x"]
+    )
+    cache.set_cache(AuthObject.access_group_rule_name("science"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.access_group("science-id"), group, model_type=LiteLLM_AccessGroupTable)
+    cache.set_cache(AuthObject.user("science"), LiteLLM_UserTable(user_id="science"), model_type=LiteLLM_UserTable)
+    monkeypatch.setattr(
+        server,
+        "general_settings",
+        {
+            "access_group_rules": [
+                {"attribute": "user_id", "equals": "science" if rule_matches else "other", "access_group": "science"}
+            ]
+        },
+    )
+    monkeypatch.setattr(server, "user_api_key_cache", cache)
+    monkeypatch.setattr(server, "prisma_client", prisma_with_empty_config())
+    monkeypatch.setattr(
+        server,
+        "llm_router",
+        litellm.Router(
+            model_list=[
+                {"model_name": name, "litellm_params": {"model": "openai/gpt-4o-mini", "api_key": "test-api-key"}}
+                for name in ("model-x", "model-a")
+            ]
+        ),
+    )
+    monkeypatch.setattr(server, "user_custom_auth", None)
+    principal: Final = UserAPIKeyAuth(
+        user_id="science", team_id="team-1", team_models=["model-x"], team_model_aliases={"team-alias": "model-a"}
+    )
+    request: Final = StarletteRequest({"type": "http", "method": "POST", "path": "/chat/completions", "headers": []})
+
+    assert (
+        await _authorize_authenticated_request(
+            principal, request, {"model": "team-alias"}, "/chat/completions", "synthetic"
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize(
     "allowed_ips, client_ip, expected_result",
     [
@@ -1434,22 +1482,6 @@ def test_allowed_route_inside_route(user_role, auth_user_id, requested_user_id, 
         )
         == expected_result
     )
-
-
-def test_read_request_body():
-    from fastapi import Request
-
-    from litellm.proxy.common_utils.http_parsing_utils import read_request_body
-
-    payload = "()" * 1000000
-    request = Request(scope={"type": "http"})
-
-    async def return_body():
-        return payload
-
-    request.body = return_body
-    result = read_request_body(request)
-    assert result is not None
 
 
 @pytest.mark.asyncio

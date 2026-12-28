@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
+    with_text_offsets_beside_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -888,7 +889,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
             model=model,
         )
         cleaned_messages: Final = (
-            raw_transformed_messages
+            [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
             if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
             else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
         )
@@ -1171,6 +1172,12 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         return self._fetch_model_ids(
             api_base=api_base, bearer_token=get_secret_str("OPENAI_API_KEY") if api_key is None else api_key
+        )
+
+    def lists_served_model_ids(self) -> bool:
+        return (
+            type(self).get_models is OpenAIGPTConfig.get_models
+            and type(self).discover_models is OpenAIGPTConfig.discover_models
         )
 
     def discover_models(

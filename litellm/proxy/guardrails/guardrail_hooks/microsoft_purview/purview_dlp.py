@@ -236,11 +236,11 @@ class MicrosoftPurviewDLPGuardrail(PurviewGuardrailBase, CustomGuardrail):
                 args.append(hosted_arguments)
             if isinstance(item, dict):
                 item_type = item.get("type")
-                arguments = item.get("arguments")
+                arguments = item.get("input" if item_type == "custom_tool_call" else "arguments")
             else:
                 item_type = getattr(item, "type", None)
-                arguments = getattr(item, "arguments", None)
-            if item_type == "function_call" and isinstance(arguments, str):
+                arguments = getattr(item, "input" if item_type == "custom_tool_call" else "arguments", None)
+            if item_type in ("function_call", "custom_tool_call") and isinstance(arguments, str):
                 if arguments.strip():
                     args.append(arguments)
         return args

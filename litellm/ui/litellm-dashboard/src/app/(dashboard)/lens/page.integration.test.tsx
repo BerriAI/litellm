@@ -1,4 +1,4 @@
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { renderWithProviders, testQueryClient } from "../../../../tests/test-utils";
 import { AuthProvider } from "@/contexts/AuthContext";
@@ -10,10 +10,12 @@ import type { CurrentUser } from "@/app/(dashboard)/hooks/currentUser/useCurrent
 import LensPage from "./page";
 
 vi.unmock("@/app/(dashboard)/hooks/useAuthorized");
+vi.mock("next/font/google", () => ({ Hanken_Grotesk: () => ({ className: "hanken-grotesk" }) }));
 vi.mock("next/navigation", () => ({
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
 }));
 
+const LENS_TRACES = { searchParams: "?tab=traces" };
 const network = vi.fn<typeof fetch>();
 const logout = vi.fn();
 const usersByBearer = new Map<string, CurrentUser>([
@@ -73,6 +75,7 @@ beforeEach(() => {
   testQueryClient.clear();
   window.history.replaceState(null, "", "/ui/lens/?tab=traces");
   clearTokenCookies();
+  window.localStorage.clear();
   setGlobalLitellmHeaderName("Authorization");
   vi.stubGlobal("fetch", network);
   network.mockImplementation(async (input, init) => {
@@ -89,6 +92,8 @@ beforeEach(() => {
         return new Response("<html></html>", { headers: { "X-Lens-UI-Auth": "bearer-v1" } });
       case "/lens/service":
         return Response.json({ configured: true, connected: true });
+      case "/lens/spend-insights":
+        return Response.json({ detail: "Not Found" }, { status: 404 });
       case "/management/v1/users/me": {
         const bearer =
           request.headers.get("X-Admin-Key") ??
@@ -117,7 +122,7 @@ afterEach(() => {
 
 it("uses the visible Admin account and JWT header for the first service request and handshake", async () => {
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
-  renderWithProviders(dashboard());
+  renderWithProviders(dashboard(), LENS_TRACES);
   expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
   const iframe = await screen.findByTitle<HTMLIFrameElement>("Lens");
   expectLensCredentials(iframe, "sk-alice", "X-Admin-Key");
@@ -131,7 +136,7 @@ it.each(["navigation to Lens", "a shared rerender with Lens open"])(
     const alice = session("Alice", expiresAt);
     document.cookie = `token=${alice}; Path=/`;
     const wasOpen = step === "a shared rerender with Lens open";
-    const { rerender } = renderWithProviders(dashboard(wasOpen));
+    const { rerender } = renderWithProviders(dashboard(wasOpen), LENS_TRACES);
     expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
     const previousFrame = wasOpen ? await screen.findByTitle<HTMLIFrameElement>("Lens") : null;
     if (previousFrame) expectLensCredentials(previousFrame, "sk-alice", "X-Admin-Key");
@@ -158,7 +163,7 @@ it.each(["missing", "another account"])(
     const alice = session("Alice", expiresAt);
     document.cookie = `token=${alice}; Path=/ui`;
     document.cookie = `token=${alice}; Path=/`;
-    const { rerender } = renderWithProviders(dashboard(false));
+    const { rerender } = renderWithProviders(dashboard(false), LENS_TRACES);
     expect(await screen.findByRole("button", { name: /Account menu.*Admin.*signed in as Alice/ })).toBeVisible();
 
     document.cookie =
@@ -175,7 +180,7 @@ it.each(["missing", "another account"])(
 
 it("removes the frame and account identity when dashboard credentials are cleared", async () => {
   document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
-  const { rerender } = renderWithProviders(dashboard());
+  const { rerender } = renderWithProviders(dashboard(), LENS_TRACES);
   expect(await screen.findByTitle("Lens")).toBeVisible();
 
   vi.stubGlobal("location", { ...window.location, replace: vi.fn() });
@@ -191,10 +196,131 @@ it("redirects an initially expired dashboard session to login without mounting L
   vi.stubGlobal("location", { ...window.location, replace });
   const expiresAt = Math.floor(Date.now() / 1000) - 1;
   document.cookie = `token=${session("Alice", expiresAt)}; Path=/`;
-  renderWithProviders(dashboard());
+  renderWithProviders(dashboard(), LENS_TRACES);
 
   await waitFor(() => expect(replace).toHaveBeenCalledWith(expect.stringContaining("/ui/login/")));
   expect(getCookie("token")).toBeNull();
   expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
   expect(serviceRequests()).toHaveLength(0);
+});
+
+it("shows the original setup screen in old mode when Lens is not configured", async () => {
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  const handler = network.getMockImplementation()!;
+  network.mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(new URL(String(input), window.location.href), init);
+    if (new URL(request.url).pathname === "/lens/service")
+      return Response.json({ configured: false, connected: false });
+    return handler(input, init);
+  });
+  renderWithProviders(dashboard(), LENS_TRACES);
+  expect(await screen.findByRole("heading", { name: "The gateway that helps your agents improve" })).toBeVisible();
+  expect(screen.getByRole("button", { name: /Try Spend Insights/ })).toBeVisible();
+  expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
+const REAL_INSIGHTS = {
+  total_spend: 1234.5,
+  labeled_spend: 1234.5,
+  total_tokens: 2_000_000,
+  sessions: 40,
+  by_task: [{ task: "debugging", spend: 1234.5 }],
+  by_team: [],
+  by_month: [{ month: "2026-12", spend: 1234.5, merged_prs: null }],
+};
+
+const NO_SPEND = { ...REAL_INSIGHTS, total_spend: 0, labeled_spend: 0, by_task: [] };
+
+const answerInsights = (respond: (request: Request) => Response | Promise<Response>) => {
+  const handler = network.getMockImplementation()!;
+  network.mockImplementation(async (input, init) => {
+    const request = input instanceof Request ? input : new Request(new URL(String(input), window.location.href), init);
+    if (new URL(request.url).pathname === "/lens/spend-insights") return respond(request);
+    return handler(input, init);
+  });
+};
+
+it.each([
+  ["a 404", () => Response.json({ detail: "Not Found" }, { status: 404 })],
+  ["a 503", () => Response.json({ detail: "Lens is not configured" }, { status: 503 })],
+  [
+    "a network error",
+    () => {
+      throw new TypeError("Failed to fetch");
+    },
+  ],
+  ["no spend", () => Response.json(NO_SPEND)],
+  ["a 200 for something else", () => Response.json({ lens_id: "spend-insights", status: "ready" })],
+  ["a 200 with spend but no teams field", () => Response.json({ ...REAL_INSIGHTS, by_team: undefined })],
+])("fills Spend Insights with labeled demo data on %s", async (_, respond) => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights(respond);
+  renderWithProviders(dashboard());
+  expect(await screen.findByText("Demo data")).toBeVisible();
+  expect(screen.getByText(/Real numbers appear once Lens spend labeling is enabled/)).toBeVisible();
+  expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("238");
+  expect(screen.queryByTitle("Lens")).not.toBeInTheDocument();
+});
+
+it("keeps one selection across the team table, the detail panel, and the work charts", async () => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  const onUrlUpdate = vi.fn();
+  renderWithProviders(dashboard(), { onUrlUpdate });
+  const scrolledTo = vi.spyOn(Element.prototype, "scrollIntoView");
+  const clickThrough = async (target: HTMLElement, search: string) => {
+    fireEvent.click(target);
+    await waitFor(() => expect(onUrlUpdate.mock.lastCall?.[0].searchParams.toString()).toBe(search));
+  };
+
+  expect(await screen.findByText("$2,532.08 spent · 93 sessions · 32 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("93 sessions")).toHaveLength(2);
+
+  const person = "selected_team=engineering&selected_user=developer-2";
+  await clickThrough(screen.getByRole("button", { name: "Developer 2" }), person);
+  expect(screen.getByText("$4,567.42 spent · 110 sessions · 63 merged PRs")).toBeVisible();
+  expect(screen.getAllByText("110 sessions")).toHaveLength(2);
+  expect(scrolledTo).not.toHaveBeenCalled();
+
+  const activity = screen.getByRole("region", { name: "Gateway activity" });
+  const detail = screen.getByRole("region", { name: "Developer 2" });
+  await clickThrough(
+    within(detail).getByRole("button", { name: /Code review/ }),
+    `${person}&selected_task=code_review`,
+  );
+  expect(within(activity).getByRole("button", { name: /Code review/ })).toHaveAttribute("aria-pressed", "true");
+  expect(scrolledTo.mock.contexts.at(-1)).toBe(activity);
+
+  await clickThrough(screen.getByRole("button", { name: "Operations" }), "selected_team=operations");
+  expect(screen.getByRole("region", { name: "Operations" })).toHaveTextContent("194 sessions");
+});
+
+it("shows real spend without the demo badge once the proxy returns labeled spend", async () => {
+  const aliceBearer = ["Bearer", ["sk", "alice"].join("-")].join(" ");
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights((request) =>
+    request.headers.get("X-Admin-Key") === aliceBearer && !request.headers.get("Authorization")
+      ? Response.json(REAL_INSIGHTS)
+      : Response.json({ detail: "Invalid bearer" }, { status: 401 }),
+  );
+  renderWithProviders(dashboard());
+  const totals = await screen.findAllByRole("group", { name: "AI spend" });
+  expect(totals.map(({ textContent }) => textContent)).toEqual(["AI spend$1,235", "AI spend$1,235"]);
+  expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
+  expect(screen.getByRole("group", { name: "Merged PRs" })).toHaveTextContent("Not available");
+});
+
+it("offers a retry when a later reply for real spend has the wrong shape", async () => {
+  window.history.replaceState(null, "", "/ui/lens/");
+  document.cookie = `token=${session("Alice", Math.floor(Date.now() / 1000) + 3600)}; Path=/`;
+  answerInsights((request) =>
+    new URL(request.url).searchParams.get("start_date") === "2026-12-02"
+      ? Response.json({ total_spend: 5 })
+      : Response.json(REAL_INSIGHTS),
+  );
+  renderWithProviders(dashboard(), { searchParams: "?date_from=2026-12-02&date_to=2026-12-09" });
+  expect(await screen.findByText("Could not load spend insights")).toBeVisible();
+  expect(screen.queryByText("Demo data")).not.toBeInTheDocument();
 });
