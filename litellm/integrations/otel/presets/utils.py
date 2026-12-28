@@ -32,7 +32,10 @@ def config_with_yaml_baggage_keys(yaml_settings: object) -> OpenTelemetryV2Confi
         return OpenTelemetryV2Config.model_validate(overrides)
     except ValidationError as e:
         verbose_logger.warning("OTel V2: ignoring invalid baggage keys in callback_settings.otel: %s", e)
-        return env_config
+        rejected: Final = frozenset(error["loc"][0] for error in e.errors())
+        return OpenTelemetryV2Config.model_validate(
+            {name: value for name, value in overrides.items() if name not in rejected}
+        )
 
 
 def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:

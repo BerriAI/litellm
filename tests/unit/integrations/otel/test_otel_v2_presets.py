@@ -452,18 +452,10 @@ def test_baggage_env_var_wins_over_yaml_for_a_preset(
     assert config.baggage_team_metadata_keys == ["cost_center"]
 
 
-@pytest.mark.parametrize("unusable", [None, 5, {"a": "b"}])
-def test_unusable_yaml_baggage_keys_leave_the_preset_on_its_defaults(
+@pytest.mark.parametrize("unusable", [None, 5, {"a": "b"}, ["ok", 5]])
+def test_an_unusable_yaml_baggage_list_falls_back_alone(
     preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config], unusable: object
 ) -> None:
-    assert preset_config("arize", {"baggage_metadata_keys": unusable}) == preset_config("arize", {})
-
-
-def test_a_null_yaml_baggage_key_does_not_discard_the_others(
-    preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config],
-) -> None:
-    config: Final = preset_config(
-        "arize", {"baggage_metadata_keys": None, "baggage_team_metadata_keys": ["cost_center"]}
-    )
-    assert config.baggage_metadata_keys == preset_config("arize", {}).baggage_metadata_keys
-    assert config.baggage_team_metadata_keys == ["cost_center"]
+    config: Final = preset_config("arize", {"baggage_team_metadata_keys": unusable, "baggage_metadata_keys": []})
+    assert config.baggage_team_metadata_keys == preset_config("arize", {}).baggage_team_metadata_keys
+    assert config.baggage_metadata_keys == []
