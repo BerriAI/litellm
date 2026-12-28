@@ -14,7 +14,6 @@ import pytest
 import respx
 
 import litellm
-from litellm.constants import SQS_SEND_TIMEOUT_SECONDS
 from litellm.integrations.sqs import SQSLogger
 from litellm.types.utils import StandardLoggingPayload
 
@@ -400,9 +399,6 @@ async def test_flush_stops_sending_a_backlog_once_sqs_takes_none_of_a_batch(
     await logger.flush_queue()
 
     assert route.call_count == 2, "only the first batch of 2 should be tried while SQS is down"
-    assert all(call.request.extensions["timeout"]["read"] <= SQS_SEND_TIMEOUT_SECONDS for call in route.calls), (
-        "a send that SQS never answers must give up instead of holding the flush for the client's default timeout"
-    )
     assert logger.log_queue == backlog
 
     route.mock(return_value=httpx.Response(200))
@@ -410,6 +406,35 @@ async def test_flush_stops_sending_a_backlog_once_sqs_takes_none_of_a_batch(
 
     assert route.call_count == 7
     assert logger.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_flush_gives_up_on_a_send_sqs_never_answers_and_keeps_its_event(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr("botocore.auth.get_current_datetime", _fixed_signing_time)
+    monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
+    monkeypatch.setattr("litellm.integrations.sqs.SQS_SEND_TIMEOUT_SECONDS", 0.01)
+    queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
+    logger: Final = SQSLogger(
+        sqs_queue_url=queue_url,
+        sqs_region_name="us-east-1",
+        sqs_aws_access_key_id="unit-access-key",
+        sqs_aws_secret_access_key="unit-secret-key",
+    )
+    never_answered: Final = asyncio.Event()
+
+    async def hang(_request: httpx.Request) -> httpx.Response:
+        await never_answered.wait()
+        return httpx.Response(200)
+
+    respx_mock.post(queue_url).mock(side_effect=hang)
+    logger.log_queue = [_logged_request("sent to a silent queue")]
+
+    async with asyncio.timeout(5):
+        await logger.flush_queue()
+
+    assert logger.log_queue == [_logged_request("sent to a silent queue")]
 
 
 @pytest.mark.asyncio

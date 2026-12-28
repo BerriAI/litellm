@@ -300,7 +300,13 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
     ) -> AsyncIterator[StandardLoggingPayload]:
         for start in range(0, len(batch), self.batch_size):
             group = batch[start : start + self.batch_size]
-            outcomes = await asyncio.gather(*map(self._send_message_or_raise, group), return_exceptions=True)
+            outcomes = await asyncio.gather(
+                *(
+                    asyncio.wait_for(self._send_message_or_raise(payload), SQS_SEND_TIMEOUT_SECONDS)
+                    for payload in group
+                ),
+                return_exceptions=True,
+            )
             failures = [(payload, error) for payload, error in zip(group, outcomes, strict=True) if error]
             for _, error in failures:
                 verbose_logger.error("Error sending to SQS: %s", error, exc_info=error)
@@ -370,7 +376,6 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             self.sqs_queue_url,
             data=body,
             headers=signed_headers,
-            timeout=SQS_SEND_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 
