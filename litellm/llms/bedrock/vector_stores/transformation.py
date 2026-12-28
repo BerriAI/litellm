@@ -1,6 +1,6 @@
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from itertools import chain, product
 from types import MappingProxyType
@@ -15,6 +15,7 @@ from litellm._logging import verbose_logger
 from litellm.exceptions import BadRequestError
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
+    as_str_mapping,
     decoded_json_object,
     drops_unsupported_params,
     keyword_arguments,
@@ -208,36 +209,53 @@ def _is_text_hit(hit: BedrockKBRetrievalResult) -> bool:
     return _result_content(hit.get("content"), hit.get("metadata") or {}, False) is not None
 
 
-def _text_filter_finds_every_text_hit(hits: tuple[BedrockKBRetrievalResult, ...]) -> bool:
-    kept: Final = tuple(_modality(hit) for hit in hits if _is_text_hit(hit))
-    dropped: Final = tuple(_modality(hit) for hit in hits if not _is_text_hit(hit))
-    return (
-        bool(dropped)
-        and all(modality == "TEXT" for modality in kept)
-        and all(isinstance(modality, str) and modality != "TEXT" for modality in dropped)
-    )
+def _dropped_modalities(hits: tuple[BedrockKBRetrievalResult, ...]) -> frozenset[str] | None:
+    kept: Final = frozenset(_modality(hit) for hit in hits if _is_text_hit(hit))
+    dropped: Final = frozenset(_modality(hit) for hit in hits if not _is_text_hit(hit))
+    named_dropped: Final = frozenset(modality for modality in dropped if isinstance(modality, str))
+    if not dropped or named_dropped != dropped or "TEXT" in named_dropped:
+        return None
+    if not all(isinstance(modality, str) for modality in kept) or kept & named_dropped:
+        return None
+    return named_dropped
 
 
-_FILLED_STORES: Final[set[str]] = set()  # mutable-ok: per-process memory of stores a text-only follow-up filled
-_PROBED_AT: Final[dict[str, float]] = {}  # mutable-ok: when this process last sent each store's first follow-up
+_FILLED_STORES: Final[dict[str, frozenset[str]]] = {}  # mutable-ok: per-process memory of dropped modalities
+_PROBES: Final[dict[str, tuple[float, frozenset[str]]]] = {}  # mutable-ok: this process's last follow-up per store
 _PROBE_AGAIN_AFTER_SECONDS: Final = 10
+
+
+def _store(url: str | httpx.URL) -> str:
+    return str(httpx.URL(url))
 
 
 def _may_follow_up(store: str) -> bool:
     if store in _FILLED_STORES:
         return False
-    probed_at: Final = _PROBED_AT.get(store)
-    return probed_at is None or time.monotonic() - probed_at > _PROBE_AGAIN_AFTER_SECONDS
+    probe: Final = _PROBES.get(store)
+    return probe is None or time.monotonic() - probe[0] > _PROBE_AGAIN_AFTER_SECONDS
 
 
-def _text_hits_filter(sent_filter: object) -> Mapping[str, object]:
-    text_only: Final[Mapping[str, object]] = {"equals": {"key": _MODALITY_KEY, "value": "TEXT"}}
+def _members(aws_filter: object, operator: str) -> Sequence[object] | None:
+    mapping: Final = as_str_mapping(aws_filter)
+    return None if mapping is None else as_object_list(mapping.get(operator))
+
+
+def _is_logical(aws_filter: object) -> bool:
+    return _members(aws_filter, "andAll") is not None or _members(aws_filter, "orAll") is not None
+
+
+def _without_modalities(sent_filter: object, modalities: frozenset[str]) -> Mapping[str, object] | None:
+    exclusion: Final[Mapping[str, object]] = {"notIn": {"key": _MODALITY_KEY, "value": sorted(modalities)}}
     if sent_filter is None:
-        return text_only
-    members: Final = as_object_list(decoded_json_object(sent_filter).get("andAll"))
-    if sent_filter == text_only or (members is not None and text_only in members):
-        return decoded_json_object(sent_filter)
-    return {"andAll": [sent_filter, text_only]}
+        return exclusion
+    conjuncts: Final = _members(sent_filter, "andAll")
+    if conjuncts is not None:
+        return {"andAll": list(conjuncts) if exclusion in conjuncts else [*conjuncts, exclusion]}
+    disjuncts: Final = _members(sent_filter, "orAll")
+    if disjuncts is not None and any(_is_logical(member) for member in disjuncts):
+        return None
+    return {"andAll": [sent_filter, exclusion]}
 
 
 _BEDROCK_IMAGE_FORMATS: Final[Mapping[VectorStoreSearchImageMediaType, BedrockKBImageFormat]] = MappingProxyType(
@@ -256,10 +274,14 @@ class _QueryImageParams(TypedDict, total=False):
     query_image: ReadOnly[VectorStoreSearchQueryImage | None]
 
 
-def _filters_text_first(url: str, params: _QueryImageParams, retrieval_config: object) -> bool:
-    if url not in _FILLED_STORES or "rerankingConfiguration" in _vector_search_configuration(retrieval_config):
-        return False
-    return "query_image" not in params or params["query_image"] is None
+def _first_call_filter(url: str, params: _QueryImageParams, retrieval_config: object) -> Mapping[str, object] | None:
+    modalities: Final = _FILLED_STORES.get(_store(url))
+    search: Final = _vector_search_configuration(retrieval_config)
+    if modalities is None or "rerankingConfiguration" in search:
+        return None
+    if "query_image" in params and params["query_image"] is not None:
+        return None
+    return _without_modalities(search.get("filter"), modalities)
 
 
 def _retrieval_query(query: str, params: _QueryImageParams) -> BedrockKBRetrievalQuery:
@@ -551,10 +573,11 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
                 "filter"
             ] = filters
-        if _filters_text_first(url, vector_store_search_optional_params, retrieval_config):
+        first_call_filter: Final = _first_call_filter(url, vector_store_search_optional_params, retrieval_config)
+        if first_call_filter is not None:
             _item_assignment_target(_setdefault_target(retrieval_config).setdefault("vectorSearchConfiguration", {}))[
                 "filter"
-            ] = dict(_text_hits_filter(_vector_search_configuration(retrieval_config).get("filter")))
+            ] = dict(first_call_filter)
         if retrieval_config:
             request_body["retrievalConfiguration"] = cast(BedrockKBRetrievalConfiguration, retrieval_config)
         user_context: Final = self._user_context(caller_sources)
@@ -656,7 +679,10 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
             )
 
     def search_again_answered(self, response: httpx.Response) -> None:
-        _FILLED_STORES.add(str(response.request.url))
+        store: Final = _store(response.request.url)
+        probe: Final = _PROBES.get(store)
+        if probe is not None:
+            _FILLED_STORES[store] = probe[1]
 
     def search_again(
         self,
@@ -676,14 +702,16 @@ class BedrockVectorStoreConfig(BaseVectorStoreConfig, BaseAWSLLM):
         wanted: Final = len(hits) if requested is None else requested
         if len(page.get("data") or []) >= wanted or len(hits) < wanted:
             return None
-        if not _text_filter_finds_every_text_hit(hits):
+        dropped: Final = _dropped_modalities(hits)
+        if dropped is None:
             return None
-        store: Final = str(response.request.url)
-        if not _may_follow_up(store):
+        follow_up_filter: Final = _without_modalities(sent_search.get("filter"), dropped)
+        store: Final = _store(response.request.url)
+        if follow_up_filter is None or not _may_follow_up(store):
             return None
-        _PROBED_AT[store] = time.monotonic()
+        _PROBES[store] = (time.monotonic(), dropped)
         return SearchAgain(
-            params={**sent, "max_num_results": wanted, "filters": dict(_text_hits_filter(sent_search.get("filter")))},
+            params={**sent, "max_num_results": wanted, "filters": dict(follow_up_filter)},
             keep=wanted,
         )
 

@@ -860,13 +860,13 @@ def _search_page(
     return provider_config.transform_search_vector_store_response(response=response, litellm_logging_obj=logging_obj)
 
 
-def _fuller_page(
-    page: VectorStoreSearchResponse, follow_up: VectorStoreSearchResponse, keep: int
-) -> VectorStoreSearchResponse:
-    follow_up_hits: Final = follow_up.get("data") or []
-    if len(follow_up_hits) < len(page.get("data") or []):
-        return page
-    return {**follow_up, "data": follow_up_hits[:keep]}
+def _fewer_hits(follow_up: VectorStoreSearchResponse, page: VectorStoreSearchResponse) -> bool:
+    return len(follow_up.get("data") or []) < len(page.get("data") or [])
+
+
+def _at_most(page: VectorStoreSearchResponse, keep: int) -> VectorStoreSearchResponse:
+    hits: Final = page.get("data") or []
+    return {**page, "data": hits[:keep]}
 
 
 def _search_with_follow_up(
@@ -890,8 +890,10 @@ def _search_with_follow_up(
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
     logging_obj.record_recovered_provider_errors(())
+    if _fewer_hits(follow_up, page):
+        return page
     provider_config.search_again_answered(follow_up_response)
-    return _fuller_page(page, follow_up, again.keep)
+    return _at_most(follow_up, again.keep)
 
 
 async def _asearch_with_follow_up(
@@ -915,8 +917,10 @@ async def _asearch_with_follow_up(
         verbose_logger.warning("Vector store search kept its first page after its follow-up search failed: %s", error)
         return page
     logging_obj.record_recovered_provider_errors(())
+    if _fewer_hits(follow_up, page):
+        return page
     provider_config.search_again_answered(follow_up_response)
-    return _fuller_page(page, follow_up, again.keep)
+    return _at_most(follow_up, again.keep)
 
 
 def _is_sized_json_body(response: httpx.Response) -> bool:
