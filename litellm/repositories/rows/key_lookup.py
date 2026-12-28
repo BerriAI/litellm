@@ -7,7 +7,6 @@ from pydantic import TypeAdapter
 from litellm.repositories import client_filters, client_values, rust_database
 from litellm.repositories.directory_values import KeyListFilters
 from litellm.repositories.row_values import encode_fields
-from litellm.repositories.rust_database import utc
 from litellm.rust_bridge._rust import RustKeyLookupRepository
 
 if TYPE_CHECKING:
@@ -59,7 +58,7 @@ class KeyLookupRowsRepository:
         from prisma.models import LiteLLM_VerificationToken
 
         rows: Final = await self._repository.records_by_team_id_and_expires_lt_take(
-            team_id, utc(expires_lt), take, use_writer=rust_database.read_from_writer(use_writer)
+            team_id, rust_database.utc_instant(expires_lt), take, use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_VerificationToken.model_validate_json(row) for row in rows]
 

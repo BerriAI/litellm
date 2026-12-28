@@ -52,10 +52,10 @@ class AutoRouterBaselineObservationRowsRepository:
         return await self._repository.publish_revision(scope, history)
 
     async def retire_scopes(self, cutoff: datetime, batch_size: int) -> int:
-        return await self._repository.retire_scopes(rust_database.utc(cutoff), batch_size)
+        return await self._repository.retire_scopes(rust_database.utc_instant(cutoff), batch_size)
 
     async def remove_observations(self, cutoff: datetime, batch_size: int) -> int:
-        return await self._repository.remove_observations(rust_database.utc(cutoff), batch_size)
+        return await self._repository.remove_observations(rust_database.utc_instant(cutoff), batch_size)
 
     async def claim_dirty(self) -> Sequence[Mapping[str, object]]:
         stored: Final = await self._repository.claim_dirty()

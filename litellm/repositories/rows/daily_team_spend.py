@@ -44,7 +44,7 @@ class DailyTeamSpendRowsRepository:
         self, day: str, api_key: str, cutoff: datetime, model_ids: Sequence[str]
     ) -> int:
         return await self._repository.prune_unpriced_deployments(
-            day, api_key, rust_database.utc(cutoff), list(model_ids)
+            day, api_key, rust_database.utc_instant(cutoff), list(model_ids)
         )
 
     async def insert_deployment_charges(self, day: str, api_key: str, model: str, charges: str) -> int:

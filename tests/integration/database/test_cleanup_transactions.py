@@ -3,6 +3,7 @@ import logging
 import os
 import time
 import uuid
+from collections.abc import Iterator
 from datetime import datetime, timedelta, timezone
 from typing import Final
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -13,6 +14,8 @@ from integration._support.database import private_schema, read_rows
 from psycopg import sql
 
 from litellm.proxy.db.db_transaction_queue.spend_log_cleanup import SpendLogCleanup
+from litellm.repositories import rows as database_rows
+from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.prisma_clients import connected_proxy_database, recorded_database_events
 
 
@@ -346,3 +349,116 @@ async def test_each_retention_operation_reports_its_table_and_size_counts_both_t
             assert size == (probe.allocated_bytes,)
             assert events.spans("cleanup_expired_rows") == ("postgres.delete LiteLLM_SpendLogs",)
             assert events.spans("check_spend_log_partitioning") == ("postgres.select LiteLLM_SpendLogs",)
+
+
+@pytest.fixture(scope="module")
+def deadlines_db() -> Iterator[str]:
+    with migrated_database() as url:
+        yield url
+
+
+@pytest.mark.asyncio
+async def test_session_and_grace_expiration_agree_with_draft_visibility_between_milliseconds(deadlines_db: str) -> None:
+    from litellm.proxy.mcp_server.db import MCPApprovalStatus
+
+    due: Final = datetime(2025, 3, 4, 0, 0, 0, 999000, tzinfo=timezone.utc)
+    after: Final = (due + timedelta(microseconds=1)).astimezone(timezone(timedelta(hours=5, minutes=30)))
+    stamp: Final = due.replace(tzinfo=None)
+    draft: Final = MCPApprovalStatus.draft.value
+    with psycopg.connect(deadlines_db, autocommit=True) as db:
+        db.execute(
+            """INSERT INTO "LiteLLM_VerificationToken" (token,team_id,expires) VALUES ('session','ui',%s)""",
+            (stamp,),
+        )
+        db.execute(
+            """INSERT INTO "LiteLLM_DeprecatedVerificationToken" (id,token,active_token_id,revoke_at)
+               VALUES ('grace','retired','session',%s)""",
+            (stamp,),
+        )
+        db.execute(
+            """INSERT INTO "LiteLLM_MCPServerTable" (server_id,approval_status,updated_at) VALUES ('draft',%s,%s)""",
+            (draft, stamp),
+        )
+        async with connected_proxy_database(deadlines_db) as client:
+            keys: Final = database_rows.KeyLookupRowsRepository(client)
+            grace: Final = database_rows.DeprecatedVerificationTokenRowsRepository(client)
+            servers: Final = database_rows.McpServerRowsRepository(client)
+            assert not await keys.records_by_team_id_and_expires_lt_take("ui", due, 1)
+            assert await grace.delete_rows_by_revoke_at_lt(due) == 0
+            assert await servers.recent_draft("draft", draft, due)
+            expired: Final = await keys.records_by_team_id_and_expires_lt_take("ui", after, 1)
+            assert [key.token for key in expired] == ["session"]
+            assert await grace.delete_rows_by_revoke_at_lt(after) == 1
+            assert not await servers.recent_draft("draft", draft, after)
+
+
+@pytest.mark.asyncio
+async def test_only_overdue_responses_and_batches_can_change_status_between_milliseconds(deadlines_db: str) -> None:
+    due: Final = datetime(2025, 3, 4, 12, 0, 0, 120000, tzinfo=timezone.utc)
+    after: Final = due + timedelta(microseconds=999)
+    with psycopg.connect(deadlines_db, autocommit=True) as db:
+        for label, shift in (("earlier", 0), ("later", 1)):
+            stamp: Final = due.replace(tzinfo=None) + timedelta(milliseconds=shift)
+            for kind in ("response", "batch"):
+                name: Final = f"{kind}-{label}"
+                db.execute(
+                    """INSERT INTO "LiteLLM_ManagedObjectTable"
+                       (id,unified_object_id,model_object_id,file_object,file_purpose,status,created_at,updated_at)
+                       VALUES (%s,%s,%s,'{}',%s,'in_progress',%s,%s)""",
+                    (name, name, name, kind, stamp, stamp),
+                )
+        async with connected_proxy_database(deadlines_db) as client:
+            objects: Final = database_rows.ManagedObjectRowsRepository(client)
+            assert await objects.expire_stale_responses(due, 2) == 0
+            assert await objects.expire_stale_responses(after, 2) == 1
+            for batch, cutoff, count in (
+                ("batch-later", after, 0),
+                ("batch-earlier", due, 0),
+                ("batch-earlier", after, 1),
+            ):
+                assert (
+                    await objects.advance_batch_if_unchanged(batch, "in_progress", cutoff, "{}", "failed", None)
+                    == count
+                )
+        assert db.execute("""SELECT id,status FROM "LiteLLM_ManagedObjectTable" ORDER BY id""").fetchall() == [
+            ("batch-earlier", "failed"),
+            ("batch-later", "in_progress"),
+            ("response-earlier", "stale_expired"),
+            ("response-later", "in_progress"),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_retirement_and_spend_pruning_keep_rows_at_the_cutoff_until_time_advances(deadlines_db: str) -> None:
+    from litellm.proxy.db.baseline_accounting import BaselineAccountingStore
+
+    due: Final = datetime(2025, 3, 4, 12, tzinfo=timezone.utc)
+    stamp: Final = due.replace(tzinfo=None)
+    day: Final = due.date().isoformat()
+    with psycopg.connect(deadlines_db, autocommit=True) as db:
+        db.execute(
+            """INSERT INTO "LiteLLM_AutoRouterBaselineComparison"
+               (scope,api_key,session_id,router_name,initial_equivalent,updated_at)
+               VALUES ('scope','owner','session','router',true,%s)""",
+            (stamp,),
+        )
+        db.execute(
+            """INSERT INTO "LiteLLM_AutoRouterBaselineObservation" (request_id,scope,started_at,revision,data)
+               VALUES ('request','scope',0,1,'{}')"""
+        )
+        db.execute(
+            """INSERT INTO "LiteLLM_DailyTeamSpend" (id,date,api_key,model,updated_at)
+               VALUES ('spend',%s,'owner','deployment',%s)""",
+            (day, stamp),
+        )
+        async with connected_proxy_database(deadlines_db) as client:
+            store: Final = BaselineAccountingStore.for_client(client)
+            spend: Final = database_rows.DailyTeamSpendRowsRepository(client)
+            for cutoff, retired in ((due, False), (due + timedelta(microseconds=1), True)):
+                await store.retire_before(cutoff, 1, 5000)
+                deleted: Final = await spend.prune_unpriced_deployments(day, "owner", cutoff, ("deployment",))
+                assert deleted == int(retired)
+                assert db.execute(
+                    """SELECT retired, EXISTS (SELECT 1 FROM "LiteLLM_AutoRouterBaselineObservation")
+                       FROM "LiteLLM_AutoRouterBaselineComparison" """
+                ).fetchone() == (retired, not retired)

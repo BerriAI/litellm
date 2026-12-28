@@ -160,7 +160,7 @@ class McpServerRowsRepository:
         from prisma.models import LiteLLM_MCPServerTable
 
         stored: Final = await self._repository.recent_draft(
-            server_id, status, rust_database.utc(cutoff), use_writer=rust_database.read_from_writer(use_writer)
+            server_id, status, rust_database.utc_instant(cutoff), use_writer=rust_database.read_from_writer(use_writer)
         )
         return [LiteLLM_MCPServerTable.model_validate_json(row) for row in stored]
 

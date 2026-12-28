@@ -167,7 +167,7 @@ class ManagedObjectRowsRepository:
         return await self._repository.touch_object(unified_object_id, updated_by)
 
     async def expire_stale_responses(self, cutoff: datetime, batch_size: int) -> int:
-        return await self._repository.expire_stale_responses(rust_database.utc(cutoff), batch_size)
+        return await self._repository.expire_stale_responses(rust_database.utc_instant(cutoff), batch_size)
 
     async def batch_cursor(
         self, all_owners: bool, creator: str | None, team: str | None, cursor: str, *, use_writer: bool = False
@@ -349,7 +349,7 @@ class ManagedObjectRowsRepository:
     ) -> int:
         return await self._repository.advance_batch_if_unchanged(
             batch_id,
-            (expected_status, rust_database.utc(before) if before is not None else None),
+            (expected_status, rust_database.utc_instant(before) if before is not None else None),
             (file_object, status, updated_by),
         )
 
