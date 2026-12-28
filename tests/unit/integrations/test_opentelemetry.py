@@ -2345,8 +2345,8 @@ def test_raw_provider_span_is_left_out_for_a_no_log_request_that_redact_mode_log
             "additional_args": {"complete_input_dict": {"messages": messages}},
         },
         {},
-        datetime.now(),
-        datetime.now(),
+        datetime(2026, 1, 1),
+        datetime(2026, 1, 1),
         otel.tracer.start_span("litellm_request"),
     )
 

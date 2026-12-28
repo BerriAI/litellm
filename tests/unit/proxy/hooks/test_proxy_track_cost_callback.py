@@ -2835,8 +2835,8 @@ async def test_failure_spend_row_drops_the_prompt_of_a_no_log_request_that_redac
     row: Final = get_logging_payload(
         kwargs=writer.update_database.call_args.kwargs["kwargs"],
         response_obj={},
-        start_time=datetime.now(),
-        end_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
+        end_time=datetime(2026, 1, 1),
     )
     assert ("VERMILION-42" in json.dumps(row, default=str)) is code_word_is_stored
 

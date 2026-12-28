@@ -20870,7 +20870,7 @@ async def test_redact_mode_still_skips_a_v2_observer_that_honors_no_log_for_a_no
         "proxy_server_request": {"body": {"no-log": True}},
     }
     logging_obj.update_environment_variables(litellm_params={"acompletion": True, **rewritten}, optional_params={})
-    now: Final = datetime.datetime.now(datetime.timezone.utc)
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc)
     logging_obj.start_time = now
     if scope_bound_by_the_proxy:
         _ = contextvars.copy_context().run(

@@ -3480,7 +3480,7 @@ def test_a_failed_no_log_request_that_redact_mode_logs_counts_the_prompt_it_sent
             messages=logged_prompt,
             stream=False,
             call_type=call_type,
-            start_time=real_datetime.datetime.now(),
+            start_time=real_datetime.datetime(2026, 1, 1),
             litellm_call_id="call-no-log",
             function_id="fn-no-log",
         )

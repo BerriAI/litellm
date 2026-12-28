@@ -3650,7 +3650,7 @@ async def test_served_stream_output_of_a_no_log_request_that_redact_mode_logs_ne
         messages=[],
         stream=True,
         call_type="anthropic_messages",
-        start_time=datetime.now(),
+        start_time=datetime(2026, 1, 1),
         litellm_call_id="served-output-no-log",
         function_id="served-output-no-log",
     )
