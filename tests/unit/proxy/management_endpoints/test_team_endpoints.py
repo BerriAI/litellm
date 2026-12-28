@@ -80,6 +80,7 @@ from litellm.proxy.management_endpoints.team_endpoints import (
     validate_team_org_change,
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
+    DETACH_TEAM_FROM_USERS_SQL,
     TEAM_ADVISORY_LOCK_SQL,
 )
 from litellm.proxy.management_helpers.team_member_permission_checks import (
@@ -231,11 +232,34 @@ def _wire_member_delete_tx(prisma_client):
 
     tx = _Tx()
     tx.query_raw = AsyncMock(side_effect=_query_raw)
+    tx.execute_raw = AsyncMock(return_value=1)
     tx_cm = MagicMock()
     tx_cm.__aenter__ = AsyncMock(return_value=tx)
     tx_cm.__aexit__ = AsyncMock(return_value=None)
     prisma_client.tx = MagicMock(return_value=tx_cm)
     return tx
+
+
+def _committed_user_teams(
+    prisma_client: MagicMock, committed: Mapping[str, Sequence[str]]
+) -> dict[str, list[str]]:
+    """The user.teams column as it stands after the delete's writes land on ``committed``, the
+    committed rows, which may hold teams the user rows the delete read did not."""
+    tx: Final = _wire_member_delete_tx(prisma_client)
+    stored_teams: Final = {user_id: list(teams) for user_id, teams in committed.items()}
+
+    async def _set_teams(where: Mapping[str, str], data: Mapping[str, Mapping[str, Sequence[str]]]) -> None:
+        stored_teams[where["user_id"]] = list(data["teams"]["set"])
+
+    async def _execute_raw(sql: str, team_id: str, user_ids: Sequence[str]) -> int:
+        assert sql == DETACH_TEAM_FROM_USERS_SQL, sql
+        for user_id in user_ids:
+            stored_teams[user_id] = [team for team in stored_teams[user_id] if team != team_id]
+        return len(user_ids)
+
+    prisma_client.db.litellm_usertable.update = AsyncMock(side_effect=_set_teams)
+    tx.execute_raw = AsyncMock(side_effect=_execute_raw)
+    return stored_teams
 
 
 def _wire_team_delete_tx(
@@ -6041,7 +6065,7 @@ async def test_team_member_delete_reads_on_the_lock_holding_transaction(
     tx.query_raw = AsyncMock(return_value=[{"members_with_roles": [roster_entry]}])
     tx.litellm_teamtable.update = AsyncMock(return_value=mock_team_row)
     tx.litellm_usertable.find_many = AsyncMock(return_value=[user_row])
-    tx.litellm_usertable.update = AsyncMock()
+    tx.execute_raw = AsyncMock(return_value=1)
     tx.litellm_teammembership.delete_many = AsyncMock()
     tx.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     tx.litellm_verificationtoken.delete_many = AsyncMock()
@@ -6065,8 +6089,8 @@ async def test_team_member_delete_reads_on_the_lock_holding_transaction(
     pooled_user_read.assert_not_awaited()
     pooled_token_read.assert_not_awaited()
 
-    tx.litellm_usertable.update.assert_awaited_once_with(
-        where={"user_id": test_user_id}, data={"teams": {"set": []}}
+    tx.execute_raw.assert_awaited_once_with(
+        DETACH_TEAM_FROM_USERS_SQL, test_team_id, [test_user_id]
     )
     tx.litellm_teammembership.delete_many.assert_awaited_once_with(
         where={"team_id": test_team_id, "user_id": test_user_id}
@@ -6155,7 +6179,7 @@ async def test_team_member_delete_by_email_the_user_row_does_not_carry(
         return_value=MagicMock()
     )
 
-    _wire_member_delete_tx(mock_db_client)
+    tx = _wire_member_delete_tx(mock_db_client)
 
     await team_member_delete(
         data=TeamMemberDeleteRequest(team_id=test_team_id, user_email=roster_email),
@@ -6163,12 +6187,11 @@ async def test_team_member_delete_by_email_the_user_row_does_not_carry(
     )
 
     if user_row_exists:
-        mock_db_client.db.litellm_usertable.update.assert_awaited_once_with(
-            where={"user_id": test_user_id},
-            data={"teams": {"set": []}},
+        tx.execute_raw.assert_awaited_once_with(
+            DETACH_TEAM_FROM_USERS_SQL, test_team_id, [test_user_id]
         )
     else:
-        mock_db_client.db.litellm_usertable.update.assert_not_awaited()
+        tx.execute_raw.assert_not_awaited()
 
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
         where={"team_id": test_team_id, "user_id": test_user_id}
@@ -6225,20 +6248,75 @@ async def test_team_member_delete_clears_team_left_on_the_user_row_without_a_ros
         return_value=MagicMock()
     )
 
-    _wire_member_delete_tx(mock_db_client)
+    stored_teams = _committed_user_teams(
+        mock_db_client,
+        {test_user_id: [test_team_id, "other-team", test_team_id]},
+    )
 
     await team_member_delete(
         data=TeamMemberDeleteRequest(team_id=test_team_id, user_id=test_user_id),
         user_api_key_dict=mock_admin_auth,
     )
 
-    mock_db_client.db.litellm_usertable.update.assert_awaited_once_with(
-        where={"user_id": test_user_id},
-        data={"teams": {"set": ["other-team"]}},
-    )
+    assert stored_teams == {test_user_id: ["other-team"]}
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
         where={"team_id": test_team_id, "user_id": test_user_id}
     )
+
+
+@pytest.mark.asyncio
+async def test_team_member_delete_keeps_a_team_added_to_the_user_after_the_delete_read_the_row(
+    mock_db_client, mock_admin_auth
+):
+    """A SCIM group push can append another team to user.teams after the delete read the user
+    row. Writing back the array computed from that read drops the pushed team from the user
+    while that team's roster still lists them, so only the deleted team may come off."""
+    from litellm.proxy._types import TeamMemberDeleteRequest
+    from litellm.proxy.management_endpoints.team_endpoints import team_member_delete
+
+    test_team_id: Final = "team-del-race-123"
+    test_user_id: Final = "user-del-race-123"
+    pushed_team_id: Final = "team-pushed-after-the-read"
+    roster_entry: Final = {"user_id": test_user_id, "user_email": None, "role": "user"}
+
+    mock_team_row: Final = MagicMock()
+    mock_team_row.model_dump.return_value = {
+        "team_id": test_team_id,
+        "members_with_roles": [roster_entry],
+        "team_member_permissions": [],
+        "metadata": {},
+        "models": [],
+        "spend": 0.0,
+    }
+    mock_db_client.db.litellm_teamtable.find_unique = AsyncMock(
+        return_value=mock_team_row
+    )
+    mock_db_client.db.litellm_teamtable.update = AsyncMock(return_value=mock_team_row)
+
+    user_row_as_read: Final = MagicMock()
+    user_row_as_read.user_id = test_user_id
+    user_row_as_read.user_email = None
+    user_row_as_read.teams = [test_team_id]
+    mock_db_client.db.litellm_usertable.find_many = AsyncMock(
+        return_value=[user_row_as_read]
+    )
+    mock_db_client.db.litellm_teammembership = MagicMock()
+    mock_db_client.db.litellm_teammembership.delete_many = AsyncMock()
+    mock_db_client.db.litellm_verificationtoken = MagicMock()
+    mock_db_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
+    mock_db_client.db.litellm_verificationtoken.delete_many = AsyncMock()
+
+    stored_teams: Final = _committed_user_teams(
+        mock_db_client,
+        {test_user_id: [test_team_id, pushed_team_id]},
+    )
+
+    await team_member_delete(
+        data=TeamMemberDeleteRequest(team_id=test_team_id, user_id=test_user_id),
+        user_api_key_dict=mock_admin_auth,
+    )
+
+    assert stored_teams == {test_user_id: [pushed_team_id]}
 
 
 @pytest.mark.asyncio
@@ -6279,7 +6357,7 @@ async def test_team_member_delete_still_rejects_a_user_the_team_has_no_trace_of(
         return_value=MagicMock()
     )
 
-    _wire_member_delete_tx(mock_db_client)
+    tx = _wire_member_delete_tx(mock_db_client)
 
     with pytest.raises(HTTPException) as exc_info:
         await team_member_delete(
@@ -6289,7 +6367,7 @@ async def test_team_member_delete_still_rejects_a_user_the_team_has_no_trace_of(
 
     assert exc_info.value.status_code == 400
     assert exc_info.value.detail == {"error": "User not found in team"}
-    mock_db_client.db.litellm_usertable.update.assert_not_awaited()
+    tx.execute_raw.assert_not_awaited()
     mock_db_client.db.litellm_teammembership.delete_many.assert_not_awaited()
 
 
@@ -6372,7 +6450,7 @@ async def test_team_member_delete_leaves_a_bystander_named_by_a_conflicting_user
         return_value=MagicMock()
     )
 
-    _wire_member_delete_tx(mock_db_client)
+    tx = _wire_member_delete_tx(mock_db_client)
 
     await team_member_delete(
         data=TeamMemberDeleteRequest(
@@ -6383,9 +6461,8 @@ async def test_team_member_delete_leaves_a_bystander_named_by_a_conflicting_user
         user_api_key_dict=mock_admin_auth,
     )
 
-    mock_db_client.db.litellm_usertable.update.assert_awaited_once_with(
-        where={"user_id": roster_user_id},
-        data={"teams": {"set": []}},
+    tx.execute_raw.assert_awaited_once_with(
+        DETACH_TEAM_FROM_USERS_SQL, test_team_id, [roster_user_id]
     )
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
         where={"team_id": test_team_id, "user_id": roster_user_id}
@@ -6452,16 +6529,15 @@ async def test_team_member_delete_by_email_only_touches_the_row_carrying_the_sta
         return_value=MagicMock()
     )
 
-    _wire_member_delete_tx(mock_db_client)
+    tx = _wire_member_delete_tx(mock_db_client)
 
     await team_member_delete(
         data=TeamMemberDeleteRequest(team_id=test_team_id, user_email=shared_email),
         user_api_key_dict=mock_admin_auth,
     )
 
-    mock_db_client.db.litellm_usertable.update.assert_awaited_once_with(
-        where={"user_id": stale_user_id},
-        data={"teams": {"set": []}},
+    tx.execute_raw.assert_awaited_once_with(
+        DETACH_TEAM_FROM_USERS_SQL, test_team_id, [stale_user_id]
     )
     mock_db_client.db.litellm_teammembership.delete_many.assert_awaited_once_with(
         where={"team_id": test_team_id, "user_id": stale_user_id}
@@ -6518,9 +6594,6 @@ async def test_team_member_delete_is_atomic_across_its_four_writes(
     mock_db_client.db.litellm_usertable.find_many = AsyncMock(
         return_value=[mock_user_row]
     )
-    mock_db_client.db.litellm_usertable.update = AsyncMock(
-        side_effect=_InjectedMemberDeleteFailure("boom between writes 1 and 2")
-    )
 
     mock_db_client.db.litellm_teammembership = MagicMock()
     mock_db_client.db.litellm_teammembership.delete_many = AsyncMock()
@@ -6529,7 +6602,8 @@ async def test_team_member_delete_is_atomic_across_its_four_writes(
     mock_db_client.db.litellm_verificationtoken.find_many = AsyncMock(return_value=[])
     mock_db_client.db.litellm_verificationtoken.delete_many = AsyncMock()
 
-    _wire_member_delete_tx(mock_db_client)
+    tx = _wire_member_delete_tx(mock_db_client)
+    tx.execute_raw.side_effect = _InjectedMemberDeleteFailure("boom between writes 1 and 2")
 
     with pytest.raises(_InjectedMemberDeleteFailure):
         await team_member_delete(

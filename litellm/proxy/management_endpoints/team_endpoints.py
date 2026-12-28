@@ -221,6 +221,7 @@ from litellm.proxy.management_endpoints.team_admin_field_permissions import (
     team_member_defaults,
 )
 from litellm.proxy.management_helpers.access_group_team_sync import (
+    DETACH_TEAM_FROM_USERS_SQL,
     TEAM_ADVISORY_LOCK_SQL,
     USER_IDS_ADVISORY_LOCK_SQL,
     USER_ROWS_LOCK_SQL,
@@ -4566,10 +4567,9 @@ async def _team_member_delete(
                 data={"members_with_roles": json.dumps(_db_new_team_members)},
             )
 
-        for existing_user in stale_user_rows:
-            await tx.litellm_usertable.update(
-                where={"user_id": existing_user.user_id},
-                data={"teams": {"set": [team for team in existing_user.teams if team != data.team_id]}},
+        if stale_user_rows:
+            await tx.execute_raw(
+                DETACH_TEAM_FROM_USERS_SQL, data.team_id, sorted(user.user_id for user in stale_user_rows)
             )
 
         for _uid in sorted(user_ids_to_delete):
