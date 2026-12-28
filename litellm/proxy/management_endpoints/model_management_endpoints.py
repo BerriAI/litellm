@@ -3011,12 +3011,15 @@ _GROUP_TEXT_OF_JSON_LITERAL: Final[Mapping[str, str]] = MappingProxyType(
 )
 
 
-def _held_access_group_name(item: object) -> str:
-    """One list item as the text request authorization compares: a string as is, True, False, None, else its JSON."""
+def _held_access_group_texts(item: object) -> frozenset[str]:
+    """One list item as the texts request authorization may compare: a string as is, True, False, None, a number's JSON, and for a nested value its JSON in stored and sorted key order and its Python text."""
     if isinstance(item, str):
-        return item
+        return frozenset((item,))
     encoded: Final = _DECODED_JSON.dump_json(item).decode()
-    return _GROUP_TEXT_OF_JSON_LITERAL.get(encoded, encoded)
+    if isinstance(item, (dict, list)):
+        decoded: Final[object] = json.loads(encoded)
+        return frozenset((encoded, json.dumps(decoded, sort_keys=True, separators=(",", ":")), str(decoded)))
+    return frozenset((_GROUP_TEXT_OF_JSON_LITERAL.get(encoded, encoded),))
 
 
 def _held_access_group_names(value: object) -> frozenset[str]:
@@ -3027,7 +3030,8 @@ def _held_access_group_names(value: object) -> frozenset[str]:
         items: Final = _OBJECT_LIST.validate_python(value)
     except ValidationError:
         return frozenset()
-    return frozenset(_held_access_group_name(item) for item in items)
+    empty: Final[frozenset[str]] = frozenset()
+    return empty.union(*(_held_access_group_texts(item) for item in items))
 
 
 def _groups_held_outside_team(model_info: object, team_id: str) -> frozenset[str]:

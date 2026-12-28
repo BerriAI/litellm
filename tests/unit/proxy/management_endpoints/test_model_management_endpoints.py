@@ -1135,6 +1135,9 @@ class TestModelManagementAuthChecks:
             ({"access_groups": [True]}, "True"),
             ({"access_groups": [False]}, "False"),
             ({"access_groups": [None]}, "None"),
+            ({"access_groups": [{"k": True}]}, '{"k":true}'),
+            ({"access_groups": [{"k": True}]}, "{'k': True}"),
+            ({"access_groups": [{"b": 1, "a": 2}]}, '{"a":2,"b":1}'),
         ],
     )
     def test_team_admin_cannot_add_a_group_a_saved_model_outside_the_team_is_in(self, holder_info: object, added: str):
