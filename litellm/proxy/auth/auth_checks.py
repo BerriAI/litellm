@@ -47,7 +47,7 @@ from litellm.constants import (
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
 from litellm.litellm_core_utils.access_windows import filter_reserved_deployments
-from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
@@ -5200,27 +5200,13 @@ def _serves_callers_without_a_team(deployment: Mapping[str, object]) -> bool:
     return team_may_use_deployment((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"), None)
 
 
-def _access_groups_of(deployment: Mapping[str, object]) -> frozenset[str]:
-    groups: Final = as_object_list((as_str_mapping(deployment.get("model_info")) or {}).get("access_groups"))
-    return frozenset(str(group) for group in groups or ())
-
-
-def _a_window_holds_back_a_teamless_deployment_in(
-    registry: RouterRegistry, model: str, granted_groups: frozenset[str]
-) -> bool:
+def _a_window_holds_back_a_teamless_deployment(registry: RouterRegistry, model: str) -> bool:
     deployments: Final = tuple(registry.deployments(model, source="all"))
     open_now: Final = filter_reserved_deployments(deployments, None, datetime.now(timezone.utc)).deployments
-    return any(
-        _serves_callers_without_a_team(deployment)
-        and deployment not in open_now
-        and not granted_groups.isdisjoint(_access_groups_of(deployment))
-        for deployment in deployments
-    )
+    return any(_serves_callers_without_a_team(deployment) and deployment not in open_now for deployment in deployments)
 
 
-def _routing_serves_teamless_caller(
-    registry: RouterRegistry, model: str, caller: UserAPIKeyAuth, granted_groups: frozenset[str]
-) -> bool:
+def _routing_serves_teamless_caller(registry: RouterRegistry, model: str, caller: UserAPIKeyAuth) -> bool:
     request: Final = MappingProxyType({"model": model, "metadata": MappingProxyType({"user_api_key_auth": caller})})
     try:
         routable: Final = registry.deployments(model, source="routable", request=request)
@@ -5228,7 +5214,7 @@ def _routing_serves_teamless_caller(
         return True
     if not routable or any(map(_serves_callers_without_a_team, routable)):
         return True
-    return _a_window_holds_back_a_teamless_deployment_in(registry, model, granted_groups)
+    return _a_window_holds_back_a_teamless_deployment(registry, model)
 
 
 def _model_access_groups(
@@ -5240,10 +5226,9 @@ def _model_access_groups(
 ) -> Mapping[str, Sequence[str]]:
     registry: Final = llm_router.registry()
     access_groups: Final = registry.access_groups(model_name=model, team_id=team_id)
-    granted_groups: Final = frozenset(m for m in models if m in access_groups)
-    if teamless_caller is None or not granted_groups:
+    if teamless_caller is None or not any(m in access_groups for m in models):
         return access_groups
-    if _routing_serves_teamless_caller(registry, model, teamless_caller, granted_groups):
+    if _routing_serves_teamless_caller(registry, model, teamless_caller):
         return access_groups
     return MappingProxyType({})
 

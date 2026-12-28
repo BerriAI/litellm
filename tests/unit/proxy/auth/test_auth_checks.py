@@ -2103,12 +2103,9 @@ async def test_a_teamless_key_is_left_to_routing_while_another_teams_window_hold
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("window_active", [True, False])
-async def test_a_teamless_keys_group_is_refused_when_only_a_windowed_global_deployment_outside_it_serves_the_name(
-    window_active: bool,
-):
+async def test_a_teamless_keys_group_is_refused_when_an_inactive_window_sits_on_a_global_deployment_outside_it():
     router: Final = _router_with_a_windowed_global_deployment(
-        global_group="other-group", window_active=window_active, with_team_deployment=True
+        global_group="other-group", window_active=False, with_team_deployment=True
     )
 
     with pytest.raises(ProxyException) as refused:
@@ -2120,6 +2117,36 @@ async def test_a_teamless_keys_group_is_refused_when_only_a_windowed_global_depl
         )
 
     assert refused.value.code == "403"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window_active", [True, False])
+async def test_a_teamless_users_group_is_left_to_routing_while_a_window_holds_back_a_global_deployment_outside_it(
+    window_active: bool,
+):
+    request: Final = Request(
+        {"type": "http", "method": "POST", "path": "/v1/chat/completions", "headers": [], "query_string": b""}
+    )
+
+    assert (
+        await common_checks(
+            request_body={"model": "reserved"},
+            team_object=None,
+            user_object=LiteLLM_UserTable(user_id="key-owner", models=["team-group"]),
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route="/v1/chat/completions",
+            llm_router=_router_with_a_windowed_global_deployment(
+                global_group="other-group", window_active=window_active, with_team_deployment=True
+            ),
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[]),
+            request=request,
+            skip_budget_checks=True,
+        )
+        is True
+    )
 
 
 # ---------------------------------------------------------------------------
