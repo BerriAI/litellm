@@ -7,7 +7,9 @@ import { Textarea } from "@/components/ui/textarea";
 import { Alert, AlertTitle } from "@/components/shared/Alert";
 import { importMCPServers } from "@/components/networking";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
+import { mcpSubmitErrorReason } from "./duplicateServerCheck";
 import { ImportResult } from "./ImportMCPServers/ImportResult";
 import { type MCPConnectorImportResponse, parseConnectorConfig } from "./ImportMCPServers/mapper";
 import { connectorImportSchema } from "./ImportMCPServers/schema";
@@ -17,6 +19,7 @@ interface ImportMCPServersProps {
   open: boolean;
   onClose: () => void;
   onImported: () => void;
+  showsRefusal?: boolean;
 }
 
 const PLACEHOLDER = `{
@@ -28,7 +31,13 @@ const PLACEHOLDER = `{
   }
 }`;
 
-const ImportMCPServers: React.FC<ImportMCPServersProps> = ({ accessToken, open, onClose, onImported }) => {
+const ImportMCPServers: React.FC<ImportMCPServersProps> = ({
+  accessToken,
+  open,
+  onClose,
+  onImported,
+  showsRefusal = false,
+}) => {
   const { t } = useTranslation();
   const { control, getValues, reset } = useZodForm(connectorImportSchema, { defaultValues: { configText: "" } });
   const { field: configText } = useController({ control, name: "configText" });
@@ -62,7 +71,8 @@ const ImportMCPServers: React.FC<ImportMCPServersProps> = ({ accessToken, open, 
       }
     } catch (error) {
       console.error("Failed to import MCP servers:", error);
-      setParseError(t("mcpServers.importMcpServers.errors.requestFailed"));
+      const refused = showsRefusal && error instanceof ApiError && error.status === 403;
+      setParseError(refused ? mcpSubmitErrorReason(error) : t("mcpServers.importMcpServers.errors.requestFailed"));
     } finally {
       setIsImporting(false);
     }

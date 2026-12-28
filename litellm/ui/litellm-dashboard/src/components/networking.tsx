@@ -445,6 +445,7 @@ export interface LiteLLMWellKnownUiConfig {
   gateway_base_url?: string | null;
   auto_redirect_to_sso: boolean;
   admin_ui_disabled: boolean;
+  agent_discovery_enabled?: boolean;
   sso_configured: boolean;
   hide_default_credentials_hint?: boolean;
   is_control_plane?: boolean;
@@ -1888,10 +1889,12 @@ export const getAllowedIPs = async (accessToken: string) => {
   }
 };
 
+type AllowedIPWriteResponse = { allowed_ips?: string[] | null };
+
 // Function to add an allowed IP
 export const addAllowedIP = async (accessToken: string, ip: string) => {
   try {
-    const data = await apiClient.post(`/add/allowed_ip`, { accessToken, body: { ip: ip } });
+    const data = await apiClient.post<AllowedIPWriteResponse>(`/add/allowed_ip`, { accessToken, body: { ip: ip } });
     return data;
   } catch (error) {
     console.error("Failed to add allowed IP:", error);
@@ -1902,7 +1905,7 @@ export const addAllowedIP = async (accessToken: string, ip: string) => {
 // Function to delete an allowed IP
 export const deleteAllowedIP = async (accessToken: string, ip: string) => {
   try {
-    const data = await apiClient.post(`/delete/allowed_ip`, { accessToken, body: { ip: ip } });
+    const data = await apiClient.post<AllowedIPWriteResponse>(`/delete/allowed_ip`, { accessToken, body: { ip: ip } });
     return data;
   } catch (error) {
     console.error("Failed to delete allowed IP:", error);
@@ -5908,32 +5911,7 @@ export const patchAgentCall = async (
     access_group_ids?: string[];
     kill_switch?: components["schemas"]["AgentKillSwitchConfig"] | null;
   },
-) => {
-  try {
-    const url = proxyBaseUrl ? `${proxyBaseUrl}/v1/agents/${agentId}` : `/v1/agents/${agentId}`;
-
-    const response = await fetch(url, {
-      method: "PATCH",
-      headers: {
-        [globalLitellmHeaderName]: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(updateData),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.text();
-      handleError(errorData);
-      throw new Error("Failed to patch agent");
-    }
-
-    const data = await response.json();
-    return data;
-  } catch (error) {
-    console.error("Failed to update guardrail:", error);
-    throw error;
-  }
-};
+) => apiClient.patch(`/v1/agents/${agentId}`, { accessToken, body: updateData });
 
 export const updateGuardrailCall = async (
   accessToken: string,

@@ -11,9 +11,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::{
-    Failed, FallbackChain, FallbackHop, Level, Lists, Target, Tried, context_window_refusal,
-    counting, ends_call, fallback_lookup, group_members, refused_by_provider,
-    retry_deployment_count,
+    Failed, FallbackChain, FallbackHop, Level, LevelFailures, Lists, Target, Tried,
+    context_window_refusal, counting, ends_call, failed_in_order_levels, fallback_lookup,
+    group_members, refused_by_provider, retry_deployment_count,
 };
 use crate::{
     Call, Router, RouterStateSnapshot,
@@ -46,10 +46,12 @@ pub struct StreamOrigin {
     provider_refused_window: bool,
     /// The targets the fallback chain tried on the way to the stream, its own included.
     attempted_targets: Vec<FallbackTarget>,
+    /// The request continues an answer the stream already sent part of.
+    resumes_output: bool,
 }
 
-/// A [`StreamOrigin`] as the Python host hands it back. It names the level without the
-/// exclusions the level carried, so a stream that host recovers starts without them.
+/// A [`StreamOrigin`] as the Python host hands it back. It carries the deployments
+/// weighted failover leaves out, and not the ones the attempt's own pick left out.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Document {
@@ -68,7 +70,9 @@ struct Document {
     routed: Option<String>,
     refused_ids: Vec<String>,
     provider_refused_window: bool,
+    failover_excluded: Vec<String>,
     attempted_targets: Vec<FallbackTarget>,
+    resumes_output: bool,
 }
 
 impl From<Document> for StreamOrigin {
@@ -79,6 +83,7 @@ impl From<Document> for StreamOrigin {
                 order: document.order,
                 params: document.params.map(Arc::new),
                 routed: document.routed,
+                failover_excluded: document.failover_excluded.into(),
                 ..Target::default()
             },
             depth: document.depth,
@@ -89,6 +94,7 @@ impl From<Document> for StreamOrigin {
             refused_ids: document.refused_ids,
             provider_refused_window: document.provider_refused_window,
             attempted_targets: document.attempted_targets,
+            resumes_output: document.resumes_output,
         }
     }
 }
@@ -127,6 +133,7 @@ struct Spent {
     failed: Failed,
     committed_budget: Option<u32>,
     provider_refused_window: bool,
+    failover_excluded: Arc<[String]>,
 }
 
 /// A take-over whose attempts served nothing. `raised` is the host's error of the attempt the
@@ -137,11 +144,22 @@ pub struct NoResponse<F> {
     pub raised: Option<Raised<F>>,
 }
 
+/// A same-group stream retry that served nothing, with the deployments the level's weighted
+/// failover leaves out, which the host hands back in the origin its fallback starts from.
+#[derive(Debug)]
+pub struct StreamRetryError<F> {
+    pub error: Box<CallError<F>>,
+    pub failover_excluded: Arc<[String]>,
+}
+
 impl StreamOrigin {
     /// The origin of the response `attempt` of `target` returned.
     pub(super) fn of(target: Target, deployment_id: Option<String>, attempt: &Attempt) -> Self {
         Self {
-            target,
+            target: Target {
+                failover_excluded: attempt.failover_excluded.clone(),
+                ..target
+            },
             depth: attempt.fallback_depth,
             level: attempt.fallback_level,
             deployment_id,
@@ -150,12 +168,22 @@ impl StreamOrigin {
             refused_ids: attempt.refused_ids.clone(),
             provider_refused_window: attempt.provider_refused_window,
             attempted_targets: attempt.attempted_targets.clone(),
+            resumes_output: false,
         }
     }
 
     /// The name the attempt served: the requested group, or the fallback target.
     pub fn group(&self) -> &str {
         &self.target.group
+    }
+
+    /// What the level has failed on so far: the deployment the stream ran on.
+    fn failures(&self) -> LevelFailures {
+        LevelFailures {
+            first: self.deployment_id.clone(),
+            ids: self.deployment_id.iter().cloned().collect(),
+            resumes_output: self.resumes_output,
+        }
     }
 
     fn at(&self) -> FallbackHop {
@@ -230,7 +258,7 @@ fn names(chain: Option<Vec<FallbackTarget>>) -> Option<Vec<String>> {
 fn content_policy_targets(lists: &Lists<'_>, lookup: &[&str]) -> Option<Option<Vec<String>>> {
     lists
         .content_policy
-        .map(|list| names(list.lookup_groups(lookup, lists.keys)))
+        .map(|list| names(list.lookup_groups(lookup, &lists.keys)))
 }
 
 /// The router's `default_fallbacks`, which Python folds into its `fallbacks` as `{"*": [...]}`: a
@@ -253,7 +281,7 @@ fn regular_targets(
     names(
         lists
             .fallbacks
-            .and_then(|list| list.lookup_groups(lookup, lists.keys)),
+            .and_then(|list| list.lookup_groups(lookup, &lists.keys)),
     )
     .or_else(|| (!defaults.is_empty()).then(|| defaults.to_vec()))
 }
@@ -321,13 +349,19 @@ impl Router {
         request: RouterRequest,
         origin: StreamOrigin,
         failure: AttemptError,
-    ) -> Result<super::RouterResponse<H::Response>, Box<CallError<H::Failure>>> {
-        self.live()?;
+    ) -> Result<super::RouterResponse<H::Response>, StreamRetryError<H::Failure>> {
+        self.live().map_err(|error| StreamRetryError {
+            error: error.into(),
+            failover_excluded: origin.target.failover_excluded.clone(),
+        })?;
         let call = Call::new(&self.core, host);
         let snapshot = self.core.snapshot.load_full();
         call.retry_in_group(&snapshot, &op, &Arc::new(request), &origin, failure)
             .await
-            .map_err(|spent| call.take_call_error(*spent.failed.error))
+            .map_err(|spent| StreamRetryError {
+                error: call.take_call_error(*spent.failed.error),
+                failover_excluded: spent.failover_excluded,
+            })
     }
 
     /// The take-over of a stream from `origin` that failed with `failure` before content
@@ -402,8 +436,9 @@ impl<H: RouterHost> Call<'_, H> {
             op,
             request,
             at: origin.at(),
-            target: origin.target,
             chain: &mut chain,
+            failures: origin.failures(),
+            target: origin.target,
         };
         self.fall_back(level, failed).await
     }
@@ -425,13 +460,14 @@ impl<H: RouterHost> Call<'_, H> {
                 || failure.is_a("ContextWindowExceededError"),
             ..FallbackChain::default()
         };
-        let level = Level {
+        let mut level = Level {
             snapshot,
             op,
             request,
             target: origin.target.clone(),
             at: origin.at(),
             chain: &mut chain,
+            failures: origin.failures(),
         };
         let target = &level.target;
         let (healthy_deployments, all) = self
@@ -512,6 +548,10 @@ impl<H: RouterHost> Call<'_, H> {
             };
             if ends_call(&failed.error) {
                 return Err(Spent {
+                    failover_excluded: failed_in_order_levels(
+                        &level,
+                        level.target.routed.as_deref(),
+                    ),
                     failed,
                     committed_budget,
                     provider_refused_window: level.chain.provider_refused_window,
@@ -532,6 +572,7 @@ impl<H: RouterHost> Call<'_, H> {
             {
                 inputs.failed_ids.push(id.clone());
             }
+            level.failures.record(&failed);
             let refused = refuses(failure);
             if refused {
                 refusal = refusal.or_else(|| context_window_refusal(&failed));
@@ -549,6 +590,7 @@ impl<H: RouterHost> Call<'_, H> {
             }
         }
         Err(Spent {
+            failover_excluded: failed_in_order_levels(&level, level.target.routed.as_deref()),
             failed: self.refused_or(level.at.level, refusal, newest),
             committed_budget,
             provider_refused_window: level.chain.provider_refused_window,
@@ -579,6 +621,7 @@ impl TakeOver<'_> {
             failed,
             committed_budget,
             provider_refused_window,
+            failover_excluded,
         } = match call
             .retry_in_group(&snapshot, &op, &request, &origin, failure)
             .await
@@ -590,7 +633,13 @@ impl TakeOver<'_> {
             &snapshot,
             &op,
             &request,
-            origin,
+            StreamOrigin {
+                target: Target {
+                    failover_excluded,
+                    ..origin.target
+                },
+                ..origin
+            },
             failed,
             provider_refused_window,
         )
@@ -760,7 +809,7 @@ fn regular_fallback_available(
     }
     if lists
         .fallbacks
-        .is_some_and(|list| list.is_client_side(lists.keys))
+        .is_some_and(|list| list.is_client_side(&lists.keys))
     {
         return true;
     }
@@ -814,7 +863,7 @@ fn context_window_takeover_available(
     let lookup = origin.lookup(snapshot, request);
     let matched = lists
         .context_window
-        .and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        .and_then(|list| list.lookup_groups(&lookup, &lists.keys));
     let chain = match matched {
         Some(chain) => chain,
         None => {
@@ -825,9 +874,9 @@ fn context_window_takeover_available(
                         .unwrap_or(snapshot.settings.max_fallbacks);
             }
             match lists.fallbacks {
-                Some(list) if list.is_client_side(lists.keys) => list.as_chain(),
+                Some(list) if list.is_client_side(&lists.keys) => list.as_chain(),
                 Some(list) => list
-                    .lookup_groups(&lookup, lists.keys)
+                    .lookup_groups(&lookup, &lists.keys)
                     .unwrap_or_else(|| default_targets(snapshot, request)),
                 None => default_targets(snapshot, request),
             }
@@ -855,7 +904,7 @@ fn context_window_fallback_available(
     let lists = Lists::of(snapshot, request);
     let lookup = origin.lookup(snapshot, request);
     lists.context_window.is_some_and(|list| {
-        origin.has_unattempted(request, names(list.lookup_groups(&lookup, lists.keys)))
+        origin.has_unattempted(request, names(list.lookup_groups(&lookup, &lists.keys)))
     })
 }
 

@@ -1635,6 +1635,72 @@ def test_bedrock_clear_thinking_keeps_enabled_for_non_adaptive_models():
     assert "output_config" not in request
 
 
+def test_bedrock_invoke_transform_forwards_client_interleaved_thinking_beta(local_beta_headers_config: None) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 400 "`max_tokens` must be greater than `thinking.budget_tokens`" to a
+    Haiku 4.5 request with a 3000 budget and max_tokens 2000, and 200 once the client's interleaved beta reached it."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 2000,
+            "stream": False,
+            "thinking": {"type": "enabled", "budget_tokens": 3000},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": "interleaved-thinking-2025-05-14"},
+    )
+
+    assert "interleaved-thinking-2025-05-14" in result["anthropic_beta"]
+
+
+CLEAR_THINKING_WITHOUT_THINKING: Final = {
+    "max_tokens": 32000,
+    "stream": False,
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+}
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5-v1:0", "us.anthropic.claude-opus-4-8"])
+def test_bedrock_invoke_adds_no_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    """The client sent no interleaved beta, so the thinking LiteLLM turns on for a clear_thinking edit must not make
+    Claude think between tool calls on Bedrock Invoke."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result["thinking"]["type"] in ("enabled", "adaptive")
+    assert "interleaved-thinking-2025-05-14" not in (result.get("anthropic_beta") or [])
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5", "anthropic.claude-opus-4-8"])
+def test_bedrock_mantle_still_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    sent_headers: Final[dict[str, str]] = {}  # mutable-ok: Mantle moves the betas into the headers it is handed
+    AmazonMantleMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
+        litellm_params=GenericLiteLLMParams(),
+        headers=sent_headers,
+    )
+
+    assert "interleaved-thinking-2025-05-14" in sent_headers["anthropic-beta"].split(",")
+
+
 def test_bedrock_invoke_transform_emits_adaptive_thinking_for_opus_4_8():
     """End-to-end: a Claude Code clear_thinking payload (no ``thinking`` field) on
     Opus 4.8 must produce a Bedrock Invoke body with adaptive thinking and an
@@ -2053,6 +2119,53 @@ def test_bedrock_invoke_drops_the_server_side_fallback_beta_under_drop_params_wh
     )
 
     assert result.get("anthropic_beta", []) == expected_betas
+
+
+THINKING_TOKEN_COUNT_BETA: Final = "thinking-token-count-2026-05-13"
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "forwarded"),
+    [
+        pytest.param(BEDROCK_HAIKU_4_5, {}, True, id="haiku_4_5"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", {}, True, id="sonnet_4_6"),
+        pytest.param("global.anthropic.claude-opus-5-6", {}, True, id="opus_5_6"),
+        pytest.param(f"invoke/{BEDROCK_HAIKU_4_5}", {}, True, id="invoke_routed_haiku_4_5"),
+        pytest.param(BEDROCK_OPUS_4_1, {}, False, id="opus_4_1"),
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-6",
+            {"model_info": {"supports_thinking_token_count": False}},
+            False,
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            BEDROCK_OPUS_4_1,
+            {"model_info": {"supports_thinking_token_count": True}},
+            True,
+            id="deployment_turns_it_on",
+        ),
+    ],
+)
+def test_bedrock_invoke_forwards_the_thinking_token_count_beta_only_where_the_model_takes_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    model: str,
+    litellm_params: Mapping[str, object],
+    forwarded: bool,
+) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 200 to thinking-token-count-2026-05-13 on every Claude 4.5 and newer
+    model and 400 invalid beta flag on Opus 4.1. The beta adds estimated_tokens to streamed thinking."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 256, "stream": True},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": THINKING_TOKEN_COUNT_BETA},
+    )
+
+    assert (THINKING_TOKEN_COUNT_BETA in result.get("anthropic_beta", [])) is forwarded
 
 
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):

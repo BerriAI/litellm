@@ -32,6 +32,7 @@ from litellm_enterprise.enterprise_callbacks.secret_detection import (
     _ENTERPRISE_SecretDetection,
     _masked_entity_count,
 )
+from litellm_enterprise.enterprise_callbacks.secrets_plugins.openai_api_key import OpenAIApiKeyDetector
 
 from litellm.caching.caching import DualCache
 from litellm.proxy._types import UserAPIKeyAuth
@@ -1921,13 +1922,14 @@ def test_scan_message_does_not_stop_openai_key_at_token_characters():
     assert guardrail.redact_text("key sk-proj-abcde12345/extra") == "key [REDACTED]/extra"
 
 
-def test_scan_message_stays_linear_on_repeated_sk_separators():
-    guardrail = _guardrail()
-    content = "-sk-" * 25_000
+def test_scan_message_stays_linear_on_repeated_sk_separators() -> None:
+    """A digit lookahead inside the pattern fails at every `sk` of a digitless run and rescans the rest of it each
+    time, which is quadratic. Without it the whole run is one match, so no position inside it is tried again."""
+    content: Final = "-sk-" * 25_000
+    (pattern,) = OpenAIApiKeyDetector().denylist
 
-    started = time.perf_counter()
-    assert guardrail.scan_message_for_secrets(content) == []
-    assert time.perf_counter() - started < 2.0
+    assert [match.span() for match in pattern.finditer(content)] == [(1, len(content))]
+    assert _guardrail().scan_message_for_secrets(content) == []
 
 
 _SCALE: Final = 4

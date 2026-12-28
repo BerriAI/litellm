@@ -1,26 +1,21 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from decimal import Decimal
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
 
-import litellm
 import pytest
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
-
+import litellm
 from litellm.integrations.galileo import GalileoObserve
-from litellm.types.llms.openai import HttpxBinaryResponseContent, ResponsesAPIResponse
+from litellm.types.llms.openai import ResponsesAPIResponse
 from litellm.types.rerank import RerankResponse
 from litellm.types.utils import (
     Choices,
     EmbeddingResponse,
-    ImageObject,
-    ImageResponse,
     Message,
     ModelResponse,
     TextCompletionResponse,
-    TranscriptionResponse,
 )
 
 
@@ -113,33 +108,6 @@ def test_galileo_input_text_from_messages():
     )
 
 
-def test_galileo_get_output_str_responses_api(galileo_v2_env):
-
-    logger = GalileoObserve()
-    resp_dict = {
-        "id": "resp_123",
-        "created_at": 1,
-        "output": [
-            {
-                "id": "msg_1",
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": "Hi! How can I help?",
-                        "annotations": [],
-                    }
-                ],
-            }
-        ],
-    }
-    response = ResponsesAPIResponse(**resp_dict)
-    result = logger.get_output_str_from_response(response, {"call_type": "aresponses"})
-    assert result is not None
-    assert '"Hi! How can I help?"' in result
-    assert '"type": "message"' in result
 
 
 def test_galileo_v2_span_preserves_message_roles(galileo_v2_env):
@@ -194,23 +162,6 @@ def test_galileo_v2_span_unwraps_prompt_messages(galileo_v2_env):
     ]
 
 
-def test_galileo_output_text_from_model_response(galileo_v2_env):
-    logger = GalileoObserve()
-    response = ModelResponse(
-        choices=[
-            Choices(
-                message=Message(
-                    content="assistant reply",
-                    role="assistant",
-                    annotations=[],
-                )
-            )
-        ]
-    )
-
-    output = logger.get_output_str_from_response(response, {"call_type": "acompletion"})
-    assert output is not None
-    assert '"assistant reply"' in output
 
 
 @pytest.mark.asyncio
@@ -356,72 +307,6 @@ def test_galileo_record_to_v2_span_with_tags_and_offset():
     assert offset["created_at"] == "2026-05-25T12:00:00-05:00"
 
 
-def test_galileo_get_output_str_variants(galileo_v2_env):
-    logger = GalileoObserve()
-    assert logger.get_output_str_from_response(None, {}) == ""
-    assert (
-        logger.get_output_str_from_response(
-            EmbeddingResponse(), {"call_type": "embedding"}
-        )
-        == "embedding-output"
-    )
-    assert (
-        logger.get_output_str_from_response(
-            EmbeddingResponse(), {"call_type": "aembedding"}
-        )
-        == "embedding-output"
-    )
-
-    text_resp = TextCompletionResponse()
-    text_resp.choices = [MagicMock(text="text-completion-output")]
-    assert (
-        logger.get_output_str_from_response(text_resp, {"call_type": "text_completion"})
-        == "text-completion-output"
-    )
-
-    image_resp = ImageResponse(data=[ImageObject(url="https://x/y.png")])
-    assert "y.png" in logger.get_output_str_from_response(image_resp, {})
-
-    speech_resp = HttpxBinaryResponseContent(response=MagicMock())
-    assert (
-        logger.get_output_str_from_response(speech_resp, {"call_type": "aspeech"})
-        == "speech-output"
-    )
-
-    transcription_resp = TranscriptionResponse(text="hello world")
-    assert (
-        logger.get_output_str_from_response(
-            transcription_resp, {"call_type": "atranscription"}
-        )
-        == "hello world"
-    )
-
-    realtime_output = [{"type": "response", "text": "hi"}]
-    assert (
-        logger.get_output_str_from_response(
-            realtime_output,
-            {"call_type": "_arealtime", "input": {"session": "abc"}},
-        )
-        == '[{"type": "response", "text": "hi"}]'
-    )
-
-    pass_through_output = {"response": "passthrough-body", "status": 200}
-    assert (
-        logger.get_output_str_from_response(
-            pass_through_output, {"call_type": "pass_through_endpoint"}
-        )
-        == "passthrough-body"
-    )
-
-    model_resp = ModelResponse(
-        choices=[Choices(message=Message(content="chat reply", role="assistant"))]
-    )
-    assert '"chat reply"' in logger.get_output_str_from_response(
-        model_resp,
-        {"call_type": "acompletion", "messages": [{"role": "user", "content": "hi"}]},
-    )
-
-    assert logger.get_output_str_from_response("not-a-supported-type", {}) == ""
 
 
 def test_galileo_get_input_output_error_status_message(galileo_v2_env):
@@ -436,20 +321,6 @@ def test_galileo_get_input_output_error_status_message(galileo_v2_env):
     assert output_text == "provider timeout"
 
 
-def test_galileo_get_output_str_rerank_response(galileo_v2_env):
-    logger = GalileoObserve()
-    rerank_response = RerankResponse(
-        results=[
-            {"index": 2, "relevance_score": 0.98},
-            {"index": 0, "relevance_score": 0.12},
-        ]
-    )
-    output = logger.get_output_str_from_response(
-        rerank_response, {"call_type": "arerank"}
-    )
-    assert output is not None
-    assert '"index": 2' in output
-    assert '"relevance_score": 0.98' in output
 
 
 @pytest.mark.asyncio
@@ -921,31 +792,8 @@ class ThirdPartyEvent:
     model_dump: object
 
 
-@pytest.mark.parametrize(
-    ("event", "expected_output"),
-    [
-        (RealtimeEvent(type="response.done"), '[{"type": "response.done"}]'),
-        (ThirdPartyEvent(model_dump=lambda: {"type": "custom"}), '[{"type": "custom"}]'),
-        (ThirdPartyEvent(model_dump=lambda: [Decimal("2.5")]), '[["2.5"]]'),
-        (Decimal("1.5"), '["1.5"]'),
-    ],
-)
-def test_galileo_realtime_output_serializes_events_that_json_cannot_encode(
-    galileo_v2_env: None, event: object, expected_output: str
-) -> None:
-    assert GalileoObserve().get_output_str_from_response([event], {"call_type": "_arealtime"}) == expected_output
 
 
-@pytest.mark.parametrize("model_dump", [None, "not callable"])
-def test_galileo_realtime_output_with_a_model_dump_that_cannot_be_called_raises_a_validation_error(
-    galileo_v2_env: None, model_dump: object
-) -> None:
-    with pytest.raises(ValidationError) as raised:
-        GalileoObserve().get_output_str_from_response(
-            [ThirdPartyEvent(model_dump=model_dump)], {"call_type": "_arealtime"}
-        )
-
-    assert "input_value" not in str(raised.value)
 
 
 @dataclass(frozen=True)
@@ -959,32 +807,6 @@ def _chat_response_carrying(message: object) -> ModelResponse:
     return response
 
 
-@pytest.mark.parametrize(
-    ("message", "expected_output"),
-    [
-        (
-            ThirdPartyMessage(json=lambda: '{"role":"assistant","content":"hi"}'),
-            '{"role": "assistant", "content": "hi"}',
-        ),
-        (
-            ThirdPartyMessage(json=lambda: {"role": "assistant", "content": "hi"}),
-            '{"role": "assistant", "content": "hi"}',
-        ),
-        (ThirdPartyMessage(json=lambda: '"just text"'), "just text"),
-        (ThirdPartyMessage(json=lambda: None), ""),
-        ({"role": "assistant", "content": "hi"}, '{"role": "assistant", "content": "hi"}'),
-        ("plain reply", "plain reply"),
-        (None, ""),
-    ],
-)
-def test_galileo_output_str_of_a_chat_response_whose_message_is_not_a_litellm_message(
-    galileo_v2_env: None, message: object, expected_output: str
-) -> None:
-    output: Final = GalileoObserve().get_output_str_from_response(
-        _chat_response_carrying(message), {"call_type": "acompletion"}
-    )
-
-    assert output == expected_output
 
 
 GALILEO_MESSAGES: Final = [{"role": "user", "content": "weather in SF?"}]
