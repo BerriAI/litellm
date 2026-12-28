@@ -30,10 +30,10 @@ LiteLLM 是一个开源、可自托管的 AI Gateway（代理服务）和 Python
 
 ```yaml
 model_list:
-  # DeepSeek (deepseek-chat / deepseek-reasoner)
-  - model_name: deepseek-chat
+  # DeepSeek (deepseek-v3.2 / deepseek-r1)
+  - model_name: deepseek-v3.2
     litellm_params:
-      model: deepseek/deepseek-chat
+      model: deepseek/deepseek-v3.2
       api_key: os.environ/DEEPSEEK_API_KEY
 
   # 通义千问 Qwen (阿里云 DashScope，北京区 / 国际区可选)
@@ -45,9 +45,9 @@ model_list:
       # 国际版请使用 https://dashscope-intl.aliyuncs.com/compatible-mode/v1
 
   # Kimi (Moonshot AI，中国区 / 国际区可选)
-  - model_name: kimi-k2.5
+  - model_name: kimi-k3
     litellm_params:
-      model: moonshot/kimi-k2.5
+      model: moonshot/kimi-k3
       api_key: os.environ/MOONSHOT_API_KEY
       api_base: https://api.moonshot.cn/v1
       # 国际版请使用 https://api.moonshot.ai/v1
@@ -100,7 +100,7 @@ client = openai.OpenAI(
 )
 
 response = client.chat.completions.create(
-    model="deepseek-chat",
+    model="deepseek-v3.2",
     messages=[{"role": "user", "content": "用一句话介绍 LiteLLM"}],
 )
 print(response.choices[0].message.content)
@@ -129,7 +129,7 @@ from litellm import completion
 
 # 只需设置对应环境变量（例如 DEEPSEEK_API_KEY 或 DASHSCOPE_API_KEY）
 response = completion(
-    model="deepseek/deepseek-chat",
+    model="deepseek/deepseek-v3.2",
     messages=[{"role": "user", "content": "你好，LiteLLM"}],
 )
 print(response.choices[0].message.content)

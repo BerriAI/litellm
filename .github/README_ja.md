@@ -39,7 +39,7 @@ model_list:
   # Anthropic Claude
   - model_name: claude-sonnet
     litellm_params:
-      model: anthropic/claude-sonnet-4-5
+      model: anthropic/claude-sonnet-4-6
       api_key: os.environ/ANTHROPIC_API_KEY
 
   # AWS Bedrock (IAM ロールまたは AWS 認証情報を利用)
@@ -56,16 +56,16 @@ model_list:
       api_key: os.environ/AZURE_API_KEY
 
   # Google Vertex AI / Gemini
-  - model_name: gemini-pro
+  - model_name: gemini-flash
     litellm_params:
-      model: vertex_ai/gemini-2.5-pro
+      model: vertex_ai/gemini-3.5-flash
       vertex_project: <YOUR_GCP_PROJECT>
       vertex_location: asia-northeast1
 
   # DeepSeek / Qwen (DashScope)
-  - model_name: deepseek-chat
+  - model_name: deepseek-v3.2
     litellm_params:
-      model: deepseek/deepseek-chat
+      model: deepseek/deepseek-v3.2
       api_key: os.environ/DEEPSEEK_API_KEY
 
   - model_name: qwen-plus
