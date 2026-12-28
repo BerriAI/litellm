@@ -669,6 +669,7 @@ from litellm.proxy.common_utils.html_forms.default_credentials_hint import shoul
 from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF100  # legacy module exports
     check_file_size_under_limit,
     decode_form_routing_fields,
+    dispatches_model_kind,
     dispatches_url_model,
     get_form_data,
     parse_json_route_body,
@@ -15407,6 +15408,7 @@ def _embedding_block_exception(block: ModifyResponseException) -> HTTPException:
     response_class=MeteorJSONResponse,
     tags=["moderations"],
 )
+@dispatches_model_kind("moderation")
 async def moderations(
     request: Request,
     fastapi_response: Response,
@@ -15773,6 +15775,7 @@ def _transcription_failure_headers(
         }
     },
 )
+@dispatches_model_kind("moderation")
 async def audio_transcriptions(
     request: Request,
     fastapi_response: Response,
