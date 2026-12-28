@@ -138,6 +138,18 @@ def _inference_capability_model(litellm_params: Mapping[str, object], counted_mo
     )
 
 
+def _is_hosted_mcp(value: object) -> bool:
+    match value:
+        case {"type": "mcp"}:
+            return True
+        case _:
+            return False
+
+
+def _sends_hosted_mcp(tools: Sequence[Mapping[str, object]] | None, chat_params: Mapping[str, JsonValue]) -> bool:
+    return any(map(_is_hosted_mcp, tools or ())) or _is_hosted_mcp(chat_params.get("tool_choice"))
+
+
 def _tool_params_inference_sends(
     tools: Sequence[Mapping[str, object]] | None,
     chat_params: Mapping[str, JsonValue],
@@ -167,14 +179,36 @@ def _tool_params_inference_sends(
     )
 
 
-async def mcp_gateway_routes(tools: Sequence[Mapping[str, object]]) -> tuple[bool, ...]:
-    explicit: Final = tuple(map(names_gateway_explicitly, tools))
-    names_a_path: Final = any(proxy_path_mcp_name(tool) is not None for tool in tools)
-    if not names_a_path or "litellm.proxy.proxy_server" not in sys.modules:
-        return explicit
+async def _served_gateway_routes(tools: Sequence[Mapping[str, object]]) -> tuple[bool, ...] | None:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return tuple(map(names_gateway_explicitly, tools))
+    from fastapi import HTTPException
+
     from litellm.responses.mcp.litellm_proxy_mcp_handler import LiteLLM_Proxy_MCP_Handler
 
-    return await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(tools)
+    try:
+        return await LiteLLM_Proxy_MCP_Handler.routes_through_gateway(tools)
+    except HTTPException as e:
+        verbose_logger.warning(
+            "Token count could not read the MCP gateway catalog, so it refuses its path tools: %s", e
+        )
+        return None
+
+
+async def mcp_gateway_routes(
+    tools: Sequence[Mapping[str, object]],
+    served_routes: Callable[
+        [Sequence[Mapping[str, object]]], Awaitable[tuple[bool, ...] | None]
+    ] = _served_gateway_routes,
+) -> tuple[bool, ...]:
+    explicit: Final = tuple(map(names_gateway_explicitly, tools))
+    path_names: Final = tuple(proxy_path_mcp_name(tool) is not None for tool in tools)
+    if not any(path_names):
+        return explicit
+    served: Final = await served_routes(tools)
+    if served is None:
+        return tuple(gateway or path for gateway, path in zip(explicit, path_names))
+    return served
 
 
 def _mcp_gateway_count_refusal(
@@ -369,8 +403,8 @@ class BedrockTokenCounter(BaseTokenCounter):
         if gateway_refusal is not None:
             return gateway_refusal.response(request_model, model_to_use, primary_tokenizer)
         sent: Final = (
-            _tool_params_inference_sends(tools, chat_params, litellm_params, counted_model)
-            if messages_format == "openai"
+            await asyncify(_tool_params_inference_sends)(tools, chat_params, litellm_params, counted_model)
+            if messages_format == "openai" and _sends_hosted_mcp(tools, chat_params)
             else _InferenceToolParams(tools=tools, chat_params=chat_params)
         )
         if isinstance(sent, ChatCountTranslationError):

@@ -19,7 +19,7 @@ from litellm._logging import LevelRoutingStreamHandler
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeConfig,
 )
-from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter
+from litellm.llms.bedrock.count_tokens.bedrock_token_counter import BedrockTokenCounter, mcp_gateway_routes
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.utils import (
     ChatCompletionMessageToolCall,
@@ -2512,3 +2512,42 @@ async def test_an_sdk_count_with_an_mcp_path_tool_never_loads_the_proxy_server(m
     assert result is not None
     assert (result.error, result.total_tokens) == (False, 583)
     assert _sent_tool_names(_counted_body(bedrock.requests[0])) == ("get_weather",)
+
+
+async def _unreadable_gateway_catalog(tools: object) -> None:
+    return None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("drop_params", (True, False), ids=("drop_params", "no_drop_params"))
+async def test_a_count_refuses_an_mcp_path_tool_with_a_400_when_the_gateway_catalog_cannot_be_read(
+    drop_params: bool,
+) -> None:
+    credentials: Final = DEPLOYMENT["litellm_params"]
+    bedrock: Final = _Bedrock(runtime=(200, {"inputTokens": 583}), mantle=(200, {"input_tokens": 583}))
+    counter: Final = BedrockTokenCounter(
+        client=AsyncHTTPHandler(transport=httpx.MockTransport(bedrock)),
+        gateway_routes=lambda tools: mcp_gateway_routes(tools, served_routes=_unreadable_gateway_catalog),
+    )
+
+    result: Final = await counter.count_tokens(
+        model_to_use="us.anthropic.claude-sonnet-4-6",
+        messages=MESSAGES,
+        contents=None,
+        deployment={
+            "litellm_params": {
+                **credentials,
+                "model": "bedrock/converse/us.anthropic.claude-sonnet-4-6",
+                "drop_params": drop_params,
+            }
+        },
+        request_model="us.anthropic.claude-sonnet-4-6",
+        tools=[{**_HOSTED_MCP_TOOL, "server_url": _SERVED_GATEWAY_PATH}, _WEATHER_TOOL],
+        messages_format="openai",
+        chat_params={"drop_params": True} if drop_params else {},
+    )
+
+    assert result is not None
+    assert (result.error, result.status_code, result.rejected_before_provider_call) == (True, 400, True)
+    assert "`deepwiki`" in (result.error_message or "")
+    assert bedrock.posted_hosts() == ()
