@@ -768,6 +768,8 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         """if (strict) /test("Update key TPM and RPM limits", /.exec(source);""",
         """function shape() {}\n/test("Update key TPM and RPM limits", /.exec(source);""",
         """/test("Update key TPM and RPM limits", /.exec(source);""",
+        """const matches = (line: string) => /test("Update key TPM and RPM limits", /.test(line);""",
+        """const matches = line => /test("Update key TPM and RPM limits", /.test(line);""",
         """const quoted = /"/; const snippet = 'test("Update key TPM and RPM limits", async () => {})';""",
     ],
     ids=[
@@ -782,6 +784,8 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         "regex-after-if-head",
         "regex-after-block",
         "regex-opening-a-statement",
+        "regex-as-an-arrow-body",
+        "regex-as-an-arrow-body-with-a-bare-parameter",
         "string-after-a-regex-holding-a-quote",
     ],
 )
@@ -825,8 +829,16 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "const share = limits.in / 2;",
         "const share = 10 / 2;",
         "const share = `${total}`.length / 2;",
+        "const share = total! / 2;",
     ],
-    ids=["after-a-call-paren", "after-an-index", "after-a-keyword-named-member", "after-a-number", "after-a-template"],
+    ids=[
+        "after-a-call-paren",
+        "after-an-index",
+        "after-a-keyword-named-member",
+        "after-a-number",
+        "after-a-template",
+        "after-a-non-null-assertion",
+    ],
 )
 def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, statement: str) -> None:
     """A `/` after a value divides. Reading it as a regex opener would blank the

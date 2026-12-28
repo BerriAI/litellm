@@ -220,6 +220,8 @@ def _spec_tokens(source: str) -> Iterator[tuple[str, str]]:
             regex_may_start = True
         elif text == ")":
             regex_may_start = heads.pop() if heads else False
+        elif text == "!" and not regex_may_start and not source.startswith("=", position):
+            pass  # TypeScript's postfix non-null assertion: `value! / 2` still divides
         else:
             regex_may_start = kind == "punct" and text != "]"
         previous = text
