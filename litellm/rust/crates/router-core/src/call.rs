@@ -380,19 +380,6 @@ fn listed_members(
     members
 }
 
-/// Another deployment of the failed one's order tier the level has not failed on yet, which a
-/// request over the failed deployment's itpm may still fit.
-fn another_in_its_order_tier(level: &Level<'_>, failed_id: Option<&str>) -> bool {
-    let members = listed_members(level.snapshot, level.request, &level.target.group);
-    let Some(failed) = failed_id.and_then(|id| members.iter().find(|d| d.id == id)) else {
-        return false;
-    };
-    let excluded = &level.target.failover_excluded;
-    members
-        .iter()
-        .any(|d| d.order() == failed.order() && d.id != failed.id && !excluded.contains(&d.id))
-}
-
 /// The deployments weighted failover leaves out. In a group with several order levels that takes
 /// in every deployment the level failed on. A group without them only leaves out the last one.
 fn failed_in_order_levels(level: &Level<'_>, routed: Option<&str>) -> Arc<[String]> {
@@ -691,9 +678,12 @@ impl<H: RouterHost> Call<'_, H> {
         // `_maybe_run_weighted_failover`: its own `run_async_fallback`, before the regular one.
         level.target.failover_excluded =
             failed_in_order_levels(&level, level.target.routed.as_deref());
-        let failover = if order_path
-            && !(over_this_deployment && another_in_its_order_tier(&level, failed_id.as_deref()))
-        {
+        let stays_in_its_order_tier = order_path
+            && over_this_deployment
+            && self
+                .another_in_its_order_tier(&level, failed_id.as_deref())
+                .await;
+        let failover = if order_path && !stays_in_its_order_tier {
             None
         } else {
             match self
@@ -778,7 +768,7 @@ impl<H: RouterHost> Call<'_, H> {
             targets
         };
         if let Some(raised) = re_picked_group
-            && (fallbacks_off || targets.is_none())
+            && (fallbacks_off || targets.is_none() || at.depth >= max_fallbacks)
         {
             self.host.observe(&RouterEvent::OrderChainFailed {
                 level: at.level,
@@ -1124,6 +1114,40 @@ impl<H: RouterHost> Call<'_, H> {
             }
             Err(last_hop_error)
         })
+    }
+
+    /// Another deployment of the failed one's order tier that is not cooling down and the level
+    /// has not failed on yet, which a request over the failed deployment's itpm may still fit.
+    async fn another_in_its_order_tier(&self, level: &Level<'_>, failed_id: Option<&str>) -> bool {
+        let group = level
+            .target
+            .routed
+            .as_deref()
+            .unwrap_or(&level.target.group);
+        let members = listed_members(level.snapshot, level.request, group);
+        let Some(failed) = failed_id.and_then(|id| members.iter().find(|d| d.id == id)) else {
+            return false;
+        };
+        let excluded = &level.target.failover_excluded;
+        let skip_batch_only = skips_batch_only(level.request, &members);
+        let peers: Vec<String> = members
+            .iter()
+            .filter(|d| d.order() == failed.order() && d.id != failed.id)
+            .filter(|d| !excluded.contains(&d.id))
+            .filter(|d| !skip_batch_only || !d.serves_only_batches())
+            .map(|d| d.id.clone())
+            .collect();
+        if peers.is_empty() {
+            return false;
+        }
+        let cooling = self
+            .health()
+            .cooling(&peers, !skip_batch_only)
+            .await
+            .unwrap_or_default();
+        peers
+            .iter()
+            .any(|id| !cooling.iter().any(|(cooled, _)| cooled == id))
     }
 
     /// `_maybe_run_weighted_failover`'s hop for a failed deployment, when it applies: the

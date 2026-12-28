@@ -2548,6 +2548,88 @@ async fn a_plain_rate_limit_on_the_first_order_tier_with_fallbacks_disabled_stay
     assert_eq!(host.selected(), ["p1"]);
 }
 
+#[rstest]
+#[case::fallbacks_disabled(RouterRequest { disable_fallbacks: true, ..request() })]
+#[case::no_fallback_allowed(RouterRequest { max_fallbacks: Some(0), ..request() })]
+#[tokio::test]
+async fn a_request_over_one_deployments_itpm_skips_a_cooling_peer_of_its_order_tier(
+    #[case] call: RouterRequest,
+) {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm()],
+    ));
+    let router = stopped_router(
+        a_tier_of_two_then_one(),
+        json!({"num_retries": 0}),
+        host.clone(),
+    );
+    host.cache.hold_cooldown("p1b", stopped_now(), 60.0);
+    let response = router.call(Op::from("acompletion"), call).await.unwrap();
+    assert_eq!(response.deployment_id, "p2");
+    assert_eq!(host.selected(), ["p1a", "p2"]);
+}
+
+#[tokio::test]
+async fn a_pre_routed_request_over_one_deployments_itpm_stays_in_its_order_tier() {
+    let mut host = ScriptedHost::failing("primary", vec![over_the_picked_deployments_itpm()]);
+    host.pre_routes = Some(("context", to_primary()));
+    let host = Arc::new(host);
+    let config: RouterConfig = serde_json::from_value(json!({
+        "model_list": [
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1a", "order": 1}, "model_info": {"id": "p1a"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p1b", "order": 1}, "model_info": {"id": "p1b"}},
+            {"model_name": "primary", "litellm_params": {"model": "openai/p2", "order": 2}, "model_info": {"id": "p2"}},
+            {"model_name": "context", "litellm_params": {"model": "anthropic/c1"}, "model_info": {"id": "c1"}},
+        ]
+    }))
+    .unwrap();
+    let router = router(config, json!({"num_retries": 0}), host.clone());
+    let response = router
+        .call(
+            Op::from("acompletion"),
+            RouterRequest {
+                model: "context".to_owned(),
+                pre_routes: true,
+                disable_fallbacks: true,
+                ..RouterRequest::default()
+            },
+        )
+        .await
+        .unwrap();
+    let selected = host.selected();
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|id| id != "p2"), "{selected:?}");
+    assert_eq!(response.deployment_id, selected[1]);
+}
+
+#[tokio::test]
+async fn a_next_order_tier_that_fails_with_no_fallback_allowed_raises_its_own_error_beside_a_fallback_list()
+ {
+    let host = Arc::new(ScriptedHost::failing(
+        "primary",
+        vec![over_the_picked_deployments_itpm(), server_error()],
+    ));
+    let router = router(
+        tiers(true),
+        json!({"num_retries": 0, "max_fallbacks": 0, "fallbacks": [{"primary": ["backup"]}]}),
+        host.clone(),
+    );
+    let refused = router.call(Op::from("acompletion"), request()).await;
+    assert!(
+        matches!(&refused, Err(Error::Attempt { failure, .. }) if failure.status == Some(500)),
+        "{refused:?}"
+    );
+    assert_eq!(host.selected(), ["p1", "p2"]);
+    assert!(host.events.lock().iter().any(|event| matches!(
+        event,
+        RouterEvent::OrderChainFailed {
+            level: 0,
+            last_hop: true
+        }
+    )));
+}
+
 #[tokio::test]
 async fn re_picking_a_group_too_small_for_a_request_counts_only_the_fallback_after_it() {
     let host = Arc::new(ScriptedHost::failing(
