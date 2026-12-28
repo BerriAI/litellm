@@ -472,5 +472,14 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "popnow": {
+    "base_url": "https://api.popnow.ai/v1",
+    "api_key_env": "POPNOW_API_KEY",
+    "api_base_env": "POPNOW_API_BASE",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses"
+    ]
   }
 }
