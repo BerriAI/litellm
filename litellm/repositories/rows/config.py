@@ -184,7 +184,7 @@ class ConfigRowsRepository:
         return rust_database.raw_rows(stored)
 
     async def delete_stale_params(self, prefix: str, before: datetime) -> int:
-        return await self._repository.delete_stale_params(prefix, rust_database.utc(before))
+        return await self._repository.delete_stale_params(prefix, rust_database.utc_instant(before))
 
     async def initialize_revision(self, param_name: str, value: str, revision: int) -> int:
         return await self._repository.initialize_revision(param_name, value, revision)

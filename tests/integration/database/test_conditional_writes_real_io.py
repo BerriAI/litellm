@@ -799,6 +799,41 @@ async def test_a_batch_without_the_processed_column_uses_the_original_timestamp_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("literal", "neighbor"), [("_", "X"), ("%", "other"), ("\\", "")])
+async def test_expiring_a_receipt_keeps_other_config_names_and_newer_rows(
+    writer: str, literal: str, neighbor: str
+) -> None:
+    from litellm.repositories.config_repository import ConfigRepository
+
+    group: Final = uuid.uuid4().hex
+    prefix: Final = f"{group}{literal}email:"
+    unrelated: Final = f"{group}{neighbor}email:other"
+    stamp: Final = datetime(2025, 2, 3, 4, 5, 6, 120000)
+    write_rows(
+        'INSERT INTO "LiteLLM_Config" (param_name, last_run_at) VALUES (%s,%s),(%s,%s),(%s,%s),(%s,NULL)',
+        (
+            prefix + "old",
+            stamp.isoformat(),
+            prefix + "recent",
+            (stamp + timedelta(milliseconds=1)).isoformat(),
+            unrelated,
+            stamp.isoformat(),
+            prefix + "undated",
+        ),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        repo: Final = ConfigRepository(client, use_writer=True)
+        assert await repo.delete_params_older_than(prefix, stamp) == 0
+        assert await repo.delete_params_older_than(prefix, stamp + timedelta(microseconds=1)) == 1
+        assert await repo.delete_params_older_than(prefix, stamp + timedelta(milliseconds=1)) == 0
+    remaining: Final = read_rows(
+        'SELECT param_name FROM "LiteLLM_Config" WHERE starts_with(param_name, %s)', (group,), database_url=writer
+    )
+    assert {row["param_name"] for row in remaining} == {unrelated, prefix + "recent", prefix + "undated"}
+
+
+@pytest.mark.asyncio
 async def test_only_one_alert_claim_advances_a_revision_and_concurrent_edits_keep_both_changes(writer: str) -> None:
     from litellm.repositories.config_repository import ConfigRepository
 
