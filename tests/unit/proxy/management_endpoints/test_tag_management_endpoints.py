@@ -2060,6 +2060,44 @@ def test_tag_info_and_tag_list_return_the_stored_model_info_decoded(
     assert [tag["model_info"] for tag in list_response.json()] == [returned_model_info]
 
 
+class _OnlyExistingTagTable:
+    async def find_unique(self, where: Mapping[str, str]) -> SimpleNamespace | None:
+        return SimpleNamespace(tag_name="existing-tag") if where["tag_name"] == "existing-tag" else None
+
+    async def find_many(self, **_: object) -> list[SimpleNamespace]:
+        return []
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "status_code", "detail"),
+    [
+        ("/tag/info", {"names": ["missing-tag"]}, 404, "Tags not found: ['missing-tag']"),
+        ("/tag/update", {"name": "missing-tag", "max_budget": 5}, 404, "Tag missing-tag not found"),
+        ("/tag/delete", {"name": "missing-tag"}, 404, "Tag missing-tag not found"),
+        ("/tag/new", {"name": "existing-tag"}, 400, "Tag existing-tag already exists"),
+    ],
+)
+def test_tag_endpoints_answer_a_missing_or_duplicate_tag_with_its_own_status_not_500(
+    monkeypatch: pytest.MonkeyPatch, path: str, body: Mapping[str, object], status_code: int, detail: str
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
+
+    monkeypatch.setattr(
+        proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_tagtable=_OnlyExistingTagTable()))
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", object())
+    app.dependency_overrides[user_api_key_auth] = lambda: UserAPIKeyAuth(
+        user_id="test-user-123", user_role=LitellmUserRoles.PROXY_ADMIN
+    )
+    try:
+        response: Final = client.post(path, json=body)
+    finally:
+        app.dependency_overrides.clear()
+
+    assert (response.status_code, response.json()) == (status_code, {"detail": detail}), response.text
+
+
 @pytest.mark.asyncio
 async def test_impersonated_internal_user_tag_activity_filter_excludes_actor_key() -> None:
     from litellm.proxy.management_endpoints.tag_management_endpoints import get_tag_daily_activity_api_key_filter

@@ -84,7 +84,11 @@ def _models_in(ctx: "RoutingContext", group_name: str) -> tuple[Baseline, ...]:
     """
     from litellm.cost.shared.model_resolution import base_model_for_pricing
 
-    deployments: Final = ctx.registry().deployments(group_name, source="named")
+    registry: Final = ctx.registry()
+    alias_target: Final = registry.resolve(group_name, kind="alias")
+    deployments: Final = registry.deployments(group_name, source="named") or (
+        registry.deployments(alias_target, source="named") if alias_target else []
+    )
     if not deployments:
         return (Baseline(qualified),) if (qualified := canonical_model(group_name)) else ()
 

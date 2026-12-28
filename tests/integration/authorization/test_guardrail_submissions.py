@@ -9,7 +9,7 @@ from typing import Final
 import httpx
 import pytest
 from integration._support.actors import GatewayClient, owned_settings_client
-from integration._support.client import Gateway, object_value
+from integration._support.client import Gateway, eventually, object_value
 from integration._support.database import read_rows
 from integration._support.wire import Reply, Request, wire_server
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
@@ -136,9 +136,10 @@ def _assert_submission_actions_are_forbidden(responses: tuple[httpx.Response, ..
         response.text for response in responses
     )
     expected_error: Final = {"detail": "Admin access required"}
-    assert tuple(
-        _SubmissionForbiddenResponse.model_validate_json(response.content).model_dump() for response in responses
-    ) == (expected_error,) * 4, tuple(response.text for response in responses)
+    assert (
+        tuple(_SubmissionForbiddenResponse.model_validate_json(response.content).model_dump() for response in responses)
+        == (expected_error,) * 4
+    ), tuple(response.text for response in responses)
 
 
 def _mask_user_id(user_id: str) -> str:
@@ -530,3 +531,190 @@ def test_team_guardrail_submissions_require_admin_approval(
             key_alias=member_key_alias,
         )
         _assert_guardrail_request(guardrail_requests[1], _APPLY_TEXT, None, gateway.key)
+
+
+class _SubmittedParams(BaseModel):
+    headers: dict[str, str]
+
+
+class _Submission(BaseModel):
+    litellm_params: _SubmittedParams
+
+
+def _header_secret() -> str:
+    return "-".join(("integration", "guardrail", "header", uuid.uuid4().hex))
+
+
+def _masked(secret: str) -> str:
+    return f"{secret[:2]}{'*' * 4}{secret[-2:]}"
+
+
+def test_guardrail_reads_mask_credentials_in_headers_and_header_edits_keep_the_stored_values(
+    gateway: Gateway,
+) -> None:
+    authorization: Final = f"Bearer {_header_secret()}"
+    x_api_key: Final = _header_secret()
+    trace: Final = f"trace-{uuid.uuid4().hex}"
+    added: Final = f"added-{uuid.uuid4().hex}"
+    with (
+        wire_server(lambda _request: Reply(body=json.dumps(_PROVIDER_RESPONSE).encode())) as provider,
+        wire_server(lambda _request: Reply(body=b'{"action":"NONE"}')) as guardrail,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=f"{provider.url}/v1", api_key="synthetic-provider-key")
+        team_id: Final = scenario.team(models=[model])
+        member_key: Final = scenario.key(user_id=scenario.member(team_id), team_id=team_id, models=[model])
+        outsider_team_id: Final = scenario.team(models=[model])
+        outsider_key: Final = scenario.key(
+            user_id=scenario.member(outsider_team_id), team_id=outsider_team_id, models=[model]
+        )
+        params: Final[dict[str, JsonValue]] = {
+            "guardrail": "generic_guardrail_api",
+            "mode": "pre_call",
+            "default_on": False,
+            "api_base": f"{guardrail.url}/beta/litellm_basic_guardrail_api",
+            "headers": {"Authorization": authorization, "X-API-Key": x_api_key, "X-Trace": trace},
+        }
+        team_name: Final = f"header-mask-team-{uuid.uuid4().hex}"
+        registered: Final = gateway.request(
+            "POST", "/guardrails/register", {"guardrail_name": team_name, "litellm_params": params}, key=member_key
+        )
+        assert registered.status_code == 200, registered.text
+        team_guardrail_id: Final = _RegisterResponse.model_validate_json(registered.content).guardrail_id
+        scenario.cleanups.callback(_delete_guardrail, gateway, team_guardrail_id)
+        created: Final = gateway.post(
+            "/guardrails",
+            {"guardrail": {"guardrail_name": f"header-mask-platform-{uuid.uuid4().hex}", "litellm_params": params}},
+        )
+        platform_guardrail_id: Final = str(created["guardrail_id"])
+        scenario.cleanups.callback(_delete_guardrail, gateway, platform_guardrail_id)
+
+        reads: Final = (
+            gateway.request("GET", "/guardrails/submissions", key=member_key),
+            gateway.request("GET", f"/guardrails/submissions/{team_guardrail_id}", key=member_key),
+            gateway.request("GET", "/v2/guardrails/list", key=outsider_key),
+            gateway.request("GET", f"/guardrails/{platform_guardrail_id}/info"),
+            gateway.request("GET", f"/guardrails/{platform_guardrail_id}"),
+        )
+        assert tuple(response.status_code for response in reads) == (200,) * 5, tuple(r.text for r in reads)
+        assert all(trace in response.text for response in reads), tuple(r.text for r in reads)
+        leaked: Final = tuple(
+            str(response.request.url)
+            for response in reads
+            if authorization in response.text or x_api_key in response.text
+        )
+        assert leaked == (), leaked
+        read_back: Final = _Submission.model_validate_json(reads[1].content).litellm_params.headers
+        assert read_back == {"Authorization": _masked(authorization), "X-API-Key": _masked(x_api_key), "X-Trace": trace}
+
+        approved: Final = gateway.request("POST", f"/guardrails/submissions/{team_guardrail_id}/approve")
+        assert approved.status_code == 200, approved.text
+        edited: Final = gateway.request(
+            "PATCH",
+            f"/guardrails/{team_guardrail_id}",
+            {"litellm_params": {"headers": {**read_back, "X-Added": added}}},
+        )
+        assert edited.status_code == 200, edited.text
+
+        def edited_guardrail_calls() -> tuple[Request, ...]:
+            _chat(gateway, model, member_key, _PROMPT_APPROVED, team_name)
+            return tuple(request for request in guardrail.drain() if "x-added" in request.headers)
+
+        delivered: Final = eventually(edited_guardrail_calls, lambda calls: len(calls) > 0, seconds=90)[0]
+        assert {name: delivered.headers.get(name) for name in ("authorization", "x-api-key", "x-trace", "x-added")} == {
+            "authorization": authorization,
+            "x-api-key": x_api_key,
+            "x-trace": trace,
+            "x-added": added,
+        }
+
+
+class _ReadBackParams(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    api_key: str
+    headers: dict[str, str]
+    additional_provider_specific_params: dict[str, str]
+
+
+class _GuardrailReadBack(BaseModel):
+    guardrail_name: str
+    litellm_params: _ReadBackParams
+
+
+def test_guardrail_put_of_a_stale_masked_read_back_keeps_the_rotated_token_and_the_stored_secrets(
+    gateway: Gateway,
+) -> None:
+    api_key: Final = _header_secret()
+    original_authorization: Final = f"Bearer {_header_secret()}"
+    rotated_authorization: Final = f"Bearer {_header_secret()}"
+    vendor_secret: Final = _header_secret()
+    added: Final = f"added-{uuid.uuid4().hex}"
+    with (
+        wire_server(lambda _request: Reply(body=json.dumps(_PROVIDER_RESPONSE).encode())) as provider,
+        wire_server(lambda _request: Reply(body=b'{"action":"NONE"}')) as guardrail,
+        gateway.scenario() as scenario,
+    ):
+        model: Final = scenario.model(api_base=f"{provider.url}/v1", api_key="synthetic-provider-key")
+        team_id: Final = scenario.team(models=[model])
+        key: Final = scenario.key(user_id=scenario.member(team_id), team_id=team_id, models=[model])
+        name: Final = f"stale-put-{uuid.uuid4().hex}"
+        created: Final = gateway.post(
+            "/guardrails",
+            {
+                "guardrail": {
+                    "guardrail_name": name,
+                    "litellm_params": {
+                        "guardrail": "generic_guardrail_api",
+                        "mode": "pre_call",
+                        "default_on": False,
+                        "api_base": f"{guardrail.url}/beta/litellm_basic_guardrail_api",
+                        "api_key": api_key,
+                        "headers": {"Authorization": original_authorization, "X-Trace": "original"},
+                        "additional_provider_specific_params": {"vendor_secret": vendor_secret},
+                    },
+                }
+            },
+        )
+        guardrail_id: Final = str(created["guardrail_id"])
+        scenario.cleanups.callback(_delete_guardrail, gateway, guardrail_id)
+
+        read: Final = gateway.request("GET", f"/guardrails/{guardrail_id}/info")
+        assert read.status_code == 200, read.text
+        stale: Final = _GuardrailReadBack.model_validate_json(read.content).litellm_params
+        rotated: Final = gateway.request(
+            "PATCH",
+            f"/guardrails/{guardrail_id}",
+            {"litellm_params": {"headers": {"Authorization": rotated_authorization, "X-Trace": "rotated"}}},
+        )
+        assert rotated.status_code == 200, rotated.text
+        saved: Final = gateway.request(
+            "PUT",
+            f"/guardrails/{guardrail_id}",
+            {
+                "guardrail": {
+                    "guardrail_name": name,
+                    "litellm_params": {
+                        **_JSON_OBJECT.validate_python(stale.model_dump(mode="json", exclude_none=True)),
+                        "headers": {**stale.headers, "X-Added": added},
+                    },
+                }
+            },
+        )
+        assert saved.status_code == 200, saved.text
+
+        def edited_guardrail_calls() -> tuple[Request, ...]:
+            _chat(gateway, model, key, _PROMPT_APPROVED, name)
+            return tuple(request for request in guardrail.drain() if "x-added" in request.headers)
+
+        delivered: Final = eventually(edited_guardrail_calls, lambda calls: len(calls) > 0, seconds=90)[0]
+        assert {
+            header: delivered.headers.get(header) for header in ("authorization", "x-api-key", "x-trace", "x-added")
+        } == {
+            "authorization": rotated_authorization,
+            "x-api-key": api_key,
+            "x-trace": "original",
+            "x-added": added,
+        }
+        payload: Final = _JSON_OBJECT.validate_json(delivered.body)
+        assert payload["additional_provider_specific_params"] == {"vendor_secret": vendor_secret}, payload

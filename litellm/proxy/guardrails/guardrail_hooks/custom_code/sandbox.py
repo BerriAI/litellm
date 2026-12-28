@@ -143,8 +143,8 @@ def build_sandbox_globals() -> dict[str, object]:
     }
 
 
-def compile_sandboxed(source: str, filename: str = "<guardrail>") -> CodeType:
-    """Compile guardrail source with RestrictedPython's AST transformer.
+def compile_sandboxed(source: str | ast.Module, filename: str = "<guardrail>") -> CodeType:
+    """Compile guardrail source or a pre-parsed AST module with RestrictedPython's AST transformer.
 
     Raises ``SyntaxError`` on either a Python syntax error or a restricted
     construct (import, exec, dunder name, etc.).

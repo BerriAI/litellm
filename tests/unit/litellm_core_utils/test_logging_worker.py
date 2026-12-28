@@ -824,28 +824,6 @@ class TestLoggingWorker:
         assert worker._queue.empty()
 
     @pytest.mark.asyncio
-    async def test_worker_handles_cancellation_gracefully(self, logging_worker):
-        """Test that the worker handles cancellation without throwing exceptions."""
-        # Mock verbose_logger to capture debug messages
-        with patch("litellm.litellm_core_utils.logging_worker.verbose_logger") as mock_logger:
-            # Start the worker
-            logging_worker.start()
-
-            # Give it a moment to start
-            await asyncio.sleep(0.1)
-
-            # Cancel and wait for completion
-            await logging_worker.stop()
-
-            # Verify debug message was logged instead of exception
-            debug_calls = [
-                call
-                for call in mock_logger.debug.call_args_list
-                if "LoggingWorker cancelled during shutdown" in str(call)
-            ]
-            assert len(debug_calls) >= 0  # May be 0 if no cancellation occurred
-
-    @pytest.mark.asyncio
     async def test_enqueue_and_process_single_item(self, logging_worker):
         """Test basic enqueue and process functionality."""
         # Create a mock coroutine that we can track

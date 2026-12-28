@@ -133,6 +133,17 @@ class AutoRouterBenchmarkTotals(LiteLLMBaseModel):
         description="Classifier cost included in the compared actual spend; "
         "null when classification costs for those requests are unavailable",
     )
+    compared_routers_turns: int = Field(
+        description="Every request on the complexity and Switchyard routers that recorded savings, including the "
+        "Switchyard requests with no savings estimate"
+    )
+    compared_routers_spend: float = Field(
+        description="Actual spend, including classifier cost, for compared_routers_turns"
+    )
+    compared_routers_classifier_cost: float | None = Field(
+        description="Classifier cost included in compared_routers_spend; "
+        "null when any of those requests predate subtotal recording"
+    )
     saved_spend: float | None = Field(
         description="Recorded savings on the selected UTC days; null when traffic has no recorded savings estimates. "
         "On totals this is the same daily figure the Overall savings view reports"
