@@ -209,3 +209,26 @@ def test_router_keeps_plugin_deployment_that_serves_decisions(monkeypatch: pytes
         cannot_serve_route({"litellm_params": {"model": f"{provider}/decider-1"}}, "group", "adecisions")
         for provider in ("deciderplugin", "chatplugin")
     ] == [False, True]
+
+
+def test_plugin_decisions_config_gets_the_model_without_its_provider_prefix(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.decisions.call import validate_router_connection
+    from litellm.llms.base_llm.decisions.transformation import BaseDecisionsConfig
+
+    class Config(BaseDecisionsConfig):
+        def validate_client_connection(self, api_base: str | None, api_key: str | None) -> None:
+            raise ValueError("deciderplugin refuses a custom api_base")
+
+    class Decider(litellm.CustomLLM):
+        def decisions_config(self, model: str) -> BaseDecisionsConfig | None:
+            return Config() if model == "decider-1" else None
+
+    monkeypatch.setattr(
+        litellm, "custom_provider_map", [{"provider": "deciderplugin", "custom_handler": Decider(), "is_plugin": True}]
+    )
+    monkeypatch.setattr(litellm, "_custom_providers", ["deciderplugin"])
+
+    with pytest.raises(litellm.BadRequestError, match="deciderplugin refuses a custom api_base"):
+        validate_router_connection(
+            "deciderplugin/decider-1", "deciderplugin", {"api_base": "https://decider.example/v1"}
+        )
