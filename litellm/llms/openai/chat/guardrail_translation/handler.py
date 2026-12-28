@@ -46,12 +46,10 @@ from litellm.llms.base_llm.guardrail_translation.base_translation import (
     StreamTransformSink,
 )
 from litellm.llms.base_llm.guardrail_translation.replayed_reasoning import (
-    CooldownLookup,
     DeploymentLookup,
     FallbackSettings,
     ProbedReasoning,
     ReasoningLookups,
-    proxy_cooldowns,
     proxy_deployments,
     proxy_router_settings,
     record_unscanned_chat_reasoning,
@@ -136,10 +134,9 @@ class OpenAIChatCompletionsHandler(BaseTranslation):
         self,
         deployment_lookup: Callable[[], DeploymentLookup | None] = proxy_deployments,
         router_settings: Callable[[], FallbackSettings | None] = proxy_router_settings,
-        router_cooldowns: Callable[[], CooldownLookup | None] = proxy_cooldowns,
     ) -> None:
         super().__init__()
-        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings, router_cooldowns)
+        self._reasoning_lookups: Final = ReasoningLookups(deployment_lookup, router_settings)
 
     def get_structured_messages(
         self, data: Mapping[str, object], *, keep_tool_errors: bool = False

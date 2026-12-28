@@ -119,25 +119,10 @@ def proxy_router_settings() -> FallbackSettings | None:
     return llm_router.settings() if llm_router is not None else None
 
 
-class CooldownLookup(Protocol):
-    def get_active_cooldowns(
-        self, model_ids: Sequence[str], parent_otel_span: None
-    ) -> Sequence[tuple[str, object]]: ...
-
-
-def proxy_cooldowns() -> CooldownLookup | None:
-    if "litellm.proxy.proxy_server" not in sys.modules:
-        return None
-    from litellm.proxy.proxy_server import llm_router
-
-    return llm_router.health().cooldowns if llm_router is not None else None
-
-
 @dataclass(frozen=True, slots=True)
 class ReasoningLookups:
     deployments: Callable[[], DeploymentLookup | None] = proxy_deployments
     settings: Callable[[], FallbackSettings | None] = proxy_router_settings
-    cooldowns: Callable[[], CooldownLookup | None] = proxy_cooldowns
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,6 +153,7 @@ class _Target:
     primary: bool = True
     resolved: bool = True
     fallback_hop: bool = False
+    requested: bool = True
 
     @property
     def probe_key(self) -> str:
@@ -309,18 +295,24 @@ def _provider_and_model(litellm_params: Mapping[str, object], model: str) -> tup
     )
 
 
-def _unresolved(model: str, model_info: Mapping[str, object], primary: bool) -> _Target:
-    return _Target(model, "", None, None, _NO_FIELDS, model_info, primary=primary, resolved=False)
+def _unresolved(model: str, model_info: Mapping[str, object], primary: bool, requested: bool) -> _Target:
+    return _Target(model, "", None, None, _NO_FIELDS, model_info, primary=primary, resolved=False, requested=requested)
 
 
 def _target(
-    litellm_params: Mapping[str, object], model_info: Mapping[str, object], primary: bool, fallback_hop: bool = False
+    litellm_params: Mapping[str, object],
+    model_info: Mapping[str, object],
+    primary: bool,
+    fallback_hop: bool = False,
+    *,
+    requested: bool | None = None,
 ) -> _Target:
+    in_requested_group: Final = primary if requested is None else requested
     model: Final = _optional_str(litellm_params.get("model")) or ""
     api_base: Final = _optional_str(litellm_params.get("api_base"))
     resolved: Final = _provider_and_model(litellm_params, model)
     if resolved is None:
-        return _unresolved(model, model_info, primary)
+        return _unresolved(model, model_info, primary, in_requested_group)
     provider, target_model = resolved
     base_model: Final = _optional_str(litellm_params.get("base_model")) or _optional_str(model_info.get("base_model"))
     return _Target(
@@ -339,27 +331,13 @@ def _target(
         model_info=model_info,
         primary=primary,
         fallback_hop=fallback_hop,
+        requested=in_requested_group,
     )
 
 
-def _deployment_id(deployment: Mapping[str, object]) -> str | None:
-    return _optional_str((as_str_mapping(deployment.get("model_info")) or _NO_FIELDS).get("id"))
-
-
-def _serving_order(deployments: Sequence[Mapping[str, object]], cooldowns: CooldownLookup | None) -> int | None:
-    ordered: Final = tuple(
-        (deployment, order) for deployment in deployments if (order := get_deployment_order(deployment)) is not None
-    )
-    if not ordered:
-        return None
-    ids: Final = tuple(deployment_id for deployment, _ in ordered if (deployment_id := _deployment_id(deployment)))
-    cooling: Final = (
-        frozenset(model_id for model_id, _ in cooldowns.get_active_cooldowns(ids, None))
-        if cooldowns is not None and ids
-        else frozenset[str]()
-    )
-    healthy: Final = tuple(order for deployment, order in ordered if _deployment_id(deployment) not in cooling)
-    return min(healthy or tuple(order for _, order in ordered))
+def _serving_order(deployments: Sequence[Mapping[str, object]]) -> int | None:
+    orders: Final = tuple(order for order in map(get_deployment_order, deployments) if order is not None)
+    return min(orders) if orders else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -380,19 +358,22 @@ def _group_targets(
         yield _target({**(routing if requested else {}), "model": group}, _NO_FIELDS, requested, not requested)
         return
     for deployment in deployments:
-        yield _deployment_target(deployment, serves_first=requested and _in_order(deployment, serving_order))
+        yield _deployment_target(
+            deployment, serves_first=requested and _in_order(deployment, serving_order), requested=requested
+        )
 
 
 def _in_order(deployment: Mapping[str, object], serving_order: int | None) -> bool:
     return serving_order is None or get_deployment_order(deployment) == serving_order
 
 
-def _deployment_target(deployment: Mapping[str, object], *, serves_first: bool) -> _Target:
+def _deployment_target(deployment: Mapping[str, object], *, serves_first: bool, requested: bool) -> _Target:
     return _target(
         as_str_mapping(deployment.get("litellm_params")) or _NO_FIELDS,
         as_str_mapping(deployment.get("model_info")) or _NO_FIELDS,
         serves_first,
         fallback_hop=not serves_first,
+        requested=requested,
     )
 
 
@@ -404,7 +385,7 @@ def _request_targets(request: Mapping[str, object], lookups: ReasoningLookups) -
         {group: registry.deployments(group, team_id=team_id) if registry else None for group in groups}
     )
     requested: Final = deployments.get(_optional_str(request.get("model")) or "")
-    serving_order: Final = _serving_order(requested, lookups.cooldowns()) if requested else None
+    serving_order: Final = _serving_order(requested) if requested else None
     return _RequestTargets(
         tuple(
             chain.from_iterable(_group_targets(group, request, deployments[group], serving_order) for group in groups)
@@ -744,7 +725,7 @@ async def _sent_texts(
         return ProbedReasoning()
     request_targets: Final = _request_targets(request, lookups)
     targets: Final = request_targets.targets
-    primary_verifies: Final = any(target.verifies_signatures for target in targets if target.primary)
+    primary_verifies: Final = any(target.verifies_signatures for target in targets if target.requested)
     skipped_as_signed: Final = tuple(item for item in texts if item.signed) if primary_verifies else ()
     probed: Final = tuple(
         (target, scannable)

@@ -2,13 +2,15 @@ import asyncio
 import hashlib
 import json
 import logging
+import threading
 from copy import deepcopy
 from itertools import chain
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final, Literal
 
 import httpx
 import pytest
+from fakeredis import TcpFakeServer
 
 import litellm
 from litellm.exceptions import GuardrailRaisedException
@@ -148,7 +150,6 @@ def _chat_handler(router: litellm.Router) -> OpenAIChatCompletionsHandler:
     return OpenAIChatCompletionsHandler(
         deployment_lookup=router.registry,
         router_settings=router.settings,
-        router_cooldowns=lambda: router.health().cooldowns,
     )
 
 
@@ -156,7 +157,6 @@ def _messages_handler(router: litellm.Router) -> AnthropicMessagesHandler:
     return AnthropicMessagesHandler(
         deployment_lookup=router.registry,
         router_settings=router.settings,
-        router_cooldowns=lambda: router.health().cooldowns,
     )
 
 
@@ -164,7 +164,6 @@ def _responses_handler(router: litellm.Router) -> OpenAIResponsesHandler:
     return OpenAIResponsesHandler(
         deployment_lookup=router.registry,
         router_settings=router.settings,
-        router_cooldowns=lambda: router.health().cooldowns,
     )
 
 
@@ -1755,7 +1754,7 @@ async def _routed_chat(router: litellm.Router, group: str, capture: AttemptCaptu
 
 
 @pytest.mark.asyncio
-async def test_claudes_thinking_is_scanned_up_front_once_a_later_order_kimi_serves_first_while_claude_cools_down(
+async def test_a_request_sent_straight_to_kimi_while_claude_cools_down_carries_no_skipped_reasoning(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     router: Final = _same_group_router()
@@ -1763,10 +1762,10 @@ async def test_claudes_thinking_is_scanned_up_front_once_a_later_order_kimi_serv
     monkeypatch.setattr(litellm, "callbacks", [capture])
 
     await _routed_chat(router, "claude-then-kimi", capture)
-    assert CANARY not in capture.requests[KIMI_MODEL]
+    await _routed_chat(router, "claude-then-kimi", capture)
 
-    with pytest.raises(GuardrailRaisedException):
-        await _routed_chat(router, "claude-then-kimi", capture)
+    assert list(capture.requests) == [KIMI_MODEL]
+    assert CANARY not in capture.requests[KIMI_MODEL]
 
 
 @pytest.mark.asyncio
@@ -2385,4 +2384,121 @@ async def test_a_healthy_first_order_claude_is_not_blocked_by_reasoning_only_its
     response: Final = await router.acompletion(**data)
 
     assert response.choices[0].message.content == "ok"
+    assert list(capture.requests) == [CLAUDE_MODEL]
+
+
+@pytest.fixture
+def shared_cooldown_port() -> Iterator[int]:
+    server: Final = TcpFakeServer(("127.0.0.1", 0), server_type="redis")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        yield server.server_address[1]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+REVOKED_KIMI: Final = {**DEPLOYMENTS["kimi-anthropic"], "mock_response": Exception("revoked")}
+ANSWERING_KIMI: Final = {**DEPLOYMENTS["kimi-anthropic"], "mock_response": "ok"}
+ANSWERING_CLAUDE: Final = {"model": CLAUDE_MODEL, "mock_response": "ok"}
+
+
+def _two_instances(
+    port: int, first_order: dict[str, object], second_order: dict[str, object], monkeypatch: pytest.MonkeyPatch
+) -> tuple[litellm.Router, litellm.Router]:
+    from litellm.proxy import proxy_server
+
+    model_list: Final = [
+        {"model_name": "split", "litellm_params": {**first_order, "order": 1}},
+        {"model_name": "split", "litellm_params": {**second_order, "order": 2}},
+    ]
+    this_instance: Final = litellm.Router(
+        model_list=deepcopy(model_list),
+        redis_host="127.0.0.1",
+        redis_port=port,
+        cooldown_time=60,
+        allowed_fails=0,
+        num_retries=0,
+    )
+    other_instance: Final = litellm.Router(
+        model_list=deepcopy(model_list),
+        redis_host="127.0.0.1",
+        redis_port=port,
+        cooldown_time=60,
+        allowed_fails=0,
+        num_retries=0,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", this_instance)
+    return this_instance, other_instance
+
+
+def _cool_down_on_the_other_instance(other_instance: litellm.Router, model: str) -> None:
+    deployment: Final = next(
+        deployment
+        for deployment in other_instance.registry().deployments("split", team_id=None) or ()
+        if deployment["litellm_params"]["model"] == model
+    )
+    other_instance.health().cooldowns.add_deployment_to_cooldown(
+        deployment["model_info"]["id"], Exception("revoked"), 401, 60
+    )
+
+
+CLAUDE_SIGNED_TURN: Final = _turn(
+    thinking_blocks=[{"type": "thinking", "thinking": f"Plan {CANARY}", "signature": SIGNATURE}]
+)
+
+
+@pytest.mark.asyncio
+async def test_claude_at_order_2_serves_its_own_signed_thinking_while_an_order_1_kimi_cools_down_elsewhere(
+    shared_cooldown_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    this_instance, other_instance = _two_instances(shared_cooldown_port, REVOKED_KIMI, ANSWERING_CLAUDE, monkeypatch)
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    await _chat_handler(this_instance).process_input_messages(
+        data=_chat_request("split", _turn(reasoning_content="Earlier plan.")),
+        guardrail_to_apply=CanaryBlockingGuardrail(),
+    )
+    _cool_down_on_the_other_instance(other_instance, KIMI_MODEL)
+    data: Final = _chat_request("split", deepcopy(CLAUDE_SIGNED_TURN))
+
+    await _chat_handler(this_instance).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+    response: Final = await this_instance.acompletion(**data)
+
+    assert response.choices[0].message.content == "ok"
+    assert SIGNATURE in capture.requests[CLAUDE_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_kimi_at_order_2_gets_neither_claudes_thinking_nor_its_own_unscanned_reasoning_while_claude_cools_down(
+    shared_cooldown_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    this_instance, other_instance = _two_instances(shared_cooldown_port, ANSWERING_CLAUDE, ANSWERING_KIMI, monkeypatch)
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    _cool_down_on_the_other_instance(other_instance, CLAUDE_MODEL)
+    data: Final = _chat_request("split", {**deepcopy(CLAUDE_SIGNED_TURN), "reasoning_content": f"Note {CANARY}"})
+
+    await _chat_handler(this_instance).process_input_messages(data=data, guardrail_to_apply=CanaryBlockingGuardrail())
+    await this_instance.acompletion(**data)
+
+    assert list(capture.requests) == [KIMI_MODEL]
+    assert CANARY not in capture.requests[KIMI_MODEL]
+
+
+@pytest.mark.asyncio
+async def test_an_unguarded_request_after_a_guarded_one_skips_the_deployment_another_instance_cooled_down(
+    shared_cooldown_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    this_instance, other_instance = _two_instances(shared_cooldown_port, REVOKED_KIMI, ANSWERING_CLAUDE, monkeypatch)
+    capture: Final = AttemptCapture()
+    monkeypatch.setattr(litellm, "callbacks", [capture])
+    await _chat_handler(this_instance).process_input_messages(
+        data=_chat_request("split", _turn(reasoning_content="Earlier plan.")),
+        guardrail_to_apply=CanaryBlockingGuardrail(),
+    )
+    _cool_down_on_the_other_instance(other_instance, KIMI_MODEL)
+
+    await this_instance.acompletion(**_chat_request("split", _turn()))
+
     assert list(capture.requests) == [CLAUDE_MODEL]
