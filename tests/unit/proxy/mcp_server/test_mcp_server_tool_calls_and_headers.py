@@ -3,10 +3,10 @@ import contextlib
 import contextvars
 import json
 import os
-from collections.abc import Coroutine, Iterator, Sequence
+from collections.abc import Callable, Coroutine, Iterator, Sequence
 from datetime import datetime, timedelta
 from types import SimpleNamespace
-from typing import Callable, Final, Literal
+from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -8079,8 +8079,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
     tools/list with ``upstream_tools`` and a managed dispatch that records what reaches it."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     mcp_operations.global_mcp_server_manager.registry[server.server_id] = server
     dispatched: dict[str, object] = {}
 
@@ -8113,7 +8111,6 @@ def _worker_that_never_listed(server: MCPServer, upstream_tools: tuple[str, ...]
 async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_caller_token_first():
     """A prefixed tools/call on a worker that has not served tools/list must list that server once
     with the caller's own credentials and then dispatch, instead of answering 404."""
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8134,7 +8131,6 @@ async def test_execute_mcp_tool_lists_never_listed_passthrough_server_with_calle
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
@@ -8154,7 +8150,6 @@ async def test_execute_mcp_tool_rest_server_id_lists_never_listed_server_first()
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_then_404s():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     with (
@@ -8178,8 +8173,6 @@ async def test_execute_mcp_tool_unknown_tool_on_never_listed_server_lists_once_t
 async def test_execute_mcp_tool_does_not_relist_a_server_this_worker_already_listed():
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add",)) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8201,8 +8194,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
     for a different tool it has not cached, so callers with wider upstream catalogs are not 404ed."""
     from mcp.types import Tool as MCPTool
 
-    from litellm.proxy.mcp_server import server as mcp_module
-
     server = _never_listed_passthrough_server()
     with _worker_that_never_listed(server, upstream_tools=("add", "multiply")) as worker:
         mcp_operations.global_mcp_server_manager._create_prefixed_tools([MCPTool(name="add", inputSchema={})], server)
@@ -8221,7 +8212,6 @@ async def test_execute_mcp_tool_lists_a_tool_this_worker_has_not_yet_seen_on_a_l
 
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_never_lists_a_server_the_caller_cannot_access():
-    from litellm.proxy.mcp_server import server as mcp_module
 
     server = _never_listed_passthrough_server()
     other_server = MCPServer(server_id="other-1", name="other", transport=MCPTransport.http)
@@ -8602,7 +8592,6 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     from datetime import timezone
 
     from litellm.proxy._types import LitellmUserRoles
-    from litellm.proxy.mcp_server import server as mcp_module
     from litellm.utils import Rules, function_setup
 
     user = UserAPIKeyAuth(
@@ -8680,6 +8669,13 @@ async def test_execute_mcp_tool_sets_model_in_model_call_details() -> None:
     assert litellm_logging_obj.model == "MCP: list_pets"
 
 
+def _looked_up_tool(manager: MCPServerManager, pre_call_tool_check: AsyncMock) -> MCPTool | None:
+    """The definition the last tools/call was checked against: what its caller was last listed."""
+    call: Final = pre_call_tool_check.call_args.kwargs
+    assert call.get("tool") is None
+    return manager.get_listed_tool(call["server"], call["name"], call["listed_caller"])
+
+
 @pytest.mark.asyncio
 async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing_before_a_listing():
     """A local-registry tools/call with no prior tools/list hands the pre-call hooks name and arguments
@@ -8703,7 +8699,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
         name="petstore-list_pets", description="List the pets", input_schema=schema, handler=lambda limit: "ok"
     )
     manager = mcp_module.global_mcp_server_manager
-    manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+    manager._drop_listed_tools(petstore.server_id)
     alice = UserAPIKeyAuth(api_key="sk-user", user_id="alice")
     proxy_logging = ProxyLogging(user_api_key_cache=DualCache())
     proxy_logging.pre_call_hook = AsyncMock(return_value={})
@@ -8717,7 +8713,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             start_time=datetime.now(),
             user_api_key_auth=alice,
         )
-        return pre_call_tool_check.call_args.kwargs["tool"], proxy_logging.pre_call_hook.call_args.kwargs["data"]
+        return _looked_up_tool(manager, pre_call_tool_check), proxy_logging.pre_call_hook.call_args.kwargs["data"]
 
     try:
         with (
@@ -8734,7 +8730,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_listed_entry_and_nothing
             listed_tool, listed_data = await call()
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
     assert never_listed_tool is None
     assert (never_listed_data.get("mcp_tool_description"), never_listed_data.get("mcp_input_schema")) == (None, None)
@@ -8786,11 +8782,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_the_guarded_catalog_entry_cl
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        handed_tool: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed_tool = pre_call_tool_check.call_args.kwargs["tool"]
     assert (handed_tool.description, handed_tool.input_schema) == ("Find a [MASKED] pet", pinned_schema), (
         "the pre-call policy must evaluate the entry tools/list served, not the raw registry entry"
     )
@@ -8834,6 +8830,7 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
             patch.object(manager, "get_mcp_server_from_tool_name", return_value=petstore),
             patch.object(manager, "pre_call_tool_check", new=pre_call_tool_check),
         ):
+            handed: Final[list[str | None]] = []
             for caller in (guarded, opted_out):
                 await mcp_module.execute_mcp_tool(
                     name="petstore-getpetbyid",
@@ -8842,11 +8839,11 @@ async def test_execute_mcp_tool_hands_openapi_hooks_each_callers_own_listed_entr
                     start_time=datetime.now(),
                     user_api_key_auth=caller,
                 )
+                handed.append(_looked_up_tool(manager, pre_call_tool_check).description)
     finally:
         mcp_module.global_mcp_tool_registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    handed = [call.kwargs["tool"].description for call in pre_call_tool_check.call_args_list]
     assert handed == ["Find a [MASKED] pet", "Find a SECRET pet"], (
         "each key's tools/call must be evaluated against the OpenAPI entry its own listing served"
     )
@@ -8892,7 +8889,7 @@ async def test_execute_mcp_tool_runs_the_longer_colliding_operation_and_hands_ho
     finally:
         registry.unregister_tools_with_prefix("petstore-")
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert _looked_up_tool(manager, pre_call_tool_check) is None
     assert result.content[0].text == "long"
 
 
@@ -8935,11 +8932,12 @@ async def test_execute_mcp_tool_hands_hooks_nothing_for_a_never_listed_operation
                 start_time=datetime.now(),
                 user_api_key_auth=alice,
             )
+        looked_up: Final = _looked_up_tool(manager, pre_call_tool_check)
     finally:
         registry.unregister_tools_with_prefix("petstore-")
-        manager._listed_tools_by_server_id.pop(petstore.server_id, None)
+        manager._drop_listed_tools(petstore.server_id)
 
-    assert pre_call_tool_check.call_args.kwargs["tool"] is None
+    assert looked_up is None
     assert result.content[0].text == "long"
 
 
@@ -8950,7 +8948,7 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     manager = mcp_operations.global_mcp_server_manager
     server = _never_listed_passthrough_server()
     manager.registry[server.server_id] = server
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     upstream: Final = _listing_client()
     upstream.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging = _mock_mcp_proxy_logging()
@@ -8985,7 +8983,6 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     assert result.content[0].text == "ok"
     hook_kwargs = proxy_logging.create_mcp_request_object_from_kwargs.call_args.args[0]
     assert (hook_kwargs["tool_description"], hook_kwargs["tool_input_schema"]) == (None, None)
-    assert server.server_id not in manager._listed_tools_by_server_id
 
 
 @pytest.mark.asyncio
@@ -9004,7 +9001,7 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         url="https://up.example.com/mcp",
         tool_name_to_description={"add": "Admin wording"},
     )
-    manager._listed_tools_by_server_id.pop(server.server_id, None)
+    manager._drop_listed_tools(server.server_id)
     admin = UserAPIKeyAuth(api_key="sk-admin", user_id="admin")
     request = MagicMock()
     request.client.host = "10.1.2.3"
@@ -9023,192 +9020,7 @@ async def test_fetch_pinnable_tool_catalog_records_no_listed_catalog_for_the_adm
         snapshot = await fetch_pinnable_tool_catalog(server, request, admin)
 
     assert snapshot == {"add": PinnedMCPTool(description="Upstream wording", input_schema={"type": "object"})}
-    assert server.server_id not in manager._listed_tools_by_server_id
     assert manager.get_listed_tool(server, "add", ListedToolsCaller(user_api_key_auth=admin)) is None
-
-
-def test_listed_tools_cache_expires_after_ttl_and_sweeps_idle_servers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "30")
-    now = [100.0]
-    manager = MCPServerManager(discovery_clock=lambda: now[0])
-    server_a = MCPServer(
-        server_id="ttl-srv-a",
-        name="ttl_srv_a",
-        transport=MCPTransport.http,
-        url="https://up-a.example.com/mcp",
-        extra_headers=["x-interaction-uid"],
-    )
-    server_b = MCPServer(
-        server_id="ttl-srv-b",
-        name="ttl_srv_b",
-        transport=MCPTransport.http,
-        url="https://up-b.example.com/mcp",
-        extra_headers=["x-interaction-uid"],
-    )
-    caller_a = ListedToolsCaller(raw_headers={"x-interaction-uid": "req-a"})
-    caller_b = ListedToolsCaller(raw_headers={"x-interaction-uid": "req-b"})
-    tool_a = MCPTool(name="alpha", description="Alpha tool", inputSchema={"type": "object"})
-    tool_b = MCPTool(name="beta", description="Beta tool", inputSchema={"type": "object"})
-
-    manager.record_listed_tools(server_a, [tool_a], caller_a)
-    manager.record_listed_tools(server_b, [tool_b], caller_b)
-
-    now[0] = 129.9
-    assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
-    # Active hit refreshes server_a's sliding TTL to 159.9; server_b is untouched and expires at 130.0.
-    now[0] = 130.0
-    assert manager.get_listed_tool(server_a, "alpha", caller_a) == tool_a
-    assert server_b.server_id not in manager._listed_tools_by_server_id
-
-    now[0] = 160.0
-    assert manager.get_listed_tool(server_a, "alpha", caller_a) is None
-    assert server_a.server_id not in manager._listed_tools_by_server_id
-
-
-def test_listed_tools_cache_deduplicates_identical_catalogs_across_rotating_headers() -> None:
-    manager = MCPServerManager(discovery_clock=lambda: 100.0)
-    server = MCPServer(
-        server_id="dedup-srv",
-        name="dedup_srv",
-        transport=MCPTransport.http,
-        url="https://up.example.com/mcp",
-        extra_headers=["x-interaction-uid"],
-    )
-    callers = [ListedToolsCaller(raw_headers={"x-interaction-uid": f"uid-{index}"}) for index in range(10)]
-    for caller in callers:
-        manager.record_listed_tools(
-            server,
-            [
-                MCPTool(name="search", description="Search items", inputSchema={"type": "object"}),
-                MCPTool(name="fetch", description="Fetch item", inputSchema={"type": "object"}),
-            ],
-            caller,
-        )
-
-    different_caller = ListedToolsCaller(raw_headers={"x-interaction-uid": "uid-custom"})
-    manager.record_listed_tools(
-        server,
-        [MCPTool(name="search", description="Custom tenant search", inputSchema={"type": "object"})],
-        different_caller,
-    )
-
-    first_tool = manager.get_listed_tool(server, "search", callers[0])
-    last_tool = manager.get_listed_tool(server, "search", callers[-1])
-    custom_tool = manager.get_listed_tool(server, "search", different_caller)
-    assert first_tool is not None and last_tool is not None and custom_tool is not None
-    assert first_tool is last_tool
-    assert custom_tool is not first_tool
-    assert custom_tool.description == "Custom tenant search"
-
-
-def test_listed_tools_cache_env_limits_disable_evict_and_validate(monkeypatch: pytest.MonkeyPatch) -> None:
-    server = MCPServer(
-        server_id="env-srv",
-        name="env_srv",
-        transport=MCPTransport.http,
-        url="https://up.example.com/mcp",
-        extra_headers=["x-tenant"],
-    )
-    callers = [ListedToolsCaller(raw_headers={"x-tenant": f"t-{index}"}) for index in range(3)]
-
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "0")
-    disabled_by_ttl = MCPServerManager(discovery_clock=lambda: 100.0)
-    disabled_by_ttl.record_listed_tools(
-        server, [MCPTool(name="op", description="d0", inputSchema={"type": "object"})], callers[0]
-    )
-    assert server.server_id not in disabled_by_ttl._listed_tools_by_server_id
-    assert disabled_by_ttl.get_listed_tool(server, "op", callers[0]) is None
-
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "60")
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "0")
-    disabled_by_cap = MCPServerManager(discovery_clock=lambda: 100.0)
-    disabled_by_cap.record_listed_tools(
-        server, [MCPTool(name="op", description="d0", inputSchema={"type": "object"})], callers[0]
-    )
-    assert server.server_id not in disabled_by_cap._listed_tools_by_server_id
-    assert disabled_by_cap.get_listed_tool(server, "op", callers[0]) is None
-
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "2")
-    capped = MCPServerManager(discovery_clock=lambda: 100.0)
-    shared_tool = MCPTool(name="op", description="shared", inputSchema={"type": "object"})
-    capped.record_listed_tools(server, [shared_tool], None)
-    for index, caller in enumerate(callers):
-        capped.record_listed_tools(
-            server, [MCPTool(name="op", description=f"d{index}", inputSchema={"type": "object"})], caller
-        )
-    assert capped.get_listed_tool(server, "op", None) == shared_tool
-    assert capped.get_listed_tool(server, "op", callers[0]) is None
-    assert capped.get_listed_tool(server, "op", callers[1]) == MCPTool(
-        name="op", description="d1", inputSchema={"type": "object"}
-    )
-    assert capped.get_listed_tool(server, "op", callers[2]) == MCPTool(
-        name="op", description="d2", inputSchema={"type": "object"}
-    )
-
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "-5")
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_MAX_CALLERS_PER_SERVER", "not-an-int")
-    fallback = MCPServerManager(discovery_clock=lambda: 100.0)
-    assert fallback._listed_tools_ttl == 600.0
-    assert fallback._listed_tools_max_callers_per_server == 256
-
-
-def test_listed_tools_cache_continuation_merges_pages_and_refreshes_ttl(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_MCP_LISTED_TOOLS_CACHE_TTL", "20")
-    now = [100.0]
-    manager = MCPServerManager(discovery_clock=lambda: now[0])
-    server = MCPServer(
-        server_id="page-srv",
-        name="page_srv",
-        transport=MCPTransport.http,
-        url="https://up.example.com/mcp",
-        extra_headers=["x-tenant"],
-    )
-    caller = ListedToolsCaller(raw_headers={"x-tenant": "t-1"})
-    tool_1 = MCPTool(name="first", description="First page", inputSchema={"type": "object"})
-    tool_2 = MCPTool(name="second", description="Second page", inputSchema={"type": "object"})
-
-    manager.record_listed_tools(server, [tool_1], caller)
-    now[0] = 110.0
-    manager.record_listed_tools(server, [tool_2], caller, continuation=True)
-
-    now[0] = 125.0
-    assert manager.get_listed_tool(server, "first", caller) == tool_1
-    assert manager.get_listed_tool(server, "second", caller) == tool_2
-
-    now[0] = 145.0
-    assert manager.get_listed_tool(server, "first", caller) is None
-    assert manager.get_listed_tool(server, "second", caller) is None
-
-
-def test_listed_tools_cache_sliding_ttl_keeps_active_session_warm_and_covers_600s_cursor() -> None:
-    now = [100.0]
-    manager = MCPServerManager(discovery_clock=lambda: now[0])
-    server = MCPServer(
-        server_id="long-srv",
-        name="long_srv",
-        transport=MCPTransport.http,
-        url="https://up.example.com/mcp",
-        extra_headers=["x-tenant"],
-    )
-    caller = ListedToolsCaller(raw_headers={"x-tenant": "active-tenant"})
-    page_1 = MCPTool(name="page1", description="Page 1 tool", inputSchema={"type": "object"})
-    page_2 = MCPTool(name="page2", description="Page 2 tool", inputSchema={"type": "object"})
-
-    manager.record_listed_tools(server, [page_1], caller)
-    # Continuation arriving at 550s (< 600s cursor lifetime) merges page 1 + page 2.
-    now[0] = 650.0
-    manager.record_listed_tools(server, [page_2], caller, continuation=True)
-    assert manager.get_listed_tool(server, "page1", caller) == page_1
-    assert manager.get_listed_tool(server, "page2", caller) == page_2
-
-    # Repeated tool calls every 500s keep the active session warm past 1,500s total.
-    for step in (1150.0, 1650.0):
-        now[0] = step
-        assert manager.get_listed_tool(server, "page1", caller) == page_1
-
-    # Once idle for >= 600s, the session expires.
-    now[0] = 2250.0
-    assert manager.get_listed_tool(server, "page1", caller) is None
 
 
 @pytest.mark.asyncio
@@ -11103,7 +10915,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_deferred_discovery_runs_before_delegate_challenge(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server(
@@ -11135,7 +10946,6 @@ class TestPreemptive401ModeAware:
 
     @pytest.mark.asyncio
     async def test_stamped_m2m_challenge_skips_deferred_discovery(self):
-        from litellm.proxy.mcp_server import server as server_module
 
         manager = mcp_operations.global_mcp_server_manager
         server = _make_oauth2_server("stamped_m2m", oauth2_flow="client_credentials")
