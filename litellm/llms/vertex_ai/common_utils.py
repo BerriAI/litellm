@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from enum import Enum
 from functools import lru_cache, partial
-from itertools import accumulate, chain, islice, starmap, takewhile
+from itertools import accumulate, chain, groupby, islice, starmap, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NoReturn, TypeAlias, TypeVar, cast, get_type_hints
 from urllib.parse import urlsplit, urlunsplit
@@ -1019,23 +1019,55 @@ def _json_items(node: JsonValue) -> Iterable[tuple[object, JsonValue]]:
             return ()
 
 
-def _json_nodes_kept_as_written(schema: JsonValue) -> Iterator[JsonValue]:
+def _is_pure_ref(node: JsonValue) -> bool:
+    match node:
+        case {"$ref": str()}:
+            return len(node) == 1
+        case _:
+            return False
+
+
+def _merges_without_branch_bytes(node: JsonValue) -> bool:
+    match node:
+        case {"type": str() as node_type, "anyOf": list() as branches}:
+            return (
+                node_type not in ("object", "array")
+                and _OBJECT_AND_ARRAY_FIELDS.isdisjoint(node)
+                and not any(map(_is_vacuous, branches))
+            )
+        case _:
+            return False
+
+
+_KeptMarks: TypeAlias = tuple[JsonValue, bool, bool, bool, Iterator[tuple[object, JsonValue]]]
+
+
+def _kept_marks(key: object, child: JsonValue, parent: _KeptMarks) -> _KeptMarks:
+    _, kept, own_union, spares_refs, _ = parent
+    inherited: Final = kept and not (spares_refs and _is_pure_ref(child))
+    return (
+        child,
+        inherited or key in ("$defs", "definitions") or _is_typed_union(child),
+        not inherited and _merges_without_branch_bytes(child),
+        key == "anyOf" and own_union,
+        iter(_json_items(child)),
+    )
+
+
+def _json_nodes_kept_as_written(schema: JsonValue) -> Iterator[tuple[JsonValue, bool, bool]]:
     on_path: Final = {id(schema)}
-    frames: Final = [(schema, _is_typed_union(schema), iter(_json_items(schema)))]
-    yield from (schema,) if frames[0][1] else ()
+    frames: Final = [(schema, False, False, False, iter(_json_items(schema)))]
     while frames:
-        node, kept, items = frames[-1]
+        node, _, _, _, items = frames[-1]
         if (
             item := next(((key, child) for key, child in items if _is_unvisited_container(child, on_path)), None)
         ) is None:
             frames.pop()
             on_path.discard(id(node))
             continue
-        key, child = item
-        if kept_child := kept or key in ("$defs", "definitions") or _is_typed_union(child):
-            yield child
-        on_path.add(id(child))
-        frames.append((child, kept_child, iter(_json_items(child))))
+        on_path.add(id(item[1]))
+        frames.append(_kept_marks(*item, frames[-1]))
+        yield frames[-1][:3]
 
 
 def _is_unvisited_container(node: JsonValue, on_path: AbstractSet[int]) -> bool:
@@ -1046,10 +1078,54 @@ def _ref_names(nodes: Iterable[JsonValue]) -> frozenset[str]:
     return frozenset(filter(None, map(_ref_name, nodes)))
 
 
-def _defs_kept_as_written(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> frozenset[str]:
-    parts: Final = cast(JsonValue, [body, *defs.values()])  # cast-ok: the tool's schema parts are JSON
-    reached: Final = set(_ref_names(_json_nodes_kept_as_written(parts)))
-    frontier: Final = list(reached)
+def _merge_parent(union: Mapping[str, JsonValue]) -> Mapping[str, object]:
+    return {**_without_enum(_fields_for_anyof_branches(union)), **_type_branch(union, str(union.get("type")))}
+
+
+def _branch_bytes_cancel(definition: Mapping[str, JsonValue], union: Mapping[str, JsonValue]) -> bool:
+    return (
+        not _is_vacuous(definition)
+        and "anyOf" not in definition
+        and "$ref" not in definition
+        and bool(_branches_for_types(definition, (_merge_parent(union),)))
+    )
+
+
+def _keys_a_merge_reads_whole(
+    definition: JsonValue, unions: Sequence[Mapping[str, JsonValue]]
+) -> frozenset[str] | None:
+    match definition:
+        case dict() if all(_branch_bytes_cancel(definition, union) for union in unions):
+            return frozenset(definition).intersection(
+                {"enum", *_OBJECT_AND_ARRAY_FIELDS, *chain.from_iterable(map(_fields_for_anyof_branches, unions))}
+            )
+        case _:
+            return None
+
+
+def _pure_ref_branches(union: JsonValue) -> Iterator[tuple[str, Mapping[str, JsonValue]]]:
+    match union:
+        case {"anyOf": list() as branches}:
+            return ((name, union) for branch in branches if _is_pure_ref(branch) and (name := _ref_name(branch)))
+        case _:
+            return iter(())
+
+
+def _use_name(use: tuple[str, Mapping[str, JsonValue]]) -> str:
+    return use[0]
+
+
+def _refs_under(definition: JsonValue, keys: AbstractSet[str]) -> frozenset[str]:
+    match definition:
+        case dict():
+            return _ref_names(chain.from_iterable(_json_nodes(definition[key]) for key in keys if key in definition))
+        case _:
+            return frozenset()
+
+
+def _defs_reached_from(roots: AbstractSet[str], defs: Mapping[str, JsonValue]) -> frozenset[str]:
+    reached: Final = set(roots)
+    frontier: Final = list(roots)
     while frontier:
         if fresh := _ref_names(_json_nodes(defs.get(frontier.pop()))) - reached:
             reached.update(fresh)
@@ -1057,10 +1133,54 @@ def _defs_kept_as_written(body: Mapping[str, JsonValue], defs: Mapping[str, Json
     return frozenset(reached)
 
 
+@dataclass(frozen=True, slots=True)
+class _DefsKeptAsWritten:
+    whole: frozenset[str]
+    keys: Mapping[str, frozenset[str]]
+
+
+def _defs_kept_as_written(body: Mapping[str, JsonValue], defs: Mapping[str, JsonValue]) -> _DefsKeptAsWritten:
+    parts: Final = cast(JsonValue, [body, *defs.values()])  # cast-ok: the tool's schema parts are JSON
+    marked: Final = tuple(_json_nodes_kept_as_written(parts))
+    uses: Final = sorted(
+        chain.from_iterable(_pure_ref_branches(node) for node, _, own_union in marked if own_union), key=_use_name
+    )
+    unions_by_def: Final = {name: tuple(union for _, union in group) for name, group in groupby(uses, key=_use_name)}
+    keys_by_def: Final = {
+        name: _keys_a_merge_reads_whole(defs.get(name), unions) for name, unions in unions_by_def.items()
+    }
+    split: Final = {name: keys for name, keys in keys_by_def.items() if keys is not None}
+    roots: Final = _ref_names(node for node, kept, _ in marked if kept).union(
+        frozenset(keys_by_def) - frozenset(split), *(_refs_under(defs.get(name), keys) for name, keys in split.items())
+    )
+    whole: Final = _defs_reached_from(roots, defs)
+    return _DefsKeptAsWritten(
+        whole, MappingProxyType({name: keys for name, keys in split.items() if name not in whole})
+    )
+
+
+def _def_gemini_receives(
+    definition: JsonValue, kept: _DefsKeptAsWritten, name: str, types_keeping_enums: AbstractSet[str]
+) -> JsonValue:
+    if name in kept.whole:
+        return definition
+    received: Final = _schema_gemini_receives(definition, types_keeping_enums)
+    keys: Final = kept.keys.get(name, frozenset())
+    match definition, received:
+        case dict(), dict() if keys:
+            return {
+                key: definition[key] if key in keys else received[key]
+                for key in definition
+                if key in keys or key in received
+            }
+        case _:
+            return received
+
+
 def _schema_parts_gemini_receives(
     body: Mapping[str, JsonValue],
     defs: Mapping[str, JsonValue],
-    kept_as_written: AbstractSet[str],
+    kept_as_written: _DefsKeptAsWritten,
     bytes_left: int,
     types_keeping_enums: AbstractSet[str],
 ) -> tuple[dict[str, JsonValue], Mapping[str, object], int]:
@@ -1068,7 +1188,7 @@ def _schema_parts_gemini_receives(
     received_defs: Final = defs_with_alias_chains_shortened(
         received_body,
         {
-            name: definition if name in kept_as_written else _schema_gemini_receives(definition, types_keeping_enums)
+            name: _def_gemini_receives(definition, kept_as_written, name, types_keeping_enums)
             for name, definition in defs.items()
         },
     )

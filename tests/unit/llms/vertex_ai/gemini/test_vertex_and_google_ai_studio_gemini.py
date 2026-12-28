@@ -867,11 +867,11 @@ def test_a_tool_whose_shared_enum_the_build_drops_maps_the_same_when_its_copy_pa
     ("field", "code"),
     [
         ({"$ref": "#/$defs/Code"}, {"type": "string", "anyOf": [{"enum": ["red", "green", "blue", 0]}]}),
-        ({"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]}, {"enum": ["red", "green", "blue", 0]}),
         ({"type": "string", "anyOf": [{"anyOf": [{"$ref": "#/$defs/Code"}]}]}, {"enum": ["red", "green", "blue", 0]}),
         ({"type": "object", "anyOf": [{"properties": {"code": {"$ref": "#/$defs/Code"}}}]}, {"type": "integer"}),
+        ({"type": "string", "x-codes": [1], "anyOf": [{"$ref": "#/$defs/Code"}]}, {"enum": ["red", "green", "blue", 0]}),
     ],
-    ids=["typed-union-def", "typed-union-branch", "nested-union-branch", "property-inside-a-branch"],
+    ids=["typed-union-def", "nested-union-branch", "property-inside-a-branch", "key-shared-with-the-union"],
 )
 @pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
 def test_a_shared_def_a_typed_union_reaches_counts_as_written_so_extension_keys_past_the_limit_get_the_400(
@@ -890,6 +890,57 @@ def test_a_shared_def_a_typed_union_reaches_counts_as_written_so_extension_keys_
     assert "code149" in mapped_codes(1)
     with pytest.raises(litellm.ContextWindowExceededError, match="tool 'codes'"):
         mapped_codes(20_000)
+
+
+_PAINT: Final = _function_tool(
+    "paint",
+    {
+        "type": "object",
+        "properties": {"color": {"type": "string", "description": "The color.", "anyOf": [{"enum": ["red", "green", 0]}]}},
+    },
+)
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize(
+    ("field", "code"),
+    [
+        (
+            {"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]},
+            lambda size: {"enum": ["red", "green", "blue", 0], "x-codes": list(range(size))},
+        ),
+        (
+            {"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]},
+            lambda size: {"enum": ["red", "green", "blue", 0], "x-codes": list(range(size))},
+        ),
+        (
+            {"type": "string", "anyOf": [{"$ref": "#/$defs/Code"}]},
+            lambda size: {"type": "string", "description": "A code.", "examples": ["x" * (4 * size)]},
+        ),
+        (
+            {"type": "integer", "description": "The level.", "anyOf": [{"$ref": "#/$defs/Code"}]},
+            lambda size: {"type": "number", "enum": [1, 2, 3], "x-codes": list(range(size))},
+        ),
+    ],
+    ids=["mixed-enum-branch", "beside-a-null-branch", "examples-on-the-branch", "number-enum-under-an-integer"],
+)
+@pytest.mark.parametrize("model", ["gemini-2.5-flash", "gemini-3.8-flash"])
+@pytest.mark.parametrize("config", [GoogleAIStudioGeminiConfig(), VertexGeminiConfig()])
+def test_a_shared_def_on_a_single_type_union_maps_the_same_with_the_next_tool_when_its_extra_keys_pass_the_limit(
+    config: VertexGeminiConfig,
+    model: str,
+    field: dict[str, object],
+    code: Callable[[int], dict[str, object]],
+) -> None:
+    def mapped_tools(size: int) -> object:
+        return config.map_openai_params(
+            non_default_params={"tools": [_codes_tool("codes", 150, field, code(size)), _PAINT]},
+            optional_params={},
+            model=model,
+            drop_params=False,
+        )["tools"]
+
+    assert mapped_tools(20_000) == mapped_tools(1)
 
 
 @pytest.mark.timeout(30)
