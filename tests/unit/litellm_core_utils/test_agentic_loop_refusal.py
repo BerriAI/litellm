@@ -41,6 +41,14 @@ def _message_item(text: str) -> Mapping[str, object]:
     }
 
 
+def _web_search_call() -> Mapping[str, object]:
+    return {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}}
+
+
+def _file_search_call() -> Mapping[str, object]:
+    return {"type": "file_search_call", "id": "fs_1", "status": "completed", "queries": ["doc"]}
+
+
 def _responses_turn(output: Sequence[object]) -> ResponsesAPIResponse:
     return ResponsesAPIResponse(
         id="resp_1",
@@ -89,6 +97,29 @@ def test_refused_reasoning_and_function_call_transforms_to_a_stopped_empty_assis
 
 def test_refused_function_call_alone_transforms_to_a_stopped_empty_assistant_turn() -> None:
     response: Final = _responses_turn((_function_call("call_1", "retrieve"),))
+
+    finalized: Final = finalize_refused_responses_turn(response, _REFUSED_CALL)
+    chat: Final = _chat_from_finalized(finalized)
+
+    assert chat.choices[0].finish_reason == "stop"
+    assert chat.choices[0].message.content == ""
+    assert chat.choices[0].message.tool_calls is None
+
+
+def test_refused_reasoning_web_search_and_function_call_transforms_to_a_stopped_empty_assistant_turn() -> None:
+    response: Final = _responses_turn((_reasoning_item(), _web_search_call(), _function_call("call_1", "retrieve")))
+
+    finalized: Final = finalize_refused_responses_turn(response, _REFUSED_CALL)
+    chat: Final = _chat_from_finalized(finalized)
+
+    assert chat.choices[0].finish_reason == "stop"
+    assert chat.choices[0].message.content == ""
+    assert chat.choices[0].message.tool_calls is None
+    assert [item["id"] for item in chat.choices[0].message.reasoning_items] == ["rs_1"]
+
+
+def test_refused_file_search_and_function_call_transforms_to_a_stopped_empty_assistant_turn() -> None:
+    response: Final = _responses_turn((_file_search_call(), _function_call("call_1", "retrieve")))
 
     finalized: Final = finalize_refused_responses_turn(response, _REFUSED_CALL)
     chat: Final = _chat_from_finalized(finalized)

@@ -86,8 +86,20 @@ def _empty_assistant_message() -> ResponseOutputMessage:
     )
 
 
-def _only_reasoning_items(items: tuple[object, ...]) -> bool:
-    return all(message_field(item, "type") == "reasoning" for item in items)
+_CHAT_BRIDGE_TERMINAL_ITEM_TYPES: Final = frozenset(
+    {
+        "message",
+        "function_call",
+        "custom_tool_call",
+        "apply_patch_call",
+        "tool_search_call",
+        "tool_search_output",
+    }
+)
+
+
+def _has_chat_bridge_terminal_item(items: tuple[object, ...]) -> bool:
+    return any(message_field(item, "type") in _CHAT_BRIDGE_TERMINAL_ITEM_TYPES for item in items)
 
 
 def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: object) -> ResponsesAPIResponse:
@@ -97,7 +109,9 @@ def finalize_refused_responses_turn(response: ResponsesAPIResponse, tool_calls: 
         item for item in original if not is_refused_item(item, "function_call", "call_id", refused_ids, refused_names)
     )
     output: Final = (
-        (*kept, _empty_assistant_message()) if len(kept) < len(original) and _only_reasoning_items(kept) else kept
+        (*kept, _empty_assistant_message())
+        if len(kept) < len(original) and not _has_chat_bridge_terminal_item(kept)
+        else kept
     )
     return response.model_copy(update={"output": list(output)})
 
