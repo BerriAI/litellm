@@ -1132,6 +1132,9 @@ class TestModelManagementAuthChecks:
             ('{"team_id": "another_team", "access_groups": ["shared"]}', "shared"),
             ({"access_groups": "ab"}, "a"),
             ({"access_groups": [7]}, "7"),
+            ({"access_groups": [True]}, "True"),
+            ({"access_groups": [False]}, "False"),
+            ({"access_groups": [None]}, "None"),
         ],
     )
     def test_team_admin_cannot_add_a_group_a_saved_model_outside_the_team_is_in(self, holder_info: object, added: str):
@@ -1161,7 +1164,7 @@ class TestModelManagementAuthChecks:
 
         mock_prisma = MagicMock()
         mock_prisma.writer_db.litellm_uisettings.find_unique = AsyncMock(return_value=None)
-        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(
             return_value=[MagicMock(model_info={"id": "holder", "access_groups": ["my-tag"]})]
         )
         with (
@@ -1205,7 +1208,7 @@ class TestModelManagementAuthChecks:
             model_info={"id": model_id, "team_id": "test_team", "access_groups": ["a"]},
         )
         mock_prisma = MagicMock()
-        mock_prisma.db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
+        mock_prisma.writer_db.litellm_proxymodeltable.find_many = AsyncMock(return_value=[])
         with (
             patch("litellm.proxy.proxy_server.prisma_client", mock_prisma),  # test-quality-ok: endpoint reads proxy server globals with no injection seam
             patch("litellm.proxy.proxy_server.llm_router", _router_with_access_groups(None, ["my-tag"])),  # test-quality-ok: endpoint reads proxy server globals with no injection seam

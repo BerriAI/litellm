@@ -3006,6 +3006,19 @@ def _team_id_of(model_info: ModelInfo | None) -> str | None:
     return team_id if isinstance(team_id, str) and team_id else None
 
 
+_GROUP_TEXT_OF_JSON_LITERAL: Final[Mapping[str, str]] = MappingProxyType(
+    {"true": "True", "false": "False", "null": "None"}
+)
+
+
+def _held_access_group_name(item: object) -> str:
+    """One list item as the text request authorization compares: a string as is, True, False, None, else its JSON."""
+    if isinstance(item, str):
+        return item
+    encoded: Final = _DECODED_JSON.dump_json(item).decode()
+    return _GROUP_TEXT_OF_JSON_LITERAL.get(encoded, encoded)
+
+
 def _held_access_group_names(value: object) -> frozenset[str]:
     """The group names request authorization reads from a stored value: a list's items as text, a string's characters."""
     if isinstance(value, str):
@@ -3014,7 +3027,7 @@ def _held_access_group_names(value: object) -> frozenset[str]:
         items: Final = _OBJECT_LIST.validate_python(value)
     except ValidationError:
         return frozenset()
-    return frozenset(item if isinstance(item, str) else _DECODED_JSON.dump_json(item).decode() for item in items)
+    return frozenset(_held_access_group_name(item) for item in items)
 
 
 def _groups_held_outside_team(model_info: object, team_id: str) -> frozenset[str]:
@@ -3187,10 +3200,10 @@ class ModelManagementAuthChecks:
         llm_router: Router | None,
         existing_model_info: ModelInfo | None = None,
     ) -> Literal[True]:
-        """The saved models are read too, so a group a proxy admin added through another pod counts before this pod loads it."""
+        """The saved models are read too, from the writer, so a group a proxy admin added through another pod counts before this pod or a read replica has it."""
         added: Final = ModelManagementAuthChecks.access_groups_added(model_info, user_api_key_dict, existing_model_info)
         all_models: Final[prisma_types.LiteLLM_ProxyModelTableWhereInput] = {}
-        rows: Final = await prisma_client.db.litellm_proxymodeltable.find_many(where=all_models) if added else ()
+        rows: Final = await prisma_client.writer_db.litellm_proxymodeltable.find_many(where=all_models) if added else ()
         return ModelManagementAuthChecks.can_user_add_access_groups(
             model_info=model_info,
             user_api_key_dict=user_api_key_dict,
