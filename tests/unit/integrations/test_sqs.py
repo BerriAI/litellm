@@ -320,10 +320,13 @@ async def test_flush_keeps_events_for_the_next_flush_when_sqs_fails_to_take_them
     monkeypatch.setattr("litellm.aws_sqs_callback_params", {})
     queue_url: Final = "https://sqs.us-east-1.amazonaws.com/123456789012/test-queue"
     throttled_body: Final = "<ErrorResponse><Error><Code>RequestThrottled</Code></Error></ErrorResponse>"
-    first_answers: Final = {
+    first_answers: Final[dict[str, httpx.Response | httpx.ReadTimeout]] = {
+        "timed out": httpx.ReadTimeout("timed out"),
         "server error": httpx.Response(503),
         "throttled": httpx.Response(400, text=throttled_body),
-        "access denied": httpx.Response(403, text="<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>"),
+        "access denied": httpx.Response(
+            403, text="<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>"
+        ),
     }
     attempts: Final[list[str]] = []
     delivered: Final[list[str]] = []
@@ -340,27 +343,37 @@ async def test_flush_keeps_events_for_the_next_flush_when_sqs_fails_to_take_them
         if label == "accepted":
             logger.log_queue.append(_logged_request("arrived during the flush"))
         answer: Final = first_answers.pop(label, httpx.Response(200))
+        if isinstance(answer, httpx.ReadTimeout):
+            raise answer
         if answer.status_code == 200:
             delivered.append(label)
         return answer
 
     respx_mock.post(queue_url).mock(side_effect=respond)
-    logger.log_queue = [_logged_request(label) for label in ("server error", "accepted", "throttled", "access denied")]
+    logger.log_queue = [
+        _logged_request(label) for label in ("timed out", "server error", "accepted", "throttled", "access denied")
+    ]
 
     await logger.flush_queue()
     async with asyncio.timeout(5):
-        while len(attempts) < 4:
+        while len(attempts) < 5:
             await asyncio.sleep(0.01)
     await asyncio.sleep(0.05)
 
     assert logger.log_queue == [
-        _logged_request(label) for label in ("server error", "throttled", "arrived during the flush")
+        _logged_request(label) for label in ("timed out", "server error", "throttled", "arrived during the flush")
     ]
 
     await logger.flush_queue()
 
     assert logger.log_queue == []
-    assert sorted(delivered) == ["accepted", "arrived during the flush", "server error", "throttled"]
+    assert sorted(delivered) == [
+        "accepted",
+        "arrived during the flush",
+        "server error",
+        "throttled",
+        "timed out",
+    ]
     assert attempts.count("accepted") == 1
     assert attempts.count("access denied") == 1
 
