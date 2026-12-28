@@ -504,7 +504,7 @@ mod record_reads {
         let ids = [id.clone(), "missing".to_owned(), id.clone()];
         assert_eq!(
             super::stored_server_ids(&mut *tx, &ids).await?,
-            [id.clone()]
+            std::slice::from_ref(&id)
         );
         let columns = super::account_profile_columns(&mut *tx, &ids).await?;
         match column {
