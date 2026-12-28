@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import itertools
-import math
 import time
 from collections.abc import Callable, Hashable
 from contextlib import AbstractContextManager
@@ -33,13 +32,13 @@ class CoolingDeployment:
     """A deployment's cooldown, and the lines it holds at 2: one per series its cooldowns were reported on."""
 
     lines: frozenset[Hashable]
-    ends: tuple[float, ...]
+    ends_at: float | None
     reported_at: float
     report: int
 
     def running(self, now: float) -> bool:
         """Whether the cooldown has a known end that ``now`` has not reached."""
-        return now < min(self.ends, default=-math.inf)
+        return self.ends_at is not None and now < self.ends_at
 
     def sent_after_report(self, sent_at: float | None) -> bool:
         """Whether a request whose provider call started at ``sent_at`` was sent after the latest cooldown report."""
@@ -73,10 +72,9 @@ class DeploymentStateSeriesTracker:
     after the latest report of every deployment holding the line, which writes 0 on it. A success with no provider call,
     as a cache hit, or sent before a report does not recover it. A cooldown with no known length ends at once. A
     deployment cooled down again under another line, as after its model group or api_base changed, holds both. A
-    cooldown reported again ends no later than the earlier ones still running, as the router's in-memory cooldown keeps
-    its first deadline, unless its length replaces the earlier ones, as the latest cooldown written to Redis does. Such a
-    length counts only while no later cooldown of the deployment has been reported, as Redis can answer for the earlier
-    cooldown after the later one was written. Requests write their own series, 0 on a
+    cooldown reported again ends at its own length, as the router's cooldown store, in memory and in Redis, keeps the
+    latest cooldown written. A length counts only while no later cooldown of the deployment has been reported, as the
+    store can answer for the earlier cooldown after the later one was written. Requests write their own series, 0 on a
     success and 1 on a failure. A request whose series is a held line writes nothing on it while a holder is inside its
     known cooldown, and after that writes as with no cooldown, a success clearing the line whenever it was sent. Series
     are told apart by ``exported_line``, the line the metric exports each one on: under a label filter several
@@ -121,7 +119,7 @@ class DeploymentStateSeriesTracker:
             now: Final = self._clock()
             self._cooling[model_id] = CoolingDeployment(
                 lines=(frozenset[Hashable]() if earlier is None else earlier.lines) | {line},
-                ends=() if earlier is None else tuple(end for end in earlier.ends if end > now),
+                ends_at=earlier.ends_at if earlier is not None and earlier.running(now) else None,
                 reported_at=self._wall_clock(),
                 report=next(self._reports),
             )
@@ -132,17 +130,13 @@ class DeploymentStateSeriesTracker:
             self._write_series(DeploymentState.COMPLETE_OUTAGE, derived_from_config)
             return self._cooling[model_id].report
 
-    def cooldown_lasts(
-        self, model_id: object, seconds: float, *, replaces_earlier: bool = False, report: int | None = None
-    ) -> None:
-        """Gives the deployment's cooldown a length. A length that replaces the earlier ones changes nothing when
-        ``report`` names a cooldown reported before the deployment's latest."""
+    def cooldown_lasts(self, model_id: object, seconds: float, report: int | None = None) -> None:
+        """Ends the deployment's cooldown ``seconds`` from now, unless ``report`` names a cooldown reported before the
+        deployment's latest."""
         with self._lock:
             cooling: Final = self._cooling.get(model_id)
-            if cooling is None or (replaces_earlier and report not in (None, cooling.report)):
-                return
-            end: Final = self._clock() + seconds
-            self._cooling[model_id] = replace(cooling, ends=(end,) if replaces_earlier else (*cooling.ends, end))
+            if cooling is not None and report in (None, cooling.report):
+                self._cooling[model_id] = replace(cooling, ends_at=self._clock() + seconds)
 
     def _recovered(self, cooling: CoolingDeployment, sent_at: float | None) -> bool:
         return not cooling.running(self._clock()) and cooling.sent_after_report(sent_at)

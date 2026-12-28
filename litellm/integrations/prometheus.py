@@ -4887,11 +4887,9 @@ class PrometheusLogger(CustomLogger):
         )
 
     def set_deployment_cooldown_time(
-        self, model_id: str | None, cooldown_time: float, *, replaces_earlier: bool = False, report: int | None = None
+        self, model_id: str | None, cooldown_time: float, report: int | None = None
     ) -> None:
-        self._deployment_state_tracker.cooldown_lasts(
-            model_id, cooldown_time, replaces_earlier=replaces_earlier, report=report
-        )
+        self._deployment_state_tracker.cooldown_lasts(model_id, cooldown_time, report=report)
 
     def increment_deployment_cooled_down(
         self,

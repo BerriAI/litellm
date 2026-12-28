@@ -85,11 +85,7 @@ async def router_cooldown_event_callback(
         cooldown_length: Final = (
             ctx.health().cooldowns.default_cooldown_time if cooldown_time is None else cooldown_time
         )
-        # Redis keeps the latest cooldown written; the router's memory keeps the first deadline still running
-        latest_written_wins: Final = ctx.health().cooldowns.cooldown_store.has_redis
-        prometheusLogger.set_deployment_cooldown_time(
-            model_id=model_id, cooldown_time=cooldown_length, replaces_earlier=latest_written_wins, report=report
-        )
+        prometheusLogger.set_deployment_cooldown_time(model_id=model_id, cooldown_time=cooldown_length, report=report)
 
         prometheusLogger.increment_deployment_cooled_down(
             litellm_model_name=_model_name,
@@ -101,7 +97,6 @@ async def router_cooldown_event_callback(
         prometheusLogger.set_deployment_cooldown_time(
             model_id=model_id,
             cooldown_time=await cooldown_seconds_left(ctx, deployment_id, cooldown_length),
-            replaces_earlier=latest_written_wins,
             report=report,  # a later cooldown reported while the store was read keeps its own length
         )
 

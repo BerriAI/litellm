@@ -1699,8 +1699,10 @@ async def test_a_late_cooldown_event_ends_the_deployment_state_cooldown_when_the
 
 
 ROUTER_COOLDOWN_REPORTS: Final = (
-    pytest.param(((0.0, 5.0), (2.0, 5.0)), 5.0, id="written_again_while_it_runs"),
-    pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 10.0, id="shorter_then_longer_after_the_shorter_ended"),
+    pytest.param(((0.0, 5.0), (2.0, 5.0)), 7.0, id="written_again_while_it_runs"),
+    pytest.param(((0.0, 5.0), (2.0, 10.0)), 12.0, id="written_again_with_a_later_end"),
+    pytest.param(((0.0, 10.0), (4.0, 3.0)), 7.0, id="written_again_with_an_earlier_end"),
+    pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 17.7, id="shorter_then_longer_after_the_shorter_ended"),
 )
 
 
@@ -1729,12 +1731,12 @@ async def report_router_cooldowns(
         )
 
 
-@pytest.mark.parametrize(("reports", "first_deadline"), ROUTER_COOLDOWN_REPORTS)
+@pytest.mark.parametrize(("reports", "latest_end"), ROUTER_COOLDOWN_REPORTS)
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
 @pytest.mark.asyncio
-async def test_a_cooldown_written_again_while_it_runs_ends_the_deployment_state_cooldown_at_the_first_deadline(
+async def test_a_cooldown_written_again_ends_the_deployment_state_cooldown_at_the_latest_end_the_router_keeps(
     reports: Sequence[tuple[float, float]],
-    first_deadline: float,
+    latest_end: float,
     monkeypatch: pytest.MonkeyPatch,
     deployment_state_samples: Callable[[str], list[Sample]],
     deployment_state_values: Callable[[str], list[float]],
@@ -1760,26 +1762,14 @@ async def test_a_cooldown_written_again_while_it_runs_ends_the_deployment_state_
         label: marked.labels[label] for label in ("litellm_model_name", "model_id", "api_base", "api_provider")
     }
 
-    clock.now = first_deadline - 0.1
+    clock.now = latest_end - 0.1
     succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
-    before_the_first_deadline: Final = deployment_state_values("dep-1")
-    clock.now = first_deadline
+    before_the_latest_end: Final = deployment_state_values("dep-1")
+    clock.now = latest_end
     succeed_with_a_provider_call_sent_now(prometheus_logger, **success)
 
-    assert before_the_first_deadline == [2.0]
+    assert before_the_latest_end == [2.0]
     assert deployment_state_values("dep-1") == [0.0]
-
-
-class LatestWrittenWins:
-    """The router's cooldown store as Redis keeps it: the latest cooldown written is the one that runs."""
-
-    has_redis: Final = True
-
-    def __init__(self, store: object) -> None:
-        self._store = store
-
-    def __getattr__(self, name: str) -> object:
-        return getattr(self._store, name)
 
 
 class FirstReadAnsweredLate:
@@ -1802,7 +1792,7 @@ class FirstReadAnsweredLate:
 
 @pytest.mark.usefixtures("_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry")
 @pytest.mark.asyncio
-async def test_a_redis_cooldown_read_answered_after_a_later_cooldown_was_reported_keeps_the_later_end(
+async def test_a_cooldown_read_answered_after_a_later_cooldown_was_reported_keeps_the_later_end(
     monkeypatch: pytest.MonkeyPatch, deployment_state_values: Callable[[str], list[float]]
 ) -> None:
     clock: Final = ManualClock()
@@ -1821,7 +1811,6 @@ async def test_a_redis_cooldown_read_answered_after_a_later_cooldown_was_reporte
     started: Final = time.time()
     monkeypatch.setattr(cooldown_callbacks, "wall_seconds", lambda: started + clock.now)
     cooldowns: Final = RoutingContext(router).health().cooldowns
-    monkeypatch.setattr(cooldowns, "cooldown_store", LatestWrittenWins(cooldowns.cooldown_store))
     first_read: Final = FirstReadAnsweredLate(cooldowns)
     monkeypatch.setattr(cooldowns, "async_get_active_cooldowns", first_read)
 
@@ -1872,7 +1861,8 @@ async def test_a_redis_cooldown_read_answered_after_a_later_cooldown_was_reporte
     ("reports", "routed_at", "group_line"),
     [
         pytest.param(((0.0, 5.0),), 4.9, 2.0, id="before_the_known_end"),
-        pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 10.6, 0.0, id="after_the_first_deadline"),
+        pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 10.6, 2.0, id="after_an_earlier_end"),
+        pytest.param(((0.0, 10.0), (4.0, 3.0), (7.7, 10.0)), 17.7, 0.0, id="after_the_latest_end"),
     ],
 )
 @pytest.mark.usefixtures(
@@ -2693,7 +2683,7 @@ def exported_deployment_states() -> dict[str, float]:
     "_vcr_outcome_gate", "setup_and_teardown", "isolated_prometheus_registry", "proxy_server_imported"
 )
 @pytest.mark.asyncio
-async def test_a_cooldown_written_again_with_a_later_end_in_memory_ends_with_the_routers_first_deadline(
+async def test_a_cooldown_written_again_with_a_later_end_in_memory_holds_the_group_line_until_the_later_end(
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment_states_by_name: Callable[[str], dict[str, float]],
@@ -2718,11 +2708,15 @@ async def test_a_cooldown_written_again_with_a_later_end_in_memory_ends_with_the
     await report_router_cooldowns(router, clock, started, ((0.0, 5.0), (2.0, 10.0)))
 
     clock.now = 6.0
-    RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
-    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
     await complete_naming_the_deployment_by_id(router)
     await await_scheduled_success_logging()
+    after_the_first_end: Final = deployment_states_by_name("dep-1")
+    clock.now = 12.0
+    RoutingContext(router).health().cooldowns.cooldown_store.evict_local("dep-1")
+    await router.acompletion(model="prod-chat", messages=[{"role": "user", "content": "hi"}])
+    await await_scheduled_success_logging()
 
+    assert after_the_first_end == {"gpt-5.4-mini": 0.0, "prod-chat": 2.0}
     assert deployment_states_by_name("dep-1") == {"gpt-5.4-mini": 0.0, "prod-chat": 0.0}
 
 
