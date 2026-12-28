@@ -303,6 +303,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         self._ambiguous_tool_call_indexes: set[int] = set()
         self._streamed_tool_call_ids: list[tuple[int, str]] = []  # mutable-ok: appending keeps long streams linear
         self._joined_tool_call_ids: frozenset[str] = frozenset()
+        self._tool_item_type_by_call_id: dict[str, str] = {}  # mutable-ok: filled per call id as items open
         self._next_output_index: int = 0
         self._final_tool_events_queued: bool = False
         self._sequence_number: int = 0
@@ -385,7 +386,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         if call_id not in self._tool_args_by_call_id:
             self._tool_args_by_call_id[call_id] = ""
             item: Final = build_tool_search_call(call_id, "", "in_progress", execution)
-            self._tool_item_id_by_call_id[call_id] = item.id
+            self._record_tool_item(call_id, item.id, "tool_search_call")
             self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item.model_dump()))
         self._tool_args_by_call_id[call_id] += args_delta
 
@@ -672,7 +673,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if call_id not in self._tool_args_by_call_id:
                 self._tool_args_by_call_id[call_id] = ""
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
-                self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
+                self._record_tool_item(call_id, item_kwargs["id"], item_kwargs["type"])
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             if fn_args_delta:
@@ -747,7 +748,7 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             if is_new_tool_call:
                 self._tool_args_by_call_id[call_id] = ""
                 item_kwargs = self._tool_call_item_kwargs(call_id, fn_name, "", "in_progress")
-                self._tool_item_id_by_call_id[call_id] = item_kwargs["id"]
+                self._record_tool_item(call_id, item_kwargs["id"], item_kwargs["type"])
                 self._queue_output_item_added(output_index, BaseLiteLLMOpenAIResponseObject(**item_kwargs))
 
             final_args = (
@@ -805,9 +806,10 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
         )
         if last_piece is None or last_piece not in self._tool_item_id_by_call_id:
             return
-        if (last_piece in self._tool_search_executions) != (self._tool_search_execution(call_id, fn_name) is not None):
+        item_type: Final = self._tool_call_item_type(call_id, fn_name)
+        if self._tool_item_type_by_call_id.get(last_piece) != item_type:
             return
-        self._tool_item_id_by_call_id[call_id] = self._tool_item_id_by_call_id[last_piece]
+        self._record_tool_item(call_id, self._tool_item_id_by_call_id[last_piece], item_type)
         self._tool_args_by_call_id[call_id] = self._tool_args_by_call_id.get(last_piece, "")
         self._tool_output_index_by_call_id[call_id] = self._get_or_assign_tool_output_index(last_piece)
         self._joined_tool_call_ids = self._joined_tool_call_ids | {call_id}
@@ -815,6 +817,15 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
     def _streamed_tool_call_id_pieces(self) -> tuple[tuple[str, ...], ...]:
         by_index: Final = groupby(sorted(self._streamed_tool_call_ids, key=_piece_index), key=_piece_index)
         return tuple(tuple(call_id for _, call_id in group) for _, group in by_index)
+
+    def _record_tool_item(self, call_id: str, item_id: str, item_type: str) -> None:
+        self._tool_item_id_by_call_id[call_id] = item_id
+        self._tool_item_type_by_call_id[call_id] = item_type
+
+    def _tool_call_item_type(self, call_id: str, fn_name: str) -> str:
+        if self._tool_search_execution(call_id, fn_name) is not None:
+            return "tool_search_call"
+        return "custom_tool_call" if is_custom_tool_call(fn_name, self._custom_tool_names) else "function_call"
 
     def _with_streamed_tool_item_id(self, item: object) -> object:
         call_id: Final[object] = getattr(item, "call_id", None)

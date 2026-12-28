@@ -5154,6 +5154,7 @@ class TestEnsureOutputItemContentPartAdded:
         iterator._ambiguous_tool_call_indexes = set()
         iterator._streamed_tool_call_ids = []
         iterator._joined_tool_call_ids = frozenset()
+        iterator._tool_item_type_by_call_id = {}
         iterator._next_output_index = 0
         iterator._message_output_index = None
         iterator._reasoning_output_index = None

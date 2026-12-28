@@ -1967,6 +1967,41 @@ async def test_split_tool_search_call_whose_pieces_streamed_as_function_calls_fi
 
 @pytest.mark.parametrize("sync_mode", [True, False])
 @pytest.mark.asyncio
+async def test_split_custom_tool_call_whose_pieces_streamed_as_function_calls_keeps_its_item_type(
+    sync_mode: bool,
+) -> None:
+    iterator: Final = LiteLLMCompletionStreamingIterator(
+        model="claude-haiku-5-5",
+        litellm_custom_stream_wrapper=_FakeStreamWrapper(
+            [
+                _tool_call_piece_chunk("call_", "run_", ""),
+                _tool_call_piece_chunk("9f2c", "sql", '{"input": "SELECT 1"}'),
+                _chunk("", finish_reason="tool_calls"),
+            ]
+        ),
+        request_input="Count the users",
+        responses_api_request={"tools": [{"type": "custom", "name": "run_sql"}]},
+        custom_llm_provider="anthropic",
+    )
+
+    events: Final = await _collect_events(iterator, sync_mode)
+
+    announced: Final = {
+        (event.item.id, event.item.type)
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_ADDED
+    }
+    finished: Final = [
+        (event.item.id, event.item.type, getattr(event.item, "call_id", None))
+        for event in events
+        if getattr(event, "type", None) == ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE
+    ]
+    assert [(item_type, call_id) for _, item_type, call_id in finished] == [("custom_tool_call", "call_9f2c")]
+    assert {(item_id, item_type) for item_id, item_type, _ in finished} <= announced
+
+
+@pytest.mark.parametrize("sync_mode", [True, False])
+@pytest.mark.asyncio
 async def test_tool_search_call_whose_name_arrives_split_finishes_with_one_item_id(sync_mode: bool) -> None:
     iterator: Final = LiteLLMCompletionStreamingIterator(
         model="claude-haiku-5-5",
