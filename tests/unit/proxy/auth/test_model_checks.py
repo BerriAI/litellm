@@ -3367,6 +3367,20 @@ def test_a_custom_llm_provider_that_keeps_the_deployment_prefix_lists_only_ids_t
     } == {listed_org_id: _SERVED_ORG_ID}
 
 
+def test_a_blank_custom_llm_provider_lists_the_same_reachable_ids_as_an_unset_one(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = _wildcard_router("openai/*", "openai/*", custom_llm_provider="")
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id)
+        for listed_id in _v1_models(router, "openai/*")
+    } == {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID}
+
+
 def test_a_static_catalog_id_stored_with_the_provider_prefix_still_lists_and_reaches_its_model(
     openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
 ) -> None:

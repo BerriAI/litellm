@@ -14931,6 +14931,33 @@ def test_thinking_false_turns_off_default_thinking_on_openrouter_with_reasoning_
 
 
 @pytest.mark.parametrize(
+    "own_reasoning",
+    [{"reasoning": {"effort": "high"}}, {"extra_body": {"reasoning": {"effort": "high"}}}],
+    ids=["reasoning-param", "extra-body-reasoning"],
+)
+def test_thinking_false_sends_one_effort_to_openrouter_when_the_call_sets_its_own_reasoning(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter, own_reasoning: Mapping[str, object]
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, **own_reasoning)
+
+    assert sent["reasoning"] == {"effort": "high"}
+    assert "reasoning_effort" not in sent
+    assert sent == _chat_body_sent(respx_mock, model, None, None, **own_reasoning)
+
+
+def test_thinking_false_still_turns_thinking_off_on_openrouter_when_reasoning_is_empty(
+    thinking_rows: tuple[str, str, str], respx_mock: respx.MockRouter
+) -> None:
+    model: Final = f"openrouter/anthropic/{thinking_rows[0]}"
+
+    sent: Final = _chat_body_sent(respx_mock, model, None, None, thinking=False, reasoning={})
+
+    assert sent["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize(
     "row, reasoning_effort", [(1, None), (0, "high")], ids=["model-thinks-only-on-request", "level-set"]
 )
 def test_thinking_false_leaves_openrouter_alone_unless_the_model_thinks_by_default_and_no_level_is_set(
@@ -17120,7 +17147,7 @@ def _if_chain_route(model: str, custom_llm_provider: str | None, text_completion
         return "with_provider_config"
     if custom_llm_provider == "groq":
         return "with_provider_config"
-    if custom_llm_provider == "opencode_go":
+    if custom_llm_provider in ("opencode", "opencode_go"):
         return "with_provider_config"
     if custom_llm_provider == "bedrock_mantle":
         return "bedrock_mantle"
