@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MASKED_SECRET, maskFreeTeamPatch, mergePatch, sendsMaskedSecret } from "./teamSavePatch";
+import { MASKED_SECRET, mergePatch, teamSaveRequest } from "./teamSavePatch";
 
 const stored = {
   owner: "platform",
@@ -32,20 +32,19 @@ describe("mergePatch", () => {
   });
 });
 
-describe("maskFreeTeamPatch", () => {
+describe("teamSaveRequest", () => {
   it("should leave the masked settings out of an unrelated save", () => {
-    const patch = maskFreeTeamPatch(stored, {
-      team_id: "t",
-      max_budget: 42,
-      metadata: { ...structuredClone(stored), owner: "infra" },
+    const metadata = { ...structuredClone(stored), owner: "infra" };
+    expect(teamSaveRequest(stored, { team_id: "t", max_budget: 42, metadata })).toEqual({
+      kind: "patch",
+      body: { team_id: "t", max_budget: 42, metadata: { owner: "infra" } },
     });
-    expect(patch).toEqual({ team_id: "t", max_budget: 42, metadata: { owner: "infra" } });
   });
 
   it("should drop metadata when nothing in it changed", () => {
-    expect(maskFreeTeamPatch(stored, { team_id: "t", max_budget: 42, metadata: structuredClone(stored) })).toEqual({
-      team_id: "t",
-      max_budget: 42,
+    expect(teamSaveRequest(stored, { team_id: "t", max_budget: 42, metadata: structuredClone(stored) })).toEqual({
+      kind: "patch",
+      body: { team_id: "t", max_budget: 42 },
     });
   });
 
@@ -54,14 +53,16 @@ describe("maskFreeTeamPatch", () => {
       ...stored,
       secret_manager_settings: { ...stored.secret_manager_settings, aws_region_name: "us-west-2" },
     };
-    expect(maskFreeTeamPatch(stored, { metadata })).toEqual({
-      metadata: { secret_manager_settings: { aws_region_name: "us-west-2" } },
+    expect(teamSaveRequest(stored, { metadata })).toEqual({
+      kind: "patch",
+      body: { metadata: { secret_manager_settings: { aws_region_name: "us-west-2" } } },
     });
   });
 
   it("should remove settings the admin cleared", () => {
-    expect(maskFreeTeamPatch(stored, { metadata: { owner: "platform" } })).toEqual({
-      metadata: { secret_manager_settings: null },
+    expect(teamSaveRequest(stored, { metadata: { owner: "platform" } })).toEqual({
+      kind: "patch",
+      body: { metadata: { secret_manager_settings: null } },
     });
   });
 
@@ -69,30 +70,50 @@ describe("maskFreeTeamPatch", () => {
     ["no stored metadata", null],
     ["no secret manager settings", { owner: "platform" }],
     ["settings without a masked value", { secret_manager_settings: { aws_region_name: "us-east-1" } }],
-  ])("should return null for a team with %s", (_name, metadata) => {
-    expect(maskFreeTeamPatch(metadata, { metadata: { owner: "infra" } })).toBeNull();
+  ])("should keep the full update for a team with %s", (_name, metadata) => {
+    expect(teamSaveRequest(metadata, { metadata: { owner: null } })).toEqual({ kind: "update" });
   });
 
-  it("should return null when the save sends no metadata", () => {
-    expect(maskFreeTeamPatch(stored, { max_budget: 42 })).toBeNull();
-  });
-});
-
-describe("sendsMaskedSecret", () => {
-  const profiles = [{ name: "primary", aws_region_name: "us-east-1", aws_secret_access_key: MASKED_SECRET }];
-  const team = { secret_manager_settings: { profiles } };
-  const patchFor = (profile: Record<string, unknown>) =>
-    maskFreeTeamPatch(team, { metadata: { secret_manager_settings: { profiles: [{ ...profiles[0], ...profile }] } } });
-
-  it("should flag a list edit that carries the mask next to it", () => {
-    expect(sendsMaskedSecret(patchFor({ aws_region_name: "eu-central-1" }) ?? {})).toBe(true);
+  it("should keep the full update when the save sends no metadata", () => {
+    expect(teamSaveRequest(stored, { max_budget: 42 })).toEqual({ kind: "update" });
   });
 
-  it("should pass a list edit whose credential was entered again", () => {
-    expect(sendsMaskedSecret(patchFor({ aws_secret_access_key: "entered-again" }) ?? {})).toBe(false);
+  it.each([
+    ["at the top level", { owner: null }],
+    ["inside a new object", { limits: { daily: null } }],
+  ])("should refuse a new null %s, which the patch route would drop", (_name, change) => {
+    expect(teamSaveRequest(stored, { metadata: { ...stored, ...change } })).toEqual({
+      kind: "refused",
+      reason: "null_value",
+    });
   });
 
-  it("should ignore masks outside the secret manager settings", () => {
-    expect(sendsMaskedSecret({ metadata: { logging: [{ callback_vars: { key: MASKED_SECRET } }] } })).toBe(false);
+  it("should allow a null that is already stored or sits in a list", () => {
+    const team = { ...stored, note: null };
+    expect(teamSaveRequest(team, { metadata: { ...team, tags: [null] } })).toEqual({
+      kind: "patch",
+      body: { metadata: { tags: [null] } },
+    });
+  });
+
+  const profile = { name: "primary", aws_region_name: "us-east-1", aws_secret_access_key: MASKED_SECRET };
+  const listTeam = { secret_manager_settings: { profiles: [profile] } };
+  const saveProfile = (change: Record<string, unknown>) =>
+    teamSaveRequest(listTeam, { metadata: { secret_manager_settings: { profiles: [{ ...profile, ...change }] } } });
+
+  it("should refuse a list edit that carries the mask next to it", () => {
+    expect(saveProfile({ aws_region_name: "eu-central-1" })).toEqual({ kind: "refused", reason: "masked_secret" });
+  });
+
+  it("should send a list edit whose credential was entered again", () => {
+    expect(saveProfile({ aws_secret_access_key: "entered-again" }).kind).toBe("patch");
+  });
+
+  it("should allow a mask outside the secret manager settings", () => {
+    const logging = [{ callback_vars: { key: MASKED_SECRET } }];
+    expect(teamSaveRequest(stored, { metadata: { ...stored, logging } })).toEqual({
+      kind: "patch",
+      body: { metadata: { logging } },
+    });
   });
 });

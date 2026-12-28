@@ -162,7 +162,7 @@ import ResetMemberBudgetsDialog from "./ResetMemberBudgetsDialog";
 import { customBudgetMemberUserIds, shouldPromptMemberBudgetReset } from "./memberBudgetReset";
 import { useMemberBudgetReset } from "./useMemberBudgetReset";
 import { fetchClient } from "@/lib/http/api";
-import { maskFreeTeamPatch, sendsMaskedSecret } from "./teamSavePatch";
+import { teamSaveRequest } from "./teamSavePatch";
 import { captureProxySession } from "@/lib/http/controlPlaneProxy";
 import { BudgetPeriodTooltip } from "@/components/shared/BudgetPeriodTooltip";
 import { codeSamples } from "@/i18n/untranslated/codeSamples";
@@ -1056,21 +1056,28 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     setMemberToDelete(null);
   };
 
-  const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>) => {
+  const persistTeamUpdate = async (token: string, updateData: Record<string, unknown>): Promise<boolean> => {
     // PATCH /team/{team_id} turns team admins away, so their saves stay on POST /team/update
-    const patch =
-      teamEditAccess.kind === "team_admin" ? null : maskFreeTeamPatch(teamData?.team_info.metadata, updateData);
-    if (patch === null) {
+    const request =
+      teamEditAccess.kind === "team_admin"
+        ? { kind: "update" as const }
+        : teamSaveRequest(teamData?.team_info.metadata, updateData);
+    if (request.kind === "refused") {
+      toast.error(
+        request.reason === "null_value"
+          ? t("teams.teamInfo.toasts.nullMetadataValue")
+          : t("teams.teamInfo.toasts.reenterMaskedSecret"),
+      );
+      return false;
+    }
+    if (request.kind === "update") {
       await teamUpdateCall(token, updateData);
-    } else if (sendsMaskedSecret(patch)) {
-      const message = t("teams.teamInfo.toasts.reenterMaskedSecret");
-      toast.error(message);
-      throw new Error(message);
     } else {
-      await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: patch });
+      await fetchClient.PATCH("/team/{team_id}", { params: { path: { team_id: teamId } }, body: request.body });
     }
     void queryClient.invalidateQueries({ queryKey: organizationKeys.all });
     void invalidateTeamQueries(queryClient);
+    return true;
   };
 
   const memberBudgetReset = useMemberBudgetReset({
@@ -1078,7 +1085,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
       if (!accessToken) return;
       setIsTeamSaving(true);
       try {
-        await persistTeamUpdate(accessToken, updateData);
+        if (!(await persistTeamUpdate(accessToken, updateData))) throw new Error("Team settings were not saved");
         setMemberDefaultsEditorTeamId(null);
       } finally {
         setIsTeamSaving(false);
@@ -1103,7 +1110,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
     if (!accessToken) return;
     setIsTeamSaving(true);
     try {
-      await persistTeamUpdate(accessToken, { team_id: teamId, ...changes });
+      if (!(await persistTeamUpdate(accessToken, { team_id: teamId, ...changes }))) return;
       closeEditor();
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();
@@ -1163,7 +1170,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
 
     setIsTeamSaving(true);
     try {
-      await persistTeamUpdate(accessToken, updateData);
+      if (!(await persistTeamUpdate(accessToken, updateData))) return;
       setMemberDefaultsEditorTeamId(null);
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();
@@ -1434,7 +1441,7 @@ const TeamInfoView: React.FC<TeamInfoProps> = ({
         }
       }
 
-      await persistTeamUpdate(accessToken, updateData);
+      if (!(await persistTeamUpdate(accessToken, updateData))) return;
       setIsEditing(false);
       toast.success(t("teams.teamInfo.toasts.settingsUpdated"));
       await fetchTeamInfo();

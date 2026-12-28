@@ -1713,7 +1713,7 @@ async def test_delete_organization_hides_the_credentials_of_teams_in_its_respons
     from litellm.proxy.management_endpoints.organization_endpoints import delete_organization
     from tests.unit.redis.stores.spend_counters_double import FakeSpendCounters
 
-    now: Final = datetime.now(timezone.utc)
+    now: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
     deleted_row: Final = LiteLLM_OrganizationTableWithMembers(
         organization_id="org-doomed",
         budget_id="budget-1",

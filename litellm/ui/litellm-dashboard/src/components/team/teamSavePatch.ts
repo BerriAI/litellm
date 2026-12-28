@@ -34,23 +34,34 @@ const holdsMaskedSecret = (value: unknown): boolean => {
   return Object.values(value).some(holdsMaskedSecret);
 };
 
-/**
- * The PATCH /team/{team_id} body for a save, or null when the team shows no masked secret.
- *
- * During a rolling upgrade a save can reach an older proxy, which stores a mask it is sent in place of the
- * credential. Sending only what changed keeps the masks out of the request.
- */
-export const maskFreeTeamPatch = (
-  storedMetadata: JsonObject | null | undefined,
-  updateData: JsonObject,
-): JsonObject | null => {
-  const { metadata, ...fields } = updateData;
-  if (!isJsonObject(metadata) || !isJsonObject(storedMetadata)) return null;
-  if (!holdsMaskedSecret(storedMetadata.secret_manager_settings)) return null;
-  const changes = mergePatch(storedMetadata, metadata);
-  return Object.keys(changes).length > 0 ? { ...fields, metadata: changes } : fields;
+/** A merge patch reads null as "remove this key", so it can store one only inside a list. */
+const addsNull = (stored: unknown, wanted: unknown): boolean => {
+  if (wanted === null) return stored !== null;
+  if (!isJsonObject(wanted)) return false;
+  const storedFields = isJsonObject(stored) ? stored : {};
+  return Object.entries(wanted).some(([key, value]) => addsNull(storedFields[key], value));
 };
 
-/** An edited list goes out whole, so a mask next to the edit goes with it and an older proxy would store it. */
-export const sendsMaskedSecret = (patch: JsonObject): boolean =>
-  isJsonObject(patch.metadata) && holdsMaskedSecret(patch.metadata.secret_manager_settings);
+export type TeamSaveRequest =
+  | { kind: "update" }
+  | { kind: "patch"; body: JsonObject }
+  | { kind: "refused"; reason: "masked_secret" | "null_value" };
+
+/**
+ * How to save a team without sending back the masked secrets it shows.
+ *
+ * During a rolling upgrade a save can reach an older proxy, which stores a mask it is sent in place of the
+ * credential. PATCH /team/{team_id} takes only what changed, so the masks stay out of the request.
+ */
+export const teamSaveRequest = (
+  storedMetadata: JsonObject | null | undefined,
+  updateData: JsonObject,
+): TeamSaveRequest => {
+  const { metadata, ...fields } = updateData;
+  if (!isJsonObject(metadata) || !isJsonObject(storedMetadata)) return { kind: "update" };
+  if (!holdsMaskedSecret(storedMetadata.secret_manager_settings)) return { kind: "update" };
+  if (addsNull(storedMetadata, metadata)) return { kind: "refused", reason: "null_value" };
+  const changes = mergePatch(storedMetadata, metadata);
+  if (holdsMaskedSecret(changes.secret_manager_settings)) return { kind: "refused", reason: "masked_secret" };
+  return { kind: "patch", body: Object.keys(changes).length > 0 ? { ...fields, metadata: changes } : fields };
+};

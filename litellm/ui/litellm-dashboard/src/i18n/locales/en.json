@@ -18400,6 +18400,7 @@
         "settingsUpdated": "Team settings updated successfully",
         "invalidSecretManagerJson": "Invalid JSON in secret manager settings",
         "reenterMaskedSecret": "This edit would send a masked secret manager credential. Enter the credential again, then save",
+        "nullMetadataValue": "A new null in Metadata cannot be saved for this team. Remove the field or give it a value",
         "invalidPerModelEstimatesJson": "Invalid JSON in estimated output tokens per model",
         "adminEditingDisabledTitle": "Team admins cannot edit team settings on this proxy",
         "adminEditingDisabledDescription": "Ask a proxy admin to enable fields under Settings > UI > Team admin editable fields."
