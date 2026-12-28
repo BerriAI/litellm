@@ -1325,6 +1325,46 @@ async def test_a_file_with_no_count_is_charged_at_least_one_request_per_row_it_h
     assert "requests" in str(refused.value.detail)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("file_kind", ["managed", "uploaded straight to Google"])
+async def test_a_size_estimate_is_charged_to_the_batch_model_output_limit(
+    openai_files: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, file_kind: str
+):
+    rows: Final = _batch_rows(tuple(f"Say hi number {i}" for i in range(8)))
+    size: Final = len(_rows_jsonl(rows))
+    file_id: Final = (
+        _gemini_managed_file_id("uncounted-otpm")
+        if file_kind == "managed"
+        else f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}"
+    )
+    if file_kind == "managed":
+        await _install_gemini_managed_file(openai_files, monkeypatch, file_id, None, uploaded_bytes=size)
+    else:
+        _gemini_proxy_without_a_file_table(monkeypatch)
+        openai_files.get(f"https://generativelanguage.googleapis.com/v1beta/{_GEMINI_PROVIDER_FILE}").mock(
+            return_value=httpx.Response(
+                200, json={"name": _GEMINI_PROVIDER_FILE, "sizeBytes": str(size), "createTime": "2026-12-25T00:00:00Z"}
+            )
+        )
+    _, _, batch_limiter = _make_limiters()
+
+    with pytest.raises(HTTPException) as refused:
+        await batch_limiter.async_pre_call_hook(
+            user_api_key_dict=UserAPIKeyAuth(
+                api_key=hash_token("sk-gemini-otpm"),
+                user_id="test-user-regression",
+                team_id="team-owner",
+                metadata={"model_otpm_limit": {"gemini-batch": 10}},
+            ),
+            cache=DualCache(),
+            data={"input_file_id": file_id, "model": "gemini-batch"},
+            call_type="acreate_batch",
+        )
+
+    assert refused.value.status_code == 429
+    assert "gemini-batch" in str(refused.value.detail)
+
+
 _NEXT_PROXY_FILE: Final = "file-next123"
 _NEXT_PROXY_DEPLOYMENTS: Final[list[dict[str, object]]] = [
     {

@@ -1327,12 +1327,11 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             # For managed files the unified file id encodes the proxy model
             # alias(es) the file was uploaded for; auth validates against those.
             target_model_names: Final = get_models_from_unified_file_id(is_managed_file) if is_managed_file else []
+            routing_model: Final = (
+                (self._get_file_bound_batch_model(data) or _batch_create_routing_model(data)) if data else None
+            )
             routing_alias_by_row_model: Final = (
-                MappingProxyType({})
-                if is_managed_file
-                else self._routing_alias_by_row_model(
-                    (self._get_file_bound_batch_model(data) or _batch_create_routing_model(data)) if data else None
-                )
+                MappingProxyType({}) if is_managed_file else self._routing_alias_by_row_model(routing_model)
             )
             summary: Final = await self._batch_input_summary(
                 file_id=file_id,
@@ -1340,6 +1339,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
                 custom_llm_provider=custom_llm_provider,
                 user_api_key_dict=user_api_key_dict,
                 data=data or {},
+                routing_model=routing_model,
             )
             usage, models = _usage_of(
                 summary, routing_alias_by_row_model, no_max_tokens_output_floor(min_configured_otpm_limit)
@@ -1383,9 +1383,12 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         custom_llm_provider: str,
         user_api_key_dict: UserAPIKeyAuth | None,
         data: Mapping[str, object],
+        routing_model: str | None = None,
     ) -> BatchInputFileSummary:
         if is_managed_file and user_api_key_dict is not None:
-            return await self._managed_file_summary(file_id=file_id, user_api_key_dict=user_api_key_dict)
+            return await self._managed_file_summary(
+                file_id=file_id, user_api_key_dict=user_api_key_dict, routing_model=routing_model
+            )
         provider_file_id, fetch_kwargs = await self._resolve_batch_input_file_fetch_params(
             file_id=file_id,
             custom_llm_provider=custom_llm_provider,
@@ -1413,7 +1416,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         return _size_estimate(
             file_id,
             _recorded_size(row) or await _provider_file_size(file_id, provider_file_id, fetch_kwargs),
-            decode_model_from_file_id(file_id),
+            routing_model,
         )
 
     async def _enforce_batch_file_model_access(
@@ -1541,6 +1544,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
         self,
         file_id: str,
         user_api_key_dict: UserAPIKeyAuth,
+        routing_model: str | None = None,
     ) -> BatchInputFileSummary:
         """
         Count a managed file through the managed files hook, which holds its owner and its provider copies.
@@ -1582,7 +1586,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             else ()
         )
         if readabilities and all(readability == "never_served" for readability in readabilities):
-            return _size_estimate(file_id, _recorded_size(row), None)
+            return _size_estimate(file_id, _recorded_size(row), routing_model)
 
         try:
             file_content: Final = await managed_files_obj.afile_content(
@@ -1592,7 +1596,7 @@ class _PROXY_BatchRateLimiter(CustomLogger):
             )
         except Exception as e:  # noqa: BLE001  # any failed read refuses the batch or, for copies no provider surely serves, estimates
             if _estimated_when_unread(readabilities):
-                return _size_estimate(file_id, _recorded_size(row), None)
+                return _size_estimate(file_id, _recorded_size(row), routing_model)
             raise _provider_read_refusal(file_id, e, reupload=False) from e
         return _summary_of_content(file_id, file_content)
 
