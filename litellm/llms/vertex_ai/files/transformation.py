@@ -48,6 +48,8 @@ from litellm.litellm_core_utils.prompt_templates.file_id_utils import (
     extract_file_data,
     extract_file_metadata,
 )
+from litellm.litellm_core_utils.prompt_templates.image_handling import links_image_url_or_file_data_starting_with
+from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import string_field
 from litellm.litellm_core_utils.tool_fields import hosted_mcp_batch_row_remedy, tool_params_without_hosted_mcp
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.transformation import ANTHROPIC_TOOL_NAME_REVERSE_MAP_KEY
@@ -90,6 +92,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation import (
     embed_content_config_fields,
+    inputs_per_embedding,
     transform_openai_input_gemini_embed_content,
     vertex_batch_row_audio_track_extraction_enabled,
 )
@@ -108,7 +111,7 @@ from litellm.types.llms.openai import (
     OpenAIFilesPurpose,
     PathLike,
 )
-from litellm.types.llms.vertex_ai import GcsBucketResponse, GeminiEmbeddingElement, GeminiEmbeddingInput
+from litellm.types.llms.vertex_ai import GcsBucketResponse
 from litellm.types.utils import (
     Embedding,
     EmbeddingResponse,
@@ -122,6 +125,7 @@ from ..common_utils import VertexAIError
 from ..vertex_llm_base import VertexBase
 
 _GCP_LABEL_VALUE_MAX_LEN: Final = 63
+_CUSTOM_ID_LABEL_PREFIX: Final = "id-"
 _CUSTOM_ID_RAW_LABEL_PREFIX: Final = "b32_"
 _VERTEX_BATCH_KEY_FIELD: Final = "key"
 _MANAGED_GCS_MODEL_PATH_PATTERN: Final = re.compile(r"publishers/[^/]+/models/([^/?]+)")
@@ -307,9 +311,12 @@ def _set_litellm_batch_custom_id_labels(labels: dict[str, str], custom_id: objec
     ``litellm_custom_id`` is GCP-label-safe (may alter casing and characters).
     ``litellm_custom_id_raw`` encodes the original string for
     round-trip correlation in batch output transforms.
+
+    Vertex loads the file through BigQuery, which types a quoted value such as "1", "true" or "2026-01-31" as a
+    number, boolean or date, and a label map holding one fails the row, so the readable label keeps an ``id-`` prefix.
     """
     custom_id_str: Final = str(custom_id)
-    labels["litellm_custom_id"] = _sanitize_gcp_label_value(custom_id_str)
+    labels["litellm_custom_id"] = _sanitize_gcp_label_value(f"{_CUSTOM_ID_LABEL_PREFIX}{custom_id_str}")
     raw_label_chunks: Final = _encode_gcp_label_value_chunks(custom_id_str)
     labels["litellm_custom_id_raw"] = raw_label_chunks[0]
     for index, raw_label_chunk in enumerate(raw_label_chunks[1:], start=1):
@@ -337,23 +344,27 @@ def _get_litellm_batch_custom_id(vertex_output_row: Mapping[str, object]) -> str
 
 
 def _get_litellm_batch_custom_id_from_labels(labels: Mapping[str, object] | None) -> str:
-    """Prefer encoded custom_id when present (see _set_litellm_batch_custom_id_labels)."""
+    """
+    Prefer encoded custom_id when present (see _set_litellm_batch_custom_id_labels).
+
+    Vertex echoes a null for every label key another row in the file set, so only string values count.
+    """
     if not labels:
         return "unknown"
     raw: Final = labels.get("litellm_custom_id_raw")
-    if raw:
-        raw_chunks: Final = [str(raw)]
+    if isinstance(raw, str) and raw:
         chunk_prefix: Final = "litellm_custom_id_raw_"
-        indexed_chunks: Final[list[tuple[int, str]]] = []
-        for key, value in labels.items():
-            if key.startswith(chunk_prefix) and key[len(chunk_prefix) :].isdigit():
-                indexed_chunks.append((int(key[len(chunk_prefix) :]), str(value)))
-        raw_chunks.extend(raw_label_chunk for _, raw_label_chunk in sorted(indexed_chunks, key=lambda item: item[0]))
-        decoded: Final = _decode_gcp_label_value_chunks(raw_chunks)
-        if decoded is not None:
-            return decoded
-        return str(raw)
-    return str(labels.get("litellm_custom_id", "unknown"))
+        indexed_chunks: Final = sorted(
+            (int(key[len(chunk_prefix) :]), value)
+            for key, value in labels.items()
+            if key.startswith(chunk_prefix) and key[len(chunk_prefix) :].isdigit() and isinstance(value, str)
+        )
+        decoded: Final = _decode_gcp_label_value_chunks(
+            [raw, *(raw_label_chunk for _, raw_label_chunk in indexed_chunks)]
+        )
+        return raw if decoded is None else decoded
+    readable: Final = labels.get("litellm_custom_id")
+    return "unknown" if readable is None else str(readable)
 
 
 def _is_vertex_embeddings_batch_output_row(vertex_output_row: Mapping[str, object]) -> bool:
@@ -724,30 +735,6 @@ def _is_responses_batch_entry(openai_entry: Mapping[str, object]) -> bool:
     return path == "responses" or path.endswith("/responses")
 
 
-def _own_embedding_input(
-    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
-) -> GeminiEmbeddingInput:
-    if isinstance(element, (str, list)):
-        return element
-    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
-    return file_block_alone
-
-
-def _openai_embedding_input_elements(
-    embedding_input: GeminiEmbeddingInput,
-) -> tuple[GeminiEmbeddingInput, ...]:
-    """
-    Split an OpenAI `input` into the elements that each get their own embedding.
-
-    A string or a file content block is one embedding, a flat array is one embedding
-    per element, and a nested array is one combined embedding per inner array,
-    matching the online `batchEmbedContents` path.
-    """
-    if isinstance(embedding_input, list):
-        return tuple(_own_embedding_input(element) for element in embedding_input)
-    return (embedding_input,)
-
-
 def _vertex_batch_embeddings_key(custom_id: str, index: int, total: int) -> str:
     """
     The top-level `key` Vertex echoes back on an embeddings row.
@@ -756,9 +743,10 @@ def _vertex_batch_embeddings_key(custom_id: str, index: int, total: int) -> str:
     carries the element index and the group size; `_split_vertex_batch_key` reads them
     back out. The `custom_id` is percent-encoded so that a customer one ending in
     `#<index>/<total>` cannot be mistaken for that tag, which would merge two entries.
+    A single row carries the tag too, since Vertex loads the file through BigQuery, which
+    types a key column of values such as "007" as numbers and drops the leading zeros.
     """
-    encoded_custom_id = quote(custom_id, safe="")
-    return encoded_custom_id if total < 2 else f"{encoded_custom_id}#{index}/{total}"
+    return f"{quote(custom_id, safe='')}#{index}/{total}"
 
 
 def _vertex_embed_content_config(embed_content_request: Mapping[str, object]) -> Mapping[str, object]:
@@ -823,7 +811,7 @@ def _openai_batch_jsonl_entry_to_vertex_embeddings_rows(
     if embedding_input is None:
         raise ValueError("`input` is required on /v1/embeddings batch requests, but was not provided")
 
-    elements = _openai_embedding_input_elements(embedding_input)
+    elements = inputs_per_embedding(embedding_input)
     if not elements:
         raise ValueError("`input` on /v1/embeddings batch requests must not be empty")
 
@@ -878,13 +866,25 @@ def _names_the_response_format_tool(tool: object) -> bool:
             return False
 
 
+_CLAUDE_MEDIA_DOWNLOADING_ROLES: Final = frozenset(("user", "tool", "function"))
+_CLAUDE_DOWNLOADED_LINK_PREFIX: Final = "http"
+
+
+def _claude_conversion_downloads_media(messages: Iterable[AllMessageValues]) -> bool:
+    return links_image_url_or_file_data_starting_with(
+        (message for message in messages if string_field(message, "role") in _CLAUDE_MEDIA_DOWNLOADING_ROLES),
+        _CLAUDE_DOWNLOADED_LINK_PREFIX,
+    )
+
+
 def _openai_batch_jsonl_entry_to_vertex_anthropic_row(
     custom_id: object,
     messages: list[AllMessageValues],
     request_params: Mapping[str, object],
     model: str,
     deployment_params: Mapping[str, object],
-) -> Mapping[str, object]:
+    fetch_media: bool = True,
+) -> "Mapping[str, object] | _UnconvertedMediaBatchLine":
     """
     Transforms an OpenAI chat batch entry into the Anthropic Messages row Vertex batches Claude with,
     `{"custom_id": ..., "request": {"messages": [...], "anthropic_version": "vertex-2023-10-16", "max_tokens": ...}}`
@@ -920,6 +920,8 @@ def _openai_batch_jsonl_entry_to_vertex_anthropic_row(
             key: value for key, value in chat_params.items() if key not in _CLAUDE_BATCH_ROW_FIXED_PARAMS
         },
     )
+    if not fetch_media and _claude_conversion_downloads_media(messages):
+        return _UnconvertedMediaBatchLine()
     request_state: Final[dict[str, object]] = {"drop_params": drop_params}
     anthropic_request: Final[Mapping[str, object]] = config.transform_request(
         model=bare_model,
@@ -1478,18 +1480,16 @@ def _openai_batch_jsonl_entry_to_vertex_line(
     if not fetch_media and openai_messages_may_need_sync_media_fetch(chat_messages, "vertex_ai", model):
         return _UnconvertedMediaBatchLine()
     if is_anthropic_model:
-        return _VertexBatchLine(
-            rows=(
-                _openai_batch_jsonl_entry_to_vertex_anthropic_row(
-                    custom_id=openai_entry.get("custom_id"),
-                    messages=chat_messages,
-                    request_params={
-                        key: value for key, value in chat_request_body.items() if key not in ("model", "messages")
-                    },
-                    model=model,
-                    deployment_params=deployment_params,
-                ),
-            )
+        claude_row: Final = _openai_batch_jsonl_entry_to_vertex_anthropic_row(
+            custom_id=openai_entry.get("custom_id"),
+            messages=chat_messages,
+            request_params={key: value for key, value in chat_request_body.items() if key not in ("model", "messages")},
+            model=model,
+            deployment_params=deployment_params,
+            fetch_media=fetch_media,
+        )
+        return (
+            claude_row if isinstance(claude_row, _UnconvertedMediaBatchLine) else _VertexBatchLine(rows=(claude_row,))
         )
     drop_params: Final = row_or_deployment_drop_params(entry_body, deployment_params.get("drop_params"))
     vertex_request_body: Final = transform_request_body(
@@ -2504,7 +2504,7 @@ class VertexAIFilesConfig(VertexBase, BaseFilesConfig):
 
         Vertex AI batch output format (predictions.jsonl):
         {
-          "request": {"contents": [...], "labels": {"litellm_custom_id": "request-1", "litellm_custom_id_raw": "..."}},
+          "request": {"contents": [...], "labels": {"litellm_custom_id": "id-request-1", "litellm_custom_id_raw": "..."}},
           "status": "",
           "response": {"candidates": [...], "modelVersion": "gemini-2.5-flash", ...},
           "processed_time": "2026-04-13T10:18:18.102004+00:00"

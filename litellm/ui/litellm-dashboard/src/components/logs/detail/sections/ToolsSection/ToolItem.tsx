@@ -17,6 +17,7 @@ interface ToolItemProps {
 export function ToolItem({ tool }: ToolItemProps) {
   const { t } = useTranslation();
   const [expanded, setExpanded] = useState(false);
+  const calledLabel = tool.called ? "logs.detail.tools.called" : "logs.detail.tools.notCalled";
 
   return (
     <div className="overflow-hidden rounded-lg border border-border">
@@ -37,7 +38,7 @@ export function ToolItem({ tool }: ToolItemProps) {
 
         <div className="flex items-center gap-2">
           <Badge variant={tool.called ? "default" : "secondary"}>
-            {tool.called ? t("logs.detail.tools.called") : t("logs.detail.tools.notCalled")}
+            {t(tool.called === null ? "logs.detail.tools.unattributedCall" : calledLabel)}
           </Badge>
           {expanded ? (
             <ChevronDown className="size-3 text-muted-foreground" />

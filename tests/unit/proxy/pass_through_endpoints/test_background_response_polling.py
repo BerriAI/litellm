@@ -186,6 +186,7 @@ async def _swept(
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=poll_headers,
+        resumes=lambda creator: True,
     )
     await asyncio.gather(*polls)
     return len(polls)
@@ -685,6 +686,7 @@ async def test_a_restart_resumes_interactions_with_their_own_credential_and_open
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=_credential,
+        resumes=lambda creator: True,
         interaction_poll_headers=google_credential,
     )
     await asyncio.gather(*polls)
@@ -719,6 +721,7 @@ async def test_interactions_without_a_credential_do_not_use_up_a_sweeps_poll_slo
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=_credential,
+        resumes=lambda creator: True,
         interaction_poll_headers=google_credential,
     )
     await asyncio.gather(*polls)
@@ -740,6 +743,7 @@ async def test_a_sweep_that_does_not_resume_interactions_leaves_them_for_the_swe
         settle=_Settled(),
         api_base="https://api.openai.com/",
         poll_headers=_credential,
+        resumes=lambda creator: True,
         interaction_poll_headers=google_credential,
         resumes_interactions=False,
     )
@@ -763,6 +767,7 @@ async def test_a_restart_with_only_interactions_to_resume_reads_no_openai_creden
         settle=settled,
         api_base="https://api.openai.com/",
         poll_headers=_failed_token_exchange,
+        resumes=lambda creator: True,
         interaction_poll_headers=google_credential,
     )
     await asyncio.gather(*polls)

@@ -4,7 +4,7 @@ use litellm_python_compat::{Value as PythonValue, number, pydantic, unicode::iss
 
 use crate::{
     Error, Expected,
-    endpoint::{Limits, Overlay, Rule},
+    endpoint::{Limits, Overlay, PRISMA_CONNECT_TIMEOUT_SECONDS, Rule},
 };
 
 const DEFAULT_CONNECTION_LIMIT: u64 = 10;
@@ -30,6 +30,7 @@ macro_rules! configured {
 pub(crate) struct PoolSettings {
     pub connection_limit: u32,
     pub pool_timeout: f64,
+    pub connect_timeout: Option<f64>,
     pub socket_timeout: Option<f64>,
     pub idle_lifetime: f64,
     pub unnamed_statements: bool,
@@ -77,6 +78,7 @@ impl PoolSettings {
                 expected: Expected::PositiveInteger,
             })?,
             pool_timeout,
+            connect_timeout: general.database_connect_timeout,
             socket_timeout: general.database_socket_timeout,
             idle_lifetime: general
                 .database_max_idle_connection_lifetime
@@ -96,6 +98,10 @@ impl PoolSettings {
         self.overlay(Limits {
             max_connections: Rule::OverUrl(self.connection_limit),
             acquire_timeout: Rule::OverUrl(Some(self.pool_timeout)),
+            connect_timeout: match self.connect_timeout {
+                Some(seconds) => Rule::OverUrl(Some(seconds)),
+                None => Rule::UnderUrl(Some(PRISMA_CONNECT_TIMEOUT_SECONDS)),
+            },
             idle_timeout: Rule::UnderUrl(Some(self.idle_lifetime)),
             socket_timeout: Rule::OverUrl(self.socket_timeout),
         })
@@ -105,6 +111,10 @@ impl PoolSettings {
         self.overlay(Limits {
             max_connections: Rule::UnderUrl(self.connection_limit),
             acquire_timeout: Rule::UnderUrl(Some(self.pool_timeout)),
+            connect_timeout: Rule::UnderUrl(Some(
+                self.connect_timeout
+                    .unwrap_or(PRISMA_CONNECT_TIMEOUT_SECONDS),
+            )),
             idle_timeout: Rule::UnderUrl(Some(self.idle_lifetime)),
             socket_timeout: Rule::UnderUrl(self.socket_timeout),
         })

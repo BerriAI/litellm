@@ -191,7 +191,7 @@ def test_configured_passthrough_spend_row_matches_native_route_tags_and_spend_lo
         native_row: Final = _spend_row(digest, "acompletion")
         passthrough_row: Final = _spend_row(digest, "pass_through_endpoint")
         expected: Final = [f"key-{marker}", f"team-{marker}", f"project-{marker}", f"caller-{marker}"]
-        assert _policy_tags(native_row) == [*expected, "litellm:ai-tool:user-agent:integration-tags"], native_row
+        assert _policy_tags(native_row) == expected, native_row
         assert _policy_tags(passthrough_row) == expected, passthrough_row
         assert _spend_logs_metadata(native_row) == {"cost_center": marker, "team_field": marker}, native_row
         assert _spend_logs_metadata(passthrough_row) == {"cost_center": marker, "team_field": marker}, passthrough_row
@@ -379,7 +379,6 @@ def test_native_routes_carry_key_team_project_and_caller_tags_and_key_over_team_
             f"team-{marker}",
             f"project-{marker}",
             f"caller-{marker}",
-            "litellm:ai-tool:user-agent:integration-tags",
         ], rows
         assert _spend_logs_metadata(rows[0]) == {"cost_center": marker, "team_field": marker}, rows
 
@@ -665,6 +664,7 @@ def test_renaming_a_subpath_endpoint_moves_both_routes_keeps_stored_fields_and_n
             "cost_per_request": 0.0,
             "timeout": None,
             "preserve_trace_context": False,
+            "strip_litellm_params": True,
             "auth": True,
             "guardrails": None,
             "is_from_config": False,
@@ -790,3 +790,124 @@ def test_deleted_configured_endpoint_leaves_readback_storage_and_runtime_and_tea
         refused: Final = candidate.request("POST", str(hidden["path"]), {"input": marker})
         assert refused.status_code == 404, refused.text
         assert wire.drain() == ()
+
+
+def test_configured_passthrough_header_spend_logs_metadata_matches_native_route(gateway: Gateway) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(_echo_upstream(marker)) as wire, gateway.scenario() as scenario:
+        model: Final = scenario.model(api_base=wire.url + "/v1")
+        path: Final = _configured_passthrough(gateway, scenario, marker, wire.url + "/echo", auth=True)
+        team: Final = scenario.team()
+        key: Final = scenario.key(team_id=team, models=[model], allowed_passthrough_routes=[path])
+        digest: Final = _digest(key)
+        headers: Final = {
+            "x-litellm-tags": f"caller-{marker}",
+            "x-litellm-spend-logs-metadata": json.dumps({"feature": f"pt-{marker}"}),
+        }
+        body: Final[dict[str, JsonValue]] = {"model": model, "messages": [{"role": "user", "content": marker}]}
+
+        native: Final = gateway.request("POST", "/v1/chat/completions", body, key=key, headers=headers)
+        assert native.status_code == 200, native.text
+        passthrough: Final = gateway.request("POST", path, body, key=key, headers=headers)
+        assert passthrough.status_code == 200, passthrough.text
+
+        native_row: Final = _spend_row(digest, "acompletion")
+        passthrough_row: Final = _spend_row(digest, "pass_through_endpoint")
+        assert _policy_tags(native_row) == [f"caller-{marker}"], native_row
+        assert _policy_tags(passthrough_row) == [f"caller-{marker}"], passthrough_row
+        assert _spend_logs_metadata(native_row) == {"feature": f"pt-{marker}"}, native_row
+        assert _spend_logs_metadata(passthrough_row) == {"feature": f"pt-{marker}"}, passthrough_row
+
+
+def test_configured_passthrough_header_spend_logs_metadata_merges_over_key_and_team_and_overrides_body(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(_echo_upstream(marker)) as wire, gateway.scenario() as scenario:
+        path: Final = _configured_passthrough(gateway, scenario, marker, wire.url + "/echo", auth=True)
+        key, digest = _tagged_key(scenario, marker, allowed_passthrough_routes=[path])
+        body: Final[dict[str, JsonValue]] = {
+            "stream": True,
+            "messages": [{"role": "user", "content": marker}],
+            "metadata": {"spend_logs_metadata": {"cost_center": "from-body", "body_only": "dropped"}},
+        }
+        headers: Final = {
+            "x-litellm-spend-logs-metadata": json.dumps({"feature": marker, "cost_center": f"header-{marker}"}),
+        }
+        response: Final = gateway.request("POST", path, body, key=key, headers=headers)
+        assert response.status_code == 200, response.text
+        assert response.content == b"".join(_chat_stream_frames(marker)), response.text
+        row: Final = _spend_row(digest, "pass_through_endpoint")
+        assert _spend_logs_metadata(row) == {
+            "feature": marker,
+            "cost_center": f"header-{marker}",
+            "team_field": marker,
+        }, row
+
+
+def test_configured_passthrough_invalid_header_spend_logs_metadata_falls_back_to_key_and_team(
+    gateway: Gateway,
+) -> None:
+    marker: Final = uuid.uuid4().hex
+    with wire_server(_echo_upstream(marker)) as wire, gateway.scenario() as scenario:
+        path: Final = _configured_passthrough(gateway, scenario, marker, wire.url + "/echo", auth=True)
+        key, digest = _tagged_key(scenario, marker, allowed_passthrough_routes=[path])
+        response: Final = gateway.request(
+            "POST",
+            path,
+            {"messages": [{"role": "user", "content": marker}]},
+            key=key,
+            headers={"x-litellm-spend-logs-metadata": "not-valid-json"},
+        )
+        assert response.status_code == 200, response.text
+        row: Final = _spend_row(digest, "pass_through_endpoint")
+        assert _spend_logs_metadata(row) == {"cost_center": marker, "team_field": marker}, row
+
+
+def test_anthropic_passthrough_header_spend_logs_metadata_populates_spend_row(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    marker: Final = uuid.uuid4().hex
+
+    def respond(request: Request) -> Reply:
+        assert request.method == "POST" and request.target == "/v1/messages", request
+        assert request.headers["x-api-key"] == "synthetic-anthropic-key"
+        return Reply(body=json.dumps(_anthropic_reply(marker)).encode())
+
+    config: Final = tmp_path / "proxy_config.yaml"
+    config.write_text(
+        "model_list: []\n"
+        "general_settings:\n"
+        "  master_key: os.environ/LITELLM_MASTER_KEY\n"
+        "  database_url: os.environ/DATABASE_URL\n"
+        "  store_model_in_db: true\n"
+        "  disable_spend_logs: false\n"
+        "  proxy_batch_write_at: 1\n"
+        "router_settings:\n"
+        "  disable_cooldowns: true\n"
+    )
+    with wire_server(respond) as wire:
+        overrides: Final = {"ANTHROPIC_API_BASE": wire.url, "ANTHROPIC_API_KEY": "synthetic-anthropic-key"}
+        with owned_proxy(gateway, tmp_path, overrides, config=config) as candidate, candidate.scenario() as scenario:
+            team: Final = scenario.team()
+            key: Final = scenario.key(team_id=team)
+            response: Final = candidate.request(
+                "POST",
+                "/anthropic/v1/messages",
+                {
+                    "model": "claude-sonnet-4-5",
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": marker}],
+                },
+                key=key,
+                headers={
+                    "x-litellm-tags": f"caller-{marker}",
+                    "X-LiteLLM-Spend-Logs-Metadata": json.dumps({"feature": f"anthropic-{marker}"}),
+                },
+            )
+            assert response.status_code == 200, response.text
+            assert json.loads(response.content) == _anthropic_reply(marker)
+            row: Final = _spend_row(_digest(key), "pass_through_endpoint")
+            assert _policy_tags(row) == [f"caller-{marker}"], row
+            assert _spend_logs_metadata(row) == {"feature": f"anthropic-{marker}"}, row
+

@@ -26,7 +26,7 @@ from pydantic import JsonValue
 
 OPERATION: Final = "gen_ai.operation.name"
 TAGS: Final = ["agent:orders", "run:r1"]
-EXPECTED_TRACE_TAGS: Final = [*TAGS, "litellm:ai-tool:user-agent:python-httpx"]
+EXPECTED_TRACE_TAGS: Final = TAGS
 CONFIG_TEAM: Final = f"lf-config-team-{uuid.uuid4().hex[:8]}"
 FAIL: Final = "please-fail"
 

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 from apscheduler.triggers import cron  # pyright: ignore[reportMissingTypeStubs, reportUnknownVariableType]  # untyped
 from pydantic import AwareDatetime, BaseModel, ConfigDict, TypeAdapter
 
-from litellm._logging import verbose_proxy_logger
+from litellm._logging import verbose_db_logger
 from litellm.constants import (
     SCHEDULED_JOB_RUN_HISTORY_LIMIT,
     SCHEDULED_JOB_TICK_TIMEOUT_SECONDS,
@@ -311,7 +311,7 @@ class ScheduledJobRunner:
         try:
             return await self._plan_and_claim(prisma_client)
         except Exception as e:  # noqa: BLE001 - a failed tick is retried by the next one
-            verbose_proxy_logger.warning("Scheduled job %s tick failed: %s: %s", self.job.name, type(e).__name__, e)
+            verbose_db_logger.warning("Scheduled job %s tick failed: %s: %s", self.job.name, type(e).__name__, e)
             return None
 
     async def _plan_and_claim(self, prisma_client: "PrismaClient") -> str | None:
@@ -328,7 +328,7 @@ class ScheduledJobRunner:
             if not locked or not locked[0].locked:
                 return None
             for reaped in _CLAIMED.validate_python(await tx.query_raw(trusted_sql(_REAP_SQL), self.job.lock_group)):
-                verbose_proxy_logger.warning(
+                verbose_db_logger.warning(
                     "Scheduled job %s run %s lost its lease; marked FAILED", reaped.job_name, reaped.id
                 )
             state: Final = _STATE.validate_python(
@@ -359,7 +359,7 @@ class ScheduledJobRunner:
         return claimed[0].id if claimed else None
 
     async def _execute(self, prisma_client: "PrismaClient", run_id: str) -> None:
-        verbose_proxy_logger.info("Scheduled job %s run %s claimed by %s", self.job.name, run_id, self.worker_id)
+        verbose_db_logger.info("Scheduled job %s run %s claimed by %s", self.job.name, run_id, self.worker_id)
         try:
             result: Final = await self._run_job(prisma_client)
         except asyncio.CancelledError:
@@ -374,7 +374,7 @@ class ScheduledJobRunner:
         try:
             return await self.job.run(prisma_client)
         except Exception:  # noqa: BLE001 - the failure is recorded on the run row instead of escaping the task
-            verbose_proxy_logger.exception("Scheduled job %s raised", self.job.name)
+            verbose_db_logger.exception("Scheduled job %s raised", self.job.name)
             return "FAILED"
 
     async def _finish(self, prisma_client: "PrismaClient", run_id: str, result: JobResult) -> None:
@@ -385,7 +385,7 @@ class ScheduledJobRunner:
                 updated: Final = await tx.execute_raw(trusted_sql(_FINISH_SQL), run_id, self.worker_id, result)
                 await tx.execute_raw(trusted_sql(_PRUNE_SQL), self.job.name, SCHEDULED_JOB_RUN_HISTORY_LIMIT)
         except Exception as e:  # noqa: BLE001 - the lease expiry marks the row when this write cannot
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Scheduled job %s run %s could not record %s: %s: %s",
                 self.job.name,
                 run_id,
@@ -395,14 +395,14 @@ class ScheduledJobRunner:
             )
             return
         if updated == 0:
-            verbose_proxy_logger.warning(
+            verbose_db_logger.warning(
                 "Scheduled job %s run %s finished after its lease expired; its %s result was not recorded",
                 self.job.name,
                 run_id,
                 result,
             )
             return
-        verbose_proxy_logger.info("Scheduled job %s run %s %s", self.job.name, run_id, result)
+        verbose_db_logger.info("Scheduled job %s run %s %s", self.job.name, run_id, result)
 
 
 class _Locked(BaseModel):
@@ -417,9 +417,7 @@ _GROUP_LOCK_SQL: Final = 'SELECT pg_try_advisory_xact_lock(hashtext($1)) AS "loc
 
 @lru_cache(maxsize=64)
 def _log_invalid_schedule(job_name: str, reason: str) -> None:
-    verbose_proxy_logger.error(
-        "Scheduled job %s has an invalid schedule and will not be replanned: %s", job_name, reason
-    )
+    verbose_db_logger.error("Scheduled job %s has an invalid schedule and will not be replanned: %s", job_name, reason)
 
 
 def register_poll(
@@ -439,7 +437,7 @@ def register_poll(
     registered: Final = scheduler.get_job(job_id) is not None
     if registered and not wanted:
         scheduler.remove_job(job_id)
-        verbose_proxy_logger.info("Stopped polling scheduled job %s", job.name)
+        verbose_db_logger.info("Stopped polling scheduled job %s", job.name)
         return
     if registered or not wanted:
         return
@@ -453,4 +451,4 @@ def register_poll(
         misfire_grace_time=misfire_grace_time,
         seconds=poll_seconds,
     )
-    verbose_proxy_logger.info("Polling scheduled job %s every %ss", job.name, poll_seconds)
+    verbose_db_logger.info("Polling scheduled job %s every %ss", job.name, poll_seconds)

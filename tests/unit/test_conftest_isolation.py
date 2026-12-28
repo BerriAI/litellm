@@ -1,11 +1,12 @@
 import asyncio
+import concurrent.futures
 import json
 import os
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from threading import Thread
+from threading import Event, Thread
 from typing import Final, Literal
 
 import pytest
@@ -20,7 +21,9 @@ from litellm.litellm_core_utils.get_model_cost_map import (
     model_cost_inputs,
 )
 from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.litellm_core_utils.thread_pool_executor import executor as sync_logging_executor
 from litellm.llms.bedrock.base_aws_llm import BaseAWSLLM
+from litellm.router_utils.pre_call_checks.prompt_caching_deployment_check import PromptCachingDeploymentCheck
 from tests.unit import conftest as unit_harness
 
 CANARY_MODEL = "conftest-isolation-canary-model"
@@ -35,6 +38,72 @@ class _LoggingOwner:
 
     async def deliver(self) -> None:
         self.delivered = (*self.delivered, self.current)
+
+
+class _SyncLoggingHeldUntilAwaited:
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.delivered: Final = Event()
+        self._awaited: Final = Event()
+        self._submitted: Final = Event()
+        self._held: tuple[concurrent.futures.Future[None], ...] = ()
+        wait: Final = concurrent.futures.wait
+
+        def awaited_wait(fs: Iterable[concurrent.futures.Future[object]], timeout: float | None = None) -> object:
+            awaited: Final = tuple(fs)
+            if any(held in awaited for held in self._held):
+                self._awaited.set()
+            return wait(awaited, timeout=timeout)
+
+        monkeypatch.setattr(concurrent.futures, "wait", awaited_wait)
+
+    def submit(self) -> None:
+        self._held = (*self._held, sync_logging_executor.submit(self._deliver))
+        self._submitted.set()
+
+    def _deliver(self) -> None:
+        _ = self._submitted.wait()
+        _ = self._awaited.wait()
+        self.delivered.set()
+
+    def release(self) -> None:
+        self._awaited.set()
+
+
+def test_sync_logging_still_running_when_a_test_ends_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    logging.submit()
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with its sync success logging still queued"
+    finally:
+        logging.release()
+
+
+def test_sync_logging_submitted_by_queued_async_logging_finishes_before_the_next_test_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    logging: Final = _SyncLoggingHeldUntilAwaited(monkeypatch)
+    loop: Final = asyncio.new_event_loop()
+
+    async def submit_sync_logging() -> None:
+        logging.submit()
+
+    async def enqueue() -> None:
+        GLOBAL_LOGGING_WORKER._ensure_queue()
+        GLOBAL_LOGGING_WORKER.enqueue(submit_sync_logging())
+
+    loop.run_until_complete(enqueue())
+    try:
+        unit_harness._flush_completed_test_logging()
+
+        assert logging.delivered.is_set(), "the test ended with sync logging its queued async logging submitted"
+    finally:
+        logging.release()
+        loop.run_until_complete(GLOBAL_LOGGING_WORKER.stop())
+        loop.close()
 
 
 @pytest.mark.parametrize("loop_state", ("stopped", "running", "closed"))
@@ -132,6 +201,31 @@ def test_live_router_membership_is_scoped_to_this_test():
 def test_live_router_membership_was_rolled_back():
     assert _CanaryRouterHolder.router is not None
     assert _CanaryRouterHolder.router._core._hosted not in unit_harness.live_router_registries
+
+
+def _prompt_caching_router() -> Router:
+    return Router(model_list=[], optional_pre_call_checks=["prompt_caching"])
+
+
+def _prompt_caching_check_is_listed() -> bool:
+    return any(isinstance(callback, PromptCachingDeploymentCheck) for callback in litellm.callbacks)
+
+
+@pytest.fixture(scope="module")
+def router_outliving_its_test() -> Iterator[Router]:
+    router: Final = _prompt_caching_router()
+    yield router
+    router.retire()
+
+
+@pytest.mark.usefixtures("router_outliving_its_test")
+def test_a_router_kept_alive_by_an_earlier_test_does_not_keep_a_pre_call_check_listed() -> None:
+    router: Final = _prompt_caching_router()
+    assert _prompt_caching_check_is_listed()
+
+    router.set_optional_pre_call_checks([])
+
+    assert not _prompt_caching_check_is_listed()
 
 
 def test_known_logger_wipe_is_scoped_to_this_test():

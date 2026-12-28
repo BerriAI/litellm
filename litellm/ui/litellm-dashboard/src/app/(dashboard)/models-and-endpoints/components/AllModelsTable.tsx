@@ -9,6 +9,8 @@ import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { ModelData } from "@/components/model_dashboard/types";
+import { useControlPlane } from "@/contexts/ControlPlaneContext";
+import { ControlPlaneActionTooltip } from "@/components/ControlPlaneShared";
 import {
   DataTable,
   DataTableFilterDrawer,
@@ -89,6 +91,7 @@ interface AllModelsTableProps {
   userRole: string;
   userID: string;
   isViewOnly: boolean;
+  premiumUser: boolean;
   onModelIdClick: (modelId: string) => void;
   onTeamIdClick: (teamId: string) => void;
   onDeleteClick: (modelId: string) => void;
@@ -141,6 +144,7 @@ export function AllModelsTable({
   userRole,
   userID,
   isViewOnly,
+  premiumUser,
   onModelIdClick,
   onTeamIdClick,
   onDeleteClick,
@@ -149,6 +153,7 @@ export function AllModelsTable({
   credentialLabels,
 }: AllModelsTableProps) {
   const { t } = useTranslation();
+  const controlPlane = useControlPlane();
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const columns = useMemo(() => {
@@ -156,6 +161,7 @@ export function AllModelsTable({
       userRole,
       userID,
       isViewOnly,
+      premiumUser,
       onModelIdClick,
       onTeamIdClick,
       onDeleteClick,
@@ -168,6 +174,7 @@ export function AllModelsTable({
     userRole,
     userID,
     isViewOnly,
+    premiumUser,
     onModelIdClick,
     onTeamIdClick,
     onDeleteClick,
@@ -180,7 +187,9 @@ export function AllModelsTable({
     () => [
       { label: i18n.t(ALL_PROXY_MODELS_LABEL), value: ALL_MODEL_GROUPS_VALUE },
       { label: i18n.t("modelsAndEndpoints.allModelsTable.wildcardModels"), value: WILDCARD_MODEL_GROUP_VALUE },
-      ...availableModelGroups.map((group) => ({ label: group, value: group })),
+      ...availableModelGroups
+        .filter((group) => group !== ALL_MODEL_GROUPS_VALUE && group !== WILDCARD_MODEL_GROUP_VALUE)
+        .map((group) => ({ label: group, value: group })),
     ],
     [availableModelGroups],
   );
@@ -188,7 +197,9 @@ export function AllModelsTable({
   const accessGroupOptions = useMemo(
     () => [
       { label: i18n.t("modelsAndEndpoints.allModelsTable.allAccessGroups"), value: ALL_MODEL_GROUPS_VALUE },
-      ...availableModelAccessGroups.map((accessGroup) => ({ label: accessGroup, value: accessGroup })),
+      ...availableModelAccessGroups
+        .filter((accessGroup) => typeof accessGroup === "string" && accessGroup !== ALL_MODEL_GROUPS_VALUE)
+        .map((accessGroup) => ({ label: accessGroup, value: accessGroup })),
     ],
     [availableModelAccessGroups],
   );
@@ -297,16 +308,19 @@ export function AllModelsTable({
 
             <ToolbarSeparator className="mx-0.5" />
 
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label={t("modelsAndEndpoints.allModelsTable.modelSettings")}
-              title={t("modelsAndEndpoints.allModelsTable.modelSettings")}
-              data-testid="models-settings-trigger"
-              onClick={onOpenModelSettings}
-            >
-              <Settings />
-            </Button>
+            <ControlPlaneActionTooltip reason={controlPlane ? t("controlPlane.actionUnavailable") : undefined}>
+              <Button
+                variant="outline"
+                size="icon-sm"
+                aria-label={t("modelsAndEndpoints.allModelsTable.modelSettings")}
+                title={controlPlane ? undefined : t("modelsAndEndpoints.allModelsTable.modelSettings")}
+                disabled={Boolean(controlPlane)}
+                data-testid="models-settings-trigger"
+                onClick={onOpenModelSettings}
+              >
+                <Settings />
+              </Button>
+            </ControlPlaneActionTooltip>
           </DataTableToolbar>
           <DataTableFilterDrawer
             table={table}

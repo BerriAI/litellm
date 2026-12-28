@@ -242,11 +242,16 @@ def _report_http_error(response: requests.Response) -> None:
 
 @credentials.command()
 @click.argument("credential_name")
+@click.option("--claude-code", is_flag=True, help="Bind your current Claude Code subscription on this device.")
 @click.pass_context
-def connect(ctx: click.Context, credential_name: str) -> None:
-    """Connect your own GitHub Copilot account to a per-user credential, without the UI"""
+def connect(ctx: click.Context, credential_name: str, claude_code: bool = False) -> None:
+    """Connect your own GitHub Copilot or Claude Code account to a per-user credential."""
     context: Final = cli_context_values(ctx)
     client: Final = CredentialsManagementClient(context["base_url"], context["api_key"])
+    if claude_code:
+        from .claude_connection import connect_claude_code
+
+        return connect_claude_code(client, credential_name)
     try:
         result: Final = connect_user_credential(client, credential_name, SYSTEM_CLOCK)
     except UnauthorizedError as e:

@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import posixpath
+import re
 import time
 import xml.etree.ElementTree as ET
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
@@ -86,7 +87,6 @@ from ..common_utils import (
     deployment_model_info,
     merge_bedrock_aws_request_params,
     resolve_s3_encryption_key_id,
-    without_bedrock_native_output_opt_in,
 )
 
 S3_SIGNED_REQUEST_HEADERS_PARAM: Final = "_s3_signed_request_headers"
@@ -247,12 +247,6 @@ class _BedrockBatchRecord(TypedDict):
     modelInput: ReadOnly[Mapping[str, object]]
 
 
-class _S3UploadResponse(TypedDict, total=False):
-    Key: ReadOnly[str]
-    Bucket: ReadOnly[str]
-    ContentLength: ReadOnly[int]
-
-
 class _BedrockS3RequestParams(AwsAuthParams):
     """Typed view of the credential/region params the S3 GetObject path reads."""
 
@@ -394,15 +388,32 @@ class _BatchInputLine:
 _BATCH_RECORD_CONVERSION_ERRORS: Final = (
     AttributeError,
     LookupError,
+    NotImplementedError,
     TypeError,
     ValueError,
-    BadRequestError,
     AnthropicError,
+    httpx.HTTPError,
+    httpx.InvalidURL,
 )
 
 
-def _batch_line_error(line_number: int, problem: str) -> BedrockError:
-    return _client_error(f"Batch input file line {line_number} {problem}")
+def _batch_line_message(line_number: int, problem: str) -> str:
+    return f"Batch input file line {line_number} {problem}"
+
+
+def _batch_line_error(line_number: int, problem: str, model: str | None = None) -> BadRequestError:
+    message: Final = _batch_line_message(line_number, problem)
+    error: Final = BadRequestError(message=message, model=model, llm_provider="bedrock")
+    error.message = message
+    return error
+
+
+_ERROR_NAME_PREFIXES: Final = re.compile(r"^(?:litellm\.\w+: )+")
+
+
+def _conversion_problem(error: Exception) -> str:
+    reason: Final = _ERROR_NAME_PREFIXES.sub("", str(error))
+    return f"could not be converted to a Bedrock batch record: {reason}"
 
 
 class _S3MediaInBatchRecord(ValueError):
@@ -460,7 +471,9 @@ def _load_batch_line(line_number: int, line: str) -> object:
     try:
         return _DECODED_JSON.validate_python(json.loads(line))
     except json.JSONDecodeError as e:
-        raise _batch_line_error(line_number, f"is not valid JSON: {e.msg} at column {e.colno}") from e
+        raise _batch_line_error(
+            line_number, f"is not valid JSON: {e.msg.removesuffix(' at')} at column {e.colno}"
+        ) from e
     except (ValueError, RecursionError) as e:
         raise _batch_line_error(line_number, f"could not be parsed: {e}") from e
 
@@ -1161,15 +1174,13 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
 
             _check_batch_record_service_tier(requested_service_tier, model, drop_params)
             config: Final = AmazonAnthropicClaudeConfig()
-            litellm_params: Final = without_bedrock_native_output_opt_in(
-                {
-                    "model_info": {
-                        "supports_native_structured_output": bedrock_batch_record_takes_native_output(
-                            _invoke_route_model(model), optional_params.get("response_format"), model_info
-                        )
-                    }
+            litellm_params: Final = {
+                "model_info": {
+                    "supports_native_structured_output": bedrock_batch_record_takes_native_output(
+                        _invoke_route_model(model), optional_params.get("response_format"), model_info
+                    )
                 }
-            )
+            }
             mapped_params = get_optional_params(
                 model=_invoke_route_model(model),
                 custom_llm_provider="bedrock",
@@ -1323,11 +1334,12 @@ class BedrockFilesConfig(BaseAWSLLM, BaseFilesConfig):
                 idx, batch_input_line.record, target_model, model_info, deployment_drop_params=deployment_drop_params
             )
         except _S3MediaInBatchRecord as e:
-            raise _batch_line_error(batch_input_line.line_number, str(e)) from e
+            raise _batch_line_error(batch_input_line.line_number, str(e), target_model) from e
+        except BadRequestError as e:
+            e.message = _batch_line_message(batch_input_line.line_number, _conversion_problem(e))
+            raise
         except _BATCH_RECORD_CONVERSION_ERRORS as e:
-            raise _batch_line_error(
-                batch_input_line.line_number, f"could not be converted to a Bedrock batch record: {e}"
-            ) from e
+            raise _batch_line_error(batch_input_line.line_number, _conversion_problem(e), target_model) from e
 
     def _transform_openai_batch_record(
         self,
@@ -1915,24 +1927,6 @@ class BedrockJsonlFilesTransformation:
     Transforms OpenAI /v1/files/* requests to Bedrock S3 file uploads for batch processing
     """
 
-    def transform_openai_file_content_to_bedrock_file_content(
-        self, openai_file_content: FileTypes | None = None
-    ) -> tuple[str, str]:
-        """
-        Transforms OpenAI FileContentRequest to Bedrock S3 file format
-        """
-
-        if openai_file_content is None:
-            raise ValueError("contents of file are None")
-        # Read the content of the file
-        file_content: Final = self._get_content_from_openai_file(openai_file_content)
-
-        batch_input_lines: Final = _parse_batch_jsonl(file_content)
-        bedrock_jsonl_content: Final = BedrockFilesConfig().transform_batch_input_lines(batch_input_lines)
-        bedrock_jsonl_string: Final = "\n".join(json.dumps(item) for item in bedrock_jsonl_content)
-        first_model: Final = batch_input_lines[0].record.get("body", {}).get("model", "") if batch_input_lines else ""
-        return bedrock_jsonl_string, _batch_s3_object_name(first_model)
-
     def _get_content_from_openai_file(self, openai_file_content: FileTypes) -> str:
         """
         Helper to extract content from various OpenAI file types and return as string.
@@ -1965,26 +1959,3 @@ class BedrockJsonlFilesTransformation:
             content = file_content.read()
 
         return _decode_batch_input(content)
-
-    def transform_s3_bucket_response_to_openai_file_object(
-        self, create_file_data: CreateFileRequest, s3_upload_response: _S3UploadResponse
-    ) -> OpenAIFileObject:
-        """
-        Transforms S3 Bucket upload file response to OpenAI FileObject
-        """
-        # S3 response typically contains ETag, key, etc.
-        object_key: Final = s3_upload_response.get("Key", "")
-        bucket_name: Final = s3_upload_response.get("Bucket", "")
-
-        # Extract filename from object key
-        filename: Final = object_key.split("/")[-1] if "/" in object_key else object_key
-
-        return OpenAIFileObject(
-            purpose=create_file_data.get("purpose", "batch"),
-            id=f"s3://{bucket_name}/{object_key}",
-            filename=filename,
-            created_at=int(time.time()),  # Current timestamp
-            status="uploaded",
-            bytes=s3_upload_response.get("ContentLength", 0),
-            object="file",
-        )
