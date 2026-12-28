@@ -1582,6 +1582,27 @@ def strip_replayed_tool_call_response_only_fields(message: AllMessageValues) -> 
     )
 
 
+_ANSWER_ANNOTATION_FIELDS: Final = frozenset({"references", "citations"})
+
+
+def _without_answer_annotations(message: Mapping[str, object]) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(message.get("provider_specific_fields"))
+    if fields is None or _ANSWER_ANNOTATION_FIELDS.isdisjoint(fields):
+        return None
+    kept: Final = {key: value for key, value in fields.items() if key not in _ANSWER_ANNOTATION_FIELDS}
+    rest: Final = {key: value for key, value in message.items() if key != "provider_specific_fields"}
+    return {**rest, **({"provider_specific_fields": kept} if kept else {})}
+
+
+def strip_answer_annotations(message: AllMessageValues) -> AllMessageValues:
+    stripped: Final = _without_answer_annotations(message)
+    if stripped is None:
+        return message
+    return cast(  # cast-ok: same message minus the references and citations a returned answer carried
+        AllMessageValues, stripped
+    )
+
+
 def strip_prefill_prefix_field(message: AllMessageValues) -> AllMessageValues:
     """Drop the ``prefix`` flag Mistral and DeepSeek read off a prefill, for endpoints that reject unknown keys."""
     return _message_without_fields(message, frozenset({"prefix"}))

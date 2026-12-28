@@ -169,6 +169,39 @@ def test_transform_request_hoists_tool_message_image():
     ]
 
 
+@pytest.mark.parametrize(
+    ("provider_specific_fields", "expected_fields"),
+    [
+        pytest.param({"references": [{"type": "reference", "reference_ids": [1], "text_offset": 6}]}, None, id="references"),
+        pytest.param(
+            {"citations": [[{"type": "char_location", "text_offset": 0, "text_length": 6}]], "content_filter_results": {}},
+            {"content_filter_results": {}},
+            id="citations-beside-other-fields",
+        ),
+    ],
+)
+def test_transform_request_sends_a_replayed_reply_without_its_references_and_citations(
+    provider_specific_fields: dict[str, object], expected_fields: dict[str, object] | None
+) -> None:
+    request = AzureOpenAIConfig().transform_request(
+        model="mistral-medium",
+        messages=[
+            {"role": "user", "content": "What is the weather in Barcelona?"},
+            {"role": "assistant", "content": "Sunny.", "provider_specific_fields": provider_specific_fields},
+            {"role": "user", "content": "And tomorrow?"},
+        ],
+        optional_params={},
+        litellm_params={},
+        headers={},
+    )
+
+    assert request["messages"][1] == {
+        "role": "assistant",
+        "content": "Sunny.",
+        **({"provider_specific_fields": expected_fields} if expected_fields else {}),
+    }
+
+
 def test_transform_request_drops_tool_reference_parts():
     """Azure's transform_request shares the tool-message sanitizing with OpenAI:
     tool_reference parts are dropped, a reference-only result keeps its tool

@@ -3153,6 +3153,42 @@ def test_litellm_reply_fields_are_stripped_from_openai_chat_messages_while_prese
     }
 
 
+_REPLAYED_REFERENCES: Final = [{"type": "reference", "reference_ids": [1], "text_offset": 6}]
+_REPLAYED_CITATIONS: Final = [[{"type": "char_location", "cited_text": "sun", "text_offset": 0, "text_length": 6}]]
+_REPLAYED_TOOL_INVOCATIONS: Final = [{"id": "srvtool_1", "name": "google_search"}]
+
+
+@pytest.mark.respx(assert_all_called=True)
+@pytest.mark.parametrize("model", ["openai/qwen3", "custom_openai/qwen3"])
+@pytest.mark.parametrize(
+    ("provider_specific_fields", "expected_fields"),
+    [
+        pytest.param({"references": _REPLAYED_REFERENCES}, None, id="references"),
+        pytest.param({"citations": _REPLAYED_CITATIONS}, None, id="citations"),
+        pytest.param(
+            {"references": _REPLAYED_REFERENCES, "server_side_tool_invocations": _REPLAYED_TOOL_INVOCATIONS},
+            {"server_side_tool_invocations": _REPLAYED_TOOL_INVOCATIONS},
+            id="replay-state-kept",
+        ),
+    ],
+)
+def test_custom_api_base_sends_a_replayed_reply_without_its_references_and_citations(
+    respx_mock: respx.MockRouter,
+    model: str,
+    provider_specific_fields: dict[str, object],
+    expected_fields: dict[str, object] | None,
+) -> None:
+    sent: Final = _assistant_message_sent_for(
+        respx_mock, {"role": "assistant", "content": "Sunny.", "provider_specific_fields": provider_specific_fields}, model
+    )
+
+    assert sent == {
+        "role": "assistant",
+        "content": "Sunny.",
+        **({"provider_specific_fields": expected_fields} if expected_fields else {}),
+    }
+
+
 @pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize("model", ["openai/qwen3", "custom_openai/qwen3", "litellm_proxy/claude-sonnet-4-6"])
 def test_custom_api_base_preserves_litellm_reply_fields_for_proxy_forwarding(

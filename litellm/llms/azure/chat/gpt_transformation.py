@@ -12,6 +12,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     drop_tool_reference_parts_from_tool_messages,
     fill_empty_content_on_reasoning_only_assistant_messages,
     hoist_images_from_tool_messages,
+    strip_answer_annotations,
     system_messages_first,
 )
 from litellm.litellm_core_utils.prompt_templates.factory import (
@@ -312,7 +313,9 @@ class AzureOpenAIConfig(BaseConfig):
         )
         stripped_messages: Final = drop_tool_reference_parts_from_tool_messages(wire_messages)
         filled_messages: Final = fill_empty_content_on_reasoning_only_assistant_messages(stripped_messages)
-        azure_messages: Final = convert_to_azure_openai_messages(hoist_images_from_tool_messages(filled_messages))
+        azure_messages: Final = convert_to_azure_openai_messages(
+            hoist_images_from_tool_messages([strip_answer_annotations(message) for message in filled_messages])
+        )
         request_params: Final = MappingProxyType(
             {
                 key: value
