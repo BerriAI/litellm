@@ -3806,6 +3806,42 @@ class TestOpenTelemetrySemanticConventions138(unittest.TestCase):
             ],
         )
 
+    def test_system_instructions_that_are_not_content_blocks_do_not_stop_later_attributes(self):
+        span = MagicMock()
+        OpenTelemetry().set_attributes(
+            span=span,
+            kwargs={
+                "model": "claude-opus-5-5",
+                "system": ["be nice"],
+                "optional_params": {},
+                "litellm_params": {"custom_llm_provider": "anthropic"},
+                "standard_logging_object": {"id": "test-id", "call_type": "acompletion", "metadata": {}},
+            },
+            response_obj={"model": "claude-opus-5-5"},
+        )
+
+        attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+        self.assertIn("gen_ai.operation.name", attributes)
+        self.assertNotIn("gen_ai.system_instructions", attributes)
+
+    def test_embedding_token_array_input_does_not_stop_later_attributes(self):
+        for tokens in ([1, 2, 3], [[1, 2, 3], [4, 5]], [{"role": "user", "content": "hi"}, [1, 2, 3]]):
+            with self.subTest(tokens=tokens):
+                span = MagicMock()
+                kwargs = {
+                    "model": "text-embedding-3-small",
+                    "messages": tokens,
+                    "optional_params": {},
+                    "litellm_params": {"custom_llm_provider": "openai"},
+                    "standard_logging_object": {"id": "test-id", "call_type": "aembedding", "metadata": {}},
+                }
+
+                OpenTelemetry().set_attributes(span=span, kwargs=kwargs, response_obj={"model": "text-embedding-3-small"})
+
+                attributes = {call[0][0]: call[0][1] for call in span.set_attribute.call_args_list}
+                self.assertIn("gen_ai.operation.name", attributes)
+                self.assertNotIn("gen_ai.input.messages", attributes)
+
     def test_usage_tokens_use_new_naming_convention(self):
         """
         Test that token usage uses the OTEL 1.38 naming convention:
@@ -8867,6 +8903,39 @@ def test_v1_gen_ai_input_messages_drop_attachments_only_when_strip_base64_files_
     assert json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value]) == [
         {"role": "user", "parts": exported_messages[0]["content"]}
     ]
+
+
+def test_sdk_message_objects_are_still_recorded_once_strip_base64_files_from_logs_converts_them(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openai.types.responses import ResponseOutputMessage, ResponseOutputText
+
+    monkeypatch.setattr(litellm, "strip_base64_files_from_logs", True)
+    assistant_turn: Final = ResponseOutputMessage(
+        id="msg_1",
+        role="assistant",
+        status="completed",
+        type="message",
+        content=[ResponseOutputText(type="output_text", text="blue", annotations=[])],
+    )
+    exporter: Final = InMemorySpanExporter()
+    provider: Final = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    otel: Final = OpenTelemetry(tracer_provider=provider)
+    with provider.get_tracer(__name__).start_as_current_span("inference") as span:
+        otel.set_attributes(
+            span,
+            {
+                "model": "gpt-4o-mini",
+                "messages": [{"role": "user", "content": "a color"}, assistant_turn, {"role": "user", "content": "why"}],
+                "standard_logging_object": {"id": "multi-turn", "call_type": "aresponses", "metadata": {}},
+            },
+            {"model": "gpt-4o-mini", "choices": [], "usage": {}},
+        )
+
+    (finished,) = exporter.get_finished_spans()
+    recorded: Final = json.loads(finished.attributes[SpanAttributes.GEN_AI_INPUT_MESSAGES.value])
+    assert [message["role"] for message in recorded] == ["user", "assistant", "user"], recorded
 
 
 @pytest.mark.parametrize(("strip", "exported_parts"), [(True, [_CHART_QUESTION_PART]), (False, [_CHART_QUESTION_PART, _CHART_IMAGE])])

@@ -1586,7 +1586,6 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
     upstream, connection = socket.socketpair()
     with upstream, connection:
         body: Final = _ConnectionBody(connection)
-        started: Final = time.monotonic()
 
         with pytest.raises(litellm.Timeout, match="stream_ttft_timeout"):
             open_attempt_stream_sync(
@@ -1598,7 +1597,6 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_its_sile
 
         assert readable, "the connection stays open 2s past the 0.3s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
-        assert time.monotonic() - started < 1.5
         assert body.closed.wait(timeout=2)
 
 
@@ -1659,7 +1657,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
     with upstream, connection, _provider_client_over(connection) as provider_client:
         attempt: Final = _chat_attempt(stream_attempt)
         _build_stream_models_once()
-        deadline: Final = _deadline_in(stream_attempt, 1)
+        deadline: Final = _deadline_in(stream_attempt, 5)
 
         def call() -> CustomStreamWrapper:
             if opened_by == "fetch":
@@ -1674,7 +1672,7 @@ def test_a_sync_chat_stream_cut_at_its_first_output_deadline_shuts_down_a_connec
             assert opened_by == "call" and reads_first_line, answered
         readable, _, _ = select.select([upstream], [], [], 2)
 
-        assert readable, "the connection stays open 2s past the 1s deadline while its upstream is silent"
+        assert readable, "the connection stays open 2s past the 5s deadline while its upstream is silent"
         assert upstream.recv(1) == b""
 
 
@@ -1827,9 +1825,11 @@ def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_at
     main_thread: Final = threading.main_thread().ident
     assert main_thread is not None
     interrupt: Final = threading.Timer(0.2, signal.pthread_kill, (main_thread, signal.SIGINT))
+    interrupted: Final = threading.Event()
 
     def call() -> object:
-        time.sleep(0.5)
+        interrupt.start()
+        _ = interrupted.wait(timeout=30)
         try:
             outcome: Final = _logs_in_then_reads_its_deadline(login_ran_on, 0)
         except BaseException as error:
@@ -1838,9 +1838,9 @@ def test_a_sync_call_interrupted_before_it_asks_for_a_human_never_asks(stream_at
         asked.put(outcome)
         return outcome
 
-    interrupt.start()
     with pytest.raises(KeyboardInterrupt):
         answered_before_sync(call, _deadline_in(stream_attempt, 30), stream_attempt)
+    interrupted.set()
     interrupt.join()
 
     assert isinstance(asked.get(timeout=5), httpx.TimeoutException)

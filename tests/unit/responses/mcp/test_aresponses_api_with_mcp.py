@@ -1111,6 +1111,7 @@ async def test_aresponses_mcp_call_forwards_listed_admission_authorization(
         "litellm.proxy.proxy_server",
         types.SimpleNamespace(
             general_settings={},
+            general_settings_view=dict,
             master_key="test-master-key",
             proxy_logging_obj=None,
             prisma_client=None,

@@ -224,6 +224,29 @@ async def _echo_protocol(reader: asyncio.StreamReader, writer: asyncio.StreamWri
         await writer.drain()
 
 
+def test_relay_outage_closes_all_clients_when_the_trigger_spans_reads() -> None:
+    upstream_port: Final = allocate_port()
+    upstream: Final = LoopbackServer(upstream_port, _echo_protocol)
+    relay: Final = DatabaseRelay("127.0.0.1", upstream_port, b"key-lookup", outage_seconds=None)
+    address: Final = ("127.0.0.1", relay.port)
+    with ExitStack() as cleanup:
+        upstream.start()
+        cleanup.callback(upstream.stop)
+        relay.start()
+        cleanup.callback(relay.stop)
+        client: Final = cleanup.enter_context(socket.create_connection(address, timeout=5))
+        replies: Final = cleanup.enter_context(client.makefile("rb"))
+        relay.arm()
+        client.sendall(b"key-")
+        assert replies.read(4) == b"key-"
+        peers: Final = tuple(cleanup.enter_context(socket.create_connection(address, timeout=5)) for _ in range(8))
+        client.sendall(b"lookup")
+        assert replies.read(1) == b""
+        assert relay.tripped.is_set()
+        for peer in peers:
+            assert peer.recv(1) == b""
+
+
 def _protocol_message(kind: bytes, payload: bytes) -> bytes:
     return kind + (len(payload) + 4).to_bytes(4, "big") + payload
 

@@ -24,8 +24,6 @@ vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPToolsets", () => ({ useMCPTool
 vi.mock("@/app/(dashboard)/hooks/mcpServers/useMCPServers", () => ({ useMCPServers: vi.fn() }));
 vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "sk-test" }) }));
 const held = vi.hoisted(() => ({ permissions: [] as string[] }));
-const addableServers = vi.hoisted(() => ({ POST: vi.fn() }));
-vi.mock("@/lib/http/api", () => ({ backgroundFetchClient: addableServers }));
 vi.mock("@/app/(dashboard)/hooks/roles/useMyPermissions", () => ({ useMyPermissions: () => held }));
 
 const setup = () => userEvent.setup({ pointerEventsCheck: PointerEventsCheckLevel.Never });
@@ -499,7 +497,6 @@ describe("MCPToolsetsTab table URL state", () => {
 describe("MCPToolsetsTab with roles", () => {
   afterEach(() => {
     held.permissions = [];
-    addableServers.POST.mockReset();
   });
 
   it.each([
@@ -524,21 +521,17 @@ describe("MCPToolsetsTab with roles", () => {
   });
 
   it.each([
-    { userRole: "Internal User", addable: { server_ids: ["remote"] }, offered: ["docs"] },
-    { userRole: "Admin", addable: { server_ids: ["remote"] }, offered: ["docs", "LiteLLM Artifacts"] },
-    { userRole: "Internal User", addable: new Error("list unavailable"), offered: ["docs", "LiteLLM Artifacts"] },
-  ])("offers $userRole with addable servers $addable the tools of $offered", async ({ userRole, addable, offered }) => {
+    { flags: [true, false], offered: ["docs"] },
+    { flags: [undefined, undefined], offered: ["docs", "LiteLLM Artifacts"] },
+  ])("offers the tools of $offered when the servers are marked $flags", async ({ flags, offered }) => {
     held.permissions = ["mcp.toolset.write"];
-    addableServers.POST.mockImplementation(async () =>
-      addable instanceof Error ? Promise.reject(addable) : { data: addable },
-    );
     vi.mocked(useMCPToolsets).mockReturnValue({ data: [], isLoading: false } as unknown as ReturnType<
       typeof useMCPToolsets
     >);
     vi.mocked(useMCPServers).mockReturnValue({
       data: [
-        { server_id: "remote", alias: "docs" },
-        { server_id: "artifacts", alias: "LiteLLM Artifacts" },
+        { server_id: "remote", alias: "docs", can_add_to_toolset: flags[0] },
+        { server_id: "artifacts", alias: "LiteLLM Artifacts", can_add_to_toolset: flags[1] },
       ],
       isSuccess: true,
     } as unknown as ReturnType<typeof useMCPServers>);
@@ -547,27 +540,20 @@ describe("MCPToolsetsTab with roles", () => {
     render(
       <NuqsTestingAdapter hasMemory>
         <QueryClientProvider client={newQueryClient()}>
-          <MCPToolsetsTab accessToken="sk-test" userRole={userRole} />
+          <MCPToolsetsTab accessToken="sk-test" userRole="Internal User" />
         </QueryClientProvider>
       </NuqsTestingAdapter>,
     );
     await openCreate(user);
 
     await screen.findByText("docs");
-    await waitFor(() => {
-      expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
-    });
-    expect(addableServers.POST.mock.calls).toEqual(
-      userRole === "Admin"
-        ? []
-        : [["/v1/mcp/toolset/addable_servers", { body: { server_ids: ["remote", "artifacts"] } }]],
-    );
+    expect(["docs", "LiteLLM Artifacts"].filter((name) => screen.queryByText(name) !== null)).toEqual(offered);
   });
 
   const roleServers = [
-    { server_id: "remote", alias: "docs" },
-    { server_id: "artifacts", alias: "LiteLLM Artifacts" },
-    { server_id: "broken", alias: "flaky" },
+    { server_id: "remote", alias: "docs", can_add_to_toolset: true },
+    { server_id: "artifacts", alias: "LiteLLM Artifacts", can_add_to_toolset: false },
+    { server_id: "broken", alias: "flaky", can_add_to_toolset: false },
   ];
   const roleCatalogs: Record<string, { name: string; description: string }[]> = {
     remote: [{ name: "search_docs", description: "Search the docs" }],
@@ -604,7 +590,6 @@ describe("MCPToolsetsTab with roles", () => {
   };
 
   it("lets a role put back a saved tool of a server it may not add, and offers no other tool of it", async () => {
-    addableServers.POST.mockResolvedValue({ data: { server_ids: ["remote"] } });
     const saved = [{ server_id: "artifacts", tool_name: "read_artifact" }];
     const user = setup();
     renderAsRoleHolder(saved);
@@ -624,7 +609,6 @@ describe("MCPToolsetsTab with roles", () => {
   });
 
   it("flags a role's saved tools that are gone or unreachable on a server it may not add", async () => {
-    addableServers.POST.mockResolvedValue({ data: { server_ids: ["remote"] } });
     const user = setup();
     renderAsRoleHolder([
       { server_id: "artifacts", tool_name: "renamed_artifact_tool" },
@@ -636,24 +620,5 @@ describe("MCPToolsetsTab with roles", () => {
 
     expect(await screen.findByText("tool not found")).toBeInTheDocument();
     expect(await screen.findByText("server unreachable")).toBeInTheDocument();
-  });
-
-  it("does not tell a role there are no servers while it is still asking which ones it may add", async () => {
-    let answer: (response: { data: { server_ids: string[] } }) => void = () => undefined;
-    addableServers.POST.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          answer = resolve;
-        }),
-    );
-    const user = setup();
-    renderAsRoleHolder(null);
-
-    await openCreate(user);
-    await waitFor(() => expect(addableServers.POST).toHaveBeenCalled());
-    expect(screen.queryByText("No MCP servers configured")).not.toBeInTheDocument();
-
-    await act(async () => answer({ data: { server_ids: [] } }));
-    expect(await screen.findByText("No MCP servers configured")).toBeInTheDocument();
   });
 });

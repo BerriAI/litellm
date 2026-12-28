@@ -2398,15 +2398,19 @@ def wrap_anthropic_stream(
             for buffered_chunk in buffered:
                 yield buffered_chunk
         except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
-            async for item in _anthropic_recover_stream_error(
+            recovery: Final = _anthropic_recover_stream_error(
                 attempt,
                 stream_error,
                 _AnthropicStreamProgress(has_generated_content, content_seen, message_start_sent, buffered),
                 model,
                 wrapper,
                 close_superseded,
-            ):
-                yield item
+            )
+            try:
+                async for item in recovery:
+                    yield item
+            finally:
+                await _aclose_taken_over(recovery)
         finally:
             await close_source(reads)
             await attempt.aclose_pod_lease()
@@ -2414,6 +2418,14 @@ def wrap_anthropic_stream(
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
     attempt.hold_pod_lease()
     return wrapper
+
+
+async def _aclose_taken_over(recovery: AsyncGenerator[bytes, None]) -> None:
+    """Closes the retry or fallback a stream was reading before that stream's own close returns. Left to
+    the event loop, the attempt it holds would log its end, and record what it used, some time after the
+    request's failure was billed."""
+    with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+        await recovery.aclose()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2469,10 +2481,14 @@ async def _anthropic_recover_stream_error(
             and not isinstance(stream_error, MidStreamFallbackError)
             and _stream_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content) is None
         )
-        async for item in _anthropic_fallback_attempt(
+        fallback: Final = _anthropic_fallback_attempt(
             attempt, last_error, wrapper, progress.message_start_sent, holds_preamble=holds_preamble
-        ):
-            yield item
+        )
+        try:
+            async for item in fallback:
+                yield item
+        finally:
+            await _aclose_taken_over(fallback)
         return
     response, attempted, budget = retried
     inner: Final = response
@@ -2480,8 +2496,12 @@ async def _anthropic_recover_stream_error(
         inner.attempt.attempted_retries = attempted
         inner.attempt.explain_failure = attempt.explain_failure
         inner.attempt.committed_budget = budget
-    async for item in _anthropic_yield_recovered(inner, wrapper, progress.message_start_sent, (attempted, budget)):
-        yield item
+    retry: Final = _anthropic_yield_recovered(inner, wrapper, progress.message_start_sent, (attempted, budget))
+    try:
+        async for item in retry:
+            yield item
+    finally:
+        await _aclose_taken_over(retry)
 
 
 async def _anthropic_replayed_stream(response: object) -> AsyncGenerator[bytes, None]:
@@ -2588,18 +2608,22 @@ async def _anthropic_fallback_attempt(
     try:
         fallback_response: Final = await attempt.fallback(trigger)
         wrapper.await_fallback(holding)
-        async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
-            if holding:
-                await _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
-                if _is_anthropic_preamble_chunk(fallback_item) or _is_keepalive_frame(fallback_item):
-                    held = (*held, fallback_item)
-                    continue
-                holding = False
-                wrapper.await_fallback(False)
-                for held_item in held:
-                    yield held_item
-            content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
-            yield fallback_item
+        recovered: Final = _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent)
+        try:
+            async for fallback_item in recovered:
+                if holding:
+                    await _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
+                    if _is_anthropic_preamble_chunk(fallback_item) or _is_keepalive_frame(fallback_item):
+                        held = (*held, fallback_item)
+                        continue
+                    holding = False
+                    wrapper.await_fallback(False)
+                    for held_item in held:
+                        yield held_item
+                content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
+                yield fallback_item
+        finally:
+            await _aclose_taken_over(recovered)
         wrapper.await_fallback(False)
         if holding:
             for held_item in held:

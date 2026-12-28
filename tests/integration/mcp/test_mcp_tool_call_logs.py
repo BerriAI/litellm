@@ -11,6 +11,7 @@ import pytest
 from integration._support.client import Gateway, Scenario, eventually
 from integration._support.database import write_rows
 from integration._support.mcp import McpCaller, mcp_peer, register_mcp, tool_names
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 
@@ -30,11 +31,11 @@ def roles_proxy(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFacto
         yield proxy
 
 
-def _person(gateway: Gateway, scenario: Scenario, role: str | None = None, user_role: str = "internal_user") -> str:
+def _person(gateway: Gateway, scenario: Scenario, template: str | None = None, user_role: str = "internal_user") -> str:
     user_id: Final = scenario.user(user_role=user_role)
     key: Final = signed_in(gateway, scenario, user_id)
-    if role is not None:
-        write_rows(ASSIGN, (user_id, role, "admin"))
+    if template is not None:
+        write_rows(ASSIGN, (user_id, template_role(scenario, template), "admin"))
         scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
     return key
 
@@ -66,7 +67,7 @@ def _store(scenario: Scenario, server: str, seconds: int, status: str = "success
 def test_an_auditor_sees_someone_elses_calls_and_never_their_arguments(
     scenario: Scenario, roles_proxy: Gateway
 ) -> None:
-    auditor: Final = _person(roles_proxy, scenario, "mcp-auditor")
+    auditor: Final = _person(roles_proxy, scenario, "MCP Auditor")
     name: Final = "logged" + uuid.uuid4().hex[:8]
     with mcp_peer() as peer, roles_proxy.scenario() as servers:
         server_id: Final = register_mcp(servers, peer, name)
@@ -103,14 +104,14 @@ def test_only_admins_and_the_logs_permission_open_the_route(scenario: Scenario, 
 
     assert status(roles_proxy.key) == 200
     assert status(_person(roles_proxy, scenario, user_role="proxy_admin_viewer")) == 200
-    assert status(_person(roles_proxy, scenario, "mcp-auditor")) == 200
-    assert status(_person(roles_proxy, scenario, "mcp-viewer")) == 403
+    assert status(_person(roles_proxy, scenario, "MCP Auditor")) == 200
+    assert status(_person(roles_proxy, scenario, "MCP Viewer")) == 403
     assert status(_person(roles_proxy, scenario)) == 403
     assert status(scenario.key(allowed_routes=["mcp_routes"], user_id=scenario.user(user_role="proxy_admin"))) == 403
 
 
 def test_the_route_does_not_exist_while_roles_are_off(scenario: Scenario, gateway: Gateway) -> None:
-    auditor: Final = _person(gateway, scenario, "mcp-auditor")
+    auditor: Final = _person(gateway, scenario, "MCP Auditor")
     for key in (auditor, gateway.key):
         answer: Final = gateway.request("GET", LOGS, params=_window(), key=key)  # rebind-ok: one caller per turn
         assert (answer.status_code, answer.json()) == (404, {"detail": "Not Found"})
