@@ -450,6 +450,22 @@ def _model_group_reads(
     return not deployments or None in providers or bool(providers & reading_providers)
 
 
+def _leaves_aws_region_to_caller(litellm_params: Mapping[str, object]) -> bool:
+    return (
+        _deployment_provider(litellm_params) in _AWS_CREDENTIAL_READING_PROVIDERS
+        and litellm_params.get("aws_region_name") is None
+        and litellm_params.get("litellm_credential_name") is None
+    )
+
+
+def _deployment_allows(param: str, request_body_value: object, litellm_params: LiteLLMParamsTypedDict) -> bool:
+    return (param == "aws_region_name" and _leaves_aws_region_to_caller(litellm_params)) or _is_param_allowed(
+        param=param,
+        request_body_value=request_body_value,
+        configurable_clientside_auth_params=deployment_clientside_auth_params(litellm_params),
+    )
+
+
 UnresolvedModel: TypeAlias = Literal["reads", "deferred"]
 
 
@@ -478,12 +494,7 @@ def _allow_model_level_clientside_configurable_parameters(
         return False
     deployments: Final = _model_group_deployments(model, llm_router, team_id)
     return bool(deployments) and all(
-        _is_param_allowed(
-            param=param,
-            request_body_value=request_body_value,
-            configurable_clientside_auth_params=deployment_clientside_auth_params(deployment["litellm_params"]),
-        )
-        for deployment in deployments
+        _deployment_allows(param, request_body_value, deployment["litellm_params"]) for deployment in deployments
     )
 
 
@@ -900,10 +911,11 @@ _OptInKey = tuple[str | tuple[str, str | None], ...]
 
 
 def _opt_in_key(litellm_params: LiteLLMParamsTypedDict) -> _OptInKey:
-    return tuple(
+    declared: Final = tuple(
         item if isinstance(item, str) else ("api_base", item.get("api_base"))
         for item in deployment_clientside_auth_params(litellm_params) or ()
     )
+    return (*declared, "aws_region_name") if _leaves_aws_region_to_caller(litellm_params) else declared
 
 
 def _same_answer_key(
@@ -1584,7 +1596,10 @@ def without_unopted_aws_fields(
         provider is not None and provider not in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
     ):
         return request
-    opt_ins: Final = _deployment_opt_ins(deployment_params)
+    declared: Final = _deployment_opt_ins(deployment_params)
+    opt_ins: Final = (
+        [*(declared or ()), "aws_region_name"] if _leaves_aws_region_to_caller(deployment_params) else declared
+    )
     unopted: Final = frozenset(
         param for param in _unopted_aws_fields(request, opt_ins) if _caller_sent(param, caller_paths)
     )

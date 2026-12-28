@@ -5848,6 +5848,77 @@ def _pinned_bedrock_router(configurable_clientside_auth_params: tuple[str, ...])
     )
 
 
+def _role_only_bedrock_router(extra_params: Mapping[str, str]) -> Router:
+    return Router(
+        model_list=[
+            {
+                "model_name": "role-only-bedrock",
+                "litellm_params": {
+                    "model": "bedrock/us.anthropic.claude-haiku-5-5",
+                    "aws_role_name": "arn:aws:iam::123456789012:role/example",
+                    **extra_params,
+                },
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("nested_under", [None, "extra_body"])
+def test_body_aws_region_passes_an_aws_deployment_that_sets_no_region_of_its_own(nested_under: str | None) -> None:
+    region: Final = {"aws_region_name": "us-west-2"}
+    assert (
+        is_request_body_safe(
+            request_body={"model": "role-only-bedrock", **({nested_under: region} if nested_under else region)},
+            general_settings={},
+            llm_router=_role_only_bedrock_router({}),
+            model="role-only-bedrock",
+        )
+        is True
+    )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "param"),
+    [
+        ({"aws_region_name": "us-east-1"}, "aws_region_name"),
+        ({"litellm_credential_name": "stored-aws"}, "aws_region_name"),
+        ({}, "aws_access_key_id"),
+        ({}, "aws_secret_access_key"),
+        ({}, "aws_session_token"),
+    ],
+    ids=["region-set", "stored-credential", "access-key", "secret-key", "session-token"],
+)
+def test_body_aws_field_is_refused_where_the_deployment_does_not_leave_it_to_the_caller(
+    deployment_params: Mapping[str, str], param: str
+) -> None:
+    with pytest.raises(ValueError, match=f"Rejected Request: {param} is not allowed in request body"):
+        is_request_body_safe(
+            request_body={"model": "role-only-bedrock", param: "caller-chosen"},
+            general_settings={},
+            llm_router=_role_only_bedrock_router(deployment_params),
+            model="role-only-bedrock",
+        )
+
+
+@pytest.mark.parametrize(
+    ("deployment_params", "kept"),
+    [({}, {"aws_region_name": "us-west-2"}), ({"aws_region_name": "us-east-1"}, {})],
+    ids=["no-region-set", "region-set"],
+)
+def test_routing_keeps_the_caller_region_only_for_a_deployment_that_sets_none(
+    deployment_params: Mapping[str, str], kept: Mapping[str, str]
+) -> None:
+    from litellm.proxy.auth.auth_utils import without_unopted_aws_fields
+
+    stripped: Final = without_unopted_aws_fields(
+        {"aws_region_name": "us-west-2", "aws_access_key_id": "caller-chosen"},
+        {"model": "bedrock/us.anthropic.claude-haiku-5-5", **deployment_params},
+        {},
+        None,
+    )
+    assert dict(stripped) == kept
+
+
 @pytest.mark.parametrize("param", _AWS_CREDENTIAL_AND_REGION_PARAMS)
 @pytest.mark.parametrize("value", [None, "caller-chosen"])
 @pytest.mark.parametrize("nested_under", [None, "extra_body"])
