@@ -261,9 +261,7 @@ class RouterPodSessionStore:
                 else min(pods, key=lambda pod: self._count(pod, now))
             )
             selected: Final = (
-                pods[(pods.index(primary) + (1 if can_pin else retry)) % len(pods)]
-                if session is not None and retry > 0 and not moved
-                else primary
+                pods[(pods.index(primary) + 1) % len(pods)] if can_pin and retry > 0 and not moved else primary
             )
             if can_pin:
                 self._pins[pin_key] = (selected, now + KUBERNETES_POD_SESSION_TTL_SECONDS)

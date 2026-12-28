@@ -378,7 +378,9 @@ class KubernetesPodDiscovery:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
         ips: Final = (
-            ranked if session is None else _live_ips(ranked, self._cooled_ips_sync(key, _deployment_id(mapping)))
+            ranked
+            if session is None
+            else _retry_ordered_live_ips(ranked, retry, self._cooled_ips_sync(key, _deployment_id(mapping)))
         )
         try:
             reservation: Final = self.pod_sessions.reserve(str(key), session, ips, retry, attempt, redis)
@@ -406,7 +408,9 @@ class KubernetesPodDiscovery:
             return resolved, None
         url, key, mapping, session, ranked, retry = candidates
         ips: Final = (
-            ranked if session is None else _live_ips(ranked, await self._async_cooled_ips(key, _deployment_id(mapping)))
+            ranked
+            if session is None
+            else _retry_ordered_live_ips(ranked, retry, await self._async_cooled_ips(key, _deployment_id(mapping)))
         )
         pending: Final = (
             asyncio.create_task(self.pod_sessions.async_reserve(str(key), session, ips, retry, attempt, redis))
@@ -810,6 +814,13 @@ def _deployment_id(deployment: Mapping[str, object]) -> str | None:
 
 def _live_ips(ips: tuple[str, ...], cooled: frozenset[str]) -> tuple[str, ...]:
     return tuple(ip for ip in ips if ip not in cooled) or ips
+
+
+def _retry_ordered_live_ips(ips: tuple[str, ...], retry: int, cooled: frozenset[str]) -> tuple[str, ...]:
+    """Live pods starting at the one this retry is due, so a session with no pin still reaches every pod as pods cool."""
+    live: Final = _live_ips(ips, cooled)
+    start: Final = live.index(_first_live_ip(ips, retry, cooled))
+    return live[start:] + live[:start]
 
 
 def _cooled_ips(pods: Mapping[str, str], active: "ActiveCooldowns") -> frozenset[str]:

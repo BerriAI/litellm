@@ -1,6 +1,8 @@
+import pytest
 from typing import Final
 
 from litellm.constants import KUBERNETES_POD_ATTEMPT_TTL_SECONDS, KUBERNETES_POD_SESSION_TTL_SECONDS
+from litellm.router_utils.kubernetes_pod_discovery import _retry_ordered_live_ips
 from litellm.redis.stores.router_pod_sessions import PodReservation, RouterPodSessionStore, _LOCAL_PIN_LIMIT
 
 
@@ -16,7 +18,13 @@ class _Clock:
 
 
 def _reserve(
-    store: RouterPodSessionStore, session: str | None, pods: tuple[str, ...], retry: int, attempt: str, *, pool: str = "pool"
+    store: RouterPodSessionStore,
+    session: str | None,
+    pods: tuple[str, ...],
+    retry: int,
+    attempt: str,
+    *,
+    pool: str = "pool",
 ) -> PodReservation:
     result: Final = store.reserve(pool, session, pods, retry, attempt)
     assert isinstance(result, PodReservation), result
@@ -69,18 +77,35 @@ def test_local_placement_ignores_expired_candidate_leases_behind_unrelated_lease
     assert _reserve(store, "new", ("a", "b"), 0, "arriving").ip == "a"
 
 
-def test_full_local_store_retries_walk_every_pod_for_an_unpinned_session() -> None:
+@pytest.mark.parametrize(
+    "cooled_before_each_attempt",
+    [
+        (frozenset[str](), frozenset[str](), frozenset[str](), frozenset[str]()),
+        (frozenset[str](), frozenset[str](), frozenset({"b"}), frozenset({"b"})),
+        (frozenset[str](), frozenset({"a"}), frozenset({"a"}), frozenset({"a"})),
+    ],
+    ids=["no pod cools", "the second pod cools after failing", "the first pod cools after failing"],
+)
+def test_full_local_store_retries_reach_every_live_pod_for_an_unpinned_session(
+    cooled_before_each_attempt: tuple[frozenset[str], ...],
+) -> None:
     store: Final = RouterPodSessionStore(_Clock())
     for index in range(_LOCAL_PIN_LIMIT):
         assert store.release(_reserve(store, str(index), ("a",), 0, "fill")) is None
 
-    pods: Final = ("a", "b", "c")
-    assert [_reserve(store, "overflow", pods, retry, f"retry-{retry}", pool="other").ip for retry in range(4)] == [
-        "a",
-        "b",
-        "c",
-        "a",
+    tried: Final = [
+        _reserve(
+            store,
+            "overflow",
+            _retry_ordered_live_ips(("a", "b", "c"), retry, cooled),
+            retry,
+            f"retry-{retry}",
+            pool="other",
+        ).ip
+        for retry, cooled in enumerate(cooled_before_each_attempt)
     ]
+
+    assert tried[:3] == ["a", "b", "c"]
 
 
 def test_full_local_store_routes_overflow_without_evicting_or_pinning_it() -> None:
@@ -99,7 +124,9 @@ def test_full_local_store_routes_overflow_without_evicting_or_pinning_it() -> No
     refreshed: Final = _reserve(store, "0", ("b", "a"), 0, "refresh")
     assert refreshed.ip == "a"
     assert store.release(refreshed) is None
-    retry: Final = _reserve(store, "overflow", ("a", "b"), 1, "retry", pool="other")
+    retry: Final = _reserve(
+        store, "overflow", _retry_ordered_live_ips(("a", "b"), 1, frozenset()), 1, "retry", pool="other"
+    )
     assert retry.ip == "b"
     assert store.release(retry) is None
     reconsidered: Final = _reserve(store, "overflow", ("a", "b"), 0, "reconsidered", pool="other")
