@@ -2,7 +2,7 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from litellm.repositories.rust_database import utc
+from litellm.repositories.rust_database import utc_instant
 
 
 class SpendLogFilters(BaseModel, frozen=True, extra="forbid", ser_json_inf_nan="strings"):
@@ -40,8 +40,8 @@ class SpendLogFilters(BaseModel, frozen=True, extra="forbid", ser_json_inf_nan="
     def predicates(self) -> tuple[str, datetime | None, datetime | None]:
         return (
             self.model_dump_json(exclude_none=True),
-            utc(self.start) if self.start is not None else None,
-            utc(self.end) if self.end is not None else None,
+            utc_instant(self.start) if self.start is not None else None,
+            utc_instant(self.end) if self.end is not None else None,
         )
 
     def scope(self) -> tuple[list[str] | None, list[str] | None, list[str], list[str]]:

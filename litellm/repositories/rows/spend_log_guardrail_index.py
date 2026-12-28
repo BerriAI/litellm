@@ -31,8 +31,8 @@ class SpendLogGuardrailIndexRowsRepository:
             list(guardrail_ids) if guardrail_ids is not None else None,
             policy_id,
             (
-                rust_database.utc(start) if start is not None else None,
-                rust_database.utc(end) if end is not None else None,
+                rust_database.utc_instant(start) if start is not None else None,
+                rust_database.utc_instant(end) if end is not None else None,
             ),
             (take, skip),
             use_writer=rust_database.read_from_writer(use_writer),
@@ -51,8 +51,8 @@ class SpendLogGuardrailIndexRowsRepository:
         return await self._repository.usage_log_count(
             list(guardrail_ids) if guardrail_ids is not None else None,
             policy_id,
-            rust_database.utc(start) if start is not None else None,
-            rust_database.utc(end) if end is not None else None,
+            rust_database.utc_instant(start) if start is not None else None,
+            rust_database.utc_instant(end) if end is not None else None,
             use_writer=rust_database.read_from_writer(use_writer),
         )
 

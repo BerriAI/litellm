@@ -2200,21 +2200,23 @@ async def ui_view_spend_logs(
                 )
             formats: Final = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] if is_v2 else ["%Y-%m-%d %H:%M:%S"]
 
-            def parse_date(date_str: str) -> datetime:
-                date_str = date_str.strip()
+            def parse_date(date_str: str, *, end: bool) -> datetime:
                 for fmt in formats:
                     try:
-                        return datetime.strptime(date_str, fmt).replace(tzinfo=timezone.utc)
+                        parsed: Final = datetime.strptime(date_str.strip(), fmt)
                     except ValueError:
                         continue
+                    if end and fmt == "%Y-%m-%d":
+                        return datetime.combine(parsed.date(), time.max, tzinfo=timezone.utc)
+                    return parsed.replace(tzinfo=timezone.utc)
                 expected: Final = "'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'" if is_v2 else "'YYYY-MM-DD HH:MM:SS'"
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Invalid date format: {date_str}. Expected: {expected}",
                 )
 
-            start_date_obj = parse_date(start_date)
-            end_date_obj = parse_date(end_date)
+            start_date_obj = parse_date(start_date, end=False)
+            end_date_obj = parse_date(end_date, end=True)
 
         # A request_id lookup drops the date window, so a non-admin could otherwise
         # reach any single row by id; require they own one of the matches, mirroring

@@ -1,0 +1,86 @@
+import uuid
+from collections.abc import Iterator, Mapping
+from typing import Final
+
+import pytest
+from pydantic import JsonValue
+
+from tests.integration._support.client import Gateway, list_value, object_value, string_value
+from tests.integration._support.database import write_rows
+
+DAY: Final = "2025-02-15"
+
+
+@pytest.fixture
+def marker(gateway: Gateway) -> Iterator[str]:
+    name: Final = uuid.uuid4().hex
+    write_rows(
+        """WITH runs AS (
+            SELECT %s::text AS marker, %s::date + delta AS stamp, label, status
+            FROM (VALUES ('prev',interval '-1 millisecond','success'),
+                         ('start',interval '0','guardrail_flagged'),
+                         ('whole',interval '23:59:59','success'),
+                         ('part',interval '23:59:59.001','guardrail_flagged'),
+                         ('last',interval '23:59:59.999','success'),
+                         ('next',interval '1 day','success')) t(label,delta,status)
+           ), spend AS (
+            INSERT INTO "LiteLLM_SpendLogs" (request_id,call_type,api_key,spend,"startTime","endTime",metadata,model)
+            SELECT marker || label,'acompletion',marker,0,stamp,stamp,
+                   jsonb_build_object('guardrail_information',jsonb_build_array(
+                       jsonb_build_object('guardrail_id',marker,'guardrail_status',status))),marker
+            FROM runs
+           ), guards AS (
+            INSERT INTO "LiteLLM_SpendLogGuardrailIndex" (request_id,guardrail_id,policy_id,start_time)
+            SELECT marker || label,marker,marker,stamp FROM runs
+           )
+           INSERT INTO "LiteLLM_SpendLogToolIndex" (request_id,tool_name,start_time)
+           SELECT marker || label,marker,stamp FROM runs""",
+        (name, DAY),
+        database_url=gateway.database_url,
+    )
+    try:
+        yield name
+    finally:
+        write_rows(
+            """WITH guards AS (DELETE FROM "LiteLLM_SpendLogGuardrailIndex" WHERE guardrail_id = %s),
+                    tools AS (DELETE FROM "LiteLLM_SpendLogToolIndex" WHERE tool_name = %s)
+               DELETE FROM "LiteLLM_SpendLogs" WHERE model = %s""",
+            (name, name, name),
+            database_url=gateway.database_url,
+        )
+
+
+def _ids(response: Mapping[str, JsonValue], field: str = "logs") -> tuple[str, ...]:
+    key: Final = "id" if field == "logs" else "request_id"
+    return tuple(string_value(object_value(item)[key]) for item in list_value(response[field]))
+
+
+def test_date_only_windows_cover_the_whole_utc_day_in_the_page_and_total(gateway: Gateway, marker: str) -> None:
+    params: Final = {"start_date": DAY, "end_date": DAY}
+    expected: Final = tuple(marker + label for label in ("last", "part", "whole", "start"))
+    for route, selector, field in (
+        (f"/v1/tool/{marker}/logs", {}, "logs"),
+        ("/guardrails/usage/logs", {"guardrail_id": marker}, "logs"),
+        ("/guardrails/usage/logs", {"policy_id": marker}, "logs"),
+        ("/spend/logs/v2", {"model": marker}, "data"),
+    ):
+        page: Final = gateway.get(route, {**params, **selector})
+        assert _ids(page, field) == expected, route
+        assert page["total"] == len(expected), route
+
+
+def test_explicit_log_times_do_not_expand_to_day_boundaries_or_lose_microseconds(gateway: Gateway, marker: str) -> None:
+    whole: Final = f"{DAY} 23:59:59"
+    spend: Final = gateway.get("/spend/logs/v2", {"model": marker, "start_date": whole, "end_date": whole})
+    assert _ids(spend, "data") == (marker + "whole",)
+    for lower, upper, labels in (
+        ("23:59:59Z", "23:59:59Z", ("whole",)),
+        ("23:59:59.000001Z", "23:59:59.999Z", ("last", "part")),
+        ("23:59:59.001Z", "23:59:59.998999Z", ("part",)),
+    ):
+        page: Final = gateway.get(
+            "/guardrails/usage/logs",
+            {"guardrail_id": marker, "start_date": f"{DAY}T{lower}", "end_date": f"{DAY}T{upper}"},
+        )
+        assert _ids(page) == tuple(marker + label for label in labels)
+        assert page["total"] == len(labels)

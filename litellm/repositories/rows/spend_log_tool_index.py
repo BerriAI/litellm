@@ -19,8 +19,8 @@ class SpendLogToolIndexRowsRepository:
     ) -> int:
         return await self._repository.count_tool_usage(
             tool_name,
-            rust_database.utc(start) if start is not None else None,
-            rust_database.utc(end) if end is not None else None,
+            rust_database.utc_instant(start) if start is not None else None,
+            rust_database.utc_instant(end) if end is not None else None,
             use_writer=rust_database.read_from_writer(use_writer),
         )
 
@@ -38,8 +38,8 @@ class SpendLogToolIndexRowsRepository:
 
         stored: Final = await self._repository.tool_usage(
             tool_name,
-            rust_database.utc(start) if start is not None else None,
-            rust_database.utc(end) if end is not None else None,
+            rust_database.utc_instant(start) if start is not None else None,
+            rust_database.utc_instant(end) if end is not None else None,
             (take, skip),
             use_writer=rust_database.read_from_writer(use_writer),
         )

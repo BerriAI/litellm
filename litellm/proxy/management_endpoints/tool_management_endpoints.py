@@ -11,7 +11,7 @@ POST /v1/tool/policy            - Update the input_policy / output_policy for a 
 
 import uuid
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import TYPE_CHECKING, Annotated, Final, Protocol, TypeAlias
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -324,6 +324,16 @@ def _snippet_str(text: object, max_len: int = 200) -> str | None:
     return (s[:max_len] + "...") if len(s) > max_len else s
 
 
+def _tool_log_bound(value: str | None, *, end: bool) -> datetime | None:
+    if not value:
+        return None
+    try:
+        day: Final = datetime.strptime(value, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+    return datetime.combine(day, time.max if end else time.min, tzinfo=timezone.utc)
+
+
 @router.get(
     "/v1/tool/{tool_name:path}/logs",
     tags=["tool management"],
@@ -348,23 +358,8 @@ async def get_tool_usage_logs(
         raise HTTPException(status_code=500, detail=CommonProxyErrors.db_not_connected_error.value)
 
     try:
-        start_time_filter: datetime | None = None
-        end_time_filter: datetime | None = None
-        if start_date or end_date:
-            if start_date:
-                try:
-                    start_time_filter = datetime.strptime(start_date + "T00:00:00", "%Y-%m-%dT%H:%M:%S").replace(
-                        tzinfo=timezone.utc
-                    )
-                except ValueError:
-                    pass
-            if end_date:
-                try:
-                    end_time_filter = datetime.strptime(end_date + "T23:59:59", "%Y-%m-%dT%H:%M:%S").replace(
-                        tzinfo=timezone.utc
-                    )
-                except ValueError:
-                    pass
+        start_time_filter: Final = _tool_log_bound(start_date, end=False)
+        end_time_filter: Final = _tool_log_bound(end_date, end=True)
 
         total: Final = await database_rows.SpendLogToolIndexRowsRepository(prisma_client).count_tool_usage(
             tool_name, start_time_filter, end_time_filter

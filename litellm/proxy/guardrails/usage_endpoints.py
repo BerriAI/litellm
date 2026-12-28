@@ -5,7 +5,7 @@ GET /guardrails/usage/overview, /guardrails/usage/detail/:id, /guardrails/usage/
 
 import json
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from itertools import chain, groupby
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeVar, overload
@@ -700,7 +700,7 @@ def _usage_log_bound(value: str | None, *, end: bool) -> datetime | None:
     instant: Final = value.replace("Z", "+00:00").strip()
     if "T" in instant:
         return datetime.fromisoformat(instant)
-    return datetime.fromisoformat(instant + ("T23:59:59+00:00" if end else "T00:00:00+00:00"))
+    return datetime.combine(date.fromisoformat(instant), time.max if end else time.min, tzinfo=timezone.utc)
 
 
 def _decoded_metadata(metadata: object) -> object:
