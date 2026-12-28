@@ -703,6 +703,22 @@ describe("Budget Reset column", () => {
     expect(screen.queryByText("· Unlimited")).not.toBeInTheDocument();
     expect(screen.getByText("Nov 2, 00:00:00 UTC")).toBeInTheDocument();
   });
+
+  it("keeps the key budget and its reset when the key also has budget_limits windows", async () => {
+    const key = {
+      ...mockKey,
+      max_budget: 10,
+      budget_reset_at: null,
+      budget_limits: [{ budget_duration: "1d", max_budget: 5, reset_at: "2026-11-02T00:00:00Z" }],
+    };
+    mockUseKeys.mockReturnValue(keysResult([key]));
+
+    renderWithProviders(<VirtualKeysTable />);
+
+    expect(await screen.findByText("of $10")).toBeInTheDocument();
+    expect(screen.getByText("Never")).toBeInTheDocument();
+    expect(screen.queryByText("Nov 2, 00:00:00 UTC")).not.toBeInTheDocument();
+  });
 });
 
 describe("entity links out of the key rows", () => {

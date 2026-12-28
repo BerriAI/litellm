@@ -148,6 +148,14 @@ describe("SpendBudgetCell", () => {
     expect(screen.getByRole("meter")).toHaveAttribute("aria-valuemax", "100");
   });
 
+  it("keeps the inherited-budget hint beside a budget_limits window", () => {
+    const gates = [{ scope: "Team" as const, alias: "Team A", maxBudget: 200, budgetDuration: "30d" }];
+    const windows = [{ scope: "Key" as const, name: "ci-key", maxBudget: 3, spend: null, budgetDuration: "7d" }];
+    render(<SpendBudgetCell spend={10} maxBudget={null} budgetWindows={windows} inheritedGates={gates} />);
+    expect(screen.getByText("· $3 per 7d")).toBeInTheDocument();
+    expect(screen.getByLabelText("question-circle")).toBeInTheDocument();
+  });
+
   it("shows no inherited-budget hint when there is nothing to inherit", () => {
     render(<SpendBudgetCell spend={10} maxBudget={null} inheritedGates={[]} />);
     expect(screen.queryByLabelText("question-circle")).not.toBeInTheDocument();

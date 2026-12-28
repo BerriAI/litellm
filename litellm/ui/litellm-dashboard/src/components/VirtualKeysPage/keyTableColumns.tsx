@@ -111,6 +111,9 @@ interface KeyTableColumnsDeps {
   applyUserBudgetToTeamKeys: boolean;
 }
 
+const budgetResetAt = (key: KeyResponse): string | null =>
+  key.budget_reset_at ?? (key.max_budget == null ? nextBudgetWindowReset(key) : null);
+
 export const getKeyTableColumns = (
   { allTeams, organizations, teamMemberBudgets, applyUserBudgetToTeamKeys }: KeyTableColumnsDeps,
   t: TFunction,
@@ -341,8 +344,8 @@ export const getKeyTableColumns = (
       const orgId = row.original.organization_id || row.original.org_id || team?.organization_id;
       const organization = organizations.find((o) => o.organization_id === orgId);
       const budgetWindows = keyBudgetWindows(row.original, row.original.key_alias);
-      const hasNoOwnBudget = row.original.max_budget == null && budgetWindows.length === 0;
-      const memberGate = hasNoOwnBudget
+      const hasNoKeyBudget = row.original.max_budget == null;
+      const memberGate = hasNoKeyBudget
         ? teamMemberBudgetGate(
             teamMemberBudgets[row.original.team_id ?? ""],
             row.original.user_id,
@@ -354,9 +357,9 @@ export const getKeyTableColumns = (
           spend={row.original.spend}
           maxBudget={row.original.max_budget}
           budgetWindows={budgetWindows}
-          teamMemberGate={memberGate}
+          teamMemberGate={budgetWindows.length === 0 ? memberGate : null}
           inheritedGates={
-            hasNoOwnBudget
+            hasNoKeyBudget
               ? inheritedBudgetGates(
                   team,
                   organization,
@@ -396,7 +399,7 @@ export const getKeyTableColumns = (
     sortDescFirst: false,
     cell: (info) => (
       <DateCell
-        value={(info.getValue() as string | null) ?? nextBudgetWindowReset(info.row.original)}
+        value={budgetResetAt(info.row.original)}
         fallback={t("apiKeys.keyTableColumns.cells.never")}
         timeZone="UTC"
       />
