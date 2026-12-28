@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import directory_values, rust_database, user_values
+from litellm.repositories import client_values, directory_values, rust_database
 from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustUserRepository
 
@@ -266,8 +266,8 @@ class UserRowsRepository:
         stored: Final = await self._repository.create_user_record(
             encode_fields(
                 values,
-                user_values.CREATE_FIELDS,
-                user_values.JSON_FIELDS,
+                client_values.USER.create_fields,
+                client_values.USER.json_fields,
             )
         )
         return LiteLLM_UserTable.model_validate_json(stored)
@@ -278,8 +278,8 @@ class UserRowsRepository:
         stored: Final = await self._repository.insert_user_if_new(
             encode_fields(
                 values,
-                user_values.CREATE_FIELDS,
-                user_values.JSON_FIELDS,
+                client_values.USER.create_fields,
+                client_values.USER.json_fields,
             )
         )
         return rust_database.decode(LiteLLM_UserTable, stored)
@@ -306,7 +306,7 @@ class UserRowsRepository:
         stored: Final = await self._repository.matching_users(
             encode_fields(
                 criteria,
-                user_values.CREATE_FIELDS,
+                client_values.USER.create_fields,
             ),
             use_writer=rust_database.read_from_writer(use_writer),
         )
@@ -352,7 +352,7 @@ class UserRowsRepository:
         stored: Final = await self._repository.first_matching_record(
             encode_fields(
                 criteria,
-                user_values.CREATE_FIELDS,
+                client_values.USER.create_fields,
             ),
             use_writer=rust_database.read_from_writer(use_writer),
         )
@@ -367,10 +367,10 @@ class UserRowsRepository:
     ) -> "LiteLLM_UserTable":
         from prisma.models import LiteLLM_UserTable
 
-        values, operations = user_values.custom_changes(changes) if custom_update else (changes, {})
+        values, operations = client_values.custom_user_changes(changes) if custom_update else (changes, {})
         stored: Final = await self._repository.upsert_user(
-            encode_fields(insert_values, user_values.CREATE_FIELDS, user_values.JSON_FIELDS),
-            encode_fields(values, user_values.UPDATE_FIELDS, user_values.JSON_FIELDS),
+            encode_fields(insert_values, client_values.USER.create_fields, client_values.USER.json_fields),
+            encode_fields(values, client_values.USER.update_fields, client_values.USER.json_fields),
             operations,
         )
         return LiteLLM_UserTable.model_validate_json(stored)
@@ -634,8 +634,8 @@ class UserRowsRepository:
             user_id,
             encode_fields(
                 changes,
-                user_values.UPDATE_FIELDS,
-                user_values.JSON_FIELDS,
+                client_values.USER.update_fields,
+                client_values.USER.json_fields,
             ),
         )
         return rust_database.decode(LiteLLM_UserTable, stored)

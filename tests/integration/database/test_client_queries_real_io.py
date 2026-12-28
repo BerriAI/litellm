@@ -9,7 +9,7 @@ from psycopg import sql
 from pydantic import BaseModel
 
 from litellm.proxy.utils import hash_token_if_needed
-from litellm.repositories.transactions import QueryFailure
+from litellm.repositories.transactions import ForeignKeyViolation, QueryFailure, UniqueViolation
 from tests.integration._support.agent_database import migrated_database
 from tests.integration._support.auth_accounts import refused_writes
 from tests.integration._support.database import private_schema, read_rows, write_rows
@@ -59,6 +59,128 @@ async def test_conflicting_key_inserts_keep_one_budget_and_do_not_overwrite_the_
         assert updated["data"]["settings_updated_at"] is not None
         assert await client.delete_data(tokens=[token], user_id=uuid.uuid4().hex) == {"deleted_keys": 0}
         assert await client.delete_data(tokens=[token, first.token], user_id=owner) == {"deleted_keys": 1}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", (False, True))
+@pytest.mark.parametrize("kind", ("key", "team"))
+async def test_an_invalid_model_list_preserves_key_and_team_rows(writer: str, kind: str, existing: bool) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    owner: Final = uuid.uuid4().hex
+    key: Final = kind == "key"
+    identity: Final = {"token": owner} if key else {"team_id": owner}
+    initial: Final = {"spend": 2.0, "models": ["first"]}
+    invalid: Final = {"spend": 4.0, "models": [None]}
+    async with connected_proxy_database(writer) as client:
+        if existing:
+            await client.insert_data({**identity, **initial}, "key" if key else "team")
+        if not existing:
+            with pytest.raises(MissingRequiredValueError):
+                await client.insert_data({**identity, **invalid}, "key" if key else "team")
+        elif key:
+            with pytest.raises(MissingRequiredValueError):
+                await client.update_data(token=client.hash_token(owner), data=invalid)
+        else:
+            with pytest.raises(MissingRequiredValueError):
+                await client.update_data(team_id=owner, data={**identity, **invalid})
+        rows: Final = (
+            read_rows(
+                'SELECT spend, models FROM "LiteLLM_VerificationToken" WHERE token = %s',
+                (client.hash_token(owner),),
+                database_url=writer,
+            )
+            if key
+            else read_rows(
+                'SELECT spend, models FROM "LiteLLM_TeamTable" WHERE team_id = %s', (owner,), database_url=writer
+            )
+        )
+    assert rows == ([initial] if existing else [])
+
+
+@pytest.mark.asyncio
+async def test_key_expiry_and_team_window_overrides_keep_the_requested_instant(writer: str) -> None:
+    identity: Final = uuid.uuid4().hex
+    instant: Final = "2020-01-01T05:00:00.123678+05:00"
+    expected: Final = datetime(2020, 1, 1, 0, 0, 0, 124000, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        key: Final = await client.insert_data({"token": identity, "expires": instant}, "key")
+        await client.insert_data({"team_id": identity}, "team")
+        result: Final = await client.update_data(
+            team_id=identity,
+            data={"team_id": identity},
+            update_key_values={"budget_reset_at": instant, "max_parallel_requests": 2.75},
+        )
+    assert key.expires == result["data"].budget_reset_at == expected
+    assert result["data"].max_parallel_requests == 2
+
+
+@pytest.mark.asyncio
+async def test_an_empty_team_override_does_not_refresh_the_update_time(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    timestamp: Final = datetime(2017, 1, 1, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        await client.insert_data({"team_id": owner, "updated_at": timestamp, "team_alias": "first"}, "team")
+        result: Final = await client.update_data(
+            team_id=owner, data={"team_id": owner, "team_alias": "next"}, update_key_values={}
+        )
+    assert result["data"].team_alias == "first"
+    assert result["data"].updated_at == timestamp
+
+
+@pytest.mark.asyncio
+async def test_an_invalid_team_override_prevents_the_create_even_without_a_conflict(writer: str) -> None:
+    from prisma.errors import MissingRequiredValueError
+
+    owner: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        with pytest.raises(MissingRequiredValueError):
+            await client.update_data(team_id=owner, data={"team_id": owner}, update_key_values={"models": [None]})
+    assert read_rows('SELECT team_id FROM "LiteLLM_TeamTable" WHERE team_id = %s', (owner,), database_url=writer) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", (True, False))
+async def test_missing_team_model_preserves_the_foreign_key_failure_and_the_original_row(
+    writer: str, existing: bool
+) -> None:
+    owner: Final = uuid.uuid4().hex
+    start: Final = {"team_id": owner, "spend": 7.0}
+    invalid: Final = {"team_id": owner, "spend": 8.0, "model_id": -1}
+    async with connected_proxy_database(writer) as client:
+        if existing:
+            await client.insert_data(start, "team")
+        with pytest.raises(ForeignKeyViolation) as failure:
+            if existing:
+                await client.update_data(team_id=owner, data=invalid)
+            else:
+                await client.insert_data(invalid, "team")
+    assert (failure.value.sqlstate, failure.value.constraint) == ("23503", "LiteLLM_TeamTable_model_id_fkey")
+    assert read_rows(
+        'SELECT team_id, spend FROM "LiteLLM_TeamTable" WHERE team_id = %s', (owner,), database_url=writer
+    ) == ([start] if existing else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing", (True, False))
+async def test_a_team_upsert_cannot_change_an_unrelated_owner(writer: str, existing: bool) -> None:
+    from prisma.errors import DataError
+
+    owner, other = uuid.uuid4().hex, uuid.uuid4().hex
+    start: Final = {"team_id": owner, "spend": 7.0}
+    conflicting: Final = {"team_id": other, "spend": 10.0}
+    async with connected_proxy_database(writer) as client:
+        if existing:
+            await client.insert_data(start, "team")
+        with pytest.raises(DataError):
+            await client.update_data(
+                team_id=owner,
+                data=start if existing else conflicting,
+                update_key_values=conflicting if existing else {},
+            )
+    assert read_rows(
+        'SELECT team_id, spend FROM "LiteLLM_TeamTable" WHERE team_id IN (%s, %s)', (owner, other), database_url=writer
+    ) == ([start] if existing else [])
 
 
 @pytest.mark.asyncio
@@ -459,7 +581,7 @@ async def test_failed_last_upsert_rolls_back_the_batch_and_duplicate_ids_keep_in
     first: Final = _UserBatchItem(user_id=prefix + "a", sso_user_id=external, spend=1.0)
     second: Final = _UserBatchItem(user_id=prefix + "b", sso_user_id=external, spend=2.0)
     async with connected_proxy_database(writer) as client:
-        with pytest.raises(QueryFailure) as failure:
+        with pytest.raises(UniqueViolation) as failure:
             await client.update_data(query_type="update_many", table_name="user", data_list=[second, first])
         assert failure.value.sqlstate == "23505"
         assert await client.get_data(user_id=first.user_id) is None

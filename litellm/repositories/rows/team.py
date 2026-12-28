@@ -2,7 +2,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Final
 
-from litellm.repositories import directory_values, rust_database
+from litellm.repositories import client_values, directory_values, rust_database
 from litellm.repositories.row_values import encode_fields, encode_records
 from litellm.rust_bridge._rust import RustTeamRepository
 
@@ -326,50 +326,7 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         stored: Final = await self._repository.insert_team_if_new(
-            encode_fields(
-                values,
-                (
-                    "team_id",
-                    "team_alias",
-                    "organization_id",
-                    "object_permission_id",
-                    "admins",
-                    "members",
-                    "members_with_roles",
-                    "metadata",
-                    "max_budget",
-                    "soft_budget",
-                    "spend",
-                    "models",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "blocked",
-                    "created_at",
-                    "updated_at",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "team_member_permissions",
-                    "access_group_ids",
-                    "policies",
-                    "default_team_member_models",
-                    "budget_limits",
-                    "model_id",
-                    "allow_team_guardrail_config",
-                ),
-                (
-                    "members_with_roles",
-                    "metadata",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "budget_limits",
-                ),
-            )
+            encode_fields(values, client_values.TEAM.create_fields, client_values.TEAM.json_fields)
         )
         return rust_database.decode(LiteLLM_TeamTable, stored)
 
@@ -379,93 +336,8 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         stored: Final = await self._repository.upsert_team(
-            encode_fields(
-                insert_values,
-                (
-                    "team_id",
-                    "team_alias",
-                    "organization_id",
-                    "object_permission_id",
-                    "admins",
-                    "members",
-                    "members_with_roles",
-                    "metadata",
-                    "max_budget",
-                    "soft_budget",
-                    "spend",
-                    "models",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "blocked",
-                    "created_at",
-                    "updated_at",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "team_member_permissions",
-                    "access_group_ids",
-                    "policies",
-                    "default_team_member_models",
-                    "budget_limits",
-                    "model_id",
-                    "allow_team_guardrail_config",
-                ),
-                (
-                    "members_with_roles",
-                    "metadata",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "budget_limits",
-                ),
-            ),
-            encode_fields(
-                changes,
-                (
-                    "team_alias",
-                    "organization_id",
-                    "object_permission_id",
-                    "admins",
-                    "members",
-                    "members_with_roles",
-                    "metadata",
-                    "max_budget",
-                    "soft_budget",
-                    "spend",
-                    "models",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "blocked",
-                    "created_at",
-                    "updated_at",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "team_member_permissions",
-                    "access_group_ids",
-                    "policies",
-                    "default_team_member_models",
-                    "budget_limits",
-                    "model_id",
-                    "allow_team_guardrail_config",
-                ),
-                (
-                    "members_with_roles",
-                    "metadata",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "budget_limits",
-                ),
-            ),
+            encode_fields(insert_values, client_values.TEAM.create_fields, client_values.TEAM.json_fields),
+            encode_fields(changes, client_values.TEAM.update_fields, client_values.TEAM.json_fields),
         )
         return LiteLLM_TeamTable.model_validate_json(stored)
 
@@ -668,50 +540,7 @@ class TeamRowsRepository:
         from prisma.models import LiteLLM_TeamTable
 
         stored: Final = await self._repository.create_team(
-            encode_fields(
-                values,
-                (
-                    "team_id",
-                    "team_alias",
-                    "organization_id",
-                    "object_permission_id",
-                    "admins",
-                    "members",
-                    "members_with_roles",
-                    "metadata",
-                    "max_budget",
-                    "soft_budget",
-                    "spend",
-                    "models",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "blocked",
-                    "created_at",
-                    "updated_at",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "team_member_permissions",
-                    "access_group_ids",
-                    "policies",
-                    "default_team_member_models",
-                    "budget_limits",
-                    "model_id",
-                    "allow_team_guardrail_config",
-                ),
-                (
-                    "members_with_roles",
-                    "metadata",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "budget_limits",
-                ),
-            )
+            encode_fields(values, client_values.TEAM.create_fields, client_values.TEAM.json_fields)
         )
         return LiteLLM_TeamTable.model_validate_json(stored)
 
@@ -739,49 +568,7 @@ class TeamRowsRepository:
 
         stored: Final = await self._repository.update_team_settings(
             team_id,
-            encode_fields(
-                changes,
-                (
-                    "team_alias",
-                    "organization_id",
-                    "object_permission_id",
-                    "admins",
-                    "members",
-                    "members_with_roles",
-                    "metadata",
-                    "max_budget",
-                    "soft_budget",
-                    "spend",
-                    "models",
-                    "max_parallel_requests",
-                    "tpm_limit",
-                    "rpm_limit",
-                    "tpd_limit",
-                    "budget_duration",
-                    "budget_reset_at",
-                    "blocked",
-                    "created_at",
-                    "updated_at",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "team_member_permissions",
-                    "access_group_ids",
-                    "policies",
-                    "default_team_member_models",
-                    "budget_limits",
-                    "model_id",
-                    "allow_team_guardrail_config",
-                ),
-                (
-                    "members_with_roles",
-                    "metadata",
-                    "model_spend",
-                    "model_max_budget",
-                    "router_settings",
-                    "budget_limits",
-                ),
-            ),
+            encode_fields(changes, client_values.TEAM.update_fields, client_values.TEAM.json_fields),
             guard_budget,
             expected_budget,
             expected_organization,

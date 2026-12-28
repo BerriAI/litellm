@@ -117,9 +117,9 @@ from litellm.proxy.common_utils.openai_error_payload import (
     with_litellm_call_id,
 )
 from litellm.proxy.spend_tracking.spend_log_error_logger import spend_log_error
+from litellm.repositories import client_values
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories import user_values
 from litellm.repositories.row_values import insert_or_read, without_identity
 from litellm.responses.litellm_completion_transformation.compaction_items import messages_since_newest_compaction
 from litellm.responses.mcp.parked_stream_dispatch import held_round_spend
@@ -7252,11 +7252,11 @@ def _stop_write_retry(error: Exception) -> bool:
     return isinstance(error, HTTPException) and error.status_code == 409
 
 
-def _raise_user_write_failure(error: database_transactions.QueryFailure) -> Never:
-    if (error.sqlstate or "").startswith("22"):
+def _raise_client_write_failure(error: Exception) -> Never:
+    if isinstance(error, database_transactions.QueryFailure) and (error.sqlstate or "").startswith("22"):
         from prisma.errors import DataError
 
-        raise DataError({}, message="Invalid value for a user write") from error
+        raise DataError({}, message="Invalid field value for a database write") from error
     raise error
 
 
@@ -8284,31 +8284,30 @@ class PrismaClient:
         )
         if table_name == "key":
             token: Final = hash_token_if_needed(token=_lookup_id(data_json.get("token"), "token"))
+            patch: Final = {key: v for key, v in data_json.items() if key != "token"}
             await database_rows.KeyLookupRowsRepository(batcher).change_key(
-                token, {key: v for key, v in data_json.items() if key != "token"}
+                token, client_values.KEY.assignments(patch, creating=False)
             )
             return
         key: Final = "team_id" if table_name == "team" else "budget_id" if table_name == "budget" else "user_id"
-        record: Final = user_values.assignments(data_json, creating=True) if table_name == "user" else data_json
+        columns: Final = client_values.BATCH_FIELDS.get(table_name)
+        record: Final = columns.assignments(data_json, creating=True) if columns is not None else data_json
         changes: Final = without_identity(record, key, _lookup_id(record.get(key), key))
         if table_name == "user":
-            try:
-                await database_rows.UserRowsRepository(batcher).upsert_user(record, changes)
-            except database_transactions.QueryFailure as error:
-                _raise_user_write_failure(error)
+            await database_rows.UserRowsRepository(batcher).upsert_user(record, changes)
         elif table_name == "enduser":
             await database_rows.EndUserRowsRepository(batcher).upsert_end_user(data_json, changes)
         elif table_name == "budget":
             await database_rows.BudgetRowsRepository(batcher).upsert_budget(data_json, changes)
         elif table_name == "team":
-            await database_rows.TeamRowsRepository(batcher).upsert_team(data_json, changes)
+            await database_rows.TeamRowsRepository(batcher).upsert_team(record, changes)
 
     async def _insert_user_row(
         self, data: Mapping[str, object], allow_existing_user: bool
     ) -> "prisma_models.LiteLLM_UserTable":
         from prisma.errors import UniqueViolationError
 
-        db_data: Final = user_values.assignments(self.jsonify_object(data=data), creating=True)
+        db_data: Final = client_values.USER.assignments(self.jsonify_object(data=data), creating=True)
         try:
             new_user_row: Final = await UserRepository(self).upsert_user(db_data, allow_existing=allow_existing_user)
             if new_user_row is None:
@@ -8325,8 +8324,8 @@ class PrismaClient:
             if foreign_key.constraint == "LiteLLM_UserTable_organization_id_fkey":
                 raise _unknown_organization(db_data["organization_id"]) from foreign_key
             raise
-        except database_transactions.QueryFailure as error:
-            _raise_user_write_failure(error)
+        except database_transactions.QueryFailure:
+            raise
         except Exception as e:
             if "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`" in str(e):
                 raise _unknown_organization(db_data["organization_id"]) from e
@@ -8342,25 +8341,28 @@ class PrismaClient:
         custom: Mapping[str, object] | None,
     ) -> "prisma_models.LiteLLM_UserTable":
         users: Final = database_rows.UserRowsRepository(self)
-        create: Final = user_values.assignments(data, creating=True)
-        override: Final = user_values.assignments(updates, creating=False) if updates is not None else custom
+        create: Final = client_values.USER.assignments(data, creating=True)
+        override: Final = client_values.USER.assignments(updates, creating=False) if updates is not None else custom
         changes: Final = override if override is not None else create
-        if create["user_id"] != user_id or changes.get("user_id", user_id) != user_id:
-            from prisma.errors import DataError
-
-            raise DataError({}, message="Conflicting user identifiers")
-        try:
-            if not changes:
-                return await insert_or_read(
-                    lambda: users.insert_user_if_new(create), lambda: users.record_by_user_id(user_id, use_writer=True)
-                )
-            return await users.upsert_user(
-                create,
-                without_identity(changes, "user_id", user_id),
-                custom_update=updates is None and custom is not None,
+        patch: Final = client_values.USER.patch(user_id, create, changes)
+        if not changes:
+            return await insert_or_read(
+                lambda: users.insert_user_if_new(create), lambda: users.record_by_user_id(user_id, use_writer=True)
             )
-        except database_transactions.QueryFailure as error:
-            _raise_user_write_failure(error)
+        return await users.upsert_user(create, patch, custom_update=updates is None and custom is not None)
+
+    async def _upsert_team_row(
+        self, team_id: str, data: Mapping[str, object], updates: Mapping[str, object] | None
+    ) -> "prisma_models.LiteLLM_TeamTable":
+        teams: Final = database_rows.TeamRowsRepository(self)
+        create: Final = client_values.team_assignments({"team_id": team_id, **data}, creating=True)
+        changes: Final = client_values.team_assignments(updates, creating=False) if updates is not None else create
+        patch: Final = client_values.TEAM.patch(team_id, create, changes)
+        if not changes:
+            return await insert_or_read(
+                lambda: teams.insert_team_if_new(create), lambda: teams.record_by_team_id(team_id, use_writer=True)
+            )
+        return await teams.upsert_team(create, patch)
 
     @backoff.on_exception(
         backoff.expo,
@@ -8400,11 +8402,12 @@ class PrismaClient:
                 if db_data.get("budget_limits") is None:
                     db_data.pop("budget_limits", None)
                 print_verbose("PrismaClient: Before upsert into litellm_verificationtoken")
+                key_values: Final = client_values.KEY.assignments(db_data, creating=True)
                 new_verification_token: Final = (
-                    await key_writer(db_data)
+                    await key_writer(key_values)
                     if key_writer is not None
                     else await insert_or_read(
-                        lambda: database_rows.KeyLookupRowsRepository(self).insert_key_if_new(db_data),
+                        lambda: database_rows.KeyLookupRowsRepository(self).insert_key_if_new(key_values),
                         lambda: database_rows.KeyLookupRowsRepository(self).record_by_token_with_budget(
                             hashed_token, use_writer=True
                         ),
@@ -8415,9 +8418,11 @@ class PrismaClient:
             elif table_name == "user":
                 return await self._insert_user_row(data, allow_existing_user)
             elif table_name == "team":
-                db_data = self.jsonify_team_object(db_data=data)
+                team_values: Final = client_values.TEAM.assignments(
+                    self.jsonify_team_object(db_data=data), creating=True
+                )
                 new_team_row: Final = await insert_or_read(
-                    lambda: database_rows.TeamRowsRepository(self).insert_team_if_new(db_data),
+                    lambda: database_rows.TeamRowsRepository(self).insert_team_if_new(team_values),
                     lambda: database_rows.TeamRowsRepository(self).record_by_team_id(
                         _lookup_id(data["team_id"], "team_id"), use_writer=True
                     ),
@@ -8482,7 +8487,7 @@ class PrismaClient:
                     traceback_str=error_traceback,
                 )
             )
-            raise e
+            _raise_client_write_failure(e)
 
     # Define a retrying strategy with exponential backoff
     @backoff.on_exception(
@@ -8521,7 +8526,7 @@ class PrismaClient:
                 token = hash_token_if_needed(token=token)
                 changes: Final = with_settings_updated_at({k: v for k, v in db_data.items() if k != "token"})
                 response: Final = await database_rows.KeyLookupRowsRepository(self).change_with_permission(
-                    token, changes
+                    token, client_values.KEY.assignments(changes, creating=False)
                 )
                 verbose_proxy_logger.debug("\033[91m" + f"DB Token Table update succeeded {response}" + "\033[0m")
                 _data: Mapping[str, object] = {}
@@ -8550,18 +8555,8 @@ class PrismaClient:
                 """
                 if team_id is None:
                     team_id = cast("str | None", db_data["team_id"])  # cast-ok: team_id column is a nullable str
-                if update_key_values is None:
-                    update_key_values = db_data
-                if "team_id" not in db_data and team_id is not None:
-                    db_data["team_id"] = team_id
-                if "members_with_roles" in db_data and isinstance(db_data["members_with_roles"], list):
-                    db_data["members_with_roles"] = json.dumps(db_data["members_with_roles"])
-                if "members_with_roles" in update_key_values and isinstance(
-                    update_key_values["members_with_roles"], list
-                ):
-                    update_key_values["members_with_roles"] = json.dumps(update_key_values["members_with_roles"])
-                update_team_row: Final = await database_rows.TeamRowsRepository(self).upsert_team(
-                    db_data, without_identity(update_key_values, "team_id", _lookup_id(team_id, "team_id"))
+                update_team_row: Final = await self._upsert_team_row(
+                    _lookup_id(team_id, "team_id"), db_data, update_key_values
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB Team Table - update succeeded {update_team_row}" + "\033[0m"
@@ -8590,7 +8585,7 @@ class PrismaClient:
                     traceback_str=error_traceback,
                 )
             )
-            raise e
+            _raise_client_write_failure(e)
 
     # Define a retrying strategy with exponential backoff
     @backoff.on_exception(
