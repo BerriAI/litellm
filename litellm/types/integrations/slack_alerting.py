@@ -4,12 +4,14 @@ import time
 from collections.abc import Mapping
 from datetime import datetime as dt
 from enum import Enum
-from typing import Any, Final, Literal, Optional, Union
+from typing import Annotated, Any, Final, Literal, Optional, TypeAlias, Union
+from uuid import UUID
 
-from pydantic import Field
+from pydantic import ConfigDict, Field, SerializeAsAny, ValidatorFunctionWrapHandler, WrapValidator
 from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 from litellm.types.llms.base import LiteLLMBaseModel
+from litellm.types.proxy import model_deprecation as _model_deprecation
 from litellm.types.utils import LiteLLMPydanticObjectBase
 
 DEFAULT_DIGEST_INTERVAL: Final = 86400  # 24 hours in seconds
@@ -78,6 +80,11 @@ class SlackAlertingArgs(LiteLLMPydanticObjectBase):
         default=SlackAlertingArgsEnum.region_outage_alert_ttl.value,
         description="Cache ttl for provider-region based outage alerts. Alert sent if 2+ models in same region report errors. Sets time-window for errors. Default is 1 minute. Value is in seconds.",
     )  # 1 minute ttl
+    model_deprecation_alert_ttl: int = Field(
+        default=_model_deprecation.DEFAULT_DEPRECATION_CHECK_INTERVAL_SECONDS,
+        gt=0,
+        description="How long to wait before repeating the model deprecation alert. Default is 24 hours. Value is in seconds.",
+    )
     minor_outage_alert_threshold: int = Field(
         default=SlackAlertingArgsEnum.minor_outage_alert_threshold.value,
         description="The number of errors that count as a model/region minor outage. ('400' error code is not counted).",
@@ -189,6 +196,8 @@ class AlertType(str, Enum):
     new_model_added = "new_model_added"
     model_deprecation_warnings = "model_deprecation_warnings"
     performance_alerts = "performance_alerts"
+    service_alerts = "service_alerts"
+    spend_alerts = "spend_alerts"
 
     # Outage alerts
     outage_alerts = "outage_alerts"
@@ -215,6 +224,27 @@ class AlertType(str, Enum):
     # MCP tool catalog events
     mcp_tool_description_blocked = "mcp_tool_description_blocked"
     mcp_pinned_tools_changed = "mcp_pinned_tools_changed"
+
+
+class AgentChangeAlertType(str, Enum):
+    """Alerts for agent change requests. Not members of AlertType, because the settings APIs take these only while
+    change requests are on."""
+
+    agent_change_proposed = "agent_change_proposed"
+    agent_change_decided = "agent_change_decided"
+
+
+def _or_agent_change(value: object, handler: ValidatorFunctionWrapHandler) -> object:
+    from litellm.proxy.agent_endpoints.change_request_flag import change_requests_enabled
+
+    if isinstance(value, str) and value in tuple(AgentChangeAlertType) and change_requests_enabled():
+        return value
+    return handler(value)
+
+
+# What the settings APIs accept in `general_settings.alert_types`: AlertType's names, and the agent change names while
+# change requests are on. The published schema and the error for any other value are AlertType's.
+ConfigurableAlertType: TypeAlias = Annotated[SerializeAsAny[AlertType], WrapValidator(_or_agent_change)]
 
 
 DEFAULT_ALERT_TYPES: Final[list[AlertType]] = [
@@ -339,8 +369,13 @@ class CallInfo(LiteLLMPydanticObjectBase):
     team_id: str | None = None
     team_alias: str | None = None
     organization_id: str | None = None
+    organization_alias: str | None = Field(default=None, exclude=True)
+    budget_reset_at: dt | None = Field(default=None, exclude=True)
+    project_id: str | None = None
     user_email: str | None = None
     key_alias: str | None = None
+    tag: str | None = None
+    model_access_group: str | None = None
     projected_exceeded_date: str | None = None
     projected_spend: float | None = None
     event_group: Litellm_EntityType
@@ -352,6 +387,16 @@ class CallInfo(LiteLLMPydanticObjectBase):
         default=None,
         description="Map of threshold percentage to email recipients (e.g., {'50': ['a@co.com'], '75': ['a@co.com', 'b@co.com']})",
     )
+
+
+class AgentChangeEvent(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+    event: AgentChangeAlertType
+    proposal_id: UUID
+    agent_name: str
+    actor: str  # the user who proposed, approved, rejected or withdrew
+    status: Literal["proposed", "rejected", "deployed", "withdrawn"]
+    version: int | None
 
 
 class WebhookEvent(CallInfo):
@@ -368,6 +413,7 @@ class WebhookEvent(CallInfo):
     ]
     event_message: str  # human-readable description of event
     event_group: Litellm_EntityType
+    invited_by_proxy_admin: str | None = Field(default=None, exclude=True, repr=False)
 
 
 class InvitationNew(LiteLLMPydanticObjectBase):

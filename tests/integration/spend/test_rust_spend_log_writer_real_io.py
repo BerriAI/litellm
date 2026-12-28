@@ -14,7 +14,7 @@ from litellm.proxy.db.rust_spend_log_writer import (
     uninstall_rust_spend_log_writer,
 )
 from litellm.proxy.utils import PrismaClient, dequeue_spend_logs, enqueue_spend_logs
-from litellm.rust_bridge._native import DatabaseEndpoint, NativeDatabase, NativeDatabaseFailure
+from litellm.rust_bridge._rust import DatabaseEndpoint, RustDatabase, RustDatabaseFailure
 
 _REFUSED: Final = "postgresql://litellm:secret@127.0.0.1:1/proxy?pool_timeout=1"
 _LEDGER_ON: Final[Mapping[str, object]] = {"use_spend_logs_ledger": True}
@@ -27,8 +27,8 @@ class FakePrismaClient:
         self.spend_log_flush_requested: asyncio.Event | None = None
 
 
-async def _unreachable_database() -> NativeDatabase:
-    return await NativeDatabase.connect(
+async def _unreachable_database() -> RustDatabase:
+    return await RustDatabase.connect(
         ServiceLoggingEvents(loop=asyncio.get_running_loop(), service_logging=lambda: None),
         await DatabaseEndpoint.resolve(_REFUSED, 1),
         None,
@@ -107,7 +107,7 @@ async def test_a_failed_filtered_pass_only_parks_its_own_remaining_rows(monkeypa
     try:
         with (
             patch.object(RedisUpdateBuffer, "should_commit_spend_updates_to_redis", return_value=True),
-            pytest.raises(NativeDatabaseFailure),
+            pytest.raises(RustDatabaseFailure),
         ):
             await flush_in_rust(writer, client, proxy_logging_obj, 2)
 

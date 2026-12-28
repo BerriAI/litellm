@@ -1,4 +1,4 @@
-"""What ``_native.RustSpendLogRowBuilder`` hands back to Python."""
+"""What ``_rust.RustSpendLogRowBuilder`` hands back to Python."""
 
 from collections.abc import Mapping
 from typing import Literal

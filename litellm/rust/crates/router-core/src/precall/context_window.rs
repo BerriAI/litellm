@@ -48,7 +48,10 @@ pub(super) fn overflow(deployment: &Deployment, facts: &PreCallFacts) -> Option<
 }
 
 /// The error for a group every candidate was dropped from, naming each overflow back to back.
-pub(super) fn exceeded<'a>(model: &str, overflows: impl Iterator<Item = &'a Overflow>) -> Error {
+pub(super) fn context_window_error<'a>(
+    model: &str,
+    overflows: impl Iterator<Item = &'a Overflow>,
+) -> Error {
     Error::ContextWindowExceeded {
         model: model.to_owned(),
         detail: overflows.map(Overflow::detail).collect(),

@@ -35,6 +35,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_span import db_span
 from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+from litellm.proxy.db.rollup_lock_timeout import lock_timeout_sql
 from litellm.proxy.list_api.common import escape_like
 from litellm.proxy.management_helpers.customer_budget_usage import customer_budget_usage
 from litellm.redis.stores.auth_cache import AuthObject
@@ -466,7 +467,7 @@ class _TeamDeletionRow(BaseModel):
 
 
 _DELETE_BATCH_SIZE: Final = 100
-_BUDGET_REFERENCE_FIELDS: Final = (
+BUDGET_REFERENCE_FIELDS: Final = (
     "app_groups",
     "app_group_org_budgets",
     "customer_organization_defaults",
@@ -702,7 +703,7 @@ class CustomerHierarchyStore:
         self.window_spend: TableActions[LiteLLM_BudgetWindowSpend] = db.litellm_budgetwindowspend  # pyright: ignore[reportAttributeAccessIssue]  # protocol accepts immutable query mappings
 
     async def lock_free_capacity(self, scope: str | None = None) -> None:
-        await self.db.query_raw("SELECT set_config('lock_timeout', $1, true)", f"{FREE_CAPACITY_LOCK_TIMEOUT_MS}ms")
+        await self.db.execute_raw(lock_timeout_sql(FREE_CAPACITY_LOCK_TIMEOUT_MS))
         if scope is None:
             await self.db.query_raw("SELECT 1 AS locked FROM pg_advisory_xact_lock($1)", FREE_CAPACITY_ADVISORY_LOCK)
             return
@@ -1143,7 +1144,7 @@ class CustomerHierarchyStore:
                 self.budgets,
                 "budget_id",
                 removed,
-                where={field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS},
+                where={field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS},
             )
             if unreferenced != len(removed):
                 return Failure(ErrorCode.TEMPLATE_IN_USE)
@@ -1633,7 +1634,7 @@ class CustomerHierarchyStore:
         )
         catalogs: Final = tuple([await budget_group_ids(self.config, scope) for scope in BudgetGroupScope])
         groups: Final = frozenset((*chain.from_iterable(catalogs), *member_templates))
-        where: Final[Mapping[str, object]] = {field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS}
+        where: Final[Mapping[str, object]] = {field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS}
         await delete_many_in(
             self.budgets,
             "budget_id",
@@ -1758,7 +1759,7 @@ async def delete_unattached_customer_budget(budgets: TableActions[T], budget_id:
     deleted: Final = await budgets.delete_many(
         where={
             "budget_id": budget_id,
-            **{field: {"none": {}} for field in _BUDGET_REFERENCE_FIELDS if field.startswith(("customer_", "app"))},
+            **{field: {"none": {}} for field in BUDGET_REFERENCE_FIELDS if field.startswith(("customer_", "app"))},
         }
     )
     return row if deleted else Failure(ErrorCode.HAS_CHILDREN)

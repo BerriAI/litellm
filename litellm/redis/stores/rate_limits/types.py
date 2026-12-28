@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import ClassVar, Final, Literal, TypeAlias
 
-from litellm.rust_bridge._native import (
+from litellm.rust_bridge._rust import (
     AtomicApplied,
     AtomicOverLimit,
     GaugeOverLimit,

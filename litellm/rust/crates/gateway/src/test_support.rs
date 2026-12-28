@@ -9,24 +9,24 @@ use litellm_repositories::{ConfigParam, Credential, ProxyModel, RawJson, StoredO
 use litellm_secrets::{OidcResolver, SecretManagerState, SecretResolver};
 
 use crate::{
-    host::{Key, NativeRows},
+    host::{Key, RustRows},
     stored::StoredRows,
 };
 
 /// The caller the master key authenticates.
-pub(crate) fn master() -> Authenticated<NativeRows> {
+pub(crate) fn master() -> Authenticated<RustRows> {
     Authenticated::from(Caller::master_key(None))
 }
 
 pub(crate) fn key(
     hash: &str,
     alias: Option<&str>,
-    affiliation: Affiliation<NativeRows>,
+    affiliation: Affiliation<RustRows>,
     end_user: EndUserRecord,
-) -> Authenticated<NativeRows> {
+) -> Authenticated<RustRows> {
     Authenticated::from(Caller {
         credential: auth_core::Credential::Key {
-            key: Key::stored(hash, alias),
+            key: Key::from_hash(hash, alias),
             via: auth_core::Via::OwnToken,
         },
         affiliation,
@@ -64,25 +64,25 @@ fn read<T: Clone>(rows: &Option<Vec<T>>) -> Result<Vec<T>, litellm_db::Error> {
 }
 
 impl StoredRows for Rows {
-    async fn settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error> {
+    async fn find_settings(&self) -> Result<Vec<ConfigParam>, litellm_db::Error> {
         read(&self.settings)
     }
 
-    async fn models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
+    async fn find_models(&self) -> Result<Vec<ProxyModel>, litellm_db::Error> {
         read(&self.models)
     }
 
-    async fn credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {
+    async fn find_credentials(&self) -> Result<Vec<Credential>, litellm_db::Error> {
         read(&self.credentials)
     }
 
-    async fn ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
+    async fn find_ui_settings(&self) -> Result<Option<RawJson>, litellm_db::Error> {
         self.ui_settings
             .map(|column| column.map(json))
             .map_err(|()| litellm_db::Error::TransactionTimedOut)
     }
 
-    async fn objects(&self) -> Result<StoredObjects, litellm_db::Error> {
+    async fn find_objects(&self) -> Result<StoredObjects, litellm_db::Error> {
         self.objects
             .map_err(|()| litellm_db::Error::TransactionTimedOut)
     }

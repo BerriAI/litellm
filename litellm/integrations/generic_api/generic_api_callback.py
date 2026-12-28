@@ -16,6 +16,7 @@ from collections.abc import Coroutine, Mapping
 from typing import Final, Literal, get_args
 
 import httpx
+from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -23,6 +24,7 @@ from litellm._logging import verbose_logger
 from litellm._uuid import uuid
 from litellm.integrations.custom_batch_logger import CustomBatchLogger
 from litellm.litellm_core_utils.core_helpers import require_get
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
@@ -33,6 +35,8 @@ from litellm.types.utils import StandardLoggingPayload
 
 API_EVENT_TYPES = Literal["llm_api_success", "llm_api_failure"]
 LOG_FORMAT_TYPES = Literal["json_array", "ndjson", "single"]
+
+_COMPATIBLE_CALLBACKS: Final = TypeAdapter(dict[str, object])
 
 
 def load_compatible_callbacks() -> dict:
@@ -45,7 +49,7 @@ def load_compatible_callbacks() -> dict:
     try:
         json_path: Final = os.path.join(os.path.dirname(__file__), "generic_api_compatible_callbacks.json")
         with open(json_path, "r") as f:
-            return json.load(f)
+            return _COMPATIBLE_CALLBACKS.validate_python(json.load(f))
     except Exception as e:
         verbose_logger.warning("Error loading generic_api_compatible_callbacks.json: %s", e)
         return {}
@@ -208,6 +212,7 @@ class GenericAPILogger(CustomBatchLogger):
         self._stop_flush = asyncio.Event()
         self._replacement: GenericAPILogger | None = None
         self._flush_task = asyncio.create_task(self._run_periodic_flush())
+        self._full_queue_send: asyncio.Task[None] | None = None
 
     async def _run_periodic_flush(self) -> None:
         while not self._stop_flush.is_set():
@@ -367,7 +372,7 @@ class GenericAPILogger(CustomBatchLogger):
                 logger.log_queue.append(standard_logging_payload)
 
             if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
-                await logger.async_send_batch()
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
@@ -402,13 +407,22 @@ class GenericAPILogger(CustomBatchLogger):
                 logger.log_queue.append(standard_logging_payload)
 
             if logger._stop_flush.is_set() or len(logger.log_queue) >= logger.batch_size:
-                await logger.async_send_batch()
+                await logger._send_batch_shielded_from_caller_cancellation()
 
         except Exception as e:
             verbose_logger.exception("Generic API Logger Error - %s\n%s", e, traceback.format_exc())
 
     async def flush_queue(self) -> None:
         await self.async_send_batch()
+
+    async def _send_batch_shielded_from_caller_cancellation(self) -> None:
+        if self._full_queue_send is None or self._full_queue_send.done():
+            self._full_queue_send = asyncio.create_task(self._send_until_queue_is_below_batch_size())
+        await asyncio.shield(self._full_queue_send)
+
+    async def _send_until_queue_is_below_batch_size(self) -> None:
+        while self.log_queue and (self._stop_flush.is_set() or len(self.log_queue) >= self.batch_size):
+            await self.async_send_batch()
 
     async def async_send_batch(self) -> None:
         async with self.flush_lock:
@@ -492,7 +506,7 @@ class GenericAPILogger(CustomBatchLogger):
         # follows the same params as langfuse.py
         litellm_params: Final = require_get(kwargs.get("litellm_params", {}))
         metadata: Final = litellm_params.get("metadata", {}) or {}  # if litellm_params['metadata'] == None
-        messages: Final = kwargs.get("messages")
+        messages: Final = logged_request_messages(kwargs.get("messages"))
         cost: Final = kwargs.get("response_cost", 0.0)
         optional_params: Final = kwargs.get("optional_params", {})
         call_type: Final = kwargs.get("call_type", "litellm.completion")

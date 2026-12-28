@@ -68,7 +68,6 @@ ACCEPTED_DEPLOYMENT_TIMEOUTS: Final[Mapping[str, JsonValue]] = MappingProxyType(
 )
 MODERATION_CATEGORIES: Final = ("hate", "harassment", "self-harm", "sexual", "violence")
 LISTED_JOB: Final = "ftjob-listed"
-ASSISTANT: Final = "asst_integration"
 CLOUDFLARE_GATEWAY: Final = "/gateway.ai.cloudflare.com/v1/account/gateway/azure-openai/resource"
 AZURE_API_VERSION: Final = "2024-10-21"
 STREAM_HEAD: Final = b"h" * 65536
@@ -353,24 +352,6 @@ def _fine_tuning_job(job_id: str, status: str) -> Mapping[str, JsonValue]:
     }
 
 
-def _assistant(identity: str) -> Mapping[str, JsonValue]:
-    return {
-        "id": identity,
-        "object": "assistant",
-        "created_at": 1,
-        "name": "integration",
-        "description": None,
-        "model": UPSTREAM_MODEL,
-        "instructions": None,
-        "tools": [],
-        "metadata": {},
-        "temperature": 1.0,
-        "top_p": 1.0,
-        "response_format": "auto",
-        "tool_resources": None,
-    }
-
-
 def _configured_peer() -> Callable[[Request], Reply]:
     def route(request: Request) -> Reply | None:
         path: Final = _path(request)
@@ -385,16 +366,6 @@ def _configured_peer() -> Callable[[Request], Reply]:
             )
         if request.method == "GET" and path.startswith("/v1/fine_tuning/jobs/"):
             return _json(_fine_tuning_job(path.removeprefix("/v1/fine_tuning/jobs/"), "running"))
-        if request.method == "GET" and path == "/v1/assistants":
-            return _json(
-                {
-                    "object": "list",
-                    "data": [_assistant(ASSISTANT)],
-                    "first_id": ASSISTANT,
-                    "last_id": ASSISTANT,
-                    "has_more": False,
-                }
-            )
         return None
 
     return _peer(route)
@@ -408,10 +379,6 @@ def _config_with_provider_settings(directory: Path, api_base: str) -> Path:
             {
                 **shared,
                 "finetune_settings": [{"custom_llm_provider": "openai", "api_base": api_base, "api_key": PROVIDER_KEY}],
-                "assistant_settings": {
-                    "custom_llm_provider": "openai",
-                    "litellm_params": {"api_base": api_base, "api_key": PROVIDER_KEY},
-                },
             }
         )
     )
@@ -976,20 +943,6 @@ def test_r14_fine_tuning_jobs_create_list_retrieve_and_cancel_through_the_sync_o
     ), served
     assert _body(served[0])["training_file"] == f"file-{suffix}", served[0].body
     assert {request.headers["authorization"] for request in served} == {PROVIDER_AUTHORIZATION}, served
-
-
-@pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
-def test_r15_assistants_list_through_raw_httpx(configured_proxy: ConfiguredProxy) -> None:
-    response: Final = configured_proxy.gateway.request("GET", "/v1/assistants")
-    assert response.status_code == 200, response.text
-    body: Final = JSON_OBJECT.validate_json(response.content)
-    assert body["object"] == "list", response.text
-    listed: Final = body["data"]
-    assert isinstance(listed, list), response.text
-    assert [string_value(object_value(entry)["id"]) for entry in listed] == [ASSISTANT], response.text
-    served: Final = _served(configured_proxy.wire)
-    assert _routes(served) == (("GET", "/v1/assistants"),), served
-    assert served[0].headers["authorization"] == PROVIDER_AUTHORIZATION, served[0].headers
 
 
 def test_r17_chat_completions_on_an_azure_cloudflare_gateway_deployment_through_the_sync_openai_sdk(

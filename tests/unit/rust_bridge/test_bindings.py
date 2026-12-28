@@ -6,7 +6,7 @@ from typing import Final, cast  # noqa: TID251  # narrows the async binding's un
 
 import pytest
 
-from litellm.rust_bridge import _native, bindings
+from litellm.rust_bridge import _rust, bindings
 from litellm.rust_bridge.chat_completions import entrypoints as chat_completions
 from litellm.rust_bridge.embeddings import entrypoints as embeddings
 from litellm.rust_bridge.execution import Complete, Step
@@ -78,7 +78,7 @@ def test_route_bindings_resolve_the_packaged_native_route(
     attribute: str, route_binding: bindings.NativeBinding[object]
 ) -> None:
     route_binding.reset()
-    assert attribute in dir(_native)
+    assert attribute in dir(_rust)
     assert callable(route_binding.load())
 
 

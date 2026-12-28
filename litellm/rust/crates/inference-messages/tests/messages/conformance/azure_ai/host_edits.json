@@ -17,7 +17,7 @@
           "2023-06-01"
         ],
         "content-length": [
-          "247"
+          "313"
         ],
         "content-type": [
           "application/json"
@@ -39,6 +39,10 @@
         ],
         "max_tokens": 16,
         "system": [
+          {
+            "type": "text",
+            "text": "x-anthropic-billing-header: cc_version=1"
+          },
           {
             "type": "text",
             "text": "be terse"

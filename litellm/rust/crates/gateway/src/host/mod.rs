@@ -1,7 +1,7 @@
 //! The gateway's answers to router-core's hostcalls, so it routes with no Python behind it, the
-//! native counterpart of python-bridge's `PythonRouterHost`. [`NativeBootHost`] answers the
-//! deployment build at boot, and [`NativeHost`] one inference call: router-core's hostcalls
-//! through [`NativeRouterHost`], and the callback hooks through the [`Callbacks`] it holds.
+//! Rust counterpart of python-bridge's `PythonRouterHost`. [`RustBootHost`] answers the
+//! deployment build at boot, and [`RustHost`] one inference call: router-core's hostcalls
+//! through [`RustRouterHost`], and the callback hooks through the [`Callbacks`] it holds.
 
 pub mod auth;
 mod boot;
@@ -14,12 +14,12 @@ mod spend_log;
 
 #[cfg(test)]
 pub(crate) use auth::Key;
-pub use auth::NativeRows;
-pub use boot::NativeBootHost;
-pub use capacity::NativeCapacityHost;
+pub use auth::RustRows;
+pub use boot::RustBootHost;
+pub use capacity::RustCapacityHost;
 pub use free::FreeModels;
 pub use precall::ContextWindows;
-pub use router::NativeRouterHost;
+pub use router::RustRouterHost;
 pub use spend_log::{Rows, RustSpendLogHost};
 
 use std::{collections::BTreeSet, sync::Arc};
@@ -37,51 +37,48 @@ use crate::{Gateway, callbacks, callbacks::Callbacks};
 /// The host the gateway's routes are served through, over each deployment's context window as
 /// read at boot.
 #[derive(Clone, Default)]
-pub struct NativeHost {
+pub struct RustHost {
     callbacks: Arc<Callbacks>,
     windows: Arc<ContextWindows>,
 }
 
-impl NativeHost {
+impl RustHost {
     pub fn new(callbacks: Arc<Callbacks>, windows: Arc<ContextWindows>) -> Self {
         Self { callbacks, windows }
     }
 }
 
-impl Host for NativeHost {
-    type RouterHost<'a, A: RouteAttempt + 'a> = NativeRouterHost<'a, A>;
+impl Host for RustHost {
+    type RouterHost<'a, A: RouteAttempt + 'a> = RustRouterHost<'a, A>;
     type Hooks = callbacks::Call;
-    type Rows = NativeRows;
+    type Rows = RustRows;
 
-    fn layers<'a>(
-        &self,
-        identity: &'a Authenticated<NativeRows>,
-    ) -> impl Iterator<Item = Layer<'a>> {
+    fn layers<'a>(&self, identity: &'a Authenticated<RustRows>) -> impl Iterator<Item = Layer<'a>> {
         auth::layers(identity)
     }
 
-    fn allowed_models(&self, identity: &Authenticated<NativeRows>) -> Vec<String> {
+    fn allowed_models(&self, identity: &Authenticated<RustRows>) -> Vec<String> {
         auth::allowed_models(identity)
     }
 
-    async fn credentials(
+    async fn find_credentials(
         &self,
         names: &BTreeSet<String>,
     ) -> Result<Credentials, litellm_gateway_auth_core::Error> {
-        body::credentials(&auth::NativeAuthHost::credential_store(), names).await
+        body::find_credentials(&auth::RustAuthHost::credential_store(), names).await
     }
 
-    fn hooks(&self, identity: &Authenticated<NativeRows>) -> callbacks::Call {
+    fn hooks(&self, identity: &Authenticated<RustRows>) -> callbacks::Call {
         self.callbacks.begin(identity)
     }
 
     fn router_host<'a, A: RouteAttempt>(
         &'a self,
         gateway: &'a Gateway,
-        identity: &'a Authenticated<NativeRows>,
+        identity: &'a Authenticated<RustRows>,
         route: &'a A,
-    ) -> NativeRouterHost<'a, A> {
-        NativeRouterHost {
+    ) -> RustRouterHost<'a, A> {
+        RustRouterHost {
             gateway,
             identity,
             route,

@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 from pydantic import ConfigDict, TypeAdapter
 
+from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.openai.common_utils import OpenAIError
 from litellm.secret_managers.main import get_secret_str
@@ -57,6 +59,13 @@ class ClarifaiConfig(OpenAIGPTConfig):
     @staticmethod
     def get_api_base(api_base: str | None = None) -> str | None:
         return api_base or "https://api.clarifai.com/v2/ext/openai/v1"
+
+    def get_models(
+        self, api_key: str | None = None, api_base: str | None = None
+    ) -> list[str]:  # mutable-ok: matches get_models' list[str] contract shared by every provider override
+        if not (api_base and api_base.strip()):
+            return []
+        return self._fetch_model_ids(api_base=api_base, bearer_token=self.get_api_key() if api_key is None else api_key)
 
     @staticmethod
     def get_base_model(model: str | None = None) -> str | None:
@@ -127,6 +136,7 @@ class ClarifaiConfig(OpenAIGPTConfig):
 
         if response.model is not None:
             response.model = "clarifai/" + model
+            set_hidden_param(response, LITELLM_MODEL_PREFIX_HIDDEN_PARAM, "clarifai/")
 
         return response
 

@@ -6,7 +6,7 @@ from typing import Final, TypeVar
 from typing_extensions import Never
 
 from litellm._internal_context import with_service_target
-from litellm.caching.redis_batch import Batch, NativePending, active_request_redis_batches
+from litellm.caching.redis_batch import Batch, RustPending, active_request_redis_batches
 from litellm.redis.stores._route import Reply, Route, as_tuple, post_call_request, route
 from litellm.redis.stores.rate_limits.handle import RateLimitsHandle
 from litellm.redis.stores.rate_limits.types import (
@@ -59,7 +59,7 @@ async def _no_redis() -> Never:
     raise RuntimeError("the rate limiter has no Redis to run its scripts on")
 
 
-def _script(pending: NativePending[_T] | None, target: Route) -> Reply[_T]:
+def _script(pending: RustPending[_T] | None, target: Route) -> Reply[_T]:
     """A script's reply; one declared without Redis raises where it is awaited, like a failed script."""
     return Reply(_no_redis) if pending is None else target.result(pending)
 

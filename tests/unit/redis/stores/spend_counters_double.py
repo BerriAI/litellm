@@ -1,4 +1,4 @@
-"""A stand-in for ``NativeSpendCounters`` with the native store's semantics: Redis first, this worker's memory
+"""A stand-in for ``SpendCounters`` with the native store's semantics: Redis first, this worker's memory
 behind it, every Redis round trip logged in ``commands``."""
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Final, Literal, TypeVar
 
 from litellm.redis.stores.spend_counters import SpendCounterStore, SpendIncrement
-from litellm.rust_bridge._native import NativeRedisClient, NativeRedisStoreError, SpendRead
+from litellm.rust_bridge._rust import RedisClient, RedisStoreError, SpendRead
 
 T = TypeVar("T")
 
@@ -26,8 +26,8 @@ def _failed(error: BaseException) -> asyncio.Future[T]:
     return future
 
 
-def unavailable(kind: str = "transport") -> NativeRedisStoreError:
-    return NativeRedisStoreError(kind, "Redis did not answer")
+def unavailable(kind: str = "transport") -> RedisStoreError:
+    return RedisStoreError(kind, "Redis did not answer")
 
 
 def _is_number(value: object) -> bool:
@@ -103,7 +103,7 @@ class FakeSpendCounters:
     def set_committed_ttl(self, ttl_seconds: float, /) -> None:
         self.committed_ttl = ttl_seconds
 
-    def attach(self, client: NativeRedisClient, /) -> bool:
+    def attach(self, client: RedisClient, /) -> bool:
         if self.redis is not None:
             return False
         self.redis = {}

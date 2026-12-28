@@ -285,6 +285,51 @@ async fn set_max_only_ever_raises_a_counter(
     );
 }
 
+/// A pod on a release before the escaped member key counts a member under the unescaped key, so
+/// during a rolling upgrade both pods must add to that one Redis counter.
+#[rstest]
+#[case::colon("idp:group")]
+#[case::percent("a%3Ab")]
+#[tokio::test]
+async fn a_team_member_counter_is_shared_with_pods_that_write_the_unescaped_key(
+    #[case] team_id: &str,
+    #[values(Topology::Standalone, Topology::Cluster)] topology: Topology,
+) {
+    let deployment = RedisDeployment::start(topology).await.unwrap();
+    let raw = connect(&deployment);
+    let store = store(Some(connect(&deployment)));
+    let member = SpendCounter::TeamMember {
+        user_id: "u".to_owned(),
+        team_id: team_id.to_owned(),
+    };
+    let older_pods_key = format!("spend:team_member:u:{team_id}");
+    raw.send(commands::set(&older_pods_key, "2.0", TTL))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        store.read(&member).await.unwrap(),
+        Reading::Redis(Some(Number::Float(2.0)))
+    );
+    assert_eq!(
+        store.increment(&member, Number::Float(0.5)).await.unwrap(),
+        Number::Float(2.5)
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&older_pods_key))
+            .await
+            .unwrap(),
+        Some("2.5".to_owned())
+    );
+    assert_eq!(
+        raw.send(commands::get::<String>(&member.key()))
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.get_local(&member).unwrap(), Some(Number::Float(2.5)));
+}
+
 #[rstest]
 #[tokio::test]
 async fn increments_refresh_the_ttl_and_mirror_the_shared_total_into_memory(
@@ -457,7 +502,7 @@ async fn a_seed_lets_the_first_pod_win_and_others_answer_with_its_value(
     let counter = SpendCounter::Org("org".to_owned());
 
     let won = first
-        .seed(&counter, Number::Float(10.0), LostSeed::Answer)
+        .seed(&counter, Number::Float(10.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     let lost = second
@@ -704,7 +749,7 @@ async fn every_write_gives_a_committed_twin_the_committed_ttl_and_other_counters
     assert!(store.increment_many_post_call(&request, &[(post_call.clone(), Number::Float(1.0))]));
     request.flush_post().await;
     store
-        .seed(&seeded, Number::Float(1.0), LostSeed::Answer)
+        .seed(&seeded, Number::Float(1.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     store.set_max(&repaired, Number::Float(1.0)).await.unwrap();
@@ -763,7 +808,7 @@ async fn without_redis_counters_live_in_memory() {
         .await
         .unwrap();
     let seeded = store
-        .seed(&counter, Number::Float(1.0), LostSeed::Answer)
+        .seed(&counter, Number::Float(1.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     let raised = store.set_max(&counter, Number::Float(7.0)).await.unwrap();
@@ -813,7 +858,7 @@ async fn spend_counters_send_the_commands_main_sends(
         .await
         .unwrap();
     store
-        .seed(&counters[1], Number::Float(2.0), LostSeed::Answer)
+        .seed(&counters[1], Number::Float(2.0), LostSeed::ReturnSeed)
         .await
         .unwrap();
     store.delete(&counters).await.unwrap();

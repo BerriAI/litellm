@@ -196,10 +196,11 @@ _REQUIRED_HEADERS_BY_CALLBACK: Final[Mapping[str, frozenset[str]]] = MappingProx
 _NO_ATTRS: Final[Mapping[str, str]] = MappingProxyType({})
 
 
-def _arize_project(_params: StandardCallbackDynamicParams) -> Mapping[str, str]:
+def _arize_project(params: StandardCallbackDynamicParams) -> Mapping[str, str]:
     from litellm.integrations.arize.arize import ArizeLogger
 
-    project: Final = ArizeLogger.get_arize_config().project_name
+    key_project: Final = (params.get("arize_project_name") or "").strip()
+    project: Final = ArizeLogger.get_arize_config().project_name if key_project in ("", "None") else key_project
     return MappingProxyType({"model_id": project} if project else {})
 
 
@@ -217,7 +218,7 @@ def _langfuse_environment(params: StandardCallbackDynamicParams) -> Mapping[str,
 
 
 #: Resource attributes a backend gets on every export the team receives, over the
-#: span's own resource: ``ARIZE_PROJECT_NAME`` for Arize, the Langfuse environment.
+#: span's own resource: the Arize project, the Langfuse environment.
 _RESOURCE_ATTRIBUTES_BY_CALLBACK: Final[Mapping[str, Callable[[StandardCallbackDynamicParams], Mapping[str, str]]]] = (
     MappingProxyType({"arize": _arize_project, "langfuse_otel": _langfuse_environment})
 )

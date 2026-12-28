@@ -70,8 +70,8 @@ pub(crate) fn registration(environment: &Environment) -> Registration {
 }
 
 /// How often the config names the `s3_v2` the gateway serves.
-fn named(config: &Config) -> usize {
-    registration(&Environment::default()).named(config)
+fn count_s3_v2(config: &Config) -> usize {
+    registration(&Environment::default()).count_served_spellings(config)
 }
 
 impl BatchedSink for S3Log {
@@ -79,7 +79,7 @@ impl BatchedSink for S3Log {
         ErasedCallback::flush(self)
     }
 
-    fn queued(&self) -> usize {
+    fn queue_len(&self) -> usize {
         self.queued_keys().len()
     }
 
@@ -121,7 +121,7 @@ const PYTHON_HOSTED: [&str; 3] = [
 /// [`PYTHON_HOSTED`], or, for a config that names `s3_v2`, a web identity token or a renamed MCP
 /// credential header the environment holds.
 pub(crate) fn python_hosted(config: &Config, environment: &Environment) -> Option<Box<str>> {
-    if named(config) > 1 {
+    if count_s3_v2(config) > 1 {
         return Some("litellm_settings.callbacks".into());
     }
     let Some(params) = params(config) else {
@@ -149,7 +149,7 @@ pub(crate) fn python_hosted(config: &Config, environment: &Environment) -> Optio
         ),
     ]
     .into_iter()
-    .find(|(set, _)| named(config) == 1 && *set)
+    .find(|(set, _)| count_s3_v2(config) == 1 && *set)
     .map(|(_, variable)| variable.into())
 }
 
@@ -209,7 +209,7 @@ pub(crate) async fn build(
     environment: &Environment,
     flushes: &FlushSupervisor,
 ) -> Result<Option<Registered>, Error> {
-    if named(config) == 0 {
+    if count_s3_v2(config) == 0 {
         return Ok(None);
     }
     let params = params(config).unwrap_or_default();
@@ -225,8 +225,8 @@ pub(crate) async fn build(
             resources.http, config.environment_variables
         ),
     };
-    if let Some(held) = flushes.held(&key) {
-        return Ok(Some(Registered::batched(held)));
+    if let Some(held) = flushes.find_held(&key) {
+        return Ok(Some(Registered::for_sink(held)));
     }
     let client = |connect_timeout_seconds: f64| {
         resources.core.pool.client(
@@ -250,7 +250,9 @@ pub(crate) async fn build(
         region_from_environment,
         logger: Logger::current(),
     });
-    Ok(Some(Registered::batched(flushes.hold(key, sink, batching))))
+    Ok(Some(Registered::for_sink(
+        flushes.hold(key, sink, batching),
+    )))
 }
 
 #[cfg(test)]

@@ -237,7 +237,7 @@ impl Output {
         }
         self.retained += tool.size();
         self.tools.push(tool);
-        self.bound(recount);
+        self.trim_to_budget(recount);
     }
 
     pub(crate) fn text(&mut self, text: &str, recount: &Recount) {
@@ -246,7 +246,7 @@ impl Output {
         }
         self.text.push_str(text);
         self.retained += text.len();
-        self.bound(recount);
+        self.trim_to_budget(recount);
     }
 
     pub(crate) fn thinking(&mut self, thinking: &str, recount: &Recount) {
@@ -255,14 +255,14 @@ impl Output {
         }
         self.thinking.push_str(thinking);
         self.retained += thinking.len();
-        self.bound(recount);
+        self.trim_to_budget(recount);
     }
 
     pub(crate) fn tool_input(&mut self, index: Option<u64>, partial_json: &str, recount: &Recount) {
         if let Some(tool) = self.tools.iter_mut().rev().find(|tool| tool.index == index) {
             tool.arguments.push_str(partial_json);
             self.retained += partial_json.len();
-            self.bound(recount);
+            self.trim_to_budget(recount);
         }
     }
 
@@ -278,7 +278,7 @@ impl Output {
         }
     }
 
-    fn bound(&mut self, recount: &Recount) {
+    fn trim_to_budget(&mut self, recount: &Recount) {
         if self.retained <= RETAINED_BYTES {
             return;
         }

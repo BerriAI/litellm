@@ -89,7 +89,7 @@ fn write_used(map: &mut [u8], used: usize) {
     map[..4].copy_from_slice(&used.to_ne_bytes());
 }
 
-fn corrupted(path: &Path) -> io::Error {
+fn corrupted_error(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidData,
         format!("{} is corrupted", path.display()),
@@ -123,16 +123,16 @@ impl Mapped {
             let mut pos = HEADER;
             while pos < used {
                 let mut length = [0u8; 4];
-                length.copy_from_slice(map.get(pos..pos + 4).ok_or_else(|| corrupted(path))?);
-                let length =
-                    usize::try_from(i32::from_ne_bytes(length)).map_err(|_| corrupted(path))?;
+                length.copy_from_slice(map.get(pos..pos + 4).ok_or_else(|| corrupted_error(path))?);
+                let length = usize::try_from(i32::from_ne_bytes(length))
+                    .map_err(|_| corrupted_error(path))?;
                 if pos + length > used {
-                    return Err(corrupted(path));
+                    return Err(corrupted_error(path));
                 }
                 let key = map
                     .get(pos + 4..pos + 4 + length)
                     .and_then(|key| std::str::from_utf8(key).ok())
-                    .ok_or_else(|| corrupted(path))?
+                    .ok_or_else(|| corrupted_error(path))?
                     .to_owned();
                 pos += 4 + padded_len(length);
                 positions.insert(key, pos);
@@ -209,7 +209,7 @@ impl Files {
         }
     }
 
-    fn mapped(&mut self, prefix: &str) -> io::Result<&mut Mapped> {
+    fn get_or_open(&mut self, prefix: &str) -> io::Result<&mut Mapped> {
         if !self.open.contains_key(prefix) {
             let path = self.directory.join(format!("{prefix}_{}.db", self.pid));
             self.open.insert(prefix.to_owned(), Mapped::open(&path)?);
@@ -221,12 +221,13 @@ impl Files {
 
     /// The value and timestamp under `key`, adding the entry at zero as `read_value` does.
     pub fn read(&mut self, prefix: &str, key: &Key) -> io::Result<(f64, f64)> {
-        self.mapped(prefix)?.read(key.as_str())
+        self.get_or_open(prefix)?.read(key.as_str())
     }
 
     /// Writes `value` and `timestamp` under `key`, adding the entry if it is new.
     pub fn write(&mut self, prefix: &str, key: &Key, value: f64, timestamp: f64) -> io::Result<()> {
-        self.mapped(prefix)?.write(key.as_str(), value, timestamp)
+        self.get_or_open(prefix)?
+            .write(key.as_str(), value, timestamp)
     }
 }
 

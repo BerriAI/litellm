@@ -1,5 +1,6 @@
 //! The Prometheus logger through the Rust app: a served call and a failed one are recorded off
-//! the logging payload, `/metrics` writes them for a proxy admin, and a reload keeps them.
+//! the logging payload, `/metrics` writes them for a proxy admin, a reload keeps them, and
+//! `prometheus_emit_stream_label` labels the proxy's request count with the call's stream.
 
 mod keys;
 
@@ -19,7 +20,10 @@ use litellm_redis_store::auth_cache::AuthObject;
 use rstest::rstest;
 use serde_json::json;
 use tower::ServiceExt;
-use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+use wiremock::{
+    Mock, MockServer, ResponseTemplate,
+    matchers::{body_partial_json, method},
+};
 
 const MASTER_KEY: &str = "gateway-key";
 
@@ -40,7 +44,12 @@ fn configured(upstream: &MockServer, callbacks: &str, general: &str) -> Config {
 /// what it refuses, since nothing else can serve it.
 async fn standalone(config: &Config, request: Request<Body>) -> Response {
     let state = state(config).await;
-    let admit = Arc::new(Admit::new(config, &state, StoredConfig::Unused));
+    let admit = Arc::new(Admit::new(
+        config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Alone,
+    ));
     match admit.admit(request).await {
         Ok(admitted) => litellm_gateway::router(state, config)
             .oneshot(admitted)
@@ -68,7 +77,7 @@ fn messages_request() -> Request<Body> {
 }
 
 /// A provider that answers every call.
-async fn answering() -> MockServer {
+async fn upstream_server() -> MockServer {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -480,7 +489,12 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
     let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
     let app = litellm_gateway::router(state.clone(), &config);
 
-    let admit = Arc::new(Admit::new(&config, &state, StoredConfig::Unused));
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
 
     assert_eq!(call(&app).await, 200);
     let left = admit
@@ -502,6 +516,109 @@ async fn in_front_of_python_a_call_is_recorded_and_the_scrape_is_left_to_python(
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the call was never recorded");
+}
+
+#[rstest]
+#[tokio::test]
+async fn supervised_messages_aggregate_without_excluded_labels_or_families() {
+    let upstream = answering_streams().await;
+    let config = configured(
+        &upstream,
+        "[prometheus]\n  prometheus_emit_stream_label: true\n  prometheus_exclude_labels: [stream, hashed_api_key, api_provider]\n  prometheus_exclude_metrics: [litellm_input_tokens_metric]\n  prometheus_initialize_budget_metrics: false",
+        "",
+    );
+    let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+    let app = litellm_gateway::router(state.clone(), &config);
+    let initial = state.metrics.scrape(Vec::new());
+    assert!(!initial.contains("litellm_input_tokens_metric"));
+    assert!(initial.contains("litellm_provider_remaining_budget_metric 0.0\n"));
+    assert!(samples(&initial, "litellm_remaining_team_budget_metric").is_empty());
+
+    let first = admit.clone().admit(sent("claude", None)).await.unwrap();
+    assert_eq!(answered(&app, first).await, 200);
+    let second = admit.admit(sent("claude", Some(true))).await.unwrap();
+    assert_eq!(answered(&app, second).await, 200);
+    state.close().await;
+    let text = state.metrics.scrape(Vec::new());
+
+    let requests = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(value(requests[0]), "2.0");
+    assert!(requests[0].contains("model_id=\"claude-1\""));
+    assert!(!text.contains("litellm_input_tokens_metric"));
+    assert!(!text.contains("hashed_api_key=\""));
+    assert!(!text.contains("api_provider=\""));
+    assert!(!text.contains("stream=\""));
+    assert_eq!(
+        samples(&text, "litellm_llm_api_latency_metric_count")
+            .iter()
+            .map(|line| value(line))
+            .collect::<Vec<_>>(),
+        ["2.0"]
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn reloading_different_exclusions_leaves_messages_to_python() {
+    let upstream = MockServer::start().await;
+    let first = in_front_of_python(&config(&upstream), "http://127.0.0.1:1").await;
+    let changed = configured(
+        &upstream,
+        "[prometheus]\n  prometheus_exclude_labels: [team]",
+        "",
+    );
+    let next = first.next(&changed).await.unwrap();
+    let admit = Arc::new(Admit::new(
+        &changed,
+        &next,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+
+    let (_, reason) = admit.admit(messages_request()).await.unwrap_err();
+    assert_eq!(reason.why, Refused::Settings);
+    assert_eq!(&*reason.over, "litellm_settings.prometheus_exclude_labels");
+}
+
+#[rstest]
+#[case::unknown_metric(
+    "prometheus_exclude_metrics: [litellm_total_users]",
+    "prometheus_exclude_metrics"
+)]
+#[case::unknown_label("prometheus_exclude_labels: [unknown]", "prometheus_exclude_labels")]
+#[case::malformed_list("prometheus_exclude_labels: team", "prometheus_exclude_labels")]
+#[case::initialize(
+    "prometheus_initialize_budget_metrics: true",
+    "prometheus_initialize_budget_metrics"
+)]
+#[case::quoted_flag(
+    "prometheus_initialize_budget_metrics: 'false'",
+    "prometheus_initialize_budget_metrics"
+)]
+#[tokio::test]
+async fn unsupported_prometheus_settings_leave_messages_to_python(
+    #[case] setting: &str,
+    #[case] key: &str,
+) {
+    let upstream = MockServer::start().await;
+    let config = configured(&upstream, &format!("[prometheus]\n  {setting}"), "");
+    let state = in_front_of_python(&config, "http://127.0.0.1:1").await;
+    let admit = Arc::new(Admit::new(
+        &config,
+        &state,
+        StoredConfig::Unused,
+        litellm_gateway::Companion::Python,
+    ));
+    let (_, reason) = admit.admit(messages_request()).await.unwrap_err();
+    assert_eq!(reason.why, Refused::Settings);
+    assert_eq!(&*reason.over, format!("litellm_settings.{key}"));
 }
 
 #[rstest]
@@ -530,7 +647,7 @@ async fn a_call_served_by_a_fallback_is_counted_for_the_group_it_asked_for() {
         })))
         .mount(&failing)
         .await;
-    let backup = answering().await;
+    let backup = upstream_server().await;
     let config = Config::from_yaml(&format!(
         "model_list:\n  - model_name: claude\n    litellm_params:\n      model: anthropic/claude-unlisted-9\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: claude-1\n  - model_name: backup\n    litellm_params:\n      model: anthropic/claude-unlisted-8\n      api_base: {}\n      api_key: test-key\n    model_info:\n      id: backup-1\nrouter_settings:\n  num_retries: 0\n  fallbacks: [{{claude: [backup]}}]\nlitellm_settings:\n  callbacks: [prometheus]\ngeneral_settings:\n  master_key: {MASTER_KEY}\n",
         failing.uri(),
@@ -621,7 +738,7 @@ async fn a_scrape_the_config_opens_is_checked_against_no_allowlist(#[case] gener
 async fn standalone_a_call_forwarded_for_a_client_is_answered_alike_with_the_logger(
     #[case] callbacks: &str,
 ) {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(&upstream, callbacks, "");
     let mut request = from_peer(messages_request(), "10.0.0.1");
     request
@@ -688,7 +805,7 @@ fn gauge(text: &str, name: &str, labels: &[&str]) -> Option<f64> {
 #[rstest]
 #[tokio::test(flavor = "multi_thread")]
 async fn a_limited_keys_call_sets_the_rate_limit_gauges_to_the_limiters_counts() {
-    let upstream = answering().await;
+    let upstream = upstream_server().await;
     let config = configured(
         &upstream,
         "[prometheus]",
@@ -775,4 +892,240 @@ async fn a_limited_keys_call_sets_the_rate_limit_gauges_to_the_limiters_counts()
         ),
         "{text}"
     );
+}
+
+const STREAMED: &str = concat!(
+    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_s\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-unlisted-9\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n",
+    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+    "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+);
+
+/// A provider that answers a streamed call with its events and any other with one message.
+async fn answering_streams() -> MockServer {
+    let upstream = upstream_server().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"stream": true})))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(STREAMED, "text/event-stream"))
+        .with_priority(1)
+        .mount(&upstream)
+        .await;
+    upstream
+}
+
+/// The Prometheus logger's config with `prometheus_emit_stream_label` written as `emit`.
+fn stream_labelled(upstream: &MockServer, emit: &str) -> Config {
+    configured(
+        upstream,
+        &format!("[prometheus]\n  prometheus_emit_stream_label: {emit}"),
+        "",
+    )
+}
+
+fn sent(model: &str, stream: Option<bool>) -> Request<Body> {
+    let body = stream.into_iter().fold(
+        json!({"model": model, "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+        |mut body, stream| {
+            body["stream"] = json!(stream);
+            body
+        },
+    );
+    Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {MASTER_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+async fn answered(app: &axum::Router, request: Request<Body>) -> u16 {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let _ = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+    status
+}
+
+#[rstest]
+#[case::streamed(Some(true), "stream=\"True\"")]
+#[case::not_streamed(None, "stream=\"None\"")]
+#[case::stream_sent_false(Some(false), "stream=\"None\"")]
+#[tokio::test]
+async fn a_served_call_is_counted_by_its_stream_when_the_config_asks_for_the_label(
+    #[case] stream: Option<bool>,
+    #[case] expected: &str,
+) {
+    let upstream = answering_streams().await;
+    let app = app(&stream_labelled(&upstream, "true")).await;
+
+    assert_eq!(answered(&app, sent("claude", stream)).await, 200);
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(total.len(), 1, "{text}");
+    assert!(total[0].contains(expected), "{expected} in {text}");
+    assert!(
+        samples(&text, "litellm_requests_metric_total")
+            .iter()
+            .all(|line| !line.contains("stream=")),
+        "{text}"
+    );
+}
+
+#[rstest]
+#[case::off("false")]
+#[case::off_as_text("\"false\"")]
+#[case::a_word_that_is_no_flag("maybe")]
+#[tokio::test]
+async fn a_served_call_is_not_counted_by_its_stream_when_the_label_is_off(#[case] emit: &str) {
+    let upstream = answering_streams().await;
+    let app = app(&stream_labelled(&upstream, emit)).await;
+
+    assert_eq!(answered(&app, sent("claude", Some(true))).await, 200);
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert!(!total[0].contains("stream="), "{text}");
+}
+
+#[rstest]
+#[tokio::test]
+async fn a_served_call_is_not_counted_by_its_stream_when_the_config_leaves_the_label_out() {
+    let upstream = answering_streams().await;
+    let app = app(&config(&upstream)).await;
+
+    assert_eq!(answered(&app, sent("claude", Some(true))).await, 200);
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert!(!total[0].contains("stream="), "{text}");
+}
+
+#[rstest]
+#[case::streamed(Some(true), "stream=\"True\"")]
+#[case::sent_false(Some(false), "stream=\"False\"")]
+#[case::not_sent(None, "stream=\"None\"")]
+#[tokio::test]
+async fn a_refused_call_is_counted_by_the_stream_it_sent_when_the_config_asks_for_the_label(
+    #[case] stream: Option<bool>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    let app = app(&stream_labelled(&upstream, "true")).await;
+
+    assert_eq!(answered(&app, sent("no-such-model", stream)).await, 400);
+    let (_, _, body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(body).unwrap();
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(total.len(), 1, "{text}");
+    assert!(total[0].contains(expected), "{expected} in {text}");
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert!(!failed[0].contains("stream="), "{text}");
+}
+
+#[rstest]
+#[case::streamed(Some(true), "stream=\"True\"")]
+#[case::sent_false(Some(false), "stream=\"False\"")]
+#[case::not_sent(None, "stream=\"None\"")]
+#[tokio::test]
+async fn a_call_its_provider_fails_is_counted_by_the_stream_it_sent_when_the_config_asks_for_the_label(
+    #[case] stream: Option<bool>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500).set_body_json(json!({
+            "type": "error", "error": {"type": "api_error", "message": "down"}
+        })))
+        .mount(&upstream)
+        .await;
+    let app = app(&stream_labelled(&upstream, "true")).await;
+
+    assert_eq!(answered(&app, sent("claude", stream)).await, 500);
+    let text = once_logged(&app, "litellm_proxy_total_requests_metric_total").await;
+
+    let total = samples(&text, "litellm_proxy_total_requests_metric_total");
+    assert_eq!(total.len(), 1, "{text}");
+    assert!(total[0].contains(expected), "{expected} in {text}");
+}
+
+#[rstest]
+#[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
+#[case::uppercase_tier(Some("Priority"), "service_tier=\"priority\"")]
+#[case::unknown_tier(Some("attacker-tier"), "service_tier=\"None\"")]
+#[case::not_sent(None, "service_tier=\"None\"")]
+#[tokio::test]
+async fn a_pre_attempt_refused_call_labels_bounded_service_tier(
+    #[case] service_tier: Option<&str>,
+    #[case] expected: &str,
+) {
+    let upstream = MockServer::start().await;
+    let app = app(&stream_labelled(&upstream, "false")).await;
+    let mut body = json!({
+        "model": "no-such-model",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    if let Some(tier) = service_tier {
+        body["service_tier"] = json!(tier);
+    }
+    let request = Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {MASTER_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    assert_eq!(answered(&app, request).await, 400);
+    let (_, _, scraped_body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(scraped_body).unwrap();
+
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains(expected), "{expected} in {text}");
+}
+
+#[rstest]
+#[case::known_tier(Some("flex"), "service_tier=\"flex\"")]
+#[case::uppercase_tier(Some("Standard_Only"), "service_tier=\"standard_only\"")]
+#[case::unknown_tier(Some("attacker-tier"), "service_tier=\"None\"")]
+#[case::not_sent(None, "service_tier=\"None\"")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_rejected_call_labels_bounded_service_tier(
+    #[case] service_tier: Option<&str>,
+    #[case] expected: &str,
+) {
+    litellm_gateway::install_crypto_provider();
+    let upstream = MockServer::start().await;
+    let held = keys::Held::holding(LIMITED_KEY, json!({"max_budget": 10.0, "spend": 12.5})).await;
+    let config = configured(
+        &upstream,
+        "[prometheus]",
+        &format!(
+            "  database_url: {}\n  disable_budget_reservation: true\n",
+            held.url()
+        ),
+    );
+    let app = app(&config).await;
+    let mut body = json!({
+        "model": "claude",
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+    if let Some(tier) = service_tier {
+        body["service_tier"] = json!(tier);
+    }
+    let request = Request::post("/v1/messages")
+        .header("authorization", format!("Bearer {LIMITED_KEY}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+
+    assert_eq!(answered(&app, request).await, 422);
+    let (_, _, scraped_body) = scrape(&app, scraped("/metrics/")).await;
+    let text = String::from_utf8(scraped_body).unwrap();
+
+    let failed = samples(&text, "litellm_proxy_failed_requests_metric_total");
+    assert_eq!(failed.len(), 1, "{text}");
+    assert!(failed[0].contains(expected), "{expected} in {text}");
 }

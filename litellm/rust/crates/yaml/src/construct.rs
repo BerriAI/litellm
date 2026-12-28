@@ -115,7 +115,7 @@ fn integer(number: BigInt) -> Option<Value> {
 /// `SafeConstructor.construct_yaml_int`.
 fn int(text: &str) -> Option<BigInt> {
     let cleaned = text.replace('_', "");
-    let (negative, body) = signed(&cleaned);
+    let (negative, body) = split_sign(&cleaned);
     let magnitude = if body == "0" {
         BigInt::from(0)
     } else if let Some(digits) = body.strip_prefix("0b") {
@@ -137,7 +137,7 @@ fn int(text: &str) -> Option<BigInt> {
 /// `SafeConstructor.construct_yaml_float`.
 fn float(text: &str) -> Option<f64> {
     let cleaned = text.replace('_', "").to_lowercase();
-    let (negative, body) = signed(&cleaned);
+    let (negative, body) = split_sign(&cleaned);
     let magnitude = match body {
         ".inf" => f64::INFINITY,
         ".nan" => return Some(f64::NAN),
@@ -149,7 +149,7 @@ fn float(text: &str) -> Option<f64> {
     Some(if negative { -magnitude } else { magnitude })
 }
 
-fn signed(text: &str) -> (bool, &str) {
+fn split_sign(text: &str) -> (bool, &str) {
     match text.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, text.strip_prefix('+').unwrap_or(text)),

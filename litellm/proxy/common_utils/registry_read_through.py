@@ -333,7 +333,6 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
         agents_table,
         global_agent_registry,
     )
-    from litellm.types.agents import AgentResponse
 
     if not _db_backed_registries_enabled("agents"):
         return False
@@ -356,8 +355,7 @@ async def _resync_agents(agent_id_or_name: str) -> bool:
         )
         if row is None:
             return False
-        global_agent_registry.register_agent(agent_config=AgentResponse.model_validate(row.model_dump()))
-        return True
+        return global_agent_registry.register_agent_from_db(row.model_dump())
 
 
 async def _reload_vector_store_indexes() -> None:

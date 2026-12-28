@@ -1,4 +1,4 @@
-# JWTs the native app verifies itself under an enterprise license: one that names no team or key
+# JWTs the Rust app verifies itself under an enterprise license: one that names no team or key
 # mapping is served, and one the core refuses goes to Python over the core's error. A team chosen
 # by header reaches the core, which asks for a team read the gateway declines without a database.
 enterprise: true
@@ -31,7 +31,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: an expired JWT
     jwt: {claims: {scope: litellm_proxy_admin}, expires_in: -60}
@@ -46,7 +46,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a proxy admin JWT choosing a team by header
     jwt: {claims: {scope: litellm_proxy_admin}}
@@ -54,7 +54,7 @@ requests:
     body: {model: claude, max_tokens: 16, messages: []}
     expect: python
     reason: credential
-    over: not_native
+    over: needs_python
 
   - name: a JWT whose team header is not ASCII
     jwt: {claims: {sub: user-123}}
