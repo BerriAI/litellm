@@ -4867,6 +4867,25 @@ class OrganizationNotFoundError(Exception):
     """
 
 
+async def _find_org(
+    org_id: str, prisma_client: PrismaClient, *, include_budget_table: bool, recheck_writer_on_miss: bool
+) -> LiteLLM_OrganizationTable | None:
+    found: Final = await bounded_db_lookup(
+        OrganizationRepository(prisma_client).find_with_optional_budget(
+            org_id, include_budget_table=include_budget_table
+        ),
+        name="organization",
+    )
+    if found is not None or not recheck_writer_on_miss or not isinstance(prisma_client.db, RoutingPrismaWrapper):
+        return found
+    return await bounded_db_lookup(
+        OrganizationRepository(prisma_client, use_writer=True).find_with_optional_budget(
+            org_id, include_budget_table=include_budget_table
+        ),
+        name="organization",
+    )
+
+
 @with_service_target(AUTH_OBJECTS_TARGET)
 async def get_org_object(
     org_id: str,
@@ -4875,6 +4894,8 @@ async def get_org_object(
     parent_otel_span: Span | None = None,
     proxy_logging_obj: ProxyLogging | None = None,
     include_budget_table: bool = False,
+    *,
+    recheck_writer_on_miss: bool = False,
 ) -> LiteLLM_OrganizationTable | None:
     """
     - Check if org id in proxy Org Table
@@ -4888,6 +4909,8 @@ async def get_org_object(
         parent_otel_span: Optional OpenTelemetry span
         proxy_logging_obj: Optional proxy logging object
         include_budget_table: If True, includes litellm_budget_table in the query
+        recheck_writer_on_miss: If True, an org the read replica lacks is looked up on the writer before it is
+            reported missing. Leave it off when authorizing requests, so made-up ids never reach the writer
     """
     if prisma_client is None:
         raise Exception("No DB Connected. See - https://docs.litellm.ai/docs/proxy/virtual_keys")
@@ -4904,11 +4927,11 @@ async def get_org_object(
     )
     if deserialized_org is not None:
         return deserialized_org
-    _org_obj: Final = await bounded_db_lookup(
-        OrganizationRepository(prisma_client).find_with_optional_budget(
-            org_id, include_budget_table=include_budget_table
-        ),
-        name="organization",
+    _org_obj: Final = await _find_org(
+        org_id,
+        prisma_client,
+        include_budget_table=include_budget_table,
+        recheck_writer_on_miss=recheck_writer_on_miss,
     )
     if _org_obj is None:
         raise OrganizationNotFoundError(

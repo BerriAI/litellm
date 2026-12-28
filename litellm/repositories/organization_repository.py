@@ -24,9 +24,13 @@ class _OrganizationTable(PrismaTableRepository["prisma_models.LiteLLM_Organizati
 class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
     """Repository for organization database operations."""
 
+    def __init__(self, prisma_client: object, *, use_writer: bool = False) -> None:
+        super().__init__(prisma_client)
+        self._use_writer = use_writer
+
     @property
     def table(self) -> TableActions["prisma_models.LiteLLM_OrganizationTable"]:
-        return _OrganizationTable(self._prisma_client).table
+        return _OrganizationTable(self._prisma_client, use_writer=self._use_writer).table
 
     @property
     def model_class(self) -> type[LiteLLM_OrganizationTable]:
@@ -41,7 +45,7 @@ class OrganizationRepository(BaseRepository[LiteLLM_OrganizationTable]):
         self, organization_id: str, *, include_budget_table: bool = False
     ) -> LiteLLM_OrganizationTable | None:
         """An organization, with its budget row when asked."""
-        if strict_cache_refill():
+        if self._use_writer or strict_cache_refill():
             row: Final = await _OrganizationTable(self._prisma_client, use_writer=True).table.find_unique(
                 where={"organization_id": organization_id},
                 include={"litellm_budget_table": True} if include_budget_table else None,

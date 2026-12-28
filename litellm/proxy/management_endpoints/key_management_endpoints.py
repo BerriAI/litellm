@@ -2211,6 +2211,7 @@ async def _common_key_generation_helper(
                 org_id=data.organization_id,
                 user_api_key_cache=user_api_key_cache,
                 prisma_client=prisma_client,
+                recheck_writer_on_miss=True,
             )
             if org_table is None:
                 raise HTTPException(
@@ -4612,6 +4613,7 @@ async def _validate_update_key_data(
             org_id=_org_id_to_check,
             user_api_key_cache=user_api_key_cache,
             prisma_client=checked_prisma_client,
+            recheck_writer_on_miss=True,
         )
         if org_table is None:
             raise HTTPException(

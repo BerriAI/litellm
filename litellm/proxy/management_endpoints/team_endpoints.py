@@ -158,6 +158,7 @@ from litellm.proxy.common_utils.timezone_utils import (
 )
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
 from litellm.proxy.guardrails.guardrail_helpers import validate_guardrail_names
 from litellm.proxy.hooks.key_management_event_hooks import KeyManagementEventHooks
 from litellm.proxy.hooks.model_max_budget_limiter import (
@@ -645,8 +646,10 @@ def _model_db(prisma_client: DatabaseClient | None) -> "TableActions[prisma_mode
     return ModelTableRepository(prisma_client).table
 
 
-def _org_db(prisma_client: PrismaClient | None) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
-    return OrganizationRepository(prisma_client).table
+def _org_db(
+    prisma_client: PrismaClient | None, *, use_writer: bool = False
+) -> "TableActions[prisma_models.LiteLLM_OrganizationTable]":
+    return OrganizationRepository(prisma_client, use_writer=use_writer).table
 
 
 def _org_membership_db(
@@ -2203,6 +2206,7 @@ async def new_team(
                     user_api_key_cache=user_api_key_cache,
                     prisma_client=prisma_client,
                     include_budget_table=True,
+                    recheck_writer_on_miss=True,
                 )
             except OrganizationNotFoundError:
                 org_table = None
@@ -2597,6 +2601,18 @@ async def _auto_add_team_members_to_organization(
             )
 
 
+async def _find_organization_for_team_change(
+    organization_id: str, prisma_client: PrismaClient, *, use_writer: bool = False
+) -> "prisma_models.LiteLLM_OrganizationTable | None":
+    found: Final = await _org_db(prisma_client, use_writer=use_writer).find_unique(
+        where={"organization_id": organization_id},
+        include={"litellm_budget_table": True, "members": True, "teams": True},
+    )
+    if found is not None or use_writer or not isinstance(prisma_client.db, RoutingPrismaWrapper):
+        return found
+    return await _find_organization_for_team_change(organization_id, prisma_client, use_writer=True)
+
+
 async def fetch_and_validate_organization(
     organization_id: str,
     existing_team_row: _ModelDumpRow,
@@ -2622,10 +2638,7 @@ async def fetch_and_validate_organization(
     if llm_router is None:
         raise HTTPException(status_code=500, detail={"error": CommonProxyErrors.no_llm_router.value})
 
-    organization_row: Final = await _org_db(prisma_client).find_unique(
-        where={"organization_id": organization_id},
-        include={"litellm_budget_table": True, "members": True, "teams": True},
-    )
+    organization_row: Final = await _find_organization_for_team_change(organization_id, prisma_client)
 
     if organization_row is None:
         raise HTTPException(
@@ -3146,6 +3159,7 @@ async def update_team(
                 user_api_key_cache=user_api_key_cache,
                 prisma_client=prisma_client,
                 include_budget_table=True,
+                recheck_writer_on_miss=True,
             )
             if isinstance(org_id_to_check, str) and prisma_client is not None
             else None
