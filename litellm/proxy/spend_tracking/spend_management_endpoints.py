@@ -2198,22 +2198,22 @@ async def ui_view_spend_logs(
                     param=None,
                     code=status.HTTP_400_BAD_REQUEST,
                 )
-            formats: Final = ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d"] if is_v2 else ["%Y-%m-%d %H:%M:%S"]
 
             def parse_date(date_str: str, *, end: bool) -> datetime:
-                for fmt in formats:
-                    try:
-                        parsed: Final = datetime.strptime(date_str.strip(), fmt)
-                    except ValueError:
-                        continue
-                    if end and fmt == "%Y-%m-%d":
-                        return datetime.combine(parsed.date(), time.max, tzinfo=timezone.utc)
-                    return parsed.replace(tzinfo=timezone.utc)
-                expected: Final = "'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'" if is_v2 else "'YYYY-MM-DD HH:MM:SS'"
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Invalid date format: {date_str}. Expected: {expected}",
-                )
+                text: Final = date_str.strip()
+                day_only: Final = is_v2 and ":" not in text
+                pattern: Final = "%Y-%m-%d" if day_only else "%Y-%m-%d %H:%M:%S"
+                try:
+                    parsed: Final = datetime.strptime(text, pattern).replace(tzinfo=timezone.utc)
+                except ValueError:
+                    expected: Final = "'YYYY-MM-DD' or 'YYYY-MM-DD HH:MM:SS'" if is_v2 else "'YYYY-MM-DD HH:MM:SS'"
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail=f"Invalid date format: {text}. Expected: {expected}",
+                    )
+                if end and day_only:
+                    return datetime.combine(parsed.date(), time.max, tzinfo=timezone.utc)
+                return parsed
 
             start_date_obj = parse_date(start_date, end=False)
             end_date_obj = parse_date(end_date, end=True)

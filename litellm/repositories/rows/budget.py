@@ -199,7 +199,9 @@ class BudgetRowsRepository:
         from prisma.models import LiteLLM_BudgetTable
 
         stored: Final = await self._repository.due_tier_windows(
-            list(budget_ids), rust_database.utc_instant(due_before), use_writer=rust_database.read_from_writer(use_writer)
+            list(budget_ids),
+            rust_database.utc_instant(due_before),
+            use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_BudgetTable.model_validate_json(row) for row in stored]
 

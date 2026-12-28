@@ -328,10 +328,10 @@ def _tool_log_bound(value: str | None, *, end: bool) -> datetime | None:
     if not value:
         return None
     try:
-        day: Final = datetime.strptime(value, "%Y-%m-%d").date()
+        start: Final = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    return datetime.combine(day, time.max if end else time.min, tzinfo=timezone.utc)
+    return datetime.combine(start.date(), time.max, tzinfo=timezone.utc) if end else start
 
 
 @router.get(
