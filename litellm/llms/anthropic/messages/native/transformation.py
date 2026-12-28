@@ -19,6 +19,7 @@ from litellm.anthropic_beta_headers_manager import (
     has_beta_headers_config,
     is_beta_header_supported_by_bundled_config,
 )
+from litellm.constants import ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -58,6 +59,7 @@ from ...common_utils import (
     is_billing_header,
     is_claude_code_attribution_block,
     is_claude_model_target,
+    is_claude_tool_target,
     is_malformed_billing_header,
     merge_anthropic_beta_headers,
     optionally_handle_anthropic_oauth,
@@ -110,6 +112,10 @@ DROP_UNFITTING_REASONING_EFFORT_WARNING: Final = (
     "is too small to fit the minimum thinking budget."
 )
 
+RAISE_LOW_THINKING_BUDGET_MESSAGE: Final = (
+    "Raising client `thinking.budget_tokens` from %s to %s for model=%s: the provider rejects a lower budget."
+)
+
 
 def messages_carry_output_config(messages: Sequence[object]) -> bool:
     return any(isinstance(message, Mapping) and "output_config" in message for message in messages)
@@ -159,6 +165,27 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> None:
         optional_params.pop("thinking", None)
         self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+
+    def _raise_low_thinking_budget(
+        self,
+        optional_params: MutableMapping[str, object],  # mutable-ok: edits optional params in place
+        model: str,
+    ) -> None:
+        thinking: Final = as_str_mapping(optional_params.get("thinking"))
+        if (
+            thinking is None
+            or thinking.get("type") != "enabled"
+            or not is_claude_tool_target(self._resolved_provider, model)
+        ):
+            return
+        budget: Final = thinking.get("budget_tokens")
+        if not isinstance(budget, int) or isinstance(budget, bool) or budget >= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
+            return
+        verbose_logger.info(RAISE_LOW_THINKING_BUDGET_MESSAGE, budget, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS, model)
+        optional_params["thinking"] = {  # rebind-ok: the request body is built from these params
+            **thinking,
+            "budget_tokens": ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
+        }
 
     def _drop_clear_thinking_edits(
         self,
@@ -923,6 +950,10 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
+        )
+        self._raise_low_thinking_budget(
+            optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+            model=model,
         )
         always_on_thinking_dropped: Final = (
             "thinking_always_on" in self._deployment_thinking_capabilities

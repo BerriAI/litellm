@@ -198,6 +198,9 @@ pub struct ThinkingContext {
     /// a model that always thinks.
     pub warns_dropped_disabled_thinking: bool,
     pub keeps_clear_thinking_edits: bool,
+    /// The host rejects an enabled `thinking.budget_tokens` below Claude's minimum, so a lower
+    /// client budget goes out raised to it.
+    pub raises_low_thinking_budget: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MessagesTransformContext {
@@ -230,6 +233,7 @@ impl MessagesTransformContext {
                 keeps_display_updates: false,
                 warns_dropped_disabled_thinking: false,
                 keeps_clear_thinking_edits: false,
+                raises_low_thinking_budget: false,
             },
             drop_params,
             drops_unsupported_params: false,
@@ -260,6 +264,18 @@ impl MessagesTransformContext {
         Self {
             thinking: ThinkingContext {
                 keeps_clear_thinking_edits: true,
+                ..self.thinking
+            },
+            ..*self
+        }
+    }
+
+    /// The same context for a Claude host, which enforces Claude's minimum thinking budget.
+    #[must_use]
+    pub fn raising_low_thinking_budget(&self) -> Self {
+        Self {
+            thinking: ThinkingContext {
+                raises_low_thinking_budget: true,
                 ..self.thinking
             },
             ..*self

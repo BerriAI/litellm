@@ -7,6 +7,7 @@ import pytest
 
 import litellm
 from litellm.constants import (
+    ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
     DEFAULT_REASONING_EFFORT_HIGH_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_MEDIUM_THINKING_BUDGET,
     DEFAULT_REASONING_EFFORT_XHIGH_THINKING_BUDGET,
@@ -18,6 +19,7 @@ from litellm.llms.anthropic.messages.native.transformation import (
 from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_transformation import (
     AmazonAnthropicClaudeMessagesConfig,
 )
+from litellm.llms.deepseek.messages.transformation import DeepSeekAnthropicMessagesConfig
 from litellm.types.router import GenericLiteLLMParams
 
 
@@ -32,9 +34,7 @@ from litellm.types.router import GenericLiteLLMParams
         ("max", "max"),
     ],
 )
-def test_reasoning_effort_maps_to_output_config_for_adaptive_model(
-    reasoning_effort, expected_effort
-):
+def test_reasoning_effort_maps_to_output_config_for_adaptive_model(reasoning_effort, expected_effort):
     config = AnthropicMessagesConfig()
     optional_params = {"max_tokens": 1024, "reasoning_effort": reasoning_effort}
 
@@ -187,9 +187,7 @@ def test_reasoning_effort_unsupported_tier_raises_400_messages(model, bad_effort
         ("invoke/us.anthropic.claude-opus-4-7", "xhigh", "xhigh"),
     ],
 )
-def test_bedrock_invoke_messages_clamps_effort_to_ceiling(
-    local_model_cost_map, model, effort, expected_effort
-):
+def test_bedrock_invoke_messages_clamps_effort_to_ceiling(local_model_cost_map, model, effort, expected_effort):
     """Bedrock Invoke /v1/messages degrades effort to the model's ceiling.
 
     Claude Code "goal mode" sends ``xhigh``; Opus 4.6 must clamp to ``max``
@@ -235,9 +233,7 @@ def test_bedrock_invoke_messages_rejects_xhigh_without_ceiling(local_model_cost_
         "bedrock/invoke/us.anthropic.claude-sonnet-4-6",
     ],
 )
-def test_reasoning_effort_max_accepted_on_sonnet_46_messages(
-    local_model_cost_map, model
-):
+def test_reasoning_effort_max_accepted_on_sonnet_46_messages(local_model_cost_map, model):
     config = AnthropicMessagesConfig()
     optional_params = {"max_tokens": 1024, "reasoning_effort": "max"}
 
@@ -295,9 +291,7 @@ def test_explicit_thinking_wins_over_reasoning_effort():
 
 def test_reasoning_effort_in_supported_params():
     config = AnthropicMessagesConfig()
-    assert "reasoning_effort" in config.get_supported_anthropic_messages_params(
-        "claude-opus-4-7"
-    )
+    assert "reasoning_effort" in config.get_supported_anthropic_messages_params("claude-opus-4-7")
 
 
 @pytest.mark.parametrize(
@@ -366,9 +360,7 @@ def test_legacy_thinking_high_budget_keeps_xhigh_when_supported():
         "bedrock/invoke/us.anthropic.claude-opus-4-8",
     ],
 )
-def test_legacy_thinking_translates_to_adaptive_for_opus_48(
-    model, local_model_cost_map
-):
+def test_legacy_thinking_translates_to_adaptive_for_opus_48(model, local_model_cost_map):
     """Regression for issue #29188: Opus 4.8 requires adaptive thinking, but the
     legacy ``thinking.type='enabled'`` shape was passed through unchanged for
     Bedrock 4.8 (its cost-map entry lacked ``supports_adaptive_thinking`` and the
@@ -400,9 +392,7 @@ def test_legacy_thinking_translates_to_adaptive_for_opus_48(
         ("claude-newfamily-6", "xhigh"),
     ],
 )
-def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(
-    local_model_cost_map, model, expected_effort
-):
+def test_legacy_thinking_translates_to_adaptive_for_5_and_future_models(local_model_cost_map, model, expected_effort):
     """The 5 families reject ``thinking.type=enabled``, so the adaptive translation
     stays the safe default for every adaptive model not flagged
     ``supports_legacy_thinking``, unmapped future ids included."""
@@ -456,9 +446,7 @@ def test_legacy_thinking_clamps_the_xhigh_budget_to_high_where_the_map_does_not_
         (1, "low"),
     ],
 )
-def test_legacy_thinking_budget_buckets_on_opus_48(
-    local_model_cost_map, budget_tokens, expected_effort
-):
+def test_legacy_thinking_budget_buckets_on_opus_48(local_model_cost_map, budget_tokens, expected_effort):
     config = AnthropicMessagesConfig()
     optional_params = {
         "max_tokens": 1024,
@@ -560,3 +548,55 @@ def test_disabled_thinking_becomes_between_tools_or_is_omitted_messages(
     )
 
     assert result.get("thinking") == expected
+
+
+@pytest.mark.parametrize(
+    "max_tokens,budget_tokens,expected_budget",
+    [
+        pytest.param(4000, 512, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS, id="budget below the minimum is raised to it"),
+        pytest.param(4000, 0, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS, id="zero budget is raised to the minimum"),
+        pytest.param(
+            4000,
+            ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
+            ANTHROPIC_MIN_THINKING_BUDGET_TOKENS,
+            id="minimum budget is kept",
+        ),
+        pytest.param(4000, 2000, 2000, id="budget above the minimum is kept"),
+        pytest.param(1500, 8000, 8000, id="budget above max_tokens is kept"),
+    ],
+)
+@pytest.mark.parametrize("config", [AnthropicMessagesConfig(), AmazonAnthropicClaudeMessagesConfig()])
+def test_client_thinking_budget_below_the_provider_minimum_is_raised(
+    config: AnthropicMessagesConfig,
+    max_tokens: int,
+    budget_tokens: int,
+    expected_budget: int,
+):
+    result: Final = config.transform_anthropic_messages_request(
+        model="claude-haiku-4-5",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": max_tokens,
+            "thinking": {"type": "enabled", "budget_tokens": budget_tokens, "display": "summarized"},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result.get("max_tokens") == max_tokens
+    assert result.get("thinking") == {"type": "enabled", "budget_tokens": expected_budget, "display": "summarized"}
+
+
+def test_low_client_thinking_budget_is_forwarded_unchanged_to_a_provider_with_its_own_limits():
+    result: Final = DeepSeekAnthropicMessagesConfig().transform_anthropic_messages_request(
+        model="deepseek-reasoner",
+        messages=[{"role": "user", "content": "Hello"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 4000,
+            "thinking": {"type": "enabled", "budget_tokens": 512},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result.get("thinking") == {"type": "enabled", "budget_tokens": 512}

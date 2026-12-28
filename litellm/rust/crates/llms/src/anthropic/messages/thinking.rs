@@ -762,6 +762,41 @@ fn translate_adaptive_effort_for_non_adaptive_model(
     })
 }
 
+/// A budget at or above `max_tokens` is left as sent, since the interleaved thinking beta makes
+/// it legal.
+fn raise_low_thinking_budget(
+    request: MessagesRequest,
+    context: &ThinkingContext,
+) -> MessagesRequest {
+    if !context.raises_low_thinking_budget {
+        return request;
+    }
+    let Some(ThinkingConfig::Enabled(enabled)) = known_thinking(&request) else {
+        return request;
+    };
+    let Some(Recognized::Known(budget)) = enabled.budget_tokens else {
+        return request;
+    };
+    if budget >= ANTHROPIC_MIN_THINKING_BUDGET_TOKENS {
+        return request;
+    }
+    tracing::info!(
+        "Raising client `thinking.budget_tokens` from {budget} to {ANTHROPIC_MIN_THINKING_BUDGET_TOKENS} for model={}: the provider rejects a lower budget.",
+        request.model
+    );
+    let raised = ThinkingConfig::Enabled(EnabledThinking {
+        budget_tokens: Some(Recognized::Known(ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)),
+        ..enabled.clone()
+    });
+    MessagesRequest {
+        params: MessagesOptionalParams {
+            thinking: Some(Recognized::Known(raised)),
+            ..request.params
+        },
+        ..request
+    }
+}
+
 pub(crate) fn drop_unsupported_effort(
     request: MessagesRequest,
     capabilities: &MessagesModelCapabilities,
@@ -835,6 +870,7 @@ pub fn translate_thinking(
     let request = map_disabled_thinking(request, context);
     let request = translate_legacy_thinking_for_adaptive_model(request, context)?;
     let request = translate_adaptive_effort_for_non_adaptive_model(request, context)?;
+    let request = raise_low_thinking_budget(request, context);
     let request = drop_incompatible_temperature_for_thinking(request, context);
     let request = if client_disabled_thinking {
         edits_after_client_disabled_thinking(request, context)
@@ -1156,6 +1192,33 @@ mod tests {
         #[case] expected: Value,
     ) {
         assert_eq!(translate(capabilities, input), Ok(request(expected)));
+    }
+
+    #[rstest]
+    #[case::budget_below_the_minimum_is_raised(true, 512, 1024)]
+    #[case::zero_budget_is_raised(true, 0, 1024)]
+    #[case::minimum_budget_is_kept(true, 1024, 1024)]
+    #[case::budget_above_max_tokens_is_kept(true, 8000, 8000)]
+    #[case::low_budget_is_kept_for_a_host_with_its_own_limits(false, 512, 512)]
+    fn client_thinking_budget_below_the_minimum_is_raised_for_claude_hosts(
+        #[case] raises_low_thinking_budget: bool,
+        #[case] budget: u64,
+        #[case] expected: u64,
+    ) {
+        let context = ThinkingContext {
+            raises_low_thinking_budget,
+            ..context(haiku_4_5())
+        };
+        let thinking = |budget_tokens: u64| {
+            serde_json::json!({
+                "max_tokens": 4000,
+                "thinking": {"type": "enabled", "budget_tokens": budget_tokens, "display": "summarized"}
+            })
+        };
+        assert_eq!(
+            translate_thinking(request(thinking(budget)), &context),
+            Ok(request(thinking(expected)))
+        );
     }
 
     #[rstest]

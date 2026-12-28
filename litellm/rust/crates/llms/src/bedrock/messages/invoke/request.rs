@@ -607,7 +607,7 @@ pub(crate) fn transform_anthropic_messages_request(
     let request = clamp_adaptive_reasoning_effort_for_bedrock(request, capabilities)?;
     let edit_context = clear_thinking_edit_context(&request, context, settings)?;
     let request = normalize_system_role_messages(
-        transform_messages_request(request, &edit_context)?,
+        transform_messages_request(request, &edit_context.raising_low_thinking_budget())?,
         capabilities.supports_mid_conversation_system,
         context.drops_unsupported_params,
         settings.custom_llm_provider,
@@ -1032,6 +1032,24 @@ mod tests {
         assert_eq!(
             effort_from_thinking_budget(budget, &ThinkingBudgets::default()),
             expected
+        );
+    }
+
+    #[rstest]
+    fn client_thinking_budget_below_the_minimum_is_raised() {
+        let sent = transformed(
+            hello(
+                "anthropic.claude-haiku-4-5-20251001-v1:0",
+                json!({"thinking": {"type": "enabled", "budget_tokens": 512}}),
+            ),
+            MessagesModelCapabilities {
+                supports_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+        );
+        assert_eq!(
+            sent["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
         );
     }
 

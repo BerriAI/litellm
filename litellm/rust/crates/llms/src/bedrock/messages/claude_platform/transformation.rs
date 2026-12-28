@@ -198,7 +198,9 @@ impl MessagesDialect for BedrockClaudePlatformMessagesConfig {
     ) -> Result<MessagesRequest, Error> {
         transform_messages_request(
             without_route_prefix(request),
-            &context.warning_dropped_disabled_thinking(),
+            &context
+                .warning_dropped_disabled_thinking()
+                .raising_low_thinking_budget(),
         )
     }
 

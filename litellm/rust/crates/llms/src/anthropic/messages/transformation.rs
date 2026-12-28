@@ -169,7 +169,12 @@ impl MessagesDialect for AnthropicMessagesConfig {
         request: MessagesRequest,
         context: &MessagesTransformContext,
     ) -> Result<MessagesRequest, Error> {
-        transform_messages_request(request, &context.keeping_display_updates())
+        transform_messages_request(
+            request,
+            &context
+                .keeping_display_updates()
+                .raising_low_thinking_budget(),
+        )
     }
 
     fn request_body(
@@ -1068,6 +1073,23 @@ mod tests {
     }
 
     #[rstest]
+    fn client_thinking_budget_below_the_minimum_is_raised() {
+        let sent = transform(
+            json!({"max_tokens": 4000, "thinking": {"type": "enabled", "budget_tokens": 512}}),
+            MessagesModelCapabilities {
+                supports_reasoning: true,
+                ..MessagesModelCapabilities::default()
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            sent["thinking"],
+            json!({"type": "enabled", "budget_tokens": 1024})
+        );
+    }
+
+    #[rstest]
     #[case::null_text(json!(null))]
     #[case::numeric_text(json!(5))]
     fn a_user_s_non_string_text_is_sent_as_is_without_drop_params(#[case] text: Value) {
@@ -1954,6 +1976,7 @@ mod tests {
                         keeps_display_updates: false,
                         warns_dropped_disabled_thinking: false,
                         keeps_clear_thinking_edits: false,
+                        raises_low_thinking_budget: false,
                     },
                     drop_params: true,
                     drops_unsupported_params: false,
