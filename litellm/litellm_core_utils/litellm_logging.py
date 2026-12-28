@@ -18,7 +18,7 @@ import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar, copy_context
-from dataclasses import dataclass
+from dataclasses import astuple, dataclass
 from datetime import datetime as dt_object
 from enum import Enum
 from functools import lru_cache
@@ -5469,13 +5469,27 @@ class Logging(LiteLLMLoggingBaseClass):
     def _log_batch_again_once_priced(
         self, result: object, start_time: datetime.datetime | None, end_time: datetime.datetime | None
     ) -> None:
+        from litellm.responses.streaming_iterator import spawn_logging_task
+
         pricing: Final = self._batch_pricing_to_log
         self._batch_pricing_to_log = None
         if pricing is None or not self.should_run_logging(event_type="async_success"):
             return
-        pricing.add_done_callback(
-            functools.partial(self._log_batch_priced_after_deadline, result, start_time, end_time)
+        _ = spawn_logging_task(
+            pricing.get_loop(),
+            self._log_batch_once_priced(result, start_time, end_time, pricing),
+            task_name="batch log after the logging deadline",
         )
+
+    async def _log_batch_once_priced(
+        self,
+        result: object,
+        start_time: datetime.datetime | None,
+        end_time: datetime.datetime | None,
+        pricing: asyncio.Future[BatchCostUsageResult],
+    ) -> None:
+        _ = await asyncio.wait((pricing,))
+        self._log_batch_priced_after_deadline(result, start_time, end_time, pricing)
 
     def _litellm_metadata_flag_is_set(self, key: str) -> bool:
         litellm_metadata: Final = (self.litellm_params or {}).get("litellm_metadata")
@@ -5503,6 +5517,7 @@ class Logging(LiteLLMLoggingBaseClass):
                     self.get_router_model_id(),
                     batch_vertex_location,
                     get_litellm_params_sensitive_credential_hash(batch_litellm_params),
+                    astuple(model_cost_table.model_cost_version()),
                 )
             ),
             price=lambda: handle_completed_batch(

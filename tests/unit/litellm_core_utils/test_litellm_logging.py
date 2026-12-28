@@ -3435,6 +3435,85 @@ class TestRetrieveBatchCostPassesModelIdentity:
         ]
 
     @pytest.mark.asyncio
+    async def test_a_finished_batch_read_again_after_its_prices_change_is_billed_at_the_new_prices(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+        from litellm.litellm_core_utils import model_cost_table
+
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        price: Final = AsyncMock(
+            side_effect=[
+                BatchCostUsageResult(
+                    cost=cost,
+                    usage=Usage(prompt_tokens=7, completion_tokens=1, total_tokens=8),
+                    models=["fake-regional-batch-model"],
+                    successful_requests=1,
+                    failed_requests=0,
+                )
+                for cost in (0.5, 0.6)
+            ]
+        )
+        monkeypatch.setattr(logging_module, "handle_completed_batch", price)
+
+        async def read(litellm_call_id: str) -> float:
+            await _batch_read_logging(litellm_call_id, {"vertex_project": "proj-1"}).async_success_handler(
+                result=_finished_batch("repriced-batch")
+            )
+            logged: Final = await asyncio.wait_for(recorder.logged.get(), timeout=10)
+            return cast(float, logged["response_cost"])
+
+        before_price_change: Final = await read("read-before-price-change")
+        model_cost_table.changed_in_place()
+        after_price_change: Final = await read("read-after-price-change")
+
+        assert (before_price_change, after_price_change) == (0.5, 0.6)
+
+    @pytest.mark.asyncio
+    async def test_shutdown_bills_a_batch_still_being_priced_when_its_logging_deadline_passed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from litellm.litellm_core_utils import litellm_logging as logging_module
+        from litellm.responses.streaming_iterator import drain_logging_tasks
+
+        recorder: Final = _use_vertex_batch_test_env(monkeypatch, {"VERTEXAI_LOCATION": "us-central1"})
+        pricing_started: Final = asyncio.Event()
+        output_downloaded: Final = asyncio.Event()
+
+        async def slow_handle_completed_batch(**kwargs: object) -> BatchCostUsageResult:
+            pricing_started.set()
+            await output_downloaded.wait()
+            return BatchCostUsageResult(
+                cost=0.75,
+                usage=Usage(prompt_tokens=20000, completion_tokens=5000, total_tokens=25000),
+                models=["fake-regional-batch-model"],
+                successful_requests=20000,
+                failed_requests=0,
+            )
+
+        monkeypatch.setattr(logging_module, "handle_completed_batch", slow_handle_completed_batch)
+        success_callback: Final = asyncio.ensure_future(
+            _batch_read_logging("shutdown-batch-call", {"vertex_project": "proj-1"}).async_success_handler(
+                result=_finished_batch("priced-during-shutdown-batch")
+            )
+        )
+        await pricing_started.wait()
+        success_callback.cancel()
+        await asyncio.wait((success_callback,))
+
+        async def drain_before_the_final_spend_flush() -> None:
+            await drain_logging_tasks(10)
+            await GLOBAL_LOGGING_WORKER.flush()
+
+        shutdown: Final = asyncio.ensure_future(drain_before_the_final_spend_flush())
+        for _ in range(5):
+            await asyncio.sleep(0)
+        output_downloaded.set()
+        await asyncio.wait_for(shutdown, timeout=10)
+
+        assert recorder.logged.get_nowait()["response_cost"] == 0.75
+
+    @pytest.mark.asyncio
     async def test_a_vertex_batch_of_two_models_retrieved_without_a_model_is_billed_under_its_first_output_model(
         self, monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
     ) -> None:
