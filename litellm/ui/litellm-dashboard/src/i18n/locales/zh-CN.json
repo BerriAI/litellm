@@ -554,6 +554,15 @@
       "add": "添加",
       "addAgent": "添加 {{name}}",
       "actionsFor": "{{name}} 的操作",
+      "openAgent": "打开智能体",
+      "added": "已添加 {{name}}",
+      "nameTaken": "已存在名为 {{name}} 的智能体",
+      "typesUnavailable": "无法加载智能体类型",
+      "name": "名称",
+      "callKey": "凭据（可选）",
+      "callKeyHint": "LiteLLM 用它调用此智能体。如果跳过，LiteLLM 将使用服务器自己的 {{cloud}} 访问权限。",
+      "mayBe": "LiteLLM 中可能已有此智能体：{{names}}。",
+      "moreOptions": "更多选项",
       "ago": {
         "now": "刚刚",
         "minutes": "{{count}} 分钟前",
@@ -613,7 +622,10 @@
         "many": "无法扫描 {{count}} 个账户",
         "denied": "访问被拒绝。请检查凭据 {{credential}} 是否有权列出智能体。",
         "view": "查看账户"
-      }
+      },
+      "addTitle": "添加智能体",
+      "from": "来自 {{account}} 的 {{name}}",
+      "callKeyPlaceholder": "选择凭据"
     },
     "killSwitchConfig": {
       "authTypes": {

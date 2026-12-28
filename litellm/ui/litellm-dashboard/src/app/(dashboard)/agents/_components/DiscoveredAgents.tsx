@@ -18,6 +18,7 @@ import { toast } from "@/lib/toast";
 import { filterBySearchTerm } from "@/utils/searchUtils";
 
 import AddAgentForm from "./add_agent_form";
+import { AddDiscoveredAgentDialog } from "./AddDiscoveredAgentDialog";
 import { DiscoveredAccounts } from "./DiscoveredAccounts";
 import { DiscoveredFilters, filterChoices, filterName, FILTERS, type Filter } from "./DiscoveredFilters";
 import { getAgentColumns, type AgentRow } from "./DiscoveredTableColumns";
@@ -188,7 +189,8 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
   const [status, cloud, account] = FILTERS.map(filter);
   const removed = status === "removed";
   const discovery = useDiscovery(token, removed);
-  const [adding, setAdding] = useState<ReturnType<typeof addAgentPrefill>>();
+  const [adding, setAdding] = useState<Required<AgentRow>>();
+  const [form, setForm] = useState<ReturnType<typeof addAgentPrefill>>();
   const { health, listed, now, failed, revoked } = discovery;
 
   const sources = useMemo(
@@ -229,11 +231,26 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
     return [{ name: source.name, reason }];
   });
 
+  const refresh = () => {
+    onAgentAdded();
+    discovery.changed();
+  };
+
+  function added({ agent_id, agent_name }: { agent_id: string; agent_name: string }) {
+    const openIt = (
+      <Button variant="link" className="h-auto p-0 text-xs" onClick={() => onOpenAgent(agent_id)}>
+        {t("agents.discovery.openAgent")}
+      </Button>
+    );
+    toast.success(t("agents.discovery.added", { name: agent_name }), { description: openIt });
+    setAdding(undefined);
+    refresh();
+  }
+
   const columns = useMemo(() => {
     const canAdd = canWrite && !removed;
-    const add = ({ agent, source }: Required<AgentRow>) => setAdding(addAgentPrefill(agent, source));
     const agentId = (name: string) => agents.find((a) => a.agent_name === name)?.agent_id;
-    const deps = { now, agentId, onOpenAgent, onAdd: canAdd ? add : undefined };
+    const deps = { now, agentId, onOpenAgent, onAdd: canAdd ? setAdding : undefined };
     return getAgentColumns(deps);
   }, [now, agents, onOpenAgent, canWrite, removed]);
 
@@ -323,16 +340,26 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
         controls={controls}
       />
       {adding && (
+        <AddDiscoveredAgentDialog
+          {...adding}
+          token={token}
+          scanCredentials={new Set(health?.sources.map((s) => s.credential_name))}
+          onClose={() => setAdding(undefined)}
+          onAdded={added}
+          onMoreOptions={(prefill) => {
+            setAdding(undefined);
+            setForm(prefill);
+          }}
+        />
+      )}
+      {form && (
         <AddAgentForm
           visible
-          initial={adding}
+          initial={form}
           accessToken={token}
           teams={teams}
-          onClose={() => setAdding(undefined)}
-          onSuccess={() => {
-            onAgentAdded();
-            discovery.changed();
-          }}
+          onClose={() => setForm(undefined)}
+          onSuccess={refresh}
         />
       )}
     </section>
