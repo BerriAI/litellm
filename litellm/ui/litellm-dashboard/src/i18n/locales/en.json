@@ -772,6 +772,15 @@
       "add": "Add",
       "addAgent": "Add {{name}}",
       "actionsFor": "Actions for {{name}}",
+      "openAgent": "Open agent",
+      "added": "{{name}} added",
+      "nameTaken": "An agent named {{name}} already exists",
+      "typesUnavailable": "Couldn't load agent types",
+      "name": "Name",
+      "callKey": "Credential (optional)",
+      "callKeyHint": "LiteLLM uses it to call the agent. If you skip it, LiteLLM uses the server's own {{cloud}} access.",
+      "mayBe": "You may already have it in LiteLLM as {{names}}.",
+      "moreOptions": "More options",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -831,7 +840,10 @@
         "many": "Couldn't scan {{count}} accounts",
         "denied": "Access denied. Check that the {{credential}} credential can list agents.",
         "view": "View accounts"
-      }
+      },
+      "addTitle": "Add agent",
+      "from": "{{name}} from {{account}}",
+      "callKeyPlaceholder": "Select a credential"
     },
     "killSwitchConfig": {
       "authTypes": {
