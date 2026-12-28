@@ -5199,13 +5199,21 @@ def _serves_callers_without_a_team(deployment: Mapping[str, object]) -> bool:
     return team_may_use_deployment((as_str_mapping(deployment.get("model_info")) or {}).get("team_id"), None)
 
 
+def _serves_callers_without_a_team_outside_access_windows(deployment: Mapping[str, object]) -> bool:
+    return _serves_callers_without_a_team(deployment) and bool(
+        (as_str_mapping(deployment.get("model_info")) or {}).get("access_windows")
+    )
+
+
 def _routing_serves_teamless_caller(registry: RouterRegistry, model: str, caller: UserAPIKeyAuth) -> bool:
     request: Final = MappingProxyType({"model": model, "metadata": MappingProxyType({"user_api_key_auth": caller})})
     try:
         routable: Final = registry.deployments(model, source="routable", request=request)
     except litellm.BadRequestError:
         return True
-    return not routable or any(map(_serves_callers_without_a_team, routable))
+    if not routable or any(map(_serves_callers_without_a_team, routable)):
+        return True
+    return any(map(_serves_callers_without_a_team_outside_access_windows, registry.deployments(model, source="all")))
 
 
 def _model_access_groups(

@@ -12,6 +12,7 @@ load_dotenv()
 from collections import UserDict
 from collections.abc import Iterator, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from functools import reduce
 from types import SimpleNamespace
 from typing import Final, Literal
@@ -2044,6 +2045,52 @@ async def test_a_teamless_users_group_keeps_a_global_deployment_that_shares_a_te
             valid_token=UserAPIKeyAuth(api_key="hashed-key", user_id="key-owner", models=[]),
             request=request,
             skip_budget_checks=True,
+        )
+        is True
+    )
+
+
+def _router_with_a_global_deployment_reserved_for_another_team(*, with_team_deployment: bool) -> litellm.Router:
+    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
+    now: Final = datetime.now(timezone.utc)
+    reserved_for_team_x_now: Final = {
+        "start": (now - timedelta(hours=1)).strftime("%H:%M"),
+        "end": (now + timedelta(hours=2)).strftime("%H:%M"),
+        "timezone": "UTC",
+        "team_ids": ["team-x"],
+    }
+    global_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": dict(params),
+        "model_info": {
+            "id": "reserved-global",
+            "access_groups": ["reserved-group"],
+            "access_windows": [reserved_for_team_x_now],
+        },
+    }
+    team_row: Final = {
+        "model_name": "reserved",
+        "litellm_params": dict(params),
+        "model_info": {"id": "reserved-team-b", "team_id": "team-b", "access_groups": ["reserved-group"]},
+    }
+    return litellm.Router(model_list=[global_row, team_row] if with_team_deployment else [global_row])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_team_deployment", [True, False])
+async def test_a_teamless_key_is_left_to_routing_while_another_teams_window_holds_back_the_global_deployment(
+    with_team_deployment: bool,
+):
+    router: Final = _router_with_a_global_deployment_reserved_for_another_team(
+        with_team_deployment=with_team_deployment
+    )
+
+    assert (
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["reserved-group"]),
+            llm_router=router,
         )
         is True
     )
