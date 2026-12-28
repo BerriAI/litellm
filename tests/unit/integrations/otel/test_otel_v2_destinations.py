@@ -4931,7 +4931,7 @@ class TestEvictionSafety:
             for index in range(_MAX_CACHED_DESTINATION_PROCESSORS + 30):
                 fan_out._acquire(self._dest(index))
                 fan_out._release(built[-1])
-            grew = self._drain_workers() - before
+            grew = len(self._drain_workers() - before)
             assert grew == 0, f"one drain thread per shed processor: {grew} new threads"
         finally:
             release.set()
@@ -5204,13 +5204,13 @@ class TestEvictionSafety:
                 thread.join(timeout=10)
             self._settle(fan_out)
 
-            assert self._drain_workers() - before == _DRAIN_WORKERS
+            assert len(self._drain_workers() - before) == _DRAIN_WORKERS
 
     @staticmethod
     def _drain_workers():
         import threading
 
-        return len([t for t in threading.enumerate() if t.name.startswith("litellm-otel-destination-drain")])
+        return frozenset(t for t in threading.enumerate() if t.name.startswith("litellm-otel-destination-drain"))
 
     def test_shutdown_does_not_close_a_processor_under_an_in_flight_export(self):
         """``on_end`` runs on whichever thread ends a span, so it reaches the fan-out
@@ -5260,15 +5260,14 @@ class TestEvictionSafety:
 
         before = self._drain_workers()
         fan_out, _ = self._fan_out()
-        assert self._drain_workers() - before == _DRAIN_WORKERS
+        started = self._drain_workers() - before
+        assert len(started) == _DRAIN_WORKERS
 
         fan_out.shutdown()
-        for _ in range(500):
-            if self._drain_workers() == before:
-                break
-            time.sleep(0.02)
+        for worker in started:
+            worker.join(timeout=10)
 
-        assert self._drain_workers() == before, "the drain workers outlived their fan-out"
+        assert not [worker for worker in started if worker.is_alive()], "the drain workers outlived their fan-out"
 
     def test_a_processor_shed_after_shutdown_is_still_closed(self):
         """``close`` retires the workers, so anything handed to the pool afterwards
@@ -6423,8 +6422,9 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_API_KEY", "key-operator")
 
     @classmethod
-    def _team_destination(cls, service_name: str | None = None) -> OtelDestination:
-        destination: Final = destination_for("arize", dict(cls.TEAM_PARAMS), service_name=service_name)
+    def _team_destination(cls, service_name: str | None = None, project: str | None = None) -> OtelDestination:
+        params: Final = {**cls.TEAM_PARAMS, **({} if project is None else {"arize_project_name": project})}
+        destination: Final = destination_for("arize", params, service_name=service_name)
         assert destination is not None, "the team names a space and a key, so it must resolve"
         return destination
 
@@ -6434,13 +6434,13 @@ class TestArizeProjectRouting:
         assert dict(self._team_destination().resource_attributes) == {"model_id": "gateway-prod"}
 
     @classmethod
-    def _forwarded_projects(cls, resource: Resource | None = None) -> set[str]:
+    def _forwarded_projects(cls, resource: Resource | None = None, project: str | None = None) -> set[str]:
         dest = InMemorySpanExporter()
         provider = TracerProvider(resource=resource)
         provider.add_span_processor(TenantFanOutSpanProcessor(processor_factory=lambda _d: SimpleSpanProcessor(dest)))
 
         def run():
-            set_request_destinations((cls._team_destination(),))
+            set_request_destinations((cls._team_destination(project=project),))
             emit(provider)
 
         in_fresh_context(run)
@@ -6478,6 +6478,31 @@ class TestArizeProjectRouting:
         monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
 
         assert self._forwarded_projects() == {"gateway-prod"}
+
+    @pytest.mark.parametrize(
+        ("key_project", "expected"),
+        [
+            ("proj-a", "proj-a"),
+            ("  proj-a  ", "proj-a"),
+            ("", "gateway-prod"),
+            ("   ", "gateway-prod"),
+            ("None", "gateway-prod"),
+        ],
+        ids=["set", "padded", "empty", "blank", "stringified-null"],
+    )
+    def test_the_keys_own_project_wins_over_arize_project_name_unless_blank(
+        self, monkeypatch: pytest.MonkeyPatch, key_project: str, expected: str
+    ) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        assert self._forwarded_projects(Resource({"model_id": "chosen"}), project=key_project) == {expected}
+
+    def test_a_key_project_replaces_only_the_model_id_the_env_path_sets(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("ARIZE_PROJECT_NAME", "gateway-prod")
+
+        keyed: Final = self._team_destination(service_name="team-checkout", project="proj-a")
+
+        assert dict(keyed.resource_attributes) == {"service.name": "team-checkout", "model_id": "proj-a"}
 
 
 _LANGFUSE_REQUEST_METADATA_SPAN: Final = MappingProxyType(

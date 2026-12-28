@@ -450,3 +450,28 @@ def test_a_bedrock_deployment_lists_the_rates_of_the_inference_profile_it_invoke
         "us.acme-profile",
         {"input_cost_per_token": OTHER_INPUT, "output_cost_per_token": OTHER_OUTPUT},
     )
+
+
+@pytest.mark.parametrize("mode", [["chat"], {"mode": "chat"}, 5])
+@pytest.mark.parametrize(
+    ("model", "litellm_params"),
+    [("openai/acme-chat", {}), ("openai/acme-video", {"output_cost_per_second": 0.25})],
+    ids=["cost-map-chat", "custom-priced-video"],
+)
+def test_a_model_info_mode_that_is_not_a_string_lists_the_row_like_one_without_a_mode(
+    catalog: None, mode: object, model: str, litellm_params: Mapping[str, object]
+) -> None:
+    odd: Final = _listed(litellm_params, {"id": "rp-odd-mode", "mode": mode}, model)
+    plain: Final = _listed(litellm_params, {"id": "rp-odd-mode"}, model)
+
+    assert odd["runtime_pricing"] == plain["runtime_pricing"]
+
+
+def test_a_cost_map_row_whose_mode_is_not_a_string_lists_like_a_row_without_a_mode(
+    catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    plain: Final = _listed({}, {"id": "rp-plain"})["runtime_pricing"]
+    monkeypatch.setitem(litellm.model_cost, "acme-chat", {**litellm.model_cost["acme-chat"], "mode": ["chat"]})
+    publish(litellm.model_cost)
+
+    assert _listed({}, {"id": "rp-plain"})["runtime_pricing"] == plain

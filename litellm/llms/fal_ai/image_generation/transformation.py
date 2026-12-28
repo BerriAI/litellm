@@ -1,5 +1,6 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Final
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import ConfigDict, TypeAdapter
@@ -88,9 +89,11 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         Some providers need `model` in `api_base`
         """
         base_url: Final = api_base or get_secret_str("FAL_AI_API_BASE") or self.DEFAULT_BASE_URL
-        if not self.IMAGE_GENERATION_ENDPOINT:
+        if self.IMAGE_GENERATION_ENDPOINT:
+            return join_api_base(base_url, self._endpoint_for_model(model))
+        if urlsplit(base_url).path.strip("/"):
             return base_url.rstrip("/")
-        return join_api_base(base_url, self._endpoint_for_model(model))
+        return join_api_base(base_url, encode_url_path_segments(model, field_name="model"))
 
     def _endpoint_for_model(self, model: str) -> str:
         path: Final = encode_url_path_segments(model.strip("/"), field_name="model")
@@ -145,9 +148,12 @@ class FalAIBaseConfig(BaseImageGenerationConfig):
         if not model_response.data:
             model_response.data = []
 
-        model_response.data.extend(
-            fal_images_to_image_objects(_JSON_OBJECT.validate_python(response_data).get("images", ()))
+        response_object: Final = _JSON_OBJECT.validate_python(response_data)
+        single_image: Final = response_object.get("image")
+        images: Final[object] = response_object.get("images") or (
+            [_FAL_IMAGE_DATA.validate_python(single_image)] if isinstance(single_image, Mapping) else ()
         )
+        model_response.data.extend(fal_images_to_image_objects(images))
         return model_response
 
 

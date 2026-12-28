@@ -2,7 +2,6 @@ import asyncio
 import logging
 import re
 import threading
-from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 import yaml
@@ -10,85 +9,9 @@ import yaml
 from litellm.proxy.common_utils.load_config_utils import (
     gcs_config_bucket,
     get_config_from_bucket,
-    get_file_contents_from_s3,
     resolve_bucket_includes,
 )
 from tests._master_key import MASTER_KEY
-
-
-class TestGetFileContentsFromS3:
-    """Test suite for S3 config loading functionality."""
-
-    @patch("boto3.client")
-    @patch("yaml.safe_load")
-    def test_get_file_contents_from_s3_no_temp_file_creation(
-        self, mock_yaml_load, mock_boto3_client, monkeypatch
-    ):
-        """
-        Test that get_file_contents_from_s3 doesn't create temporary files
-        and uses yaml.safe_load directly on the S3 response content.
-
-        Note: It's critical that yaml.safe_load is used
-
-        Relevant issue/PR: https://github.com/BerriAI/litellm/pull/12078
-        """
-        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test_access_key")
-        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test_secret_key")
-        monkeypatch.setenv("AWS_SESSION_TOKEN", "test_token")
-
-        # Mock S3 client and response
-        mock_s3_client = MagicMock()
-        mock_boto3_client.return_value = mock_s3_client
-
-        # Mock S3 response with YAML content
-        yaml_content = """
-        model_list:
-          - model_name: gpt-3.5-turbo
-            litellm_params:
-              model: gpt-3.5-turbo
-        """
-        mock_response_body = MagicMock()
-        mock_response_body.read.return_value = yaml_content.encode("utf-8")
-        mock_s3_response = {"Body": mock_response_body}
-        mock_s3_client.get_object.return_value = mock_s3_response
-
-        # Mock yaml.safe_load to return parsed config
-        expected_config = {
-            "model_list": [
-                {
-                    "model_name": "gpt-3.5-turbo",
-                    "litellm_params": {"model": "gpt-3.5-turbo"},
-                }
-            ]
-        }
-        mock_yaml_load.return_value = expected_config
-
-        # Call the function
-        bucket_name = "test-bucket"
-        object_key = "config.yaml"
-        result = get_file_contents_from_s3(bucket_name, object_key)
-
-        # Assertions
-        assert result == expected_config
-
-        # Verify S3 client was created with correct credentials
-        mock_boto3_client.assert_called_once_with(
-            "s3",
-            aws_access_key_id="test_access_key",
-            aws_secret_access_key="test_secret_key",
-            aws_session_token="test_token",
-        )
-
-        # Verify S3 get_object was called with correct parameters
-        mock_s3_client.get_object.assert_called_once_with(
-            Bucket=bucket_name, Key=object_key
-        )
-
-        # Verify the response body was read and decoded
-        mock_response_body.read.assert_called_once()
-
-        # Verify yaml.safe_load was called with the decoded content
-        mock_yaml_load.assert_called_once_with(yaml_content)
 
 
 class TestBucketConfigIncludes:
@@ -259,7 +182,7 @@ class TestBucketConfigIncludes:
         }
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
-            lambda bucket_name: objects.get,
+            lambda bucket_name, log_error: objects.get,
         )
 
         config = await get_config_from_bucket(
@@ -276,7 +199,7 @@ class TestBucketConfigIncludes:
         loop_thread = threading.current_thread()
         threads = []
 
-        def build_reader(bucket_name):
+        def build_reader(bucket_name, log_error):
             threads.append(threading.current_thread())
 
             def read(object_key):
@@ -299,7 +222,7 @@ class TestBucketConfigIncludes:
         }
         readers = []
 
-        def build_reader(bucket_name):
+        def build_reader(bucket_name, log_error):
             requested = []
             readers.append(requested)
 
@@ -325,12 +248,12 @@ class TestBucketConfigIncludes:
         }
 
         class FakeGCSBucket:
-            async def download_gcs_object(self, object_key):
+            async def download_gcs_object(self, object_key, log_error):
                 return objects[object_key].encode("utf-8")
 
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.gcs_config_bucket",
-            lambda bucket_name: FakeGCSBucket(),
+            lambda bucket_name, log_error: FakeGCSBucket(),
         )
 
         config = await get_config_from_bucket(
@@ -356,13 +279,13 @@ class TestBucketConfigIncludes:
                 self.requested = []
                 buckets.append(self)
 
-            async def download_gcs_object(self, object_key):
+            async def download_gcs_object(self, object_key, log_error):
                 self.requested.append(object_key)
                 return yaml.dump(objects[object_key]).encode("utf-8")
 
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.gcs_config_bucket",
-            lambda bucket_name: FakeGCSBucket(),
+            lambda bucket_name, log_error: FakeGCSBucket(),
         )
 
         config = await get_config_from_bucket(
@@ -381,7 +304,7 @@ class TestBucketConfigIncludes:
     async def test_get_config_from_bucket_returns_none_when_the_root_object_is_missing(self, monkeypatch):
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.s3_object_reader",
-            lambda bucket_name: (lambda object_key: None),
+            lambda bucket_name, log_error: (lambda object_key: None),
         )
 
         assert (
@@ -415,12 +338,12 @@ class TestBucketConfigIncludes:
     @pytest.mark.asyncio
     async def test_an_empty_root_object_does_not_boot_an_empty_proxy(self, monkeypatch):
         class FakeGCSBucket:
-            async def download_gcs_object(self, object_key):
+            async def download_gcs_object(self, object_key, log_error):
                 return b""
 
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.gcs_config_bucket",
-            lambda bucket_name: FakeGCSBucket(),
+            lambda bucket_name, log_error: FakeGCSBucket(),
         )
 
         config = await get_config_from_bucket(
@@ -432,12 +355,12 @@ class TestBucketConfigIncludes:
     @pytest.mark.asyncio
     async def test_an_object_that_is_not_valid_yaml_is_reported_as_a_yaml_error(self, monkeypatch, caplog):
         class FakeGCSBucket:
-            async def download_gcs_object(self, object_key):
+            async def download_gcs_object(self, object_key, log_error):
                 return b"model_list: [\n"
 
         monkeypatch.setattr(
             "litellm.proxy.common_utils.load_config_utils.gcs_config_bucket",
-            lambda bucket_name: FakeGCSBucket(),
+            lambda bucket_name, log_error: FakeGCSBucket(),
         )
 
         with caplog.at_level(logging.ERROR, logger="LiteLLM Proxy"):

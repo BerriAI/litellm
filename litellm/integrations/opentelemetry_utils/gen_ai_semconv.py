@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from litellm.integrations.otel.mappers.utils import drop_none
 from litellm.integrations.otel.model.semconv import PASSTHROUGH_OPERATION_KEY, GenAIOperation
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
 if TYPE_CHECKING:
@@ -225,7 +226,9 @@ class OTELGenAISemconvMixin:
         if not self._capture_in_event():
             return attrs
 
-        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(kwargs.get("messages") or [])
+        input_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+            logged_request_messages(kwargs.get("messages") or [])  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
+        )
         output_messages: Final = self._transform_choices_to_otel_semantic_conventions(choices)
         if input_messages:
             attrs["gen_ai.input.messages"] = safe_dumps(input_messages)

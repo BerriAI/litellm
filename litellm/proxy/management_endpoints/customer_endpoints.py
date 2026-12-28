@@ -267,6 +267,17 @@ async def unblock_user(data: BlockUsers) -> UnblockUsersResponse:
     return UnblockUsersResponse(blocked_users=[entry for entry in still_listed if isinstance(entry, str)])
 
 
+_BUDGET_JSON_COLUMNS: Final = ("model_max_budget", "model_tpm_limit", "model_rpm_limit")
+
+
+def _json_text_columns(budget_fields: Mapping[str, object]) -> Mapping[str, str]:
+    return {
+        column: safe_dumps(budget_fields[column])
+        for column in _BUDGET_JSON_COLUMNS
+        if budget_fields.get(column) is not None
+    }
+
+
 def new_budget_request(data: NewCustomerRequest) -> BudgetNewRequest | None:
     """
     Return a new budget object if new budget params are passed.
@@ -452,12 +463,11 @@ async def new_end_user(
         _new_budget: Final = new_budget_request(data)
         if _new_budget is not None:
             budget_fields: Final = _new_budget.model_dump(exclude_unset=True)
-            model_max_budget: Final[object] = budget_fields.get("model_max_budget")
             try:
                 budget_record: Final = await _typed_table(BudgetRepository(prisma_client)).create(
                     data={
                         **budget_fields,
-                        **({"model_max_budget": safe_dumps(model_max_budget)} if model_max_budget is not None else {}),
+                        **_json_text_columns(budget_fields),
                         "created_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                         "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
                     }

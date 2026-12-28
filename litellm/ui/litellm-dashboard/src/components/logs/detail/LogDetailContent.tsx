@@ -112,6 +112,7 @@ export function LogDetailContent({
             ? { provider_specific_fields: errorInfo.provider_specific_fields }
             : {}),
         },
+        ...(hasResponse ? { response: formatData(logEntry.response) } : {}),
       };
     }
     return formatData(logEntry.response);
