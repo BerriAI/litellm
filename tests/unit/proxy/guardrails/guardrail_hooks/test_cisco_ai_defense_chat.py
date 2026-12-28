@@ -41,6 +41,7 @@ from tests.unit.proxy.guardrails.guardrail_hooks._cisco_ai_defense_test_utils im
     pytest,
 )
 import asyncio
+import itertools
 from typing import Final, Literal
 
 import httpx
@@ -986,17 +987,17 @@ class TestCiscoAIDefenseRedactionEdgeCases:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("typed", (False, True), ids=("dict-item", "typed-item"))
     @pytest.mark.parametrize(
-        ("message", "tool_input", "redacted_message", "redacted_input", "message_action"),
+        ("message", "tool_input", "redacted_message", "redacted_input", "strictest_action"),
         (
             ("ssn 123-45-6789.", "ls -la\n", "ssn [REDACTED].", "ls -la\n", "redact"),
-            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "allow"),
+            ("Running it.", "echo 123-45-6789", "Running it.", "echo [REDACTED]", "redact"),
             ("ssn 123-45-6789.", "echo 123-45-6789", "ssn [REDACTED].", "echo [REDACTED]", "redact"),
             ("Running it.", "ls -la\n", "Running it.", "ls -la\n", "allow"),
         ),
         ids=("message", "input", "both", "neither"),
     )
     async def test_redact_keeps_message_text_and_custom_tool_input_apart(
-        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, message_action: str
+        self, typed: bool, message: str, tool_input: str, redacted_message: str, redacted_input: str, strictest_action: str
     ) -> None:
         from litellm.types.llms.openai import ResponsesAPIResponse
         from litellm.types.responses.main import CustomToolCallOutputItem
@@ -1037,7 +1038,63 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         output: Final = result.model_dump()["output"]
         assert output[0]["content"][0]["text"] == redacted_message
         assert [item["input"] for item in output[1:]] == [redacted_input, "pwd"]
-        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == message_action
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == strictest_action
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("fallback", ("block", "allow"))
+    @pytest.mark.parametrize(
+        ("inputs", "quota"),
+        ((("ls", "pwd", "id", "date", "who"), 5), (("ls",), 0), (("block one", "ls"), 9)),
+        ids=("custom-inputs-would-use-the-quota", "no-quota-left-after-the-message", "blocked-then-clean-input"),
+    )
+    @pytest.mark.parametrize("shape", ("text", "function-call"))
+    async def test_violating_reply_text_is_blocked_and_recorded_whatever_the_custom_inputs_do(
+        self, shape: str, inputs: tuple[str, ...], quota: int, fallback: str
+    ) -> None:
+        from litellm.types.llms.openai import ResponsesAPIResponse
+
+        g: Final = _make_guardrail(event_hook="post_call", on_flagged_action="block", fallback_on_error=fallback)
+        text_item: Final = (
+            {
+                "type": "message",
+                "id": "msg_1",
+                "status": "completed",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": "block reply", "annotations": []}],
+            }
+            if shape == "text"
+            else {
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_f",
+                "name": "run",
+                "arguments": '{"cmd": "block reply"}',
+                "status": "completed",
+            }
+        )
+        calls: Final = [
+            {"type": "custom_tool_call", "id": f"ctc_{i}", "call_id": f"call_{i}", "name": "exec", "input": text}
+            for i, text in enumerate(inputs)
+        ]
+        sent: Final = itertools.count()
+
+        def inspect(*_args: object, **kwargs: object) -> object:
+            if next(sent) >= max(quota, 1):
+                return _mock_inspect_response({"error": "slow down"}, status=429)
+            if "block" in kwargs["json"]["messages"][-1]["content"]:
+                return _mock_inspect_response({"is_safe": False, "action": "block", "event_id": "blocked"})
+            return _safe_response()
+
+        data: Final = {"input": "run it"}
+        response: Final = ResponsesAPIResponse(id="resp_1", created_at=0, output=[text_item, *calls])
+        with _patch_inspection_post(g, AsyncMock(side_effect=inspect)):
+            with pytest.raises(HTTPException) as raised:
+                await g.async_post_call_success_hook(data=data, user_api_key_dict=UserAPIKeyAuth(), response=response)
+
+        assert raised.value.status_code == 400
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == "block"
+        rows: Final = data["metadata"]["standard_logging_guardrail_information"]
+        assert rows[0]["guardrail_status"] == "guardrail_intervened"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("fallback", ("block", "allow"))
@@ -1107,6 +1164,9 @@ class TestCiscoAIDefenseRedactionEdgeCases:
         assert outcome == (blocked_later if error and error[0] == 503 and fallback == "allow" else error)
         rows: Final = data["metadata"]["standard_logging_guardrail_information"]
         assert tuple(row["guardrail_status"] for row in rows) == statuses
+        words: Final = {text.split()[0] for text in inputs}
+        strictest: Final = next(action for action in ("block", "redact", "allow") if action in words or action == "allow")
+        assert data["metadata"]["cisco_ai_defense_chat_output_action"] == strictest
         assert [item["input"] for item in response.model_dump()["output"]] == [
             text.replace("123-45-6789", "[REDACTED]") for text in inputs
         ]

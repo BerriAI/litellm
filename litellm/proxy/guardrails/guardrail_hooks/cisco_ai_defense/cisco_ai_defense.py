@@ -100,6 +100,11 @@ _MCP_CALL_TYPES: Final[tuple[str, ...]] = ("mcp_call", "call_mcp_tool")
 _ACTION_BLOCK: Final = "block"
 _ACTION_REDACT: Final = "redact"
 _ACTION_ALLOW: Final = "allow"
+_ACTIONS_BY_STRICTNESS: Final = (_ACTION_ALLOW, _ACTION_REDACT, _ACTION_BLOCK)
+
+
+def _strictness(action: object) -> int:
+    return next((rank for rank, known in enumerate(_ACTIONS_BY_STRICTNESS) if known == action), -1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +124,7 @@ class _ScanContext:
     surface: str
     direction: str
     message_order: tuple[int, ...] = ()
+    keep_stricter_verdict: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,7 +451,6 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
             )
             return response
 
-        await self._inspect_custom_tool_inputs(custom_tool_calls, data, user_api_key_dict)
         if response_messages:
             request_messages: Final = self._extract_inspect_messages_from_request(data)
             await self._inspect_chat(
@@ -455,6 +460,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 direction="output",
                 response_obj=response,
             )
+        await self._inspect_custom_tool_inputs(custom_tool_calls, data, user_api_key_dict)
 
         add_guardrail_to_applied_guardrails_header(request_data=data, guardrail_name=self.guardrail_name)
         return response
@@ -495,7 +501,13 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     ) -> HTTPException | None:
         message: Final = Message(content=text)
         try:
-            self._apply_chat_scan(scan, request_data, "output", ModelResponse(choices=[Choices(message=message)]))
+            self._apply_chat_scan(
+                scan,
+                request_data,
+                "output",
+                ModelResponse(choices=[Choices(message=message)]),
+                keep_stricter_verdict=True,
+            )
         except HTTPException as error:
             return error
         if message.content != text:
@@ -895,6 +907,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         request_data: dict[str, object],  # mutable-ok: the verdict is recorded on the request
         direction: str,
         response_obj: object,
+        keep_stricter_verdict: bool = False,
     ) -> object:
         if isinstance(scan.outcome, HTTPException):
             raise scan.outcome
@@ -910,7 +923,12 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         return self._finalize_inspection(
             inspect_response=scan.outcome,
             request_data=request_data,
-            context=_ScanContext(surface="chat", direction=direction, message_order=scan.message_order),
+            context=_ScanContext(
+                surface="chat",
+                direction=direction,
+                message_order=scan.message_order,
+                keep_stricter_verdict=keep_stricter_verdict,
+            ),
             start_time=scan.start_time,
             response_obj=response_obj,
             end_time=scan.end_time,
@@ -1244,6 +1262,9 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         if not isinstance(metadata_store, dict):
             return
         prefix: Final = f"cisco_ai_defense_{context.surface}_{context.direction}"
+        stored_action: Final = CiscoAIDefenseGuardrail._field(request_data.get("metadata"), f"{prefix}_action")
+        if context.keep_stricter_verdict and _strictness(stored_action) >= _strictness(verdict.action):
+            return
         metadata_store[f"{prefix}_is_safe"] = verdict.is_safe
         if verdict.action:
             metadata_store[f"{prefix}_action"] = verdict.action
