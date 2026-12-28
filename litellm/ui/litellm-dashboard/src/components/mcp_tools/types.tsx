@@ -455,13 +455,14 @@ export interface AuthProfileView {
   token_endpoint_auth_method?: "client_secret_basic" | "client_secret_post" | null;
 }
 
-/** A server read's `additional_auth`; "unreadable" when the stored set can't be parsed. */
+/** A server read's `auth_profiles`; "unreadable" when the stored set can't be parsed. */
 export type StoredAccounts = readonly AuthProfileView[] | "unreadable" | null;
 
 export interface MCPServer {
   server_id: string;
   is_config?: boolean;
   needs_oauth_client?: string | null;
+  can_add_to_toolset?: boolean | null;
   server_name?: string | null;
   alias?: string | null;
   description?: string | null;
@@ -540,9 +541,7 @@ export interface MCPServer {
   env_vars?: MCPEnvVar[] | null;
 
   /** Named accounts, on a proxy admin's reads only. */
-  additional_auth?: StoredAccounts;
-  /** On the PUT that removed an account in use: the first holders still assigned to it, and how many there are. */
-  broken_assignments?: { holders: { kind: "key" | "team" | "agent"; id: string }[]; total: number } | null;
+  auth_profiles?: StoredAccounts;
 }
 
 export function mcpServerDisplayName(server: MCPServer): string {

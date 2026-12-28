@@ -50,7 +50,7 @@ from mcp.types import (
     ToolsCapability,
 )
 from mcp.types import Tool as MCPTool
-from pydantic import AnyUrl, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter
+from pydantic import AnyUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, TypeAdapter
 from typing_extensions import ReadOnly, TypedDict, Unpack, assert_never
 
 from litellm._logging import verbose_logger
@@ -278,6 +278,10 @@ class ListMCPToolsRestAPIResponseObject(MCPTool):
 
     mcp_info: MCPInfo | None = Field(default=None, alias="mcp_info")
     model_config = ConfigDict(arbitrary_types_allowed=True)
+
+
+class ServerToolsResponse(BaseModel, frozen=True):
+    tools: Sequence[ListMCPToolsRestAPIResponseObject]
 
 
 @dataclass(frozen=True, slots=True)
@@ -4150,7 +4154,6 @@ async def _execute_mcp_server_tool_call(
             "litellm_session_id": chain_id,
             **sent_session_kwargs({"metadata": {"headers": raw_headers}}),
         }
-        # Create a body date for logging
         body_data: Final = {"name": params.name, "arguments": params.arguments, **(chain_ids if chain_id else {})}
 
         request: Final = build_synthetic_mcp_request(
