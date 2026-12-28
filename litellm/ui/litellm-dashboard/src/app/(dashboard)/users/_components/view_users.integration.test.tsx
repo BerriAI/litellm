@@ -110,7 +110,6 @@ const ROLE = {
   name: "MCP Viewer",
   description: "Sees servers",
   permissions: ["mcp.server.read"],
-  unknown_permissions: [],
   version: 1,
 };
 
