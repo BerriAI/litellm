@@ -274,11 +274,10 @@ class MCPCredentials(TypedDict, total=False):
 
     upstream_resource: str | None
     """
-    Optional RFC 8707 resource indicator sent on the upstream oauth2 legs (authorize, both token
-    grants, and the client_credentials fetch). Omitted when unset, which is the default; "auto"
-    derives the canonical URI from the server's url; any other value is sent verbatim.
+    Optional RFC 8707 resource indicator for upstream OAuth and RFC 8693 token exchange.
+    Omitted when unset. "auto" derives the canonical URI from the server URL.
     Distinct from ``id_jag_resource``, which is the same parameter on the ID-JAG exchange, and from
-    ``audience``, which is the RFC 8693 token-exchange parameter.
+    ``audience``, which RFC 8693 allows alongside ``resource``.
     """
 
     upstream_token_header: str | None  # writable-ok: pydantic warns it cannot honour ReadOnly here

@@ -64,7 +64,17 @@ To qualify for a bounty, reports must include clear reproduction steps, a reprod
 
 ### Release Signing
 
-Every release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
+See the [Supply-Chain Security Guide](https://docs.litellm.ai/docs/proxy/security/supply_chain) for full PyPI, Docker, and Helm verification instructions, the wheel-vs-tag audit script, and our hardening status.
+
+PyPI wheels and source distributions are published through PyPI Trusted Publishing with PEP 740 digital attestations bound to `BerriAI/project-releaser`. Verify a downloaded PyPI artifact with:
+
+```bash
+uvx pypi-attestations==0.0.32 verify pypi \
+  --repository https://github.com/BerriAI/project-releaser \
+  <wheel-or-sdist-filename>
+```
+
+Every container image and Helm chart release published since November 15, 2026, starting with `v1.111.0-dev.3`, is signed with keyless [cosign](https://docs.sigstore.dev/cosign/). This includes patch releases on older lines and the Helm chart at `ghcr.io/berriai/litellm/chart/litellm`. There is no signing key. Each release run gets a short-lived certificate from Sigstore bound to our release workflow, and the signature is recorded in the public Rekor transparency log. Verify a release with:
 
 ```bash
 cosign verify \

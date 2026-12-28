@@ -107,6 +107,7 @@ def _mock_mcp_environment(monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
         get_registry=MagicMock(return_value={}),
         call_tool=call_tool,
         guardrails_for_tool_call=MagicMock(return_value=()),
+        server_for_tool_call=MagicMock(return_value=None),
         get_mcp_server_from_tool_name=MagicMock(return_value=None),
         get_mcp_server_by_name=MagicMock(return_value=None),
     )
