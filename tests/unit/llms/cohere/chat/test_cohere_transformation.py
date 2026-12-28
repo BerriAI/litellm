@@ -2581,6 +2581,27 @@ def test_cohere_v2_resent_assistant_thinking_becomes_cohere_thinking_content(
 
 @pytest.mark.usefixtures("_cohere_httpx_transport")
 @pytest.mark.respx(assert_all_called=True)
+def test_cohere_v2_drops_litellm_reply_fields_from_non_assistant_messages(respx_mock: respx.MockRouter) -> None:
+    reply_fields: Final = {
+        "provider_specific_fields": {"citations": None},
+        "reasoning_items": [{"type": "reasoning", "id": "rs_1"}],
+        "thinking_blocks": [{"type": "thinking", "thinking": "Recall the table.", "signature": ""}],
+    }
+    route: Final = respx_mock.post(COHERE_V2_CHAT_URL).mock(
+        return_value=httpx.Response(200, json=_cohere_v2_response({"content": [{"type": "text", "text": "391"}]}))
+    )
+
+    litellm.completion(
+        model=f"cohere_chat/v2/{REASONING_MODEL}",
+        messages=[{**ARITHMETIC_QUESTION, **reply_fields}],
+        api_key="cohere-test-key",
+    )
+
+    assert _sent_body(route)["messages"] == [ARITHMETIC_QUESTION]
+
+
+@pytest.mark.usefixtures("_cohere_httpx_transport")
+@pytest.mark.respx(assert_all_called=True)
 @pytest.mark.parametrize(
     ("deployment", "resends_thinking"),
     [

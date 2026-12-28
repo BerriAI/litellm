@@ -33,6 +33,9 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     DefsRefTargetNotASchemaError,
     defs_unpacked,
 )
+from litellm.litellm_core_utils.prompt_templates.prompt_cache_breakpoint_utils import (
+    LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS,
+)
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.llms.base_llm.chat.transformation import BaseLLMException, ChatCallTarget
 from litellm.llms.openai.chat.gpt_transformation import OpenAIGPTConfig
@@ -152,10 +155,16 @@ def _cohere_assistant_fields(fields: Mapping[str, object]) -> Mapping[str, objec
     return {**kept, "tool_calls": [_cohere_tool_call(tool_call) for tool_call in tool_calls]}
 
 
+def _without_reply_fields(fields: Mapping[str, object]) -> Mapping[str, object]:
+    return {key: value for key, value in fields.items() if key not in LITELLM_RESPONSE_ONLY_MESSAGE_FIELDS}
+
+
 def _cohere_history_message(message: object, resends_thinking: bool) -> object:
     fields: Final = as_str_mapping(message)
-    if fields is None or fields.get("role") != "assistant":
+    if fields is None:
         return message
+    if fields.get("role") != "assistant":
+        return _without_reply_fields(fields)
     turn: Final = _cohere_assistant_fields(fields)
     reasoning: Final = _replayed_reasoning(fields) if resends_thinking else ""
     content_parts: Final = _assistant_content_parts(turn.get("content"))
@@ -816,6 +825,10 @@ class CohereV2ChatConfig(OpenAIGPTConfig):
             "strict_tools": extra_body["strict_tools"],
             "extra_body": {key: value for key, value in extra_body.items() if key != "strict_tools"},
         }
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """Cohere's history transform keeps only the fields Cohere takes, and reads thinking_blocks to resend reasoning."""
+        return True
 
     def transform_request(
         self,
