@@ -1757,7 +1757,7 @@ if MCP_AVAILABLE:
         )
 
         # A test on the default credential would look like it tried the accounts.
-        refuse_accounts(new_mcp_server_request.additional_auth)
+        refuse_accounts(new_mcp_server_request.auth_profiles)
 
         saved_server: Final = (
             global_mcp_server_manager.get_mcp_server_by_id(new_mcp_server_request.server_id)
