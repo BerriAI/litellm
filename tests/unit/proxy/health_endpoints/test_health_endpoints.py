@@ -2,6 +2,7 @@ import asyncio
 import copy
 import itertools
 import json
+import logging
 import time
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 import contextlib
@@ -3562,6 +3563,31 @@ async def test_health_readiness_returns_503_when_only_the_rust_pool_is_unreachab
 
     assert (response.status_code, result) == (503, {"status": "healthy", "db": "disconnected"})
     prisma.attempt_db_reconnect.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_the_unreachable_pool_warning_follows_the_database_facility_level(
+    _rust_pool_ping: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    from litellm._logging import verbose_db_logger
+
+    _rust_pool_ping.side_effect = RustDatabaseFailure("connection refused")
+    caplog.set_level(logging.WARNING)
+
+    def unreachable_pool_warnings() -> list[str]:
+        return [record.name for record in caplog.records if "pool is unreachable" in record.getMessage()]
+
+    _forget_db_health_cache()
+    verbose_db_logger.setLevel(logging.ERROR)
+    try:
+        await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    finally:
+        verbose_db_logger.setLevel(logging.NOTSET)
+    assert unreachable_pool_warnings() == []
+
+    _forget_db_health_cache()
+    await _db_health_readiness_check(_database(_connected_prisma(), _rust_pool_ping))
+    assert unreachable_pool_warnings() == ["LiteLLM Proxy"]
 
 
 @pytest.mark.asyncio
