@@ -77,9 +77,13 @@ async function open(searchParams: Record<string, string> = { changes: "propose" 
 const box = (name: string) => screen.getByRole("textbox", { name });
 const write = (name: string, value: string) => fireEvent.change(box(name), { target: { value } });
 
+async function choose(user: ReturnType<typeof userEvent.setup>, picker: HTMLElement, option: string) {
+  await user.click(picker);
+  await user.click(await screen.findByRole("option", { name: option }));
+}
+
 async function pickAgent(user: ReturnType<typeof userEvent.setup>) {
-  await screen.findByRole("option", { name: "Invoice reader" });
-  await user.selectOptions(screen.getByRole("combobox", { name: "Agent" }), "Invoice reader");
+  await choose(user, await screen.findByRole("combobox", { name: "Agent" }), "Invoice reader");
 }
 
 beforeEach(() => {
@@ -121,13 +125,15 @@ describe("proposing a change", () => {
     const user = await open();
 
     const teams = await screen.findByRole("combobox", { name: "Team" });
-    expect(screen.getAllByRole("option", { name: /Finance|Legal|Other/ }).map((o) => o.textContent)).toEqual([
+    await user.click(teams);
+    expect((await screen.findAllByRole("option", { name: /Finance|Legal|Other/ })).map((o) => o.textContent)).toEqual([
       "Finance",
       "Legal",
     ]);
+    await user.keyboard("{Escape}");
     expect(screen.getByRole("button", { name: "Send for review" })).toBeDisabled();
     expect(network.mock.calls.map(([input]) => url(input).pathname)).not.toContain("/v1/change_requests/agents");
-    await user.selectOptions(teams, "Legal");
+    await choose(user, teams, "Legal");
     await waitFor(() => expect(url(network.mock.calls.at(-1)?.[0]).searchParams.get("team_id")).toBe("team-2"));
   });
 
@@ -138,15 +144,39 @@ describe("proposing a change", () => {
     write("Name", "Claims bot");
     write("Agent URL", "https://claims.example");
 
-    await user.selectOptions(teams, "Finance");
+    await choose(user, teams, "Finance");
     expect(box("Name")).toHaveValue("Claims bot");
     await user.click(screen.getByRole("button", { name: "Send for review" }));
     await screen.findByRole("alert");
-    await user.selectOptions(teams, "Legal");
+    await choose(user, teams, "Legal");
 
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(box("Name")).toHaveValue("Claims bot");
     expect(screen.getByRole("button", { name: "Send for review" })).toBeEnabled();
+  });
+
+  it("starts the form over when another agent is picked", async () => {
+    proxy({});
+    const user = await open();
+    await pickAgent(user);
+    write("Model", "typed-model");
+
+    await choose(user, screen.getByRole("combobox", { name: "Agent" }), "A new agent");
+
+    expect(box("Model")).toHaveValue("");
+  });
+
+  it("keeps a new agent's draft when the team is set back to none", async () => {
+    proxy({ teams: [team("team-1", "Finance"), team("team-2", "Legal")] });
+    const user = await open();
+    const teams = await screen.findByRole("combobox", { name: "Team" });
+    await choose(user, teams, "Finance");
+    write("Name", "Claims bot");
+
+    await choose(user, teams, "Pick a team");
+
+    expect(box("Name")).toHaveValue("Claims bot");
+    expect(screen.getByRole("status")).toHaveTextContent("Check the field: Team.");
   });
 
   it("locks the pickers while sending, and after a lost answer sends nothing else until checked", async () => {
@@ -165,7 +195,7 @@ describe("proposing a change", () => {
     expect(teams).toBeDisabled();
     lost.resolve(Response.error());
     await screen.findByRole("alert");
-    await user.selectOptions(agents, "Claims bot");
+    await choose(user, agents, "Claims bot");
     write("Model", "new-model");
 
     expect(screen.getByRole("alert")).toHaveTextContent("No answer came back");
@@ -190,7 +220,24 @@ describe("proposing a change", () => {
     await user.click(await screen.findByRole("button", { name: "Edit and send again" }));
 
     expect(await screen.findByRole("alert")).toHaveTextContent("This team cannot edit this agent.");
+    expect(screen.getByRole("combobox", { name: "Agent" })).toHaveTextContent("agent-1");
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Send for review" })).not.toBeInTheDocument();
+  });
+
+  it("waits for the agents of an earlier proposal without warning", async () => {
+    const rejected = stored({ status: "rejected", actions: [], suggested_change: { litellm_params: { model: "m" } } });
+    proxy({ change: rejected });
+    const answer = network.getMockImplementation()!;
+    network.mockImplementation(async (input, init) =>
+      url(input).pathname === "/v1/change_requests/agents" ? new Promise<Response>(() => {}) : answer(input, init),
+    );
+    const user = await open({ changes: "queue", changeId: "p1" });
+
+    await user.click(await screen.findByRole("button", { name: "Edit and send again" }));
+
+    expect(await screen.findByRole("status")).toHaveTextContent("Loading…");
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
   it("offers to try again when the agents could not be listed", async () => {
@@ -200,6 +247,7 @@ describe("proposing a change", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("This could not be loaded.");
     await user.click(screen.getByRole("button", { name: "Try again" }));
 
+    await user.click(screen.getByRole("combobox", { name: "Agent" }));
     expect(await screen.findByRole("option", { name: "Invoice reader" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
