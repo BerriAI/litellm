@@ -59,7 +59,7 @@ const never = { ...aws, result: null, successful_finish: null, attempted: null }
 const registration = (status: string, reason: string | null, ...names: string[]) => ({
   status,
   reason,
-  agents: names.map((name) => ({ name, version: null })),
+  agents: names.map((name) => ({ name, version: null, kind: "agent" })),
 });
 const matched = (...names: string[]) => registration("registered", null, ...names);
 const none = registration("not_registered", null);
