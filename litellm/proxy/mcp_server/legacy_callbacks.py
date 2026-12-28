@@ -134,16 +134,11 @@ def extend_header_deadline(method: Literal["tools/call", "tools/list"], timeout:
     if context is None or context.method != method:
         return
     request: Final = context.request
-    gate: Final = scope_response_from_request(request)
     if not isinstance(request, Request):
         return
     deadline: Final = header_deadline(request.scope)
-    if deadline is None:
-        return
-    if method == "tools/list" or (gate is not None and gate.pending):
+    if deadline is not None:
         deadline.extend(timeout, listing=method == "tools/list")
-    elif method == "tools/call":
-        deadline.extend_waiters(timeout)
 
 
 def get_listing_scope_response() -> OAuthScopeResponse | None:

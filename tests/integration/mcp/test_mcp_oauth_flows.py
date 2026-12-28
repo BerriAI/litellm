@@ -29,6 +29,7 @@ from integration._support.mcp import (
     ENTRY_POINTS,
     INITIALIZE,
     EntryPoint,
+    JsonRpc,
     JsonRpcFailure,
     McpCaller,
     McpPeer,
@@ -721,6 +722,57 @@ def test_per_user_authorization_code_with_pkce_binds_the_token_to_the_authorizin
             )
             == []
         )
+
+
+def test_slow_per_user_oauth_tool_outlasts_30s_and_the_request_queued_behind_it_succeeds(gateway: Gateway) -> None:
+    tool_started: Final = threading.Event()
+
+    def nap(_params: JsonRpc) -> JsonRpc:
+        tool_started.set()
+        time.sleep(36)
+        return text_result("slept")
+
+    with scripted_peer(ScriptedTool("nap", nap)) as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "slow" + uuid.uuid4().hex[:8]
+        identity: Final = _register_oauth(
+            scenario,
+            peer,
+            auth,
+            alias,
+            auth_type="oauth2",
+            oauth2_flow="authorization_code",
+            credentials={"client_id": "slow-client", "client_secret": "slow-" + uuid.uuid4().hex},
+            timeout=45,
+        )
+        key: Final = scenario.key(user_id=scenario.user(), object_permission={"mcp_servers": [identity]})
+        registered: Final = gateway.client.post(
+            f"/{alias}/register", json={"redirect_uris": [CLIENT_REDIRECT], "client_name": "integration"}
+        )
+        client_id: Final = str(_response_object(registered)["client_id"])
+        pkce: Final = _Pkce(secrets.token_urlsafe(32))
+        code, _ = _authorize_through_gateway(gateway, auth, alias, key, client_id, pkce)
+        redeemed: Final = _redeem(gateway, alias, key, client_id, code, pkce)
+        assert redeemed.status_code == 200, redeemed.text
+
+        def post(headers: Mapping[str, str], body: Mapping[str, object]) -> httpx.Response:
+            return gateway.client.post(
+                f"/{alias}/mcp", headers={**ACCEPT, "x-litellm-api-key": key, **headers}, json=body, timeout=60.0
+            )
+
+        opened: Final = post({}, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE})
+        assert opened.status_code == 200, opened.text
+        session: Final = {"mcp-session-id": opened.headers["mcp-session-id"]}
+        post(session, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        call: Final = {"name": f"{alias}-nap", "arguments": {}}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tool: Final = pool.submit(
+                post, session, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": call}
+            )
+            assert tool_started.wait(timeout=20.0), "the tool call never reached the MCP server"
+            ping: Final = pool.submit(post, session, {"jsonrpc": "2.0", "id": 3, "method": "ping"})
+            slow, queued = tool.result(), ping.result()
+        assert (slow.status_code, queued.status_code) == (200, 200), (slow.text, queued.text)
+        assert "slept" in slow.text, slow.text
 
 
 def _scopes_requested_upstream(auth: AuthorizationServer) -> tuple[str, ...]:

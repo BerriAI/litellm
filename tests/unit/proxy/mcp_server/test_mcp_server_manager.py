@@ -8264,19 +8264,19 @@ class TestMCPServerManager:
         [
             pytest.param(
                 {"timeout": 240.0},
-                30.0,
+                270.0,
                 False,
-                id="non-held-server-keeps-default-30s",
+                id="released-headers-still-extend-for-the-requests-queued-behind",
             ),
             pytest.param(
                 {"auth_type": MCPAuth.oauth2, "oauth2_flow": "authorization_code", "timeout": 240.0},
-                240.0,
+                270.0,
                 True,
                 id="managed-per-user-oauth2-extends-to-server-timeout",
             ),
             pytest.param(
                 {"auth_type": MCPAuth.oauth2, "oauth2_flow": "authorization_code", "timeout": None},
-                95.0,
+                125.0,
                 True,
                 id="managed-per-user-oauth2-falls-back-to-mcp-client-timeout",
             ),
@@ -8286,7 +8286,7 @@ class TestMCPServerManager:
                     "required_scopes": ("reports:read",),
                     "timeout": 180.0,
                 },
-                180.0,
+                210.0,
                 True,
                 id="forwarded-token-claim-check-extends-to-server-timeout",
             ),

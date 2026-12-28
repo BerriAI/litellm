@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import math
-from collections.abc import Callable, Mapping
-from types import TracebackType
+from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Final, TypeVar
 
+from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -44,6 +43,24 @@ def request_method(body: bytes) -> str | None:
     return method if isinstance(method, str) else None
 
 
+def _request_id(value: object) -> str | int | None:
+    return value if isinstance(value, (str, int)) and not isinstance(value, bool) else None
+
+
+def request_id(body: bytes) -> str | int | None:
+    try:
+        return _request_id(_REQUEST.validate_json(body).get("id"))
+    except ValidationError:
+        return None
+
+
+def cancelled_request_id(body: bytes) -> str | int | None:
+    try:
+        return _request_id(_REQUEST.validate_python(_REQUEST.validate_json(body).get("params")).get("requestId"))
+    except ValidationError:
+        return None
+
+
 def is_tool_call_request(body: bytes) -> bool:
     return request_method(body) == "tools/call"
 
@@ -56,70 +73,40 @@ HEADER_DEADLINE_KEY: Final = "litellm.mcp.header_deadline"
 
 
 class MCPHeaderDeadline:
-    """Keep the 30s header guard until a tool call or listing needs more time."""
+    """When a request that has sent no response headers fails: 30s after it arrives, or 30s past the work it waits for."""
 
     def __init__(self) -> None:
         self._initial = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
-        self._upstream = 0.0
-        self._queue_end = 0.0
-        self._waiter_end = 0.0
-        self._on_extend: list[Callable[[float], None]] = []  # mutable-ok: active extension listeners
+        self._own_end = self._initial
+        self._has_upstream_timeout = False
+        self._holder: Callable[[], MCPHeaderDeadline | None] | None = None
 
     @property
     def end(self) -> float:
-        return max(self._initial, self._upstream, self._queue_end)
+        holder: Final = self._holder() if self._holder is not None else None
+        if holder is None or not holder.extended:
+            return self._own_end
+        return max(self._own_end, holder.end + _HEADER_TIMEOUT)
 
     @property
     def extended(self) -> bool:
         return self.end > self._initial
 
-    @property
-    def waiter_end(self) -> float:
-        return max(self._upstream, self._waiter_end)
-
-    @property
-    def has_extended_waiters(self) -> bool:
-        return self.waiter_end > self._initial
-
     def extend(self, timeout: float, *, listing: bool = False) -> None:
         now: Final = asyncio.get_running_loop().time()
-        if now >= self.end or timeout <= 0 or not math.isfinite(now + timeout):
+        if now >= self.end or (self._has_upstream_timeout and not listing):
             return
-        if self._upstream and not listing:
-            return
-        previous_end: Final = self.end
-        self._upstream = max(self._upstream, now + timeout)
-        if self.end > previous_end:
-            for callback in list(self._on_extend):
-                callback(self.end)
+        self._has_upstream_timeout = True
+        # The extra 30s lets the upstream timeout report itself first.
+        self._own_end = max(self._own_end, now + timeout + _HEADER_TIMEOUT)
 
-    def extend_waiters(self, timeout: float) -> None:
-        now: Final = asyncio.get_running_loop().time()
-        if timeout <= 0 or not math.isfinite(now + timeout):
-            return
-        target: Final = now + timeout
-        if target > self._initial and target > self._waiter_end:
-            self._waiter_end = target
-            for callback in list(self._on_extend):
-                callback(self.waiter_end)
+    def queue_behind(self, holder: Callable[[], MCPHeaderDeadline | None]) -> None:
+        self._holder = holder
 
-    def extend_for_queue(self, holder_end: float) -> None:
-        now: Final = asyncio.get_running_loop().time()
-        if now >= self.end or not math.isfinite(holder_end + _HEADER_TIMEOUT):
-            return
-        self._queue_end = max(self._queue_end, holder_end + _HEADER_TIMEOUT)
-
-    def finish_queue_wait(self) -> None:
-        if self._queue_end:
-            now: Final = asyncio.get_running_loop().time()
-            self._queue_end = min(self._queue_end, now + _HEADER_TIMEOUT)
-
-    def add_extend_listener(self, callback: Callable[[float], None]) -> None:
-        self._on_extend.append(callback)
-
-    def remove_extend_listener(self, callback: Callable[[float], None]) -> None:
-        with contextlib.suppress(ValueError):
-            self._on_extend.remove(callback)
+    def start_turn(self) -> None:
+        if self.extended:
+            self._own_end = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
+        self._holder = None
 
     async def wait(self, ready: asyncio.Future[_T]) -> _T:
         loop: Final = asyncio.get_running_loop()
@@ -127,109 +114,51 @@ class MCPHeaderDeadline:
             remaining = self.end - loop.time()
             if remaining <= 0:
                 raise asyncio.TimeoutError
-            await asyncio.wait({ready}, timeout=remaining)
+            # The end can move while we sleep, but never to less than 30s from now.
+            await asyncio.wait({ready}, timeout=min(remaining, _HEADER_TIMEOUT))
         return ready.result()
 
 
-class _SessionDeadlineSlot:
+class SessionQueue:
+    """One session's requests, which run one at a time.
+
+    A request queued behind a slow call waits as long as that call may take, and never runs once its client cancels it.
+    """
+
     def __init__(self) -> None:
-        self.holder: MCPHeaderDeadline | None = None
-        self.waiters: list[MCPHeaderDeadline] = []  # mutable-ok: queued same-session waiters
+        self._holder: MCPHeaderDeadline | None = None
+        self._waiting: dict[str | int, MCPHeaderDeadline] = {}  # mutable-ok: only requests waiting right now
+        self._cancelled: set[MCPHeaderDeadline] = set()  # mutable-ok: only requests waiting right now
 
-
-class _SessionDeadlineGuard:
-    def __init__(
-        self,
-        tracker: SessionDeadlineTracker,
-        lock: asyncio.Lock,
-        session_id: str,
-        deadline: MCPHeaderDeadline | None,
-    ) -> None:
-        self._tracker = tracker
-        self._lock = lock
-        self._session_id = session_id
-        self._deadline = deadline
-        self._slot: _SessionDeadlineSlot | None = None
-        self._previous_holder: MCPHeaderDeadline | None = None
-        self._propagate: Callable[[float], None] | None = None
-
-    async def __aenter__(self) -> None:
-        slot: Final = self._tracker.slot_for(self._session_id)
-        self._slot = slot
-        deadline: Final = self._deadline
-
-        if deadline is not None:
-            slot.waiters.append(deadline)
-            if slot.holder is not None and slot.holder.has_extended_waiters:
-                deadline.extend_for_queue(slot.holder.waiter_end)
-
+    @contextlib.asynccontextmanager
+    async def turn(
+        self, lock: asyncio.Lock, deadline: MCPHeaderDeadline | None, request_id: str | int | None
+    ) -> AsyncGenerator[None]:
+        request: Final = MCPHeaderDeadline() if deadline is None else deadline
+        if lock.locked():
+            request.queue_behind(lambda: self._holder)
+        if request_id is not None:
+            self._waiting[request_id] = request
         try:
-            await self._lock.acquire()
-        except BaseException:
-            if deadline is not None:
-                with contextlib.suppress(ValueError):
-                    slot.waiters.remove(deadline)
-            self._tracker.prune_if_empty(self._session_id, slot)
-            raise
+            await lock.acquire()
+        finally:
+            if request_id is not None and self._waiting.get(request_id) is request:
+                del self._waiting[request_id]
+            cancelled: Final = request in self._cancelled
+            self._cancelled.discard(request)
+        try:
+            if cancelled:
+                raise HTTPException(status_code=504, detail="MCP request was cancelled before it started")
+            request.start_turn()
+            self._holder = request
+            yield
+        finally:
+            lock.release()
 
-        if deadline is not None:
-            with contextlib.suppress(ValueError):
-                slot.waiters.remove(deadline)
-            deadline.finish_queue_wait()
-
-        self._previous_holder = slot.holder
-        slot.holder = deadline
-
-        def _propagate(new_end: float) -> None:
-            for waiter in list(slot.waiters):
-                waiter.extend_for_queue(new_end)
-
-        self._propagate = _propagate
-        if deadline is not None:
-            deadline.add_extend_listener(_propagate)
-            if deadline.has_extended_waiters:
-                _propagate(deadline.waiter_end)
-
-    async def __aexit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        deadline: Final = self._deadline
-        if deadline is not None and self._propagate is not None:
-            deadline.remove_extend_listener(self._propagate)
-        slot: Final = self._slot
-        if slot is not None:
-            if slot.holder is deadline:
-                slot.holder = self._previous_holder
-            self._tracker.prune_if_empty(self._session_id, slot)
-        self._lock.release()
-
-
-class SessionDeadlineTracker:
-    """Propagate an extended lock holder's header deadline to queued same-session waiters."""
-
-    def __init__(self) -> None:
-        self._slots: dict[str, _SessionDeadlineSlot] = {}  # mutable-ok: active stateful session slots
-
-    def slot_for(self, session_id: str) -> _SessionDeadlineSlot:
-        return self._slots.setdefault(session_id, _SessionDeadlineSlot())
-
-    def prune_if_empty(self, session_id: str, slot: _SessionDeadlineSlot) -> None:
-        if slot.holder is None and not slot.waiters:
-            self._slots.pop(session_id, None)
-
-    def discard(self, session_id: str) -> None:
-        self._slots.pop(session_id, None)
-
-    def acquire(
-        self,
-        lock: asyncio.Lock,
-        session_id: str,
-        deadline: MCPHeaderDeadline | None,
-    ) -> _SessionDeadlineGuard:
-        return _SessionDeadlineGuard(self, lock, session_id, deadline)
+    def cancel(self, request_id: str | int | None) -> None:
+        waiting: Final = self._waiting.get(request_id) if request_id is not None else None
+        if waiting is not None:
+            self._cancelled.add(waiting)
 
 
 def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
