@@ -372,6 +372,40 @@ def _is_system(message: Mapping[str, object]) -> bool:
     return message.get("role") == "system"
 
 
+def _text_only(content: object) -> str | None:
+    blocks: Final = as_object_list(content)
+    if blocks is None:
+        return None
+    texts: Final = [
+        text
+        for block in blocks
+        if (mapping := as_str_mapping(block)) is not None
+        and mapping.get("type") == "text"
+        and isinstance(text := mapping.get("text"), str)
+    ]
+    return "\n".join(texts) if len(texts) == len(blocks) else None
+
+
+def _leading_system_text_as_strings(messages: Sequence["AllMessageValues"]) -> Sequence["AllMessageValues"]:
+    """The messages with each leading system message made of text blocks carrying that text as a string,
+    since only string system content is sent as ``instructions``."""
+    leading_system_count: Final = next(
+        (index for index, message in enumerate(messages) if not _is_system(message)), len(messages)
+    )
+    return [
+        *(_system_text_as_string(message) for message in messages[:leading_system_count]),
+        *messages[leading_system_count:],
+    ]
+
+
+def _system_text_as_string(message: "AllMessageValues") -> "AllMessageValues":
+    fields: Final = as_str_mapping(message)
+    text: Final = _text_only(fields.get("content")) if fields is not None else None
+    if fields is None or text is None:
+        return message
+    return cast("AllMessageValues", {**fields, "content": text})  # cast-ok: same message with string content
+
+
 def _is_system_string(message: Mapping[str, object]) -> bool:
     return _is_system(message) and isinstance(message.get("content", ""), str)
 
@@ -1768,11 +1802,17 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
         base_model: Final = litellm_params.get("base_model")
         model_info: Final = routed_model_info(litellm_params.get("model_info"))
         named_models: Final = (model, base_model) if isinstance(base_model, str) and base_model else (model,)
-        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
-            provider == LlmProviders.BEDROCK.value
-            and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
-            and not litellm.BedrockOpenAIResponsesConfig.system_prompt_changed_since_last_turn(messages)
+        on_bedrock_responses: Final = (
+            provider == LlmProviders.BEDROCK.value and litellm.BedrockOpenAIResponsesConfig.supports_model(model)
         )
+        system_prompt_changed: Final = (
+            on_bedrock_responses
+            and litellm.BedrockOpenAIResponsesConfig.system_prompt_changed_since_last_turn(messages)
+        )
+        supports_system_input: Final = provider in _SYSTEM_INPUT_PROVIDERS or (
+            on_bedrock_responses and not system_prompt_changed
+        )
+        source_messages: Final = list(_leading_system_text_as_strings(messages)) if system_prompt_changed else messages
         supports_prompt_cache_breakpoint: Final = any(
             supports_openai_prompt_cache_breakpoint(name, provider, model_info) for name in named_models
         )
@@ -1784,13 +1824,16 @@ class LiteLLMResponsesTransformationHandler(CompletionTransformationBridge):
             )
         )
         bridged_messages: Final = (
-            [AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message) for message in messages]
+            [
+                AnthropicCacheControlHook.cache_control_as_prompt_cache_breakpoints(message)
+                for message in source_messages
+            ]
             if renames_cache_control
-            else messages
+            else source_messages
         )
         marked_a_system_string: Final = any(
             _is_system_string(message) and not _is_system_string(bridged)
-            for message, bridged in zip(messages, bridged_messages, strict=True)
+            for message, bridged in zip(source_messages, bridged_messages, strict=True)
         )
         converted_input_items, converted_instructions = self.convert_chat_completion_messages_to_responses_api(
             bridged_messages,

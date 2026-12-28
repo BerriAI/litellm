@@ -8595,7 +8595,7 @@ def test_bedrock_system_prompt_follows_native_responses_capability(
     assert request["input"] == [*([_system_input_item("Be brief.")] if native else []), _USER_HI]
 
 
-def _bedrock_turn(system: str, turns: int, first_question: str) -> dict[str, object]:
+def _bedrock_turn(system: str | list[dict[str, object]], turns: int, first_question: str) -> dict[str, object]:
     history: Final = [
         message
         for turn in range(1, turns)
@@ -8610,30 +8610,45 @@ def _bedrock_turn(system: str, turns: int, first_question: str) -> dict[str, obj
     )
 
 
+def _as_text_blocks(system: str) -> list[dict[str, object]]:
+    return [{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}]
+
+
+@pytest.mark.parametrize("as_blocks", [False, True])
 @pytest.mark.parametrize(
     ("systems", "expected_in_input"),
     [
         (("Be brief.", "Be brief.", "Be brief.", "Be brief."), (True, True, True, True)),
         (("Request 1.", "Request 2.", "Request 3.", "Request 4."), (True, True, False, False)),
         (("Request 1.", "Request 2.", "Request 2.", "Request 2."), (True, True, True, True)),
+        (
+            ("Tenant A.", "Tenant A.", "Tenant B.", "Tenant A.", "Tenant B.", "Tenant A."),
+            (True, True, False, True, True, True),
+        ),
     ],
 )
 def test_bedrock_system_prompt_that_changed_since_the_last_turn_leaves_the_cached_input_prefix(
-    systems: tuple[str, ...], expected_in_input: tuple[bool, ...], monkeypatch: pytest.MonkeyPatch
+    systems: tuple[str, ...], expected_in_input: tuple[bool, ...], as_blocks: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
-    first_question: Final = f"question about {systems}"
+    first_question: Final = f"question about {systems} {as_blocks}"
     requests: Final = [
-        [_bedrock_turn(system, turn, first_question) for _retry in range(2)][-1]
+        [_bedrock_turn(_as_text_blocks(system) if as_blocks else system, turn, first_question) for _retry in range(2)][
+            -1
+        ]
         for turn, system in enumerate(systems, 1)
     ]
     assert [request.get("instructions") for request in requests] == [
         None if in_input else system for system, in_input in zip(systems, expected_in_input, strict=True)
     ]
     assert [
-        cast(list[object], request["input"])[0] == _system_input_item(system)
-        for request, system in zip(requests, systems, strict=True)
-    ] == list(expected_in_input)  # cast-ok: the bridge builds input as a list
+        _payload_role(cast(list[object], request["input"])[0])  # cast-ok: the bridge builds input as a list
+        for request in requests
+    ] == ["system" if in_input else "user" for in_input in expected_in_input]
+
+
+def _payload_role(item: object) -> object:
+    return cast(dict[str, object], item).get("role")  # cast-ok: the bridge emits input items as mappings
 
 
 def test_mid_conversation_system_reminder_as_string_and_as_text_block_produce_identical_input_items():
