@@ -20,6 +20,7 @@ PROXY_SOURCES: Final = (
     "litellm/proxy/auth/public_key.pem",
     "litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json",
 )
+RUST_CONFIGURATION: Final = ("rust-toolchain.toml", ".cargo/config.toml")
 
 IN_TREE_RUST_PATH: Final = "../../rust/"
 
@@ -88,6 +89,9 @@ def stage_core_distribution(source: Path, destination: Path, *, package: str = "
     for name in PROXY_SOURCES if package == "litellm-proxy" else ():
         (destination / name).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / name, destination / name)
+    for name in RUST_CONFIGURATION:
+        (destination / name).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / "litellm/rust" / name, destination / name)
     subprocess.run(["uv", "version", version, "--frozen"], cwd=destination, check=True)
 
 
