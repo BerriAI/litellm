@@ -1031,3 +1031,36 @@ def test_redact_mode_hands_the_guardrail_on_a_no_log_requests_silent_model_shado
         "the guardrail on the primary and on its shadow must both get the client's own headers",
         checks,
     )
+
+
+def _request_tags_by_model_group(rows: list[dict[str, JsonValue]]) -> dict[str, list[str]]:
+    stored: Final = tuple(json.loads(str(row["stored"])) for row in rows)
+    return {str(row["model_group"]): sorted(row.get("request_tags") or []) for row in stored}
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("path", ["/v1/responses", "/v1/messages"])
+def test_redact_mode_keeps_the_request_tags_on_the_spend_row_of_a_no_log_requests_silent_model_shadow(
+    redact_rig: _Rig, path: str
+) -> None:
+    rig: Final = redact_rig
+    primary, shadow = _silent_pair(rig)
+    agent: Final = f"audit-client/{uuid.uuid4().hex[:12]}"
+    plain: Final = rig.call(extra=_NOTHING, path=path, model=primary, headers={"user-agent": agent})
+    no_log: Final = rig.call(extra=_NO_LOG, path=path, model=primary, headers={"user-agent": agent})
+    assert (plain.status, no_log.status) == (200, 200), (plain.text, no_log.text)
+
+    agent_tags: Final = {"User-Agent: audit-client", f"User-Agent: {agent}"}
+    plain_tags: Final = _request_tags_by_model_group(
+        eventually(lambda: rig.rows(plain.alias), lambda found: len(found) == 2, seconds=70)
+    )
+    assert set(plain_tags) == {primary, shadow} and agent_tags <= set(plain_tags[primary]), plain_tags
+    assert plain_tags[shadow] == plain_tags[primary], "an ordinary shadow keeps its caller's request tags"
+    tags: Final = _request_tags_by_model_group(
+        eventually(lambda: rig.rows(no_log.alias), lambda found: len(found) == 2, seconds=70)
+    )
+    assert set(tags) == {primary, shadow} and agent_tags <= set(tags[primary]), tags
+    assert tags[shadow] == tags[primary], (
+        "the shadow of a no-log request must keep the request tags its primary and an ordinary shadow carry",
+        tags,
+    )
