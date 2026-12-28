@@ -2235,6 +2235,34 @@
     "default_model_placeholder": "gpt-3.5-turbo"
   },
   {
+    "provider": "HIPS",
+    "provider_display_name": "HIPS",
+    "litellm_provider": "hips",
+    "credential_fields": [
+      {
+        "key": "api_base",
+        "label": "API Base",
+        "placeholder": "https://ai.hips.com/v1",
+        "tooltip": null,
+        "required": false,
+        "field_type": "text",
+        "options": null,
+        "default_value": null
+      },
+      {
+        "key": "api_key",
+        "label": "API Key",
+        "placeholder": null,
+        "tooltip": null,
+        "required": true,
+        "field_type": "password",
+        "options": null,
+        "default_value": null
+      }
+    ],
+    "default_model_placeholder": "hips/deepseek-v4.1-flash"
+  },
+  {
     "provider": "HUGGINGFACE",
     "provider_display_name": "Huggingface",
     "litellm_provider": "huggingface",

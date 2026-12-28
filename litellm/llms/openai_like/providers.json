@@ -479,6 +479,31 @@
     },
     "supported_endpoints": ["/v1/chat/completions", "/v1/embeddings"]
   },
+  "hips": {
+    "base_url": "https://ai.hips.com/v1",
+    "api_key_env": "HIPS_API_KEY",
+    "api_base_env": "HIPS_API_BASE",
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_tool_choice": true,
+      "supports_reasoning": true
+    },
+    "unsupported_params": [
+      "functions",
+      "function_call",
+      "modalities",
+      "audio",
+      "prediction",
+      "web_search_options",
+      "service_tier",
+      "prompt_cache_retention"
+    ],
+    "accepted_values": {
+      "n": [1],
+      "store": [false]
+    },
+    "supported_endpoints": ["/v1/chat/completions"]
+  },
   "vispark": {
     "base_url": "https://api.lab.vispark.in/v1",
     "api_key_env": "VISPARK_LAB_API_KEY",
