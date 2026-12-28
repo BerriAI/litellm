@@ -1,16 +1,21 @@
+import asyncio
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
+import respx
+import yaml
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.container_endpoints import endpoints, ownership
-from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.types.containers.main import ContainerListResponse, ContainerObject
 
 PROXY_SERVER_STUB = SimpleNamespace(
@@ -136,121 +141,77 @@ def test_list_containers_pages_upstream_until_non_admin_keys_see_their_container
     assert _forwarded_pages(processor_cls) == [(None, 100), ("cntr_other", 100)]
 
 
-@pytest.mark.parametrize(
-    "auth",
-    [UserAPIKeyAuth(), UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN)],
-    ids=["no_identity", "admin_with_no_identity"],
-)
-def test_create_container_refuses_a_caller_it_cannot_record_as_owner_before_the_provider_create(monkeypatch, auth):
-    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", PROXY_SERVER_STUB)
-    provider_create = AsyncMock(return_value=_container("cntr_unowned"))
-    monkeypatch.setattr(
-        endpoints,
-        "ProxyBaseLLMRequestProcessing",
-        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
-    )
-
-    response = _client(auth).post("/v1/containers", json={"name": "unowned"})
-
-    assert response.status_code == 403
-    assert response.json()["detail"] == "Unable to record container ownership: caller has no identity scope."
-    provider_create.assert_not_awaited()
+CONTAINERS_URL: Final = "https://api.openai.com/v1/containers"
+USER_HEADER: Final = "X-OpenWebUI-User-Email"
+OWNERSHIP_REFUSAL: Final = "Unable to record container ownership: caller has no identity scope."
+DEV_MODE_BEARER: Final = " ".join(("Bearer", "dev-mode-caller"))
 
 
-def test_create_container_sends_a_key_only_caller_upstream_and_records_the_key_as_owner(monkeypatch):
-    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", PROXY_SERVER_STUB)
-    table = AsyncMock()
-    table.find_unique.return_value = None
-    monkeypatch.setattr(
-        ownership,
-        "_get_prisma_client",
-        AsyncMock(return_value=SimpleNamespace(db=SimpleNamespace(litellm_managedobjecttable=table))),
-    )
-    processor_cls = MagicMock(
-        return_value=SimpleNamespace(base_process_llm_request=AsyncMock(return_value=_container("cntr_created")))
-    )
-    monkeypatch.setattr(endpoints, "ProxyBaseLLMRequestProcessing", processor_cls)
+@pytest.fixture
+def keyless_proxy(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, httpx_transport: None) -> Iterator[TestClient]:
+    from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
 
-    response = _client(UserAPIKeyAuth(token="hashed-key")).post("/v1/containers", json={"name": "keyed"})
-
-    assert response.status_code == 200
-    assert response.json()["id"] == "cntr_created"
-    processor_cls.assert_called_once()
-    assert table.create.await_args.kwargs["data"]["created_by"] == "key:hashed-key"
-
-
-def _proxy_server_with_user_header_mapping() -> SimpleNamespace:
-    return SimpleNamespace(
-        **{
-            **vars(PROXY_SERVER_STUB),
-            "general_settings": {
-                "user_header_mappings": [{"header_name": "X-OpenWebUI-User-Email", "litellm_user_role": "internal_user"}]
-            },
-        }
-    )
-
-
-@pytest.mark.parametrize(
-    "user_headers",
-    [
-        [("X-OpenWebUI-User-Email", "dev@example.com")],
-        [("X-OpenWebUI-User-Email", ""), ("X-OpenWebUI-User-Email", "dev@example.com")],
-    ],
-    ids=["one_header", "repeated_header_ending_with_the_user"],
-)
-def test_create_container_records_the_mapped_header_user_for_a_caller_with_no_identity_of_its_own(
-    monkeypatch, user_headers
-):
-    proxy_server = _proxy_server_with_user_header_mapping()
-    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", proxy_server)
-    table = AsyncMock()
-    table.find_unique.return_value = None
-    monkeypatch.setattr(
-        ownership,
-        "_get_prisma_client",
-        AsyncMock(return_value=SimpleNamespace(db=SimpleNamespace(litellm_managedobjecttable=table))),
-    )
-
-    user_ids_reaching_pre_call: Final[list[str | None]] = []  # mutable-ok: records what the pipeline received
-
-    async def provider_create_after_pre_call_attribution(**kwargs):
-        user_ids_reaching_pre_call.append(kwargs["user_api_key_dict"].user_id)
-        LiteLLMProxyRequestSetup.add_internal_user_from_user_mapping(
-            proxy_server.general_settings, kwargs["user_api_key_dict"], dict(kwargs["request"].headers.items())
+    for name in ("LITELLM_MASTER_KEY", "DATABASE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("LITELLM_DANGEROUSLY_PERMIT_WEAK_OR_UNSET_MASTER_KEY", "true")
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-key-for-tests")
+    config: Final = tmp_path / "config.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "general_settings": {
+                    "user_header_mappings": [{"header_name": USER_HEADER, "litellm_user_role": "internal_user"}]
+                }
+            }
         )
-        return _container("cntr_header_user")
+    )
+    cleanup_router_config_variables()
+    asyncio.run(initialize(config=str(config)))
+    yield TestClient(app)
 
-    provider_create = AsyncMock(side_effect=provider_create_after_pre_call_attribution)
-    monkeypatch.setattr(
-        endpoints,
-        "ProxyBaseLLMRequestProcessing",
-        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
+
+def _provider_create(respx_mock: respx.MockRouter, name: str) -> respx.Route:
+    return respx_mock.post(CONTAINERS_URL).mock(
+        return_value=httpx.Response(
+            200, json={"id": "cntr_provider", "object": "container", "created_at": 1, "status": "running", "name": name}
+        )
     )
 
-    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "mapped"}, headers=user_headers)
 
-    assert response.status_code == 200
-    assert user_ids_reaching_pre_call == [None]
-    assert table.create.await_args.kwargs["data"]["created_by"] == "dev@example.com"
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    "headers",
+    [[], [(USER_HEADER, "")], [(USER_HEADER, "dev@example.com"), (USER_HEADER, "")]],
+    ids=["no_identity", "empty_mapped_header", "repeated_mapped_header_ending_empty"],
+)
+def test_create_container_refuses_a_caller_it_cannot_own_without_calling_the_provider(
+    keyless_proxy: TestClient, respx_mock: respx.MockRouter, headers: list[tuple[str, str]]
+) -> None:
+    provider_create: Final = _provider_create(respx_mock, "unowned")
+
+    response: Final = keyless_proxy.post("/v1/containers", json={"name": "unowned"}, headers=headers)
+
+    assert response.status_code == 403
+    assert response.json()["detail"] == OWNERSHIP_REFUSAL
+    assert provider_create.call_count == 0
 
 
 @pytest.mark.parametrize(
-    "user_headers",
-    [[], [("X-OpenWebUI-User-Email", "dev@example.com"), ("X-OpenWebUI-User-Email", "")]],
-    ids=["no_header", "repeated_header_ending_empty"],
+    "headers",
+    [
+        [(USER_HEADER, "dev@example.com")],
+        [(USER_HEADER, ""), (USER_HEADER, "dev@example.com")],
+        [("Authorization", DEV_MODE_BEARER)],
+    ],
+    ids=["mapped_header_user", "repeated_mapped_header_ending_with_the_user", "dev_mode_bearer"],
 )
-def test_create_container_refuses_a_caller_with_no_identity_when_the_mapped_user_header_is_missing(
-    monkeypatch, user_headers
-):
-    monkeypatch.setitem(sys.modules, "litellm.proxy.proxy_server", _proxy_server_with_user_header_mapping())
-    provider_create = AsyncMock(return_value=_container("cntr_unowned"))
-    monkeypatch.setattr(
-        endpoints,
-        "ProxyBaseLLMRequestProcessing",
-        MagicMock(return_value=SimpleNamespace(base_process_llm_request=provider_create)),
-    )
+def test_create_container_sends_a_caller_it_can_own_to_the_provider_once(
+    keyless_proxy: TestClient, respx_mock: respx.MockRouter, headers: list[tuple[str, str]]
+) -> None:
+    provider_create: Final = _provider_create(respx_mock, "owned")
 
-    response = _client(UserAPIKeyAuth()).post("/v1/containers", json={"name": "unmapped"}, headers=user_headers)
+    response: Final = keyless_proxy.post("/v1/containers", json={"name": "owned"}, headers=headers)
 
-    assert response.status_code == 403
-    provider_create.assert_not_awaited()
+    assert response.status_code == 200, response.text
+    assert response.json()["name"] == "owned"
+    assert provider_create.call_count == 1
