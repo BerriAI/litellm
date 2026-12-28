@@ -275,6 +275,24 @@ async def _async_read_secret_from_manager(
         return fallback_env.get(secret_name)
 
 
+async def async_read_secret_without_env_fallback(secret_name: str) -> str | None:
+    """Read ``secret_name`` from the configured secret manager, or from the environment only when there is none.
+
+    Raises what the manager raises, so a caller can tell an outage from a missing secret.
+    """
+    if litellm.secret_manager_client is None:
+        return os.environ.get(secret_name)
+    if not secret_manager_would_be_consulted(secret_name):
+        return None
+    client, key_manager, key_management_settings = _resolve_secret_manager_request(secret_name) or (None, "", None)
+    return await async_get_secret_from_manager(
+        client=client,
+        key_manager=key_manager,
+        secret_name=secret_name,
+        key_management_settings=key_management_settings,
+    )
+
+
 async def async_get_secret_str_with_env_fallback(
     secret_name: str,
     env: Mapping[str, str] | None = None,

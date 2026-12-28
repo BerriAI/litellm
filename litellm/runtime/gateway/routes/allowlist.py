@@ -117,6 +117,7 @@ GATEWAY_PATH_PREFIXES: tuple[str, ...] = (
     # Dynamic provider / toolset passthrough (path templates)
     "/{provider}/",
     "/toolset/",
+    "/apis/",
     # Realtime / streaming
     "/v1/realtime",
     "/realtime",

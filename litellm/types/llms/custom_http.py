@@ -34,6 +34,7 @@ class httpxSpecialProvider(str, Enum):
     UI = "ui"
     ROICalculator = "roi_calculator"
     Sandbox = "sandbox"
+    AgentServices = "agent_services"
     ModelCostMap = "model_cost_map"
     CodexModelCatalog = "codex_model_catalog"
     PasswordBreachCheck = "password_breach_check"

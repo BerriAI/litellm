@@ -79,7 +79,9 @@ class SessionGate:
         kind: Final = session_route(method, route)
         if kind is None:
             return _ROUTE_REFUSED
-        supplied: Final = supplied_by_caller(headers, body, route, auth.token, key_header_name)
+        supplied: Final = (
+            None if kind == "service" else supplied_by_caller(headers, body, route, auth.token, key_header_name)
+        )
         if supplied is not None:
             return supplied
         standing: Final = await self._standing(grant)

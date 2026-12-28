@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT \"startTime\" AS start_time,\n       call_type,\n       COALESCE(NULLIF(model_group, ''), NULLIF(model, '')) AS model,\n       mcp_namespaced_tool_name,\n       status,\n       metadata -> 'error_information' ->> 'error_code' AS error_code,\n       spend\nFROM \"LiteLLM_SpendLogs\"\nWHERE api_key = $1\nORDER BY \"startTime\" DESC\nLIMIT $2\n",
+  "query": "SELECT \"startTime\" AS start_time,\n       call_type,\n       COALESCE(NULLIF(model_group, ''), NULLIF(model, '')) AS model,\n       mcp_namespaced_tool_name,\n       metadata -> 'service_call' ->> 'service' AS service,\n       metadata -> 'service_call' ->> 'request' AS service_request,\n       metadata -> 'service_call' ->> 'outcome' AS service_outcome,\n       status,\n       metadata -> 'error_information' ->> 'error_code' AS error_code,\n       spend\nFROM \"LiteLLM_SpendLogs\"\nWHERE api_key = $1\nORDER BY \"startTime\" DESC\nLIMIT $2\n",
   "describe": {
     "columns": [
       {
@@ -44,6 +44,24 @@
       },
       {
         "ordinal": 4,
+        "name": "service",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "service_request",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "service_outcome",
+        "type_info": "Text",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
         "name": "status",
         "type_info": "Text",
         "origin": {
@@ -54,13 +72,13 @@
         }
       },
       {
-        "ordinal": 5,
+        "ordinal": 8,
         "name": "error_code",
         "type_info": "Text",
         "origin": "Expression"
       },
       {
-        "ordinal": 6,
+        "ordinal": 9,
         "name": "spend",
         "type_info": "Float8",
         "origin": {
@@ -82,10 +100,13 @@
       false,
       null,
       true,
+      null,
+      null,
+      null,
       true,
       null,
       false
     ]
   },
-  "hash": "3aad36ec25b91403aa91bf0bd7219dabf4b3aebff832133bf1ba818fbecc1b58"
+  "hash": "796e8fd373ce9b3e2e184bb01dca2e4a167b9ddea5737d35868335c56c460271"
 }

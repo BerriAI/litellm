@@ -56,6 +56,8 @@
 {"path": "/api/event_logging/batch", "methods": ["POST"], "category": "inference"},
 {"path": "/api/plugins", "methods": ["GET"], "category": "public"},
 {"path": "/api/plugins/auth-token", "methods": ["GET"], "category": "auth"},
+{"path": "/apis/{service}", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"], "category": "dataplane_local"},
+{"path": "/apis/{service}/{path:path}", "methods": ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT", "TRACE"], "category": "dataplane_local"},
 {"path": "/apply_guardrail", "methods": ["POST"], "category": "runs_caller_input"},
 {"path": "/artifact/list", "methods": ["GET"], "category": "management"},
 {"path": "/artifact/sharing_limit/effective", "methods": ["GET"], "category": "management"},

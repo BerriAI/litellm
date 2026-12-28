@@ -244,6 +244,14 @@ def _ran_out(session: AgentSession) -> bool:
 
 
 def _log_entry(log: AgentSessionLog) -> SessionLogEntry:
+    if log.service is not None:
+        return SessionLogEntry(
+            time=log.start_time,
+            service=log.service,
+            request=log.service_request or "",
+            outcome=log.service_outcome or "failed",
+            spend=log.spend,
+        )
     return SessionLogEntry(
         time=log.start_time,
         request=log.call_type,
