@@ -132,7 +132,7 @@ interface Server {
   pageSize: number;
   requests: string[];
   created: unknown[];
-  credentials: string[];
+  credentials: (string | { credential_name: string; credential_info: object })[];
   answer?: (method: string, path: string, query: URLSearchParams) => Response | Promise<Response> | undefined;
 }
 
@@ -161,7 +161,9 @@ function serve(initial: Partial<Server> = {}): Server {
       return Response.json({ agent_id: "agent-2", agent_name: "renewals" });
     }
     if (url.pathname.endsWith("/credentials")) {
-      const credentials = server.credentials.map((credential_name) => ({ credential_name, credential_info: {} }));
+      const credentials = server.credentials.map((c) =>
+        typeof c === "string" ? { credential_name: c, credential_info: {} } : c,
+      );
       return Response.json({ success: true, credentials });
     }
     const health = { sources: server.sources, stopped: server.stopped };
@@ -809,6 +811,54 @@ describe("Adding a discovered agent", () => {
 
     await screen.findByRole("option", { name: "contoso-calls" });
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual(["None", "contoso-calls"]);
+  });
+
+  const saved = (credential_name: string, custom_llm_provider: string) => ({
+    credential_name,
+    credential_info: { custom_llm_provider },
+  });
+  const byProvider = [
+    "no-provider",
+    saved("in-house", "my-own-gateway"),
+    saved("openai", "OpenAI"),
+    saved("gemini-key", "Google_AI_Studio"),
+    saved("bedrock-ui", "Bedrock"),
+    saved("bedrock-api", "bedrock"),
+    saved("sagemaker", "SageMaker"),
+    saved("foundry-ui", "Azure_AI_Studio"),
+    saved("azure-api", "azure"),
+    saved("vertex-ui", "Vertex_AI"),
+    saved("vertex-api", "vertex_ai"),
+  ];
+
+  it.each([
+    ["fraud_review", ["bedrock-ui", "bedrock-api", "sagemaker"]],
+    ["travel-desk", ["foundry-ui", "azure-api"]],
+    ["renewals", ["vertex-ui", "vertex-api"]],
+  ])("offers %s the credentials for its cloud and the ones that name no known provider", async (name, own) => {
+    serve({ sources: [aws, azure, vertex], listed: found, credentials: byProvider });
+    open();
+    const user = await openDialogFor(name);
+
+    await user.click(keyField());
+
+    await screen.findByRole("option", { name: "no-provider" });
+    const offered = screen.getAllByRole("option").map((option) => option.textContent);
+    expect(offered).toEqual(["None", "no-provider", "in-house", ...own]);
+  });
+
+  it("hides More options while a credential is picked, and brings it back when it is cleared", async () => {
+    serve({ listed: [found[0]], credentials: ["contoso-calls"] });
+    open();
+    const user = await openDialogFor("fraud_review");
+    const moreOptions = () => within(dialog()).queryByRole("button", { name: "More options" });
+    expect(moreOptions()).toBeInTheDocument();
+
+    await pickKey(user, "contoso-calls");
+    expect(moreOptions()).not.toBeInTheDocument();
+
+    await pickKey(user, "None");
+    expect(moreOptions()).toBeInTheDocument();
   });
 
   it("sends one request on a double click and holds the dialog until it answers", async () => {

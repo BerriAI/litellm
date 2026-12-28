@@ -2,7 +2,8 @@ import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
 
 import { useCredentials } from "@/app/(dashboard)/hooks/credentials/useCredentials";
-import { createAgentCall, getAgentCreateMetadata } from "@/components/networking";
+import { createAgentCall, type CredentialItem, getAgentCreateMetadata } from "@/components/networking";
+import { provider_map } from "@/components/provider_info_helpers";
 import { credentialOptions } from "@/components/shared/credentialOptions";
 import { SearchSelect } from "@/components/shared/SearchSelect";
 import { Button } from "@/components/ui/button";
@@ -27,6 +28,17 @@ import type { DiscoveredAgent, Source } from "./discoveryTypes";
 import { buildDynamicAgentData } from "./dynamic_agent_form_fields";
 import { buildInitialValues } from "./mapper";
 
+const KNOWN_PROVIDERS = new Set(Object.values(provider_map));
+
+function isForCloud({ credential_info }: CredentialItem, cloud: Source["provider"]) {
+  const saved: string | undefined = credential_info?.custom_llm_provider;
+  if (!saved) return true;
+  // The Credentials page saves names such as "Bedrock"; config.yaml and the API may save "bedrock".
+  const provider = Object.hasOwn(provider_map, saved) ? provider_map[saved] : saved.toLowerCase();
+  const providers: readonly string[] = CLOUDS[cloud].providers;
+  return providers.includes(provider) || !KNOWN_PROVIDERS.has(provider);
+}
+
 interface Props {
   token: string;
   agent: DiscoveredAgent;
@@ -46,7 +58,9 @@ export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials
   const [error, setError] = useState<{ name?: string; form?: string }>({});
   const [busy, setBusy] = useState(false);
   const { data } = useCredentials();
-  const callCredentials = (data?.credentials ?? []).filter((c) => !scanCredentials.has(c.credential_name));
+  const callCredentials = (data?.credentials ?? []).filter(
+    (c) => !scanCredentials.has(c.credential_name) && isForCloud(c, source.provider),
+  );
   const from = { name: agent.name, account: source.name };
   const names = agent.registration.agents.map((a) => a.name).join(t("agents.discovery.listSeparator"));
   const prefill = () => addAgentPrefill({ ...agent, name }, source);
@@ -116,15 +130,18 @@ export function AddDiscoveredAgentDialog({ token, agent, source, scanCredentials
           </Field>
           <FieldError>{error.form}</FieldError>
           <DialogFooter>
-            <Button
-              type="button"
-              variant="ghost"
-              className="text-muted-foreground sm:mr-auto sm:-ml-2.5"
-              disabled={busy}
-              onClick={() => onMoreOptions(prefill())}
-            >
-              {t("agents.discovery.moreOptions")}
-            </Button>
+            {/* The full form has no credential field, so opening it would drop the picked one. */}
+            {credential === null && (
+              <Button
+                type="button"
+                variant="ghost"
+                className="text-muted-foreground sm:mr-auto sm:-ml-2.5"
+                disabled={busy}
+                onClick={() => onMoreOptions(prefill())}
+              >
+                {t("agents.discovery.moreOptions")}
+              </Button>
+            )}
             <Button type="button" variant="outline" disabled={busy} onClick={onClose}>
               {t("agents.addForm.dialog.cancel")}
             </Button>
