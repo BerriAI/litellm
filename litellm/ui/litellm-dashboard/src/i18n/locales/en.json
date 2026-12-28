@@ -772,6 +772,15 @@
       "add": "Add",
       "addAgent": "Add {{name}}",
       "actionsFor": "Actions for {{name}}",
+      "openAgent": "Open agent",
+      "added": "{{name}} added",
+      "nameTaken": "An agent named {{name}} already exists",
+      "typesUnavailable": "Couldn't load agent types",
+      "name": "Name",
+      "callKey": "Credential (optional)",
+      "callKeyHint": "LiteLLM uses it to call the agent. If you skip it, LiteLLM uses the server's own {{cloud}} access.",
+      "mayBe": "You may already have it in LiteLLM as {{names}}.",
+      "moreOptions": "More options",
       "ago": {
         "now": "just now",
         "minutes": "{{count}} min ago",
@@ -831,7 +840,10 @@
         "many": "Couldn't scan {{count}} accounts",
         "denied": "Access denied. Check that the {{credential}} credential can list agents.",
         "view": "View accounts"
-      }
+      },
+      "addTitle": "Add agent",
+      "from": "{{name}} from {{account}}",
+      "callKeyPlaceholder": "Select a credential"
     },
     "killSwitchConfig": {
       "authTypes": {
@@ -3602,6 +3614,7 @@
           "organization": "Organization budget",
           "user": "User budget"
         },
+        "windowScope": "{{scope}}, per {{duration}}",
         "throttlesInstead": "{{scope}}, throttles instead of blocking",
         "throttled": "Throttled",
         "blocking": "Blocking requests",
@@ -5836,7 +5849,7 @@
       },
       "globalScope": "Global (*)",
       "defaultBadge": "Default",
-      "defaultHint": "Applied only when no non-default attachment matches",
+      "defaultHint": "Applied only when no non-default attachment matches on the same hook",
       "configHint": "Config attachments are defined in the config file and cannot be deleted from the dashboard.",
       "actions": {
         "open": "Open attachment actions",
@@ -5986,7 +5999,7 @@
         "priorityDescription": "Optional. Leave blank to keep the default order: global, then teams, keys, tags, models.",
         "priorityPlaceholder": "e.g. 10",
         "default": "Default (fallback)",
-        "defaultHint": "A default attachment is applied only when no non-default attachment matches the request.",
+        "defaultHint": "A default attachment is applied only when no non-default attachment matches the request on the same hook. A policy whose guardrails are all steps of its pipeline and run only on the pipeline's mode runs only on that mode. Any other policy counts as running on every hook, so defaults on every hook are skipped when it matches.",
         "defaultDescription": "Use this for the guardrail everyone gets unless they opt in to another attachment."
       },
       "scopeTypes": {
@@ -6029,7 +6042,7 @@
       "keyCount_other": "{{count}} keys",
       "teamCount_one": "{{count}} team",
       "teamCount_other": "{{count}} teams",
-      "defaultNote": "Default attachments only apply to requests no non-default attachment matches, so fewer may be affected.",
+      "defaultNote": "Default attachments only apply to requests no non-default attachment matches on the same hook, so fewer may be affected.",
       "sampleKeys": "Keys",
       "sampleTeams": "Teams",
       "more": "and {{remaining}} more..."
@@ -6385,7 +6398,8 @@
         "title": "Confirm Delete",
         "message": "Are you sure you want to delete the IP address: <ip/>?",
         "confirm": "Yes",
-        "close": "Close"
+        "close": "Close",
+        "lastIpWarning": "This is the last allowed IP address. Deleting it lets every IP address reach the proxy."
       },
       "uiAccessControlModal": {
         "title": "UI Access Control Settings"
@@ -10534,7 +10548,8 @@
         "user": "User"
       },
       "memberAlias": "{{member}} in {{team}}",
-      "intro": "This key has no budget of its own, but its spend still counts toward:"
+      "intro": "This key has no budget of its own, but its spend still counts toward:",
+      "introWithKeyBudget": "This key's spend also counts toward:"
     },
     "appliedBudgets": {
       "title": "Budgets that apply",
@@ -10645,7 +10660,9 @@
         "memberBudget": "· {{spend}} of ${{budget}} (team member)",
         "ofBudget": "of ${{budget}}",
         "meterValue": "{{spend}} of ${{budget}}",
-        "memberSpend": "team member spend {{spend}}"
+        "memberSpend": "team member spend {{spend}}",
+        "windowBudget": "· {{spend}} of ${{budget}} per {{duration}}",
+        "windowLimit": "· ${{budget}} per {{duration}}"
       },
       "userPopoverCell": {
         "userAlias": "User Alias",
@@ -14364,7 +14381,7 @@
       }
     },
     "serverEdit": {
-      "roleNotice": "Your roles let you change some of these settings. The others are read only.",
+      "roleNotice": "Your roles cover some of these settings. The others are read only.",
       "toasts": {
         "conflict": "Someone changed a setting you edited. Reopen the server to review the latest settings before saving.",
         "noChanges": "Nothing to save",
@@ -14807,7 +14824,7 @@
       "description": "Anyone who can reach the gateway can call this server without a LiteLLM key. The caller's Authorization header is forwarded to the upstream verbatim, per-key and per-team rate limits and spend tracking do not apply, and the upstream is fully responsible for authenticating callers. Choose OAuth Delegate instead if callers should still authenticate to LiteLLM."
     },
     "servers": {
-      "permissionsUnavailable": "Your permissions could not be loaded. Some actions your role allows may be missing. Reload the page to try again.",
+      "permissionsUnavailable": "Your permissions could not be loaded. Some actions may be missing. Reload the page to try again.",
       "sort": {
         "label": "Sort",
         "options": {
@@ -15768,6 +15785,7 @@
       "authRequired": "Authentication required",
       "authenticateToView": "Authenticate to view available tools",
       "authenticateUpstream": "Authenticate with the upstream provider to view available tools",
+      "viewOnly": "You can see this tool but not call it. Calling it needs access to this server.",
       "authorize": "Authorize",
       "searchPlaceholder": "Search tools...",
       "loading": "Loading tools...",
@@ -18476,6 +18494,8 @@
         "memberRemoveFailed": "Failed to remove team member",
         "settingsUpdated": "Team settings updated successfully",
         "invalidSecretManagerJson": "Invalid JSON in secret manager settings",
+        "reenterMaskedSecret": "This edit would send a masked secret manager credential. Enter the credential again, then save",
+        "nullMetadataValue": "A new null in Metadata cannot be saved for this team. Remove the field or give it a value",
         "invalidPerModelEstimatesJson": "Invalid JSON in estimated output tokens per model",
         "adminEditingDisabledTitle": "Team admins cannot edit team settings on this proxy",
         "adminEditingDisabledDescription": "Ask a proxy admin to enable fields under Settings > UI > Team admin editable fields."
@@ -21117,6 +21137,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
+      "claudeCode": "Claude Code per user",
+      "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
+      "granted": "Gateway access enabled",
+      "instructions": "Sign in with claude auth login. Set the base URL and put both headers on separate lines in ANTHROPIC_CUSTOM_HEADERS. Remove API keys, auth tokens, and apiKeyHelper overrides. Copy the connection token now. To replace it, disconnect and reconnect.",
+      "issueFailed": "Could not enable Claude Code access.",
+      "done": "Done",
       "claudeConnected": "Linked to Claude Code",
       "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
       "disconnected": "Account disconnected",
@@ -22847,8 +22873,8 @@
     "roles": {
       "gone": "This role no longer exists.",
       "intro": "Sets of permissions you give from a user's page. They apply while someone is signed in, never through API keys.",
-      "trusted": "Trusted",
-      "trustedHint": "Trusted permissions give real power over the gateway, so grant them with care.",
+      "sensitive": "Sensitive",
+      "sensitiveHint": "Sensitive permissions give real power over the gateway, so grant them with care.",
       "loading": "Loading roles",
       "delete": "Delete",
       "columns": {

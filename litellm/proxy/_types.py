@@ -37,6 +37,7 @@ from typing_extensions import (
     TypedDict,
 )
 
+from litellm._logging_facilities import LoggingSettings
 from litellm._uuid import uuid
 from litellm.constants import DEFAULT_STAGGER_WINDOW_SECONDS, KEY_EXPIRY_ALERT_MAX_DAYS, MCP_STDIO_ALLOWED_COMMANDS
 from litellm.exceptions import CONTEXT_LENGTH_EXCEEDED_CODE
@@ -1589,7 +1590,7 @@ class NewMCPServerRequest(LiteLLMPydanticObjectBase):
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
     # Raw JSON, so that only the accounts parser reads it and no validation error repeats a secret.
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
     # BYOM submission fields — set by the endpoint, not by the caller.
     # Any caller-provided values are silently overridden before persistence.
     approval_status: str | None = Field(
@@ -1713,7 +1714,7 @@ class UpdateMCPServerRequest(LiteLLMPydanticObjectBase):
     max_concurrent_requests: int | None = None
     rpm: int | None = Field(default=None, ge=0)
     events: MCPServerEventsConfig | None = None
-    additional_auth: JsonValue = Field(default=None, exclude=True, repr=False)
+    auth_profiles: JsonValue = Field(default=None, exclude=True, repr=False)
 
     @model_validator(mode="after")
     def validate_protocol_transport(self) -> "UpdateMCPServerRequest":
@@ -3523,6 +3524,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
         default=False,
         description="Let team members propose changes to their team's agents, for a proxy admin to approve or reject. Admins can also restore an earlier version of an agent. Turn it on only after every server runs a version that has it.",
     )
+    enable_roles: bool = Field(
+        default=False,
+        description="Beta. Let proxy admins give users roles, which open chosen MCP server and guardrail actions. Turn it on only after every server runs a version that has it.",
+    )
     agent_access_default_deny: bool = Field(
         False,
         description=(
@@ -3583,6 +3588,10 @@ class ConfigYAML(LiteLLMPydanticObjectBase):
     router_settings: UpdateRouterConfig | None = Field(
         None,
         description="litellm router object settings. See router.py __init__ for all, example router.num_retries=5, router.timeout=5, router.max_retries=5, router.retry_after=5",
+    )
+    logging_settings: LoggingSettings | None = Field(
+        None,
+        description="Log levels per facility (access, database, proxy, router, sdk, server). Unset keeps today's levels",
     )
 
     model_config = ConfigDict(protected_namespaces=())
