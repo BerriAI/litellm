@@ -1697,7 +1697,12 @@ def run_server(
         if is_loopback_host(host):
             if local_banner_api_key is not None:
                 os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
-            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key or "")
+                write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+            else:
+                try:
+                    write_local_proxy_rendezvous(host=host, port=port, token="")
+                except OSError:
+                    pass
         if config is None:
             for ignored_env_var in (*LOCAL_MODE_IGNORED_DB_ENV_VARS, *LOCAL_MODE_IGNORED_CONFIG_ENV_VARS):
                 os.environ.pop(ignored_env_var, None)
