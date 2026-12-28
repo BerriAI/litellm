@@ -2683,49 +2683,42 @@ async def test_adding_an_existing_member_is_a_400_that_keeps_their_role(
         await _add_org_members(monkeypatch, tables, member={"role": "org_admin", **member}, **budget)
 
     _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == "User is already a member of this organization"
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
     assert tables.budgets == ()
 
 
 @pytest.mark.asyncio
-async def test_a_member_list_skips_existing_and_repeated_members(monkeypatch: pytest.MonkeyPatch) -> None:
-    tables: Final = _OrgMemberTables(users=tuple(LiteLLM_UserTable(user_id=user_id) for user_id in ("u1", "u2", "u3")))
-    await tables.join("u1")
-    members: Final = [{"role": "org_admin", "user_id": user_id} for user_id in ("u1", "u2", "u2", "u3")]
-
-    response: Final = await _add_org_members(monkeypatch, tables, member=members, max_budget_in_organization=7.0)
-
-    assert [user.user_id for user in response.updated_users] == ["u2", "u3"]
-    assert [row.user_id for row in response.updated_organization_memberships] == ["u2", "u3"]
-    roles: Final = [(row.user_id, row.user_role) for row in tables.memberships]
-    assert roles == [("u1", "internal_user"), ("u2", "org_admin"), ("u3", "org_admin")]
-    assert len(tables.budgets) == 2
-
-    with pytest.raises(ProxyException) as exc_info:
-        await _add_org_members(monkeypatch, tables, member=members)
-    _assert_already_in_organization(exc_info.value)
-    assert [(row.user_id, row.user_role) for row in tables.memberships] == roles
-
-
-@pytest.mark.asyncio
-async def test_a_member_list_still_fails_on_an_error_other_than_an_existing_member(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("order", "message", "added"),
+    [
+        (("u2", "u1", "u3"), "User u1 is already a member of this organization", ["u2"]),
+        (("u2", "u2", "u3"), "User u2 is already a member of this organization", ["u2"]),
+        (("u1",), "User u1 is already a member of this organization", []),
+    ],
+    ids=["existing member", "repeated new user", "only an existing member"],
+)
+async def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_them(
+    monkeypatch: pytest.MonkeyPatch, order: tuple[str, ...], message: str, added: list[str]
 ) -> None:
-    tables: Final = _OrgMemberTables(users=(LiteLLM_UserTable(user_id="u1"), *_TWO_USERS_ONE_EMAIL[1:]))
+    tables: Final = _OrgMemberTables(users=tuple(LiteLLM_UserTable(user_id=user_id) for user_id in ("u1", "u2", "u3")))
     await tables.join("u1")
 
     with pytest.raises(ProxyException) as exc_info:
         await _add_org_members(
             monkeypatch,
             tables,
-            member=[
-                {"role": "internal_user", "user_id": "u1"},
-                {"role": "internal_user", "user_id": "mallory", "user_email": "shared@example.com"},
-            ],
+            member=[{"role": "org_admin", "user_id": user_id} for user_id in order],
+            max_budget_in_organization=7.0,
         )
 
-    assert exc_info.value.code == "400"
-    assert "belongs to a user other than mallory" in exc_info.value.message
+    _assert_already_in_organization(exc_info.value)
+    assert exc_info.value.message == message
+    assert [(row.user_id, row.user_role) for row in tables.memberships] == [
+        ("u1", "internal_user"),
+        *((user_id, "org_admin") for user_id in added),
+    ]
+    assert len(tables.budgets) == len(added)
 
 
 @pytest.mark.asyncio

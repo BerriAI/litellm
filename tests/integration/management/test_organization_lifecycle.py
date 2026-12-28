@@ -147,23 +147,23 @@ def test_adding_an_existing_member_is_a_400_that_leaves_the_membership_alone(
         assert _membership_details(organization_id) == before
 
 
-def test_a_member_list_adds_the_newcomers_and_is_a_400_once_everyone_is_a_member(gateway: Gateway) -> None:
+def test_a_member_list_stops_at_an_existing_member_and_keeps_those_before_them(gateway: Gateway) -> None:
     with gateway.scenario() as scenario:
         organization_id: Final = scenario.organization()
         existing: Final = scenario.org_member(organization_id, role="internal_user")
-        newcomer: Final = scenario.user(user_role="internal_user")
-        members: Final = [{"user_id": user_id, "role": "org_admin"} for user_id in (existing, newcomer)]
+        before: Final = scenario.user(user_role="internal_user")
+        after: Final = scenario.user(user_role="internal_user")
 
-        mixed: Final = _add_members(gateway, organization_id, members)
+        response: Final = _add_members(
+            gateway,
+            organization_id,
+            [{"user_id": user_id, "role": "org_admin"} for user_id in (before, existing, after)],
+        )
 
-        assert mixed.status_code == 200, mixed.text
-        assert [row["user_id"] for row in mixed.json()["updated_organization_memberships"]] == [newcomer]
-        assert [row["user_id"] for row in mixed.json()["updated_users"]] == [newcomer]
+        _assert_already_member(response)
+        assert existing in string_value(object_value(response.json()["error"])["message"])
         roles: Final = {row["user_id"]: row["user_role"] for row in _membership_rows(organization_id)}
-        assert roles == {existing: "internal_user", newcomer: "org_admin"}
-
-        _assert_already_member(_add_members(gateway, organization_id, members))
-        assert {row["user_id"]: row["user_role"] for row in _membership_rows(organization_id)} == roles
+        assert roles == {existing: "internal_user", before: "org_admin"}
 
 
 def test_concurrent_adds_of_one_user_create_one_membership_and_refuse_the_rest(gateway: Gateway) -> None:

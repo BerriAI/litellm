@@ -1511,24 +1511,17 @@ async def organization_member_add(
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
             if added is None:
-                verbose_proxy_logger.info("%s is already in organization %s", member, data.organization_id)
-                continue
+                user: str = f"User {member.user_id or member.user_email}" if isinstance(data.member, list) else "User"
+                raise ProxyException(
+                    message=f"{user} is already a member of this organization",
+                    type=ProxyErrorTypes.organization_member_already_in_organization,
+                    param="member",
+                    code=status.HTTP_400_BAD_REQUEST,
+                )
 
             updated_user, updated_organization_membership = added
             updated_users.append(updated_user)
             updated_organization_memberships.append(updated_organization_membership)
-
-        if members and not updated_organization_memberships:
-            raise ProxyException(
-                message=(
-                    "All users are already members of this organization"
-                    if isinstance(data.member, list)
-                    else "User is already a member of this organization"
-                ),
-                type=ProxyErrorTypes.organization_member_already_in_organization,
-                param="member",
-                code=status.HTTP_400_BAD_REQUEST,
-            )
 
         return OrganizationAddMemberResponse(
             organization_id=data.organization_id,
