@@ -2071,6 +2071,62 @@ async def test_get_user_info_from_db_finds_the_account_stored_under_a_custom_han
     assert await cache.async_get_cache(key="emp-idp-1") is None, "auth must not keep serving the role from before"
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mapped_account_exists", "links_any_user", "expected"),
+    [
+        pytest.param(True, "false", "emp-1", id="handler-account-wins"),
+        pytest.param(False, "false", "pat@example.com", id="no-handler-account"),
+        pytest.param(True, "true", "pat@example.com", id="any-user-linking-takes-the-first-match"),
+    ],
+)
+async def test_get_user_info_from_db_prefers_the_custom_handler_account_over_a_scim_email_match(
+    monkeypatch: pytest.MonkeyPatch, mapped_account_exists: bool, links_any_user: str, expected: str
+) -> None:
+    from litellm.proxy._types import LiteLLM_UserTable
+    from litellm.proxy.management_endpoints.ui_sso import SSOAuthenticationHandler, get_user_info_from_db
+
+    monkeypatch.setenv("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER", links_any_user)
+    scim: Final = LiteLLM_UserTable(
+        user_id="pat@example.com",
+        sso_user_id="pat-nickname",
+        user_email="pat@example.com",
+        metadata={"scim_metadata": {"givenName": "Pat"}},
+    )
+    mapped: Final = LiteLLM_UserTable(user_id="emp-1", sso_user_id="emp-1")
+
+    async def lookup(user_id: str, **_: object) -> LiteLLM_UserTable:
+        return mapped if mapped_account_exists and user_id == "emp-1" else scim
+
+    async def keep(user_info: LiteLLM_UserTable, **_: object) -> LiteLLM_UserTable:
+        return user_info
+
+    with (
+        patch("litellm.proxy.management_endpoints.ui_sso.get_user_object", side_effect=lookup),
+        patch("litellm.proxy.management_endpoints.ui_sso._sso_email_taken", new=AsyncMock(return_value=False)),
+        patch.object(SSOAuthenticationHandler, "upsert_sso_user", side_effect=keep),
+        patch.object(SSOAuthenticationHandler, "add_user_to_teams_from_sso_response", new=AsyncMock()),
+    ):
+        signed_in: Final = await get_user_info_from_db(
+            result=CustomOpenID(id="idp-1", email="pat@example.com", provider="generic", team_ids=[]),
+            prisma_client=MagicMock(),
+            user_api_key_cache=DualCache(),
+            proxy_logging_obj=MagicMock(),
+            user_email="pat@example.com",
+            user_defined_values={
+                "models": [],
+                "user_id": "emp-1",
+                "user_email": "pat@example.com",
+                "max_budget": None,
+                "user_role": "internal_user",
+                "budget_duration": None,
+            },
+            alternate_user_id="idp-1",
+        )
+
+    assert signed_in is not None and signed_in.user_id == expected
+
+
 @pytest.mark.parametrize(
     ("handler_role", "provider_role", "saved_role"),
     [

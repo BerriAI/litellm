@@ -97,6 +97,7 @@ from litellm.proxy.auth.auth_checks import (
     find_sso_user_read_only,
     get_team_object,
     get_user_object,
+    matched_by_scim_email,
     read_email_verified,
 )
 from litellm.proxy.auth.auth_utils import (  # noqa: F401  # legacy module exports
@@ -2284,6 +2285,7 @@ async def get_user_info_from_db(
         )
 
         matched_lookup_id: str | None = None  # rebind-ok: set to the lookup id that finds the account
+        scim_email_match: LiteLLM_UserTable | None = None  # rebind-ok: set when only a SCIM account's email matched
         for user_id in potential_user_ids:
             user_info = await get_existing_user_info_from_db(
                 user_id=user_id,
@@ -2294,9 +2296,13 @@ async def get_user_info_from_db(
                 raise_database_outage=resolved_by_database_only,
                 email_verified=email_verified,
             )
+            if user_info is not None and matched_by_scim_email(user_info, user_id):
+                # an account one of the later ids names, such as a custom handler's choice, wins over the email
+                scim_email_match, user_info = user_info, None
             if user_info is not None:
                 matched_lookup_id = user_id
                 break
+        user_info = user_info or scim_email_match
         handler_role: Final = None if user_defined_values is None else user_defined_values.get("user_role")
         found_by_mapped_id_only: Final = (
             user_info is not None

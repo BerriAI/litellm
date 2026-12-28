@@ -46,7 +46,7 @@ from litellm.constants import (
 )
 from litellm.cost.shared.decisions_pricing import decisions_pricing_fields, decisions_request_price
 from litellm.cost.shared.pricing_bridge import rate_card
-from litellm.litellm_core_utils.core_helpers import as_str_mapping
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_or_none
 from litellm.litellm_core_utils.dd_tracing import tracer
 from litellm.litellm_core_utils.get_llm_provider_logic import get_llm_provider
 from litellm.litellm_core_utils.prompt_templates.file_id_utils import configuration_update_tool_definitions
@@ -3133,6 +3133,17 @@ def escape_ilike(value: str) -> str:
 
 def _email_fallback_links_any_user() -> bool:
     return str_to_bool(os.environ.get("LITELLM_EMAIL_FALLBACK_LINKS_ANY_USER")) is True
+
+
+def matched_by_scim_email(user: LiteLLM_UserTable, sso_user_id: str) -> bool:
+    """Whether a sign-in as `sso_user_id` reached `user` only through its email, as a SCIM account that keeps the
+    SSO id its directory wrote"""
+    return (
+        user.sso_user_id is not None
+        and sso_user_id not in (user.user_id, user.sso_user_id)
+        and "scim_metadata" in (as_str_mapping(attribute_or_none(user, "metadata")) or {})
+        and not _email_fallback_links_any_user()
+    )
 
 
 async def find_sso_user_read_only(
