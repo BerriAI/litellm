@@ -612,7 +612,8 @@ def _every_other_text_field() -> dict:
             {"type": "mcp_list_tools", "tools": [{"name": "f", "description": name}]},
         ],
         "tools": [{"type": "mcp", "server_description": name, "server_url": "https://mcp.test"}],
-        "extra_body": {"stop": name},
+        "documents": [name, {"text": name}],
+        "extra_body": {"stop": name, "documents": [name]},
     }
 
 
@@ -1452,3 +1453,131 @@ async def test_a_too_deep_request_leaves_no_text_for_the_failure_logs(monkeypatc
     assert "[withheld by Opami Protect]" in everything
     assert "Ana Silva" not in everything
     assert data["model"] == "m" and data["tools"] == []
+
+
+@pytest.mark.asyncio
+async def test_nested_content_and_tool_output_are_hidden(monkeypatch):
+    name = "Ana Silva"
+    nested = {"type": "bash_code_execution_result", "stdout": name, "stderr": name}
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = {
+        "messages": [
+            {"role": "assistant", "content": [{"type": "bash_code_execution_tool_result", "content": nested}]},
+            {"role": "user", "content": [{"type": "tool_result", "content": [{"type": "new_shape", "lines": [name]}]}]},
+            {"role": "user", "content": [{"type": "web_search_tool_result", "content": [{"name": name}]}]},
+        ],
+        "input": [
+            {"type": "function_call_output", "call_id": "c", "output": {"rows": [{"name": name, "status": name}]}},
+            {"type": "shell_call_output", "call_id": "c", "output": [{"stdout": name, "stderr": name}]},
+            {"type": "file_search_call", "queries": [name], "results": [{"text": name, "filename": name}]},
+            {"type": "code_interpreter_call", "outputs": [{"type": "logs", "logs": name}]},
+        ],
+    }
+
+    sent = await proxy.hide(data)
+
+    assert name not in repr({k: v for k, v in sent.items() if k != "litellm_metadata"})
+
+
+@pytest.mark.asyncio
+async def test_protocol_and_binary_fields_stay_as_sent(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    blocks = [
+        {"type": "text", "text": "Call Ana Silva"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGVsbG8="}},
+        {"type": "thinking", "thinking": "Ana Silva", "signature": "sig"},
+        {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}},
+    ]
+
+    sent = await proxy.hide({"messages": [{"role": "assistant", "content": copy.deepcopy(blocks)}]})
+
+    assert sent["messages"][0]["content"][1:] == blocks[1:]
+    assert "".join(api.texts) == "Call Ana Silva", "one slot for each text, none for protocol fields"
+
+
+@pytest.mark.asyncio
+async def test_tool_output_nested_too_deep_is_refused(monkeypatch):
+    output: object = "Ana Silva"
+    for _ in range(20):
+        output = [output]
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/responses")
+
+    with pytest.raises(GuardrailRaisedException, match="too deep"):
+        await proxy.hide({"input": [{"type": "function_call_output", "call_id": "c", "output": output}]}, "aresponses")
+
+
+@pytest.mark.asyncio
+async def test_metadata_sent_in_extra_body_is_hidden(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide({**_chat("hello"), "extra_body": {"metadata": {"a": "Ana Silva", "b": ["Ana Silva"]}}})
+
+    assert "Ana Silva" not in repr(sent["extra_body"])
+
+
+@pytest.mark.asyncio
+async def test_a_value_only_identifiers_and_metadata_hold_never_comes_back(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = {
+        **_chat("hello"),
+        "user": "Ana Silva",
+        "safety_identifier": "ana@example.com",
+        "metadata": {"requester_metadata": {"note": "Bruno Costa"}},
+    }
+
+    sent = await proxy.hide(data)
+    labels = f"{sent['user']} {sent['safety_identifier']} {sent['metadata']['requester_metadata']['note']}"
+    answer = await proxy.restore(data, _reply(labels))
+
+    assert answer.choices[0].message.content == labels
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry",
+    [
+        {"role": "system", "content": "s", "refusal": "Bruno Costa"},
+        {"role": "system", "content": "s", "reasoning_content": "Bruno Costa"},
+        {"role": "developer", "content": ["Bruno Costa"]},
+        {"role": "developer", "content": [{"type": "refusal", "refusal": "Bruno Costa"}]},
+    ],
+)
+async def test_every_field_of_a_system_entry_counts_as_the_system_prompt(monkeypatch, entry):
+    guardrail = _guardrail(FakeOpami(), restore_system_values=False)
+    proxy = Proxy(monkeypatch, guardrail, "/v1/chat/completions")
+    data = {"messages": [entry, {"role": "user", "content": "Who?"}]}
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[PERSON_1]"))
+
+    assert answer.choices[0].message.content == "[PERSON_1]"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("call_type", ["acompletion", "anthropic_messages"])
+async def test_a_refusal_leaves_no_field_of_the_caller_for_the_failure_logs(monkeypatch, call_type):
+    name = "Ana Silva"
+    own = {"note": name, "deep": {"list": [name]}}
+    holder = "metadata" if call_type == "acompletion" else "litellm_metadata"
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), "/v1/chat/completions")
+    kept = {"user_api_key_alias": "team-key", "requester_metadata": copy.deepcopy(own)}
+    data = {
+        "model": "m",
+        "stream": True,
+        "temperature": 0.5,
+        "litellm_call_id": "call-1",
+        "messages": [{"role": "user", "content": name}],
+        "customer_note": name,
+        "an_unknown_field": {"deep": [name]},
+        "extra_body": {"anything": name},
+        "metadata": copy.deepcopy(own),
+        holder: {**copy.deepcopy(own), **kept} if holder == "metadata" else kept,
+    }
+
+    with pytest.raises(GuardrailRaisedException):
+        await proxy.hide(data, call_type)
+
+    assert name not in repr(data)
+    assert (data["model"], data["stream"], data["temperature"], data["litellm_call_id"]) == ("m", True, 0.5, "call-1")
+    assert data[holder]["user_api_key_alias"] == "team-key"

@@ -25,6 +25,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, get_async_httpx_client, httpxSpecialProvider
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import (
+    MAX_JSON_DEPTH,
     MutableRequest,
     RequestTooDeep,
     Slot,
@@ -39,7 +40,11 @@ from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.payload import (
     read_list,
     write_field,
 )
-from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.request_walk import locate_request_texts
+from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.request_walk import (
+    MAX_CONTENT_DEPTH,
+    PRIVILEGED_ROLES,
+    locate_request_texts,
+)
 from litellm.proxy.guardrails.guardrail_hooks.llm_shield_proxy.stream_restorers import (
     AnthropicSSERestorer,
     CarryKey,
@@ -91,6 +96,62 @@ _MAX_ENTRY_BYTES: Final = 1_000
 _CALL_SLOTS: Final = asyncio.Semaphore(4)
 _REF_KEY: Final = "opami_protect_ref"
 _WITHHELD: Final = "[withheld by Opami Protect]"
+_KEPT_ON_REFUSAL: Final = frozenset(
+    (
+        "model",
+        "stream",
+        "guardrails",
+        "metadata",
+        "litellm_metadata",
+        "litellm_call_id",
+        "litellm_trace_id",
+        "litellm_session_id",
+        "litellm_logging_obj",
+        "proxy_server_request",
+        "secret_fields",
+    )
+)
+_IDENTIFIERS: Final = ("user", "safety_identifier")
+_NEVER_TEXT_KEYS: Final = frozenset(
+    (
+        "b64_json",
+        "cache_control",
+        "encrypted_content",
+        "encrypted_index",
+        "file_data",
+        "image_url",
+        "input_audio",
+        "provider_specific_fields",
+        "signature",
+        "thinking",
+        "thinking_blocks",
+    )
+)
+_PROTOCOL_KEYS: Final = frozenset(
+    (
+        "approval_request_id",
+        "call_id",
+        "data",
+        "detail",
+        "file_id",
+        "file_url",
+        "format",
+        "id",
+        "logprobs",
+        "media_type",
+        "mime_type",
+        "model",
+        "name",
+        "role",
+        "server_label",
+        "status",
+        "tool_call_id",
+        "tool_use_id",
+        "type",
+        "url",
+    )
+)
+_PROTOCOL_MARKS: Final = ("type", "role", "arguments", "transcript")
 _LABEL: Final = re.compile(r"\[[\w.\-]{1,48}_[0-9]{1,9}\]")
 _JSON_STRING_OR_LABEL: Final = re.compile(rf'("(?:\\.|[^"\\])*")|{_LABEL.pattern}')
 _CONTROL_CHARACTERS: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
@@ -181,32 +242,61 @@ def _stamped_user(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth)
     return key_hash if key_hash == data.get("user") else None
 
 
+def _emptied(value: object) -> object:
+    """An empty value of the same shape, which takes everything nested in it along."""
+    if isinstance(value, str):
+        return _WITHHELD
+    if isinstance(value, (list, tuple)):
+        return []
+    return {} if isinstance(value, dict) else value
+
+
+def _withhold_metadata(data: MutableRequest) -> None:
+    """Empties what the caller put into metadata and leaves what LiteLLM put there itself."""
+    ours: Final = as_object(data.get("litellm_metadata")) or {}
+    theirs: Final = any(key == "requester_metadata" or key.startswith("user_api_key") for key in ours)
+    for name in ("metadata", "litellm_metadata"):
+        holder = as_object(data.get(name))
+        if holder is None:
+            continue
+        requester = as_object(holder.get("requester_metadata"))
+        sent = (*requester, "requester_metadata") if requester is not None else ()
+        for key in tuple(holder) if name == "metadata" and theirs else sent:
+            if key in holder:
+                holder[key] = _emptied(holder[key])
+
+
 def _withhold(data: MutableRequest, key_hash: str | None) -> None:
-    """LiteLLM logs a refused request as it stands, so its text is taken out first."""
-    kept: Final = () if key_hash is None else ("user",)
-    for name, placeholder in _placeholders().items():
-        if data.get(name) is not None and name not in kept:
-            data[name] = placeholder  # rebind-ok: LiteLLM logs this same object
-    for _, write in _metadata_slots(data):
-        write(_WITHHELD)
+    """LiteLLM logs a refused request as it stands, so all the caller sent is taken out first."""
+    kept: Final = _KEPT_ON_REFUSAL if key_hash is None else _KEPT_ON_REFUSAL | {"user"}
+    shapes: Final = _placeholders()
+    for name, value in tuple(data.items()):
+        if name not in kept and isinstance(value, (str, list, tuple, dict)):
+            data[name] = shapes.get(name, _emptied(data[name]))  # rebind-ok: LiteLLM logs this same object
+    _withhold_metadata(data)
     _update_logged_copies(data)
 
 
 def _restorable(
-    entries: Sequence[tuple[str, str]], caller_texts: str, caller_hidden: str, all_hidden: str, system_values: bool
+    entries: Sequence[tuple[str, str]],
+    said: tuple[str, str],
+    caller: tuple[str, str],
+    system_values: bool,
 ) -> Mapping[str, str]:
     """What each label goes back to: the caller's own spelling where their texts name the person.
 
-    `system_values` decides the one other case, a value only the system prompt or a tool definition holds.
+    `said` holds every text a value may come back from, `caller` the part of it the caller can see, each
+    as sent and as hidden. `system_values` decides about values only the system prompt or a tool holds.
     """
     first: Final[dict[str, str]] = {}  # mutable-ok: first spelling of each label
     own: Final[dict[str, str]] = {}  # mutable-ok: what the caller wrote, the longer form of a name
     for label, spelling in entries:
-        first.setdefault(label, spelling)
-        if spelling in caller_texts and label in caller_hidden and own.get(label, "") in spelling:
+        if spelling in said[0]:
+            first.setdefault(label, spelling)
+        if spelling in caller[0] and label in caller[1] and own.get(label, "") in spelling:
             own[label] = spelling
     chosen: Final = {**first, **own} if system_values else own
-    return {label: value for label, value in chosen.items() if label != value and label in all_hidden}
+    return {label: value for label, value in chosen.items() if label != value and label in said[1]}
 
 
 def _sendable(entry: _Entry) -> _Entry:
@@ -326,64 +416,100 @@ def _text_slot(holder: object, name: str) -> Iterator[Slot]:
         yield value, functools.partial(write_field, holder, name)
 
 
-def _list_slots(entries: object) -> Iterator[Slot]:
-    """Plain strings that stand directly in a list."""
-    listed: Final = as_array(entries)
+def _place(write: Callable[[str], None]) -> tuple[int, object]:
+    """Where a slot writes to, so that no text is collected twice."""
+    if not isinstance(write, functools.partial):
+        return id(write), None
+    holder: Final[object] = getattr(write.func, "__self__", None)
+    arguments: Final[tuple[object, ...]] = write.args
+    if holder is None:
+        return id(arguments[0]), arguments[1]
+    return id(holder), arguments[0]
+
+
+def _held_slots(
+    held: Sequence[tuple[MutableRequest, str, object]], data: MutableRequest, key_hash: str | None
+) -> Iterator[Slot]:
+    """The identifiers of a request, bar the key hash LiteLLM wrote into `user` itself."""
+    for payload, name, _ in held:
+        if payload is not data or name != "user" or key_hash is None:
+            yield from _text_slot(payload, name)
+
+
+def _children(node: object) -> Sequence[tuple[object, object, Callable[[str], None]]]:
+    """The entries of a JSON object or list worth reading: key, value and the write that replaces the value."""
+    fields: Final = as_object(node)
+    if fields is not None:
+        if fields.get("type") in ("thinking", "redacted_thinking"):
+            return ()
+        protocol: Final = _PROTOCOL_KEYS if any(mark in fields for mark in _PROTOCOL_MARKS) else frozenset[str]()
+        image: Final = ("result",) if fields.get("type") == "image_generation_call" else ()
+        skipped: Final = _NEVER_TEXT_KEYS.union(protocol, image)
+        return tuple(
+            (key, value, functools.partial(fields.__setitem__, key))
+            for key, value in fields.items()
+            if key not in skipped
+        )
+    listed: Final = as_array(node)
     if listed is None:
-        return
-    for index, entry in enumerate(listed):
-        if isinstance(entry, str) and entry:
-            yield entry, functools.partial(listed.__setitem__, index)
+        return ()
+    return tuple((None, value, functools.partial(listed.__setitem__, index)) for index, value in enumerate(listed))
+
+
+def _entry_slots(entry: object) -> Iterator[tuple[bool, Slot]]:
+    """Every string of a message or input item except protocol and binary fields, and whether it is a tool
+    definition. Walks content and tool output of any shape, so a new kind of block is hidden too.
+    """
+    pending: Final[list[tuple[object, bool, int, int]]] = [(entry, False, 0, 0)]  # mutable-ok: local queue
+    cursor = 0  # rebind-ok: advances through the queue
+    while cursor < len(pending):
+        node, definition, lists, depth = pending[cursor]
+        cursor += 1
+        nested = lists + (as_array(node) is not None)
+        if nested > MAX_CONTENT_DEPTH or depth > MAX_JSON_DEPTH:
+            raise RequestTooDeep("content")
+        for key, value, write in _children(node):
+            private = definition or key == "tools"
+            if isinstance(value, str) and value:
+                yield private, (value, write)
+            elif value:
+                pending.append((value, private, nested, depth + 1))
 
 
 def _metadata_slots(data: MutableRequest) -> Iterator[Slot]:
     """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
     own: Final = as_object(data.get("metadata"))
+    extra: Final = as_object(data.get("extra_body"))
+    leaves: Final[list[Slot]] = []  # mutable-ok: the shared walker appends to it
+    collect_json_leaves(extra.get("metadata") if extra else None, leaves, strict=True)
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         requester = as_object(holder.get("requester_metadata")) if holder else None
-        for key, value in tuple((requester or {}).items()):
-            yield from _text_slot(requester, key)
-            if own is not None and own.get(key) == value:
-                yield from _text_slot(own, key)
-
-
-def _part_slots(part: object) -> Iterator[Slot]:
-    kind: Final = read_field(part, "type")
-    named: Final = {"search_result": ("title", "source"), "input_file": ("filename",)}.get(str(kind), ())
-    for name in ("refusal", "transcript", *named):
-        yield from _text_slot(part, name)
-    yield from _text_slot(read_field(part, "file"), "filename")
-    if kind in ("server_tool_use", "mcp_tool_use"):
-        leaves: Final[list[Slot]] = []  # mutable-ok: the shared walker appends to it
-        collect_json_leaves(read_field(part, "input"), leaves, strict=True)
-        yield from leaves
+        if requester is None:
+            continue
+        collect_json_leaves(requester, leaves, strict=True)
+        for key, value in requester.items():
+            if own is not None and own is not requester and own.get(key) == value:
+                leaves.extend(_text_slot(own, key))
+                collect_json_leaves(own[key], leaves, strict=True)
+    yield from leaves
 
 
 def _unwalked_slots(data: MutableRequest) -> tuple[Sequence[Slot], Sequence[Slot]]:
     """Text the shared walker leaves out, split like it: what the caller can see, and what they cannot."""
     visible: Final[list[Slot]] = []  # mutable-ok: the shared walkers append to it
-    privileged: Final = list(_metadata_slots(data))
+    privileged: Final[list[Slot]] = []  # mutable-ok: the shared walkers append to it
     for payload in (data, as_object(data.get("extra_body"))):
         for name in ("stop", "stop_sequences"):
             privileged.extend(_text_slot(payload, name))
-            privileged.extend(_list_slots(read_field(payload, name)))
+            collect_json_leaves(read_field(payload, name), privileged, strict=True)
         for tool in read_list(payload, "tools"):
             privileged.extend(_text_slot(tool, "server_description"))
+        collect_json_leaves(read_field(payload, "documents"), visible, strict=True)
         for entry in (*read_list(payload, "messages"), *read_list(payload, "input")):
-            if isinstance(entry, str):
-                continue
-            for name in ("refusal", "reasoning_content", "error"):
-                visible.extend(_text_slot(entry, name))
-            visible.extend(_text_slot(read_field(entry, "audio"), "transcript"))
-            for name in ("action", "actions"):
-                collect_json_leaves(read_field(entry, name), visible, strict=True)
-            for tool in read_list(entry, "tools"):
-                privileged.extend(_text_slot(tool, "description"))
-            visible.extend(_list_slots(read_field(entry, "content")))
-            for part in read_list(entry, "content"):
-                if not isinstance(part, str):
-                    visible.extend(_part_slots(part))
+            of_system = read_field(entry, "role") in PRIVILEGED_ROLES
+            for definition, slot in _entry_slots(entry):
+                (privileged if of_system or definition else visible).append(slot)
     return tuple(visible), tuple(privileged)
 
 
@@ -685,18 +811,32 @@ class OpamiProtectGuardrail(CustomGuardrail):
         except Exception:  # noqa: BLE001  # fail closed: any other failure must refuse the request
             raise self._refusal("the API could not be reached or its answer could not be read") from None
 
-    def _locate(self, data: MutableRequest, key_hash: str | None) -> tuple[Sequence[Slot], Sequence[Slot]]:
-        if key_hash is not None:
-            del data["user"]  # rebind-ok: put back below
+    def _locate(
+        self, data: MutableRequest, key_hash: str | None
+    ) -> tuple[Sequence[Slot], Sequence[Slot], Sequence[Slot]]:
+        """The texts of a request: identifiers and metadata, what only the application wrote, what the caller sees."""
+        payloads: Final = tuple(payload for payload in (data, as_object(data.get("extra_body"))) if payload)
+        held: Final = tuple(
+            (payload, name, payload.pop(name))
+            for payload, name in itertools.product(payloads, _IDENTIFIERS)
+            if name in payload
+        )
         try:
             visible, privileged = locate_request_texts(data)
             other_visible, other_privileged = _unwalked_slots(data)
+            metadata: Final = tuple(_metadata_slots(data))
         except RequestTooDeep:
             raise self._refusal("the request nests text too deep to check") from None
         finally:
-            if key_hash is not None:
-                data["user"] = key_hash  # rebind-ok: put back as it was
-        return (*visible, *other_visible), (*privileged, *other_privileged)
+            for payload, name, value in held:
+                payload[name] = value
+        identifiers: Final = tuple(_held_slots(held, data, key_hash))
+        taken: Final = {_place(write) for _, write in (*visible, *privileged, *metadata)}
+        return (
+            (*identifiers, *metadata),
+            (*privileged, *(slot for slot in other_privileged if _place(slot[1]) not in taken)),
+            (*visible, *(slot for slot in other_visible if _place(slot[1]) not in taken)),
+        )
 
     async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
@@ -712,8 +852,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
 
     async def _hide_texts(self, data: MutableRequest, key_hash: str | None) -> Mapping[str, str]:
         """Writes the labelled texts into `data` and returns what may be restored in the answer."""
-        visible, privileged = self._locate(data, key_hash)
-        slots: Final = (*privileged, *visible)
+        sealed, privileged, visible = self._locate(data, key_hash)
+        slots: Final = (*privileged, *sealed, *visible)
         if not slots:
             return MappingProxyType({})
         texts: Final = tuple(_readable(text) for text, _ in slots)
@@ -723,11 +863,14 @@ class OpamiProtectGuardrail(CustomGuardrail):
             if replacement != text:
                 write(replacement)
         _update_logged_copies(data)
+        shown: Final = len(privileged) + len(sealed)
         values: Final = _restorable(
             entries,
-            SEPARATOR.join(texts[len(privileged) :]),
-            SEPARATOR.join(checked[len(privileged) :]),
-            SEPARATOR.join(checked),
+            (
+                SEPARATOR.join((*texts[: len(privileged)], *texts[shown:])),
+                SEPARATOR.join((*checked[: len(privileged)], *checked[shown:])),
+            ),
+            (SEPARATOR.join(texts[shown:]), SEPARATOR.join(checked[shown:])),
             self.restore_system_values,
         )
         plain: Final = SEPARATOR.join(text for text in texts if not _is_json_document(text))
