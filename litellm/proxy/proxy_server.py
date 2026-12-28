@@ -238,6 +238,7 @@ from litellm.proxy.management_helpers.utils import management_endpoint_span_wrap
 from litellm.repositories import database as database_runtime
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories.rust_database import utc_instant
 from litellm.repositories.chunked_in import fetch_in_chunks
 from litellm.router_strategy.auto_router.auto_router_model_naming import (
     GATED_AUTO_ROUTER_CAPABILITIES,
@@ -20172,6 +20173,16 @@ async def model_info_v2(
     )
 
 
+def _model_metric_window(
+    start: datetime | None, end: datetime | None, days: int = DAYS_IN_A_MONTH
+) -> tuple[datetime, datetime]:
+    now: Final = datetime.now(timezone.utc)
+    return (
+        utc_instant(start) if start is not None else now - timedelta(days=days),
+        utc_instant(end) if end is not None else now,
+    )
+
+
 def _model_timing_response(rows: Sequence[Mapping[str, object]]) -> dict[str, object]:
     def point(row: Mapping[str, object]) -> str:
         return str(row["point"])
@@ -20208,15 +20219,13 @@ async def model_streaming_metrics(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    startTime = startTime or datetime.now() - timedelta(days=7)  # show over past week
-    endTime = endTime or datetime.now()
-
-    is_same_day: Final = startTime.date() == endTime.date()
+    start, end = _model_metric_window(startTime, endTime, days=7)
+    is_same_day: Final = start.date() == end.date()
     metrics: Final = database_rows.SpendLogRowsRepository(prisma_client)
     db_response: Final = (
-        await metrics.request_first_token_time(_selected_model_group, startTime)
+        await metrics.request_first_token_time(_selected_model_group, start)
         if is_same_day
-        else await metrics.daily_first_token_time(_selected_model_group, startTime, endTime)
+        else await metrics.daily_first_token_time(_selected_model_group, start, end)
     )
     return _model_timing_response(db_response)
 
@@ -20245,8 +20254,7 @@ async def model_metrics(
             param=None,
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
-    startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
-    endTime = endTime or datetime.now()
+    start, end = _model_metric_window(startTime, endTime)
 
     if api_key is None or api_key == "undefined":
         api_key = "null"
@@ -20255,7 +20263,7 @@ async def model_metrics(
         customer = "null"
 
     db_response: Final = await database_rows.SpendLogRowsRepository(prisma_client).latency_per_token(
-        _selected_model_group, startTime, endTime, api_key, customer
+        _selected_model_group, start, end, api_key, customer
     )
     return _model_timing_response(db_response)
 
@@ -20290,8 +20298,7 @@ async def model_metrics_slow_responses(
     if customer is None or customer == "undefined":
         customer = "null"
 
-    startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
-    endTime = endTime or datetime.now()
+    start, end = _model_metric_window(startTime, endTime)
 
     alerting_threshold = (
         proxy_logging_obj.slack_alerting_instance.alerting_threshold or DEFAULT_SLACK_ALERTING_THRESHOLD
@@ -20299,7 +20306,7 @@ async def model_metrics_slow_responses(
     alerting_threshold = int(alerting_threshold)
 
     return await database_rows.SpendLogRowsRepository(prisma_client).slow_model_responses(
-        alerting_threshold, _selected_model_group, startTime, endTime, api_key, customer
+        alerting_threshold, _selected_model_group, start, end, api_key, customer
     )
 
 
@@ -20328,11 +20335,10 @@ async def model_metrics_exceptions(
             code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         )
 
-    startTime = startTime or datetime.now() - timedelta(days=DAYS_IN_A_MONTH)
-    endTime = endTime or datetime.now()
+    start, end = _model_metric_window(startTime, endTime)
 
     db_response: Final = await database_rows.ErrorLogsRowsRepository(prisma_client).model_exception_counts(
-        startTime, endTime, _selected_model_group
+        start, end, _selected_model_group
     )
     response: Final[list[dict]] = []
     exception_types: Final = set()

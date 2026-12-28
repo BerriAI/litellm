@@ -3,7 +3,7 @@ from collections.abc import Iterator
 from typing import Final
 
 import pytest
-from integration._support.client import Gateway, object_value
+from integration._support.client import Gateway, list_value, object_value
 from integration._support.database import write_rows
 from pydantic import JsonValue
 
@@ -162,3 +162,61 @@ def test_error_totals_count_every_failed_request_and_keep_counts_by_type(gateway
     data: Final = object_value(_metrics(gateway, metric_group, "metrics/exceptions", api_key="b", customer="u"))
     assert data["data"] == [{"model": "local", "total_exceptions": 3, "Timeout": 2, "Limited": 1}]
     assert data["exception_types"] in (["Timeout", "Limited"], ["Limited", "Timeout"])
+
+
+@pytest.mark.parametrize("route", ["metrics", "metrics/slow_responses", "streaming_metrics", "metrics/exceptions"])
+def test_an_explicit_metric_start_excludes_a_request_one_microsecond_before_it(
+    gateway: Gateway, metric_group: str, route: str
+) -> None:
+    second: Final = "10:10:00" if route == "metrics/exceptions" else "09:30:00"
+    instant: Final = f"2025-04-10T{second}"
+    at: Final = _metrics(gateway, metric_group, route, startTime=f"{instant}Z")
+    just_after: Final = _metrics(gateway, metric_group, route, startTime=f"{instant}.000001Z")
+    after: Final = _metrics(gateway, metric_group, route, startTime=f"{instant}.001Z")
+    assert at != after
+    assert just_after == after
+
+
+def test_equivalent_offsets_choose_the_same_first_token_series(gateway: Gateway, metric_group: str) -> None:
+    utc: Final = _metrics(
+        gateway, metric_group, "streaming_metrics", startTime="2025-04-10T08:00:00Z", endTime="2025-04-11T01:10:00Z"
+    )
+    shifted: Final = _metrics(
+        gateway,
+        metric_group,
+        "streaming_metrics",
+        startTime="2025-04-10T04:00:00-04:00",
+        endTime="2025-04-10T21:10:00-04:00",
+    )
+    assert len(list_value(object_value(utc)["data"])) == 2
+    assert shifted == utc
+
+
+@pytest.mark.parametrize("route", ["metrics", "metrics/slow_responses", "streaming_metrics", "metrics/exceptions"])
+def test_default_metric_windows_include_recent_utc_requests_regardless_of_host_timezone(
+    gateway: Gateway, route: str
+) -> None:
+    group: Final = uuid.uuid4().hex
+    try:
+        write_rows(
+            """WITH sample AS (
+                   SELECT %s::text AS marker, (now() AT TIME ZONE 'UTC') - interval '1 hour' AS started
+               ), errors AS (
+                   INSERT INTO "LiteLLM_ErrorLogs"
+                       (request_id, "startTime", "endTime", model_group, litellm_model_name, exception_type)
+                   SELECT marker, started, started + interval '1 second', marker, 'local', 'Timeout' FROM sample
+               )
+               INSERT INTO "LiteLLM_SpendLogs"
+                 (request_id, call_type, "startTime", "endTime", "completionStartTime", api_base,
+                  model_group, model, cache_hit, api_key, completion_tokens)
+               SELECT marker, 'completion', started, started + interval '1 second', started + interval '0.25 second',
+                      '', marker, 'local', 'False', marker, 1 FROM sample""",
+            (group,),
+        )
+        response: Final = gateway.request("GET", f"/model/{route}", params={"_selected_model_group": group})
+        assert response.status_code == 200
+        payload: Final = response.json()
+        assert len(list_value(payload if isinstance(payload, list) else object_value(payload)["data"])) == 1, route
+    finally:
+        write_rows('DELETE FROM "LiteLLM_ErrorLogs" WHERE model_group = %s', (group,))
+        write_rows('DELETE FROM "LiteLLM_SpendLogs" WHERE model_group = %s', (group,))
