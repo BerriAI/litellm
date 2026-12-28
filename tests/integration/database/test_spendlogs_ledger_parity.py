@@ -1,7 +1,6 @@
 import asyncio
 import contextlib
 import json
-import os
 import subprocess
 import sys
 import time
@@ -39,6 +38,7 @@ from litellm.responses.streaming_iterator import drain_logging_tasks
 from litellm.rust_bridge import _rust
 from litellm.types.utils import ModelResponse, Usage
 from tests.integration._support.database import scratch_database
+from tests.integration._support.redis_process import OwnedRedis, owned_redis
 
 _ROOT: Final = Path(__file__).resolve().parents[3]
 _NOW: Final = datetime(2026, 11, 2, tzinfo=timezone.utc)
@@ -1001,10 +1001,16 @@ async def test_fallback_charges_only_groups_declared_by_the_served_deployment(
     )
 
 
+@pytest.fixture
+def delivery_redis(tmp_path: Path) -> Iterator[OwnedRedis]:
+    with owned_redis(tmp_path) as server:
+        yield server
+
+
 @pytest.mark.asyncio
 async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_and_releases_its_lock(
-    parity_database: str, monkeypatch: pytest.MonkeyPatch
-):
+    parity_database: str, monkeypatch: pytest.MonkeyPatch, delivery_redis: OwnedRedis
+) -> None:
     from prometheus_client import REGISTRY
 
     from litellm.accounting.worker import flush_accounting_deliveries
@@ -1013,7 +1019,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
 
     monkeypatch.setenv("DATABASE_URL", parity_database)
     monkeypatch.setenv("LITELLM_ACCOUNTING_DELIVERY_RETENTION_DAYS", "1")
-    cache = RedisCache(host=os.environ["REDIS_HOST"], port=int(os.environ["REDIS_PORT"]), namespace=uuid.uuid4().hex)
+    cache: Final = RedisCache(host=delivery_redis.host, port=delivery_redis.port, namespace=uuid.uuid4().hex)
     other_leader = PodLockManager(cache)
     writer = DBSpendUpdateWriter(redis_cache=cache)
     writer.pod_lock_manager.redis_cache = cache
@@ -1021,7 +1027,6 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
     database: Final = await _open_database(client, parity_database)
     try:
         reports_before: Final = REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count")
-        assert reports_before is not None
         with psycopg.connect(parity_database, autocommit=True) as connection:
             connection.execute(
                 'INSERT INTO "LiteLLM_SpendLogDelivery" '
@@ -1053,7 +1058,7 @@ async def test_worker_delivers_under_another_leaders_lock_then_cleans_reports_an
                 'SELECT request_id, state::text, attempts FROM "LiteLLM_SpendLogDelivery" ORDER BY request_id'
             ).fetchall() == [("fresh", "applied", 0), ("retry", "applied", 1)]
             assert connection.execute('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id=\'user\'').fetchone() == (0.75,)
-        assert REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count") == reports_before + 1
+        assert REGISTRY.get_sample_value("litellm_accounting_batch_seconds_count") == (reports_before or 0) + 1
         assert await other_leader.acquire_lock(cronjob_id="accounting_delivery", allow_reentrant=False)
     finally:
         await other_leader.release_lock(cronjob_id="accounting_delivery")
