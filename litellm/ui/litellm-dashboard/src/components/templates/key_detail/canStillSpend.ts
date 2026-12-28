@@ -22,7 +22,13 @@ export const canStillSpend = (budgets: readonly AppliedBudget[], keyThrottlesOnB
       : [{ budget, spend: budget.spend, remaining: Math.max(0, budget.maxBudget - budget.spend) }],
   );
   if (measured.length === 0) return { kind: "unmeasured" };
-  const tightest = measured.reduce((least, next) => (next.remaining < least.remaining ? next : least));
+  const tightest = measured.reduce((least, next) => {
+    const tieBlocksInstead =
+      next.remaining === least.remaining &&
+      budgetThrottles(least.budget, keyThrottlesOnBudget) &&
+      !budgetThrottles(next.budget, keyThrottlesOnBudget);
+    return next.remaining < least.remaining || tieBlocksInstead ? next : least;
+  });
   return { kind: "measured", ...tightest, throttles: budgetThrottles(tightest.budget, keyThrottlesOnBudget) };
 };
 
