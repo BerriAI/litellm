@@ -1169,7 +1169,7 @@ async def test_bridged_chat_stream_keeps_the_upstream_headers_when_its_output_ca
         ({"extra_body": {"store": False}}, {"store": False}, False),
         ({"store": False, "extra_body": {"store": True}}, {"store": True}, False),
         ({"store": True, "extra_body": {"store": False}}, {"store": False}, False),
-        ({"store": False, "conversation": "conv_prior"}, {"store": False}, False),
+        ({"store": False, "conversation": "conv_prior"}, {"store": False, "conversation": "conv_prior"}, False),
         ({"store": False, "truncation": "auto"}, {"store": False, "truncation": "auto"}, True),
         ({"previous_response_id": None}, {}, False),
         ({"previous_response_id": "resp_prior", "additional_drop_params": ["previous_response_id"]}, {}, False),
@@ -2666,8 +2666,84 @@ def test_extract_extra_body_params_reasoning_effort_override():
     # store should be extracted to top-level
     assert result["store"] is False
 
-    # extra_body should no longer be in optional_params (it was popped)
-    assert "extra_body" not in result
+    # Unsupported keys stay in extra_body
+    assert result["extra_body"] == {"custom_param": "will_stay_in_extra_body"}
+
+
+def test_transform_request_forwards_unknown_extra_body_keys_and_lifts_supported_params():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    caller_extra_body = {
+        "store": False,
+        "access_programs": {"cyber": "standard"},
+    }
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": caller_extra_body},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert request_data["extra_body"] == {"access_programs": {"cyber": "standard"}}
+    assert caller_extra_body == {"store": False, "access_programs": {"cyber": "standard"}}
+
+
+def test_transform_request_omits_extra_body_when_all_keys_are_lifted():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={"extra_body": {"store": False}},
+        litellm_params={"custom_llm_provider": "openai"},
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["store"] is False
+    assert "extra_body" not in request_data
+
+
+def test_transform_request_merges_litellm_params_and_optional_params_extra_body():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        LiteLLMResponsesTransformationHandler,
+    )
+
+    handler = LiteLLMResponsesTransformationHandler()
+    request_data = handler.transform_request(
+        model="gpt-6-sol",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {
+                "access_programs": {"cyber": "override"},
+                "request_flag": True,
+            }
+        },
+        litellm_params={
+            "custom_llm_provider": "openai",
+            "extra_body": {
+                "access_programs": {"cyber": "standard"},
+                "deployment_flag": "kept",
+            },
+        },
+        headers={},
+        litellm_logging_obj=MagicMock(),
+    )
+
+    assert request_data["extra_body"] == {
+        "access_programs": {"cyber": "override"},
+        "deployment_flag": "kept",
+        "request_flag": True,
+    }
 
 
 @pytest.mark.parametrize(
