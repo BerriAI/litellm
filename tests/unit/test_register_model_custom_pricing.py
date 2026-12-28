@@ -2941,6 +2941,83 @@ def test_an_unset_cache_price_keeps_its_long_context_rate_beside_a_non_token_pri
         del router
 
 
+@pytest.mark.parametrize(
+    ("backend_model", "provider", "cache_prices", "threshold_rate_field", "cache_tokens", "non_token_price"),
+    [
+        pytest.param(
+            "gemini/gemini-3.1-pro-preview",
+            "gemini",
+            {"cache_read_input_token_cost": 1e-07},
+            "cache_read_input_token_cost_above_200k_tokens",
+            {"prompt_tokens_details": PromptTokensDetailsWrapper(cached_tokens=275_000, text_tokens=1_000)},
+            {"input_cost_per_image": 0.001},
+            id="gemini-read-beside-image-price",
+        ),
+        pytest.param(
+            "gemini/gemini-3.1-pro-preview",
+            "gemini",
+            {"cache_read_input_token_cost": 1e-07},
+            "cache_read_input_token_cost_above_200k_tokens",
+            {"prompt_tokens_details": PromptTokensDetailsWrapper(cached_tokens=275_000, text_tokens=1_000)},
+            {"search_context_cost_per_query": {"search_context_size_medium": 0.01}},
+            id="gemini-read-beside-search-price",
+        ),
+        pytest.param(
+            "anthropic/claude-haiku-5-5",
+            "anthropic",
+            {"cache_read_input_token_cost": 2e-08, "cache_creation_input_token_cost": 3e-07},
+            "cache_creation_input_token_cost_above_100k_tokens",
+            {"cache_creation_input_tokens": 275_000},
+            {"input_cost_per_image": 0.001},
+            id="haiku-write-beside-image-price",
+        ),
+    ],
+)
+def test_model_info_keeps_the_long_context_cache_rate_billing_charges_without_an_input_price(
+    backend_model: str,
+    provider: str,
+    cache_prices: dict[str, float],
+    threshold_rate_field: str,
+    cache_tokens: dict[str, object],
+    non_token_price: dict[str, object],
+) -> None:
+    """A deployment with a cache price and an image or search price but no input price is billed from the cost map,
+    so the model info its budget is checked against must show the long-context cache rate the bill uses."""
+    deployment_id: Final = "cache-price-beside-non-token-price-without-input-price"
+    model: Final = backend_model.removeprefix(f"{provider}/")
+    original_entries: Final = _snapshot_model_cost_entries([model, backend_model, deployment_id])
+    catalog: Final = litellm.get_model_info(model=backend_model)
+    threshold_rate: Final = catalog[threshold_rate_field]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "cache-price-without-input-price",
+                "litellm_params": {"model": backend_model, "api_key": "unused", **cache_prices},
+                "model_info": {"id": deployment_id, **non_token_price},
+            }
+        ]
+    )
+    try:
+        billed: Final = litellm.completion_cost(
+            completion_response=ModelResponse(
+                model=model,
+                usage=Usage(prompt_tokens=276_000, completion_tokens=0, total_tokens=276_000, **cache_tokens),
+            ),
+            model=backend_model,
+            custom_llm_provider=provider,
+            custom_pricing=True,
+            router_model_id=deployment_id,
+        )
+        info: Final = router.get_deployment_model_info(model_id=deployment_id, model_name=backend_model)
+        assert info is not None
+        uncached_rate: Final = catalog[f"input_cost_per_token_{threshold_rate_field.partition('_cost_')[2]}"]
+        assert billed == pytest.approx(1000 * uncached_rate + 275_000 * threshold_rate)
+        assert info[threshold_rate_field] == threshold_rate
+    finally:
+        _restore_model_cost_entries(original_entries)
+        del router
+
+
 def test_an_output_price_in_the_request_keeps_the_deployment_cache_read_price_on_a_long_prompt() -> None:
     deployment_id: Final = "own-cache-read-with-request-price"
     original_entries: Final = _snapshot_model_cost_entries(["gpt-5.4", "openai/gpt-5.4", deployment_id])

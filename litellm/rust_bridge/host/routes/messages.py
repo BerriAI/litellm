@@ -1859,8 +1859,9 @@ def _gateway(
             "custom_llm_provider": resolved_provider,
         }
         logging_obj.model_call_details.setdefault("litellm_params", {})[CallTypes.aanthropic_messages.value] = is_async
-        if kwargs.get("_websearch_interception_converted_stream", False):
-            logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+        logging_obj.model_call_details["websearch_interception_converted_stream"] = bool(
+            kwargs.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+        )
     bridge: Final = _bridged(
         _BridgeTarget(model=model, api_key=api_key, api_base=api_base),
         _BridgeTarget(
@@ -2269,8 +2270,9 @@ def record_agentic_loop(request: Mapping[str, object], custom_llm_provider: str)
         "model": request["model"],
         "custom_llm_provider": custom_llm_provider,
     }
-    if request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False):
-        logger.model_call_details["websearch_interception_converted_stream"] = True
+    logger.model_call_details["websearch_interception_converted_stream"] = bool(
+        request.get(WEBSEARCH_CONVERTED_STREAM_KEY, False)
+    )
 
 
 @dataclass(frozen=True, slots=True)

@@ -985,7 +985,7 @@ class _GoogleTokenFetch:
     in_flight: asyncio.Future[str | UnresolvableSecretReference] | None = None
 
     def start_or_join(self) -> asyncio.Future[str | UnresolvableSecretReference]:
-        if self.in_flight is not None:
+        if self.in_flight is not None and not self.in_flight.done():
             return self.in_flight
         caller_context: Final = contextvars.copy_context()
         fetch: Final = asyncio.get_running_loop().run_in_executor(
@@ -995,8 +995,9 @@ class _GoogleTokenFetch:
         self.in_flight = fetch
         return fetch
 
-    def _land(self, _fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
-        self.in_flight = None
+    def _land(self, fetch: asyncio.Future[str | UnresolvableSecretReference]) -> None:
+        if self.in_flight is fetch:
+            self.in_flight = None
 
 
 @lru_cache(maxsize=256)
@@ -1478,6 +1479,22 @@ def _replayed_when_run_unstreamed(result: object, runs_unstreamed: bool) -> obje
     if not runs_unstreamed or not isinstance(result, TranscriptionResponse):
         return result
     return GuardedTranscriptionReplay(result)
+
+
+def _cached_text_completion_stream(result: object, call_type: str, kwargs: Mapping[str, object]) -> object:
+    from litellm.litellm_core_utils.streaming_handler import CustomStreamWrapper
+    from litellm.text_completions.streaming_iterator import TextCompletionStreamWrapper
+
+    if call_type != CallTypes.atext_completion.value or not isinstance(result, CustomStreamWrapper):
+        return result
+    return TextCompletionStreamWrapper(
+        completion_stream=result,
+        cached_stream=result,
+        custom_llm_provider=result.custom_llm_provider,
+        model=kwargs.get("model"),
+        stream_options=as_str_mapping(kwargs.get("stream_options")),
+        usage_injected_by_proxy=kwargs.get("_litellm_strip_stream_usage") is True,
+    )
 
 
 def _is_converted_stream_result(result: object) -> bool:
@@ -3036,8 +3053,12 @@ def client(original_function):
                     if _is_converted_stream_result(_caching_handler_response.cached_result):
                         logging_obj.stream = True
                         logging_obj.model_call_details["stream"] = True
-                    return _replayed_when_run_unstreamed(
-                        _caching_handler_response.cached_result, transcription_runs_unstreamed
+                    return _cached_text_completion_stream(
+                        _replayed_when_run_unstreamed(
+                            _caching_handler_response.cached_result, transcription_runs_unstreamed
+                        ),
+                        call_type,
+                        modified_kwargs,
                     )
 
                 elif _caching_handler_response.embedding_all_elements_cache_hit is True:
@@ -7217,6 +7238,8 @@ def get_optional_params(
             model=model,
             drop_params=bool(drop_params),
             reasoning_effort_rounding=_reasoning_effort_rounding(model_info),
+            declared_reasoning_efforts=_deployment_reasoning_effort_levels(model_info),
+            allowed_openai_params=allowed_openai_param_names(allowed_openai_params),
         )
     elif custom_llm_provider == "azure":
         _azure_detection_model: Final = base_model or model
@@ -11230,6 +11253,7 @@ class ProviderConfigManager:
             LlmProviders.XAI: (lambda: litellm.XAIChatConfig(), False),
             LlmProviders.ZAI: (lambda: litellm.ZAIChatConfig(), False),
             LlmProviders.BIGMODEL: (ProviderConfigManager._get_bigmodel_chat_config, False),
+            LlmProviders.OPENCODE: (ProviderConfigManager.get_opencode_config, True),
             LlmProviders.OPENCODE_GO: (ProviderConfigManager.get_opencode_go_config, True),
             LlmProviders.LAMBDA_AI: (lambda: litellm.LambdaAIChatConfig(), False),
             LlmProviders.INCEPTION: (lambda: litellm.InceptionChatConfig(), False),
@@ -11428,6 +11452,12 @@ class ProviderConfigManager:
         from litellm.llms.bigmodel.chat.transformation import BigModelChatConfig
 
         return BigModelChatConfig()
+
+    @staticmethod
+    def get_opencode_config(model: str) -> BaseConfig:
+        from litellm.llms.opencode.chat.transformation import opencode_chat_config
+
+        return opencode_chat_config(model, "opencode")
 
     @staticmethod
     def get_opencode_go_config(model: str) -> BaseConfig:
@@ -11633,6 +11663,17 @@ class ProviderConfigManager:
             return litellm.PerplexityEmbeddingConfig()
         elif litellm.LlmProviders.EDENAI == provider:
             return litellm.EdenAIEmbeddingConfig()
+        elif provider in (litellm.LlmProviders.OPENCODE, litellm.LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.embeddings.transformation import (
+                OpenCodeEmbeddingConfig,
+                OpenCodeGoEmbeddingConfig,
+            )
+
+            return (
+                OpenCodeGoEmbeddingConfig()
+                if provider == litellm.LlmProviders.OPENCODE_GO
+                else OpenCodeEmbeddingConfig()
+            )
         return None
 
     @staticmethod
@@ -11701,10 +11742,17 @@ class ProviderConfigManager:
 
     @staticmethod
     def get_provider_decisions_config(model: str, provider: LlmProviders) -> BaseDecisionsConfig | None:
-        if provider in (LlmProviders.GEMINI, LlmProviders.PERPLEXITY):
+        if provider in (
+            LlmProviders.GEMINI,
+            LlmProviders.PERPLEXITY,
+            LlmProviders.OPENCODE,
+            LlmProviders.OPENCODE_GO,
+        ):
             return {
                 LlmProviders.GEMINI: litellm.GeminiDecisionsConfig,
                 LlmProviders.PERPLEXITY: litellm.PerplexityDecisionsConfig,
+                LlmProviders.OPENCODE: litellm.OpenCodeDecisionsConfig,
+                LlmProviders.OPENCODE_GO: litellm.OpenCodeGoDecisionsConfig,
             }[provider]()
         if provider == LlmProviders.TYPESAFE:
             return litellm.TypeSafeDecisionsConfig()
@@ -11783,11 +11831,16 @@ class ProviderConfigManager:
             from litellm.llms.bigmodel.messages.transformation import BigModelMessagesConfig
 
             return BigModelMessagesConfig()
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.common_utils import go_endpoint
-            from litellm.llms.opencode.messages.transformation import OpenCodeGoMessagesConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.messages.transformation import (
+                OpenCodeGoMessagesConfig,
+                OpenCodeMessagesConfig,
+            )
 
-            return OpenCodeGoMessagesConfig() if go_endpoint(model) == "/v1/messages" else None
+            if opencode_endpoint(model, provider.value) != "/v1/messages":
+                return None
+            return OpenCodeGoMessagesConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeMessagesConfig()
         model_lower: Final = model.lower()
         if litellm.LlmProviders.ANTHROPIC == provider:
             return litellm.AnthropicMessagesConfig()
@@ -11909,6 +11962,12 @@ class ProviderConfigManager:
             from litellm.llms.xai.audio_transcription.transformation import XAIAudioTranscriptionConfig
 
             return XAIAudioTranscriptionConfig()
+        elif provider == litellm.LlmProviders.OPENCODE:
+            from litellm.llms.opencode.audio_transcription.transformation import (
+                OpenCodeAudioTranscriptionConfig,
+            )
+
+            return OpenCodeAudioTranscriptionConfig()
         elif litellm.LlmProviders.OPENAI == provider:
             if "gpt-transcribe" in (model, base_model):
                 from litellm.llms.openai.transcriptions.gpt_transformation import (
@@ -12043,11 +12102,16 @@ class ProviderConfigManager:
             from litellm.llms.bigmodel.responses.transformation import BigModelResponsesAPIConfig
 
             return BigModelResponsesAPIConfig()
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.common_utils import go_endpoint
-            from litellm.llms.opencode.responses.transformation import OpenCodeGoResponsesConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.responses.transformation import (
+                OpenCodeGoResponsesConfig,
+                OpenCodeResponsesConfig,
+            )
 
-            return OpenCodeGoResponsesConfig() if go_endpoint(model or "") == "/v1/responses" else None
+            if opencode_endpoint(model or "", provider.value) != "/v1/responses":
+                return None
+            return OpenCodeGoResponsesConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeResponsesConfig()
         if litellm.LlmProviders.OPENAI == provider:
             return litellm.OpenAIResponsesAPIConfig()
         elif litellm.LlmProviders.AZURE == provider:
@@ -12211,10 +12275,10 @@ class ProviderConfigManager:
         model: str | None,
         provider: LlmProviders,
     ) -> BaseLLMModelInfo | None:
-        if provider == LlmProviders.OPENCODE_GO:
-            from litellm.llms.opencode.chat.transformation import OpenCodeGoChatConfig
+        if provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.chat.transformation import OpenCodeChatConfig, OpenCodeGoChatConfig
 
-            return OpenCodeGoChatConfig()
+            return OpenCodeGoChatConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeChatConfig()
         if LlmProviders.FIREWORKS_AI == provider:
             return litellm.FireworksAIConfig()
         elif LlmProviders.BASETEN == provider:
@@ -13150,10 +13214,14 @@ class ProviderConfigManager:
             )
 
             return DashScopeTextToSpeechConfig()
-        elif litellm.LlmProviders.OPENROUTER == provider:
+        elif provider in (litellm.LlmProviders.OPENROUTER, litellm.LlmProviders.OPENCODE):
+            from litellm.llms.opencode.audio_speech.transformation import OpenCodeTextToSpeechConfig
             from litellm.llms.openrouter.text_to_speech.transformation import OpenRouterTextToSpeechConfig
 
-            return OpenRouterTextToSpeechConfig()
+            return {
+                litellm.LlmProviders.OPENROUTER: OpenRouterTextToSpeechConfig,
+                litellm.LlmProviders.OPENCODE: OpenCodeTextToSpeechConfig,
+            }[provider]()
         return None
 
     @staticmethod
@@ -13177,6 +13245,18 @@ class ProviderConfigManager:
             if not uses_vertex_gemini_api(model, litellm_params):
                 return None
             return VertexAIGoogleGenAIConfig()
+        elif provider in (LlmProviders.OPENCODE, LlmProviders.OPENCODE_GO):
+            from litellm.llms.opencode.common_utils import opencode_endpoint
+            from litellm.llms.opencode.google_genai.transformation import (
+                OpenCodeGoGoogleGenAIConfig,
+                OpenCodeGoogleGenAIConfig,
+            )
+
+            if opencode_endpoint(model, provider.value) != "/v1beta/models":
+                return None
+            return (
+                OpenCodeGoGoogleGenAIConfig() if provider == LlmProviders.OPENCODE_GO else OpenCodeGoogleGenAIConfig()
+            )
         return None
 
 

@@ -20,6 +20,7 @@ loop calls it.
 import asyncio
 import urllib.parse
 from collections.abc import Awaitable, Callable
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -28,7 +29,7 @@ from typing import TYPE_CHECKING, Final, Protocol
 
 from cryptography.hazmat.primitives.serialization import Encoding, NoEncryption, PrivateFormat, pkcs12
 
-from litellm._internal_context import current_request_parent_otel_span
+from litellm._internal_context import current_service_call_requests, request_parent_otel_span_in
 from litellm._logging import verbose_proxy_logger
 from litellm._service_logger import ServiceTypes
 from litellm.proxy.db.db_span import db_event_metadata
@@ -162,6 +163,8 @@ class DatabaseServiceHooks(Protocol):
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         event_metadata: dict[str, str] | None = None,  # mutable-ok: matches the ServiceLogging hook signature
+        *,
+        traces_only: bool = False,
     ) -> None: ...
 
     async def async_service_failure_hook(
@@ -174,6 +177,8 @@ class DatabaseServiceHooks(Protocol):
         start_time: datetime | None = None,
         end_time: datetime | None = None,
         event_metadata: dict[str, str] | None = None,  # mutable-ok: matches the ServiceLogging hook signature
+        *,
+        traces_only: bool = False,
     ) -> None: ...
 
 
@@ -188,7 +193,8 @@ class ServiceLoggingEvents:
     Rust calls ``record`` from its own threads once per round trip, so the hook is
     handed to the proxy's event loop rather than awaited here. A read a request made
     is recorded inside that request's ``contextvars`` context, so its event parents
-    under the request span.
+    under the request span. A call made for several requests is counted once and
+    traced in each of their contexts.
     """
 
     loop: asyncio.AbstractEventLoop
@@ -206,28 +212,31 @@ class ServiceLoggingEvents:
         service_logging: Final = self.service_logging()
         if service_logging is None:
             return
-        parent_otel_span: Final = current_request_parent_otel_span()
         start_time: Final = datetime.fromtimestamp(started_at, tz=timezone.utc).astimezone().replace(tzinfo=None)
-        hook: Final = (
-            service_logging.async_service_success_hook(
-                service=ServiceTypes.DB,
-                call_type=call_type,
-                parent_otel_span=parent_otel_span,
-                duration=duration_seconds,
-                start_time=start_time,
-                end_time=start_time + timedelta(seconds=duration_seconds),
-                event_metadata=db_event_metadata(table, operation),
+        end_time: Final = start_time + timedelta(seconds=duration_seconds)
+        for position, request in enumerate(current_service_call_requests() or (copy_context(),)):
+            hook = (
+                service_logging.async_service_success_hook(
+                    service=ServiceTypes.DB,
+                    call_type=call_type,
+                    parent_otel_span=request_parent_otel_span_in(request),
+                    duration=duration_seconds,
+                    start_time=start_time,
+                    end_time=end_time,
+                    event_metadata=db_event_metadata(table, operation),
+                    traces_only=position > 0,
+                )
+                if failure is None
+                else service_logging.async_service_failure_hook(
+                    error=NativeDatabaseError(failure),
+                    service=ServiceTypes.DB,
+                    call_type=call_type,
+                    parent_otel_span=request_parent_otel_span_in(request),
+                    duration=duration_seconds,
+                    start_time=start_time,
+                    end_time=end_time,
+                    event_metadata=db_event_metadata(table, operation),
+                    traces_only=position > 0,
+                )
             )
-            if failure is None
-            else service_logging.async_service_failure_hook(
-                error=NativeDatabaseError(failure),
-                service=ServiceTypes.DB,
-                call_type=call_type,
-                parent_otel_span=parent_otel_span,
-                duration=duration_seconds,
-                start_time=start_time,
-                end_time=start_time + timedelta(seconds=duration_seconds),
-                event_metadata=db_event_metadata(table, operation),
-            )
-        )
-        _ = self.loop.call_soon_threadsafe(self.loop.create_task, hook)
+            _ = self.loop.call_soon_threadsafe(self.loop.create_task, hook, context=request)
