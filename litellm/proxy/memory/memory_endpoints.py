@@ -207,7 +207,7 @@ async def _is_team_admin_for(prisma_client: "PrismaClient", user_api_key_dict: U
 
 def _is_unique_violation(exc: Exception) -> bool:
     if isinstance(exc, transactions.QueryFailure):
-        return exc.sqlstate == "23505"
+        return isinstance(exc, transactions.UniqueViolation)
     return is_unique_violation(exc) or "unique" in str(exc).lower() or "P2002" in str(exc)
 
 

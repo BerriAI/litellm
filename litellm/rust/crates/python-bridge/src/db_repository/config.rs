@@ -252,7 +252,7 @@ impl RustConfigRepository {
     }
 
     #[pyo3(signature = (param_name, param_value))]
-    fn insert_if_absent<'py>(
+    fn insert<'py>(
         &self,
         py: Python<'py>,
         param_name: String,
@@ -266,10 +266,10 @@ impl RustConfigRepository {
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .insert_if_absent(&param_name, param_value.as_deref())
+                    .insert(&param_name, param_value.as_deref())
                     .await
                     .map_err(map_error)?;
-                Ok(row.map(super::record_json))
+                Ok(super::record_json(row))
             })?,
         )
     }

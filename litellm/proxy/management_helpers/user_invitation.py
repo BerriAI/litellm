@@ -90,9 +90,7 @@ async def _insert_invitation_after_any_concurrent_inviter_insert(
     )
     try:
         return await insert()
-    except transactions.QueryFailure as failure:
-        if failure.sqlstate != "23505":
-            raise
+    except transactions.UniqueViolation:
         return await insert()
 
 
@@ -152,7 +150,9 @@ async def create_invitation_for_user(
     except Exception as e:
         message: Final = str(e)
         foreign_key: Final = (
-            e.sqlstate == "23503" if isinstance(e, transactions.QueryFailure) else _FOREIGN_KEY_FAILURE in message
+            isinstance(e, transactions.ForeignKeyViolation)
+            if isinstance(e, transactions.QueryFailure)
+            else _FOREIGN_KEY_FAILURE in message
         )
         if foreign_key and (
             e.constraint in _INVITER_FOREIGN_KEYS

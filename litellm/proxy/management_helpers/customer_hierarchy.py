@@ -1647,9 +1647,9 @@ class CustomerHierarchy:
         except transactions.QueryFailure as error:
             if error.transaction_expired:
                 return Failure(ErrorCode.TRANSACTION_TIMEOUT)
-            if error.sqlstate == "23505":
+            if isinstance(error, transactions.UniqueViolation):
                 return Failure(ErrorCode.ALREADY_EXISTS)
-            if error.sqlstate == "23503":
+            if isinstance(error, transactions.ForeignKeyViolation):
                 return Failure(
                     ErrorCode.HAS_CHILDREN
                     if operation_type is TransactionOperation.DELETE

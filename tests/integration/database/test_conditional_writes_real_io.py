@@ -7,6 +7,7 @@ from typing import Final
 
 import pytest
 from fastapi import HTTPException
+from psycopg import sql
 
 from litellm.proxy.common_utils.periodic_reload_schedule import (
     claim_shared_run,
@@ -25,7 +26,7 @@ from litellm.repositories import transactions
 from litellm.repositories.rows import ConfigRowsRepository, McpServerOauthClientRowsRepository
 from litellm.repositories.strict_cache_refill import release_strict_cache_refill, require_strict_cache_refill
 from tests.integration._support.agent_database import migrated_database
-from tests.integration._support.database import read_rows, write_rows
+from tests.integration._support.database import private_schema, read_rows, write_rows
 from tests.integration._support.database_relay import held_statement_relay, plaintext_database_url
 from tests.integration._support.prisma_clients import connected_proxy_database
 
@@ -138,7 +139,7 @@ async def test_cross_repository_writes_roll_back_together_and_only_a_successful_
             async with transactions.transaction(client) as pending:
                 await ConfigRowsRepository(pending).upsert_setting(name, "2")
                 clients: Final = McpServerOauthClientRowsRepository(pending)
-                assert await clients.insert_if_absent(name, "{}")
+                assert await clients.insert(name, "{}")
                 assert await clients.record_by_server_id(name)
                 raise RuntimeError("abort both changes")
 
@@ -180,7 +181,7 @@ async def test_an_expired_transaction_cannot_commit_even_when_no_query_is_in_fli
         async def hold_until_released() -> None:
             async with transactions.transaction(client, timeout_ms=150) as tx:
                 await ConfigRowsRepository(tx).upsert_setting(key, "1")
-                competing: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "2"), 5)
+                competing: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert(key, "2"), 5)
                 assert competing and competing.param_value == 2
 
         with pytest.raises(transactions.QueryFailure) as expired:
@@ -188,6 +189,38 @@ async def test_an_expired_transaction_cannot_commit_even_when_no_query_is_in_fli
         assert expired.value.transaction_expired
         current: Final = await ConfigRowsRepository(client).record_by_param_name(key)
         assert current and current.param_value == 2
+
+
+@pytest.mark.asyncio
+async def test_a_duplicate_and_a_missing_parent_remain_distinct_after_rollback() -> None:
+    key: Final = uuid.uuid4().hex
+    with private_schema("LiteLLM_Config", "LiteLLM_MCPServerOAuthClient") as (observer, schema, url):
+        configs: Final = sql.Identifier(schema, "LiteLLM_Config")
+        clients: Final = sql.Identifier(schema, "LiteLLM_MCPServerOAuthClient")
+        observer.execute(
+            sql.SQL(
+                "ALTER TABLE {} ADD CONSTRAINT client_parent FOREIGN KEY (server_id) REFERENCES {} (param_name)"
+            ).format(clients, configs)
+        )
+        async with connected_proxy_database(url) as client:
+            with pytest.raises(transactions.ForeignKeyViolation) as missing:
+                await McpServerOauthClientRowsRepository(client).insert(key, "{}")
+            assert (missing.value.sqlstate, missing.value.constraint) == ("23503", "client_parent")
+            await ConfigRowsRepository(client).insert(key, "1")
+
+            async def write_twice() -> None:
+                async with transactions.transaction(client) as tx:
+                    await McpServerOauthClientRowsRepository(tx).insert(key, "{}")
+                    await ConfigRowsRepository(tx).insert(key, "2")
+
+            with pytest.raises(transactions.UniqueViolation) as duplicate:
+                await write_twice()
+            assert (duplicate.value.sqlstate, duplicate.value.constraint) == ("23505", "LiteLLM_Config_pkey")
+            for error in (missing.value, duplicate.value):
+                assert isinstance(error, transactions.QueryFailure)
+                assert not error.unavailable and not error.requeue_safe
+            assert observer.execute(sql.SQL("SELECT param_value FROM {}").format(configs)).fetchall() == [(1,)]
+            assert observer.execute(sql.SQL("SELECT server_id FROM {}").format(clients)).fetchall() == []
 
 
 @pytest.mark.asyncio
@@ -204,11 +237,12 @@ async def test_a_late_constraint_error_keeps_the_original_sqlstate_and_rolls_bac
         async def violate_constraint() -> None:
             async with transactions.transaction(client) as tx:
                 await ConfigRowsRepository(tx).upsert_setting(key, "1")
-                await McpServerOauthClientRowsRepository(tx).insert_if_absent(key, "false")
+                await McpServerOauthClientRowsRepository(tx).insert(key, "false")
 
         with pytest.raises(transactions.QueryFailure) as failure:
             await violate_constraint()
         assert failure.value.sqlstate == "23514"
+        assert not isinstance(failure.value, (transactions.UniqueViolation, transactions.ForeignKeyViolation))
         assert await ConfigRowsRepository(client).record_by_param_name(key) is None
         assert await McpServerOauthClientRowsRepository(client).record_by_server_id(key) is None
 
@@ -232,7 +266,7 @@ async def test_cancelling_the_owner_releases_its_uncommitted_key(writer: str) ->
             task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
-        replacement: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert_if_absent(key, "true"), 3)
+        replacement: Final = await asyncio.wait_for(ConfigRowsRepository(client).insert(key, "true"), 3)
         assert replacement and replacement.param_value is True
 
 

@@ -5,6 +5,22 @@ from typing import Final, Literal
 from litellm.repositories import rust_database
 from litellm.repositories.rust_database import QueryTransaction
 from litellm.rust_bridge._rust import RustDatabaseFailure as QueryFailure
+from litellm.rust_bridge._rust import RustForeignKeyViolation as ForeignKeyViolation
+from litellm.rust_bridge._rust import RustRecordNotFound as RecordNotFound
+from litellm.rust_bridge._rust import RustUniqueViolation as UniqueViolation
+from litellm.rust_bridge._rust import RustWriteConflict as WriteConflict
+
+__all__ = (
+    "ForeignKeyViolation",
+    "QueryFailure",
+    "QueryTransaction",
+    "RecordNotFound",
+    "UniqueViolation",
+    "WriteConflict",
+    "is_connected",
+    "transaction",
+    "write_scope",
+)
 
 
 def is_connected() -> bool:

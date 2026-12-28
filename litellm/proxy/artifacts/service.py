@@ -835,10 +835,8 @@ async def _created(
                 _recipient_ids(invited),
                 _content(fields),
             )
-    except database_transactions.QueryFailure as error:
-        if error.sqlstate == "23503":
-            return _GONE
-        raise
+    except database_transactions.ForeignKeyViolation:
+        return _GONE
 
 
 async def _invites_after(
@@ -894,10 +892,8 @@ async def _updated(
                 artifact_id, changes, _recipient_ids(invites), _content(fields)
             )
             return NOT_FOUND if updated is None else _Updated(updated, locked[0].storage_url)
-    except database_transactions.QueryFailure as error:
-        if error.sqlstate == "23503":
-            return _GONE
-        raise
+    except database_transactions.ForeignKeyViolation:
+        return _GONE
 
 
 async def _discard_unless_saved(
@@ -1292,10 +1288,8 @@ class Discussion:
                     }
                 )
                 return row.comment_id
-        except database_transactions.QueryFailure as error:
-            if error.sqlstate == "23503":
-                return NOT_FOUND
-            raise
+        except database_transactions.ForeignKeyViolation:
+            return NOT_FOUND
 
     async def resolve(self, ids: tuple[str, ...], resolved: bool) -> bool:
         if not 1 <= len(ids) <= 50:

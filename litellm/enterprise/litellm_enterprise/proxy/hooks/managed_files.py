@@ -1377,10 +1377,8 @@ class _PROXY_LiteLLMManagedFiles(CustomLogger, BaseFileEndpoints):
                     **({"request_tags": Json([_storable_text(tag) for tag in request_tags])} if request_tags else {}),
                 }
             )
-        except database_transactions.QueryFailure as error:
-            if error.sqlstate == "23505":
-                return False
-            raise
+        except database_transactions.UniqueViolation:
+            return False
         return True
 
     @with_service_target(_MANAGED_FILES_TARGET)

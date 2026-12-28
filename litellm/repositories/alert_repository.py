@@ -134,9 +134,7 @@ class AlertRepository:
         }
         try:
             row: Final = await database_rows.AlertRowsRepository(self._prisma_client).create_alert(values)
-        except transactions.QueryFailure as error:
-            if error.sqlstate != "23505":
-                raise
+        except transactions.UniqueViolation:
             existing: Final = await database_rows.AlertRowsRepository(self._prisma_client).record_by_detection_key(
                 key, use_writer=True
             )

@@ -3,7 +3,7 @@
 import json
 import os
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
@@ -197,7 +197,14 @@ def write_grants(holder: Holder, grants: JsonValue) -> None:
 
 
 @contextmanager
-def refused_writes(table: str, condition: sql.Composable, *, at_commit: bool = False) -> Iterator[None]:
+def refused_writes(
+    table: str,
+    condition: sql.Composable,
+    *,
+    at_commit: bool = False,
+    sqlstate: str = "P0001",
+    message: str = "injected write failure",
+) -> Iterator[None]:
     """Postgres itself refuses every insert or update of ``table`` that matches, at the statement or at commit."""
     name: Final = sql.Identifier(f"refuse_{uuid.uuid4().hex}")
     target: Final = sql.Identifier(table)
@@ -206,14 +213,14 @@ def refused_writes(table: str, condition: sql.Composable, *, at_commit: bool = F
         admin.execute(
             sql.SQL(
                 "CREATE FUNCTION {}() RETURNS trigger LANGUAGE plpgsql AS "
-                "$$ BEGIN RAISE EXCEPTION 'injected write failure'; END $$"
+                "$$ BEGIN RAISE EXCEPTION USING ERRCODE = TG_ARGV[0], MESSAGE = TG_ARGV[1]; END $$"
             ).format(name)
         )
         admin.execute(
             sql.SQL(
                 "CREATE CONSTRAINT TRIGGER {} AFTER INSERT OR UPDATE ON {} DEFERRABLE INITIALLY {} "
-                "FOR EACH ROW WHEN ({}) EXECUTE FUNCTION {}()"
-            ).format(name, target, timing, condition, name)
+                "FOR EACH ROW WHEN ({}) EXECUTE FUNCTION {}({}, {})"
+            ).format(name, target, timing, condition, name, sql.Literal(sqlstate), sql.Literal(message))
         )
         try:
             yield

@@ -65,6 +65,14 @@ For a multi-statement writer that used raw SQL, use `Database::transaction_in(De
 
 The five global spend reports with optional filters use `.persistent(false)`. The checked SQL still binds all values. On a connection using the default PostgreSQL plan policy, each call can drop unused predicates and plan for the supplied team and customer. A reusable generic plan can scan the whole date range even for one rare customer. Keep the reader, statement deadline, and transaction unchanged. Check repeated calls on one backend and alternate the filters. The report with two required filters does not need this exception.
 
+## Query failures
+
+For a create that used to raise on a duplicate, use a plain insert and propagate the error. A required returned row uses `fetch_one`. Use `ON CONFLICT` when the operation explicitly skips, adopts, or replaces a conflicting row. Check which unique index can reject it and how the caller distinguishes those outcomes.
+
+`litellm_db::Error::failure()` identifies `DbFailure::UniqueViolation`, `ForeignKeyViolation`, `WriteConflict`, and `NotFound`. The bridge exposes the corresponding subclasses of `transactions.QueryFailure` as `UniqueViolation`, `ForeignKeyViolation`, `WriteConflict`, and `RecordNotFound`. Use the specific exception and check its `constraint` when only one key has special behavior. Keep the SQLSTATE for diagnostics. Connectivity and retry decisions still use `Error::kind()` and its predicates.
+
+Let a failed statement roll back before reading the winner or retrying a transaction. Test the duplicate, an unrelated constraint rejection, and the committed rows on a second connection. A translated database message must not change the outcome.
+
 ## Tests
 
 - Database tests sit inline in `queries.rs` (or in `repository.rs` for policy that spans several queries, such as a transaction), use the `database_pool` fixture from `test_support`, are `#[ignore]`d with the reason `requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database`, and run inside a transaction they never commit, so their fixture rows roll back

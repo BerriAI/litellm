@@ -7524,7 +7524,7 @@ def _user_unique_conflict_message(
 
 
 def _raise_user_unique_conflict(
-    error: "UniqueViolationError | database_transactions.QueryFailure", user_id: object, *, allow_existing: bool
+    error: "UniqueViolationError | database_transactions.UniqueViolation", user_id: object, *, allow_existing: bool
 ) -> NoReturn:
     if allow_existing:
         raise error
@@ -8298,14 +8298,14 @@ class PrismaClient:
                         "Existing users can still sign in."
                     ),
                 )
-        except database_transactions.QueryFailure as failure:
-            if failure.sqlstate == "23505":
-                _raise_user_unique_conflict(failure, db_data["user_id"], allow_existing=allow_existing_user)
-            if failure.sqlstate == "23503" and failure.constraint == "LiteLLM_UserTable_organization_id_fkey":
-                raise _unknown_organization(db_data["organization_id"]) from failure
+        except (database_transactions.UniqueViolation, UniqueViolationError) as failure:
+            _raise_user_unique_conflict(failure, db_data["user_id"], allow_existing=allow_existing_user)
+        except database_transactions.ForeignKeyViolation as foreign_key:
+            if foreign_key.constraint == "LiteLLM_UserTable_organization_id_fkey":
+                raise _unknown_organization(db_data["organization_id"]) from foreign_key
             raise
-        except UniqueViolationError as e:
-            _raise_user_unique_conflict(e, db_data["user_id"], allow_existing=allow_existing_user)
+        except database_transactions.QueryFailure:
+            raise
         except Exception as e:
             if "Foreign key constraint failed on the field: `LiteLLM_UserTable_organization_id_fkey (index)`" in str(e):
                 raise _unknown_organization(db_data["organization_id"]) from e

@@ -7,11 +7,13 @@ from typing import Final, Literal
 
 import httpx
 import pytest
+from integration._support.auth_accounts import refused_writes
 from integration._support.client import Gateway, Scenario, eventually, object_value, string_value
 from integration._support.database import read_rows
 from integration._support.process import isolated_gateway
 from integration._support.wire import Reply, Request, wire_server
 from openai import OpenAI
+from psycopg import sql
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter
 
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
@@ -143,6 +145,37 @@ def _create_policy(gateway: Gateway, cleanups: ExitStack, policy_name: str, guar
         [guardrail_name],
     ), created.text
     return payload.policy_id
+
+
+def test_duplicate_policy_creation_preserves_the_original_version(gateway: Gateway) -> None:
+    name: Final = f"policy-{uuid.uuid4().hex}"
+    with ExitStack() as cleanups:
+        created: Final = gateway.request("POST", "/policies", {"policy_name": name, "description": "first"})
+        assert created.status_code == 200, created.text
+        original: Final = _PolicyResponse.model_validate_json(created.content)
+        cleanups.callback(_delete_policy, gateway, original.policy_id)
+        rejected: Final = gateway.request("POST", "/policies", {"policy_name": name, "description": "second"})
+        assert rejected.status_code == 400, rejected.text
+        assert f"Policy with name '{name}' already exists" in rejected.text
+        assert read_rows(
+            'SELECT policy_id, description, version_number FROM "LiteLLM_PolicyTable" WHERE policy_name = %s',
+            (name,),
+        ) == [{"policy_id": original.policy_id, "description": "first", "version_number": original.version_number}]
+
+
+@pytest.mark.parametrize(
+    ("state", "message", "status"),
+    [("23505", "Policy name taken", 400), ("23514", "This is not a unique constraint failure", 500)],
+)
+def test_policy_creation_uses_the_constraint_type_even_when_the_message_is_misleading(
+    gateway: Gateway, state: str, message: str, status: int
+) -> None:
+    name: Final = f"policy-{uuid.uuid4().hex}"
+    condition: Final = sql.SQL("NEW.policy_name = {}").format(sql.Literal(name))
+    with refused_writes("LiteLLM_PolicyTable", condition, sqlstate=state, message=message):
+        rejected: Final = gateway.request("POST", "/policies", {"policy_name": name})
+    assert rejected.status_code == status, rejected.text
+    assert read_rows('SELECT policy_id FROM "LiteLLM_PolicyTable" WHERE policy_name = %s', (name,)) == []
 
 
 def _create_published_version(

@@ -15,6 +15,7 @@ from litellm.proxy.policy_engine.attachment_registry import get_attachment_regis
 from litellm.proxy.policy_engine.pipeline_executor import PipelineExecutor
 from litellm.proxy.policy_engine.policy_registry import get_policy_registry
 from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories import transactions
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
     PipelineTestRequest,
@@ -205,13 +206,13 @@ async def create_policy(
             created_by=created_by,
         )
         return result
+    except transactions.UniqueViolation as duplicate:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Policy with name '{request.policy_name}' already exists",
+        ) from duplicate
     except Exception as e:
         verbose_proxy_logger.exception("Error creating policy: %s", e)
-        if "unique constraint" in str(e).lower():
-            raise HTTPException(
-                status_code=400,
-                detail=f"Policy with name '{request.policy_name}' already exists",
-            )
         raise HTTPException(status_code=500, detail=str(e))
 
 

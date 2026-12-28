@@ -12528,6 +12528,15 @@ def giveup(e: object) -> bool:
     return result
 
 
+def _decode_tuning_baselines(value: object) -> Mapping[str, str]:
+    decoded: Final = as_str_mapping(
+        _UNTYPED_VALUE.validate_python(json.loads(value)) if isinstance(value, str) else value
+    )
+    if decoded is None:
+        return MappingProxyType({})
+    return MappingProxyType({identity: str(fingerprint) for identity, fingerprint in decoded.items()})
+
+
 class ProxyStartupEvent:
     @staticmethod
     def attach_router_to_prompt_injection_detectors(llm_router: Router | None) -> None:
@@ -12932,42 +12941,18 @@ class ProxyStartupEvent:
     ) -> Mapping[str, str] | None:
         """Read the recorded tuning baselines, recording current routers on the first boot."""
         try:
-            row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
-                TUNING_BASELINE_PARAM_NAME
-            )
+            store: Final = database_rows.ConfigRowsRepository(prisma_client)
+            row: Final = await store.record_by_param_name(TUNING_BASELINE_PARAM_NAME)
             if row is not None:
-                stored: Final = row.param_value
-                decoded: Final = as_str_mapping(
-                    _UNTYPED_VALUE.validate_python(json.loads(stored)) if isinstance(stored, str) else stored
-                )
-                return MappingProxyType(
-                    {
-                        str(identity): str(fingerprint)
-                        for identity, fingerprint in (decoded.items() if decoded is not None else ())
-                    }
-                )
+                return _decode_tuning_baselines(row.param_value)
             snapshot: Final = snapshot_tuning_baselines(deployments)
-            created: Final = await database_rows.ConfigRowsRepository(prisma_client).insert_if_absent(
-                TUNING_BASELINE_PARAM_NAME, json.dumps(dict(snapshot))
-            )
-            if created is not None:
-                verbose_proxy_logger.info("Recorded heuristic-v1 tuning baseline for %s auto-router(s)", len(snapshot))
-                return snapshot
-            competing_row: Final = await database_rows.ConfigRowsRepository(prisma_client).record_by_param_name(
-                TUNING_BASELINE_PARAM_NAME, use_writer=True
-            )
-            competing_value: Final = None if competing_row is None else competing_row.param_value
-            competing_decoded: Final = as_str_mapping(
-                _UNTYPED_VALUE.validate_python(json.loads(competing_value))
-                if isinstance(competing_value, str)
-                else competing_value
-            )
-            return MappingProxyType(
-                {
-                    str(identity): str(fingerprint)
-                    for identity, fingerprint in (competing_decoded.items() if competing_decoded is not None else ())
-                }
-            )
+            try:
+                await store.insert(TUNING_BASELINE_PARAM_NAME, json.dumps(dict(snapshot)))
+            except database_transactions.UniqueViolation:
+                winner: Final = await store.record_by_param_name(TUNING_BASELINE_PARAM_NAME, use_writer=True)
+                return _decode_tuning_baselines(None if winner is None else winner.param_value)
+            verbose_proxy_logger.info("Recorded heuristic-v1 tuning baseline for %s auto-router(s)", len(snapshot))
+            return snapshot
         except Exception as e:  # noqa: BLE001  # enforcement is skipped for this boot; refusing every tuned router on a DB blip is the one outcome the gate forbids
             verbose_proxy_logger.warning("Heuristic-v1 tuning baseline unavailable, gate not enforced this boot: %s", e)
             return None

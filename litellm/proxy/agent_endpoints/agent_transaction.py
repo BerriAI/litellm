@@ -21,7 +21,6 @@ _TRANSACTION_TIMEOUT_MS: Final = 15_000
 _DEADLINE_SECONDS: Final = 20
 # A waiting save holds a connection, and chat needs the rest of the pool.
 _SLOTS: Final = asyncio.Semaphore(4)
-_UNIQUE_VIOLATION: Final = "23505"
 _DEADLOCK_DETECTED: Final = "40P01"
 _LOCK_NOT_AVAILABLE: Final = "55P03"
 _CONTENTION_STATES: Final = (_DEADLOCK_DETECTED, _LOCK_NOT_AVAILABLE)
@@ -47,7 +46,7 @@ def _refusal_for(error: Exception) -> Refused | None:
         return Refused("unreadable_version", "Stored revision cannot be read.")
     if _is_contention(error):
         return Refused("retry_transaction", "Another change holds this agent. Try again.")
-    if is_unique_violation(error) or PrismaDBExceptionHandler.postgres_sqlstate(error) == _UNIQUE_VIOLATION:
+    if is_unique_violation(error):
         taken: Final = Refused("name_conflict", "An agent with this name or ID already exists.")
         return taken if _is_agent_key(error) else None
     if is_outage(error):

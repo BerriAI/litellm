@@ -282,9 +282,7 @@ async def new_budget(
                 "updated_by": user_api_key_dict.user_id or litellm_proxy_admin_name,
             }
         )
-    except transactions.QueryFailure as e:
-        if e.sqlstate != "23505":
-            raise
+    except transactions.UniqueViolation:
         raise HTTPException(
             status_code=400,
             detail={"error": f"Budget with id '{budget_obj.budget_id}' already exists."},

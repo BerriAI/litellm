@@ -89,9 +89,9 @@ class ConfigRowsRepository:
         stored: Final = await self._repository.update_param_value_by_param_name(param_name, param_value)
         return rust_database.decode(ConfigRow, stored)
 
-    async def insert_if_absent(self, param_name: str, param_value: str | None) -> ConfigRow | None:
-        stored: Final = await self._repository.insert_if_absent(param_name, param_value)
-        return rust_database.decode(ConfigRow, stored)
+    async def insert(self, param_name: str, param_value: str | None) -> ConfigRow:
+        stored: Final = await self._repository.insert(param_name, param_value)
+        return ConfigRow.model_validate_json(stored)
 
     async def upsert_setting_with_replacement(
         self, param_name: str, param_value: str | None, new_param_value: str | None

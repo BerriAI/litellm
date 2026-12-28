@@ -457,11 +457,7 @@ async def new_end_user(
         verbose_proxy_logger.exception(
             "litellm.proxy.management_endpoints.customer_endpoints.new_end_user(): Exception occured - %s", e
         )
-        if (
-            isinstance(e, database_transactions.QueryFailure)
-            and e.sqlstate == "23505"
-            and e.constraint == "LiteLLM_EndUserTable_pkey"
-        ):
+        if isinstance(e, database_transactions.UniqueViolation) and e.constraint == "LiteLLM_EndUserTable_pkey":
             raise ProxyException(
                 message=f"Customer already exists, passed user_id={data.user_id}. Please pass a new user_id.",
                 type="bad_request",

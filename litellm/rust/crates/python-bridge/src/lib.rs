@@ -81,7 +81,10 @@ mod _rust {
     #[pymodule_export]
     use crate::cost::{billable_service_tier, cost_per_second};
     #[pymodule_export]
-    use crate::db::{DatabaseEndpoint, RustDatabase, RustDatabaseFailure};
+    use crate::db::{
+        DatabaseEndpoint, RustDatabase, RustDatabaseFailure, RustForeignKeyViolation,
+        RustRecordNotFound, RustUniqueViolation, RustWriteConflict,
+    };
     #[pymodule_export]
     use crate::db_repository::{
         RustAccessGroupRepository, RustAdaptiveRouterSessionRepository,
@@ -336,6 +339,10 @@ mod tests {
                 "DatabaseEndpoint",
                 "RustDatabase",
                 "RustDatabaseFailure",
+                "RustForeignKeyViolation",
+                "RustRecordNotFound",
+                "RustUniqueViolation",
+                "RustWriteConflict",
                 "RustKeyRepository",
                 "RustKeyLookupRepository",
                 "RustKeyOwnersRepository",

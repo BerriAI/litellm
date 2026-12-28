@@ -69,11 +69,11 @@ impl McpServerOauthClientRepository {
             .await
     }
 
-    pub async fn insert_if_absent(
+    pub async fn insert(
         &self,
         server_id: &str,
         credentials: Option<&serde_json::value::RawValue>,
-    ) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+    ) -> Result<crate::RawJson, litellm_db::Error> {
         const WRITE: litellm_db::Call = litellm_db::Call {
             call_type: "create",
             table: Some("LiteLLM_MCPServerOAuthClient"),
@@ -84,7 +84,7 @@ impl McpServerOauthClientRepository {
                 self.database.query(
                     crate::Side::Writer,
                     crate::database::DefaultSchema::Public,
-                    async |db| queries::insert_if_absent(db, server_id, credentials).await,
+                    async |db| queries::insert(db, server_id, credentials).await,
                 )
             })
             .await

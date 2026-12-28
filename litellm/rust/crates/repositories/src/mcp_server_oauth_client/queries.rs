@@ -32,17 +32,17 @@ pub(super) async fn records_by_server_id_in(
     .await?)
 }
 
-pub(super) async fn insert_if_absent(
+pub(super) async fn insert(
     executor: impl sqlx::PgExecutor<'_>,
     server_id: &str,
     credentials: Option<&serde_json::value::RawValue>,
-) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+) -> Result<crate::RawJson, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
-        "src/mcp_server_oauth_client/queries/insert_if_absent.sql",
+        "src/mcp_server_oauth_client/queries/insert.sql",
         server_id,
         credentials.map(sqlx::types::Json) as _
     )
-    .fetch_optional(executor)
+    .fetch_one(executor)
     .await?)
 }
 

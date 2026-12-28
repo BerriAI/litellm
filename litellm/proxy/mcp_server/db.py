@@ -1696,10 +1696,11 @@ async def create_mcp_server_oauth_client_credentials_if_absent(
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps  # noqa: PLC0415  # avoids circular import
 
     encrypted: Final = encrypt_credentials(credentials=MCPCredentials(**credentials), encryption_key=get_salt_key())
-    created: Final = await database_rows.McpServerOauthClientRowsRepository(prisma_client).insert_if_absent(
-        server_id, safe_dumps(encrypted)
-    )
-    return created is not None
+    try:
+        await database_rows.McpServerOauthClientRowsRepository(prisma_client).insert(server_id, safe_dumps(encrypted))
+    except database_transactions.UniqueViolation:
+        return False
+    return True
 
 
 def _reencrypt_mcp_credentials_blob(

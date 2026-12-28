@@ -29,12 +29,10 @@ _TOKEN_HASH_PATTERN: Final = re.compile(r"[0-9a-f]{64}")
 
 
 def _mapping_error(error: Exception, conflict: str, operation: str) -> HTTPException:
-    state, message = (
-        (error.sqlstate, "") if isinstance(error, database_transactions.QueryFailure) else (None, str(error).lower())
-    )
-    if state == "23505" or "unique" in message or "p2002" in message:
+    message: Final = "" if isinstance(error, database_transactions.QueryFailure) else str(error).lower()
+    if isinstance(error, database_transactions.UniqueViolation) or "unique" in message or "p2002" in message:
         return HTTPException(status_code=409, detail=conflict)
-    if state == "23503" or "foreign" in message or "p2003" in message:
+    if isinstance(error, database_transactions.ForeignKeyViolation) or "foreign" in message or "p2003" in message:
         return HTTPException(status_code=400, detail="The provided key does not match an existing virtual key.")
     return HTTPException(status_code=500, detail=f"Failed to {operation} JWT key mapping.")
 

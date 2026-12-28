@@ -3,6 +3,8 @@ use std::io;
 use rustls::CertificateError;
 use sqlx::postgres::{PgDatabaseError, PgSeverity};
 
+use crate::DbFailure;
+
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("database query failed")]
@@ -33,6 +35,33 @@ pub enum ErrorKind {
 }
 
 impl Error {
+    pub fn failure(&self) -> Option<DbFailure> {
+        match self {
+            Self::Query(sqlx::Error::RowNotFound) => Some(DbFailure::NotFound),
+            Self::Query(sqlx::Error::Database(error)) => match error.kind() {
+                sqlx::error::ErrorKind::UniqueViolation => Some(DbFailure::UniqueViolation),
+                sqlx::error::ErrorKind::ForeignKeyViolation => Some(DbFailure::ForeignKeyViolation),
+                _ => match self.kind() {
+                    ErrorKind::Deadlock | ErrorKind::SerializationFailure => {
+                        Some(DbFailure::WriteConflict)
+                    }
+                    ErrorKind::Unreachable
+                    | ErrorKind::Capacity
+                    | ErrorKind::LockTimeout
+                    | ErrorKind::ReadOnly
+                    | ErrorKind::StalePlan
+                    | ErrorKind::DataRejected
+                    | ErrorKind::Other => None,
+                },
+            },
+            Self::Query(_)
+            | Self::ConnectProbe(_)
+            | Self::InvalidDuration(_)
+            | Self::TransactionTimedOut
+            | Self::TransactionStatementTimedOut => None,
+        }
+    }
+
     pub fn sqlstate(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self {
             Self::Query(sqlx::Error::Database(error)) => error.code(),
@@ -178,7 +207,7 @@ mod tests {
     use sqlx::PgPool;
 
     use super::{Error, ErrorKind};
-    use crate::test_support::database_pool;
+    use crate::{DbFailure, test_support::database_pool};
 
     #[rstest]
     #[case::closed_pool(sqlx::Error::PoolClosed, ErrorKind::Other, false, false, true)]
@@ -205,7 +234,9 @@ mod tests {
         #[case] unavailable: bool,
         #[case] requeue_safe: bool,
     ) {
+        let missing = matches!(error, sqlx::Error::RowNotFound);
         let error = Error::from(error);
+        assert_eq!(error.failure(), missing.then_some(DbFailure::NotFound));
 
         assert_eq!(error.kind(), kind);
         assert_eq!(error.is_retryable(), retryable);
@@ -293,6 +324,8 @@ mod tests {
     #[case::serialization_failure("40001", ErrorKind::SerializationFailure, true, false, true)]
     #[case::read_only_after_failover("25006", ErrorKind::ReadOnly, false, false, true)]
     #[case::unique_violation("23505", ErrorKind::DataRejected, false, false, false)]
+    #[case::foreign_key("23503", ErrorKind::DataRejected, false, false, false)]
+    #[case::check_constraint("23514", ErrorKind::DataRejected, false, false, false)]
     #[case::numeric_overflow("22003", ErrorKind::DataRejected, false, false, false)]
     #[case::program_limit_exceeded("54000", ErrorKind::DataRejected, false, false, false)]
     #[case::admin_shutdown("57P01", ErrorKind::Unreachable, true, true, true)]
@@ -335,6 +368,13 @@ mod tests {
             Some(code.into())
         );
         let error = Error::from(error);
+        let expected = match code {
+            "23505" => Some(DbFailure::UniqueViolation),
+            "23503" => Some(DbFailure::ForeignKeyViolation),
+            "40P01" | "40001" => Some(DbFailure::WriteConflict),
+            _ => None,
+        };
+        assert_eq!(error.failure(), expected);
         assert_eq!(error.kind(), kind);
         assert_eq!(error.is_retryable(), retryable);
         assert_eq!(error.is_unavailable(), unavailable);

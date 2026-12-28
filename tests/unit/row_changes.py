@@ -17,10 +17,9 @@ class Write:
     include: tuple[str, ...] = ()
     compound: str = ""
     writer: bool = False
-    if_absent: bool = False
 
     async def answer(self, client: object, table: str, *args: object) -> object:
-        from prisma.errors import UniqueViolationError
+        from tests.unit.row_transactions import translate_failure
 
         values: Final = iter(args)
 
@@ -47,15 +46,8 @@ class Write:
             **({"include": dict.fromkeys(self.include, True)} if self.include else {}),
         }
         database: Final = getattr(client, "writer_db" if self.writer else "db")
-        try:
-            result: Final = await getattr(getattr(database, table), self.action)(**options)
-        except UniqueViolationError:
-            if self.if_absent:
-                return None
-            raise
-        if self.if_absent and result is None:
-            return True
-        return result
+        with translate_failure():
+            return await getattr(getattr(database, table), self.action)(**options)
 
 
 WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
@@ -93,9 +85,7 @@ WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
             "update_many", where=("param_name", "last_run_at", "param_value.equals"), update=("last_run_at",)
         ),
         ("litellm_config", "delete_by_param_name"): Write("delete", where=("param_name",)),
-        ("litellm_config", "insert_if_absent"): Write(
-            "create", create=("param_name", "param_value"), writer=True, if_absent=True
-        ),
+        ("litellm_config", "insert"): Write("create", create=("param_name", "param_value"), writer=True),
         ("litellm_config", "update_param_value_by_param_name"): Write(
             "update", where=("param_name",), update=("param_value",)
         ),
@@ -165,9 +155,7 @@ WRITES: Final[Mapping[tuple[str, str], Write]] = MappingProxyType(
         ("litellm_managedvectorstorestable", "update_vector_store_metadata_by_vector_store_id"): Write(
             "update", where=("vector_store_id",), update=("vector_store_metadata",)
         ),
-        ("litellm_mcpserveroauthclient", "insert_if_absent"): Write(
-            "create", create=("server_id", "credentials"), if_absent=True
-        ),
+        ("litellm_mcpserveroauthclient", "insert"): Write("create", create=("server_id", "credentials")),
         ("litellm_mcpserveroauthclient", "update_credentials_by_server_id"): Write(
             "update", where=("server_id",), update=("credentials",)
         ),

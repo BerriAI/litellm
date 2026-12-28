@@ -22,7 +22,7 @@ class DirectClient:
 
 
 @contextmanager
-def _translate_failure() -> Iterator[None]:
+def translate_failure() -> Iterator[None]:
     from prisma.errors import DataError, ForeignKeyViolationError, TransactionExpiredError, UniqueViolationError
 
     from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
@@ -44,7 +44,14 @@ def _translate_failure() -> Iterator[None]:
         )
         if not expired and state is None:
             raise
-        failure: Final = transactions.QueryFailure(str(error))
+        error_type: Final = (
+            transactions.UniqueViolation
+            if isinstance(error, UniqueViolationError)
+            else transactions.ForeignKeyViolation
+            if isinstance(error, ForeignKeyViolationError)
+            else transactions.QueryFailure
+        )
+        failure: Final = error_type(str(error))
         failure.transaction_expired = expired
         failure.statement_timed_out = state == "57014"
         failure.requeue_safe = expired or state in {"55P03", "57014"}
@@ -69,7 +76,7 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         yield DirectClient(client.writer_db.snapshot())
         return
     if options.get("mode") == "read" and "statement_timeout_ms" in options:
-        with _translate_failure():
+        with translate_failure():
             async with client.read_db.tx(
                 max_wait=timedelta(milliseconds=options["max_wait_ms"]),
                 timeout=timedelta(milliseconds=options["timeout_ms"]),
@@ -87,12 +94,10 @@ async def transaction(client: object, **options: object) -> AsyncGenerator[Direc
         await batch.commit()
         return
     candidate: Final = (
-        getattr(client, "writer_db", None)
-        if not isinstance(client, Mock) or "writer_db" in dir(client)
-        else None
+        getattr(client, "writer_db", None) if not isinstance(client, Mock) or "writer_db" in dir(client) else None
     )
     owner: Final = client if _owns_transaction(client) else candidate if _owns_transaction(candidate) else client.db
-    with _translate_failure():
+    with translate_failure():
         converted: Final = {
             **{key: value for key, value in options.items() if not key.endswith("_ms") and key != "mode"},
             **{
@@ -1657,7 +1662,7 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
         data: Final = (
             {**payload, binary: Base64.encode(args[-1]) if args[-1] is not None else None} if binary else payload
         )
-        with _translate_failure():
+        with translate_failure():
             if method == "create":
                 return await rows.create(data=data, **extras)
             return await rows.update(where=dict(zip(fields, args[: len(fields)], strict=True)), data=data, **extras)
@@ -1800,7 +1805,7 @@ async def answer(client: object, table: str, name: str, *args: object, use_write
                     )
             return len(updates)
         case "create_memory" | "edit_memory" | "delete_memory":
-            with _translate_failure():
+            with translate_failure():
                 if name == "create_memory":
                     return await rows.create(data=args[0])
                 if name == "edit_memory":

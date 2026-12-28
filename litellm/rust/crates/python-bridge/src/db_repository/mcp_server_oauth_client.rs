@@ -76,7 +76,7 @@ impl RustMcpServerOauthClientRepository {
     }
 
     #[pyo3(signature = (server_id, credentials))]
-    fn insert_if_absent<'py>(
+    fn insert<'py>(
         &self,
         py: Python<'py>,
         server_id: String,
@@ -90,10 +90,10 @@ impl RustMcpServerOauthClientRepository {
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .insert_if_absent(&server_id, credentials.as_deref())
+                    .insert(&server_id, credentials.as_deref())
                     .await
                     .map_err(map_error)?;
-                Ok(row.map(super::record_json))
+                Ok(super::record_json(row))
             })?,
         )
     }

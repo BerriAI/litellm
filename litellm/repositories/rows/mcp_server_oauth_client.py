@@ -38,11 +38,11 @@ class McpServerOauthClientRowsRepository:
         )
         return [LiteLLM_MCPServerOAuthClient.model_validate_json(row) for row in rows]
 
-    async def insert_if_absent(self, server_id: str, credentials: str | None) -> "LiteLLM_MCPServerOAuthClient | None":
+    async def insert(self, server_id: str, credentials: str | None) -> "LiteLLM_MCPServerOAuthClient":
         from prisma.models import LiteLLM_MCPServerOAuthClient
 
-        stored: Final = await self._repository.insert_if_absent(server_id, credentials)
-        return rust_database.decode(LiteLLM_MCPServerOAuthClient, stored)
+        stored: Final = await self._repository.insert(server_id, credentials)
+        return LiteLLM_MCPServerOAuthClient.model_validate_json(stored)
 
     async def update_credentials_by_server_id(
         self, server_id: str, credentials: str | None

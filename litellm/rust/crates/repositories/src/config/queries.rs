@@ -155,17 +155,17 @@ pub(super) async fn update_param_value_by_param_name(
     .await?)
 }
 
-pub(super) async fn insert_if_absent(
+pub(super) async fn insert(
     executor: impl sqlx::PgExecutor<'_>,
     param_name: &str,
     param_value: Option<&serde_json::value::RawValue>,
-) -> Result<Option<crate::RawJson>, litellm_db::Error> {
+) -> Result<crate::RawJson, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
-        "src/config/queries/insert_if_absent.sql",
+        "src/config/queries/insert.sql",
         param_name,
         param_value.map(sqlx::types::Json) as _
     )
-    .fetch_optional(executor)
+    .fetch_one(executor)
     .await?)
 }
 

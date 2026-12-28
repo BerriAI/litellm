@@ -144,6 +144,31 @@ pyo3::create_exception!(
     "A native database operation failed. The kind attribute is litellm-db's ErrorKind, and unavailable, requeue_safe and tls_rejected are the error's is_unavailable, is_requeue_safe and is_tls_rejection."
 );
 
+pyo3::create_exception!(
+    _rust,
+    RustUniqueViolation,
+    RustDatabaseFailure,
+    "A unique constraint rejected a write."
+);
+pyo3::create_exception!(
+    _rust,
+    RustForeignKeyViolation,
+    RustDatabaseFailure,
+    "A foreign key rejected a write."
+);
+pyo3::create_exception!(
+    _rust,
+    RustWriteConflict,
+    RustDatabaseFailure,
+    "A deadlock or serialization failure aborted the transaction."
+);
+pyo3::create_exception!(
+    _rust,
+    RustRecordNotFound,
+    RustDatabaseFailure,
+    "A required query returned no row."
+);
+
 const TRAILING_DOT_GUIDANCE: &str = "The server certificate names the host with a trailing dot, which hostname verification never matches. Reissue it with the host name the database URL dials, without the trailing dot";
 
 fn failure_message(error: &litellm_db::Error) -> String {
@@ -156,8 +181,17 @@ fn failure_message(error: &litellm_db::Error) -> String {
 }
 
 pub(crate) fn map_error(error: litellm_db::Error) -> PyErr {
+    use litellm_db::DbFailure;
+
     let kind: &'static str = error.kind().into();
-    let failure = RustDatabaseFailure::new_err(failure_message(&error));
+    let message = failure_message(&error);
+    let failure = match error.failure() {
+        Some(DbFailure::UniqueViolation) => RustUniqueViolation::new_err(message),
+        Some(DbFailure::ForeignKeyViolation) => RustForeignKeyViolation::new_err(message),
+        Some(DbFailure::WriteConflict) => RustWriteConflict::new_err(message),
+        Some(DbFailure::NotFound) => RustRecordNotFound::new_err(message),
+        None => RustDatabaseFailure::new_err(message),
+    };
     let decided = Python::attach(|py| {
         let value = failure.value(py);
         value.setattr("kind", kind)?;

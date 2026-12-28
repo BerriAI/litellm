@@ -4,15 +4,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
+from litellm.repositories import transactions
+
 
 def problem(response: object) -> tuple[int, str]:
     return response.status_code, response.json()["type"].rsplit(":", 1)[-1]
-
-
-def _refusal(code: str) -> Exception:
-    from prisma.errors import RawQueryError
-
-    return RawQueryError({"user_facing_error": {"meta": {"code": code, "message": "constraint"}}})
 
 
 @dataclass(slots=True)
@@ -43,11 +39,11 @@ class FakeDatabase:
 
     def _refuse_taken(self, name: object, but: str = "") -> None:
         if any(row["name"] == name and role_id != but for role_id, row in self.roles.items()):
-            raise _refusal("23505")
+            raise transactions.UniqueViolation("Name taken")
 
     def _assign(self, user_id: str, role_id: str, assigned_by: str) -> Sequence[Mapping[str, object]]:
         if user_id not in self.users:
-            raise _refusal("23503")
+            raise transactions.ForeignKeyViolation("User missing")
         if (user_id, role_id) in self.assignments:
             return []
         self.assignments[(user_id, role_id)] = assigned_by

@@ -297,7 +297,7 @@ async def test_duplicate_bulk_users_leave_no_partial_insert_and_roster_adds_are_
     async with connected_proxy_database(writer) as client:
         users: Final = rows.UserRowsRepository(client)
         assert await users.create_users((existing,)) == 1
-        with pytest.raises(transactions.QueryFailure) as rejected:
+        with pytest.raises(transactions.UniqueViolation) as rejected:
             await users.create_users((incoming, {**existing, "user_alias": "wrong"}))
         assert rejected.value.sqlstate == "23505"
         assert not PrismaDBExceptionHandler.is_database_infrastructure_error(rejected.value)
@@ -429,7 +429,7 @@ async def test_failed_team_creation_rolls_back_aliases_permissions_budgets_and_a
                 assert mirrored is not None and mirrored.assigned_team_ids == [team_id]
                 await teams.create_team({"team_id": team_id})
 
-        with pytest.raises(transactions.QueryFailure) as duplicate:
+        with pytest.raises(transactions.UniqueViolation) as duplicate:
             await create_team_twice()
         assert duplicate.value.sqlstate == "23505"
         original: Final = await groups.record_by_access_group_id(group_id)
@@ -524,7 +524,7 @@ async def test_key_rotation_cascades_claims_and_preserves_the_grace_row_across_r
                 await _insert_deprecated_key(tx, old, "occupied", 60)
                 await rows.KeyLookupRowsRepository(tx).rotate_key(old, {"key_alias": "lost"}, "occupied")
 
-        with pytest.raises(transactions.QueryFailure) as duplicate:
+        with pytest.raises(transactions.UniqueViolation) as duplicate:
             await rotate_to_occupied_token()
         assert duplicate.value.sqlstate == "23505"
         assert await grace.record_by_token(old) is None
@@ -566,7 +566,7 @@ async def test_customer_writes_include_relations_and_identify_the_conflicting_cu
         )
         assert customer.litellm_budget_table is not None and customer.litellm_budget_table.max_budget == 23
         assert customer.object_permission is not None and customer.object_permission.agents == ["agent"]
-        with pytest.raises(transactions.QueryFailure) as duplicate:
+        with pytest.raises(transactions.UniqueViolation) as duplicate:
             await customers.create_end_user({"user_id": customer.user_id})
         assert (duplicate.value.sqlstate, duplicate.value.constraint) == ("23505", "LiteLLM_EndUserTable_pkey")
         (by_alias,) = await customers.end_user_page("oMer lab", 2, 0)

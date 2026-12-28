@@ -33,6 +33,7 @@ from litellm.proxy.ui_crud_endpoints.proxy_setting_endpoints import (
 )
 from litellm.proxy.utils import CONFIG_PARAMS_TARGET
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions as database_transactions
 
 if TYPE_CHECKING:
     from litellm.proxy.utils import PrismaClient
@@ -188,11 +189,12 @@ async def moyai_connect_start(
 
 
 async def _claim_connect_nonce(prisma_client: "PrismaClient", nonce: str, exp: int) -> None:
-    created: Final = await database_rows.ConfigRowsRepository(prisma_client).insert_if_absent(
-        f"{_MOYAI_NONCE_CONFIG_PREFIX}{nonce}", json.dumps({"exp": exp})
-    )
-    if created is None:
-        raise HTTPException(status_code=400, detail="Invalid Moyai connect code")
+    try:
+        await database_rows.ConfigRowsRepository(prisma_client).insert(
+            f"{_MOYAI_NONCE_CONFIG_PREFIX}{nonce}", json.dumps({"exp": exp})
+        )
+    except database_transactions.UniqueViolation as error:
+        raise HTTPException(status_code=400, detail="Invalid Moyai connect code") from error
 
 
 async def _moyai_key_alias(prisma_client: "PrismaClient", moyai_url: str) -> str:

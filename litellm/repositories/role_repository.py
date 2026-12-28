@@ -14,12 +14,9 @@ from pydantic import TypeAdapter, ValidationError
 from typing_extensions import ParamSpec
 
 from litellm.models.role import HeldRole, RoleAssignment, StoredRole
-from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions
 
-_UNIQUE_VIOLATION: Final = "23505"
-_FOREIGN_KEY_VIOLATION: Final = "23503"
 _TRANSACTION_TIMEOUT_MS: Final = 10_000
 _LOCK_WAIT_MS: Final = 5_000
 
@@ -60,10 +57,8 @@ def _reporting_a_missing_user(give: Callable[_P, Awaitable[Assignment]]) -> Call
     async def reporting(*args: _P.args, **kwargs: _P.kwargs) -> Assignment:  # kwargs-ok: typed by _P
         try:
             return await give(*args, **kwargs)
-        except Exception as exc:
-            if PrismaDBExceptionHandler.postgres_sqlstate(exc) == _FOREIGN_KEY_VIOLATION:
-                return AssignOutcome.USER_NOT_FOUND
-            raise
+        except transactions.ForeignKeyViolation:
+            return AssignOutcome.USER_NOT_FOUND
 
     return reporting
 
@@ -99,10 +94,8 @@ async def may_invite_without_admin(transaction: transactions.QueryTransaction, u
 async def _unless_name_taken(write: Awaitable[Sequence[Mapping[str, object]]]) -> tuple[StoredRole, ...] | NameTaken:
     try:
         return _ROLE_ROWS.validate_python(await write)
-    except Exception as exc:
-        if PrismaDBExceptionHandler.postgres_sqlstate(exc) == _UNIQUE_VIOLATION:
-            return RoleWriteRefusal.NAME_TAKEN
-        raise
+    except transactions.UniqueViolation:
+        return RoleWriteRefusal.NAME_TAKEN
 
 
 async def _give(

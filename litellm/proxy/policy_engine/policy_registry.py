@@ -23,6 +23,7 @@ from typing_extensions import ReadOnly
 from litellm._logging import verbose_proxy_logger
 from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items, require_get
 from litellm.repositories import rows as database_rows
+from litellm.repositories import transactions
 from litellm.types.proxy.policy_engine import (
     GuardrailPipeline,
     PipelineStep,
@@ -391,6 +392,8 @@ class PolicyRegistry:
             self.add_policy(policy_request.policy_name, policy)
 
             return _row_to_policy_db_response(created_policy)
+        except transactions.UniqueViolation:
+            raise
         except Exception as e:
             verbose_proxy_logger.exception("Error adding policy to DB: %s", e)
             raise Exception(f"Error adding policy to DB: {e}")

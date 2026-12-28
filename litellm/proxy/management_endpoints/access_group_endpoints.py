@@ -148,6 +148,12 @@ async def _locked_assignment(
     raise HTTPException(status_code=409, detail="Team assignments changed concurrently. Retry the request.")
 
 
+def _name_taken(error: Exception) -> bool:
+    if isinstance(error, database_transactions.QueryFailure):
+        return isinstance(error, database_transactions.UniqueViolation)
+    return is_unique_violation(error) or "unique constraint" in str(error).lower() or "P2002" in str(error)
+
+
 def _require_proxy_admin(user_api_key_dict: UserAPIKeyAuth) -> None:
     if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
         raise HTTPException(
@@ -493,7 +499,7 @@ async def create_access_group(
         raise
     except Exception as e:
         # Race condition: another request created the same name between find_unique and create.
-        if is_unique_violation(e) or "unique constraint" in str(e).lower() or "P2002" in str(e):
+        if _name_taken(e):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Access group '{data.access_group_name}' already exists",
@@ -601,7 +607,7 @@ async def update_access_group(
         raise
     except Exception as e:
         # Unique constraint violation (e.g. access_group_name already exists).
-        if is_unique_violation(e) or "unique constraint" in str(e).lower() or "P2002" in str(e):
+        if _name_taken(e):
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=f"Access group '{update_data.get('access_group_name', '')}' already exists",

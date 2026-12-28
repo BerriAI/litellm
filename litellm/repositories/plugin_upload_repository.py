@@ -70,9 +70,7 @@ class PluginUploadRepository:
         try:
             async with transactions.transaction(self._prisma_client) as tx:
                 return await publish_plugin(tx, publication, expected)
-        except transactions.QueryFailure as failure:
-            if failure.sqlstate != "23505":
-                raise
+        except transactions.UniqueViolation:
             return PluginPublicationError("conflict", "A skill with this name or version already exists")
 
     async def drop_manifest_key(self, snapshot: PluginSnapshot, key: str) -> bool:
@@ -192,9 +190,7 @@ class PluginUploadRepository:
                     "team_alias": downloader.team_alias,
                 }
             )
-        except transactions.QueryFailure as failure:
-            if failure.sqlstate != "23503":
-                raise
+        except transactions.ForeignKeyViolation:
             return PluginDownloadResult.SKILL_NOT_FOUND
         return PluginDownloadResult.RECORDED
 

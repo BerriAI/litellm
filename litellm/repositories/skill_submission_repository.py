@@ -356,9 +356,7 @@ class SkillSubmissionRepository:
                     plugin=publication,
                     published_source=source if approve else None,
                 )
-        except transactions.QueryFailure as failure:
-            if failure.sqlstate != "23505":
-                raise
+        except transactions.UniqueViolation:
             return SubmissionConflict("A skill with this name is already published. Submit a new update proposal.")
 
 

@@ -129,14 +129,19 @@ class BaseRepository(ABC, Generic[T]):
 
 
 def is_unique_violation(exc: BaseException) -> bool:
-    from litellm.repositories.transactions import QueryFailure
+    from litellm.repositories.transactions import QueryFailure, UniqueViolation
 
     if isinstance(exc, QueryFailure):
-        return exc.sqlstate == "23505"
+        return isinstance(exc, UniqueViolation)
     try:
         from prisma.errors import UniqueViolationError
     except ImportError:
         return "P2002" in str(exc) or "unique constraint" in str(exc).lower()
     if isinstance(exc, UniqueViolationError):
         return True
+    if isinstance(exc, Exception):
+        from litellm.proxy.db.exception_handler import PrismaDBExceptionHandler
+
+        if PrismaDBExceptionHandler.postgres_sqlstate(exc) == "23505":
+            return True
     return attribute_or_none(exc, "code") == "P2002"
