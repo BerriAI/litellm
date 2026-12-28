@@ -1251,6 +1251,7 @@ impl RustUserRepository {
         py: Python<'py>,
         insert_values: String,
         changes: String,
+        operations: std::collections::BTreeMap<String, String>,
     ) -> PyResult<Bound<'py, PyAny>> {
         let repository = Arc::clone(&self.0);
         let insert_values = super::json_document("insert_values", insert_values)?;
@@ -1259,7 +1260,7 @@ impl RustUserRepository {
             py,
             crate::db::for_caller(py, async move {
                 let row = repository
-                    .upsert_user(&insert_values, &changes)
+                    .upsert_user(&insert_values, &changes, &operations)
                     .await
                     .map_err(map_error)?;
                 Ok(super::record_json(row))

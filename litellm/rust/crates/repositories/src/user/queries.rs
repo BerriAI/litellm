@@ -918,11 +918,13 @@ pub(super) async fn upsert_user(
     executor: impl sqlx::PgExecutor<'_>,
     insert_values: &serde_json::value::RawValue,
     changes: &serde_json::value::RawValue,
+    operations: &std::collections::BTreeMap<String, String>,
 ) -> Result<crate::RawJson, litellm_db::Error> {
     Ok(sqlx::query_file_scalar!(
         "src/user/queries/upsert_user.sql",
         sqlx::types::Json(insert_values) as _,
-        sqlx::types::Json(changes) as _
+        sqlx::types::Json(changes) as _,
+        sqlx::types::Json(operations) as _
     )
     .fetch_one(executor)
     .await?)
@@ -1411,6 +1413,53 @@ mod tests {
     use crate::user::repository::{
         NewUserDefaults, SignIn, backfill_once, insert_once, resolve_once,
     };
+
+    #[rstest]
+    #[case::increment("increment", 11.0, 11)]
+    #[case::decrement("decrement", 7.0, 7)]
+    #[case::multiply("multiply", 18.0, 18)]
+    #[case::divide("divide", 4.5, 4)]
+    #[tokio::test]
+    #[ignore = "requires DATABASE_URL pointing to a Prisma-migrated PostgreSQL database"]
+    async fn user_upsert_applies_arithmetic_to_the_stored_numeric_types(
+        #[case] operation: &str,
+        #[case] expected_float: f64,
+        #[case] expected_int: i64,
+        #[future(awt)] database_pool: Result<PgPool, Box<dyn StdError>>,
+    ) -> Result<(), Box<dyn StdError>> {
+        let mut tx = database_pool?.begin().await?;
+        let floats = [
+            "spend",
+            "max_budget",
+            "rollover_credit",
+            "rollover_max_budget",
+        ];
+        let integers = ["max_parallel_requests", "tpm_limit", "rpm_limit"];
+        let user_id = uuid::Uuid::new_v4().to_string();
+        let insert = serde_json::value::to_raw_value(&serde_json::json!({
+            "user_id": user_id, "spend": 9, "max_budget": 9, "rollover_credit": 9, "rollover_max_budget": 9,
+            "max_parallel_requests": 9, "tpm_limit": 9, "rpm_limit": 9,
+        }))?;
+        let changes = serde_json::value::to_raw_value(&serde_json::json!({
+            "spend": 2, "max_budget": 2, "rollover_credit": 2, "rollover_max_budget": 2,
+            "max_parallel_requests": 2, "tpm_limit": 2, "rpm_limit": 2,
+        }))?;
+        let operations = floats
+            .into_iter()
+            .chain(integers)
+            .map(|field| (field.to_owned(), operation.to_owned()))
+            .collect();
+        super::upsert_user(&mut *tx, &insert, &changes, &operations).await?;
+        let row = super::upsert_user(&mut *tx, &insert, &changes, &operations).await?;
+        let value: serde_json::Value = serde_json::from_str(row.0.get())?;
+        for field in floats {
+            assert_eq!(value[field].as_f64(), Some(expected_float), "{field}");
+        }
+        for field in integers {
+            assert_eq!(value[field].as_i64(), Some(expected_int), "{field}");
+        }
+        Ok(())
+    }
 
     async fn insert_user(
         tx: &mut Transaction<'_, Postgres>,

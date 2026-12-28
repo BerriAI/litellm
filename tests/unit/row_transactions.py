@@ -694,7 +694,6 @@ def _target(client: object, route: str, use_writer: bool) -> object:
 
 
 async def _background(rows: object, name: str, args: Sequence[object]) -> object:
-
     from prisma import Json
 
     match name:
@@ -840,9 +839,13 @@ async def _daily_activity(client: object, name: str, *args: object) -> object:
     return await source.query_raw(name, filters, *criteria) or ()
 
 
-async def answer(client: object, table: str, name: str, *args: object, use_writer: bool = False) -> object:
+async def answer(
+    client: object, table: str, name: str, *args: object, use_writer: bool = False, custom_update: bool = False
+) -> object:
     from tests.unit import row_managed, row_resets
 
+    if custom_update and name != "upsert_user":
+        raise TypeError(f"{name} does not accept custom user updates")
     if table == "retention":
         return await _retention(client.db, name, *args)
     if table == "daily_activity":

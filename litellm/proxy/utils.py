@@ -7243,6 +7243,14 @@ def on_backoff(details: Mapping[str, object]):
     print_verbose(f"Backing off... this was attempt #{details['tries']}")
 
 
+def _stop_write_retry(error: Exception) -> bool:
+    if isinstance(error, database_transactions.QueryFailure):
+        return not error.requeue_safe
+    if isinstance(error.__cause__, database_transactions.QueryFailure):
+        return not error.__cause__.requeue_safe
+    return isinstance(error, HTTPException) and error.status_code == 409
+
+
 def jsonify_object(data: dict) -> dict:
     db_data: Final = copy.deepcopy(data)
 
@@ -8313,13 +8321,40 @@ class PrismaClient:
         verbose_proxy_logger.info("Data Inserted into User Table")
         return new_user_row
 
+    async def _upsert_user_row(
+        self,
+        user_id: str,
+        data: Mapping[str, object],
+        updates: Mapping[str, object] | None,
+        custom: Mapping[str, object] | None,
+    ) -> "prisma_models.LiteLLM_UserTable":
+        users: Final = database_rows.UserRowsRepository(self)
+        create: Final = {**data, "user_id": user_id}
+        override: Final = updates if updates is not None else custom
+        changes: Final = override if override is not None else data
+        if not changes:
+            return await insert_or_read(
+                lambda: users.insert_user_if_new(create), lambda: users.record_by_user_id(user_id, use_writer=True)
+            )
+        custom_update: Final = updates is None and custom is not None
+        try:
+            return await users.upsert_user(
+                create, without_identity(changes, "user_id", user_id), custom_update=custom_update
+            )
+        except database_transactions.QueryFailure as error:
+            if not custom_update or not (error.sqlstate or "").startswith("22"):
+                raise
+            from prisma.errors import DataError
+
+            raise DataError({}, message="Invalid value for a user update") from error
+
     @backoff.on_exception(
         backoff.expo,
         Exception,  # base exception to catch for the backoff
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
         on_backoff=on_backoff,  # specifying the function to call on backoff
-        giveup=lambda exc: isinstance(exc, HTTPException) and exc.status_code == 409,
+        giveup=_stop_write_retry,
     )
     @log_db_metrics
     async def insert_data(
@@ -8442,6 +8477,7 @@ class PrismaClient:
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
         on_backoff=on_backoff,  # specifying the function to call on backoff
+        giveup=_stop_write_retry,
     )
     @log_db_metrics
     async def update_data(
@@ -8487,14 +8523,8 @@ class PrismaClient:
                 """
                 if user_id is None:
                     user_id = cast("str", db_data["user_id"])  # cast-ok: the user table's user_id column is a str
-                if update_key_values is None:
-                    if update_key_values_custom_query is not None:
-                        update_key_values = update_key_values_custom_query
-                    else:
-                        update_key_values = db_data
-                create_values: Final = {**db_data, "user_id": user_id}
-                update_user_row: Final = await database_rows.UserRowsRepository(self).upsert_user(
-                    create_values, without_identity(update_key_values, "user_id", user_id)
+                update_user_row: Final = await self._upsert_user_row(
+                    user_id, db_data, update_key_values, update_key_values_custom_query
                 )
                 verbose_proxy_logger.info(
                     "\033[91m" + f"DB User Table - update succeeded {update_user_row}" + "\033[0m"
@@ -8555,6 +8585,7 @@ class PrismaClient:
         max_tries=3,  # maximum number of retries
         max_time=10,  # maximum total time to retry for
         on_backoff=on_backoff,  # specifying the function to call on backoff
+        giveup=_stop_write_retry,
     )
     @log_db_metrics
     async def delete_data(

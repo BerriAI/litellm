@@ -1317,6 +1317,7 @@ impl UserRepository {
         &self,
         insert_values: &serde_json::value::RawValue,
         changes: &serde_json::value::RawValue,
+        operations: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::RawJson, litellm_db::Error> {
         const CALL: litellm_db::Call = litellm_db::Call {
             call_type: "upsert",
@@ -1328,7 +1329,7 @@ impl UserRepository {
                 self.database.query(
                     crate::Side::Writer,
                     crate::database::DefaultSchema::Public,
-                    async |db| queries::upsert_user(db, insert_values, changes).await,
+                    async |db| queries::upsert_user(db, insert_values, changes, operations).await,
                 )
             })
             .await

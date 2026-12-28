@@ -5,12 +5,15 @@ from datetime import datetime, timedelta, timezone
 from typing import Final
 
 import pytest
+from psycopg import sql
 from pydantic import BaseModel
 
 from litellm.proxy.utils import hash_token_if_needed
 from litellm.repositories.transactions import QueryFailure
 from tests.integration._support.agent_database import migrated_database
+from tests.integration._support.auth_accounts import refused_writes
 from tests.integration._support.database import private_schema, read_rows, write_rows
+from tests.integration._support.database_relay import dropped_connection_relay, plaintext_database_url
 from tests.integration._support.prisma_clients import connected_proxy_database
 
 
@@ -56,6 +59,242 @@ async def test_conflicting_key_inserts_keep_one_budget_and_do_not_overwrite_the_
         assert updated["data"]["settings_updated_at"] is not None
         assert await client.delete_data(tokens=[token], user_id=uuid.uuid4().hex) == {"deleted_keys": 0}
         assert await client.delete_data(tokens=[token, first.token], user_id=owner) == {"deleted_keys": 1}
+
+
+@pytest.mark.asyncio
+async def test_custom_user_updates_apply_to_the_existing_row_only(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    create: Final = {
+        "user_id": owner,
+        "user_alias": "before",
+        "spend": 8.5,
+        "max_budget": 9.5,
+        "max_parallel_requests": 7,
+        "tpm_limit": 12,
+        "rpm_limit": 3,
+        "teams": ["a"],
+        "models": ["first"],
+    }
+    changes: Final = {
+        "user_alias": {"set": None},
+        "spend": {"increment": 0.25},
+        "max_budget": {"decrement": 1.5},
+        "rollover_max_budget": {"set": 5.25},
+        "rollover_credit": {"increment": 1},
+        "max_parallel_requests": {"divide": 2},
+        "tpm_limit": {"increment": 3},
+        "rpm_limit": {"multiply": 5},
+        "teams": {"push": ["b", "a"]},
+        "models": {"set": ["second"]},
+        "policies": {"push": "policy"},
+        "allowed_cache_controls": {"push": "control"},
+    }
+    async with connected_proxy_database(writer) as client:
+        first: Final = await client.update_data(table_name="user", data=create, update_key_values_custom_query=changes)
+        assert first["data"].spend == 8.5 and first["data"].teams == ["a"]
+        updated: Final = await client.update_data(
+            table_name="user", data=create, update_key_values_custom_query=changes
+        )
+        user: Final = updated["data"]
+        assert user.user_alias is None
+        assert (user.spend, user.max_budget, user.rollover_max_budget, user.rollover_credit) == (8.75, 8, 5.25, None)
+        assert (user.max_parallel_requests, user.tpm_limit, user.rpm_limit) == (3, 15, 15)
+        assert user.teams == ["a", "b", "a"] and user.models == ["second"]
+        assert user.policies == ["policy"] and user.allowed_cache_controls == ["control"]
+        await client.update_data(
+            table_name="user",
+            data=create,
+            update_key_values={"user_alias": "preferred"},
+            update_key_values_custom_query={"spend": {"increment": 1}},
+        )
+    assert read_rows(
+        'SELECT spend, user_alias, teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer
+    ) == [{"spend": 8.75, "user_alias": "preferred", "teams": ["a", "b", "a"]}]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_user_increments_and_appends_preserve_each_change(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"user_id": owner, "spend": 2.5, "teams": []}
+    members: Final = tuple(uuid.uuid4().hex for _ in range(6))
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(table_name="user", data=values)
+        changes: Final = await asyncio.gather(
+            *(
+                client.update_data(
+                    user_id=owner,
+                    data=values,
+                    update_key_values_custom_query={"spend": {"increment": 0.25}, "teams": {"push": member}},
+                )
+                for member in members
+            )
+        )
+    assert sorted(change["data"].spend for change in changes) == [2.75, 3, 3.25, 3.5, 3.75, 4]
+    (row,) = read_rows('SELECT spend, teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer)
+    assert row["spend"] == 4 and isinstance(row["teams"], list) and sorted(row["teams"]) == sorted(members)
+
+
+@pytest.mark.asyncio
+async def test_a_lost_create_reply_cannot_turn_a_new_user_into_a_duplicate(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    with dropped_connection_relay(plaintext_database_url(writer), b"COMMIT\x00", on_reply=True) as (relay, url):
+        async with connected_proxy_database(url) as client:
+            relay.arm_once()
+            with pytest.raises(QueryFailure) as lost:
+                await client.insert_data({"user_id": owner}, "user", allow_existing_user=False)
+            assert relay.dropped.is_set() and not lost.value.requeue_safe
+    assert read_rows('SELECT user_id FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer) == [
+        {"user_id": owner}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_lost_key_delete_reply_cannot_report_zero_deleted(writer: str) -> None:
+    token: Final = "-".join(("sk", uuid.uuid4().hex))
+    with dropped_connection_relay(plaintext_database_url(writer), b"COMMIT\x00", on_reply=True) as (relay, url):
+        async with connected_proxy_database(url) as client:
+            key: Final = await client.insert_data({"token": token}, "key")
+            relay.arm_once()
+            with pytest.raises(QueryFailure) as lost:
+                await client.delete_data(tokens=[token])
+            assert relay.dropped.is_set() and not lost.value.requeue_safe
+    assert (
+        read_rows('SELECT token FROM "LiteLLM_VerificationToken" WHERE token = %s', (key.token,), database_url=writer)
+        == []
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_lost_user_commit_reply_does_not_repeat_the_increment(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"user_id": owner, "spend": 1.5, "teams": ["first"]}
+    with dropped_connection_relay(plaintext_database_url(writer), b"COMMIT\x00", on_reply=True) as (relay, url):
+        async with connected_proxy_database(url) as client:
+            await client.update_data(user_id=owner, data=values)
+            relay.arm_once()
+            with pytest.raises(QueryFailure) as lost:
+                await client.update_data(
+                    user_id=owner,
+                    data=values,
+                    update_key_values_custom_query={"spend": {"increment": 0.5}, "teams": {"push": "added"}},
+                )
+            assert relay.dropped.is_set() and not lost.value.requeue_safe
+    assert read_rows(
+        'SELECT spend, teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer
+    ) == [{"spend": 2, "teams": ["first", "added"]}]
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_user_increment_retries_once(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"user_id": owner, "spend": 1.5}
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(user_id=owner, data=values)
+        write_rows("CREATE SEQUENCE user_update_attempts", ())
+        try:
+            condition: Final = sql.SQL("NEW.user_id = {} AND nextval('user_update_attempts') = 1").format(
+                sql.Literal(owner)
+            )
+            with refused_writes("LiteLLM_UserTable", condition, at_commit=True, sqlstate="40001"):
+                updated: Final = await client.update_data(
+                    user_id=owner, data=values, update_key_values_custom_query={"spend": {"increment": 0.5}}
+                )
+            assert read_rows("SELECT last_value FROM user_update_attempts", ()) == [{"last_value": 2}]
+            assert updated["data"].spend == 2
+        finally:
+            write_rows("DROP SEQUENCE user_update_attempts", ())
+    assert read_rows('SELECT spend FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer) == [
+        {"spend": 2}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_empty_user_updates_leave_the_row_untouched_but_identity_assignments_refresh_it(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    initial: Final = datetime(2018, 1, 1, tzinfo=timezone.utc)
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(
+            user_id=owner, data={"user_id": owner, "updated_at": initial, "user_alias": "saved"}, update_key_values={}
+        )
+        create: Final = {"user_id": owner, "user_alias": "different"}
+        explicit: Final = await client.update_data(
+            user_id=owner, data=create, update_key_values={}, update_key_values_custom_query={"spend": {"increment": 1}}
+        )
+        custom: Final = await client.update_data(user_id=owner, data=create, update_key_values_custom_query={})
+        for result in (explicit, custom):
+            user: Final = result["data"]
+            assert (user.user_alias, user.spend, user.updated_at) == ("saved", 0, initial)
+        refreshed: Final = await client.update_data(user_id=owner, data=create, update_key_values={"user_id": owner})
+        assert refreshed["data"].updated_at != initial and refreshed["data"].user_alias == "saved"
+
+
+@pytest.mark.asyncio
+async def test_custom_assignments_keep_int_bigint_and_timestamp_conversions_distinct(writer: str) -> None:
+    owner: Final = uuid.uuid4().hex
+    create: Final = {"user_id": owner, "max_parallel_requests": 7, "tpm_limit": 3}
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(user_id=owner, data=create)
+        result: Final = await client.update_data(
+            user_id=owner,
+            data=create,
+            update_key_values_custom_query={
+                "max_parallel_requests": {"multiply": -1.75},
+                "tpm_limit": {"increment": "+12"},
+                "budget_reset_at": {"set": "2020-01-01T04:00:00+04:00"},
+            },
+        )
+    user: Final = result["data"]
+    assert (user.max_parallel_requests, user.tpm_limit) == (-7, 15)
+    assert user.budget_reset_at == datetime(2020, 1, 1, tzinfo=timezone.utc)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "bad",
+    (
+        {"teams": [None]},
+        {"teams": [3]},
+        {"user_alias": 12},
+        {"tpm_limit": 3.0},
+        {"budget_reset_at": "2020-01-01"},
+        {"spend": {"divide": 0}},
+    ),
+)
+async def test_invalid_custom_user_values_never_commit_other_fields(writer: str, bad: dict[str, object]) -> None:
+    from prisma.errors import DataError
+
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"user_id": owner, "spend": 1.5, "teams": ["first"]}
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(user_id=owner, data=values)
+        with pytest.raises(DataError):
+            await client.update_data(
+                user_id=owner,
+                data=values,
+                update_key_values_custom_query={"user_email": "changed@example.invalid", **bad},
+            )
+    assert read_rows(
+        'SELECT spend, user_email, teams FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer
+    ) == [{"spend": 1.5, "user_email": None, "teams": ["first"]}]
+
+
+@pytest.mark.asyncio
+async def test_a_malformed_custom_json_update_cannot_change_the_user(writer: str) -> None:
+    from prisma.errors import DataError
+
+    owner: Final = uuid.uuid4().hex
+    values: Final = {"user_id": owner, "spend": 1.5}
+    async with connected_proxy_database(writer) as client:
+        await client.update_data(table_name="user", data=values)
+        with pytest.raises(DataError):
+            await client.update_data(
+                table_name="user",
+                data=values,
+                update_key_values_custom_query={"spend": 9, "metadata": {"set": {"value": "wrong"}}},
+            )
+    assert read_rows(
+        'SELECT spend, metadata FROM "LiteLLM_UserTable" WHERE user_id = %s', (owner,), database_url=writer
+    ) == [{"spend": 1.5, "metadata": {}}]
 
 
 @pytest.mark.asyncio
