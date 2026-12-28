@@ -115,9 +115,11 @@ class BaseGoogleGenAIGenerateContentStreamingIterator:
 
     def _count_request_prompt_tokens(self) -> int:
         """The prompt's token count from the request, for a stream that failed before upstream reported one."""
+        from litellm.google_genai.adapters.transformation import generate_content_body_to_completion
         from litellm.litellm_core_utils.token_counter import token_counter
 
-        return token_counter(model=self.model, text=json.dumps(self.request_body or {}, default=str))
+        request: Final = generate_content_body_to_completion(self.request_body or {}, self.model)
+        return 0 if request is None else token_counter(model=self.model, messages=request["messages"])
 
     def _record_partial_usage(self) -> None:
         """The failure log bills the events the caller received before the failure event, the last one collected."""

@@ -1793,6 +1793,29 @@ async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_re
         {"labels": {"team": "search"}},
         {"tools": [{"googleSearch": {}}]},
         {"toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}},
+        {
+            "contents": [
+                {"role": "user", "parts": [{"text": "add 2 and 2 with code"}]},
+                {
+                    "role": "model",
+                    "parts": [
+                        {"executableCode": {"language": "PYTHON", "code": "print(2 + 2)"}},
+                        {"codeExecutionResult": {"outcome": "OUTCOME_OK", "output": "4"}},
+                    ],
+                },
+                {"role": "user", "parts": [{"text": "now double it"}]},
+            ]
+        },
+        {
+            "contents": [
+                {"role": "user", "parts": [{"text": "look it up"}]},
+                {
+                    "role": "model",
+                    "parts": [{"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "c2ln"}],
+                },
+                {"role": "user", "parts": [{"functionResponse": {"name": "lookup", "response": {"ok": True}}}]},
+            ]
+        },
         {"extra_body": {"cachedContent": "cachedContents/abc"}},
     ],
 )
@@ -1805,9 +1828,8 @@ async def test_opencode_go_generate_content_with_a_native_only_control_stays_nat
         replies: Final = [
             await agenerate_content(
                 model="opencode_go/fixture-gemini",
-                contents=[{"role": "user", "parts": [{"text": "ping"}]}],
                 api_key="console-key",
-                **native_only,
+                **{"contents": [{"role": "user", "parts": [{"text": "ping"}]}], **native_only},
             )
             for _ in range(2)
         ]
@@ -1967,6 +1989,50 @@ async def test_native_stream_that_fails_before_upstream_reports_usage_bills_the_
     usage: Final = logged[0]["combined_usage_object"]
     assert usage.prompt_tokens >= 50, usage
     assert usage.completion_tokens >= 1, usage
+
+
+@pytest.mark.asyncio
+async def test_native_stream_that_fails_with_an_image_in_the_request_does_not_bill_the_image_bytes_as_text(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logged: Final[list[Mapping[str, object]]] = []  # mutable-ok: collects the failure log's kwargs
+
+    class UsageRecorder(CustomLogger):
+        async def async_log_failure_event(self, kwargs, response_obj, start_time, end_time) -> None:  # noqa: ANN001  # mirrors the untyped CustomLogger hook
+            logged.append(kwargs)
+
+    monkeypatch.setattr(litellm, "callbacks", [UsageRecorder()])
+    image: Final = base64.b64encode(bytes(range(256)) * 400).decode()
+    sent: Final = {"candidates": [{"content": {"role": "model", "parts": [{"text": "Hello"}]}}]}
+    error: Final = {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}}
+    with respx.mock(using="httpx") as transport:
+        transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content="".join(f"data: {json.dumps(event)}\n\n" for event in (sent, error)).encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        stream: Final = await agenerate_content_stream(
+            model="opencode_go/fixture-gemini",
+            contents=[
+                {
+                    "role": "user",
+                    "parts": [{"inlineData": {"mimeType": "image/png", "data": image}}, {"text": "describe this"}],
+                }
+            ],
+            api_key="console-key",
+        )
+        with pytest.raises(litellm.ServiceUnavailableError):
+            async for _ in stream:
+                pass
+        for _ in range(100):
+            if logged:
+                break
+            await asyncio.sleep(0.02)
+    assert len(logged) == 1, logged
+    usage: Final = logged[0]["combined_usage_object"]
+    assert 0 < usage.prompt_tokens < 2000, (usage, len(image))
 
 
 @pytest.mark.asyncio

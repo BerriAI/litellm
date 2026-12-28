@@ -217,6 +217,7 @@ class GenerateContentHelper:
         routed_request: Final[Mapping[str, object]] = {
             **_STR_KEYED_MAPPING.validate_python(kwargs),
             "extra_body": extra_body,
+            "contents": _request_json(contents),  # pyright: ignore[reportUnknownArgumentType]  # GenerateContentContentListUnionDict is Any without google-genai installed
             "tools": _request_json(tools),  # pyright: ignore[reportUnknownArgumentType]  # ToolConfigDict is Any without google-genai installed
         }
         generate_content_provider_config: Final = (
