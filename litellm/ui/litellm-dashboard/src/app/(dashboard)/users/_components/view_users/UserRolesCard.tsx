@@ -77,6 +77,7 @@ export const UserRolesCard = ({ userId }: { userId: string }) => {
   const held = new Set(assigned.data?.map(({ role_id }) => role_id));
   const offered = assigned.data === undefined ? [] : available.data?.roles ?? [];
   const choices = offered.filter(({ role_id }) => !held.has(role_id));
+  const noneExist = available.data?.roles.length === 0 && assigned.data?.length === 0;
   // Lost access fails both reads with the same words, so the card says it once and retries both.
   const failure = assigned.error ?? available.error;
   const retry = () => {
@@ -117,7 +118,8 @@ export const UserRolesCard = ({ userId }: { userId: string }) => {
       <div className="mt-2 space-y-3">
         {assigned.isPending && <Skeleton className="h-8 w-full" role="status" aria-label={t("users.roles.loading")} />}
         {failure && <ErrorState message={failure.message} onRetry={retry} />}
-        {assigned.data && (
+        {noneExist && <p className="text-sm text-muted-foreground">{t("users.userInfo.roles.noneToGive")}</p>}
+        {!noneExist && assigned.data && (
           <AssignedRoleTable
             roles={assigned.data}
             disabled={busy}

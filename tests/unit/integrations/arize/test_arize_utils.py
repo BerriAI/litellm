@@ -1746,11 +1746,12 @@ def test_arize_input_messages_drop_attachments_only_when_strip_base64_files_from
         ({"input_tokens": 12, "output_tokens": 0}, 12, 0, 12),
         ({"prompt_tokens": 0, "completion_tokens": 5}, 0, 5, 5),
         ({"prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 25}, 7, 3, 25),
-        ({"prompt_tokens": 0, "input_tokens": 9, "output_tokens": 1}, 0, 1, 1),
+        ({"prompt_tokens": 0, "completion_tokens": 0, "input_tokens": 275, "output_tokens": 196, "total_tokens": 471}, 275, 196, 471),
+        ({"prompt_tokens": 0, "input_tokens": 0, "completion_tokens": 0, "output_tokens": 0}, 0, 0, 0),
         ({"input_tokens": 10, "output_tokens": 2, "cache_read_input_tokens": 30, "cache_creation_input_tokens": 5}, 10, 2, 47),
         ({"prompt_tokens": 40, "completion_tokens": 2, "cache_read_input_tokens": 30}, 40, 2, 42),
     ],
-    ids=["input_output_only", "zero_prompt", "reported_total_wins", "zero_beats_alias", "anthropic_cache_tokens", "inclusive_prompt_tokens"],
+    ids=["input_output_only", "zero_prompt", "reported_total_wins", "image_usage_alias_beats_default_zero", "all_zero_stays_zero", "anthropic_cache_tokens", "inclusive_prompt_tokens"],
 )
 def test_usage_outputs_keep_zero_counts_and_derive_a_total_the_provider_did_not_report(
     usage: Mapping[str, int], prompt: int, completion: int, total: int

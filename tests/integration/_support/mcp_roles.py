@@ -6,6 +6,8 @@ from typing import Final
 
 import pytest
 
+from litellm.proxy.management.roles.permissions import ROLE_TEMPLATES
+
 from .client import Gateway, Scenario, object_value
 from .database import read_rows, write_rows
 from .process import OwnedState, owned_proxy
@@ -33,6 +35,17 @@ def two_role_proxies(
         ) as second,
     ):
         yield first, second
+
+
+def template_role(scenario: Scenario, template: str, *, database_url: str | None = None) -> str:
+    """The id of a stored role that holds what this template fills in."""
+    role_id: Final = f"from-template-{uuid.uuid4().hex}"
+    held: Final = next(each.permissions for each in ROLE_TEMPLATES if each.name == template)
+    values: Final = (role_id, role_id, sorted(each.value for each in held), "admin", "admin")
+    write_rows(CREATE_ROLE, values, database_url=database_url)
+    remove: Final = 'DELETE FROM "LiteLLM_Role" WHERE role_id = %s'
+    scenario.cleanups.callback(write_rows, remove, (role_id,), database_url=database_url)
+    return role_id
 
 
 def person(scenario: Scenario, *permissions: str, **fields: str) -> str:

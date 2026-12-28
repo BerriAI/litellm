@@ -36,7 +36,7 @@ export const RoleViewSheet = ({ role, options, onClose }: RoleViewSheetProps) =>
                   .map(({ name }) => (
                     <li key={name}>
                       <div>
-                        {described.get(name)?.description ?? t("users.roles.newer")}
+                        {described.get(name)?.description}
                         {described.get(name)?.trusted && (
                           <>
                             {" "}

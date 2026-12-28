@@ -184,7 +184,7 @@ def _routable_served_ids(
     if not _lists_served_model_ids(provider, litellm_params):
         return provider_models
     provider_id_prefix: Final = f"{provider}/"
-    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, provider):
+    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, "", provider):
         return tuple(
             served_model_id for served_model_id in provider_models if served_model_id.startswith(provider_id_prefix)
         )
