@@ -376,16 +376,35 @@ def _served_the_answer_of(cache_hit: Mapping[str, object], silent_copy: Mapping[
     )
 
 
+def _continues_from(spend_log: Mapping[str, object], request_id: object) -> bool:
+    return request_id in (_stored_previous_response_ids(spend_log) or ())
+
+
 def _in_the_order_the_caller_saw(spend_logs: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
-    """A silent_model copy ran when the request it mirrors did, but the caller saw its answer when a cache hit last
-    served it, so it replays there, after the turns sent in between."""
+    """A silent_model copy ran when the request it mirrors did, but the caller saw its answer when a cache hit served
+    it, so it replays at the last such hit before a turn continued from it, after the turns sent in between."""
     cache_hits: Final = tuple(
         (index, spend_log) for index, spend_log in enumerate(spend_logs) if _is_a_cache_hit(spend_log)
     )
+
+    def seen_at(index: int, silent_copy: Mapping[str, object]) -> int:
+        first_continuation: Final = next(
+            (
+                later
+                for later, spend_log in enumerate(spend_logs)
+                if later > index and _continues_from(spend_log, silent_copy.get("request_id"))
+            ),
+            len(spend_logs),
+        )
+        served_before_it: Final = (
+            served_at
+            for served_at, cache_hit in cache_hits
+            if served_at < first_continuation and _served_the_answer_of(cache_hit, silent_copy)
+        )
+        return max((index, *served_before_it))
+
     positions: Final = (
-        max((index, *(served_at for served_at, cache_hit in cache_hits if _served_the_answer_of(cache_hit, spend_log))))
-        if _is_a_silent_model_copy(spend_log)
-        else index
+        seen_at(index, spend_log) if _is_a_silent_model_copy(spend_log) else index
         for index, spend_log in enumerate(spend_logs)
     )
     return [spend_log for _, spend_log in sorted(zip(positions, spend_logs), key=lambda placed: placed[0])]

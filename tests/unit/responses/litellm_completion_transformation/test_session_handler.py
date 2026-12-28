@@ -772,6 +772,42 @@ async def test_a_cache_hit_that_served_another_answer_under_the_same_key_leaves_
 
 
 @pytest.mark.asyncio
+async def test_a_cache_hit_after_a_follow_up_leaves_the_silent_model_answer_before_that_follow_up():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    follow_up_request_id: Final = "resp_3333"
+    cache_key: Final = "ca235665:2e5540de"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True, PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+        "cache_key": cache_key,
+    }
+    follow_up: Final = {
+        **_spend_log(follow_up_request_id, session_id, "Double it", "11877482"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: [silent_request_id]},
+    }
+    later_cache_hit: Final = {
+        **_spend_log("resp_2222_cache_hit1798393296.1350234", session_id, "Pick a number", "5938741"),
+        "metadata": {PREVIOUS_RESPONSE_IDS_METADATA_KEY: []},
+        "cache_hit": "True",
+        "cache_key": cache_key,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, follow_up, later_cache_hit]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            follow_up_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Double it"),
+        ("assistant", "11877482"),
+    ]
+
+
+@pytest.mark.asyncio
 async def test_later_turns_keep_the_cached_silent_model_answer_the_conversation_continued():
     session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
     silent_request_id: Final = "resp_2222"
