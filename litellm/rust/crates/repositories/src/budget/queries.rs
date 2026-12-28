@@ -362,6 +362,7 @@ pub(super) async fn due_for_reset(
 ) -> Result<Vec<crate::RawJson>, litellm_db::Error> {
     Ok(
         sqlx::query_file_scalar!("src/budget/queries/due_for_reset.sql", reset_at, take)
+            .persistent(false)
             .fetch_all(executor)
             .await?,
     )

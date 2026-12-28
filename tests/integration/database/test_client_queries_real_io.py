@@ -769,32 +769,70 @@ async def test_requests_keep_the_original_payload_and_health_checks_keep_structu
     ) == [{"details": {"scope": [owner]}}]
 
 
+def _seed_reset_rows(writer: str, name: str, team: str, due: datetime) -> None:
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
+        (name, "1d", due),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_TeamTable" (team_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
+        (name, "1d", due),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by,budget_duration,budget_reset_at) '
+        "VALUES (%s,%s,%s,%s,%s)",
+        (name, name, name, "1d", due),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_VerificationToken" (token,team_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s,%s)',
+        (name, team, "1d", due),
+        database_url=writer,
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_bounded_read_selects_the_same_owners_regardless_of_insertion_order() -> None:
+    names: Final = ("page-d", "page-a", "page-f", "page-b", "page-e", "page-c")
+    ordered: Final = sorted(names)
+    boundary: Final = datetime(2025, 1, 2, tzinfo=timezone.utc)
+    with migrated_database() as writer:
+        for name in names:
+            _seed_reset_rows(writer, name, names[0], datetime(2025, 1, 1))
+        async with connected_proxy_database(writer) as client:
+            teams: Final = await client.get_data(table_name="team", query_type="find_all")
+            assert [r.team_id for r in teams] == ordered
+            for limit, expected in ((0, []), (1, ordered[:1]), (3, ordered[:3]), (8, ordered), (-3, ordered[-3:])):
+                users: Final = await client.get_data(
+                    table_name="user", query_type="find_all", reset_at=boundary, limit=limit
+                )
+                assert [r.user_id for r in users] == expected
+                budgets: Final = await client.get_data(
+                    table_name="budget", query_type="find_all", reset_at=boundary, limit=limit
+                )
+                assert [r.budget_id for r in budgets] == expected
+                due: Final = await client.get_data(
+                    table_name="team", query_type="find_all", reset_at=boundary, limit=limit
+                )
+                assert [r.team_id for r in due] == expected
+                keys: Final = await client.get_data(
+                    table_name="key", query_type="find_all", reset_at=boundary, expires=boundary, limit=limit
+                )
+                assert [r.token for r in keys] == expected
+                teammates: Final = await client.get_data(
+                    table_name="key", query_type="find_all", team_id=names[0], limit=limit
+                )
+                assert [r.token for r in teammates] == expected
+
+
 @pytest.mark.asyncio
 async def test_a_submillisecond_cutoff_selects_only_overdue_budgets(writer: str) -> None:
     owner, later = uuid.uuid4().hex, uuid.uuid4().hex
     stamp: Final = datetime(2025, 2, 3, 4, 5, 6, 120000)
     for name, due in ((owner, stamp), (later, stamp + timedelta(milliseconds=1))):
-        write_rows(
-            'INSERT INTO "LiteLLM_UserTable" (user_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
-            (name, "1d", due),
-            database_url=writer,
-        )
-        write_rows(
-            'INSERT INTO "LiteLLM_TeamTable" (team_id,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
-            (name, "1d", due),
-            database_url=writer,
-        )
-        write_rows(
-            'INSERT INTO "LiteLLM_BudgetTable" (budget_id,created_by,updated_by,budget_duration,budget_reset_at) '
-            "VALUES (%s,%s,%s,%s,%s)",
-            (name, name, name, "1d", due),
-            database_url=writer,
-        )
-        write_rows(
-            'INSERT INTO "LiteLLM_VerificationToken" (token,budget_duration,budget_reset_at) VALUES (%s,%s,%s)',
-            (name, "1d", due),
-            database_url=writer,
-        )
+        _seed_reset_rows(writer, name, name, due)
     async with connected_proxy_database(writer) as client:
         for shift, expected in ((0, set()), (1, {owner}), (999, {owner}), (1000, {owner})):
             cutoff: Final = stamp + timedelta(microseconds=shift)

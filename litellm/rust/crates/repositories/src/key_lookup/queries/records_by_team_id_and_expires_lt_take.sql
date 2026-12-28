@@ -26,4 +26,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 FROM "LiteLLM_VerificationToken" AS r
 WHERE r."team_id" IS NOT DISTINCT FROM $1
   AND r."expires" < ($2::timestamptz AT TIME ZONE 'UTC')
+ORDER BY r.token
 LIMIT $3

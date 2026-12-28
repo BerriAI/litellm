@@ -6,4 +6,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_ManagedVectorStoresTable" AS r
 WHERE r."vector_store_id" = ANY($1::text[])
+ORDER BY r.vector_store_id
 LIMIT $2

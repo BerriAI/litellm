@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT to_jsonb(result) AS \"row!: crate::RawJson\"\nFROM (\n    SELECT key_alias, key_name, COALESCE(models, '{}') AS models\n    FROM \"LiteLLM_VerificationToken\"\n    WHERE models && $1::text[]\n    ORDER BY token\n    LIMIT $2\n) AS result\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "row!: crate::RawJson",
+        "type_info": "Jsonb",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "ea4a4ef3f110e7015d70504d7a6add5fb608733eb0ea2afb45fe6228f47675fc"
+}

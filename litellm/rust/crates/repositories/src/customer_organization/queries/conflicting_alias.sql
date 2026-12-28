@@ -5,4 +5,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_CustomerOrganizationTable" AS r
 WHERE alias = $1 AND ($2::text IS NULL OR customer_org_id <> $2)
+ORDER BY r.customer_org_id
 LIMIT 1

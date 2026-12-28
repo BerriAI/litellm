@@ -1,3 +1,11 @@
+WITH page AS (
+    SELECT r.*
+    FROM "LiteLLM_VerificationToken" AS r
+    WHERE r."team_id" IS NOT DISTINCT FROM $1
+    ORDER BY CASE WHEN $2::int8 > 0 THEN r.token END,
+             CASE WHEN $2::int8 < 0 THEN r.token END DESC
+    LIMIT abs($2::bigint)
+)
 SELECT to_jsonb(r) || jsonb_build_object(
     'expires', to_char(r."expires", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'),
     'models', COALESCE(to_jsonb(r."models"), '[]'::jsonb),
@@ -38,6 +46,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
         WHERE j0."budget_id" = r."budget_id"
     )
 ) AS "row!: crate::RawJson"
-FROM "LiteLLM_VerificationToken" AS r
-WHERE r."team_id" IS NOT DISTINCT FROM $1
-LIMIT $2
+FROM page AS r
+ORDER BY CASE WHEN $2 IS NOT NULL THEN r.token END

@@ -17,4 +17,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
     'budget_limits', r."budget_limits"::text
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_TeamTable" AS r
+ORDER BY r.team_id
 LIMIT $1

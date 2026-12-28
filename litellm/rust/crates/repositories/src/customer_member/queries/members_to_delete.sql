@@ -13,4 +13,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_CustomerMemberTable" AS r
 WHERE ($1::text IS NOT NULL AND parent_org_id = $1) OR parent_team_ids && $2::text[]
+ORDER BY r.customer_member_id
 LIMIT $3

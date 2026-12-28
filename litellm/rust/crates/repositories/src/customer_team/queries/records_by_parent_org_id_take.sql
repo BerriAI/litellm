@@ -5,4 +5,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_CustomerTeamTable" AS r
 WHERE r."parent_org_id" = $1
+ORDER BY r.customer_team_id
 LIMIT $2

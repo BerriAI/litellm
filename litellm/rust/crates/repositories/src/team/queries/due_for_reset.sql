@@ -1,3 +1,12 @@
+WITH page AS (
+    SELECT r.*
+    FROM "LiteLLM_TeamTable" AS r
+    WHERE r.budget_duration IS NOT NULL
+      AND (r.budget_reset_at IS NULL OR r.budget_reset_at < ($1::timestamptz AT TIME ZONE 'UTC'))
+    ORDER BY CASE WHEN $2::int4 > 0 THEN r.team_id END,
+             CASE WHEN $2::int4 < 0 THEN r.team_id END DESC
+    LIMIT abs($2::bigint)
+)
 SELECT to_jsonb(r) || jsonb_build_object(
     'admins', COALESCE(to_jsonb(r."admins"), '[]'::jsonb),
     'members', COALESCE(to_jsonb(r."members"), '[]'::jsonb),
@@ -16,7 +25,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
     'default_team_member_models', COALESCE(to_jsonb(r."default_team_member_models"), '[]'::jsonb),
     'budget_limits', r."budget_limits"::text
 ) AS "row!: crate::RawJson"
-FROM "LiteLLM_TeamTable" AS r
-WHERE r.budget_duration IS NOT NULL
-  AND (r.budget_reset_at IS NULL OR r.budget_reset_at < ($1::timestamptz AT TIME ZONE 'UTC'))
-LIMIT $2::int4
+FROM page AS r
+ORDER BY CASE WHEN $2 IS NOT NULL THEN r.team_id END

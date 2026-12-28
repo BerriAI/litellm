@@ -1,3 +1,12 @@
+WITH page AS (
+    SELECT r.*
+    FROM "LiteLLM_BudgetTable" AS r
+    WHERE r.budget_duration IS NOT NULL
+      AND (r.budget_reset_at IS NULL OR r.budget_reset_at < ($1::timestamptz AT TIME ZONE 'UTC'))
+    ORDER BY CASE WHEN $2::int4 > 0 THEN r.budget_id END,
+             CASE WHEN $2::int4 < 0 THEN r.budget_id END DESC
+    LIMIT abs($2::bigint)
+)
 SELECT to_jsonb(r) || jsonb_build_object(
     'model_max_budget', r."model_max_budget"::text,
     'model_tpm_limit', r."model_tpm_limit"::text,
@@ -9,7 +18,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
     'created_at', to_char(r."created_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"'),
     'updated_at', to_char(r."updated_at", 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"')
 ) AS "row!: crate::RawJson"
-FROM "LiteLLM_BudgetTable" AS r
-WHERE r.budget_duration IS NOT NULL
-  AND (r.budget_reset_at IS NULL OR r.budget_reset_at < ($1::timestamptz AT TIME ZONE 'UTC'))
-LIMIT $2::int4
+FROM page AS r
+ORDER BY CASE WHEN $2 IS NOT NULL THEN r.budget_id END

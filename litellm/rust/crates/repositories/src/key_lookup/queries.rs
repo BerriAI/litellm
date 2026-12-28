@@ -331,6 +331,7 @@ pub(super) async fn records_by_team_id_with_budget_take(
         team_id,
         take
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }
@@ -891,6 +892,7 @@ pub(super) async fn expiring_budget_keys(
         reset_at,
         take
     )
+    .persistent(false)
     .fetch_all(executor)
     .await?)
 }

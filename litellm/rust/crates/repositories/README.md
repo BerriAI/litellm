@@ -63,6 +63,8 @@ Snapshot transactions are read-only and use repeatable read. A required statemen
 
 For a multi-statement writer that used raw SQL, use `Database::transaction_in(DefaultSchema::SearchPath, ...)`. An explicit URL schema still wins. The retention repository passes its partition arguments to a checked DO block through a transaction-local setting because the block has no bind parameters. Only hex-encoded JSON enters the setting. PostgreSQL quotes the identifiers and bounds, locks the parent, and rechecks the child before dropping it.
 
+The four budget reset reads and the team key list select a page by primary key when given a limit. A negative take selects the last IDs in descending order and returns that page in ascending order. An omitted limit leaves the order unspecified. Use `.persistent(false)` on these five reads so the planner can choose the index direction for each bound. With 50,000 rows and five large pages, a generic plan scanned all 50,000 for the next ten. A custom plan scanned ten index entries.
+
 The five global spend reports with optional filters use `.persistent(false)`. The checked SQL still binds all values. On a connection using the default PostgreSQL plan policy, each call can drop unused predicates and plan for the supplied team and customer. A reusable generic plan can scan the whole date range even for one rare customer. Keep the reader, statement deadline, and transaction unchanged. Check repeated calls on one backend and alternate the filters. The report with two required filters does not need this exception.
 
 ## Query failures

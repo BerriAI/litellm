@@ -32,4 +32,5 @@ SELECT jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_UserTable" AS r
 WHERE r.sso_user_id = $1 OR r.user_email ILIKE $1
+ORDER BY r.user_id
 LIMIT $2

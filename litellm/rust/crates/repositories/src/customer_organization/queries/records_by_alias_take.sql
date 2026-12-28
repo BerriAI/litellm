@@ -5,4 +5,5 @@ SELECT to_jsonb(r) || jsonb_build_object(
 ) AS "row!: crate::RawJson"
 FROM "LiteLLM_CustomerOrganizationTable" AS r
 WHERE r."alias" IS NOT DISTINCT FROM $1
+ORDER BY r.customer_org_id
 LIMIT $2
