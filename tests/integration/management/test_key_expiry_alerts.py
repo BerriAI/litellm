@@ -42,7 +42,8 @@ def _alerting_config(directory: Path) -> Path:
 def _keys_alerted(mailbox: Mailbox, owner_email: str) -> list[str]:
     alerts: Final = [mail for mail in mailbox.deliveries() if mail.subject == "LiteLLM: Virtual Key Expiring"]
     assert all(mail.recipients == (owner_email,) for mail in alerts), alerts
-    return [shown for mail in alerts for shown in re.findall(r'<div class="key">(.*?)</div>', mail.html)]
+    bodies: Final = "\n".join(mail.html for mail in alerts)
+    return re.findall(r'<div class="key">(.*?)</div>', bodies)
 
 
 def _new_key_is_alerted(

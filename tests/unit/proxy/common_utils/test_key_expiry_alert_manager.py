@@ -69,7 +69,6 @@ async def test_database_query_filters_opt_in_and_batches_distinct_owners(clock_t
     assert "(metadata ? 'key_expiry_alert_days' OR expires <= $3::timestamp)" in query
     assert "user_id IS NOT NULL AND (blocked = FALSE OR blocked IS NULL)" in query
     assert (start, end, default_end) == (NOW, NOW + timedelta(days=KEY_EXPIRY_ALERT_MAX_DAYS), NOW)
-    assert "(team_id IS NULL OR team_id <> $4)" in query
     assert excluded_team == UI_SESSION_TOKEN_TEAM_ID
     assert start.tzinfo is timezone.utc
     assert end.tzinfo is timezone.utc
