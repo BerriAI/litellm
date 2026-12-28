@@ -143,6 +143,51 @@ def test_the_list_gains_other_teams_guardrails_without_their_settings(monkeypatc
     assert listed[1]["guardrail_definition_location"] == "db"
 
 
+@pytest.mark.parametrize("main_allows_list, own", [(True, ["mine"]), (False, [])])
+def test_a_picker_is_listed_only_what_it_was_without_the_role(
+    monkeypatch: pytest.MonkeyPatch, main_allows_list: bool, own: list[str]
+) -> None:
+    before: Final = _client(monkeypatch).get("/v2/guardrails/list").json()["guardrails"]
+    holder: Final = _client(monkeypatch, Permission.GUARDRAIL_READ, main_allows_list=main_allows_list)
+
+    picked: Final = holder.get("/v2/guardrails/list", params={"usable_only": "true"}).json()["guardrails"]
+
+    assert [each["guardrail_id"] for each in picked] == own
+    assert picked == (before if main_allows_list else [])
+
+
+@pytest.mark.parametrize("query", ["", "?usable_only=false"])
+def test_a_role_still_widens_the_list_unless_only_the_usable_ones_are_asked_for(
+    monkeypatch: pytest.MonkeyPatch, query: str
+) -> None:
+    holder: Final = _client(monkeypatch, Permission.GUARDRAIL_READ)
+    listed: Final = holder.get(f"/v2/guardrails/list{query}").json()["guardrails"]
+    assert [each["guardrail_id"] for each in listed] == ["mine", "theirs"]
+
+
+@pytest.mark.parametrize("query", ["", "?usable_only=true", "?usable_only=false"])
+def test_without_a_role_the_parameter_changes_nothing(monkeypatch: pytest.MonkeyPatch, query: str) -> None:
+    client: Final = _client(monkeypatch)
+    plain: Final = client.get("/v2/guardrails/list")
+    asked: Final = client.get(f"/v2/guardrails/list{query}")
+    assert (asked.status_code, asked.headers.items(), asked.content) == (200, plain.headers.items(), plain.content)
+
+
+@pytest.mark.parametrize("value", ["zz", ""])
+def test_a_value_that_is_no_boolean_is_refused(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    refused: Final = _client(monkeypatch).get(f"/v2/guardrails/list?usable_only={value}")
+    assert refused.status_code == 422
+    assert refused.json()["detail"][0]["loc"] == ["query", "usable_only"]
+
+
+def test_the_picker_parameter_is_in_the_api_schema_as_a_boolean() -> None:
+    app: Final = FastAPI()
+    app.include_router(guardrail_endpoints.router)
+    (parameter,) = app.openapi()["paths"]["/v2/guardrails/list"]["get"]["parameters"]
+    assert (parameter["name"], parameter["in"], parameter["required"]) == ("usable_only", "query", False)
+    assert (parameter["schema"]["type"], parameter["schema"]["default"]) == ("boolean", False)
+
+
 def test_submissions_show_own_teams_as_before_and_others_without_settings(monkeypatch: pytest.MonkeyPatch) -> None:
     before: Final = _client(monkeypatch).get("/guardrails/submissions").json()
     after: Final = _client(monkeypatch, Permission.GUARDRAIL_READ).get("/guardrails/submissions").json()

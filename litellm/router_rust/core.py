@@ -67,6 +67,7 @@ from litellm.litellm_core_utils.core_helpers import (
     lax_bool,
     without,
 )
+from litellm.litellm_core_utils.error_normalization import proxy_denial_readable_text
 from litellm.litellm_core_utils.hidden_params import set_hidden_params
 from litellm.litellm_core_utils.routing_common_utils import (
     FALLBACK_ALSO_FAILED,
@@ -667,7 +668,7 @@ def attempt_failure(error: BaseException) -> Mapping[str, object]:
         "retry_after": retry_after_seconds(error),
         "num_retries": num_retries if isinstance(num_retries, int) and num_retries >= 0 else None,
         "failed_deployment_id": named_deployment if isinstance(named_deployment, str) else None,
-        "detail": str(error),
+        "detail": proxy_denial_readable_text(error),
         "classes": [cls.__name__ for cls in type(error).__mro__],
         "llm_provider": bool(getattr(error, "llm_provider", "")),
         "agentic_followup": is_agentic_followup_failure(error),
@@ -1073,29 +1074,37 @@ class Resolved:
 
     def _fallback_keys(self, model_names: Sequence[str]) -> Mapping[str, object]:
         """The spellings a fallback key matches besides the group name (`get_fallback_model_group`)."""
-        from litellm.router_utils.fallback_event_handlers import (
-            _provider_prefixed_model_group,  # pyright: ignore[reportPrivateUsage]  # the fallback walk's own spelling rule
-        )
-
-        keys: Final = tuple(  # comprehension-ok: the first group of each fallback entry, across the three lists
-            str(next(iter(mapping)))
-            for entries in (self.fallbacks, self.context_window_fallbacks, self.content_policy_fallbacks)
-            for entry in _as_list(entries)
-            if (mapping := as_str_mapping(entry))
-        )
-        # A bare name a wildcard serves is in no list of names: the keys' own bare spellings stand for it.
-        bare: Final = (key.split("/", 1)[1] for key in keys if "/" in key)
-        names: Final = {*model_names, *self.model_group_alias, *bare}
-        prefixed: Final = {
-            name: spelled for name in names if (spelled := _provider_prefixed_model_group(name, keys)) is not None
-        }
         from litellm.types.router import LiteLLMParamsTypedDict
 
         return {
             "providers": _PROVIDERS,
-            "provider_prefixed": prefixed,
+            "provider_prefixed": _provider_prefixed_keys(
+                self.fallbacks,
+                self.context_window_fallbacks,
+                self.content_policy_fallbacks,
+                names=(*model_names, *self.model_group_alias),
+            ),
             "param_keys": list(LiteLLMParamsTypedDict.__annotations__),
         }
+
+
+def _provider_prefixed_keys(*lists: Sequence[object] | None, names: Sequence[str] = ()) -> Mapping[str, str]:
+    if not any(lists):
+        return {}
+
+    from litellm.router_utils.fallback_event_handlers import (
+        _provider_prefixed_model_group,  # pyright: ignore[reportPrivateUsage]  # the fallback walk's own spelling rule
+    )
+
+    keys: Final = tuple(
+        str(next(iter(mapping)))
+        for entry in itertools.chain.from_iterable(entries for entries in lists if entries)
+        if (mapping := as_str_mapping(entry))
+    )
+    bare: Final = (key.split("/", 1)[1] for key in keys if "/" in key)
+    return {
+        name: spelled for name in {*names, *bare} if (spelled := _provider_prefixed_model_group(name, keys)) is not None
+    }
 
 
 def _alias_target(target: object) -> str | None:
@@ -1248,7 +1257,11 @@ def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
         if omit
     }
     request_fields: Final = normalized.model_dump(exclude_unset=True, exclude=excluded)
+    prefixed: Final = _provider_prefixed_keys(
+        normalized.fallbacks, normalized.context_window_fallbacks, normalized.content_policy_fallbacks
+    )
     return {
+        **({"provider_prefixed": prefixed} if prefixed else {}),
         **request_retry_fields(request.get("num_retries")),
         **request_fields,
         **caller_fields(request),
@@ -3465,10 +3478,10 @@ class RustCore(
         failure: BaseException,
         *,
         caller_key_origin: str | None = None,
-    ) -> "tuple[object, int, int] | BaseException":
+    ) -> "tuple[object, int, int] | tuple[BaseException, tuple[str, ...]]":
         """A same-group retry of a stream that failed before content: the retried response (without the
         router's headers) with the retry count and budget, or the newest failure (``failure`` itself
-        when no retry ran)."""
+        when no retry ran) with the deployments its fallback's weighted failover leaves out."""
         call: Final = self._recovery_call("retry", op, request, origin, failure)
         driver, step = await self._run(
             plan_for(op), call, request, origin.get("deployment_id"), caller_key_origin=caller_key_origin
@@ -3476,9 +3489,10 @@ class RustCore(
         try:
             await await_all(driver.outcomes.take_pending())
             if step["kind"] == "failed":
-                return (
+                newest: Final = (
                     driver.last_error if driver.last_error is not None and not driver.raises_stream_origin else failure
                 )
+                return newest, _strings(step.get("failover_excluded"))
             attempted: Final = step.get("attempted_retries")
             budget: Final = step.get("max_retries")
             return (
@@ -4459,6 +4473,8 @@ def _catalog_mode(model: str, custom_llm_provider: str | None) -> object:
 def _fallback_target_deployments(
     registry: RouterRegistry, target: str, team_id: str | None
 ) -> tuple[Mapping[str, object], ...]:
+    if registry.has_deployment(target) and registry.deployments(target, source="named") is None:
+        return ()
     resolved: Final = registry.resolve(target, kind="alias") or target
     routing_group: Final = registry.routing_group(resolved)
     names: Final = (resolved,) if routing_group is None else tuple(routing_group.models)
@@ -4957,6 +4973,7 @@ class _Driver:
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
+        self._last_stream: StreamAttempt | None = None
         self._pending_pod_stream: tuple[object, StreamAttempt] | None = None
         self._caller_key_origin: str | None = caller_key_origin
         self._last_error: BaseException | None = None
@@ -5658,6 +5675,7 @@ class _Driver:
             routed=routed if isinstance(routed, str) else None,
             refused_ids=_strings(step.get("refused_ids")),
             provider_refused_window=step.get("provider_refused_window") is True,
+            failover_excluded=_strings(step.get("failover_excluded")),
             attempted_targets=tuple(as_object_list(step.get("attempted_targets")) or ()),
             params=as_str_mapping(step.get("params")),
             slot=slot,
@@ -5690,7 +5708,7 @@ class _Driver:
         counts_failure: bool = True,
     ) -> Mapping[str, object]:
         # What litellm's failure logging read, before the attempt helper's `except` wrote on it.
-        detail: Final = str(error)
+        detail: Final = proxy_denial_readable_text(error)
         if call is not None:
             _log_attempt(self._plan, call.model_name, error)
         served: Final = call.served if call is not None else {}  # pyright: ignore[reportUnknownVariableType]  # litellm's untyped helpers and request values
@@ -5709,6 +5727,8 @@ class _Driver:
         retry: Final = step.get("retry")
         if isinstance(retry, int) and retry > 0:
             self._chain_to_hop_first(error, level)
+            if isinstance(error, Exception) and is_guardrail_intervention(error):
+                self._ending_error = error
         self._level_errors[level] = error
         attempted_on: Final = step.get("deployment_id")
         if isinstance(attempted_on, str):
@@ -5785,6 +5805,7 @@ class _Driver:
         self, call: "AttemptCall", response: object, host_op: str, stream: "StreamAttempt | None" = None
     ) -> Mapping[str, object]:
         self._last_response = response
+        self._last_stream = stream
         _log_attempt(self._plan, call.model_name)
         if self._fallback_depth > 0:
             from litellm._logging import verbose_router_logger
@@ -5938,6 +5959,7 @@ class _Driver:
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
+        self._last_stream = None
         self._served = (name, self._request)
         return {"ok": True, "total_tokens": total_tokens(answered)}
 
@@ -6448,6 +6470,7 @@ class _Driver:
             asyncify.run_async_function(await_all, pending)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def finish(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = self._finish_sync(step)
         except BaseException:
@@ -6504,6 +6527,7 @@ class _Driver:
             await close_unclaimed_attempt_stream(response, stream)
 
     async def finish_async(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = await self._finish_async(step)
         except BaseException:

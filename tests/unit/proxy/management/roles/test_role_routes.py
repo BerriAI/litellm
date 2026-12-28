@@ -121,12 +121,27 @@ def test_exactly_these_guardrail_endpoints_are_marked() -> None:
         "delete_guardrail": ["guardrail.delete"],
         "patch_guardrail": ["guardrail.update"],
         "reject_guardrail_submission": ["guardrail.approve"],
-        "test_custom_code_guardrail": ["guardrail.test"],
         "get_guardrail_info": ["guardrail.read"],
         "get_guardrail_submission": ["guardrail.read"],
         "list_guardrail_submissions": ["guardrail.read"],
         "list_guardrails_v2": ["guardrail.read"],
     }
+
+
+def test_guardrail_test_does_not_let_a_role_run_code_it_sends() -> None:
+    holder: Final = _caller().with_role_permissions(frozenset({Permission.GUARDRAIL_TEST}))
+    sent: Final = guardrail_endpoints.TestCustomCodeGuardrailRequest(
+        custom_code="def apply_guardrail(inputs, request_data, input_type):\n    return allow()",
+        test_input={"texts": ["hello"]},
+    )
+
+    with pytest.raises(HTTPException) as refused:
+        asyncio.run(guardrail_endpoints.test_custom_code_guardrail(sent, holder))
+
+    assert (refused.value.status_code, refused.value.detail) == (
+        403,
+        "Admin access required to test custom code guardrails",
+    )
 
 
 @pytest.mark.parametrize("wrapper", [management_endpoint_wrapper, catalog_operation(lambda: None)])
