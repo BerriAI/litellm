@@ -17,7 +17,7 @@ from litellm.llms.oci.chat.transformation import (
     OCIRequestWrapper,
     version,
 )
-from litellm.types.llms.oci import OCIChatRequestPayload, OCICompletionPayload
+from litellm.types.llms.oci import OCIChatRequestPayload, OCICompletionPayload, OCITextContentPart
 from litellm.types.llms.openai import AllMessageValues
 
 TEST_MODEL_NAME = "xai.grok-4"
@@ -2298,14 +2298,18 @@ def _tool_search_messages(tool_result: list[dict[str, object]]) -> list[dict[str
     ]
 
 
-def _generic_request(messages: list[dict[str, object]]) -> dict:
-    return OCIChatConfig().transform_request(
-        model=TEST_MODEL_NAME,
-        messages=messages,  # pyright: ignore[reportArgumentType]  # literal dicts stand in for the message TypedDicts
-        optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
-        litellm_params={},
-        headers={},
+def _generic_request(messages: list[dict[str, object]]) -> OCIChatRequestPayload:
+    payload: Final = OCICompletionPayload.model_validate(
+        OCIChatConfig().transform_request(
+            model=TEST_MODEL_NAME,
+            messages=messages,  # pyright: ignore[reportArgumentType]  # literal dicts stand in for the message TypedDicts
+            optional_params={"oci_compartment_id": TEST_COMPARTMENT_ID},
+            litellm_params={},
+            headers={},
+        )
     )
+    assert isinstance(payload.chatRequest, OCIChatRequestPayload)
+    return payload.chatRequest
 
 
 @pytest.mark.parametrize(
@@ -2336,11 +2340,10 @@ def _generic_request(messages: list[dict[str, object]]) -> dict:
 def test_generic_model_receives_tool_search_results_as_loaded_tool_lines(
     tool_result: list[dict[str, object]], expected_text: str
 ):
-    request: Final = _generic_request(_tool_search_messages(tool_result))
+    tool_message: Final = _generic_request(_tool_search_messages(tool_result)).messages[-1]
 
-    tool_message: Final = request["chatRequest"]["messages"][-1]
-    assert tool_message["toolCallId"] == "call_1"
-    assert [part["text"] for part in tool_message["content"]] == [expected_text]
+    assert tool_message.toolCallId == "call_1"
+    assert tool_message.content == [OCITextContentPart(text=expected_text)]
 
 
 def test_generic_model_still_rejects_an_image_beside_a_tool_search_result():
