@@ -1751,3 +1751,77 @@ async def test_a_mirrored_call_does_not_carry_the_caller_s_otel_span_from_either
     shadow_params: Final = recording_logger.shadow_successes()[0]["litellm_params"]
     assert shadow_params["metadata"].get("litellm_parent_otel_span") is not span
     assert shadow_params["litellm_metadata"]["litellm_parent_otel_span"] is not span
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("respx_provider_transport")
+@pytest.mark.parametrize("surface", ["responses", "messages"])
+async def test_generic_silent_copy_keeps_the_logged_request_tags_and_anthropic_headers_without_caller_credentials(
+    respx_mock: respx.MockRouter, recording_logger: _RecordingLogger, surface: str
+) -> None:
+    path: Final = "/v1/responses" if surface == "responses" else "/v1/messages"
+    base_suffix: Final = "/v1" if surface == "responses" else ""
+    for group in ("primary", "shadow"):
+        _ = respx_mock.post(f"https://{group}.example.test{path}").mock(
+            return_value=httpx.Response(200, json=_generic_shadow_reply(surface, group))
+        )
+    router: Final = Router(
+        model_list=[
+            {
+                "model_name": group,
+                "litellm_params": {
+                    "model": "openai/gpt-4o-mini" if surface == "responses" else "anthropic/claude-3-5-haiku-latest",
+                    "api_base": f"https://{group}.example.test{base_suffix}",
+                    "api_key": f"{group}-test-key",
+                    **({"silent_model": "shadow"} if group == "primary" else {}),
+                },
+            }
+            for group in ("primary", "shadow")
+        ]
+    )
+    client_body: Final = {"model": "primary", "note": "client body"}
+    request_context: Final = {
+        "proxy_server_request": {
+            "url": f"http://proxy.example.test{path}",
+            "method": "POST",
+            "headers": {"user-agent": "test-client/1.0", "x-client-private-header": "primary-only"},
+            "body": client_body,
+            "credential_fields": {"api_key": "caller-test-key"},
+        },
+        "provider_specific_header": [
+            {
+                "custom_llm_provider": "anthropic",
+                "extra_headers": {"anthropic-beta": "example-beta-1", "x-client-private-header": "primary-only"},
+            },
+            {"custom_llm_provider": "anthropic", "extra_headers": {"x-other-private-header": "primary-only"}},
+        ],
+        "litellm_metadata": {"tags": ["team-a"]},
+    }
+    if surface == "responses":
+        _ = await router.aresponses(model="primary", input="hello", **request_context)
+    else:
+        _ = await router.aanthropic_messages(
+            model="primary", messages=[{"role": "user", "content": "hello"}], max_tokens=8, **request_context
+        )
+    await _wait_for_shadow_successes(recording_logger, expected=1)
+
+    shadow_request: Final = respx_mock.calls[-1].request
+    assert shadow_request.url.host == "shadow.example.test"
+    assert (
+        shadow_request.headers.get("anthropic-beta"),
+        shadow_request.headers.get("x-client-private-header"),
+        shadow_request.headers.get("x-other-private-header"),
+    ) == ("example-beta-1" if surface == "messages" else None, None, None)
+    shadow_log: Final = recording_logger.shadow_successes()[0]
+    assert shadow_log["litellm_params"]["proxy_server_request"] == {
+        "url": f"http://proxy.example.test{path}",
+        "method": "POST",
+        "headers": {"user-agent": "test-client/1.0"},
+        "body": client_body,
+    }
+    assert shadow_log["litellm_params"]["proxy_server_request"]["body"] is not client_body
+    assert sorted(shadow_log["standard_logging_object"]["request_tags"]) == [
+        "User-Agent: test-client",
+        "User-Agent: test-client/1.0",
+        "team-a",
+    ]

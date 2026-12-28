@@ -11,6 +11,7 @@ import litellm
 from litellm import verbose_logger
 from litellm._uuid import uuid
 from litellm.constants import (
+    OLLAMA_PROVIDERS,
     RUNTIME_MODEL_INFO_LATE_ANSWER_TIMEOUT_SECONDS,
     RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE,
     RUNTIME_MODEL_INFO_LOOKUP_CONNECT_TIMEOUT_SECONDS,
@@ -28,7 +29,8 @@ from litellm.litellm_core_utils.model_cost_table import (
 from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
-from litellm.types.utils import ModelResponse, ModelResponseStream
+from litellm.types.llms.openai import ChatCompletionUsageBlock
+from litellm.types.utils import ModelResponse, ModelResponseStream, PromptTokensDetailsWrapper
 
 _PROVIDER_FIELDS: Final = TypeAdapter(dict[str, object])
 _THINK_ON_EFFORTS: Final = frozenset({"low", "medium", "high"})
@@ -39,10 +41,34 @@ _MODEL_INFO_LOOKUP_TIMEOUT: Final = httpx.Timeout(
 )
 
 
-def _unknown_model_info(model: str) -> Mapping[str, object]:
+def cached_prompt_tokens_details(cached_tokens: object, prompt_eval_count: object) -> PromptTokensDetailsWrapper | None:
+    if type(cached_tokens) is not int or type(prompt_eval_count) is not int:
+        return None
+    capped: Final = min(cached_tokens, prompt_eval_count)
+    return PromptTokensDetailsWrapper(cached_tokens=capped) if capped > 0 else None
+
+
+def done_chunk_usage(
+    chunk: Mapping[str, object], prompt_tokens: int, completion_tokens: int
+) -> ChatCompletionUsageBlock:
+    details: Final = cached_prompt_tokens_details(chunk.get("prompt_eval_cached_count"), prompt_tokens)
+    total_tokens: Final = prompt_tokens + completion_tokens
+    if details is None:
+        return ChatCompletionUsageBlock(
+            prompt_tokens=prompt_tokens, completion_tokens=completion_tokens, total_tokens=total_tokens
+        )
+    return ChatCompletionUsageBlock(
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        total_tokens=total_tokens,
+        prompt_tokens_details={"cached_tokens": details.cached_tokens},
+    )
+
+
+def _unknown_model_info(cost_map_key: str, provider: str) -> Mapping[str, object]:
     return {
-        "key": model,
-        "litellm_provider": "ollama",
+        "key": cost_map_key,
+        "litellm_provider": provider,
         "mode": "chat",
         "input_cost_per_token": 0.0,
         "output_cost_per_token": 0.0,
@@ -55,6 +81,21 @@ def _unknown_model_info(model: str) -> Mapping[str, object]:
 _MODEL_INFO_ANSWERS: Final = AnsweredLate[Mapping[str, object] | FailedLookup[Mapping[str, object]]](
     RUNTIME_MODEL_INFO_LOOKUP_TIMEOUT_SECONDS
 )
+_STATIC_ROW_PROVIDERS: Final = frozenset({None, *OLLAMA_PROVIDERS})
+_ROW_IDENTITY_FIELDS: Final = frozenset({"key", "litellm_provider"})
+
+
+def _is_row_of(row: object) -> bool:
+    fields: Final = as_str_mapping(row)
+    return fields is not None and fields.get("litellm_provider") in _STATIC_ROW_PROVIDERS
+
+
+def _holds_a_loaded_value(row: object) -> bool:
+    fields: Final = as_str_mapping(row)
+    written: Final = row.registered_fields if isinstance(row, AliasedCostEntry) else frozenset()
+    return fields is not None and any(
+        value is not None for name, value in fields.items() if name not in _ROW_IDENTITY_FIELDS | written
+    )
 
 
 _SERVER_REPORTED_FIELDS: Final = (
@@ -165,6 +206,23 @@ _convert_image = convert_image
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo
 
 
+def _without_ollama_prefix(model: str) -> str:
+    if model.startswith("ollama/") or model.startswith("ollama_chat/"):
+        return model.split("/", 1)[1]
+    return model
+
+
+def _keys_naming(model: str) -> tuple[str, ...]:
+    stripped_model: Final = _without_ollama_prefix(model)
+    names: Final = frozenset(
+        name.lower() for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
+    )
+    return tuple(key for key in (*published(),) if key.lower() in names)
+
+
+_KEYS_NAMING: Final = VersionCached(_keys_naming, maxsize=RUNTIME_MODEL_INFO_LOOKUP_CACHE_SIZE)
+
+
 class OllamaModelInfo(BaseLLMModelInfo):
     """
     Dynamic model listing for Ollama server.
@@ -266,35 +324,30 @@ class OllamaModelInfo(BaseLLMModelInfo):
 
     @staticmethod
     def _strip_ollama_model_prefix(model: str) -> str:
-        if model.startswith("ollama/") or model.startswith("ollama_chat/"):
-            return model.split("/", 1)[1]
-        return model
+        return _without_ollama_prefix(model)
+
+    @staticmethod
+    def _named_rows(model: str) -> tuple[object, ...]:
+        table: Final = published()
+        return tuple(table[key] for key in _KEYS_NAMING(model) if key in table)
+
+    @staticmethod
+    def _static_rows(model: str) -> tuple[object, ...]:
+        return tuple(row for row in OllamaModelInfo._named_rows(model) if _is_row_of(row))
+
+    @staticmethod
+    def is_named_in_price_map(model: str) -> bool:
+        return len(OllamaModelInfo._named_rows(model)) > 0
 
     @staticmethod
     def _is_static_ollama_model(model: str) -> bool:
-        from litellm import model_cost
-
-        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        potential_model_names: Final = {
-            model,
-            stripped_model,
-            "ollama/" + stripped_model,
-            "ollama_chat/" + stripped_model,
-        }
-        model_cost_keys: Final = {key.lower() for key in (*model_cost,)}
-        return any(name.lower() in model_cost_keys for name in potential_model_names)
+        return len(OllamaModelInfo._static_rows(model)) > 0
 
     @staticmethod
     def is_in_loaded_cost_map(model: str) -> bool:
         """Whether the loaded cost map has a row for the model. A row that holds only what a router or
         ``register_model`` wrote does not count."""
-        stripped_model: Final = OllamaModelInfo._strip_ollama_model_prefix(model)
-        names: Final = {
-            name.lower()
-            for name in (model, stripped_model, "ollama/" + stripped_model, "ollama_chat/" + stripped_model)
-        }
-        rows: Final = (row for key, row in (*published().items(),) if key.lower() in names)
-        return any(not isinstance(row, AliasedCostEntry) or row.keys() - row.registered_fields for row in rows)
+        return any(_holds_a_loaded_value(row) for row in OllamaModelInfo._static_rows(model))
 
     def look_up_server_reported_model_info(
         self, model: str, api_base: str | None, api_key: str | None
@@ -345,18 +398,21 @@ class OllamaModelInfo(BaseLLMModelInfo):
         route: Final = (
             model.partition("/")[0] if model.startswith(("ollama/", "ollama_chat/")) else self.custom_llm_provider
         )
+        provider: Final = "ollama_chat" if model.startswith("ollama_chat/") else "ollama"
+        cost_map_key: Final = model
         model = self._strip_ollama_model_prefix(model)
         server, lookup_key = self._lookup_server_and_key(route, api_base, api_key)
         try:
             return _MODEL_INFO_ANSWERS.result(
-                (model, server, lookup_key), lambda: self._ask_server_for_model_info(model, server, lookup_key)
+                (cost_map_key, server, lookup_key),
+                lambda: self._ask_server_for_model_info(model, server, lookup_key, cost_map_key, provider),
             )
         except LookupUnanswered:
             verbose_logger.debug("OllamaError: Model info is still being looked up.")
-            return FailedLookup(_unknown_model_info(model))
+            return FailedLookup(_unknown_model_info(cost_map_key, provider))
 
     def _ask_server_for_model_info(
-        self, model: str, api_base: str, api_key: str | None
+        self, model: str, api_base: str, api_key: str | None, cost_map_key: str, provider: str
     ) -> Mapping[str, object] | FailedLookup[Mapping[str, object]]:
         from litellm import module_level_client
 
@@ -372,15 +428,15 @@ class OllamaModelInfo(BaseLLMModelInfo):
             response.raise_for_status()
         except Exception:
             verbose_logger.debug("OllamaError: Could not get model info.")
-            return FailedLookup(_unknown_model_info(model))
+            return FailedLookup(_unknown_model_info(cost_map_key, provider))
 
         model_info: Final = _DECODED_JSON.validate_python(response.json())
         max_tokens: Final = self._get_max_tokens(model_info)
         capabilities: Final = self._capabilities(model_info)
 
         return {
-            "key": model,
-            "litellm_provider": "ollama",
+            "key": cost_map_key,
+            "litellm_provider": provider,
             "mode": "chat",
             "supports_function_calling": self._supports_function_calling(model_info),
             "supports_vision": "vision" in capabilities,

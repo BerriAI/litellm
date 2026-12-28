@@ -26,7 +26,7 @@ import i18n from "@/i18n/i18n";
 // the same tool name on different servers stays distinguishable. This mirrors the
 // backend default MCP_TOOL_PREFIX_SEPARATOR; overriding that env var only changes
 // this cosmetic label, never what is stored or how tools are matched.
-const MCP_TOOL_PREFIX_SEPARATOR = "-";
+export const MCP_TOOL_PREFIX_SEPARATOR = "-";
 
 export function displayToolName(serverPrefix: string | undefined, toolName: string): string {
   return serverPrefix ? `${serverPrefix}${MCP_TOOL_PREFIX_SEPARATOR}${toolName}` : toolName;

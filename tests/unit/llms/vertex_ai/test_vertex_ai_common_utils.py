@@ -4215,6 +4215,22 @@ def test_an_alias_still_inherits_the_flags_that_predate_the_gemini_row_flags(
     assert _gemini_catalog_flag(alias, "supports_explicit_context_caching", "gemini") is False
 
 
+@pytest.mark.parametrize("key", ["gemini_supports_media_resolution", "gemini_supports_global_media_resolution"])
+@pytest.mark.parametrize("row_value", [True, False])
+def test_an_alias_inherits_the_media_resolution_flags_of_the_row_it_serves(
+    monkeypatch: pytest.MonkeyPatch, key: str, row_value: bool
+) -> None:
+    from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
+    from litellm.llms.vertex_ai.common_utils import _gemini_catalog_flag
+
+    target, alias = "gemini/gemini-nano-banana-custom", "gemini/nano-banana-custom-latest"
+    row: Final = AliasedCostEntry({"mode": "image_generation", key: row_value}, (target, alias))
+    monkeypatch.setitem(litellm.model_cost, target, row)
+    monkeypatch.setitem(litellm.model_cost, alias, row)
+
+    assert _gemini_catalog_flag(alias, key, "gemini") is row_value
+
+
 @pytest.mark.parametrize(
     "with_boolean_subschemas, equivalent",
     [

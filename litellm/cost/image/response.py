@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final
 
 from litellm.cost.image.calculator import (
+    ImageGenerationCost,
     ImageGenerationCostCalculator,
     ImageGenerationCostRequest,
     ProviderImageGenerationCostCalculator,
@@ -19,9 +20,9 @@ if TYPE_CHECKING:
 _IMAGE_COST_CALCULATOR: Final[ImageGenerationCostCalculator] = ProviderImageGenerationCostCalculator()
 
 
-def image_response_cost(
+def image_generation_cost(
     model: str,
-    custom_llm_provider: str | None,
+    pricing_provider: str | None,
     completion_response: ImageResponse,
     quality: str | None,
     n: int | None,
@@ -31,14 +32,12 @@ def image_response_cost(
     model_info: ModelInfo | None,
     vertex_location: str | None,
     service_tier: str | None,
-    logging_obj: LitellmLoggingObject | None,
-    discount_model: str | None,
-    region_name: str | None,
-) -> float:
-    cost: Final = _IMAGE_COST_CALCULATOR.calculate(
+    include_breakdown: bool,
+) -> ImageGenerationCost:
+    return _IMAGE_COST_CALCULATOR.calculate(
         ImageGenerationCostRequest(
             model=model,
-            custom_llm_provider=custom_llm_provider,
+            custom_llm_provider=pricing_provider,
             completion_response=completion_response,
             quality=quality,
             n=n,
@@ -48,9 +47,20 @@ def image_response_cost(
             model_info=model_info,
             vertex_location=vertex_location,
             service_tier=service_tier,
-            include_breakdown=logging_obj is not None,
+            include_breakdown=include_breakdown,
         )
     )
+
+
+def billed_image_cost(
+    cost: ImageGenerationCost,
+    custom_llm_provider: str | None,
+    discount_model: str | None,
+    region_name: str | None,
+    vertex_location: str | None,
+    service_tier: str | None,
+    logging_obj: LitellmLoggingObject | None,
+) -> float:
     adjusted: Final = adjusted_cost(cost.total_cost, custom_llm_provider, discount_model, region_name)
     if logging_obj is None:
         return adjusted.cost

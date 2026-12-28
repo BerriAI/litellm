@@ -184,7 +184,7 @@ def _routable_served_ids(
     if not _lists_served_model_ids(provider, litellm_params):
         return provider_models
     provider_id_prefix: Final = f"{provider}/"
-    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, provider):
+    if litellm_params is not None and litellm_params.custom_llm_provider not in (None, "", provider):
         return tuple(
             served_model_id for served_model_id in provider_models if served_model_id.startswith(provider_id_prefix)
         )
@@ -636,14 +636,37 @@ def _intersect_key_and_team_models(
     team_public_names: Final = tuple(
         internal_to_public[model] for model in effective_team_models if model in internal_to_public
     )
+    deployed_model_names: Final = frozenset(proxy_model_list)
+    deleted_team_model_prefix: Final = f"model_name_{team_id}_"
     str_team_aliases: Final = (
-        {alias: target for alias, target in team_model_aliases.items() if isinstance(target, str)}
+        {
+            alias: target
+            for alias, target in team_model_aliases.items()
+            if isinstance(target, str)
+            and (
+                llm_router is None
+                or not target.startswith(deleted_team_model_prefix)
+                or target in llm_router.registry().index("model_name")
+            )
+        }
         if team_model_aliases
         else None
     )
     base_team_model_set: Final = frozenset((*effective_team_models, *expanded_team_models, *team_public_names))
     team_alias_names: Final = tuple(str_team_aliases) if str_team_aliases else ()
-    team_model_set: Final = frozenset((*base_team_model_set, *team_alias_names))
+    # An alias left pointing at a deleted team model rewrites nothing, so chat sends its name to the deployed model
+    leftover_aliases_named_like_a_model: Final = tuple(
+        alias
+        for alias in team_model_aliases or ()
+        if alias not in (str_team_aliases or ()) and alias in deployed_model_names
+    )
+    team_model_set: Final = frozenset(
+        (
+            *base_team_model_set,
+            *(alias for alias in team_alias_names if effective_team_models or alias not in deployed_model_names),
+            *leftover_aliases_named_like_a_model,
+        )
+    )
 
     def _owning_team_names(model: str) -> tuple[str, ...]:
         if llm_router is None or team_id is None or not model.startswith(f"model_name_{team_id}_"):
@@ -667,8 +690,6 @@ def _intersect_key_and_team_models(
             model_matches_any_wildcard_pattern_in_list(model=candidate, allowed_model_list=team_wildcard_patterns)
             for candidate in (*direct_candidates, *owning_names)
         )
-
-    deployed_model_names: Final = frozenset(proxy_model_list)
 
     def _key_access_group_reaches_team(model: str) -> bool:
         members: Final = () if model in deployed_model_names else (model_access_groups or {}).get(model, ())
@@ -697,7 +718,12 @@ def _intersect_key_and_team_models(
     from_team: Final = (
         tuple(
             model
-            for model in (*expanded_team_models, *team_public_names, *team_alias_names)
+            for model in (
+                *expanded_team_models,
+                *team_public_names,
+                *team_alias_names,
+                *leftover_aliases_named_like_a_model,
+            )
             if ("*" not in model or keep_unexpanded_wildcards)
             and model_matches_any_wildcard_pattern_in_list(model=model, allowed_model_list=key_wildcard_patterns)
         )
@@ -1586,7 +1612,7 @@ def routed_model_name(llm_router: Router, listed_name: str) -> str:
     return llm_router.registry().resolve(listed_name, kind="alias") or listed_name
 
 
-def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
+def catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mapping[str, object]:
     try:
         return get_catalog_model_info(model, custom_llm_provider)
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
@@ -1595,7 +1621,7 @@ def _catalog_entry(model: str, custom_llm_provider: str | None = None) -> Mappin
 
 def model_info_cost_map_entry(model: str) -> Mapping[str, object]:
     provider, _, _ = model.partition("/")
-    return _catalog_entry(model) or _catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
+    return catalog_entry(model) or catalog_entry(model.rsplit("/", 1)[-1], custom_llm_provider=provider)
 
 
 _OLLAMA_PROVIDERS: Final = frozenset({LlmProviders.OLLAMA.value, LlmProviders.OLLAMA_CHAT.value})
