@@ -71878,6 +71878,7 @@
         "supports_vision": false
     },
     "zai.glm-5": {
+        "bedrock_supports_converse_unsigned_reasoning_replay": true,
         "deprecation_date": "2027-04-25",
         "deprecation_source": "https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-zai-glm-5.md",
         "input_cost_per_token": 1e-06,
@@ -71900,7 +71901,10 @@
         "source": "https://pricing.us-east-1.amazonaws.com/offers/v1.0/aws/AmazonBedrock/current/us-east-1/index.json",
         "supports_audio_input": false,
         "supports_response_schema": true,
-        "supports_vision": false
+        "supports_vision": false,
+        "bedrock_provider_config": {
+            "supports_converse_unsigned_reasoning_replay": true
+        }
     },
     "zai.glm-4.7-flash": {
         "deprecation_date": "2027-03-30",
