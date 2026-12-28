@@ -1,6 +1,8 @@
+import asyncio
 import json
+import logging
 import re
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from types import MappingProxyType
 from typing import Final
 
@@ -9,11 +11,35 @@ import pytest
 
 import litellm
 from litellm.caching.caching import DualCache
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
+from litellm.caching.in_memory_cache import InMemoryCache
+from litellm.exceptions import GuardrailRaisedException
 from litellm.proxy._types import UserAPIKeyAuth
-from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import OpamiProtectGuardrail
+from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import (
+    SEPARATOR,
+    OpamiProtectGuardrail,
+)
+from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 from litellm.proxy.utils import ProxyLogging
-from litellm.types.llms.openai import OutputTextDeltaEvent, ResponsesAPIStreamEvents
-from litellm.types.utils import ChatCompletionMessageToolCall, Choices, Function, Message, ModelResponse
+from litellm.types.llms.openai import (
+    FunctionCallArgumentsDeltaEvent,
+    FunctionCallArgumentsDoneEvent,
+    OutputTextDeltaEvent,
+    ResponsesAPIStreamEvents,
+)
+from litellm.types.utils import (
+    ChatCompletionDeltaToolCall,
+    ChatCompletionMessageToolCall,
+    Choices,
+    Delta,
+    Function,
+    Message,
+    ModelResponse,
+    ModelResponseStream,
+    StreamingChoices,
+    TextChoices,
+    TextCompletionResponse,
+)
 
 NAMES: Final = MappingProxyType(
     {
@@ -34,15 +60,23 @@ def _status_error(status: int, headers: Mapping[str, str]) -> httpx.HTTPStatusEr
 class FakeOpami:
     """Answers `/v1/detect` like the Opami API: one label per spelling, carried in the caller's table."""
 
-    def __init__(self, names: Mapping[str, str] = NAMES, statuses: Sequence[int] = ()) -> None:
+    def __init__(
+        self,
+        names: Mapping[str, str] = NAMES,
+        statuses: Sequence[int] = (),
+        retry_after: str | None = "0",
+        eats_marker: bool = False,
+    ) -> None:
         self.names = {**names, **{json.dumps(name)[1:-1]: kind for name, kind in names.items()}}
         self.statuses = list(statuses)
+        self.retry_after = retry_after
+        self.eats_marker = eats_marker
         self.requests: list[dict] = []
 
     async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
         self.requests.append({"url": url, "headers": headers, "json": json, "timeout": timeout})
         if self.statuses:
-            raise _status_error(self.statuses.pop(0), {"Retry-After": "0"})
+            raise _status_error(self.statuses.pop(0), {"Retry-After": self.retry_after} if self.retry_after else {})
         if len(json["text"]) > 20_000:
             raise _status_error(413, {})
         table = [dict(entry) for entry in json.get("labels", {}).get("entries", [])]
@@ -62,7 +96,7 @@ class FakeOpami:
 
         hidden = re.sub("|".join(map(re.escape, spellings)), label, json["text"])
         body = {
-            "placeholder_text": hidden,
+            "placeholder_text": hidden.replace(SEPARATOR, " ") if self.eats_marker else hidden,
             "placeholders": [{"placeholder": p, "text": t} for p, t in found.items()],
             "labels": {"language": None, "entries": table},
         }
@@ -134,9 +168,7 @@ def _sse(event: dict) -> bytes:
 
 def _sse_deltas(frames: Sequence[bytes], field: str) -> str:
     events = (
-        json.loads(line[len("data:") :])
-        for line in b"".join(frames).decode().split("\n")
-        if line.startswith("data:")
+        json.loads(line[len("data:") :]) for line in b"".join(frames).decode().split("\n") if line.startswith("data:")
     )
     return "".join(event["delta"].get(field, "") for event in events if event["type"] == "content_block_delta")
 
@@ -261,3 +293,799 @@ async def test_text_outside_the_messages_is_hidden(monkeypatch):
 
     outbound = json.dumps({key: sent[key] for key in ("messages", "user", "tools", "extra_body")})
     assert not [name for name in NAMES if name in outbound]
+
+
+def _register(monkeypatch: pytest.MonkeyPatch, **params: object) -> OpamiProtectGuardrail:
+    monkeypatch.setattr(litellm, "callbacks", [])
+    init_guardrails_v2(
+        all_guardrails=[
+            {
+                "guardrail_name": "opami-protect",
+                "litellm_params": {"guardrail": "opami_protect", "mode": ["pre_call", "post_call"], **params},
+            }
+        ],
+        config_file_path="",
+    )
+    return next(callback for callback in litellm.callbacks if isinstance(callback, OpamiProtectGuardrail))
+
+
+def test_settings_come_from_the_config(monkeypatch):
+    guardrail = _register(
+        monkeypatch, api_key="<API_KEY>", api_base="https://opami.test/", opami_model="protect-v2", timeout=7
+    )
+
+    assert (guardrail.api_base, guardrail.opami_model, guardrail.timeout) == ("https://opami.test", "protect-v2", 7)
+
+
+def test_settings_fall_back_to_the_environment_and_the_hosted_api(monkeypatch):
+    monkeypatch.setenv("OPAMI_API_KEY", "<API_KEY>")
+    monkeypatch.delenv("OPAMI_BASE_URL", raising=False)
+    hosted = _register(monkeypatch)
+    monkeypatch.setenv("OPAMI_BASE_URL", "https://opami.internal.test")
+    own = _register(monkeypatch)
+
+    assert (hosted.api_base, hosted.opami_model) == ("https://api-protect.opami.ai", "protect-v1")
+    assert own.api_base == "https://opami.internal.test"
+
+
+def test_a_missing_key_stops_the_proxy_at_startup(monkeypatch):
+    monkeypatch.delenv("OPAMI_API_KEY", raising=False)
+
+    with pytest.raises(ValueError, match="OPAMI_API_KEY"):
+        OpamiProtectGuardrail(api_base="https://opami.test")
+
+
+def test_a_mode_that_would_hide_nothing_is_refused_at_startup():
+    with pytest.raises(ValueError, match="during_call"):
+        _guardrail(FakeOpami(), event_hook="during_call")
+
+
+def test_the_dashboard_reads_its_fields_from_the_config_model():
+    model = OpamiProtectGuardrail.get_config_model()
+
+    assert model.ui_friendly_name() == "Opami Protect"
+    assert {"api_key", "api_base", "opami_model"} <= set(model.model_fields)
+
+
+@pytest.mark.asyncio
+async def test_a_request_that_did_not_ask_for_the_guardrail_is_left_alone(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api, default_on=False), "/v1/chat/completions")
+    data = _chat("Call Ana Silva")
+
+    sent = await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[PERSON_1]"))
+
+    assert sent["messages"][0]["content"] == "Call Ana Silva"
+    assert answer.choices[0].message.content == "[PERSON_1]"
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_texts_and_their_table_are_sent_to_the_api(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    data = {**_chat("Call Ana Silva", "now"), "metadata": {"user_api_key_alias": "team-alias"}}
+
+    await proxy.hide(data)
+
+    [request] = api.requests
+    assert request["url"] == "https://opami.test/v1/detect"
+    assert request["headers"] == {"Authorization": "Bearer <API_KEY>"}, "an idempotency key forbids a label table"
+    assert request["json"] == {
+        "model": "protect-v1",
+        "text": f"Call Ana Silva{SEPARATOR}now",
+        "output": "placeholders",
+        "labels": {"entries": []},
+    }
+
+
+@pytest.mark.asyncio
+async def test_a_key_hash_that_litellm_puts_in_user_is_not_sent_to_the_api(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+
+    sent = await proxy.hide({**_chat("hello"), "user": "hash-of-a-key"})
+
+    assert api.texts == ["hello"]
+    assert sent["user"] == "hash-of-a-key"
+
+
+@pytest.mark.asyncio
+async def test_parts_of_a_long_request_carry_one_table(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    filler = "word " * 3500
+
+    sent = await proxy.hide(_chat(f"Ana Silva {filler}", f"Bruno Costa {filler}", "Ana Silva and Bruno Costa"))
+
+    assert [m["content"].replace(filler, "") for m in sent["messages"]] == [
+        "[PERSON_1] ",
+        "[PERSON_2] ",
+        "[PERSON_1] and [PERSON_2]",
+    ]
+    assert len(api.requests) == 2
+    assert [e["placeholder"] for e in api.requests[1]["json"]["labels"]["entries"]] == ["[PERSON_1]"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_without_spaces_is_still_split(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat("x" * 40_000))
+
+    assert sent["messages"][0]["content"] == "x" * 40_000
+    assert list(map(len, api.texts)) == [18_000, 18_000, 4_000]
+
+
+@pytest.mark.asyncio
+async def test_a_blank_text_is_not_sent_on_its_own(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    await proxy.hide(_chat("   "))
+
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_texts_are_sent_one_by_one_when_the_marker_line_is_lost(monkeypatch):
+    api = FakeOpami(eats_marker=True)
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat("I am Ana Silva", "  ", "Bruno Costa too"))
+
+    assert [m["content"] for m in sent["messages"]] == ["I am [PERSON_1]", "  ", "[PERSON_2] too"]
+    assert api.texts[1:] == ["I am Ana Silva", "Bruno Costa too"]
+
+
+@pytest.mark.asyncio
+async def test_a_text_that_holds_the_marker_goes_alone(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    marked = f"Ana Silva{SEPARATOR}Bruno Costa"
+
+    sent = await proxy.hide(_chat("first", "second", marked, "last"))
+
+    assert api.texts == [f"first{SEPARATOR}second", marked, "last"]
+    assert sent["messages"][2]["content"] == f"[PERSON_1]{SEPARATOR}[PERSON_2]"
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_kept_between_requests(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    await proxy.hide(_chat("Ana Silva"))
+    sent = await proxy.hide(_chat("Ana Silva", "Bruno Costa"))
+
+    assert api.requests[1]["json"]["labels"] == {"entries": []}
+    assert api.texts[1] == f"Ana Silva{SEPARATOR}Bruno Costa", "the visible history is sent, and billed, again"
+    assert sent["messages"][1]["content"] == "[PERSON_2]"
+
+
+@pytest.mark.asyncio
+async def test_only_names_the_caller_can_see_are_restored(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = {
+        "messages": [
+            {"role": "system", "content": "The owner is Bruno Costa. Ana Silva helps."},
+            {"role": "developer", "content": "Never name Bruno Costa"},
+            {"role": "user", "content": "Is Ana Silva there?"},
+        ]
+    }
+
+    sent = await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[PERSON_1], [PERSON_2], [PERSON_9]"))
+
+    assert sent["messages"][0]["content"] == "The owner is [PERSON_1]. [PERSON_2] helps."
+    assert answer.choices[0].message.content == "[PERSON_1], Ana Silva, [PERSON_9]"
+
+
+@pytest.mark.asyncio
+async def test_json_arguments_stay_valid_when_a_name_holds_a_quote(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    name = 'Rui "Ruca" Matos'
+    data = _chat("Write to them")
+    call = {"id": "c1", "type": "function", "function": {"name": "send", "arguments": json.dumps({"to": name})}}
+    data["messages"].append({"role": "assistant", "content": None, "function_call": None, "tool_calls": [call]})
+
+    sent = await proxy.hide(data)
+    reply = _reply("I wrote to [PERSON_1]", tool_arguments='{"to": "[PERSON_1]"}')
+    answer = await proxy.restore(data, reply)
+
+    assert json.loads(sent["messages"][1]["tool_calls"][0]["function"]["arguments"]) == {"to": "[PERSON_1]"}
+    message = answer.choices[0].message
+    assert message.content == f"I wrote to {name}"
+    assert json.loads(message.tool_calls[0].function.arguments) == {"to": name}
+
+
+@pytest.mark.asyncio
+async def test_escaped_json_is_read_before_detection(monkeypatch):
+    api = FakeOpami({"João Sá": "PERSON"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat(json.dumps({"to": "João Sá"}), '{"path": "C:\\\\users"}', "{not json \\u00e3"))
+
+    assert [m["content"] for m in sent["messages"]] == [
+        '{"to": "[PERSON_1]"}',
+        '{"path": "C:\\\\users"}',
+        "{not json \\u00e3",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_hidden_number_leaves_valid_json(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami({"912345678": "PHONE"})), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat('{"phone": 912345678, "note": "call 912345678"}'))
+
+    assert json.loads(sent["messages"][0]["content"]) == {"phone": "[PHONE_1]", "note": "call [PHONE_1]"}
+
+
+@pytest.mark.asyncio
+async def test_a_request_is_refused_when_hiding_would_break_its_json(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami({'1, "b"': "PHONE"})), "/v1/chat/completions")
+
+    with pytest.raises(GuardrailRaisedException, match="JSON"):
+        await proxy.hide(_chat('{"a": 1, "b": 2}'))
+
+
+@pytest.mark.asyncio
+async def test_a_value_too_long_for_the_table_is_shortened_only_on_the_way_out(monkeypatch):
+    secret = "k\x0c" + "é" * 900
+    api = FakeOpami({secret: "SECRET"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    data = _chat(secret, "word " * 3600)
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[SECRET_1]"))
+
+    [entry] = api.requests[1]["json"]["labels"]["entries"]
+    assert len(entry["text"].encode()) <= 1_000 and "\x0c" not in entry["text"]
+    assert answer.choices[0].message.content == secret
+
+
+def _deep(levels: int) -> dict:
+    node: dict = {"value": "Ana Silva"}
+    for _ in range(levels):
+        node = {"next": node}
+    return node
+
+
+@pytest.mark.asyncio
+async def test_a_request_nested_too_deep_to_check_is_refused(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/messages")
+    block = {"type": "tool_use", "id": "t1", "name": "f", "input": _deep(100)}
+
+    with pytest.raises(GuardrailRaisedException, match="too deep"):
+        await proxy.hide({"messages": [{"role": "assistant", "content": [block]}]}, "anthropic_messages")
+
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [400, 401, 402, 403, 413, 500, 503])
+async def test_an_api_error_refuses_the_request_and_names_only_the_status(monkeypatch, status):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[status])), "/v1/chat/completions")
+    data = _chat("Call Ana Silva")
+
+    with pytest.raises(GuardrailRaisedException) as refusal:
+        await proxy.hide(data)
+
+    assert str(status) in refusal.value.message
+    assert "Ana Silva" not in refusal.value.message
+
+
+class BrokenOpami(FakeOpami):
+    def __init__(self, outcome: object) -> None:
+        super().__init__()
+        self.outcome = outcome
+
+    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+        if isinstance(self.outcome, Exception):
+            raise self.outcome
+        return httpx.Response(200, content=self.outcome, request=httpx.Request("POST", url))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "outcome, reason",
+    [
+        (httpx.ConnectError("Ana Silva"), "could not be reached"),
+        (httpx.ReadTimeout("slow"), "did not answer in time"),
+        (litellm.Timeout(message="slow", model="m", llm_provider="p"), "did not answer in time"),
+        (b"<html>Ana Silva</html>", "could not be reached or its answer could not be read"),
+        (b'{"placeholder_text": "Ana Silva"}', "could not be read"),
+    ],
+    ids=["no-connection", "read-timeout", "litellm-timeout", "not-json", "no-table"],
+)
+async def test_no_answer_or_an_odd_answer_refuses_the_request(monkeypatch, outcome, reason):
+    proxy = Proxy(monkeypatch, _guardrail(BrokenOpami(outcome)), "/v1/chat/completions")
+
+    with pytest.raises(GuardrailRaisedException, match=reason) as refusal:
+        await proxy.hide(_chat("Call Ana Silva"))
+
+    assert "Ana Silva" not in refusal.value.message
+
+
+class SilentOpami(FakeOpami):
+    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+        await asyncio.Event().wait()
+        raise AssertionError("never answers")
+
+
+@pytest.mark.asyncio
+async def test_the_configured_timeout_bounds_the_whole_request(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(SilentOpami(), timeout=0.01), "/v1/chat/completions")
+
+    with pytest.raises(GuardrailRaisedException, match="did not answer in time"):
+        await proxy.hide(_chat("Call Ana Silva"))
+
+
+@pytest.mark.asyncio
+async def test_each_call_gets_thirty_seconds_and_three_to_connect(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+
+    await proxy.hide(_chat("hello"))
+
+    assert api.requests[0]["timeout"] == httpx.Timeout(30.0, connect=3.0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_after, waited", [("2", 2.0), ("60", 5.0), (None, 1.0)])
+async def test_a_busy_api_is_waited_for_as_long_as_it_asks(monkeypatch, retry_after, waited):
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+
+    api = FakeOpami(statuses=[429, 429], retry_after=retry_after)
+    proxy = Proxy(monkeypatch, _guardrail(api, sleep=sleep), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat("Call Ana Silva"))
+
+    assert sent["messages"][0]["content"] == "Call [PERSON_1]"
+    assert waits == [waited, waited]
+
+
+class CrowdedOpami(FakeOpami):
+    def __init__(self) -> None:
+        super().__init__()
+        self.running = 0
+        self.most = 0
+
+    async def post(self, url: str, headers: dict, json: dict, timeout: object) -> httpx.Response:
+        self.running += 1
+        self.most = max(self.most, self.running)
+        for _ in range(3):
+            await asyncio.sleep(0)
+        self.running -= 1
+        return await super().post(url, headers, json, timeout)
+
+
+@pytest.mark.asyncio
+async def test_a_process_makes_at_most_four_calls_at_once(monkeypatch):
+    api = CrowdedOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api, call_slots=None), "/v1/chat/completions")
+
+    await asyncio.gather(*(proxy.hide(_chat("Ana Silva")) for _ in range(12)))
+
+    assert api.most == 4
+
+
+@pytest.mark.asyncio
+async def test_parallel_requests_never_see_each_others_names(monkeypatch):
+    names = {f"Person Number{index:02d}": "PERSON" for index in range(50)}
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(names)), "/v1/chat/completions")
+
+    async def round_trip(name: str) -> str:
+        data = _chat(f"Call {name}")
+        sent = await proxy.hide(data)
+        assert sent["messages"][0]["content"] == "Call [PERSON_1]"
+        await asyncio.sleep(0)
+        answer = await proxy.restore(data, _reply("[PERSON_1]"))
+        return answer.choices[0].message.content
+
+    assert await asyncio.gather(*map(round_trip, names)) == list(names)
+
+
+@pytest.mark.asyncio
+async def test_an_id_sent_by_the_caller_is_ignored(monkeypatch):
+    guardrail = _guardrail(FakeOpami())
+    proxy = Proxy(monkeypatch, guardrail, "/v1/chat/completions")
+    victim = _chat("Ana Silva")
+    await proxy.hide(victim)
+
+    attacker = {**_chat("hello"), "litellm_metadata": dict(victim["litellm_metadata"])}
+    await proxy.hide(attacker)
+    answer = await proxy.restore(attacker, _reply("[PERSON_1]"))
+    victims = await proxy.restore(victim, _reply("[PERSON_1]"))
+
+    assert answer.choices[0].message.content == "[PERSON_1]"
+    assert victims.choices[0].message.content == "Ana Silva", "another caller cannot delete a table"
+
+
+@pytest.mark.asyncio
+async def test_no_table_is_kept_when_answers_are_never_restored(monkeypatch):
+    tables = InMemoryCache()
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(), tables=tables, event_hook="pre_call"), "/v1/chat/completions")
+
+    sent = await proxy.hide(_chat("Ana Silva"))
+
+    assert sent["messages"][0]["content"] == "[PERSON_1]"
+    assert tables.cache_dict == {}
+
+
+async def _broken_upstream() -> AsyncIterator[object]:
+    yield _chunk("[PERSON_1] ")
+    raise RuntimeError("provider went away")
+
+
+async def _endless_upstream() -> AsyncIterator[object]:
+    while True:
+        yield _chunk("[PERSON_1] ")
+
+
+async def _end_by(ending: str, proxy: Proxy, data: dict) -> None:
+    if ending == "answer":
+        await proxy.restore(data, _reply("[PERSON_1]"))
+    elif ending == "failure":
+        await proxy.logging.post_call_failure_hook(
+            request_data=data, original_exception=RuntimeError("boom"), user_api_key_dict=proxy.auth
+        )
+    elif ending == "stream":
+        await proxy.stream(data, [_chunk("[PERSON_1]", finish_reason="stop")])
+    else:
+        upstream = _broken_upstream() if ending == "broken stream" else _endless_upstream()
+        restored = proxy.logging.async_post_call_streaming_iterator_hook(
+            response=upstream, user_api_key_dict=proxy.auth, request_data=data
+        )
+        assert (await anext(restored)).choices[0].delta.content == "Ana Silva "
+        if ending == "broken stream":
+            with pytest.raises(RuntimeError):
+                await anext(restored)
+        else:
+            await restored.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ending", ["answer", "failure", "stream", "broken stream", "cancelled stream"])
+async def test_the_table_is_deleted_when_the_request_ends(monkeypatch, ending):
+    tables = InMemoryCache()
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(), tables=tables), "/v1/chat/completions")
+    data = _chat("Ana Silva")
+    await proxy.hide(data)
+    assert len(tables.cache_dict) == 1
+
+    await _end_by(ending, proxy, data)
+
+    assert tables.cache_dict == {}
+
+
+@pytest.mark.asyncio
+async def test_the_table_expires_after_fifteen_minutes(monkeypatch):
+    now = [1000.0]
+    tables = InMemoryCache(default_ttl=900, clock=lambda: now[0])
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami(), tables=tables), "/v1/chat/completions")
+    data = _chat("Ana Silva")
+    await proxy.hide(data)
+
+    now[0] += 901
+    answer = await proxy.restore(data, _reply("[PERSON_1]"))
+
+    assert answer.choices[0].message.content == "[PERSON_1]"
+
+
+@pytest.mark.asyncio
+async def test_no_real_value_reaches_the_logs_or_the_request_data(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    for name in ("LiteLLM", "LiteLLM Proxy", "LiteLLM Router"):
+        monkeypatch.setattr(logging.getLogger(name), "propagate", True)
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = _chat("Call Ana Silva")
+
+    sent = await proxy.hide(data)
+    await proxy.restore(data, _reply("[PERSON_1]"))
+    with pytest.raises(GuardrailRaisedException):
+        await Proxy(monkeypatch, _guardrail(FakeOpami(statuses=[500])), "/v1/chat/completions").hide(
+            _chat("Call Ana Silva")
+        )
+
+    assert "Ana Silva" not in caplog.text
+    assert "Ana Silva" not in repr(sent)
+    [record] = sent["litellm_metadata"]["standard_logging_guardrail_information"]
+    assert (record["guardrail_response"], record["guardrail_status"]) == ("mask", "success")
+
+
+async def _cached_round_trip(proxy: Proxy, name: str) -> tuple[str, str]:
+    data = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": f"Call {name}"}]}
+    await proxy.hide(data)
+    reply = await litellm.acompletion(
+        model=data["model"], messages=data["messages"], mock_response="Calling [PERSON_1]", caching=True
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+    answer = await proxy.restore(data, reply)
+    return answer.choices[0].message.content, reply.id
+
+
+@pytest.mark.asyncio
+async def test_two_callers_who_share_a_cached_answer_each_get_their_own_name(monkeypatch):
+    store = InMemoryCache()
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    monkeypatch.setattr(litellm.cache, "cache", store)
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    first, first_id = await _cached_round_trip(proxy, "Ana Silva")
+    second, second_id = await _cached_round_trip(proxy, "Bruno Costa")
+
+    assert (first, second) == ("Calling Ana Silva", "Calling Bruno Costa")
+    assert first_id == second_id, "the second answer came from the cache"
+    assert not [name for name in NAMES if name in str(store.cache_dict)]
+
+
+@pytest.mark.asyncio
+async def test_a_model_level_guardrail_outside_the_proxy_caches_no_real_value(monkeypatch):
+    store = InMemoryCache()
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    monkeypatch.setattr(litellm.cache, "cache", store)
+    monkeypatch.setattr(litellm, "callbacks", [_guardrail(FakeOpami(), default_on=False)])
+
+    reply = await litellm.acompletion(
+        model="gpt-4o-mini",
+        messages=[{"role": "user", "content": "Call Ana Silva"}],
+        mock_response="Calling [PERSON_1]",
+        guardrails=["opami-protect"],
+        caching=True,
+    )
+    await asyncio.gather(*_PENDING_CACHE_WRITES)
+
+    assert reply.choices[0].message.content == "Calling [PERSON_1]"
+    assert store.cache_dict and "Ana Silva" not in str(store.cache_dict)
+
+
+def _chunk(content: str | None = None, finish_reason: str | None = None, **delta: object) -> ModelResponseStream:
+    return ModelResponseStream(
+        choices=[StreamingChoices(index=0, delta=Delta(content=content, **delta), finish_reason=finish_reason)]
+    )
+
+
+def _joined(chunks: Sequence[object], read: Callable[[object], str | None], index: int = 0) -> list[str]:
+    return [read(choice) or "" for chunk in chunks for choice in chunk.choices if choice.index == index]
+
+
+def _content(choice: object) -> str | None:
+    return choice.delta.content
+
+
+def _arguments(choice: object) -> str:
+    return "".join(call.function.arguments for call in _as_calls(choice.delta.tool_calls))
+
+
+def _as_calls(calls: Sequence[object] | None) -> list:
+    return [ChatCompletionDeltaToolCall(**call) if isinstance(call, dict) else call for call in calls or ()]
+
+
+async def _hidden_chat(monkeypatch: pytest.MonkeyPatch, *contents: str, **extra: object) -> tuple[Proxy, dict]:
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+    data = {**_chat(*contents), "stream": True, **extra}
+    await proxy.hide(data)
+    return proxy, data
+
+
+ANSWER: Final = "Hi [PERSON_1] and [PERSON_2]! [x] [PERSON_9] ["
+
+
+@pytest.mark.asyncio
+async def test_a_stream_cut_anywhere_never_shows_half_a_label(monkeypatch):
+    for cut in range(len(ANSWER) + 1):
+        proxy, data = await _hidden_chat(monkeypatch, "Ana Silva, Bruno Costa")
+
+        out = await proxy.stream(data, [_chunk(ANSWER[:cut]), _chunk(ANSWER[cut:]), _chunk(finish_reason="stop")])
+
+        pieces = _joined(out, _content)
+        assert "".join(pieces) == "Hi Ana Silva and Bruno Costa! [x] [PERSON_9] [", cut
+        assert not [p for p in pieces if "[PERSON_1" in p or "[PERSON_2" in p or p.endswith("[PERS")], cut
+
+
+@pytest.mark.asyncio
+async def test_each_choice_and_tool_call_has_its_own_window(monkeypatch):
+    proxy, data = await _hidden_chat(monkeypatch, 'Rui "Ruca" Matos, Bruno Costa')
+
+    def call(index: int, arguments: str) -> ChatCompletionDeltaToolCall:
+        return ChatCompletionDeltaToolCall(index=index, function=Function(name=None, arguments=arguments))
+
+    def pair(first: str, second: str, one: str, two: str, finish: str | None = None) -> ModelResponseStream:
+        return ModelResponseStream(
+            choices=[
+                StreamingChoices(
+                    index=0, delta=Delta(content=first, tool_calls=[call(0, one), call(1, two)]), finish_reason=finish
+                ),
+                StreamingChoices(index=1, delta=Delta(content=second), finish_reason=finish),
+            ]
+        )
+
+    out = await proxy.stream(
+        data,
+        [
+            pair("[PERS", "[PER", '{"a": "[PER', '{"b": "['),
+            pair("ON_1] [", "SON_2]", "SON_1]", "PERSON_2]"),
+            pair("", "", '"}', '"}', finish="tool_calls"),
+        ],
+    )
+
+    assert "".join(_joined(out, _content)) == 'Rui "Ruca" Matos ['
+    assert "".join(_joined(out, _content, index=1)) == "Bruno Costa"
+    calls = [c for chunk in out for c in _as_calls(chunk.choices[0].delta.tool_calls)]
+    arguments = {i: "".join(c.function.arguments for c in calls if c.index == i) for i in (0, 1)}
+    assert json.loads(arguments[0]) == {"a": 'Rui "Ruca" Matos'}
+    assert json.loads(arguments[1]) == {"b": "Bruno Costa"}
+
+
+@pytest.mark.asyncio
+async def test_a_stream_that_ends_without_a_finish_reason_still_delivers_what_was_held(monkeypatch):
+    proxy, data = await _hidden_chat(monkeypatch, "Ana Silva")
+    partial_call = ChatCompletionDeltaToolCall(index=0, function=Function(name="f", arguments='["'))
+    held = [
+        _chunk("Ask [PERS", tool_calls=[partial_call]),
+        _chunk(function_call={"name": "f", "arguments": '["'}),
+        _chunk(refusal="No ["),
+    ]
+    held.append(
+        _chunk(
+            tool_calls=[ChatCompletionDeltaToolCall(index=0, function=Function(name=None, arguments="["))],
+            function_call={"name": None, "arguments": "["},
+        )
+    )
+
+    out = await proxy.stream(data, held)
+
+    assert "".join(_joined(out, _content)) == "Ask [PERS"
+    assert "".join(_joined(out, _arguments)) == '["['
+    functions = [c.delta.function_call for chunk in out for c in chunk.choices if c.delta.function_call]
+    assert "".join(f.arguments if hasattr(f, "arguments") else f["arguments"] for f in functions) == '["['
+    assert "".join(_joined(out, lambda choice: getattr(choice.delta, "refusal", None))) == "No ["
+    assert out[-1].choices[0].finish_reason is None
+
+
+@pytest.mark.asyncio
+async def test_held_text_lands_on_the_chunk_that_finishes_the_choice(monkeypatch):
+    proxy, data = await _hidden_chat(monkeypatch, "Ana Silva")
+    call = ChatCompletionDeltaToolCall(index=0, function=Function(name="f", arguments="["))
+    chunks = [
+        _chunk("see [", tool_calls=[call], function_call={"name": "f", "arguments": "["}, refusal="["),
+        _chunk(finish_reason="tool_calls"),
+    ]
+
+    out = await proxy.stream(data, chunks)
+
+    last = out[-1].choices[0].delta
+    assert (last.content, last.refusal) == ("[", "[")
+    assert _arguments(out[-1].choices[0]) == "["
+    assert len(out) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_json_mode_stream_stays_valid_json(monkeypatch):
+    proxy, data = await _hidden_chat(monkeypatch, 'Rui "Ruca" Matos', response_format={"type": "json_object"})
+
+    out = await proxy.stream(data, [_chunk('{"name": "[PERS'), _chunk('ON_1]"}', finish_reason="stop")])
+
+    assert json.loads("".join(_joined(out, _content))) == {"name": 'Rui "Ruca" Matos'}
+
+
+@pytest.mark.asyncio
+async def test_completions_are_restored_streamed_and_not(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/completions")
+    data = {"model": "m", "prompt": "Ana Silva says", "suffix": "bye Bruno Costa"}
+    sent = await proxy.hide(data, "atext_completion")
+
+    whole = await proxy.restore(data, TextCompletionResponse(choices=[TextChoices(index=0, text="[PERSON_1]")]))
+    await proxy.hide(streamed := {**data, "prompt": "Ana Silva says", "suffix": "bye", "stream": True})
+    out = await proxy.stream(
+        streamed,
+        [TextCompletionResponse(choices=[TextChoices(index=0, text=part)]) for part in ("Hi [PERS", "ON_1] [")],
+    )
+
+    assert sent["prompt"] == "[PERSON_2] says", "the suffix is read first"
+    assert whole.choices[0].text == "Bruno Costa"
+    assert "".join(_joined(out, lambda choice: choice.text)) == "Hi Ana Silva ["
+
+
+@pytest.mark.asyncio
+async def test_a_messages_answer_and_its_tool_input_are_restored(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/messages")
+    data = {
+        "model": "m",
+        "system": "You know Bruno Costa",
+        "messages": [{"role": "user", "content": [{"type": "text", "text": 'Rui "Ruca" Matos'}]}],
+    }
+    sent = await proxy.hide(data, "anthropic_messages")
+    reply = {
+        "type": "message",
+        "role": "assistant",
+        "content": [
+            {"type": "text", "text": "Hello [PERSON_2]"},
+            {"type": "tool_use", "id": "t1", "name": "send", "input": {"to": ["[PERSON_2]"]}},
+            {"type": "thinking", "thinking": "[PERSON_2]", "signature": "s"},
+        ],
+    }
+
+    answer = await proxy.restore(data, reply)
+
+    assert sent["system"] == "You know [PERSON_1]"
+    assert answer["content"][0]["text"] == 'Hello Rui "Ruca" Matos'
+    assert answer["content"][1]["input"] == {"to": ['Rui "Ruca" Matos']}
+    assert answer["content"][2]["thinking"] == "[PERSON_2]", "a signed block must go back as it came"
+
+
+@pytest.mark.asyncio
+async def test_a_messages_tool_stream_stays_valid_json(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/messages")
+    data = {**_chat('Rui "Ruca" Matos'), "stream": True}
+    await proxy.hide(data, "anthropic_messages")
+    parts = ('{"to": "[PERS', 'ON_1]", "cc": "[')
+    frames = [
+        _sse({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": part}})
+        for part in parts
+    ]
+
+    out = await proxy.stream(data, [*frames, _sse({"type": "content_block_stop", "index": 0})])
+
+    assert _sse_deltas(out, "partial_json") == '{"to": "Rui \\"Ruca\\" Matos", "cc": "['
+
+
+@pytest.mark.asyncio
+async def test_a_responses_answer_is_restored(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/responses")
+    data = {
+        "model": "m",
+        "instructions": "Be kind to Bruno Costa",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": 'Rui "Ruca" Matos'}]},
+            {"role": "assistant", "content": [{"type": "refusal", "refusal": "Not about Ana Silva"}]},
+            {"type": "function_call", "call_id": "c1", "name": "f", "arguments": '{"to": "Ana Silva"}'},
+        ],
+    }
+    sent = await proxy.hide(data, "aresponses")
+    reply = {
+        "output": [
+            {"type": "message", "content": [{"type": "output_text", "text": "[PERSON_2] and [PERSON_3]"}]},
+            {"type": "function_call", "arguments": '{"to": "[PERSON_2]"}'},
+        ]
+    }
+
+    answer = await proxy.restore(data, reply)
+
+    assert not [name for name in NAMES if name in json.dumps(sent["input"])]
+    assert answer["output"][0]["content"][0]["text"] == 'Rui "Ruca" Matos and Ana Silva'
+    assert json.loads(answer["output"][1]["arguments"]) == {"to": 'Rui "Ruca" Matos'}
+
+
+@pytest.mark.asyncio
+async def test_a_responses_tool_stream_stays_valid_json(monkeypatch):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/responses")
+    data = {"model": "m", "input": 'Rui "Ruca" Matos', "stream": True}
+    await proxy.hide(data, "aresponses")
+    deltas = [
+        FunctionCallArgumentsDeltaEvent(
+            type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DELTA, item_id="fc_1", output_index=0, delta=part
+        )
+        for part in ('{"to": "[PERS', 'ON_1]"}')
+    ]
+    done = FunctionCallArgumentsDoneEvent(
+        type=ResponsesAPIStreamEvents.FUNCTION_CALL_ARGUMENTS_DONE,
+        item_id="fc_1",
+        output_index=0,
+        arguments='{"to": "[PERSON_1]"}',
+    )
+
+    out = await proxy.stream(data, [*deltas, done])
+
+    expected = {"to": 'Rui "Ruca" Matos'}
+    assert json.loads("".join(event.delta for event in out[:-1])) == expected
+    assert json.loads(out[-1].arguments) == expected
