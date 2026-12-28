@@ -127,7 +127,6 @@ function Outdated({ onRetry }: { onRetry: () => void }) {
   );
 }
 
-/** Scans every active account now, and says why when a scan is refused or has to wait. */
 function useScanAll(sources: readonly Source[], discovery: Discovery) {
   const { t } = useTranslation();
   const active = sources.filter((s) => s.state === "active");
@@ -205,12 +204,10 @@ export function DiscoveredAgents({ token, canWrite, agents, teams, onOpenAgent, 
     const byId = new Map(sources.map((s) => [s.source_id, s]));
     const named = (list ?? [])
       .map((agent) => ({ agent, source: byId.get(agent.source_id) }))
-      .filter(
-        ({ agent, source }) =>
-          (removed || keeps(status, isUnmatched(agent) ? "unmatched" : matchOf(agent))) &&
-          keeps(cloud, source?.provider) &&
-          keeps(account, agent.source_id),
-      );
+      .filter(({ agent, source }) => {
+        const inStatus = removed || keeps(status, isUnmatched(agent) ? "unmatched" : matchOf(agent));
+        return inStatus && keeps(cloud, source?.provider) && keeps(account, agent.source_id);
+      });
     // Sorting is stable, so agents that tie on the sorted column stay in name order.
     return filterBySearchTerm(named, url.search, ({ agent, source }) => [
       agent.name,
