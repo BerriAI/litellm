@@ -11,7 +11,9 @@ from litellm.proxy.mcp_server.stored_auth_profiles import (
     ProfileEncryptionFailed,
     decrypt_auth_profiles,
     encrypt_auth_profiles,
+    with_stored_auth_profiles,
 )
+from litellm.types.mcp_server.mcp_server_manager import MCPServer
 
 _OAUTH: Final = {
     "id": "Build",
@@ -300,3 +302,11 @@ def test_a_malformed_stored_set_refuses_the_read() -> None:
     assert decrypt_auth_profiles("tickets", False, signing_key=_KEY) == InvalidAuthProfiles(
         "additional_auth of MCP server 'tickets' must be a list"
     )
+
+
+def test_an_entry_whose_accounts_were_never_read_is_unreadable_until_a_read_succeeds() -> None:
+    server: Final = MCPServer(server_id="tickets", name="tickets", transport="http")
+    unread: Final = with_stored_auth_profiles(server, None, None)
+    assert (unread.additional_auth, unread.auth_profiles_unreadable) == (None, True)
+    read: Final = with_stored_auth_profiles(unread, {}, unread)
+    assert (read.additional_auth, read.auth_profiles_unreadable) == (None, False)

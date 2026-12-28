@@ -41,6 +41,7 @@ from litellm.constants import (
     CALLER_SESSION_ID_METADATA_KEY,
     EMPTY_MAPPING,
     MANAGED_BACKGROUND_RESPONSE_METADATA_KEY,
+    PROXY_BATCH_POLLING_ENABLED,
     SESSION_ID_GENERATED_METADATA_KEY,
     SESSION_ID_OMITTED_METADATA_KEY,
     TERMINAL_RESPONSE_STATUSES,
@@ -1136,6 +1137,8 @@ _UntrackedResponseTracker: TypeAlias = Callable[[ResponsesAPIResponse], Awaitabl
 
 
 class _BackgroundCostCheck(Protocol):
+    async def is_tracked(self, response_id: str) -> bool: ...
+
     async def bill_from_deployment(
         self, response_id: str, track_untracked: _UntrackedResponseTracker | None = None
     ) -> _BilledCharge | None: ...
@@ -1298,6 +1301,17 @@ def _streamed_background_data_generator(
             request_tags=request_tags,
         )
 
+    async def track_unfinished(unfinished: object) -> bool:
+        """Whether the cost poll will bill this job or a read already has. With the poll off nothing but a read
+        would, so the job is not left to it."""
+        cost_check: Final = _background_cost_check()
+        if not isinstance(unfinished, ResponsesAPIResponse) or cost_check is None or not PROXY_BATCH_POLLING_ENABLED:
+            return False
+        return await track_untracked(unfinished.id, unfinished) or await cost_check.is_tracked(unfinished.id)
+
+    logging_obj: Final = request_data.get("litellm_logging_obj")
+    if isinstance(logging_obj, LiteLLMLoggingObj):
+        logging_obj.settle_unfinished_background_response = track_unfinished
     return _bill_streamed_background_response(
         response, chunks, partial(_bill_finished_stream, track_untracked=track_untracked)
     )
@@ -1704,6 +1718,7 @@ def _proxy_response_id_security() -> ResponsesIDSecurity | None:
 _response_id_security_dep: Final = Depends(_proxy_response_id_security)
 
 
+@runtime_checkable
 class _ManagedFileAccess(Protocol):
     async def async_pre_call_hook(
         self,
@@ -1717,7 +1732,8 @@ class _ManagedFileAccess(Protocol):
 def _proxy_managed_files_hook() -> _ManagedFileAccess | None:
     from litellm.proxy.proxy_server import proxy_logging_obj
 
-    return proxy_logging_obj.get_proxy_hook("managed_files")
+    managed_files: Final = proxy_logging_obj.get_proxy_hook("managed_files")
+    return managed_files if isinstance(managed_files, _ManagedFileAccess) else None
 
 
 _managed_files_hook_dep: Final = Depends(_proxy_managed_files_hook)
@@ -2399,6 +2415,7 @@ async def _enforce_responses_ws_first_frame_model_auth(
 
 
 _WS_FRAME: Final = TypeAdapter(dict[str, object])
+_MODEL_FILE_ID_MAPPING: Final = TypeAdapter(dict[str, dict[str, str]])
 _GUARDRAIL_INFORMATION: Final = TypeAdapter(list[dict[str, object]])
 _PII_TOKENS: Final = TypeAdapter(dict[str, str])
 _GUARDRAIL_INFORMATION_KEY: Final = "standard_logging_guardrail_information"
@@ -2486,6 +2503,13 @@ async def _refuse_vector_stores_the_key_may_not_use(
     )
 
 
+async def _managed_file_ids_the_key_may_read(
+    data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth, managed_files: _ManagedFileAccess | None
+) -> Mapping[str, Mapping[str, str]]:
+    mapped: Final = await _with_managed_file_id_mapping(data, managed_files, user_api_key_dict)
+    return _MODEL_FILE_ID_MAPPING.validate_python(mapped.get(MODEL_FILE_ID_MAPPING_FIELD) or {})
+
+
 def _responses_ws_frame_guard(
     admitted: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -2499,6 +2523,7 @@ def _responses_ws_frame_guard(
     refuse_vector_stores: Callable[[Mapping[str, object], UserAPIKeyAuth], Awaitable[None]] = (
         _refuse_vector_stores_the_key_may_not_use
     ),
+    managed_files: Callable[[], _ManagedFileAccess | None] = _proxy_managed_files_hook,
 ) -> ResponsesWsFrameGuard:
     """Socket admission skips guardrails (the first frame's ``input`` is not part of the admitted request), so every
     ``response.create`` frame gets the pre_call and during_call guardrail walks the HTTP ``/v1/responses`` path runs on
@@ -2574,6 +2599,9 @@ def _responses_ws_frame_guard(
             _reject_guarded_field_beside_nested_response(frame_obj, nested)
             await refuse_s3_media({**frame_obj, **body, "model": model}, user_api_key_dict)
             await refuse_vector_stores({**frame_obj, **body, "model": model}, user_api_key_dict)
+            model_file_id_mapping: Final = await _managed_file_ids_the_key_may_read(
+                {**body, "model": model}, user_api_key_dict, managed_files()
+            )
             await _check_frame_may_modify_guardrails(selection_sources, user_api_key_dict, team_object)
             frame_data: Final = {
                 **turn_data,
@@ -2615,6 +2643,7 @@ def _responses_ws_frame_guard(
             guardrail_information=guardrail_information,
             pii_tokens=pii_tokens,
             bill_refusal=partial(bill_refusal, guarded_data, guardrail_information, started_at),
+            model_file_id_mapping=model_file_id_mapping,
         )
 
     return guard
