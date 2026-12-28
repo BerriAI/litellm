@@ -1978,6 +1978,7 @@ class CachedResponsesAPIStreamingIterator(BaseResponsesAPIStreamingIterator):
             transformed=transformed,
             logging_obj=logging_obj,
             chunk_size=MockResponsesAPIStreamingIterator.CHUNK_SIZE,
+            cache_hit=True,
         )
         self._idx = 0
         self.completed_response = self._events[-1]
@@ -2464,6 +2465,8 @@ def stamp_responses_usage_cost(
     response_obj: ResponsesAPIResponse | None,
     logging_obj: LiteLLMLoggingObj | None,
     provider_headers: Mapping[str, str] | None = None,
+    *,
+    cache_hit: bool = False,
 ) -> None:
     """The terminal response's ``usage.cost`` is the bill litellm writes to the spend row. It is priced on a copy
     shaped the way the success handler shapes the spend row's result (the reported ``usage.cost`` in the
@@ -2474,6 +2477,9 @@ def stamp_responses_usage_cost(
     if usage_obj is None:
         return
     response_obj.usage = usage_obj  # rebind-ok: the typed usage has to ride on the response the client receives
+    if cache_hit:
+        stamp_litellm_bill_on_usage(response_obj, usage_obj, 0.0)
+        return
     if logging_obj is None:
         return
     priced: Final = response_obj.model_copy(
@@ -2530,9 +2536,10 @@ def build_synthetic_response_events(
     logging_obj: LiteLLMLoggingObj | None,
     chunk_size: int,
     provider_headers: Mapping[str, str] | None = None,
+    cache_hit: bool = False,
 ) -> list[ResponsesAPIStreamingResponse]:
     openai_types: Final = get_openai_response_types()
-    stamp_responses_usage_cost(transformed, logging_obj, provider_headers)
+    stamp_responses_usage_cost(transformed, logging_obj, provider_headers, cache_hit=cache_hit)
 
     events: Final[list[ResponsesAPIStreamingResponse]] = [
         _build_response_status_event(openai_types.ResponsesAPIStreamEvents.RESPONSE_CREATED, transformed),
