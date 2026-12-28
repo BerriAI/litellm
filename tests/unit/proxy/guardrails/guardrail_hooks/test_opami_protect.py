@@ -13,6 +13,7 @@ from typing import Final
 
 import httpx
 import pytest
+from starlette.requests import Request
 
 import litellm
 from litellm._logging import verbose_proxy_logger
@@ -29,6 +30,8 @@ from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import
     OpamiProtectGuardrail,
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
+from litellm.proxy.litellm_pre_call_utils import add_litellm_data_to_request
+from litellm.proxy.proxy_server import ProxyConfig
 from litellm.proxy.utils import ProxyLogging
 from litellm.types.litellm_params import PromptOptions
 from litellm.types.llms.openai import (
@@ -373,6 +376,40 @@ async def test_only_the_texts_and_their_table_are_sent_to_the_api(monkeypatch):
         "output": "placeholders",
         "labels": {"entries": []},
     }
+
+
+@pytest.mark.asyncio
+async def test_the_marker_holds_no_word_the_detector_could_label(monkeypatch):
+    """The real detector labels made-up words, so a marker with a word in it never came back whole."""
+    api = FakeOpami(names={**NAMES, "OPAMI": "OTHER", "SPLIT": "OTHER"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    messages = [{"role": "system", "content": "Help Bruno Costa."}, {"role": "user", "content": "Ana Silva called."}]
+
+    await proxy.hide({"model": "m", "messages": messages})
+
+    assert len(api.requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/chat/completions", "/v1/messages", "/v1/responses"])
+async def test_the_request_headers_litellm_copies_into_metadata_are_not_checked(monkeypatch, route):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), route)
+    sent = [(b"host", b"proxy.test"), (b"user-agent", b"Ana Silva app")]
+    scope = {"type": "http", "method": "POST", "path": route, "query_string": b"", "headers": sent}
+    data = await add_litellm_data_to_request(
+        data={**_chat("Bruno Costa called"), "metadata": {"note": "Ana Silva"}},
+        request=Request({**scope, "scheme": "https", "server": ("proxy.test", 443), "root_path": ""}),
+        user_api_key_dict=proxy.auth,
+        proxy_config=ProxyConfig(),
+        general_settings={},
+        version="1",
+    )
+
+    await proxy.hide(data)
+
+    assert not any("app" in text or "proxy.test" in text for text in api.texts)
+    assert any("Ana Silva" in text for text in api.texts)
 
 
 def _stamping_proxy(monkeypatch: pytest.MonkeyPatch, api: "FakeOpami") -> Proxy:

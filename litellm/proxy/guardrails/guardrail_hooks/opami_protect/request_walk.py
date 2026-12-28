@@ -529,9 +529,13 @@ def _strings(node: _Node, lists: int = 0, depth: int = 0) -> Iterator[_Node]:
 
 
 def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
-    """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
+    """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`.
+
+    Its `headers` key there is LiteLLM's own copy of the request headers.
+    """
     own: Final = as_object(data.get("metadata"))
     secret: Final = _callback_params()
+    stamped_skip: Final = secret | {"headers"}
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         if holder is None:
@@ -542,10 +546,10 @@ def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
         requester = as_object(holder.get("requester_metadata"))
         if requester is None:
             continue
-        yield from _children(_Node(requester, _no_write, None, _SEALED), secret)
+        yield from _children(_Node(requester, _no_write, None, _SEALED), stamped_skip)
         if own is not None and own is not requester and _stamped(own):
             unsent = frozenset(key for key in own if key not in requester or own[key] != requester[key])
-            yield from _children(_Node(own, _no_write, None, _SEALED), unsent | secret)
+            yield from _children(_Node(own, _no_write, None, _SEALED), unsent | stamped_skip)
 
 
 def _has_key(value: object, names: Sequence[str], depth: int = 0) -> bool:

@@ -63,7 +63,7 @@ if TYPE_CHECKING:
     from litellm.types.proxy.guardrails.guardrail_hooks.opami_protect import OpamiProtectConfigModel
 
 GUARDRAIL_NAME: Final = "opami_protect"
-SEPARATOR: Final = "\n<<<OPAMI_SPLIT>>>\n"
+SEPARATOR: Final = "\n\u2042\u2042\u2042\n"
 MAX_CHARS_PER_CALL: Final = 18_000
 
 _DEFAULT_API_BASE: Final = "https://api-protect.opami.ai"
