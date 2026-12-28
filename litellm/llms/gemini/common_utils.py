@@ -288,12 +288,16 @@ def _parse_openai_image_size(size: str) -> tuple[int, int] | None:
     return width, height
 
 
-def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) -> str:
-    aspect_ratios: Final = tuple(
+def gemini_image_aspect_ratios(model: str) -> tuple[str, ...]:
+    return tuple(
         ratio
         for ratio in GEMINI_IMAGE_ASPECT_RATIOS
         if _GEMINI_2_5_FLASH_MODEL_FAMILY not in model or ratio not in _GEMINI_2_5_FLASH_UNSUPPORTED_ASPECT_RATIOS
     )
+
+
+def _map_dimensions_to_gemini_aspect_ratio(width: int, height: int, model: str) -> str:
+    aspect_ratios: Final = gemini_image_aspect_ratios(model)
     known_ratio: Final = GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO.get((width, height))
     if known_ratio is not None and known_ratio in aspect_ratios:
         return known_ratio

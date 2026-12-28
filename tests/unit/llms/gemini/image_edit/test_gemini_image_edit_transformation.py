@@ -520,3 +520,18 @@ def test_gemini_edit_merges_size_image_config_and_flat_settings(
     model: str, params: Mapping[str, object], image_config: object
 ) -> None:
     assert _sent_edit_image_config(model, **params) == image_config
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"aspect_ratio": "banana"}, None),
+        ({"imageConfig[aspectRatio]": "banana", "imageConfig[imageSize]": "2K"}, {"imageSize": "2K"}),
+        ({"size": "2048x2048", "image_size": "3K"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
+    ),
+)
+def test_gemini_edit_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_under_drop_params(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_edit_image_config(model, **params, drop_params=True) == image_config

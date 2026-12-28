@@ -598,3 +598,37 @@ def test_gemini_image_generation_merges_size_image_config_and_flat_settings(
     model: str, params: Mapping[str, object], image_config: object
 ) -> None:
     assert _sent_image_config(model, **params) == image_config
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"aspect_ratio": "landscape_16_9"}, None),
+        ({"aspectRatio": 1.5}, None),
+        ({"image_size": "3K"}, None),
+        ({"image_config": {"aspect_ratio": "banana"}}, None),
+        ({"imageConfig": {"aspectRatio": "banana", "imageSize": "2K"}}, {"imageSize": "2K"}),
+        ({"size": "2048x2048", "aspect_ratio": "banana"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
+        ({"size": "2048x2048", "imageConfig": {"aspectRatio": "banana"}}, {"aspectRatio": "1:1", "imageSize": "2K"}),
+        ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"aspectRatio": "3:2", "imageSize": "1536x1024"}),
+    ),
+)
+def test_gemini_image_generation_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_under_drop_params(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_image_config(model, **params, drop_params=True) == image_config
+
+
+@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+def test_gemini_image_generation_sends_an_unknown_aspect_ratio_as_asked_without_drop_params(model: str) -> None:
+    assert _sent_image_config(model, aspect_ratio="landscape_16_9", image_size="3K") == {
+        "aspectRatio": "landscape_16_9",
+        "imageSize": "3K",
+    }
+
+
+@pytest.mark.parametrize("model", ("gemini/gemini-2.5-flash-image", "vertex_ai/gemini-2.5-flash-image"))
+def test_gemini_image_generation_drops_an_aspect_ratio_or_image_size_the_model_lacks_under_drop_params(model: str) -> None:
+    assert _sent_image_config(model, aspect_ratio="1:8", drop_params=True) is None
+    assert _sent_image_config(model, aspect_ratio="21:9", image_size="2K", drop_params=True) == {"aspectRatio": "21:9"}
