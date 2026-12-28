@@ -350,6 +350,7 @@ def config(directory: Path, upstream: Wire) -> Path:
     }
     configuration["litellm_settings"]["add_user_information_to_llm_headers"] = True
     configuration["general_settings"]["forward_llm_provider_auth_headers"] = True
+    configuration["general_settings"]["user_url_allowed_hosts"] = ["127.0.0.1"]
     configuration["general_settings"]["forward_openai_org_id"] = True
     configuration.setdefault("router_settings", {}).update({"num_retries": 0, "disable_cooldowns": True})
     path: Final = directory / "prometheus-provider-auth-failure.yaml"

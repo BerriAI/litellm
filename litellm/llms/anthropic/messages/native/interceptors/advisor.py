@@ -227,7 +227,7 @@ def _resolve_advisor_credentials(advisor_tool: dict) -> tuple[str | None, str | 
     the caller-chosen ``api_base``. A caller-supplied ``api_base`` is also
     required to be https with TLS verification on, and SSRF-validated so it
     can't target a private/internal/cloud-metadata address, mirroring
-    ``proxy.auth.auth_utils.check_complete_credentials``. https with TLS
+    ``proxy.auth.auth_utils.is_request_body_safe``. https with TLS
     verification is required because ``validate_url`` only rewrites the
     connection to a DNS-pinned IP for http, or for https with
     ``litellm.ssl_verify`` disabled; otherwise it returns the URL unchanged

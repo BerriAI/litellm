@@ -513,7 +513,7 @@ def test_a_read_retargeted_with_a_client_side_api_base_bills_the_real_usage_once
     with gateway.scenario() as scenario:
         key: Final = scenario.key()
         upstream: Final = scripted_upstream(
-            scenario, background_routes("queued"), configurable_clientside_auth_params=["api_base"]
+            scenario, background_routes("queued"), configurable_clientside_auth_params=[{"api_base": r"^http://127\.0\.0\.1:\d+/"}]
         )
         provider_id: Final = f"resp_{upstream.model}"
         cheap_body: Final = {

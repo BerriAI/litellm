@@ -17,7 +17,6 @@ from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.auth_utils import (
-    check_complete_credentials,
     is_request_body_safe,
 )
 from litellm.proxy.litellm_pre_call_utils import (
@@ -498,30 +497,6 @@ def test_is_request_body_safe_model_enabled(
         error_raised = True
 
     assert expect_error == error_raised
-
-
-def _assert_check_complete_credentials(api_key_value, expect_complete):
-    request_body = {"model": "gpt-3.5-turbo", "api_key": api_key_value}
-    result = check_complete_credentials(request_body=request_body)
-    assert result == expect_complete
-
-
-def test_check_complete_credentials_with_real_key():
-    _assert_check_complete_credentials(
-        api_key_value="sk-" + "x" * 8, expect_complete=True
-    )
-
-
-def test_check_complete_credentials_with_empty_string():
-    _assert_check_complete_credentials(api_key_value="", expect_complete=False)
-
-
-def test_check_complete_credentials_with_none():
-    _assert_check_complete_credentials(api_key_value=None, expect_complete=False)
-
-
-def test_check_complete_credentials_with_whitespace():
-    _assert_check_complete_credentials(api_key_value="   ", expect_complete=False)
 
 
 def test_reading_openai_org_id_from_headers():

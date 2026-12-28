@@ -725,7 +725,7 @@ def test_a_deployment_opted_into_client_api_base_sends_decisions_and_chat_to_the
             model=_PERPLEXITY.model,
             api_base=configured.api_base(),
             api_key=_API_KEY,
-            configurable_clientside_auth_params=["api_base"],
+            configurable_clientside_auth_params=[{"api_base": r"^http://127\.0\.0\.1:\d+/"}],
         )
         decisions: Final = _decide(gateway, model, api_base=decisions_target.api_base())
         chat: Final = _chat(gateway, model, api_base=chat_target.api_base())

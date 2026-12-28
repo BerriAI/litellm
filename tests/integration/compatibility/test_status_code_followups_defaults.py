@@ -89,7 +89,7 @@ def rig(tmp_path_factory: pytest.TempPathFactory) -> Iterator[_Rig]:
         config: Final[dict[str, JsonValue]] = {
             "model_list": [entry for _, entry in built],
             "router_settings": {"default_litellm_params": ROUTER_DEFAULTS, "num_retries": 0},
-            "general_settings": {"allow_client_side_credentials": True},
+            "general_settings": {"allow_client_side_credentials": True, "user_url_allowed_hosts": ["127.0.0.1"]},
         }
         with owned_gateway(tmp_path_factory.mktemp("audit-defaults"), config) as owned:
             yield _Rig(owned, identities, deployments)

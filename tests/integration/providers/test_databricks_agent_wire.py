@@ -874,7 +874,11 @@ def _owned_config(
         **base,
         "general_settings": {
             **general_settings,
-            **({"allow_client_side_credentials": True} if allow_client_side_credentials else {}),
+            **(
+                {"allow_client_side_credentials": True, "user_url_allowed_hosts": ["127.0.0.1"]}
+                if allow_client_side_credentials
+                else {}
+            ),
         },
         "agents": [
             {

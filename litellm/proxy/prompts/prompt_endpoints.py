@@ -26,7 +26,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
     user_api_key_has_admin_view,
 )
-from litellm.proxy.auth.auth_utils import is_request_body_safe
+from litellm.proxy.auth.auth_utils import is_request_body_safe, validate_client_destination_urls
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_utils.path_utils import safe_filename
 from litellm.proxy.prompts.prompt_registry import (
@@ -1116,6 +1116,7 @@ async def test_prompt(
             model=data.get("model", ""),
             team_id=user_api_key_dict.team_id,
         )
+        await validate_client_destination_urls(data, llm_router=llm_router, team_id=user_api_key_dict.team_id)
 
         # Use ProxyBaseLLMRequestProcessing to go through all proxy logic
         base_llm_response_processor: Final = ProxyBaseLLMRequestProcessing(data=data)
