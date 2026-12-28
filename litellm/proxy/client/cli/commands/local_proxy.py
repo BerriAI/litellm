@@ -4,7 +4,6 @@ import atexit
 import importlib
 import importlib.util
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -455,22 +454,12 @@ def local_model_launch_overrides(binary: str, model: str) -> tuple[Mapping[str, 
 
 def _run_subprocess_exit_code(binary: str, argv: Sequence[str], env: Mapping[str, str]) -> int:
     command: Final[str | tuple[str, ...]] = _managed_command(binary, argv)
-    previous_sigint: Final = signal.getsignal(signal.SIGINT)
-    try:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-    except (OSError, ValueError):
-        pass
-    try:
-        completed: Final = subprocess.run(command, env=dict(env), check=False)
-    except KeyboardInterrupt:
-        return 130
-    else:
-        return completed.returncode
-    finally:
+    proc: Final = subprocess.Popen(command, env=dict(env))
+    while True:
         try:
-            signal.signal(signal.SIGINT, previous_sigint)
-        except (OSError, ValueError):
-            pass
+            return proc.wait()
+        except KeyboardInterrupt:
+            continue
 
 
 def _managed_command(binary: str, argv: Sequence[str]) -> str | tuple[str, ...]:
