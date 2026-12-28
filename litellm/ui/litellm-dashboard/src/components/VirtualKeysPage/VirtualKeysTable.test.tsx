@@ -681,7 +681,7 @@ describe("Budget Reset column", () => {
     expect(await screen.findByText("Nov 1, 00:00:00 UTC")).toBeInTheDocument();
   });
 
-  it("shows the window budget and its soonest reset for a key limited only by budget_limits", async () => {
+  it("shows the tightest window budget and that window's reset for a key limited only by budget_limits", async () => {
     mockUseKeys.mockReturnValue(
       keysResult([
         {
@@ -689,7 +689,7 @@ describe("Budget Reset column", () => {
           max_budget: null,
           budget_reset_at: null,
           budget_limits: [
-            { budget_duration: "30d", max_budget: 10, reset_at: "2026-12-01T00:00:00Z" },
+            { budget_duration: "30d", max_budget: 10, reset_at: "2026-11-01T00:00:00Z" },
             { budget_duration: "1d", max_budget: 5, reset_at: "2026-11-02T00:00:00Z" },
           ],
           budget_limits_usage: { "30d": { current_spend: 4 }, "1d": { current_spend: 4 } },

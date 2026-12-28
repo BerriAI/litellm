@@ -2,7 +2,7 @@
 
 import { useTranslation } from "react-i18next";
 
-import { budgetUsagePercent, type AppliedBudget } from "@/components/shared/appliedBudgets";
+import { tightestBudgetWindow, type AppliedBudget } from "@/components/shared/appliedBudgets";
 import { InheritedBudgetHint, type InheritedBudgetGate } from "@/components/shared/InheritedBudgetHint";
 import { Meter, MeterIndicator, MeterTrack } from "@/components/shared/Meter";
 import i18n from "@/i18n/i18n";
@@ -29,13 +29,6 @@ const formatBudget = (budget: number, budgetDecimals: number | undefined): strin
     return formatNumberWithCommas(budget, budgetDecimals ?? 0);
   return budget.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 8 });
 };
-
-const tightestWindow = (windows: readonly AppliedBudget[]): AppliedBudget | null =>
-  windows.reduce<AppliedBudget | null>(
-    (tightest, next) =>
-      tightest === null || (budgetUsagePercent(next) ?? -1) > (budgetUsagePercent(tightest) ?? -1) ? next : tightest,
-    null,
-  );
 
 const getWindowLabel = (window: AppliedBudget, windowSpendText: string, budgetDecimals: number | undefined): string => {
   const values = { budget: formatBudget(window.maxBudget, budgetDecimals), duration: window.budgetDuration };
@@ -83,7 +76,7 @@ export function SpendBudgetCell({
   const { t } = useTranslation();
   const spendValue = typeof spend === "number" && !Number.isNaN(spend) ? spend : 0;
   const ownBudget = maxBudget ?? null;
-  const window = ownBudget === null ? tightestWindow(budgetWindows) : null;
+  const window = ownBudget === null ? tightestBudgetWindow(budgetWindows) : null;
   const budget = ownBudget ?? window?.maxBudget ?? teamMemberGate?.maxBudget ?? null;
   const usesTeamMemberBudget = ownBudget === null && window === null && teamMemberGate !== null;
   const memberSpendValue =

@@ -83,6 +83,20 @@ describe("SpendBudgetCell", () => {
     expect(screen.queryByRole("meter")).not.toBeInTheDocument();
   });
 
+  it("shows the smallest budget_limits window when the list reports no window spend", () => {
+    render(
+      <SpendBudgetCell
+        spend={0}
+        maxBudget={null}
+        budgetWindows={[
+          { scope: "Key", name: "ci-key", maxBudget: 500, spend: null, budgetDuration: "30d" },
+          { scope: "Key", name: "ci-key", maxBudget: 5, spend: null, budgetDuration: "1d" },
+        ]}
+      />,
+    );
+    expect(screen.getByText("· $5 per 1d")).toBeInTheDocument();
+  });
+
   it("never meters key spend against an inherited team/org budget", () => {
     const gates = [{ scope: "Team" as const, alias: "Team A", maxBudget: 200, budgetDuration: "30d" }];
     render(<SpendBudgetCell spend={10} maxBudget={null} inheritedGates={gates} />);

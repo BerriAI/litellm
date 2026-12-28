@@ -35,13 +35,6 @@ export const keyBudgetWindows = (key: KeyBudgetWindowsSource, keyName: string): 
 export const hasOwnKeyBudget = (key: KeyBudgetWindowsSource & { max_budget?: number | null }): boolean =>
   key.max_budget != null || (key.budget_limits?.length ?? 0) > 0;
 
-export const nextBudgetWindowReset = (key: KeyBudgetWindowsSource): string | null =>
-  (key.budget_limits ?? [])
-    .flatMap((window) => (window.reset_at ? [window.reset_at] : []))
-    .reduce<
-      string | null
-    >((soonest, next) => (soonest === null || Date.parse(next) < Date.parse(soonest) ? next : soonest), null);
-
 export const appliedBudgets = (
   key: KeyBudgetSource,
   keyName: string,
@@ -80,3 +73,18 @@ export const closestToLimit = (budgets: readonly AppliedBudget[]): AppliedBudget
   if (measured.length === 0) return null;
   return measured.reduce((closest, next) => (next.usage > closest.usage ? next : closest)).budget;
 };
+
+const outranks = (next: AppliedBudget, current: AppliedBudget): boolean => {
+  const nextUsage = budgetUsagePercent(next) ?? -1;
+  const currentUsage = budgetUsagePercent(current) ?? -1;
+  return nextUsage === currentUsage ? next.maxBudget < current.maxBudget : nextUsage > currentUsage;
+};
+
+export const tightestBudgetWindow = (windows: readonly AppliedBudget[]): AppliedBudget | null =>
+  windows.reduce<AppliedBudget | null>(
+    (tightest, next) => (tightest === null || outranks(next, tightest) ? next : tightest),
+    null,
+  );
+
+export const nextBudgetWindowReset = (key: KeyBudgetWindowsSource): string | null =>
+  tightestBudgetWindow(keyBudgetWindows(key, ""))?.resetAt ?? null;
