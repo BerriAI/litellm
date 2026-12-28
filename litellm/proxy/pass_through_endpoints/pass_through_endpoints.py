@@ -194,6 +194,7 @@ from litellm.proxy.litellm_pre_call_utils import (  # noqa: F401  # legacy modul
     filter_iap_provider_query,
     get_dynamic_logging_metadata,  # pyright: ignore[reportPrivateUsage]  # shared proxy helper, same import style as _read_request_body above
     guardrail_request_context,
+    key_disabled_callbacks_fields,
     matches_proxy_key_header,
     passthrough_request_headers,
     prepare_custom_guardrail_billing,
@@ -1255,6 +1256,13 @@ def resolve_team_callback_wiring(
     )
 
 
+def _request_logging_kwargs(
+    team_callbacks: TeamCallbackWiring, user_api_key_dict: UserAPIKeyAuth
+) -> dict[str, object] | None:  # mutable-ok: Logging.__init__ arg
+    fields: Final = {**(team_callbacks.logging_kwargs or {}), **key_disabled_callbacks_fields(user_api_key_dict)}
+    return {"metadata": {}, "model_info": {}, **fields} if fields else None
+
+
 def _truncate_upstream_error_body(body: str) -> str:
     if len(body) <= PASSTHROUGH_UPSTREAM_ERROR_BODY_MAX_LOG_CHARS:
         return body
@@ -2080,7 +2088,7 @@ async def pass_through_request(
             function_id="1245",
             dynamic_success_callbacks=team_callbacks.success_callbacks,
             dynamic_failure_callbacks=team_callbacks.failure_callbacks,
-            kwargs=team_callbacks.logging_kwargs,
+            kwargs=_request_logging_kwargs(team_callbacks, user_api_key_dict),
         )
 
         # Store passthrough guardrails config on logging_obj for field targeting
@@ -3967,7 +3975,7 @@ async def websocket_passthrough_request(
             function_id="websocket_passthrough",
             dynamic_success_callbacks=team_callbacks.success_callbacks,
             dynamic_failure_callbacks=team_callbacks.failure_callbacks,
-            kwargs=team_callbacks.logging_kwargs,
+            kwargs=_request_logging_kwargs(team_callbacks, user_api_key_dict),
         )
 
     def new_call_payload() -> PassthroughStandardLoggingPayload:
