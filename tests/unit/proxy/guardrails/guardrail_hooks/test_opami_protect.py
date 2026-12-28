@@ -15,7 +15,6 @@ import httpx
 import pytest
 
 import litellm
-import litellm.proxy.proxy_server
 from litellm.caching.caching import DualCache
 from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 from litellm.caching.in_memory_cache import InMemoryCache
@@ -24,6 +23,7 @@ from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.proxy._types import UserAPIKeyAuth
 from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import (
     SEPARATOR,
+    OpamiProtectConfigError,
     OpamiProtectGuardrail,
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
@@ -167,13 +167,6 @@ class Proxy:
                 response=upstream(), user_api_key_dict=self.auth, request_data=data
             )
         ]
-
-
-def _configure_models(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A proxy that serves the model groups `m`, `m2` and `m3` and the alias `short`."""
-    models = [{"model_name": name, "litellm_params": {"model": f"openai/{name}"}} for name in ("m", "m2", "m3")]
-    router = litellm.Router(model_list=models, model_group_alias={"short": "m2"})
-    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", router)
 
 
 def _chat(*contents: str) -> dict:
@@ -356,11 +349,19 @@ def test_settings_fall_back_to_the_environment_and_the_hosted_api(monkeypatch):
     assert own.api_base == "https://opami.internal.test"
 
 
-def test_a_missing_key_stops_the_proxy_at_startup(monkeypatch):
+@pytest.mark.parametrize(
+    "params, reason",
+    [
+        ({}, "OPAMI_API_KEY"),
+        ({"api_key": "<API_KEY>", "api_base": "http://opami.test"}, "https"),
+        ({"api_key": "<API_KEY>", "unprotected_route_types": ["chat"]}, "unprotected_route_types"),
+    ],
+)
+def test_a_setting_it_cannot_run_with_stops_the_proxy_instead_of_being_skipped(monkeypatch, params, reason):
     monkeypatch.delenv("OPAMI_API_KEY", raising=False)
 
-    with pytest.raises(ValueError, match="OPAMI_API_KEY"):
-        OpamiProtectGuardrail(api_base="https://opami.test")
+    with pytest.raises(OpamiProtectConfigError, match=reason):
+        _register(monkeypatch, **params)
 
 
 def test_a_mode_that_would_hide_nothing_is_refused_at_startup():
@@ -683,10 +684,7 @@ async def test_a_negative_retry_after_still_waits(monkeypatch):
     assert waits == [0.1, 0.1]
 
 
-def test_an_unencrypted_address_is_refused_except_on_this_machine():
-    with pytest.raises(ValueError, match="https"):
-        _guardrail(FakeOpami(), api_base="http://opami.test")
-
+def test_an_unencrypted_address_is_taken_on_this_machine():
     for address in ("http://localhost:8000", "http://127.0.0.1:8000", "http://[::1]:8000"):
         assert _guardrail(FakeOpami(), api_base=address).api_base == address
 
@@ -1505,7 +1503,7 @@ async def test_protocol_and_binary_fields_stay_as_sent(monkeypatch):
     sent = await proxy.hide({"messages": [{"role": "assistant", "content": copy.deepcopy(blocks)}]})
 
     assert sent["messages"][0]["content"][1:] == blocks[1:]
-    assert api.texts == [SEPARATOR.join(("Call Ana Silva", "[PERSON_1] asked"))], "no protocol value is sent"
+    assert api.texts == ["Call Ana Silva"], "no protocol value and no signed block is sent"
 
 
 @pytest.mark.asyncio
@@ -1713,14 +1711,11 @@ def _shapes() -> list[tuple[str, str, dict]]:
             "timeout": "t",
             "tags": ["t"],
             "mock_response": "r",
-            "fallbacks": ["m2"],
         },
-        "fallbacks": ["m2", {"m": ["m3"]}],
     }
     responses = {
         "model": "m",
         "instructions": "i",
-        "previous_response_id": "resp_1",
         "input": [
             {"role": "user", "name": "n", "content": [{"type": "input_text", "text": "t"}]},
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "t"}]},
@@ -1759,8 +1754,7 @@ def _shapes() -> list[tuple[str, str, dict]]:
 
 # The protocol positions: the model needs these as sent, so a name standing there is not hidden.
 _PROTOCOL_POSITIONS = re.compile(
-    r"^(model|previous_response_id)$"
-    r"|(^|\.)fallbacks\.\d+(\.m\.\d+)?$"  # the models to fall back to
+    r"^model$"
     r"|^(messages|input)\.\d+\.(role|type|id|call_id|tool_call_id|status)$"
     r"|^messages\.3\.name$"  # the function name of a tool message
     r"|(content|output|outputs|summary|system)\.\d+\.(type|id|tool_use_id)$"
@@ -1771,7 +1765,7 @@ _PROTOCOL_POSITIONS = re.compile(
     r"|^input\.(2|11)\.(name|server_label)$"  # function_call and mcp_call
     r"|source\.(type|media_type)$"
     r"|image_url\.detail$"
-    r"|thinking_blocks\.\d+\.(type|signature)$"
+    r"|thinking_blocks\.\d+\.(type|thinking|signature)$"  # signed by the provider
 )
 
 
@@ -1791,9 +1785,9 @@ def _marked(body: dict, path: tuple) -> dict:
 
 @pytest.mark.asyncio
 async def test_a_name_in_any_string_position_reaches_neither_the_model_nor_a_failure_record(monkeypatch):
-    _configure_models(monkeypatch)
     leaked, kept_on_refusal = [], []
     for route, call_type, body in _shapes():
+        await Proxy(monkeypatch, _guardrail(FakeOpami()), route).hide(copy.deepcopy(body), call_type)  # none refused
         for path in _strings_of(body):
             position = ".".join(map(str, path))
             proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), route)
@@ -1999,69 +1993,133 @@ async def test_every_prompt_option_of_litellm_is_hidden_or_named_as_not_sent(mon
     assert "Ana Silva" not in repr(sent), "a new prompt option must be walked or listed as not sent"
 
 
+_AZURE_KEY: Final = {"type": "azure_search", "parameters": {"authentication": {"type": "api_key", "key": "k"}}}
+_SHELL_SECRETS: Final = {"type": "shell", "environment": {"network_policy": {"domain_secrets": [{"value": "k"}]}}}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("key", ["fallbacks", "context_window_fallbacks", "content_policy_fallbacks"])
 @pytest.mark.parametrize(
-    "value",
+    "name, value, reason",
     [
-        [{"model": "m2", "messages": [{"role": "user", "content": "Ana Silva"}]}],
-        ["m2", {"model": "m3"}],
-        [{"metadata": {"note": "Ana Silva"}}],
-        [{"m": [{"model": "m2", "api_key": "k"}]}],
-        {"m": "m2"},
-        [["m2"]],
-        ["Ana Silva"],
-        "Ana Silva",
-        [{"m": ["Ana Silva"]}],
-        [{"Ana Silva": ["m2"]}],
-        [{"metadata": ["m2"]}],
+        ("previous_response_id", "resp_1", "previous_response_id"),
+        ("conversation", "conv_1", "conversation"),
+        ("fallbacks", ["m2"], "fallbacks"),
+        ("context_window_fallbacks", [{"m": ["m2"]}], "context_window_fallbacks"),
+        ("content_policy_fallbacks", "m2", "content_policy_fallbacks"),
+        ("tools", [{"type": "mcp", "server_url": "litellm_proxy/mcp/crm"}], "MCP tools this proxy runs"),
+        ("tools", [_SHELL_SECRETS], "domain_secrets"),
+        ("data_sources", [_AZURE_KEY], "data_sources"),
     ],
     ids=[
-        "own_messages",
-        "own_model",
-        "own_metadata",
-        "rich_group",
-        "group_not_a_list",
-        "nested_list",
-        "unknown_model",
-        "unknown_string",
-        "unknown_target",
-        "unknown_group",
-        "request_parameter_as_group",
+        "previous_response",
+        "conversation",
+        "fallbacks",
+        "context_window",
+        "content_policy",
+        "mcp",
+        "domain",
+        "azure",
     ],
 )
-async def test_a_fallback_that_is_not_a_configured_model_is_refused(monkeypatch, key, value):
-    _configure_models(monkeypatch)
-    for body in ({key: value}, {"extra_body": {key: value}}):
+async def test_a_form_that_cannot_be_checked_is_refused(monkeypatch, name, value, reason):
+    for body in ({name: value}, {"extra_body": {name: value}}):
         api = FakeOpami()
         proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
 
-        with pytest.raises(GuardrailRaisedException, match="fallbacks only as models this proxy has configured"):
+        with pytest.raises(GuardrailRaisedException, match=reason):
             await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)})
 
         assert api.requests == []
 
 
 @pytest.mark.asyncio
-async def test_a_fallback_is_refused_where_the_proxy_has_no_model_list(monkeypatch):
-    monkeypatch.setattr(litellm.proxy.proxy_server, "llm_router", None)
-    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
-
-    with pytest.raises(GuardrailRaisedException, match="configured"):
-        await proxy.hide({**_chat("hello"), "fallbacks": ["m2"]})
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("value", [None, "m2", ["m2", "short"], [{"m": ["m2"]}], {"m": ["m2", "m3"]}])
-async def test_fallbacks_to_configured_models_pass_unchanged(monkeypatch, value):
-    _configure_models(monkeypatch)
+@pytest.mark.parametrize("extra_body", ['{"headers": {"a": "b"}}', ["headers"]])
+async def test_an_extra_body_that_is_not_an_object_is_refused(monkeypatch, extra_body):
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
 
-    sent = await proxy.hide({**_chat("hello"), "extra_body": {"context_window_fallbacks": copy.deepcopy(value)}})
+    with pytest.raises(GuardrailRaisedException, match="`extra_body` only as an object"):
+        await proxy.hide({**_chat("hello"), "extra_body": extra_body})
 
-    assert sent["extra_body"]["context_window_fallbacks"] == value
-    assert api.texts == ["hello"]
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"previous_response_id": None, "fallbacks": None},
+        {"tools": [{"type": "mcp", "server_url": "https://tools.example.com/mcp/crm"}]},
+        {"data_sources": [{"parameters": {"authentication": {"type": "system_assigned_managed_identity"}}}]},
+    ],
+    ids=["unset", "providers_own_mcp", "managed_identity"],
+)
+async def test_the_usual_neighbours_of_a_refused_form_pass(monkeypatch, body):
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide({**_chat("Ana Silva"), **copy.deepcopy(body)})
+
+    assert sent["messages"][0]["content"] == "[PERSON_1]"
+
+
+@pytest.mark.asyncio
+async def test_the_websocket_form_of_responses_is_refused(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/responses")
+    metadata = {"user_api_key": "hashed", "endpoint": "ws://proxy.test/v1/responses?model=m"}
+
+    with pytest.raises(GuardrailRaisedException, match="WebSocket"):
+        await proxy.hide({"model": "m", "input": "Ana Silva", "litellm_metadata": metadata}, "aresponses")
+
+    assert api.requests == []
+
+
+@pytest.mark.asyncio
+async def test_a_signed_thinking_block_goes_back_unchanged_and_the_tool_loop_goes_on(monkeypatch):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/messages")
+    first = await proxy.hide({**_chat("Write to Ana Silva")}, "anthropic_messages")
+    thought = {"type": "thinking", "thinking": "[PERSON_1] reports to Bruno Costa.", "signature": "sig"}
+    call = {"type": "tool_use", "id": "toolu_1", "name": "send", "input": {"to": "[PERSON_1]"}}
+    answered = await proxy.restore(first, {"content": [dict(thought), call]})
+
+    assert answered["content"][0] == thought
+    assert answered["content"][1]["input"] == {"to": "Ana Silva"}
+    second = await proxy.hide(
+        {
+            "model": "m",
+            "messages": [
+                {"role": "user", "content": "Write to Ana Silva"},
+                {"role": "assistant", "content": copy.deepcopy(answered["content"])},
+                {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "Ana Silva"}],
+                },
+            ],
+        },
+        "anthropic_messages",
+    )
+
+    assert second["messages"][1]["content"] == [thought, {**call, "input": {"to": "[PERSON_1]"}}]
+    assert second["messages"][2]["content"][0]["content"] == "[PERSON_1]"
+    assert not any("Bruno Costa" in text for text in api.texts)
+
+
+@pytest.mark.asyncio
+async def test_named_route_types_pass_unprotected_and_the_others_stay_refused(monkeypatch):
+    api = FakeOpami()
+    guardrail = _register(monkeypatch, api_key="<API_KEY>", unprotected_route_types=["embeddings", "audio"])
+    guardrail.async_handler = api
+    proxy = Proxy(monkeypatch, guardrail, "/v1/embeddings")
+    guardrail.default_on = True
+
+    sent = await proxy.hide({"model": "m", "input": "Ana Silva"}, "aembedding")
+    await proxy.hide({"model": "m", "input": "Ana Silva"}, "aspeech")
+
+    assert sent["input"] == "Ana Silva"
+    assert api.requests == []
+    with pytest.raises(GuardrailRaisedException, match="does not check this route"):
+        await proxy.hide({"model": "m", "query": "Ana Silva", "documents": ["Ana Silva"]}, "arerank")
 
 
 @pytest.mark.asyncio

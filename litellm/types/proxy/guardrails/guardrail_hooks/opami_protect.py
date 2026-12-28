@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from .base import GuardrailConfigModel
@@ -24,6 +26,16 @@ class OpamiProtectConfigModel(GuardrailConfigModel[BaseModel]):
         description=(
             "Put values that stand only in the system prompt or a tool definition back into the answer. "
             "Set to false to leave their labels."
+        ),
+    )
+
+    unprotected_route_types: (  # mutable-ok: a YAML list, which the dashboard offers as a multiselect
+        list[Literal["audio", "embeddings", "images", "moderations", "rerank"]] | None
+    ) = Field(
+        default=None,
+        description=(
+            "Routes that pass to the model provider without any check or labels. "
+            "Every other route the guardrail does not check stays refused."
         ),
     )
 
