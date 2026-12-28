@@ -720,8 +720,11 @@ def _node_with_capped_keywords(
 def _any_uncapped_subschema_holds_reference(schema: Mapping[str, object]) -> bool:
     components: Final = _schema_at(schema, "components")
     named: Final = _named_schemas(None if components is None else _schema_at(components, "schemas"))
-    nodes: Final = chain(_schema_nodes(schema), *(_schema_nodes(body) for _, body in named))
-    return any(_uncapped_subschema_holds_reference(node, schema) for node in nodes)
+    levels: Final = partial(_schema_levels_through, subschemas=partial(_subschemas_safe_to_cap, root=schema))
+    walked: Final = chain.from_iterable(
+        islice(levels(body), _MAX_SCHEMA_NESTING) for body in (schema, *(body for _, body in named))
+    )
+    return any(_uncapped_subschema_holds_reference(node, schema) for level in walked for node in level)
 
 
 def _uncapped_subschema_holds_reference(node: Mapping[str, object], root: Mapping[str, object]) -> bool:
