@@ -64,7 +64,7 @@ def test_runtime_source_build_rejects_a_stale_lockfile(source: Path) -> None:
 
 
 def reorder_build_system_keys(manifest: str) -> str:
-    backend: Final = 'build-backend = "runtime_backend"\n'
+    backend: Final = 'build-backend = "build_backend"\n'
     assert backend in manifest
     return manifest.replace(backend, "").replace("[tool.maturin]", backend + "\n[tool.maturin]")
 

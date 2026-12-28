@@ -7,7 +7,6 @@ import tarfile
 import zipfile
 from pathlib import Path
 from typing import Final
-from unittest.mock import patch
 
 import pytest
 from packaging.requirements import Requirement
@@ -19,48 +18,14 @@ else:
 
 
 ROOT: Final = Path(__file__).resolve().parents[2]
-BUILD_SPEC: Final = importlib.util.spec_from_file_location(
-    "build_core_distribution", ROOT / "litellm/scripts/build_core_distribution.py"
-)
+PACKAGING: Final = ROOT / "litellm/packaging"
+BUILD_SPEC: Final = importlib.util.spec_from_file_location("staging", PACKAGING / "staging.py")
 assert BUILD_SPEC is not None and BUILD_SPEC.loader is not None
 BUILD: Final = importlib.util.module_from_spec(BUILD_SPEC)
 BUILD_SPEC.loader.exec_module(BUILD)
 SOURCES: Final = BUILD.SOURCES
-stage_core_distribution: Final = BUILD.stage_core_distribution
-main: Final = BUILD.main
-
-
-@pytest.mark.parametrize(
-    ("package_cli_args", "package"),
-    [
-        (("--package", "litellm-proxy"), "litellm-proxy"),
-        ((), "litellm-core"),
-    ],
-)
-@pytest.mark.parametrize("sdist_only", [False, True])
-def test_build_command_selects_requested_distributions(
-    tmp_path: Path, sdist_only: bool, package_cli_args: tuple[str, ...], package: str
-) -> None:
-    output: Final = tmp_path / "dist"
-    arguments: Final = ["build_core_distribution.py", *package_cli_args, "--out-dir", str(output)] + (
-        ["--sdist-only"] if sdist_only else []
-    )
-    with (
-        patch.object(sys, "argv", arguments),
-        patch.object(BUILD, "stage_core_distribution") as stage,
-        patch.object(BUILD.subprocess, "run") as run,
-    ):
-        main()
-        run.assert_called_once()
-        command: Final = run.call_args.args[0]
-        assert command[:2] == ["uv", "build"]
-        assert ("--sdist" in command) is sdist_only
-        assert "--wheel" not in command
-        assert command[command.index("--out-dir") + 1] == str(output)
-        assert run.call_args.kwargs["check"] is True
-        assert run.call_args.kwargs["cwd"] == stage.call_args.args[1]
-        assert stage.call_args.kwargs["package"] == package
-    assert not stage.call_args.args[1].exists()
+stage_standalone_distribution: Final = BUILD.stage_standalone_distribution
+STOCK_BACKENDS: Final = {"litellm-core": "uv_build", "litellm-proxy": "maturin"}
 
 
 @pytest.fixture
@@ -100,10 +65,16 @@ def test_staging_stamps_release_version_without_modifying_sources(
     manifest.write_bytes((ROOT / "litellm" / "packaging" / package / "pyproject.toml").read_bytes())
     original: Final = manifest.read_bytes()
     stage: Final = tmp_path / "stage"
-    stage_core_distribution(source, stage, package=package)
+    stage_standalone_distribution(source, stage, package=package)
     staged_project: Final = tomllib.loads((stage / "pyproject.toml").read_text())
     assert staged_project["project"]["name"] == package
     assert staged_project["project"]["version"] == "9.8.7rc1"
+    checkout_build: Final = tomllib.loads(original.decode())["build-system"]
+    assert checkout_build["backend-path"] == ["."]
+    assert staged_project["build-system"] == {
+        "requires": checkout_build["requires"],
+        "build-backend": STOCK_BACKENDS[package],
+    }, "The source archive must build without the checkout's build backend"
     if package == "litellm-proxy":
         assert staged_project["tool"]["maturin"]["targets"] == [{"name": "litellm-gateway", "kind": "bin"}]
         assert not (stage / "litellm" / "__init__.py").exists()
@@ -151,7 +122,27 @@ def test_gateway_staging_refuses_manifest_without_in_tree_rust_path(tmp_path: Pa
         .replace("../../rust/", "../../missing-rust/")
     )
     with pytest.raises(SystemExit, match="no longer points at"):
-        stage_core_distribution(source, tmp_path / "stage", package="litellm-proxy")
+        stage_standalone_distribution(source, tmp_path / "stage", package="litellm-proxy")
+
+
+@pytest.mark.parametrize("package", ["litellm-core", "litellm-proxy"])
+def test_staging_refuses_manifest_whose_backend_it_cannot_replace(
+    tmp_path: Path, source_repository: Path, package: str
+) -> None:
+    (source_repository / "pyproject.toml").write_text('[project]\nname = "litellm"\nversion = "9.8.7"\n')
+    for name in dict.fromkeys((*SOURCES, *BUILD.NATIVE_SOURCES)):
+        path: Final = source_repository / name
+        if name in ("litellm", "litellm/rust"):
+            path.mkdir()
+        else:
+            path.write_text(f"shared {name}")
+    manifest: Final = source_repository / "litellm" / "packaging" / package / "pyproject.toml"
+    manifest.parent.mkdir(parents=True)
+    checkout: Final = (PACKAGING / package / "pyproject.toml").read_text()
+    manifest.write_text(checkout.replace('backend-path = ["."]\n', ""))
+    assert manifest.read_text() != checkout
+    with pytest.raises(SystemExit, match="must keep build-backend"):
+        stage_standalone_distribution(source_repository, tmp_path / "stage", package=package)
 
 
 @pytest.fixture(scope="module")
@@ -256,7 +247,11 @@ def test_sdk_artifacts_exclude_local_configuration(distribution_directory: Path,
     ["litellm/proxy/auth/public_key.pem", "litellm/litellm_core_utils/tokenizers/anthropic_tokenizer.json"],
 )
 def test_proxy_sdist_carries_the_files_the_gateway_embeds(tmp_path: Path, relative_path: str) -> None:
-    BUILD.build_core_distribution(tmp_path, sdist_only=True, package="litellm-proxy")
+    subprocess.run(
+        ["uv", "build", "--sdist", "--python", sys.executable, "--out-dir", str(tmp_path)],
+        cwd=PACKAGING / "litellm-proxy",
+        check=True,
+    )
     sdist: Final = next(tmp_path.glob("litellm_proxy-*.tar.gz"))
     with tarfile.open(sdist) as archive:
         name: Final = f"{sdist.name.removesuffix('.tar.gz')}/{relative_path}"
@@ -270,7 +265,7 @@ def test_core_sdist_rebuilds_without_repository(distributions: tuple[Path, Path]
     with tarfile.open(distributions[1]) as archive:
         archive.extractall(tmp_path, filter="data")
     source: Final = next(tmp_path.glob("litellm_core-*"))
-    assert not (source / "litellm/scripts/build_core_distribution.py").exists()
+    assert not (source / "build_backend.py").exists(), "The source archive carries the checkout's build backend"
     assert tomllib.loads((source / "pyproject.toml").read_text())["project"]["name"] == "litellm-core"
     result: Final = subprocess.run(
         ["uv", "build", "--python", sys.executable, "--wheel", "--out-dir", str(tmp_path / "rebuilt")],
@@ -287,6 +282,19 @@ def test_core_sdist_rebuilds_without_repository(distributions: tuple[Path, Path]
                 assert original.read(name) == wheel.read(name), name
 
 
+def test_core_wheel_built_from_the_checkout_matches_the_one_built_from_the_sdist(
+    distributions: tuple[Path, Path], tmp_path: Path
+) -> None:
+    subprocess.run(
+        ["uv", "build", "--wheel", "--python", sys.executable, "--out-dir", str(tmp_path)],
+        cwd=PACKAGING / "litellm-core",
+        check=True,
+    )
+    (direct,) = tmp_path.glob("litellm_core-*.whl")
+    with zipfile.ZipFile(distributions[0]) as from_sdist, zipfile.ZipFile(direct) as wheel:
+        assert set(wheel.namelist()) == set(from_sdist.namelist())
+
+
 def test_staging_copies_sources_without_build_artifacts(tmp_path: Path, source_repository: Path) -> None:
     source: Final = source_repository
     for name in SOURCES:
@@ -300,7 +308,7 @@ def test_staging_copies_sources_without_build_artifacts(tmp_path: Path, source_r
     manifest.parent.mkdir(parents=True)
     manifest.write_bytes((ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_bytes())
     stage: Final = tmp_path / "stage"
-    stage_core_distribution(source, stage)
+    stage_standalone_distribution(source, stage)
     assert all((stage / name / "shared.txt").read_text() == "source payload" for name in SOURCES)
     assert not tuple(stage.rglob("*.so"))
     assert not tuple(stage.rglob("*.pyc"))
@@ -326,7 +334,7 @@ def test_staging_preserves_gitignore_rules(tmp_path: Path, source_repository: Pa
     (source / "litellm/build-artifacts/local.txt").write_text("generated artifact")
     subprocess.run(["git", "add", "--force", "litellm/tracked.cfg"], cwd=source, check=True)
     stage: Final = tmp_path / "stage"
-    stage_core_distribution(source, stage)
+    stage_standalone_distribution(source, stage)
     assert (stage / "litellm/keep.cfg").read_text() == "synthetic packaging canary"
     assert (stage / "litellm/shared.txt").read_text() == "shared payload"
     assert not (stage / "litellm/tracked.cfg").exists()
@@ -343,7 +351,7 @@ def test_staging_rejects_missing_release_version(tmp_path: Path) -> None:
     manifest.write_bytes((ROOT / "litellm/packaging/litellm-core/pyproject.toml").read_bytes())
     (tmp_path / "pyproject.toml").write_text('[project]\nname = "litellm"\n')
     with pytest.raises(subprocess.CalledProcessError):
-        stage_core_distribution(tmp_path, tmp_path / "stage")
+        stage_standalone_distribution(tmp_path, tmp_path / "stage")
     assert not (tmp_path / "stage").exists()
 
 
