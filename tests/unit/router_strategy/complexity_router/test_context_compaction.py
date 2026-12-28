@@ -235,6 +235,30 @@ async def test_all_surfaces_compact_and_keep_selected_answerer(
     assert payload == original
 
 
+@pytest.mark.parametrize(
+    ("surface", "replayed"),
+    [
+        ("responses", {"type": "message", "role": "assistant", "id": "msg_replayed", "status": "completed",
+            "content": [{"type": "output_text", "text": "Recorded as HAZEL-9"}]}),
+        ("chat", {"role": "assistant", "content": [{"type": "text", "text": "Recorded as HAZEL-9"}]}),
+    ],
+)
+async def test_compaction_accepts_assistant_history_sent_as_content_parts(
+    wire: tuple[respx.Route, respx.Route], surface: Surface, replayed: Mapping[str, object],
+) -> None:
+    payload: Final = history(surface)
+    key: Final = "input" if surface == "responses" else "messages"
+    sent: Final = {**payload, key: [
+        replayed if item == {"role": "assistant", "content": "Recorded"} else item for item in payload[key]
+    ]}
+    assert replayed in sent[key]
+    compactor, answer = wire
+    response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), surface, sent)
+    assert compactor.call_count == answer.call_count == 1
+    assert "Recorded as HAZEL-9" in str(json.loads(compactor.calls[0].request.content)["messages"])
+    assert "MAPLE-47" in str(response)
+
+
 async def _compaction_child(
     surface: Surface, parent_metadata: Mapping[str, object]
 ) -> tuple[native.CompactionProtocol, Mapping[str, object]]:
