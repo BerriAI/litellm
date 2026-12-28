@@ -30,7 +30,7 @@ from litellm.integrations.vector_store_integrations.vector_store_pre_call_hook i
 from litellm.litellm_core_utils.core_helpers import require_attributes, require_get
 from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.proxy._types import *
-from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe
+from litellm.proxy.auth.auth_utils import get_request_route, is_request_body_safe, without_stored_credential_names
 from litellm.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_key_auth
 from litellm.proxy.common_request_processing import (
     ProxyBaseLLMRequestProcessing,
@@ -240,6 +240,15 @@ def _vertex_target_message(field: str) -> str:
     )
 
 
+def _checked_vector_store_config(
+    vector_store_config: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth
+) -> Mapping[str, object]:
+    """A proxy admin may name any stored credential on a model-less ingest, which has no deployment to opt in."""
+    if user_api_key_dict.user_role != LitellmUserRoles.PROXY_ADMIN:
+        return vector_store_config
+    return without_stored_credential_names(vector_store_config)
+
+
 def _vertex_target_is_checked(
     vector_store_config: Mapping[str, object],
     user_api_key_dict: UserAPIKeyAuth,
@@ -377,7 +386,7 @@ def _forwarded_store_credentials(
 
 
 def _with_body_drop_params(request_data: Mapping[str, object], body: Mapping[str, object]) -> Mapping[str, object]:
-    if body.get("drop_params") is not True:
+    if body.get("drop_params", body.get("best_effort")) is not True:
         return request_data
     return MappingProxyType({**request_data, "drop_params": True})
 
@@ -907,7 +916,7 @@ async def rag_ingest(
         request_vector_store_config: Final = ingest_options.get("vector_store", {})
         try:
             is_request_body_safe(
-                request_body=request_vector_store_config,
+                request_body=_checked_vector_store_config(request_vector_store_config, user_api_key_dict),
                 general_settings=general_settings,
                 llm_router=llm_router,
                 model="",

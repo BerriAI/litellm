@@ -15,14 +15,12 @@ import litellm
 from litellm._logging import CALLER_ERROR_LOG_EXTRA, verbose_logger
 from litellm.constants import RESPONSE_FORMAT_TOOL_NAME
 from litellm.litellm_core_utils.asyncify import asyncify
-from litellm.litellm_core_utils.core_helpers import drops_unsupported_params
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, drops_unsupported_params
 from litellm.litellm_core_utils.prompt_templates.factory import bedrock_tool_blocks
 from litellm.litellm_core_utils.tool_fields import drop_policy
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import (
     AnthropicModelInfo,
-    context_management_betas,
-    context_management_with_edits,
     is_claude_strict_tools_rejection,
     tools_without_strict,
     without_unrendered_blocks,
@@ -33,10 +31,10 @@ from litellm.llms.anthropic.count_tokens.transformation import (
     max_output_tokens,
     messages_count_options,
 )
+from litellm.llms.anthropic.messages.utils import anthropic_tool_choice_to_send
 from litellm.llms.base_llm.base_utils import BaseTokenCounter, deployment_litellm_params
 from litellm.llms.base_llm.chat.transformation import BaseConfig
 from litellm.llms.bedrock.common_utils import (
-    BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS,
     BedrockError,
     bedrock_capability_model,
     get_bedrock_base_model,
@@ -50,7 +48,8 @@ from litellm.llms.bedrock.count_tokens.handler import (
     is_caller_refusal,
 )
 from litellm.llms.bedrock.count_tokens.mantle_handler import BedrockMantleCountTokensHandler
-from litellm.llms.bedrock_mantle.common_utils import is_mantle_claude_model
+from litellm.llms.bedrock.count_tokens.transformation import invoke_context_management
+from litellm.llms.bedrock_mantle.common_utils import is_bedrock_mantle_deployment, is_mantle_claude_model
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
 from litellm.types.llms.anthropic import ANTHROPIC_EFFORT_BETA_HEADER
 from litellm.types.utils import (
@@ -292,6 +291,12 @@ def _translated_converse_sends(
     dropped: Final = drop_policy(litellm_params).additional_drop_params
     counted_params: Final = tuple(name for name in _CONVERSE_COUNTED_PARAMS if name not in dropped)
     try:
+        anthropic_tool_choice_to_send(
+            as_str_mapping(count_options.get("tool_choice")),
+            dropped="tool_choice" in dropped,
+            model=capability_model,
+            llm_provider=LlmProviders.BEDROCK.value,
+        )
         chat_request: Final = LiteLLMMessagesToCompletionTransformationHandler.chat_completion_kwargs(
             bridge_params, None, count_options, requested_format
         )
@@ -579,42 +584,38 @@ def _request_data(
     }
 
 
-def _runtime_count_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+def _mantle_endpoint_param(litellm_params: Mapping[str, object]) -> str | None:
     deployment_model: Final = litellm_params.get("model")
-    if not (
-        isinstance(deployment_model, str)
-        and is_bedrock_mantle_route(deployment_model)
-        and is_mantle_claude_model(deployment_model)
-    ):
+    if not isinstance(deployment_model, str) or not is_mantle_claude_model(deployment_model):
+        return None
+    if is_bedrock_mantle_deployment(litellm_params):
+        return "api_base"
+    if not is_bedrock_mantle_route(deployment_model):
+        return None
+    return "api_base" if litellm_params.get("api_base") else "aws_bedrock_runtime_endpoint"
+
+
+def _runtime_count_params(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    mantle_endpoint: Final = _mantle_endpoint_param(litellm_params)
+    if mantle_endpoint is None:
         return litellm_params
-    mantle_endpoint: Final = "api_base" if litellm_params.get("api_base") else "aws_bedrock_runtime_endpoint"
     return MappingProxyType({name: value for name, value in litellm_params.items() if name != mantle_endpoint})
+
+
+def _counts_on_mantle(model_to_use: str, litellm_params: Mapping[str, object]) -> bool:
+    if model_to_use.startswith("bedrock_mantle/"):
+        return True
+    if not is_mantle_claude_model(model_to_use):
+        return False
+    return is_bedrock_mantle_route(model_to_use) or (
+        is_bedrock_mantle_deployment(litellm_params) and not model_to_use.startswith("bedrock/")
+    )
 
 
 def _invoke_model_message(message: Mapping[str, object]) -> Mapping[str, object]:
     content: Final = message.get("content")
     return (
         {**message, "content": [{"type": "text", "text": content}]} if isinstance(content, str) and content else message
-    )
-
-
-def _invoke_supports_edit(edit: JsonValue) -> bool:
-    edit_type: Final = edit.get("type") if isinstance(edit, dict) else None
-    return isinstance(edit_type, str) and edit_type in BEDROCK_INVOKE_CONTEXT_MANAGEMENT_EDIT_BETAS
-
-
-def _invoke_context_management(context_management: CountContextManagement | None) -> Mapping[str, JsonValue]:
-    spec: Final = context_management_with_edits(None if context_management is None else context_management.spec)
-    edits: Final = spec.get("edits") if isinstance(spec, dict) else None
-    supported_edits: Final = tuple(filter(_invoke_supports_edit, edits if isinstance(edits, list) else ()))
-    if not isinstance(spec, dict) or not supported_edits:
-        return MappingProxyType({})
-    supported_spec: Final[JsonValue] = {**spec, "edits": list(supported_edits)}
-    return MappingProxyType(
-        {
-            "context_management": supported_spec,
-            "anthropic_beta": list(context_management_betas(supported_spec)),
-        }
     )
 
 
@@ -635,7 +636,7 @@ class BedrockTokenCounter(BaseTokenCounter):
         self,
         custom_llm_provider: str | None = None,
     ) -> bool:
-        return custom_llm_provider == LlmProviders.BEDROCK.value
+        return custom_llm_provider in (LlmProviders.BEDROCK.value, LlmProviders.BEDROCK_MANTLE.value)
 
     async def _count_with(
         self,
@@ -734,13 +735,11 @@ class BedrockTokenCounter(BaseTokenCounter):
             return None
         rendered_messages: Final = without_unrendered_blocks(messages)
 
-        use_mantle: Final = model_to_use.startswith("bedrock_mantle/") or (
-            is_bedrock_mantle_route(model_to_use) and is_mantle_claude_model(model_to_use)
-        )
+        litellm_params: Final = dict(deployment_litellm_params(deployment))
+        use_mantle: Final = _counts_on_mantle(model_to_use, litellm_params)
         counted_model: Final = model_to_use.removeprefix("bedrock_mantle/")
         resolved_model: Final = get_bedrock_base_model(counted_model)
         primary_tokenizer: Final = MANTLE_TOKENIZER_TYPE if use_mantle else RUNTIME_TOKENIZER_TYPE
-        litellm_params: Final = dict(deployment_litellm_params(deployment))
         claude: Final = is_mantle_claude_model(resolved_model)
         capability_model: Final = _inference_capability_model(litellm_params, counted_model)
         deployment_config: Final = _deployment_chat_config(litellm_params) if claude else None
@@ -819,7 +818,9 @@ class BedrockTokenCounter(BaseTokenCounter):
         )
         if isinstance(options, ChatCountTranslationError):
             return options.response(request_model, model_to_use, primary_tokenizer)
-        native_context_management: Final = _invoke_context_management(context_management if claude else None)
+        native_context_management: Final = invoke_context_management(
+            context_management.spec if claude and context_management is not None else None
+        )
         counted_messages: Final = counted_input if translated is None else translated.messages
         bridged_tools: Final = (
             await asyncify(_converse_tools_as_sent)(

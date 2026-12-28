@@ -39,12 +39,13 @@ from litellm.proxy.db.pgbouncer import (
     start_in_container_pgbouncer,
 )
 from litellm.proxy.db.query_engine_reaper import start_query_engine_reaper
+from litellm.proxy.granian_respawn import serve_replacing_dead_workers
 from litellm.proxy.server_listener import PrivateListener, gunicorn_overrides
 from litellm.types.llms.base import LiteLLMBaseModel
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
-    from openai import OpenAI
+    from openai import APIStatusError, OpenAI
 
     from litellm.proxy.control_plane.main import Tls
     from litellm.proxy.rust_forward.peer import ASGIApp
@@ -344,7 +345,7 @@ def _is_retired(listed_model: str) -> bool:
     return is_cost_map_model_past_deprecation_date(provider_model if checks_bare_name else listed_model)
 
 
-def _pick_test_model(target: _ProxyTarget) -> str:
+def _test_model_candidates(target: _ProxyTarget) -> tuple[str, ...]:
     response: Final = httpx.get(
         url=f"{target.base_url}/v1/models",
         params={"return_wildcard_routes": "true"},
@@ -360,10 +361,14 @@ def _pick_test_model(target: _ProxyTarget) -> str:
     )
     if not chat_models:
         raise click.ClickException(f"the proxy at {target.base_url} lists no chat model by name, pass one with --model")
-    return next((model for model in chat_models if not _is_retired(model)), chat_models[0])
+    return tuple(model for model in chat_models if not _is_retired(model)) or chat_models[:1]
 
 
-def _send_test_requests(client: "OpenAI", request_model: str) -> None:
+def _refuses_non_streaming(error: "APIStatusError") -> bool:
+    return error.status_code == 400 and error.param == "stream"
+
+
+def _send_test_chat_request(client: "OpenAI", request_model: str) -> None:
     response: Final = client.chat.completions.create(
         model=request_model,
         messages=[
@@ -375,6 +380,8 @@ def _send_test_requests(client: "OpenAI", request_model: str) -> None:
     )
     click.echo(f"\nLiteLLM: response from proxy {response}")
 
+
+def _send_test_streaming_and_text_requests(client: "OpenAI", request_model: str) -> None:
     print(f"\n LiteLLM: Making a test ChatCompletions + streaming r equest to proxy. Model={request_model}")
 
     stream_response: Final = client.chat.completions.create(
@@ -475,17 +482,26 @@ class ProxyInitializationHelpers:
         import openai
 
         target: Final = _proxy_target(host, port)
-        request_model: Final = model or _pick_test_model(target)
-        click.echo(f"\nLiteLLM: Making a test ChatCompletions request to your proxy. Model={request_model}")
+        candidates: Final = (model,) if model else _test_model_candidates(target)
         client: Final = openai.OpenAI(
             api_key=target.api_key,
             base_url=target.base_url,
             http_client=openai.DefaultHttpxClient(trust_env=target.trust_env),
         )
-        try:
-            _send_test_requests(client, request_model)
-        except openai.APIStatusError as error:
-            raise _proxy_error(error.response) from error
+        for position, request_model in enumerate(candidates, start=1):
+            click.echo(f"\nLiteLLM: Making a test ChatCompletions request to your proxy. Model={request_model}")
+            try:
+                _send_test_chat_request(client, request_model)
+            except openai.APIStatusError as error:
+                if position == len(candidates) or not _refuses_non_streaming(error):
+                    raise _proxy_error(error.response) from error
+                click.echo(f"LiteLLM: {request_model} answers streaming requests only, trying the next listed model")
+                continue
+            try:
+                _send_test_streaming_and_text_requests(client, request_model)
+            except openai.APIStatusError as error:
+                raise _proxy_error(error.response) from error
+            return
 
     _run_test_chat_completion = run_test_chat_completion
 
@@ -758,6 +774,7 @@ class ProxyInitializationHelpers:
         """
         from granian import Granian
         from granian.constants import Interfaces
+        from granian.server import MPServer  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
 
         print_startup_message(f"\033[1;32mLiteLLM Proxy: Starting server on {host}:{port} using Granian\033[0m\n")
         if max_requests_before_restart is not None:
@@ -787,7 +804,12 @@ class ProxyInitializationHelpers:
         elif ssl_certfile_path is not None or ssl_keyfile_path is not None:
             raise click.ClickException("Both --ssl_certfile_path and --ssl_keyfile_path are required for SSL.")
 
-        Granian(**kwargs).serve()
+        server: Final = Granian(**kwargs)  # pyright: ignore[reportUnknownVariableType]  # granian is not type-checked
+        serve_replacing_dead_workers(
+            server,  # pyright: ignore[reportUnknownArgumentType]  # granian is not type-checked
+            process_workers=isinstance(server, MPServer),
+            start_reaper=functools.partial(start_query_engine_reaper, reap_adopted_zombies=True),
+        )
 
     _init_granian_server = init_granian_server
 
@@ -1040,9 +1062,9 @@ class ProxyInitializationHelpers:
 
     @staticmethod
     def _prometheus_callback_configured(litellm_settings: Mapping[str, object] | None) -> bool:
-        from litellm.proxy.prometheus_cleanup import prometheus_callback_configured
+        from litellm.proxy.prometheus_cleanup import prometheus_scrape_configured
 
-        return prometheus_callback_configured(litellm_settings)
+        return prometheus_scrape_configured(litellm_settings)
 
     @staticmethod
     def maybe_setup_prometheus_multiproc_dir(
@@ -1055,7 +1077,13 @@ class ProxyInitializationHelpers:
         with prometheus configured as a callback in config.yaml, or the separate metrics server (always, since
         callbacks may also be enabled from the DB after startup).
         """
-        from litellm.proxy.prometheus_cleanup import configured_directory, prepare_shared_directory, wipe_directory
+        from litellm.proxy.prometheus_cleanup import (
+            configured_directory,
+            forget_directory_when_only_pushed,
+            metrics_only_pushed,
+            prepare_shared_directory,
+            wipe_directory,
+        )
 
         configured_dir: Final = configured_directory(os.environ)
         if prometheus_metrics_port is None and (
@@ -1063,6 +1091,16 @@ class ProxyInitializationHelpers:
         ):
             if configured_dir:
                 wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            return None
+        if metrics_only_pushed(litellm_settings):
+            if configured_dir:
+                wipe_directory(configured_dir)
+            forget_directory_when_only_pushed(litellm_settings, os.environ)
+            print_startup_warning(
+                "\033[1;33mLiteLLM: --prometheus_metrics_port is ignored because prometheus_metrics_export_mode is "
+                "otlp, so metrics are pushed over OTLP and none are served for a scrape.\033[0m"
+            )
             return None
         directory: Final = prepare_shared_directory(os.environ)
         if directory is not None:
@@ -1203,7 +1241,7 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     type=int,
     help="Set timeout in seconds for completion calls",
 )
-@click.option("--drop_params", is_flag=True, help="Drop any unmapped params")
+@click.option("--drop_params", "--best_effort", is_flag=True, help="Drop any unmapped params")
 @click.option(
     "--add_function_to_prompt",
     is_flag=True,
@@ -1331,7 +1369,12 @@ def control_plane_tls(ssl_keyfile_path: str | None, ssl_certfile_path: str | Non
     default=False,
     help="Use prisma db push instead of prisma migrate for database schema updates",
 )
-@click.option("--local", is_flag=True, default=False, help="no-op, kept for backwards compatibility")
+@click.option(
+    "--local",
+    is_flag=True,
+    default=False,
+    help="Zero-config DB-free local mode on 127.0.0.1: auto-discovers provider API keys in env and local Ollama models.",
+)
 @click.option(
     "--skip_server_startup",
     is_flag=True,
@@ -1613,6 +1656,62 @@ def run_server(
             max_request_header_size=max_request_header_size,
         )
         return
+
+    if local and not utility_command and not skip_server_startup:
+        from litellm.proxy.local_mode import (
+            DEFAULT_LOCAL_HOST,
+            LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_CONFIG_ENV_VARS,
+            LOCAL_MODE_IGNORED_DB_ENV_VARS,
+            LocalModeError,
+            discover_local_providers,
+            format_local_banner,
+            generate_ephemeral_local_token,
+            is_loopback_host,
+            validate_local_host,
+            write_ephemeral_local_config,
+            write_local_proxy_rendezvous,
+        )
+
+        host_source: Final = ctx.get_parameter_source("host")
+        if host_source is not click.core.ParameterSource.COMMANDLINE:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback unless --host is passed
+        master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
+        try:
+            validate_local_host(host, master_key_env)
+        except LocalModeError as err:
+            raise click.ClickException(str(err)) from None
+
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(
+                f"Port {port} is already in use. Pass `--port <other>` or `--local-port <other>`."
+            )
+        resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
+        port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(f"Port {port} is already in use.")
+
+        os.environ[LOCAL_MODE_ENV_VAR] = "true"
+        has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
+        local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
+        if is_loopback_host(host):
+            if local_banner_api_key is not None:
+                os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+                write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+            else:
+                try:
+                    write_local_proxy_rendezvous(host=host, port=port, token="")
+                except OSError:
+                    pass
+        if config is None:
+            for ignored_env_var in (*LOCAL_MODE_IGNORED_DB_ENV_VARS, *LOCAL_MODE_IGNORED_CONFIG_ENV_VARS):
+                os.environ.pop(ignored_env_var, None)
+            try:
+                discovery: Final = discover_local_providers(os.environ)
+                config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config
+            except LocalModeError as err:
+                raise click.ClickException(str(err)) from None
+            click.echo(format_local_banner(discovery, host=host, port=port, api_key=local_banner_api_key))
 
     from pydantic import ValidationError
 

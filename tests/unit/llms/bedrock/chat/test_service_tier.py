@@ -3,27 +3,22 @@ Tests for Bedrock Converse API serviceTier support.
 """
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 from typing import Final
 from unittest.mock import MagicMock
 
+import httpx
+import openai
 import pytest
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.litellm_core_utils.litellm_logging import Logging
 from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
 from litellm.types.llms.bedrock import ServiceTierBlock
-
-
-def test_service_tier_block_type():
-    """Test that ServiceTierBlock is properly defined."""
-    # Test valid service tier values
-    priority_tier: ServiceTierBlock = {"type": "priority"}
-    default_tier: ServiceTierBlock = {"type": "default"}
-    flex_tier: ServiceTierBlock = {"type": "flex"}
-
-    assert priority_tier["type"] == "priority"
-    assert default_tier["type"] == "default"
-    assert flex_tier["type"] == "flex"
 
 
 def test_service_tier_in_config_blocks():
@@ -362,6 +357,207 @@ def test_completion_refuses_unmapped_service_tier_before_calling_bedrock(model: 
     assert error.value.status_code == 400
     assert "service_tier='ultrafast'" in error.value.message
     client.post.assert_not_called()
+
+
+_WEATHER_TOOL: Final = {
+    "type": "function",
+    "function": {"name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}},
+}
+_CONVERSE_RESPONSE_WITHOUT_TIER: Final = {
+    "output": {"message": {"role": "assistant", "content": [{"text": "hi"}]}},
+    "stopReason": "end_turn",
+    "usage": {"inputTokens": 1000, "outputTokens": 500, "totalTokens": 1500},
+}
+
+
+class _RequestedTierLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final = threading.Semaphore(0)
+        self.requested_tiers: Final[list[object]] = []
+
+    def log_success_event(self, kwargs, response_obj, start_time, end_time):
+        self.requested_tiers.append(kwargs["standard_logging_object"]["model_parameters"].get("service_tier"))
+        self.logged.release()
+
+
+def _converse_cost(monkeypatch: pytest.MonkeyPatch, *, stream: bool, **request_params: object) -> float:
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    sent_bodies: Final[list[dict[str, object]]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_bodies.append(json.loads(request.content))
+        return httpx.Response(200, json=_CONVERSE_RESPONSE_WITHOUT_TIER)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+        response: Final = litellm.completion(
+            model="bedrock/global.openai.gpt-6.2-astra",
+            messages=[{"role": "user", "content": "Hello!"}],
+            tools=[_WEATHER_TOOL],
+            api_key="test-bearer",
+            aws_region_name="us-east-1",
+            client=HTTPHandler(client=transport),
+            stream=stream,
+            fake_stream=stream,
+            **request_params,
+        )
+        result: Final = litellm.stream_chunk_builder(list(response)) if stream else response
+
+    assert [body.get("serviceTier") for body in sent_bodies] == [None], "the request must reach Converse with no tier"
+    return response.logging_obj.response_cost_calculator(result) if stream else response._hidden_params["response_cost"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_completion_bills_a_dropped_service_tier_at_the_price_of_the_request_bedrock_served(
+    stream: bool, monkeypatch: pytest.MonkeyPatch
+):
+    logger: Final = _RequestedTierLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    cost_without_tier: Final = _converse_cost(monkeypatch, stream=stream)
+    cost_with_dropped_tier: Final = _converse_cost(
+        monkeypatch, stream=stream, service_tier="ultrafast", drop_params=True
+    )
+
+    assert cost_without_tier > 0
+    assert cost_with_dropped_tier == pytest.approx(cost_without_tier), (
+        "service_tier='ultrafast' never reached Bedrock, so it must not change the price"
+    )
+    assert logger.logged.acquire(timeout=10) and logger.logged.acquire(timeout=10), "both calls must be logged"
+    assert sorted(logger.requested_tiers, key=str) == [None, "ultrafast"], (
+        "logs must still show the tier the caller asked for"
+    )
+
+
+def test_completion_bills_a_sent_service_tier_after_an_attempt_on_the_same_logging_object_dropped_one(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    sent_tiers: Final[list[object]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent_tiers.append(json.loads(request.content).get("serviceTier"))
+        return httpx.Response(200, json=_CONVERSE_RESPONSE_WITHOUT_TIER)
+
+    def complete(model: str, **request_params: object):
+        with httpx.Client(transport=httpx.MockTransport(respond)) as transport:
+            return litellm.completion(
+                model=model,
+                messages=[{"role": "user", "content": "Hello!"}],
+                tools=[_WEATHER_TOOL],
+                api_key="test-bearer",
+                aws_region_name="us-east-1",
+                client=HTTPHandler(client=transport),
+                **request_params,
+            )
+
+    dropped_attempt: Final = complete(
+        "bedrock/global.openai.gpt-6.2-astra", service_tier="ultrafast", drop_params=True, stream=True, fake_stream=True
+    )
+    list(dropped_attempt)
+    priority_cost: Final = complete("bedrock/us.amazon.nova-2-lite-v1:0", service_tier="priority")._hidden_params[
+        "response_cost"
+    ]
+    priority_cost_on_reused_logging_object: Final = complete(
+        "bedrock/us.amazon.nova-2-lite-v1:0", service_tier="priority", litellm_logging_obj=dropped_attempt.logging_obj
+    )._hidden_params["response_cost"]
+
+    assert sent_tiers == [None, {"type": "priority"}, {"type": "priority"}]
+    assert priority_cost_on_reused_logging_object == pytest.approx(priority_cost), (
+        "a tier that reached Bedrock must be billed even when an earlier attempt dropped one"
+    )
+
+
+def test_completion_bills_the_requested_service_tier_when_a_bedrock_attempt_sharing_the_logging_object_dropped_it(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    openai_request_sent: Final = threading.Event()
+    bedrock_request_sent: Final = threading.Event()
+    bedrock_attempt_started: Final = threading.Event()
+    bedrock_headers: Final[list[httpx.Headers]] = []
+
+    def openai_respond(request: httpx.Request) -> httpx.Response:
+        openai_request_sent.set()
+        assert bedrock_request_sent.wait(timeout=10), "the Bedrock attempt must be sent while this one is in flight"
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-5",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 500, "total_tokens": 1500},
+            },
+        )
+
+    def bedrock_respond(request: httpx.Request) -> httpx.Response:
+        bedrock_headers.append(request.headers)
+        bedrock_request_sent.set()
+        return httpx.Response(
+            200,
+            json={
+                "inputTextTokenCount": 1000,
+                "results": [{"tokenCount": 500, "outputText": "hi", "completionReason": "FINISH"}],
+            },
+        )
+
+    def openai_priority_cost(**request_params: object) -> float:
+        with httpx.Client(transport=httpx.MockTransport(openai_respond)) as transport:
+            return litellm.completion(
+                model="openai/gpt-5",
+                messages=[{"role": "user", "content": "Hello!"}],
+                service_tier="priority",
+                client=openai.OpenAI(api_key="test-key", http_client=transport),
+                **request_params,
+            )._hidden_params["response_cost"]
+
+    bedrock_request_sent.set()
+    priority_cost: Final = openai_priority_cost()
+    bedrock_request_sent.clear()
+    openai_request_sent.clear()
+
+    class LoggingThatRecordsOnceTheWinnerIsInFlight(Logging):
+        def record_service_tier_dropped_before_sending(self) -> None:
+            bedrock_attempt_started.set()
+            assert openai_request_sent.wait(timeout=10), "the winning attempt must be in flight first"
+            super().record_service_tier_dropped_before_sending()
+
+    shared_logging: Final = LoggingThatRecordsOnceTheWinnerIsInFlight(
+        model="openai/gpt-5",
+        messages=[{"role": "user", "content": "Hello!"}],
+        stream=False,
+        call_type="completion",
+        start_time=datetime(2026, 1, 1),
+        litellm_call_id="shared-call",
+        function_id="shared-function",
+    )
+
+    def bedrock_attempt_that_drops_the_tier() -> None:
+        with httpx.Client(transport=httpx.MockTransport(bedrock_respond)) as transport:
+            litellm.completion(
+                model="bedrock/amazon.titan-text-express-v1",
+                messages=[{"role": "user", "content": "Hello!"}],
+                service_tier="priority",
+                drop_params=True,
+                api_key="test-bearer",
+                aws_region_name="us-east-1",
+                client=HTTPHandler(client=transport),
+                litellm_logging_obj=shared_logging,
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        loser: Final = pool.submit(bedrock_attempt_that_drops_the_tier)
+        assert bedrock_attempt_started.wait(timeout=10), "the Bedrock attempt must start before the winner"
+        cost_beside_a_dropping_bedrock_attempt: Final = openai_priority_cost(litellm_logging_obj=shared_logging)
+        loser.result(timeout=10)
+
+    assert len(bedrock_headers) == 1 and "x-amzn-bedrock-service-tier" not in bedrock_headers[0]
+    assert priority_cost > 0
+    assert cost_beside_a_dropping_bedrock_attempt == pytest.approx(priority_cost), (
+        "the deployment that answered was sent service_tier='priority', so another deployment dropping it "
+        "must not change the price"
+    )
 
 
 # Tests for service_tier in response

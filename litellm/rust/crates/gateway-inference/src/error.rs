@@ -152,7 +152,7 @@ impl Ended {
         match format {
             ErrorFormat::OpenAi => (*self.error).into_response(),
             ErrorFormat::Anthropic => (
-                self.error.status(),
+                self.error.anthropic_status(),
                 AppendHeaders(self.error.retry_after()),
                 Json(self.error.body(request_id)),
             )
@@ -194,6 +194,14 @@ impl Error {
             Self::Route(error) => route_status(error),
             Self::Routing(error) => routing_status(error),
             Self::Refused(refusal) => refusal.status,
+        }
+    }
+
+    /// `anthropic_error_status_code`: the Messages routes answer a model denial 404, as Python does.
+    fn anthropic_status(&self) -> StatusCode {
+        match self {
+            Self::ModelAccess(_) => StatusCode::NOT_FOUND,
+            other => other.status(),
         }
     }
 
@@ -286,10 +294,11 @@ impl Error {
         let parsed = serde_json::from_str::<Value>(&raw).ok();
         let envelope = match parsed {
             Some(Value::Object(object)) if is_anthropic_error(&object) => object,
-            Some(Value::Object(object)) => {
-                envelope(self.status(), provider_message(&object).unwrap_or(&raw))
-            }
-            _ => envelope(self.status(), &raw),
+            Some(Value::Object(object)) => envelope(
+                self.anthropic_status(),
+                provider_message(&object).unwrap_or(&raw),
+            ),
+            _ => envelope(self.anthropic_status(), &raw),
         };
         Value::Object(with_request_id(envelope, request_id))
     }
@@ -504,6 +513,32 @@ mod tests {
                 .body(request_id)
                 .to_string(),
             expected
+        );
+    }
+
+    #[rstest]
+    fn a_model_denial_answers_404_in_the_anthropic_envelope_and_403_in_the_openai_one() {
+        let denial = || {
+            Error::ModelAccess(AuthzDenial::ModelAccess {
+                list: litellm_gateway_auth_core::DeniedList::Key,
+                model: "claude".into(),
+            })
+        };
+        assert_eq!(
+            (
+                Ended::from(denial())
+                    .response(ErrorFormat::Anthropic, None)
+                    .status(),
+                denial().body(None)["error"]["type"].clone(),
+                Ended::from(denial())
+                    .response(ErrorFormat::OpenAi, None)
+                    .status(),
+            ),
+            (
+                StatusCode::NOT_FOUND,
+                json!("not_found_error"),
+                StatusCode::FORBIDDEN
+            )
         );
     }
 

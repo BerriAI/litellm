@@ -3,6 +3,7 @@ import builtins
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from functools import reduce
 from itertools import chain, groupby, takewhile
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, TypedDict, TypeVar, Union, cast
@@ -15,6 +16,9 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
+from litellm.integrations.custom_guardrail import CustomGuardrail
+from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
     PROVIDERS_BILLED_FROM_THEIR_OWN_USAGE_FIELDS,
     UPSTREAM_USAGE_COST,
@@ -36,6 +40,7 @@ from litellm.litellm_core_utils.model_cost_table import published
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     get_content_from_model_response,  # pyright: ignore[reportUnknownVariableType]  # response param accepts an untyped dict
 )
+from litellm.litellm_core_utils.prompt_templates.factory import THOUGHT_SIGNATURE_SEPARATOR
 from litellm.litellm_core_utils.redact_messages import drop_token_ids
 from litellm.litellm_core_utils.token_counter import usage_tokenizer_model
 from litellm.types.llms.openai import (
@@ -44,6 +49,7 @@ from litellm.types.llms.openai import (
     ChatCompletionAudioDelta,
 )
 from litellm.types.utils import (
+    CHOICE_LOGPROBS_OR_JSON,
     CacheCreationTokenDetails,
     ChatCompletionAudioResponse,
     ChatCompletionCustomToolCallPayload,
@@ -51,6 +57,7 @@ from litellm.types.utils import (
     ChatCompletionDeltaToolCall,
     ChatCompletionMessageCustomToolCall,
     ChatCompletionMessageToolCall,
+    ChoiceLogprobs,
     Choices,
     CompletionTokensDetails,
     CompletionTokensDetailsWrapper,
@@ -63,6 +70,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     PromptTokensDetailsWrapper,
+    RebuiltStreamLogprobs,
     ServerToolUse,
     StreamingChoices,
     TextChoices,
@@ -159,6 +167,14 @@ def chunk_has_reported_usage(chunk: object) -> bool:
     return _reported_usage_from_chunk(chunk) is not None
 
 
+def _unreported_server_tool_use(chunk: object) -> ServerToolUse | None:
+    usage: Final = chunk_usage(chunk)
+    server_tool_use: Final[object] = (
+        getattr(usage, "server_tool_use", None) if isinstance(usage, UnreportedUsage) else None
+    )
+    return server_tool_use if isinstance(server_tool_use, ServerToolUse) else None
+
+
 def _choice_has_annotations(choice: object) -> bool:
     choice_map: Final = as_str_mapping(choice)
     delta: Final[object] = choice_map.get("delta") if choice_map is not None else getattr(choice, "delta", None)
@@ -221,6 +237,61 @@ class _ThinkingBlockFragment(TypedDict, total=False):
     data: str | None
     thinking: str | None
     signature: str | None
+    text_offset: ReadOnly[int]
+    index: ReadOnly[int]
+
+
+def _only_places_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    """A stream that learns a block's place after the block ended sends it as a fragment with nothing else."""
+    return (
+        "text_offset" in fragment
+        and "index" in fragment
+        and not (fragment.get("thinking") or fragment.get("signature") or fragment.get("data"))
+    )
+
+
+def _closes_a_thinking_block(fragment: "_ThinkingBlockFragment") -> bool:
+    return bool(fragment.get("data") if fragment.get("type") == "redacted_thinking" else fragment.get("signature"))
+
+
+def _with_text_offsets(
+    thinking_blocks: Sequence[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]],
+    chunks: Sequence["_ThinkingChunk"],
+) -> Iterator[Union["ChatCompletionThinkingBlock", "ChatCompletionRedactedThinkingBlock"]]:
+    """
+    A provider marks a thinking block written after text with the length of
+    that text as ``text_offset``, on the block's first fragment. The combined
+    block keeps it, so the turn can go back in the order it was written.
+    """
+    every_fragment: Final = tuple(chain.from_iterable(map(_thinking_fragments, chunks)))
+    placed_later: Final = {
+        f.get("index"): f.get("text_offset") for f in every_fragment if _only_places_a_thinking_block(f)
+    }
+    fragments: Final = tuple(f for f in every_fragment if not _only_places_a_thinking_block(f))
+    ends: Final = tuple(index + 1 for index, fragment in enumerate(fragments) if _closes_a_thinking_block(fragment))
+    if len(ends) != len(thinking_blocks):
+        yield from thinking_blocks
+        return
+    for position, (block, start, end) in enumerate(zip(thinking_blocks, (0, *ends), ends)):
+        offset = placed_later.get(
+            position, next((f["text_offset"] for f in fragments[start:end] if "text_offset" in f), None)
+        )
+        if offset is None:
+            yield block
+        elif block["type"] == "thinking":
+            yield {**block, "text_offset": offset}
+        else:
+            yield {**block, "text_offset": offset}
+
+
+def _thinking_fragments(chunk: "_ThinkingChunk") -> tuple["_ThinkingBlockFragment", ...]:
+    return tuple(
+        chain.from_iterable(
+            thinking
+            for choice in chunk["choices"]
+            if isinstance(thinking := choice.get("delta", {}).get("thinking_blocks"), list)
+        )
+    )
 
 
 class _ThinkingDelta(TypedDict, total=False):
@@ -319,6 +390,7 @@ class _ToolCallAccumulator:
     id: str | None = None
     type: str | None = None
     provider_specific_fields: Mapping[str, object] | None = None
+    caller: Mapping[str, object] | None = None
 
 
 _NamePieces: TypeAlias = dict[tuple[_ToolCallKey, Literal["name", "custom_name"]], list[str]]
@@ -602,6 +674,7 @@ class ChunkProcessor:
             ),
             message={"role": ChunkProcessor._get_role_from_chunks(chunks), "content": ""},
             provider_specific_fields=dict(provider_specific_fields) if provider_specific_fields is not None else None,
+            logprobs=_joined_choice_logprobs(choices),
             **_streamed_vllm_choice_fields(choices),
         )
 
@@ -679,6 +752,7 @@ class ChunkProcessor:
                             "provider_specific_fields": (
                                 dict(single_choice_fields) if single_choice_fields is not None else None
                             ),
+                            "logprobs": _joined_choice_logprobs(_first_choices(chunks)),
                             **_streamed_vllm_choice_fields(_first_choices(chunks)),
                         }
                     ]
@@ -808,7 +882,7 @@ class ChunkProcessor:
                     if delta_names and delta_id and tool_call_map[index].id not in (None, delta_id):
                         name_pieces.pop((index, "name"), None)
                         name_pieces.pop((index, "custom_name"), None)
-                        tool_call_map[index] = replace(tool_call_map[index], type=None)
+                        tool_call_map[index] = replace(tool_call_map[index], type=None, caller=None)
                     for name_kind, piece in delta_names:
                         name_pieces.setdefault((index, name_kind), []).append(piece)
 
@@ -822,6 +896,9 @@ class ChunkProcessor:
                             tool_call_map[index] = replace(tool_call_map[index], id=tool_call.id)
                         if hasattr(tool_call, "type") and tool_call.type:
                             tool_call_map[index] = replace(tool_call_map[index], type=tool_call.type)
+
+                    if (fragment_caller := _code_execution_caller(_field_of(tool_call, "caller"))) is not None:
+                        tool_call_map[index] = replace(tool_call_map[index], caller=fragment_caller)
 
                     # Preserve provider_specific_fields from streaming chunks
                     provider_fields: object = None
@@ -890,6 +967,7 @@ class ChunkProcessor:
                         if tool_call_data.provider_specific_fields
                         else {}
                     ),
+                    **({"caller": dict(tool_call_data.caller)} if tool_call_data.caller is not None else {}),
                 )
                 tool_calls_list.append(tool_call)
 
@@ -994,7 +1072,7 @@ class ChunkProcessor:
         _flush_thinking_block()
 
         if len(thinking_blocks) > 0:
-            return thinking_blocks
+            return list(_with_text_offsets(thinking_blocks, chunks))
         return None
 
     def get_combined_reasoning_content(self, chunks: Sequence["_ContentChunk"]) -> ChatCompletionAssistantContentValue:
@@ -1217,7 +1295,11 @@ class ChunkProcessor:
             completion_tokens=recovered_completion_tokens,
             cache_creation_input_tokens=cache_creation_input_tokens,
             cache_read_input_tokens=cache_read_input_tokens,
-            server_tool_use=server_tool_use,
+            server_tool_use=(
+                server_tool_use
+                if server_tool_use is not None
+                else next(filter(None, map(_unreported_server_tool_use, chunks)), None)
+            ),
             web_search_requests=web_search_requests,
             google_maps_grounding_requests=google_maps_grounding_requests,
             completion_tokens_details=None if cursor_was_reset else completion_tokens_details,
@@ -1607,14 +1689,48 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
+def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Optional["Logging"]) -> bool:
+    if logging_obj is None:
+        return False
+    custom_pricing: Final = logging_obj.custom_pricing_for(response)
+    router_model_id: Final = logging_obj.get_router_model_id()
+    return provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
+        custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
+        requested_model_info_override=logging_obj.custom_model_info
+        if custom_pricing and logging_obj.per_call_pricing_beats_provider_total
+        else None,
+        request_set_prices=logging_obj.prices_set_by_request,
+        router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+        call_type=str(logging_obj.call_type),
+    )
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    ) and not _custom_price_beats_provider_cost(response, logging_obj):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
+            provider_reported_usage_cost(_opencode_chunk_usage(chunk), logged_provider) for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:
@@ -1660,12 +1776,23 @@ def _set_stream_builder_response_cost(
     _set_hidden_response_cost(response, response_cost)
 
 
-def _carry_upstream_usage_cost(response: ModelResponse, chunks: Sequence[object]) -> None:
+def _carry_upstream_usage_cost(
+    response: ModelResponse, chunks: Sequence[object], logging_obj: Optional["Logging"]
+) -> None:
     chunk_hidden_params: Final = (get_hidden_params(chunk) for chunk in reversed(chunks))
     stamped: Final = (hidden for hidden in chunk_hidden_params if hidden is not None and UPSTREAM_USAGE_COST in hidden)
     for hidden in stamped:
         set_hidden_param(response, UPSTREAM_USAGE_COST, hidden[UPSTREAM_USAGE_COST])
         return
+    if _logged_provider(logging_obj) != LlmProviders.EMPIRIOLABS.value:
+        return
+    # usage.cost_usd only survives on the chunks, the assembled Usage keeps declared fields
+    reported: Final = (
+        provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.EMPIRIOLABS.value) for chunk in reversed(chunks)
+    )
+    cost: Final = next((cost for cost in reported if cost is not None), None)
+    if cost is not None:
+        set_hidden_param(response, UPSTREAM_USAGE_COST, cost)
 
 
 def stamp_streaming_usage_cost(usage: Usage, response: ModelResponse, logging_obj: Optional["Logging"]) -> None:
@@ -1690,6 +1817,11 @@ def _field_of(value: object, name: str) -> object:
     if isinstance(value, dict):
         return cast(Mapping[str, object], value).get(name)  # cast-ok: chunk dicts are untyped JSON
     return getattr(value, name, None)
+
+
+def _code_execution_caller(caller: object) -> Mapping[str, object] | None:
+    fields: Final = as_str_mapping(caller)
+    return fields if fields is not None and isinstance(fields.get("tool_id"), str) else None
 
 
 def _first_streamed_value(chunks: Sequence[object], field: str) -> object:
@@ -1718,6 +1850,24 @@ def _first_choices(chunks: Iterable[object]) -> tuple[object, ...]:
     return tuple(next(iter(object_items(_field_of(chunk, "choices"))), None) for chunk in chunks)
 
 
+def _as_choice_logprobs(logprobs: object) -> ChoiceLogprobs | None:
+    try:
+        parsed: Final = CHOICE_LOGPROBS_OR_JSON.validate_python(logprobs)
+    except ValidationError:
+        return None
+    return parsed if isinstance(parsed, ChoiceLogprobs) else None
+
+
+def _joined_choice_logprobs(choices: Iterable[object]) -> RebuiltStreamLogprobs | None:
+    sent: Final = tuple(logprobs for choice in choices if (logprobs := _field_of(choice, "logprobs")) is not None)
+    parts: Final = tuple(part for part in map(_as_choice_logprobs, sent) if part is not None)
+    if not parts or len(parts) < len(sent):
+        return None
+    content: Final = _joined_or_none(part.content for part in parts)
+    refusal: Final = _joined_or_none(part.refusal for part in parts)
+    return RebuiltStreamLogprobs(content=content, refusal=refusal) if content or refusal else None
+
+
 def _choice_extras(choice: object) -> Mapping[str, object]:
     if isinstance(choice, BaseModel):
         return choice.model_extra or {}
@@ -1737,6 +1887,35 @@ def _streamed_vllm_choice_fields(choices: Iterable[object]) -> Mapping[str, obje
     )
     present_fields: Final = frozenset(chain.from_iterable(fields.keys() for fields in extras))
     return MappingProxyType({field: streamed_values[field] for field in VLLM_CHOICE_FIELDS if field in present_fields})
+
+
+def invocation_with_half(joined: Mapping[str, object], half: Mapping[str, object]) -> Mapping[str, object]:
+    return {**joined, **{key: value for key, value in half.items() if value is not None or key not in joined}}
+
+
+def _joined_gemini_replay_fields(provider_field_dicts: Iterable[object]) -> Mapping[str, object]:
+    """Gemini streams a server-side tool call, its response and each thought signature in separate chunks,
+    and the next turn is rejected unless all of them are replayed, so join them instead of keeping the last."""
+    fields: Final = tuple(filter(None, map(object_mapping, provider_field_dicts)))
+    signatures: Final = list(
+        chain.from_iterable(object_items(chunk_fields.get("thought_signatures")) for chunk_fields in fields)
+    )
+    invocations: Final = tuple(
+        invocation
+        for item in chain.from_iterable(
+            object_items(chunk_fields.get("server_side_tool_invocations")) for chunk_fields in fields
+        )
+        if (invocation := object_mapping(item))
+    )
+    invocation_ids: Final = tuple(dict.fromkeys(invocation.get("id") for invocation in invocations))
+    joined_invocations: Final = [
+        reduce(invocation_with_half, (half for half in invocations if half.get("id") == invocation_id), {})
+        for invocation_id in invocation_ids
+    ]
+    return {
+        **({"thought_signatures": signatures} if signatures else {}),
+        **({"server_side_tool_invocations": joined_invocations} if joined_invocations else {}),
+    }
 
 
 def _last_provider_specific_fields(choices: Iterable[object]) -> Mapping[str, object] | None:
@@ -1767,6 +1946,34 @@ def _chunk_reasoning_items(chunk: object) -> Sequence[object]:
 def _chunk_refusal(chunk: object) -> str:
     refusal: Final = _field_of(_chunk_first_delta(chunk), "refusal")
     return refusal if isinstance(refusal, str) else ""
+
+
+def _without_thought_signature(
+    call: ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall,
+) -> ChatCompletionMessageToolCall | ChatCompletionMessageCustomToolCall:
+    call_id: Final = _field_of(call, "id")
+    if not isinstance(call_id, str) or THOUGHT_SIGNATURE_SEPARATOR not in call_id:
+        return call
+    return call.model_copy(update={"id": call_id.split(THOUGHT_SIGNATURE_SEPARATOR, 1)[0]})
+
+
+def _locally_counted_output(response: ModelResponse) -> str:
+    from litellm.llms.anthropic.common_utils import tool_calls_with_server_tool_calls  # noqa: PLC0415  # import cycle
+
+    return "".join(
+        (choice.message.content or "")
+        + (choice.message.function_call.model_dump_json() if choice.message.function_call else "")
+        + "".join(
+            _without_thought_signature(call).model_dump_json(
+                exclude={
+                    "provider_specific_fields": {"thought_signature"},
+                    "function": {"provider_specific_fields": {"thought_signature"}},
+                }
+            )
+            for call in tool_calls_with_server_tool_calls(choice.message)
+        )
+        for choice in response.choices
+    )
 
 
 def _message_refusal(choice: object) -> str:
@@ -2009,13 +2216,44 @@ def _assembled_message_fields(processor: ChunkProcessor, chunks: Sequence) -> It
     provider_annotation_fields: Final = {"annotations": list(provider_annotations)} if provider_annotations else {}
     combined_provider_fields: Final = {
         key: value
-        for fields in (provider_annotation_fields, citation_fields, *provider_field_dicts)
+        for fields in (
+            provider_annotation_fields,
+            citation_fields,
+            *provider_field_dicts,
+            _joined_gemini_replay_fields(
+                provider_field_dicts  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped Sequence
+            ),
+        )
         for key, value in fields.items()
         if key != "citation"
     }
 
     if combined_provider_fields:
         yield "provider_specific_fields", combined_provider_fields
+
+
+_LITELLM_PACKAGES: Final = frozenset({"litellm", "litellm_enterprise"})
+_REPLY_REWRITING_HOOKS: Final = (
+    "async_post_call_streaming_iterator_hook",
+    "async_post_call_streaming_hook",
+    "async_post_call_success_hook",
+)
+
+
+def _can_rewrite_replies(callback: CustomLogger) -> bool:
+    if isinstance(callback, CustomGuardrail):
+        return True
+    ships_with_litellm: Final = type(callback).__module__.partition(".")[0] in _LITELLM_PACKAGES
+    return not ships_with_litellm and any(
+        subclass_overrides_hook(type(callback), hook) for hook in _REPLY_REWRITING_HOOKS
+    )
+
+
+def a_callback_can_rewrite_replies() -> bool:
+    """A reply's logprobs spell the provider's text, and a copy a guardrail masks and replays cannot be told from one
+    read back from a cache, so a rebuilt reply keeps them, and a cached one replays them as a stream, only while no
+    guardrail and no callback of the caller's own that hooks the reply is registered"""
+    return any(_can_rewrite_replies(callback) for callback in litellm.callbacks if isinstance(callback, CustomLogger))
 
 
 def stream_chunk_builder(
@@ -2027,10 +2265,21 @@ def stream_chunk_builder(
     count_prompt_tokens: Callable[[], int] | None = None,
 ) -> ModelResponse | TextCompletionResponse | None:
     response: Final = _assembled_stream_response(chunks, messages, logging_obj, count_prompt_tokens)
-    if response is not None and getattr(logging_obj, "drops_stream_token_ids", False) is True:
+    if response is None:
+        return None
+    drops_token_ids: Final = getattr(logging_obj, "drops_stream_token_ids", False) is True
+    if drops_token_ids:
         for choice in response.choices:
             drop_token_ids(choice)
-    return response
+    if not (drops_token_ids or a_callback_can_rewrite_replies()):
+        return response
+    return response.model_copy(update={"choices": [_without_logprobs(choice) for choice in response.choices]})
+
+
+def _without_logprobs(choice: object) -> object:
+    if isinstance(choice, Choices) and getattr(choice, "logprobs", None) is not None:
+        return choice.model_copy(update={"logprobs": None})
+    return choice
 
 
 def _assembled_stream_response(
@@ -2109,7 +2358,7 @@ def _assembled_stream_response(
                 response,
                 logging_obj,
             )
-            _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+            _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
             stamp_streaming_usage_cost(usage, response, logging_obj)
             _set_stream_builder_response_cost(
                 response,
@@ -2124,7 +2373,7 @@ def _assembled_stream_response(
             for field, value in _assembled_message_fields(processor, choice_chunks):
                 choice.message[field] = value
 
-        completion_output = get_content_from_model_response(response) + "".join(map(_message_refusal, response.choices))
+        completion_output = _locally_counted_output(response) + "".join(map(_message_refusal, response.choices))
 
         reasoning_tokens: Final = processor.count_reasoning_tokens(response)
 
@@ -2152,7 +2401,7 @@ def _assembled_stream_response(
                 )
                 break
 
-        _carry_upstream_usage_cost(response, chunks)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
+        _carry_upstream_usage_cost(response, chunks, logging_obj)  # pyright: ignore[reportUnknownArgumentType]  # chunks is an untyped list param
         stamp_streaming_usage_cost(usage, response, logging_obj)
         _set_stream_builder_response_cost(
             response,

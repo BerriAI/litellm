@@ -38,12 +38,14 @@ _CONNECTION_CAPACITY_PHRASES: Final = (
     "remaining connection slots are reserved",
 )
 _NOT_ACCEPTING_CONNECTIONS_SQLSTATE: Final = "57P03"
+_TRANSACTION_START_TIMEOUT: Final = "Unable to start a transaction in the given time."
 _NOT_ACCEPTING_CONNECTIONS_PHRASES: Final = (
     "the database system is starting up",
     "the database system is shutting down",
     "the database system is not yet accepting connections",
     "the database system is not accepting connections",
     "the database system is in recovery mode",
+    "is not currently accepting connections",
 )
 _SERVER_TERMINATED_SQLSTATES: Final = frozenset({"57P01", "57P02", "57P05"})
 _SERVER_TERMINATED_PHRASES: Final = (
@@ -157,6 +159,12 @@ def _prisma_error_code(e: Exception) -> str | None:
         return None
     engine_code: Final = body.get("error_code")
     return engine_code if isinstance(engine_code, str) else None
+
+
+def _is_transaction_start_timeout(e: Exception) -> bool:
+    """The query engine could not get a connection to start a transaction in time, which a database
+    that is down or out of connections causes and which clears once it is back."""
+    return _prisma_error_code(e) == "P2028" and _TRANSACTION_START_TIMEOUT in str(e)
 
 
 class PrismaDBExceptionHandler:
@@ -629,7 +637,7 @@ class PrismaDBExceptionHandler:
         exception chain wins, since the transport error that surfaced it is
         not what blocks recovery."""
         fault: Final = PrismaDBExceptionHandler.find_database_service_unavailable_error_in_chain(e) or e
-        if not PrismaDBExceptionHandler.is_permanent_database_fault(fault):
+        if not PrismaDBExceptionHandler.is_permanent_database_fault(fault) or _is_transaction_start_timeout(fault):
             return _TRANSIENT_DB_UNAVAILABLE_MESSAGE
         return (
             "Service Unavailable, the authentication database query engine reported "
