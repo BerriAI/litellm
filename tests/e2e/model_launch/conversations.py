@@ -141,11 +141,11 @@ def _responses_reply(
 def hold_responses_conversation(
     client: openai.OpenAI, model: str, *, stream: bool, resend_history: bool
 ) -> Conversation:
-    history: tuple[ResponseInputItemParam, ...] = ()
-    previous: str | None = None
+    history: tuple[ResponseInputItemParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
+    previous: str | None = None  # rebind-ok: each request points at the response before it
     units: Final = _fresh_units()
-    tool_calls = 0
-    text = ""
+    tool_calls = 0  # rebind-ok: a count kept across the turns
+    text = ""  # rebind-ok: the last answer replaces the one before it
     for prompt in USER_TURNS:
         pending: tuple[ResponseInputItemParam, ...] = ({"role": "user", "content": prompt},)
         for _ in range(MAX_REQUESTS_PER_TURN):
@@ -214,10 +214,10 @@ def _chat_reply(
 
 @step("Hold a tool-calling conversation with {model} on /v1/chat/completions, stream: {stream}")
 def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -> Conversation:
-    history: tuple[ChatCompletionMessageParam, ...] = ()
+    history: tuple[ChatCompletionMessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     units: Final = _fresh_units()
-    tool_calls = 0
-    text = ""
+    tool_calls = 0  # rebind-ok: a count kept across the turns
+    text = ""  # rebind-ok: the last answer replaces the one before it
     for prompt in USER_TURNS:
         history = (*history, {"role": "user", "content": prompt})
         for _ in range(MAX_REQUESTS_PER_TURN):
@@ -246,10 +246,10 @@ def hold_chat_conversation(client: openai.OpenAI, model: str, *, stream: bool) -
 @step("Hold a streamed tool-calling conversation with {model} on /v1/messages")
 def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conversation:
     tool: Final[ToolParam] = {"name": TOOL_NAME, "description": TOOL_DESCRIPTION, "input_schema": TOOL_SCHEMA}
-    history: tuple[MessageParam, ...] = ()
+    history: tuple[MessageParam, ...] = ()  # rebind-ok: the conversation grows by one turn per request
     units: Final = _fresh_units()
-    tool_calls = 0
-    text = ""
+    tool_calls = 0  # rebind-ok: a count kept across the turns
+    text = ""  # rebind-ok: the last answer replaces the one before it
     for prompt in USER_TURNS:
         history = (*history, {"role": "user", "content": prompt})
         for _ in range(MAX_REQUESTS_PER_TURN):
