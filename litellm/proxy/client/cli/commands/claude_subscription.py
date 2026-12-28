@@ -8,11 +8,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Final
+from urllib.parse import urlsplit
 
 import click
 import requests
 from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
+from litellm.litellm_core_utils.url_utils import is_https_url_with_host, is_loopback_host
 from litellm.types.llms.anthropic import ANTHROPIC_OAUTH_TOKEN_PREFIX
 
 from ...credentials import CredentialsManagementClient
@@ -35,6 +37,7 @@ _PRINTED_TOKEN: Final = re.compile(
     rf"({re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w\-\s]+?)\s*Store\s*this\s*token", re.ASCII
 )
 _TOKEN: Final = re.compile(rf"{re.escape(ANTHROPIC_OAUTH_TOKEN_PREFIX)}[\w-]{{20,}}", re.ASCII)
+_HIDDEN_OUTPUT: Final = re.compile(rb"(\x1b\[[0-?]*[ -/]*(?:[@-~]|\Z))|[\w-]")
 
 _IDS: Final = TypeAdapter(frozenset[str])
 
@@ -102,6 +105,12 @@ def printed_token(output: str) -> str | None:
     return token if len(found) == 1 and _TOKEN.fullmatch(token) else None
 
 
+def hide_token(output: bytes) -> bytes:
+    """Star out everything after a token starts, keeping length and cursor codes so it can run on partial output."""
+    before, prefix, after = output.partition(ANTHROPIC_OAUTH_TOKEN_PREFIX.encode())
+    return before + prefix + _HIDDEN_OUTPUT.sub(lambda match: match[1] or b"*", after)
+
+
 def _spawn_with_terminal(argv: Sequence[str]) -> str:
     import pty
 
@@ -110,7 +119,7 @@ def _spawn_with_terminal(argv: Sequence[str]) -> str:
     def read(terminal: int) -> bytes:
         chunk: Final = os.read(terminal, 65536)
         chunks.append(chunk)
-        return chunk
+        return hide_token(b"".join(chunks))[-len(chunk) :] if chunk else chunk
 
     size: Final = shutil.get_terminal_size()
     sized: Final = ("/bin/sh", "-c", _RUN_AT_SIZE, "sh", str(size.lines), str(size.columns), *argv)
@@ -128,7 +137,12 @@ def _official_sign_in() -> str | None:
     if sys.platform == "win32" or not (sys.stdin.isatty() and sys.stdout.isatty()):
         click.echo("Run `claude setup-token` in another terminal, then paste the token below.")
         return None
-    return printed_token(_spawn_with_terminal((executable, "setup-token")))
+    token: Final = printed_token(_spawn_with_terminal((executable, "setup-token")))
+    if token is None:
+        click.echo(
+            "LiteLLM could not read the token. Run `claude setup-token` in another terminal, then paste it below."
+        )
+    return token
 
 
 def _paste() -> str:
@@ -157,6 +171,7 @@ _API_ERRORS: Final = (UnauthorizedError, NotFoundError, requests.RequestExceptio
 
 @dataclass(frozen=True, slots=True)
 class Gateway:
+    base_url: str
     credentials: CredentialsManagementClient
     models: ModelsManagementClient
 
@@ -168,6 +183,21 @@ class Gateway:
 
     def deployments(self) -> tuple[_Model, ...]:
         return _MODELS.validate_python(self.models.info())
+
+
+def _require_private_upload(base_url: str) -> None:
+    if is_https_url_with_host(base_url):
+        return
+    try:
+        url: Final = urlsplit(base_url)
+        local: Final = url.scheme == "http" and is_loopback_host(url.hostname or "")
+    except ValueError:
+        raise click.ClickException("The LiteLLM URL is not valid.") from None
+    if not local:
+        raise click.ClickException(
+            "This would send your Claude token unencrypted. Use an https:// LiteLLM URL. "
+            "Plain http:// works only for a proxy on this computer."
+        )
 
 
 def _new_token(setup: SetupToken, paste: bool) -> str:
@@ -197,6 +227,7 @@ def _shared_with_other_billing(model: str, deployments: Sequence[_Model], subscr
 
 
 def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models: Sequence[str], *, paste: bool) -> None:
+    _require_private_upload(gateway.base_url)
     try:
         existing: Final = gateway.all_credentials()
         deployments: Final = gateway.deployments()
@@ -238,6 +269,7 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
 
 
 def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, paste: bool) -> None:
+    _require_private_upload(gateway.base_url)
     _require_subscription(gateway, name)
     token: Final = _new_token(setup, paste)
     try:
@@ -319,7 +351,11 @@ def _gateway(ctx: click.Context) -> Gateway:
 
     key: Final = resolve_api_key(ctx)
     base_url: Final = cli_context_obj(ctx)["base_url"]
-    return Gateway(CredentialsManagementClient(base_url, key), ModelsManagementClient(base_url, key))
+    return Gateway(
+        base_url,
+        CredentialsManagementClient(base_url, key, strict_transport=True),
+        ModelsManagementClient(base_url, key),
+    )
 
 
 _PASTE_HELP: Final = "Paste a token from `claude setup-token` instead of signing in here."

@@ -545,7 +545,9 @@ A proxy admin can add a Claude subscription to LiteLLM with one command. Claude 
 lite claude connect
 ```
 
-It runs the official `claude setup-token`, which signs you in through your browser. LiteLLM reads the token Claude Code prints, stores it encrypted on the proxy as a `claude_subscription` credential, and adds `claude-haiku-4-5` on it as an ordinary model. If it cannot read the token, it asks you to paste it and hides what you type. Use `--paste` to skip the sign-in and paste a token made on another computer. Claude Code prints the token in your terminal, so clear the screen if you share it.
+It runs the official `claude setup-token`, which signs you in through your browser. LiteLLM reads the token Claude Code prints, stores it encrypted on the proxy as a `claude_subscription` credential, and adds `claude-haiku-4-5` on it as an ordinary model. If it cannot read the token, it asks you to paste it and hides what you type. Use `--paste` to skip the sign-in and paste a token made on another computer. The token is starred out in your terminal.
+
+Because the token works like a password, `connect` and `reconnect` need an `https://` LiteLLM URL. Plain `http://` works only for a proxy on the same computer.
 
 ```bash
 lite claude connect work --model claude-sonnet-5-6   # choose the name and the model, repeat --model for more

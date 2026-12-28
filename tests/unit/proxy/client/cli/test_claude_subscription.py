@@ -14,6 +14,7 @@ from litellm.proxy.client.cli.commands.claude_subscription import (
     SetupToken,
     connect_subscription,
     disconnect_subscription,
+    hide_token,
     printed_token,
     reconnect_subscription,
     show_status,
@@ -22,7 +23,7 @@ from litellm.proxy.client.cli.main import cli
 from litellm.proxy.client.credentials import CredentialsManagementClient
 from litellm.proxy.client.models import ModelsManagementClient
 
-PROXY: Final = "http://litellm.test"
+PROXY: Final = "https://litellm.test"
 NOW: Final = datetime(2030, 1, 1, tzinfo=timezone.utc)
 TOKEN: Final = "sk-ant-oat" + "-example" * 6
 OTHER_TOKEN: Final = "sk-ant-oat" + "-another" * 6
@@ -47,8 +48,12 @@ def _never(message: str) -> Callable[[], str]:
     return fail
 
 
-def _gateway() -> Gateway:
-    return Gateway(CredentialsManagementClient(PROXY, "sk-test"), ModelsManagementClient(PROXY, "sk-test"))
+def _gateway(base_url: str = PROXY) -> Gateway:
+    return Gateway(
+        base_url,
+        CredentialsManagementClient(base_url, "sk-test", strict_transport=True),
+        ModelsManagementClient(base_url, "sk-test"),
+    )
 
 
 def _credential(
@@ -238,6 +243,80 @@ def test_a_model_failure_says_the_credential_is_saved_and_hides_the_token() -> N
         connect_subscription(_gateway(), _setup(TOKEN), "work", (), paste=False)
 
     assert TOKEN not in error.value.message
+
+
+def test_the_relayed_screen_never_shows_the_token_however_it_arrives() -> None:
+    screen: Final = _screen(f"{TOKEN[:30]}\r\n{TOKEN[30:]}").encode()
+    hidden: Final = hide_token(screen)
+
+    assert all(hide_token(screen[:end]) == hidden[:end] for end in range(len(screen) + 1))
+    assert b"example" not in hidden and b"exam" not in hidden
+    assert hidden.startswith(screen[: screen.index(TOKEN[:10].encode())]) and hidden.count(b"\x1b[39m") == 2
+    assert hide_token(b"Open your browser") == b"Open your browser"
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    "act",
+    (
+        lambda gateway, setup: connect_subscription(gateway, setup, "work", (), paste=False),
+        lambda gateway, setup: reconnect_subscription(gateway, setup, "work", paste=False),
+    ),
+    ids=("connect", "reconnect"),
+)
+@pytest.mark.parametrize(
+    "base_url",
+    (
+        "http://litellm.test",
+        "HTTP://10.0.0.5:4000",
+        "http://localhost.litellm.test",
+        "http://127.0.0.1@litellm.test",
+        "ftp://localhost",
+        "litellm.test",
+        "http://[",
+    ),
+)
+def test_a_token_is_never_made_for_or_sent_to_a_remote_proxy_without_https(
+    base_url: str, act: Callable[[Gateway, SetupToken], None]
+) -> None:
+    fail: Final = _never("signed in")
+    with pytest.raises(click.ClickException, match=r"unencrypted|not valid"):
+        act(_gateway(base_url), SetupToken(sign_in=fail, paste=fail, now=lambda: NOW))
+    assert len(responses.calls) == 0
+
+
+@responses.activate
+@pytest.mark.parametrize("base_url", ("http://localhost:4000", "http://127.0.0.1:4000", "http://[::1]:4000"))
+def test_a_proxy_on_this_computer_can_use_plain_http(base_url: str) -> None:
+    responses.get(f"{base_url}/credentials", json={"credentials": [_credential("work")]})
+    responses.patch(f"{base_url}/credentials/work", json={"success": True})
+
+    reconnect_subscription(_gateway(base_url), _setup(TOKEN), "work", paste=False)
+
+    assert len(_writes()) == 1
+
+
+@responses.activate
+def test_a_redirect_never_carries_the_token_elsewhere() -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", status=307, headers={"Location": "http://elsewhere.test/credentials"})
+    responses.post("http://elsewhere.test/credentials", json={})
+
+    with pytest.raises(click.ClickException):
+        connect_subscription(_gateway(), _setup(TOKEN), "work", (), paste=False)
+
+    assert [call.request.url for call in responses.calls if call.request.method == "POST"] == [f"{PROXY}/credentials"]
+
+
+@responses.activate
+def test_a_rejected_upload_never_repeats_the_token_the_proxy_echoed() -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", status=500, json={"error": TOKEN})
+
+    with pytest.raises(click.ClickException) as raised:
+        connect_subscription(_gateway(), _setup(TOKEN), "work", (), paste=False)
+
+    assert TOKEN not in raised.value.message and raised.value.__cause__ is None
 
 
 @responses.activate

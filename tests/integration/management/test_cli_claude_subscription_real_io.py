@@ -88,7 +88,7 @@ def test_one_command_connects_reconnects_and_disconnects_a_claude_subscription(
 
     _install_claude(tmp_path / "bin", FIRST_TOKEN)
     code, output = _lite_claude(gateway, tmp_path, "connect", name, "--model", model)
-    assert code == 0 and f"Connected {name}" in output, output
+    assert code == 0 and f"Connected {name}" in output and "-first" not in output, output
     first: Final = _stored(name)
     assert len(first) == 1 and FIRST_TOKEN not in str(first[0]["credential_values"]), first
     assert eventually(lambda: _models_on(gateway, name), bool) == [model]
@@ -100,7 +100,7 @@ def test_one_command_connects_reconnects_and_disconnects_a_claude_subscription(
 
     _install_claude(tmp_path / "bin", SECOND_TOKEN)
     code, output = _lite_claude(gateway, tmp_path, "reconnect", name)
-    assert code == 0, output
+    assert code == 0 and "-second" not in output, output
     assert _stored(name) != first
     assert _models_on(gateway, name) == [model]
 
@@ -116,5 +116,5 @@ def test_a_failed_official_sign_in_saves_nothing(gateway: Gateway, tmp_path: Pat
 
     code, output = _lite_claude(gateway, tmp_path, "connect", name)
 
-    assert code == 1 and "Nothing was saved" in output, output
+    assert code == 1 and "Nothing was saved" in output and "-first" not in output, output
     assert _stored(name) == []

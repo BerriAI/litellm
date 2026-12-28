@@ -1,3 +1,4 @@
+import { useWatch } from "react-hook-form";
 import { useTranslation } from "react-i18next";
 
 import { type CredentialItem, getProxyBaseUrl } from "@/components/networking";
@@ -11,17 +12,18 @@ export default function ClaudeSubscriptionCommand({
   existingCredential: CredentialItem | null;
 }) {
   const { t } = useTranslation();
-  const credentialName =
-    existingCredential && isClaudeSubscription(existingCredential) ? existingCredential.credential_name : undefined;
+  const typedName: unknown = useWatch({ name: "credential_name" });
+  const reconnecting = existingCredential !== null && isClaudeSubscription(existingCredential);
+  const newName = existingCredential === null && typeof typedName === "string" ? typedName.trim() : undefined;
   const command = claudeSubscriptionCommand(
-    credentialName ? "reconnect" : "connect",
+    reconnecting ? "reconnect" : "connect",
     getProxyBaseUrl(),
-    credentialName,
+    reconnecting ? existingCredential.credential_name : newName,
   );
   return (
     <div className="mb-4 flex flex-col gap-2 rounded-md border p-3">
       <p className="text-sm">
-        {credentialName ? t("modelAdd.claudeSubscription.reconnectHelp") : t("modelAdd.claudeSubscription.connectHelp")}
+        {reconnecting ? t("modelAdd.claudeSubscription.reconnectHelp") : t("modelAdd.claudeSubscription.connectHelp")}
       </p>
       <div className="flex items-center gap-2 rounded bg-muted px-2 py-1">
         <code className="flex-1 break-all text-xs">{command}</code>
