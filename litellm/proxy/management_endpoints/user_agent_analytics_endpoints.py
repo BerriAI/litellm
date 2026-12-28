@@ -712,32 +712,49 @@ async def get_per_user_analytics(
 
         period: Final = "dts.date >= $1 AND dts.date <= $2"
         tagged: Final = f"{period} AND {tag_condition}" if tag_condition else period
-        used_a_tagged_key: Final = (
-            f'HAVING BOOL_OR(dts.api_key IN (SELECT dts.api_key FROM "LiteLLM_DailyTagSpend" dts WHERE {period}))'
-        )
         totals_rollup: Final = "LiteLLM_DailyTagSpend" if tag_condition else "LiteLLM_DailyUserSpend"
         sql_query: Final = f"""
-        WITH user_totals AS (
+        WITH tag_usage AS (
+            SELECT dts.api_key, dts.user_id, dts.tag, SUM(dts.api_requests) AS requests
+            FROM "LiteLLM_DailyTagSpend" dts
+            WHERE {tagged}
+            GROUP BY dts.api_key, dts.user_id, dts.tag
+        ),
+        key_totals AS (
             SELECT
-                {_USER_ID} AS user_id,
+                dts.api_key,
+                dts.user_id,
                 SUM(dts.successful_requests) AS successful_requests,
                 SUM(dts.failed_requests) AS failed_requests,
                 SUM(dts.api_requests) AS total_requests,
                 SUM(dts.prompt_tokens + dts.completion_tokens) AS total_tokens,
                 SUM(dts.spend) AS spend
             FROM "{totals_rollup}" dts
+            WHERE {tagged}
+            GROUP BY dts.api_key, dts.user_id
+        ),
+        user_totals AS (
+            SELECT
+                {_USER_ID} AS user_id,
+                SUM(dts.successful_requests) AS successful_requests,
+                SUM(dts.failed_requests) AS failed_requests,
+                SUM(dts.total_requests) AS total_requests,
+                SUM(dts.total_tokens) AS total_tokens,
+                SUM(dts.spend) AS spend
+            FROM key_totals dts
             {_KEY_OWNER_JOIN}
-            WHERE {tagged} AND {_USER_ID} IS NOT NULL
+            LEFT JOIN (SELECT DISTINCT api_key FROM tag_usage) tagged ON tagged.api_key = dts.api_key
+            WHERE {_USER_ID} IS NOT NULL
             GROUP BY 1
-            {"" if tag_condition else used_a_tagged_key}
+            HAVING COUNT(tagged.api_key) > 0
         ),
         top_tag AS (
             SELECT DISTINCT ON (user_id) user_id, tag
             FROM (
-                SELECT {_USER_ID} AS user_id, dts.tag, SUM(dts.api_requests) AS requests
-                FROM "LiteLLM_DailyTagSpend" dts
+                SELECT {_USER_ID} AS user_id, dts.tag, SUM(dts.requests) AS requests
+                FROM tag_usage dts
                 {_KEY_OWNER_JOIN}
-                WHERE {tagged} AND {_USER_ID} IS NOT NULL
+                WHERE {_USER_ID} IS NOT NULL
                 GROUP BY 1, dts.tag
             ) user_tags
             ORDER BY user_id, {"" if tag_condition else "(tag LIKE 'User-Agent:%') DESC,"} requests DESC, tag

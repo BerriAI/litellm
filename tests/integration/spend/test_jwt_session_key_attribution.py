@@ -822,9 +822,11 @@ def _send_tagged(proxy: Gateway, model: str, credentials: tuple[str, ...]) -> st
     tag: Final = f"User-Agent: {agent}"
     eventually(
         lambda: proxy.rows(
-            'SELECT coalesce(sum(api_requests), 0)::int AS requests FROM "LiteLLM_DailyTagSpend" WHERE tag = %s', (tag,)
+            """SELECT (SELECT sum(api_requests)::int FROM "LiteLLM_DailyTagSpend" WHERE tag = %s) AS by_tag,
+            (SELECT sum(api_requests)::int FROM "LiteLLM_DailyUserSpend" WHERE model_group = %s) AS by_user""",
+            (tag, model),
         ),
-        lambda rows: rows == [{"requests": len(sent)}],
+        lambda rows: rows == [{"by_tag": len(sent), "by_user": len(sent)}],
         seconds=70,
     )
     return tag
