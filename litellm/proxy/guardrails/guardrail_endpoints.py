@@ -44,6 +44,7 @@ from litellm.integrations.custom_guardrail import (
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping
 from litellm.litellm_core_utils.litellm_logging import get_masked_values, is_masked_value
 from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
+from litellm.litellm_core_utils.untyped import as_fields
 from litellm.litellm_core_utils.url_utils import SSRFError, async_validate_outbound_url
 from litellm.proxy._types import AUDIT_ACTIONS, LitellmTableNames, LitellmUserRoles, UserAPIKeyAuth
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
@@ -92,7 +93,6 @@ from litellm.proxy.guardrails.role_rules import (
 from litellm.proxy.guardrails.usage_endpoints import router as guardrails_usage_router
 from litellm.proxy.management.roles.authorize import may, opened_by_role, require, role_route
 from litellm.proxy.management.roles.permissions import Permission
-from litellm.proxy.management.roles.untyped import as_fields
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
     _user_has_admin_view,  # pyright: ignore[reportPrivateUsage,reportUnusedImport]  # backwards-compatible package export
     user_api_key_has_admin_view,
@@ -155,6 +155,7 @@ def _as_str_object_mapping(mapping: Mapping[str, object]) -> Mapping[str, object
 
 
 _HEADER_PARAMS: Final = frozenset({"headers", "custom_headers"})
+_NON_SECRET_PARAMS: Final = frozenset({"keyword_redaction_tag"})
 
 
 def _masked_headers(value: object) -> object:
@@ -164,7 +165,10 @@ def _masked_headers(value: object) -> object:
 
 def _masked_guardrail_params(params: Mapping[str, object]) -> Mapping[str, object]:
     masked: Final = get_masked_values(params, unmasked_length=4, number_of_asterisks=4)
-    return {key: _masked_headers(value) if key in _HEADER_PARAMS else value for key, value in masked.items()}
+    return {
+        key: params[key] if key in _NON_SECRET_PARAMS else _masked_headers(value) if key in _HEADER_PARAMS else value
+        for key, value in masked.items()
+    }
 
 
 def _stored_unless_changed(requested: object, stored: object, shown: object, depth: int = 0) -> object:
@@ -458,11 +462,6 @@ async def _let_in_by_role(request: Request) -> bool:
 _LetInByRole: TypeAlias = Annotated[bool, Depends(_let_in_by_role)]
 
 
-async def _asks_usable_only(request: Request) -> bool:
-    """Read from the request, as a declared parameter would change the public API schema."""
-    return request.query_params.get("usable_only") == "true"
-
-
 def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) -> GuardrailInfoResponse:
     seen: Final = guardrail_for_role(_as_str_object_mapping(guardrail))
     return GuardrailInfoResponse(**seen, guardrail_definition_location=location)
@@ -477,7 +476,9 @@ def _listed_for_role(guardrail: Guardrail, location: Literal["db", "config"]) ->
 async def list_guardrails_v2(
     user_api_key_dict: UserAPIKeyAuth = Depends(user_api_key_auth),
     let_in_by_role: _LetInByRole = False,
-    usable_only: Annotated[bool, Depends(_asks_usable_only)] = False,
+    usable_only: Annotated[
+        bool, Query(description="List only the guardrails that run for you, leaving out those you can only read")
+    ] = False,
 ):
     """
     List the guardrails that are available in the database using GuardrailRegistry

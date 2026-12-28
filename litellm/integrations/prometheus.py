@@ -46,6 +46,7 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.event_loop_lag import start_event_loop_lag_sampler
 from litellm.integrations.prometheus_helpers.metrics_export_mode import (
     DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
     metrics_export_mode,
@@ -59,6 +60,7 @@ from litellm.litellm_core_utils.batch_utils import (
     job_charged_once_marker_key,
     job_to_charge_once,
 )
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_configurable_credential
 from litellm.litellm_core_utils.core_helpers import (
     CONTENT_FILTER_REASONS,
     as_str_mapping,
@@ -638,8 +640,12 @@ _CALLER_TRANSPORT_FIELDS: Final = frozenset(
 def _sent_a_provider_credential_or_endpoint(caller_body: Mapping[str, object]) -> bool:
     """True when the caller's request body, or its ``extra_body``, carries a provider credential field or a
     provider endpoint field."""
-    sent: Final = {*caller_body, *_logged_fields(caller_body.get("extra_body"))}
+    sent: Final = {*_set_fields(caller_body), *_set_fields(_logged_fields(caller_body.get("extra_body")))}
     return not (_CALLER_CREDENTIAL_FIELDS.isdisjoint(sent) and _CALLER_ENDPOINT_FIELDS.isdisjoint(sent))
+
+
+def _set_fields(fields: Mapping[str, object]) -> frozenset[str]:
+    return frozenset(key for key, value in fields.items() if not is_blank_configurable_credential(key, value))
 
 
 def _used_a_caller_credential(logged_call: Mapping[str, object]) -> bool:
@@ -1564,6 +1570,8 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_spend_metric"),
             )
 
+            self._event_loop_lag_sampler: Final = start_event_loop_lag_sampler(self._gauge_factory)
+
         except Exception as e:
             print_verbose(f"Got exception on init prometheus client {e}")
             raise e
@@ -1871,6 +1879,8 @@ class PrometheusLogger(CustomLogger):
         return metric_name in self.enabled_metrics
 
     async def async_close_proxy(self) -> None:
+        if self._event_loop_lag_sampler is not None:
+            self._event_loop_lag_sampler.cancel()
         if self.otlp_metrics_pusher is not None:
             await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 

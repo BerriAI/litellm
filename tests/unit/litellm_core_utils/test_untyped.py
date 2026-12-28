@@ -2,7 +2,7 @@ from typing import Final
 
 import pytest
 
-from litellm.proxy.management.roles.untyped import is_list, is_mapping
+from litellm.litellm_core_utils.untyped import is_list, is_mapping
 
 
 @pytest.mark.parametrize(
