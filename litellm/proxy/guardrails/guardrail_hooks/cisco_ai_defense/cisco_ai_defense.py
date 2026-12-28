@@ -38,7 +38,7 @@ from litellm.integrations.custom_guardrail import (
     CustomGuardrail,
     log_guardrail_information,
 )
-from litellm.litellm_core_utils.core_helpers import iter_items
+from litellm.litellm_core_utils.core_helpers import as_str_mapping, iter_items
 from litellm.litellm_core_utils.prompt_templates.mid_conversation_system import message_field, parts_of
 from litellm.llms.anthropic.common_utils import (
     anthropic_server_tool_call_params,
@@ -1704,10 +1704,16 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
     @classmethod
     def _redact_message_reasoning_fields(cls, message: object, replacement_text: str) -> bool:
         """Remove preserved reasoning fields and expose the sanitized text."""
-        if not cls._extract_message_reasoning_parts(message):
+        provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
+        nested_details: Final = None if provider_fields is None else provider_fields.get("reasoning_details")
+        if not cls._extract_message_reasoning_parts(message) and not nested_details:
             return False
         setattr(message, "content", replacement_text)
-        for key in ("reasoning_content", "thinking_blocks", "reasoning_items"):
+        if nested_details is not None and provider_fields is not None and isinstance(message, Message):
+            message.provider_specific_fields = {  # rebind-ok: a redaction must land on the message it scanned
+                key: value for key, value in provider_fields.items() if key != "reasoning_details"
+            } or None
+        for key in ("reasoning_content", "thinking_blocks", "reasoning_items", "reasoning_details"):
             if not hasattr(message, key):
                 continue
             try:
