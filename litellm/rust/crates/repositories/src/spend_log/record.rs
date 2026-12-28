@@ -74,7 +74,6 @@ pub struct SpendLogRecord {
     pub cache_hit: Option<String>,
     pub cache_key: Option<String>,
     pub request_tags: Option<JsonText>,
-    pub ai_tool: Option<String>,
     pub team_id: Option<String>,
     pub organization_id: Option<String>,
     pub end_user: Option<String>,

@@ -3,6 +3,7 @@ Translate from OpenAI's `/v1/chat/completions` to Groq's `/v1/chat/completions`
 """
 
 from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping, Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Final, Literal, cast, overload
 
 import httpx
@@ -12,6 +13,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.litellm_core_utils.prompt_templates.common_utils import strip_litellm_internal_message_fields
+from litellm.llms.base_llm.chat.transformation import ChatCallTarget, with_class_defaults
 from litellm.llms.openai.chat.gpt_transformation import (
     OpenAIChatCompletionStreamingHandler,
 )
@@ -32,6 +34,27 @@ if TYPE_CHECKING:
     from litellm.litellm_core_utils.tokenizer import Encoding as Tokenizer
 
 GROQ_COMPOUND_MODELS: Final = frozenset({"compound", "compound-mini"})
+_OPENAI_PARAMS_GROQ_REJECTS: Final = frozenset(
+    {
+        "prompt_cache_key",
+        "prompt_cache_retention",
+        "safety_identifier",
+        "modalities",
+        "audio",
+        "prediction",
+        "top_logprobs",
+    }
+)
+
+
+def _groq_refuses_value(param: str, value: object) -> bool:
+    match param:
+        case "logprobs" | "store" | "logit_bias":
+            return bool(value)
+        case "n":
+            return isinstance(value, int | float) and value > 1
+        case _:
+            return False
 
 
 class GroqExecutedToolIdentity(LiteLLMBaseModel):
@@ -40,6 +63,7 @@ class GroqExecutedToolIdentity(LiteLLMBaseModel):
 
 
 _EXECUTED_TOOLS_ADAPTER: Final = TypeAdapter(tuple[GroqExecutedToolIdentity, ...])
+_REQUEST_PARAMS: Final = TypeAdapter(dict[str, object])
 _ATTRIBUTE_VALUE: Final = TypeAdapter(object)
 
 
@@ -100,7 +124,9 @@ class GroqChatConfig(OpenAILikeChatConfig):
         )
 
     def get_supported_openai_params(self, model: str) -> list[str]:
-        base_params: Final = super().get_supported_openai_params(model)
+        base_params: Final = [
+            param for param in super().get_supported_openai_params(model) if param not in _OPENAI_PARAMS_GROQ_REJECTS
+        ]
         try:
             base_params.remove("max_retries")
         except ValueError:
@@ -226,6 +252,18 @@ class GroqChatConfig(OpenAILikeChatConfig):
         drop_params: bool = False,
         replace_max_completion_tokens_with_max_tokens: bool = False,  # groq supports max_completion_tokens
     ) -> dict:
+        request_params: Final = _REQUEST_PARAMS.validate_python(non_default_params)
+        refused_params: Final = (
+            tuple(param for param, value in request_params.items() if _groq_refuses_value(param, value))
+            if drop_params is True or litellm.drop_params is True
+            else ()
+        )
+        if refused_params:
+            verbose_logger.warning(
+                "Dropping %s for groq model=%s (drop_params=True) because Groq refuses those values",
+                [f"{param}={request_params[param]!r}" for param in refused_params],
+                model,
+            )
         _response_format: Final = non_default_params.get("response_format")
         if self._should_fake_stream(non_default_params):
             optional_params["fake_stream"] = True
@@ -279,7 +317,12 @@ class GroqChatConfig(OpenAILikeChatConfig):
                     )  # only remove if it's a json_schema - handled via using groq's tool calling params.
                 # else: model supports native json_schema, let response_format pass through
         web_search_options: Final = non_default_params.pop("web_search_options", None)
-        optional_params = super().map_openai_params(non_default_params, optional_params, model, drop_params)
+        accepted_params: Final = {
+            param: value
+            for param, value in request_params.items()
+            if param in non_default_params and param not in refused_params
+        }
+        optional_params = super().map_openai_params(accepted_params, optional_params, model, drop_params)
         if web_search_options is None:
             return optional_params
 
@@ -369,6 +412,18 @@ class GroqChatConfig(OpenAILikeChatConfig):
             return "auto"
 
         return cast(Literal["auto", "default", "flex"], original_service_tier)
+
+    def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
+        return replace(
+            target,
+            api_base=target.api_base
+            or litellm.api_base
+            or get_secret_str("GROQ_API_BASE")
+            or "https://api.groq.com/openai/v1",
+            api_key=target.api_key or litellm.api_key or litellm.groq_key or get_secret_str("GROQ_API_KEY"),
+            headers=target.headers or litellm.headers,
+            optional_params=with_class_defaults(target.optional_params, type(self).get_config()),
+        )
 
 
 class GroqChatCompletionStreamingHandler(OpenAIChatCompletionStreamingHandler):

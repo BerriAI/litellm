@@ -236,7 +236,7 @@ describe("KeyActivityPanel", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /key-chart/ }));
 
-    expect(fetchKeyDetail).toHaveBeenCalledWith("key-chart");
+    expect(fetchKeyDetail).toHaveBeenCalledWith("key-chart", expect.any(AbortSignal));
     expect(await screen.findByText("Loading key details...")).toBeInTheDocument();
     await act(async () => {
       resolveDetail(detail("key-chart"));
@@ -245,6 +245,30 @@ describe("KeyActivityPanel", () => {
     expect(await screen.findByText("Spend per day")).toBeInTheDocument();
     expect(screen.getByText("Requests per day")).toBeInTheDocument();
     expect(screen.queryByText("No data")).not.toBeInTheDocument();
+  });
+
+  it("aborts key detail when the date range changes", async () => {
+    const fetchKeyDetail = vi.fn((_apiKey: string, _signal: AbortSignal) => new Promise<undefined>(() => {}));
+    const props = {
+      summary,
+      fetchKeyDetail,
+      searchKeys: vi.fn().mockResolvedValue({ api_keys: [] }),
+      teams: [],
+    };
+    const { rerender } = render(
+      <KeyActivityPanel {...props} fetchKeyPage={vi.fn().mockResolvedValue(pageResponse([pageRow("key-old")], 1))} />,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /key-old/ }));
+    const signal = fetchKeyDetail.mock.calls[0][1];
+    expect(signal.aborted).toBe(false);
+
+    rerender(
+      <KeyActivityPanel {...props} fetchKeyPage={vi.fn().mockResolvedValue(pageResponse([pageRow("key-new")], 1))} />,
+    );
+
+    expect(signal.aborted).toBe(true);
+    expect(await screen.findByRole("button", { name: /key-new/ })).toBeInTheDocument();
   });
 
   it("shows a detail error with Retry when the detail request fails and refetches on retry", async () => {
@@ -270,7 +294,7 @@ describe("KeyActivityPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
 
     expect(fetchKeyDetail).toHaveBeenCalledTimes(2);
-    expect(fetchKeyDetail).toHaveBeenLastCalledWith("key-broken");
+    expect(fetchKeyDetail).toHaveBeenLastCalledWith("key-broken", expect.any(AbortSignal));
     expect(await screen.findByText("Spend per day")).toBeInTheDocument();
     expect(screen.queryByText(/Could not load key details\./)).not.toBeInTheDocument();
     consoleError.mockRestore();
@@ -327,7 +351,7 @@ describe("KeyActivityPanel", () => {
     const remoteButton = screen.getByRole("button", { name: /remote server result/ });
     fireEvent.click(remoteButton);
 
-    expect(fetchKeyDetail).toHaveBeenCalledWith("key-remote");
+    expect(fetchKeyDetail).toHaveBeenCalledWith("key-remote", expect.any(AbortSignal));
     expect(await screen.findByText("Spend per day")).toBeInTheDocument();
     expect(screen.queryByText("No data")).not.toBeInTheDocument();
   });

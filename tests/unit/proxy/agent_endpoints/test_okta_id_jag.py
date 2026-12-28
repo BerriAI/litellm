@@ -158,6 +158,20 @@ async def test_assertions_without_a_delegated_binding_redeem_exactly_as_today(
     assert (gateway.lookups() > 0) is looks_up
 
 
+@pytest.mark.asyncio
+async def test_id_jag_on_the_org_issuer_stamps_an_agent_in_both_mode(gateway: Gateway) -> None:
+    agent: Final = okta_agent(mode="both")
+    assert agent.identity is not None
+    gateway.bind(agent.model_copy(update={"identity": agent.identity.model_copy(update={"issuer": ORG_SERVER})}))
+    _person(gateway)
+
+    identity: Final = await _redeem()
+
+    assert isinstance(identity, AssertionIdentity)
+    assert identity.user_id == MARIA
+    assert identity.agent is not None and identity.agent.agent_id == "invoice-bot"
+
+
 def _no_grant(gateway: Gateway) -> None:
     gateway.bind(okta_agent(mode="delegated"))
     _person(gateway, granted=False)
@@ -578,3 +592,21 @@ async def test_id_jag_rejects_whitespace_only_act_sub() -> None:
 
     assert isinstance(result, AgentIdentityFailure)
     assert result.message == "Invalid actor claim"
+
+
+@pytest.mark.asyncio
+async def test_id_jag_with_custom_required_scopes_redeems_and_keeps_route_grant_narrow(gateway: Gateway) -> None:
+    _delegated(gateway, scopes=("llm.invoke",))
+
+    admitted: Final = await _redeem({**ASSERTION, "scope": "litellm:llm llm.invoke"})
+    assert isinstance(admitted, AssertionIdentity)
+    assert (admitted.scope, admitted.allowed_routes) == ("litellm:llm", ("llm_api_routes_without_mcp",))
+    assert admitted.agent == AgentStamp(agent_id="invoice-bot", binding_revision="r1")
+
+    missing_custom: Final = await _redeem({**ASSERTION, "scope": "litellm:llm"})
+    assert isinstance(missing_custom, SubjectTokenRefusal)
+    assert missing_custom.error == "invalid_grant"
+
+    missing_route: Final = await _redeem({**ASSERTION, "scope": "llm.invoke"})
+    assert isinstance(missing_route, SubjectTokenRefusal)
+    assert missing_route.error == "invalid_scope"

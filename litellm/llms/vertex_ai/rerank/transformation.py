@@ -45,6 +45,7 @@ class VertexAIRerankConfig(BaseRerankConfig, VertexBase):
     """
 
     MAX_RECORDS_PER_SEARCH_UNIT = 100
+    DEFAULT_MODEL = "semantic-ranker-default@latest"
 
     def __init__(self) -> None:
         super().__init__()

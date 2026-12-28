@@ -16,6 +16,7 @@ from litellm.litellm_core_utils.prompt_templates.factory import (
     custom_prompt,
     prompt_factory,
 )
+from litellm.litellm_core_utils.token_counter import without_input_audio
 from litellm.llms.base_llm.chat.transformation import BaseConfig, BaseLLMException
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import ModelResponse, Usage
@@ -104,10 +105,6 @@ class ReplicateConfig(BaseConfig):
             "top_p",
             "stop",
             "seed",
-            "tools",
-            "tool_choice",
-            "functions",
-            "function_call",
         ]
 
     def map_openai_params(
@@ -127,10 +124,8 @@ class ReplicateConfig(BaseConfig):
                     optional_params["max_tokens"] = value
                 else:
                     optional_params["max_new_tokens"] = value
-            if param == "temperature":
-                optional_params["temperature"] = value
-            if param == "top_p":
-                optional_params["top_p"] = value
+            if param in ("temperature", "top_p", "seed"):
+                optional_params[param] = value
             if param == "stop":
                 optional_params["stop_sequences"] = value
 
@@ -277,7 +272,7 @@ class ReplicateConfig(BaseConfig):
             model_response.choices[0].message.content = response_str
 
         # Calculate usage
-        prompt_tokens: Final = token_counter(model=model, messages=messages)
+        prompt_tokens: Final = token_counter(model=model, messages=without_input_audio(messages))
         completion_tokens: Final = token_counter(
             model=model,
             text=response_str,

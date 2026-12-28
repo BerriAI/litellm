@@ -10,13 +10,14 @@ from urllib.parse import unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
-from pydantic import BaseModel, TypeAdapter
+from pydantic import TypeAdapter
 from starlette.datastructures import Headers
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
+from litellm.proxy._lazy_features import load_lazy_features
 from litellm.proxy._types import (
     AdminMCPPermissions,
     LiteLLMRoutes,
@@ -26,6 +27,7 @@ from litellm.proxy._types import (
     UserAPIKeyAuth,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
+from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
 
 if TYPE_CHECKING:
@@ -147,7 +149,7 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
     return True
 
 
-def get_admin_mcp_permissions(
+async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
     tool: str | None = None,
@@ -166,6 +168,9 @@ def get_admin_mcp_permissions(
             status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group (Python 3.12+)"
         ) from exc
 
+    app: Final = _scope_app(request.scope)
+    if isinstance(app, FastAPI):
+        await load_lazy_features(app, frozenset({"mcp_management", "skill_hub"}))
     routes: Final = dict(_admin_routes(request))
     allowed: Final = tuple(
         operation.name
@@ -277,11 +282,7 @@ async def _authorize_hosted_caller(
             if identity.user_id and prisma_client is not None
             else None
         )
-        stored: Final = (
-            LiteLLM_UserTable.model_validate(row.model_dump() if isinstance(row, BaseModel) else row)
-            if row is not None
-            else None
-        )
+        stored: Final = LiteLLM_UserTable.model_validate(row.model_dump()) if row is not None else None
         if stored and _SETTINGS.validate_python(getattr(stored, "metadata", None) or {}).get("scim_active") is False:
             raise AdminError("Gateway user is blocked.", 403)
         auth: Final = (
@@ -296,7 +297,7 @@ async def _authorize_hosted_caller(
                 for membership in stored.organization_memberships or ()
             )
         )
-        permissions: Final = get_admin_mcp_permissions(
+        permissions: Final = await get_admin_mcp_permissions(
             auth, request, tool, path, scoped=tool is None, org_admin=is_org_admin
         )
         if tool is not None and permissions.action_allowed is not True:
@@ -399,6 +400,7 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             "scheme": request.url.scheme,
             "headers": headers,
             ADMISSION_LEASE_SCOPE_KEY: request.scope.get(ADMISSION_LEASE_SCOPE_KEY),
+            WITHOUT_ROLES_SCOPE_KEY: True,
         }
         await app(gateway_scope, receive, send)
 

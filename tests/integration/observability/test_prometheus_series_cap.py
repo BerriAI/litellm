@@ -46,6 +46,8 @@ from integration._support.prometheus_series import (
 )
 from pydantic import JsonValue
 
+from tests.integration.caching.response_cache_case import await_entry, redis_store
+
 pytestmark = pytest.mark.timeout(240)
 
 CAP: Final = 3
@@ -200,15 +202,19 @@ class TestCapped:
             ), alias
 
     def test_cache_hits_past_the_cap_count_on_other(self, capped: CapRig) -> None:
-        """H8: the cache-hit twin: one populating call, hits from the warm keys, then a fourth key's hit on `other`."""
-        shared: Final = Call.new()
-        first, second, third = capped.warm
+        """H8: a hit in each caller's cache partition, with the fourth key's hit counted on `other`."""
         extra: Final = capped.key("h8")
+        calls: Final = tuple((key, Call.new()) for key in (*capped.warm, extra))
         capped.provider.drain()
         before: Final = scrape(capped.gateway)
-        for key in (first, first, second, third, extra):
-            response = capped.chat(key, shared)
-            assert response.status_code == 200 and shared.answer in response.text, response.text
+        with redis_store() as store:
+            for key, call in calls:
+                populated = capped.chat(key, call)
+                assert populated.status_code == 200 and call.answer in populated.text, populated.text
+                await_entry(store, call.marker)
+
+                cached = capped.chat(key, call)
+                assert cached.status_code == 200 and call.answer in cached.text, cached.text
         samples: Final = eventually(
             lambda: scrape(capped.gateway),
             lambda after: _grew(before, after, CACHE_HITS, 1) or extra.alias in alias_values(after, CACHE_HITS),
@@ -216,7 +222,7 @@ class TestCapped:
         )
         assert alias_values(samples, CACHE_HITS) == capped.warm_aliases
         assert overflow_total(samples, CACHE_HITS) - overflow_total(before, CACHE_HITS) == 1
-        assert received_markers(capped.provider).count(shared.marker) == 1
+        assert received_markers(capped.provider) == tuple(call.marker for _, call in calls)
 
     def test_both_workers_share_the_admitted_series(self, capped: CapRig) -> None:
         """H9: fresh connections reach both workers, and each worker's own sample file names only the warm aliases

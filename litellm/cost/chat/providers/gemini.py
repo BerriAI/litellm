@@ -4,28 +4,89 @@ This file is used to calculate the cost of the Gemini API.
 Handles the context caching for Gemini API.
 """
 
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, ClassVar, Final, Literal
 
-from litellm.cost.shared.utils import google_maps_grounding_requests
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from litellm.cost.shared.web_search_requests import google_maps_grounding_requests
 
 if TYPE_CHECKING:
     from litellm.types.utils import ModelInfo, Usage
 
 
-def cost_per_token(model: str, usage: "Usage", service_tier: str | None = None) -> tuple[float, float]:
+def cost_per_token(
+    model: str, usage: "Usage", service_tier: str | None = None, response: object | None = None
+) -> tuple[float, float]:
     """
     Calculates the cost per token for a given model, prompt tokens, and completion tokens.
 
     Follows the same logic as Anthropic's cost per token calculation.
     """
-    from litellm.cost.shared.utils import generic_cost_per_token
+    from litellm.cost.shared.token_cost import generic_cost_per_token
+    from litellm.utils import get_model_info
 
-    return generic_cost_per_token(
+    row: Final = get_model_info(model=model, custom_llm_provider="gemini")
+    prompt_cost, completion_cost = generic_cost_per_token(
         model=model,
         usage=usage,
         custom_llm_provider="gemini",
         service_tier=service_tier,
+        model_info=row,
     )
+    return prompt_cost, completion_cost + cost_per_generated_song(response, row)
+
+
+def cost_per_generated_song(response: object | None, model_info: "ModelInfo") -> float:
+    """
+    Lyria bills a flat price per generated song and reports no output tokens to bill, so the
+    song is read off the response. The row carries the price in ``output_cost_per_image``.
+    """
+    output_modalities: Final = model_info.get("supported_output_modalities") or ()
+    per_song: Final = model_info.get("output_cost_per_image")
+    if not per_song or "audio" not in output_modalities or "image" in output_modalities:
+        return 0.0
+    return per_song * _generated_songs(response)
+
+
+def _generated_songs(response: object | None) -> int:
+    from litellm.types.interactions import InteractionsAPIResponse
+    from litellm.types.utils import ModelResponse, TextCompletionResponse
+
+    if isinstance(response, TextCompletionResponse):
+        songs: Final = response.hidden_params.get("generated_audio_outputs", 0)
+        return songs if isinstance(songs, int) else 0
+    if isinstance(response, ModelResponse):
+        return sum(
+            1 for choice in response.choices if getattr(getattr(choice, "message", None), "audio", None) is not None
+        )
+    if isinstance(response, InteractionsAPIResponse):
+        streamed: Final = response.hidden_params.get("generated_audio_outputs", 0)
+        return sum(_audio_blocks(step) for step in response.steps or ()) or (
+            streamed if isinstance(streamed, int) else 0
+        )
+    return 0
+
+
+class _InteractionBlock(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
+
+    type: str | None = None
+
+
+class _InteractionOutputStep(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="ignore")
+
+    type: Literal["model_output"]
+    content: tuple[_InteractionBlock, ...] = ()
+
+
+def _audio_blocks(step: Mapping[str, object]) -> int:
+    try:
+        output: Final = _InteractionOutputStep.model_validate(step)
+    except ValidationError:
+        return 0
+    return sum(1 for block in output.content if block.type == "audio")
 
 
 def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> float:
@@ -41,9 +102,7 @@ def cost_per_web_search_request(usage: "Usage", model_info: "ModelInfo") -> floa
     ``model_info`` when available, falling back to $0.035 for models not
     yet updated in the pricing JSON.
     """
-    from litellm.cost.shared.utils import (
-        get_web_search_requests_from_usage,
-    )
+    from litellm.cost.shared.web_search_requests import get_web_search_requests_from_usage
     from litellm.types.utils import PromptTokensDetailsWrapper
 
     _DEFAULT_COST: Final = 35e-3

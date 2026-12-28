@@ -1901,7 +1901,6 @@ def test_azure_ai_flux2_image_gen_still_rejects_response_format() -> None:
 @pytest.mark.parametrize(
     "model",
     [
-        "amazon.nova-canvas-v1:0",
         "amazon.titan-image-generator-v2:0",
         "stability.sd3-5-large-v1:0",
         "stability.stable-diffusion-xl-v1",
@@ -2384,6 +2383,32 @@ def test_dropping_an_unsupported_thinking_logs_one_warning(
     ]
     assert len(drop_warnings) == 1
     assert all(fragment in drop_warnings[0] for fragment in ("'disabled'", "terra-ptu", "model_info.base_model"))
+
+
+class _RecordedWarnings:
+    def __init__(self) -> None:
+        self.messages: tuple[str, ...] = ()
+
+    def warning(self, msg: str, /, *args: object) -> None:
+        self.messages = (*self.messages, msg % args)
+
+
+def test_a_dropped_thinking_warning_goes_only_to_the_logger_the_caller_passes(
+    local_model_cost_map: None, caplog: pytest.LogCaptureFixture
+) -> None:
+    recorded: Final = _RecordedWarnings()
+
+    with caplog.at_level(logging.WARNING, logger="LiteLLM"):
+        get_optional_params(
+            model="terra-ptu",
+            custom_llm_provider="azure",
+            thinking={"type": "disabled"},
+            drop_params=True,
+            _litellm_reasoning_drop_logger=recorded,
+        )
+
+    assert len([message for message in recorded.messages if "Dropping thinking" in message]) == 1
+    assert not [record for record in caplog.records if "Dropping thinking" in record.getMessage()]
 
 
 @pytest.mark.parametrize(

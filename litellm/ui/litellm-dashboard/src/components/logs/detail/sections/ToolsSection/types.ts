@@ -3,8 +3,11 @@
  */
 
 export interface ToolDefinition {
-  type: string;
-  function: {
+  type?: string;
+  name?: string;
+  description?: string;
+  input_schema?: Record<string, unknown>;
+  function?: {
     name: string;
     description?: string;
     parameters?: Record<string, any>;
@@ -25,7 +28,7 @@ export interface ParsedTool {
   name: string;
   description: string;
   parameters: Record<string, any>;
-  called: boolean;
+  called: boolean | null; // null when a hosted call cannot be attributed to this row
   callData?: {
     id: string;
     name: string;

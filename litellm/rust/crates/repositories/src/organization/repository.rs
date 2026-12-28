@@ -4,6 +4,7 @@
 use litellm_db::Call;
 
 use super::queries::{self, Organization};
+use crate::database::DefaultSchema;
 use crate::{Database, Side};
 
 const FIND_ORGANIZATION: Call = Call {
@@ -36,14 +37,11 @@ impl OrganizationRepository {
         include_budget_table: bool,
     ) -> Result<Option<Organization>, litellm_db::Error> {
         self.database
-            .run(FIND_ORGANIZATION, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_organization(
-                    session.executor(),
-                    organization_id,
-                    include_budget_table,
-                )
-                .await
+            .run(FIND_ORGANIZATION, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_organization(db, organization_id, include_budget_table).await
+                    })
             })
             .await
     }
@@ -55,9 +53,11 @@ impl OrganizationRepository {
         alias: &str,
     ) -> Result<Vec<Organization>, litellm_db::Error> {
         self.database
-            .run(FIND_ORGANIZATIONS_BY_ALIAS, || async {
-                let mut session = self.database.open_session(Side::Read).await?;
-                queries::find_organizations_by_alias(session.executor(), alias).await
+            .run(FIND_ORGANIZATIONS_BY_ALIAS, || {
+                self.database
+                    .query(Side::Read, DefaultSchema::Public, async |db| {
+                        queries::find_organizations_by_alias(db, alias).await
+                    })
             })
             .await
     }

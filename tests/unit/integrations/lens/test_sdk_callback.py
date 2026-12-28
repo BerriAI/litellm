@@ -1,6 +1,7 @@
 import asyncio
+import json
 import logging
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Final
@@ -15,11 +16,18 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 import litellm
+from litellm.caching.caching import DualCache
 from litellm.integrations.arize.arize import ArizeLogger
+from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.lens.collection import CollectionSettings, CollectionState
 from litellm.integrations.lens.sdk_callback import LensLogger
 from litellm.integrations.opentelemetry import OpenTelemetryConfig
 from litellm.litellm_core_utils.litellm_logging import Logging, build_custom_logger_compatible_class
+from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+from litellm.proxy._types import LiteLLMPromptInjectionParams
 from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
+from litellm.proxy.hooks.prompt_injection_detection import OPTIONAL_PromptInjectionDetection
+from litellm.proxy.utils import ProxyLogging
 from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth
 
 
@@ -367,3 +375,453 @@ def test_trace_agent_exports_the_named_root_and_requests_to_lens(
     )
     assert {span.trace_id for span in spans} == {agent.trace_id}
     assert preset_exporter.get_finished_spans() == ()
+
+
+def _gateway_request(caller: UserAPIKeyAuth) -> dict[str, object]:
+    return {
+        "litellm_params": {"litellm_session_id": "conversation-1", "metadata": {"user_api_key_auth": caller}},
+        "standard_logging_object": {
+            "call_type": "completion",
+            "metadata": {
+                "user_api_key_hash": "hashed-key",
+                "user_api_key_team_id": "team-1",
+                "user_api_key_user_id": "user-1",
+                "user_api_key_org_id": "org-1",
+            },
+        },
+        "model": "test-model",
+        "optional_params": {},
+        "messages": [{"role": "user", "content": "lens-private-prompt"}],
+        "additional_args": {"complete_input_dict": {"prompt": "lens-private-prompt"}},
+        "original_response": '{"text": "lens-private-response"}',
+    }
+
+
+_START: Final = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_END: Final = datetime(2026, 1, 1, second=1, tzinfo=timezone.utc)
+
+
+def test_the_gateways_own_logger_sends_one_span_filed_under_the_requests_owner_and_conversation(
+    lens_collection: Callable[..., CollectionState], requests_mock: requests_mock.Mocker
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=True))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+
+    logger.log_success_event(_gateway_request(UserAPIKeyAuth(api_key="hashed-key")), None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    assert endpoint.last_request.headers["Authorization"] == "Bearer gateway-service-credential"
+    spans: Final = tuple(_spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body)))
+    assert tuple(span.name for span in spans) == ("litellm_request",)
+    sent: Final = {attribute.key: attribute.value.string_value for attribute in spans[0].attributes}
+    assert {
+        name: sent.get(name)
+        for name in (
+            "litellm.api_key.hash",
+            "litellm.team.id",
+            "litellm.metadata.user_api_key_user_id",
+            "litellm.metadata.user_api_key_org_id",
+            "session.id",
+        )
+    } == {
+        "litellm.api_key.hash": "hashed-key",
+        "litellm.team.id": "team-1",
+        "litellm.metadata.user_api_key_user_id": "user-1",
+        "litellm.metadata.user_api_key_org_id": "org-1",
+        "session.id": "conversation-1",
+    }
+
+
+@pytest.mark.parametrize(
+    ("saved", "configured", "carries_text"),
+    ((True, False, True), (False, True, False)),
+    ids=("switch-on-over-a-config-that-says-off", "switch-off-over-a-config-that-says-on"),
+)
+def test_the_saved_capture_switch_decides_message_text_once_a_default_is_saved(
+    saved: bool,
+    configured: bool,
+    carries_text: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=saved))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger(
+        "https://lens.example", "gateway-service-credential", {"message_logging": configured}, sends_as_gateway=True
+    )
+
+    logger.log_success_event(_gateway_request(UserAPIKeyAuth(api_key="hashed-key")), None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    assert (b"lens-private-prompt" in endpoint.last_request.body) is carries_text
+
+
+def test_a_configured_callback_stops_exporting_once_the_gateway_manages_collection(
+    lens_collection: Callable[..., CollectionState], requests_mock: requests_mock.Mocker
+) -> None:
+    configured_endpoint: Final = requests_mock.post("https://gateway.example/v1/traces", content=b"")
+    gateway_endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    configured: Final = LensLogger("https://gateway.example", "test-tracing-key")
+    gateway: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+
+    lens_collection(CollectionSettings())
+    configured.log_success_event(dict(request), None, _START, _END)
+    assert configured._tracer_provider.force_flush()
+    assert configured_endpoint.call_count == 1
+
+    lens_collection(CollectionSettings(mode="everyone"))
+    configured.log_success_event(dict(request), None, _START, _END)
+    gateway.log_success_event(dict(request), None, _START, _END)
+    assert configured._tracer_provider.force_flush()
+    assert gateway._tracer_provider.force_flush()
+    assert (configured_endpoint.call_count, gateway_endpoint.call_count) == (1, 1)
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_a_failed_request_keeps_its_error_class_and_code_but_not_its_error_text_while_capture_is_off(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+    failure: Final = {
+        **request,
+        "exception": ValueError("provider rejected: lens-private-error-text"),
+        "standard_logging_object": {
+            **request["standard_logging_object"],
+            "error_information": {
+                "error_code": "400",
+                "error_class": "BadRequestError",
+                "llm_provider": "openai",
+                "error_message": "provider rejected: lens-private-error-text",
+                "traceback": "Traceback: lens-private-stack-text",
+            },
+        },
+    }
+
+    logger.log_failure_event(failure, None, _START, _END)
+
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert b"BadRequestError" in body and b"openai" in body
+    assert (b"lens-private-error-text" in body, b"lens-private-stack-text" in body) == (captures, captures)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+async def test_proxy_failure_span_respects_the_gateway_capture_switch(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "<API_KEY>", sends_as_gateway=True)
+    with TracerProvider().get_tracer("proxy").start_as_current_span("proxy-request") as parent:
+        await logger.async_post_call_failure_hook(
+            {}, ValueError("provider rejected: private prompt excerpt"), UserAPIKeyAuth(parent_otel_span=parent)
+        )
+
+    assert logger._tracer_provider.force_flush()
+    assert (b"private prompt excerpt" in endpoint.last_request.body) is captures
+
+
+class _RequestsSeen(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.litellm_params: Final[list[object]] = []  # mutable-ok: records what a callback is handed
+
+    async def async_log_success_event(
+        self, kwargs: Mapping[str, object], response_obj: object, start_time: object, end_time: object
+    ) -> None:
+        self.litellm_params.append(kwargs.get("litellm_params"))
+
+
+@pytest.mark.asyncio
+async def test_the_moderator_respects_the_callers_collection_rule(
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lens_collection(
+        CollectionSettings(mode="everyone", message_content=True, rules={"organization:private-org": False})
+    )
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "<API_KEY>", sends_as_gateway=True)
+    detector: Final = OPTIONAL_PromptInjectionDetection(
+        prompt_injection_params=LiteLLMPromptInjectionParams(
+            heuristics_check=False,
+            llm_api_check=True,
+            llm_api_name="moderator",
+            llm_api_system_prompt="Return SAFE or UNSAFE.",
+            llm_api_fail_call_string="UNSAFE",
+        )
+    )
+    detector.update_environment(
+        router=litellm.Router(
+            model_list=[
+                {
+                    "model_name": "moderator",
+                    "litellm_params": {"model": "openai/gpt-4o", "api_key": "<API_KEY>", "mock_response": "SAFE"},
+                }
+            ]
+        )
+    )
+    other_callbacks: Final = _RequestsSeen()
+    monkeypatch.setattr(litellm, "callbacks", [detector, logger, other_callbacks])
+    monkeypatch.setattr(litellm, "_async_success_callback", [logger, other_callbacks])
+    proxy: Final = ProxyLogging(user_api_key_cache=DualCache())
+
+    for org, prompt in (("public-org", "public moderator input"), ("private-org", "private moderator input")):
+        await proxy.during_call_hook(
+            data={"model": "moderated", "messages": [{"role": "user", "content": prompt}]},
+            user_api_key_dict=UserAPIKeyAuth(org_id=org),
+            call_type="acompletion",
+        )
+    await GLOBAL_LOGGING_WORKER.flush()
+    assert logger._tracer_provider.force_flush()
+    exported: Final = tuple(request.body for request in endpoint.request_history)
+    assert any(b"public moderator input" in body for body in exported)
+    assert not any(b"private moderator input" in body for body in exported)
+    assert len(other_callbacks.litellm_params) == 2
+    for params in other_callbacks.litellm_params:
+        assert "LensLoggingPolicy" not in repr(params)
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_a_gateway_trace_names_tool_calls_but_quotes_them_only_while_capture_is_on(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", raising=False)
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "gateway-service-credential", sends_as_gateway=True)
+    request: Final = _gateway_request(UserAPIKeyAuth(api_key="hashed-key"))
+    quoted: Final = (
+        b"lens-private-tool-argument",
+        b"lens-private-tool-result",
+        b"lens-private-template-input",
+        b"lens-private-search-query",
+        b"lens-private-search-result",
+    )
+
+    logger.log_success_event(
+        {
+            **request,
+            "standard_logging_object": {
+                **request["standard_logging_object"],
+                "metadata": {
+                    **request["standard_logging_object"]["metadata"],
+                    "mcp_tool_call_metadata": {
+                        "name": "ticket-search",
+                        "arguments": {"query": "lens-private-tool-argument"},
+                        "result": "lens-private-tool-result",
+                    },
+                    "prompt_management_metadata": {
+                        "prompt_id": "support-reply",
+                        "prompt_variables": {"customer_message": "lens-private-template-input"},
+                        "prompt_integration": "dotprompt",
+                    },
+                    "vector_store_request_metadata": [
+                        {
+                            "vector_store_id": "handbook-store",
+                            "query": "lens-private-search-query",
+                            "vector_store_search_response": {"data": ["lens-private-search-result"]},
+                        }
+                    ],
+                },
+            },
+        },
+        None,
+        _START,
+        _END,
+    )
+
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert b"ticket-search" in body and b"support-reply" in body and b"handbook-store" in body
+    assert tuple(text in body for text in quoted) == (captures,) * len(quoted)
+    assert b"hashed-key" in body
+
+
+@pytest.mark.parametrize(
+    ("content", "user_agent", "is_title"),
+    (
+        ("<session>Read a file</session>", "claude-cli/1.0", True),
+        ([{"type": "text", "text": "<session>Read a file</session>"}], "claude-cli/1.0", True),
+        ("Give my document a title", "claude-cli/1.0", False),
+        ("<session>Read a file</session>", "sample-client", False),
+    ),
+)
+def test_only_claude_background_titles_are_marked(
+    content: object,
+    user_agent: str,
+    is_title: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=True))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    messages: Final = [{"role": "user", "content": content}]
+    body: Final = {
+        "output_config": {"format": {"schema": {"properties": {"title": {"type": "string"}}}}},
+        "messages": messages,
+    }
+    request: Final = {
+        "litellm_params": {"proxy_server_request": {"headers": {"user-agent": user_agent}, "body": body}},
+        "messages": messages,
+        "standard_logging_object": {"metadata": {}, "call_type": "anthropic_messages"},
+    }
+    logger.log_success_event(request, litellm.ModelResponse(), _START, _END)
+    assert logger._tracer_provider.force_flush()
+    span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(endpoint.last_request.body)))
+    attributes: Final = {item.key: item.value.string_value for item in span.attributes}
+    assert (attributes.get("query_source_safe") == "generate_session_title") is is_title
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+def test_gateway_keeps_anthropic_tool_result_error_flags(
+    captures: bool,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    content: Final = [{"type": "text", "text": "sample tool output"}]
+    results: Final = [
+        {"type": "tool_result", "tool_use_id": call_id, "content": content, "is_error": failed}
+        for call_id, failed in (("first-call", True), ("second-call", False))
+    ]
+    request: Final = {
+        "standard_logging_object": {"metadata": {}, "call_type": "anthropic_messages"},
+        "messages": [{"role": "user", "content": results}],
+        "litellm_params": {},
+    }
+    logger.log_success_event(request, litellm.ModelResponse(), _START, _END)
+    assert logger._tracer_provider.force_flush()
+    wire: Final = endpoint.last_request.body
+    span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(wire)))
+    attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+    if not captures:
+        assert "gen_ai.input.messages" not in attributes
+        assert b"sample tool output" not in wire
+        return
+    messages: Final = json.loads(attributes["gen_ai.input.messages"])
+    assert [(message["tool_call_id"], message["parts"]) for message in messages] == [
+        (
+            result["tool_use_id"],
+            [
+                {
+                    "type": "tool_call_response",
+                    "id": result["tool_use_id"],
+                    "response": {"content": content, "is_error": result["is_error"]},
+                }
+            ],
+        )
+        for result in results
+    ]
+
+
+@pytest.mark.parametrize("captures", (False, True), ids=("capture-off", "capture-on"))
+@pytest.mark.parametrize("native", ("responses", "custom", "anthropic"))
+def test_gateway_model_span_keeps_the_client_call_and_reported_result(
+    captures: bool,
+    native: str,
+    lens_collection: Callable[..., CollectionState],
+    requests_mock: requests_mock.Mocker,
+) -> None:
+    lens_collection(CollectionSettings(mode="everyone", message_content=captures))
+    endpoint: Final = requests_mock.post("https://lens.example/v1/traces", content=b"")
+    logger: Final = LensLogger("https://lens.example", "example-service-key", sends_as_gateway=True)
+    custom: Final = native == "custom"
+    call: Final = {
+        "type": "custom_tool_call" if custom else "function_call",
+        "call_id": "file-a",
+        "name": "read",
+        ("input" if custom else "arguments"): "file.txt",
+    }
+    history: Final = (
+        [
+            {
+                "role": "assistant",
+                "content": [{"type": "tool_use", "id": "file-a", "name": "read", "input": "file.txt"}],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "file-a", "content": "file-result"},
+                    {"type": "text", "text": "Next question"},
+                ],
+            },
+        ]
+        if native == "anthropic"
+        else [
+            call,
+            {"type": call["type"] + "_output", "call_id": "file-a", "output": "file-result"},
+            {"role": "user", "content": "Next question"},
+        ]
+    )
+    request: Final = {
+        "standard_logging_object": {
+            "metadata": {},
+            "call_type": "anthropic_messages" if native == "anthropic" else "aresponses",
+        },
+        "messages": history,
+        "litellm_params": {},
+    }
+    response: Final = (
+        litellm.ModelResponse(
+            choices=[
+                {
+                    "message": {
+                        "role": "assistant",
+                        "tool_calls": [
+                            {"id": "file-a", "function": {"name": "read", "arguments": "file.txt"}, "type": "function"}
+                        ],
+                    }
+                }
+            ]
+        )
+        if native == "anthropic"
+        else {"output": [call]}
+    )
+    logger.log_success_event(request, response, _START, _END)
+    assert logger._tracer_provider.force_flush()
+    body: Final = endpoint.last_request.body
+    assert (b"file-result" in body) is captures
+    assert (b"file.txt" in body) is captures
+    if captures:
+        span: Final = next(_spans_in_batch(ExportTraceServiceRequest.FromString(body)))
+        attributes: Final = {attribute.key: attribute.value.string_value for attribute in span.attributes}
+        assert attributes["lens.capture.source"] == "gateway"
+        issued, result, followup = json.loads(attributes["gen_ai.input.messages"])
+        assert issued["tool_calls"][0]["id"] == result["tool_call_id"] == "file-a"
+        assert result == {
+            "role": "tool",
+            "parts": [{"type": "text", "content": "file-result"}],
+            "tool_call_id": "file-a",
+        }
+        assert followup["role"] == "user"
+        assert "Next question" in str(followup["parts"])
+        output: Final = json.loads(attributes["gen_ai.output.messages"])[0]
+        if native == "anthropic":
+            assert output["tool_calls"][0]["id"] == "file-a"
+            assert output["tool_calls"][0]["function"] == {"name": "read", "arguments": "file.txt"}
+        else:
+            assert output["parts"] == [{"type": "tool_call", "id": "file-a", "name": "read", "arguments": "file.txt"}]
