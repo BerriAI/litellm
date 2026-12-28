@@ -18,7 +18,7 @@ class PermissionResponse(BaseModel):
 
     name: Permission
     description: str
-    trusted: bool = Field(description="Gives real power over the gateway, so grant it with care")
+    sensitive: bool = Field(description="Gives real power over the gateway, so grant it with care")
 
 
 class RoleResponse(BaseModel):

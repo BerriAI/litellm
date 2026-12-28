@@ -10,7 +10,7 @@ import { DataTable } from "@/components/shared/DataTable";
 import { ErrorState } from "@/components/shared/ErrorState";
 import { Button } from "@/components/ui/button";
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
-import type { Role } from "@/lib/http/rolesPaths";
+import type { Role } from "@/app/(dashboard)/hooks/roles/types";
 import { cn } from "@/lib/cva.config";
 import { toast } from "@/lib/toast";
 

@@ -24,6 +24,7 @@ from litellm.proxy.mcp_server.mcp_server_manager import global_mcp_server_manage
 from litellm.proxy.mcp_server.memory_tools import MEMORY_ID, BuiltinMemoryServer
 from litellm.types.mcp import MCPTransport
 from litellm.types.mcp_server.mcp_server_manager import MCPServer
+from tests.unit.proxy.management.roles.role_switch import switch_roles
 
 SECRET: Final = "zq-stored-secret"
 READ: Final = frozenset({Permission.MCP_SERVER_READ})
@@ -91,13 +92,13 @@ def upstream(monkeypatch: pytest.MonkeyPatch) -> Upstream:
 
 @pytest.fixture(autouse=True)
 def _registry(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "true")
     monkeypatch.setattr(global_mcp_server_manager, "registry", {"other": _server("other")})
     monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {})
     monkeypatch.setattr(
         proxy_server, "prisma_client", SimpleNamespace(db=SimpleNamespace(litellm_mcpservertable=NoRows()))
     )
     monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": []})  # no catalog reload
+    switch_roles(monkeypatch, True)
 
 
 def _caller(*permissions: Permission, **fields: object) -> UserAPIKeyAuth:
@@ -177,10 +178,11 @@ def rows(monkeypatch: pytest.MonkeyPatch) -> Rows:
 
 
 @pytest.mark.parametrize("sees", [frozenset[Permission](), READ])
-def test_a_role_that_changes_toolsets_is_told_which_listed_servers_it_may_add(
-    sees: frozenset[Permission], rows: Rows
+@pytest.mark.parametrize("saves", [Permission.MCP_TOOLSET_CREATE, Permission.MCP_TOOLSET_UPDATE])
+def test_a_role_that_saves_toolsets_is_told_which_listed_servers_it_may_add(
+    saves: Permission, sees: frozenset[Permission], rows: Rows
 ) -> None:
-    marks: Final = _marks(_caller(Permission.MCP_TOOLSET_WRITE, *sees))
+    marks: Final = _marks(_caller(saves, *sees))
 
     assert marks == ({"other": True, BUILT_IN: False} if sees else {BUILT_IN: False})
 
@@ -209,8 +211,13 @@ def test_a_view_only_admin_gets_the_accounts_and_the_mark(rows: Rows, monkeypatc
 
 @pytest.mark.parametrize(
     "caller",
-    [_caller(), _caller(Permission.MCP_SERVER_READ), _caller(user_role=LitellmUserRoles.PROXY_ADMIN)],
-    ids=["no-role", "other-permission", "proxy-admin"],
+    [
+        _caller(),
+        _caller(Permission.MCP_SERVER_READ),
+        _caller(Permission.MCP_TOOLSET_DELETE),
+        _caller(user_role=LitellmUserRoles.PROXY_ADMIN),
+    ],
+    ids=["no-role", "other-permission", "only-deletes", "proxy-admin"],
 )
 def test_nobody_else_gets_the_mark_or_an_extra_read(caller: UserAPIKeyAuth, rows: Rows) -> None:
     assert _marks(caller) == {}
@@ -220,7 +227,7 @@ def test_nobody_else_gets_the_mark_or_an_extra_read(caller: UserAPIKeyAuth, rows
 def test_a_list_whose_marks_cannot_be_read_is_answered_without_them(rows: Rows) -> None:
     rows.fails = True
 
-    assert _marks(_caller(Permission.MCP_TOOLSET_WRITE)) == {}
+    assert _marks(_caller(Permission.MCP_TOOLSET_CREATE)) == {}
 
 
 def test_the_list_shows_every_server_to_server_read_without_its_secrets() -> None:
@@ -328,7 +335,7 @@ def test_tools_of_an_unknown_server_is_not_found() -> None:
 
 
 def test_the_tools_route_does_not_exist_while_roles_are_off(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ENABLE_ROLES", "false")
+    switch_roles(monkeypatch, False)
     assert _get(_caller(user_role=LitellmUserRoles.PROXY_ADMIN), TOOLS) == (404, {"detail": "Not Found"})
 
 
