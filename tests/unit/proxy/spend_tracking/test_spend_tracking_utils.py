@@ -393,6 +393,28 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     assert ("stored prompt" in error["error_message"]) is not no_log, error
 
 
+@pytest.mark.parametrize("client_value", ["client supplied text", 7, ["a", "b"], True])
+def test_spend_row_is_built_when_request_metadata_carries_a_non_object_error_information(
+    client_value: object,
+) -> None:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "litellm_call_id": "non-object-error-information",
+            "call_type": "pass_through_endpoint",
+            "response_cost": 0.01,
+            "litellm_params": {"metadata": {"error_information": client_value}},
+        },
+        response_obj={},
+        start_time=now,
+        end_time=now,
+    )
+
+    assert payload["spend"] == 0.01
+    assert json.loads(payload["metadata"])["error_information"] == client_value
+
+
 @pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
 def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     monkeypatch: pytest.MonkeyPatch, excluded_field: str

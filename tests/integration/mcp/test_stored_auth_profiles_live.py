@@ -59,7 +59,7 @@ _DEFAULT: Final = b"Bearer default-bearer"
 
 
 def _signing_value() -> str:
-    return os.environ["LITELLM_SALT_KEY"]
+    return os.environ.get("LITELLM_SALT_KEY", "sk-integration-salt")
 
 
 @contextmanager
