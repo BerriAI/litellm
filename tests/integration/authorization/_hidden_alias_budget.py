@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from types import MappingProxyType
 from typing import Final
@@ -395,9 +395,10 @@ def alias_rig() -> Generator[AliasRig]:
                 frames=tuple(f"event: {event['type']}\ndata: {json.dumps(event)}" for event in _RESPONSE_EVENTS),
             ),
         )
+        workers: Final = int(os.environ.get("INTEGRATION_PROXY_WORKERS", "1"))
         rig: Final = AliasRig(
-            gateway=gateway,
-            peer=Gateway(peer_client, gateway.key, gateway.upstream_url),
+            gateway=replace(gateway, workers=workers),
+            peer=Gateway(peer_client, gateway.key, gateway.upstream_url, workers=workers),
             free=free,
             paid=paid,
             failing_free=failing_free,

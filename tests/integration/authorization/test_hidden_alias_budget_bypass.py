@@ -23,6 +23,7 @@ from integration._support.client import Gateway, Scenario, eventually, object_va
 from integration._support.database import write_rows
 from integration._support.process import group_members, owned_proxy, owned_proxy_process
 from integration._support.wire import Reply, Request, wire_server
+from integration._support.worker_readiness import wait_for_worker_response
 from integration.authorization._hidden_alias_budget import (
     BUDGET,
     BUDGET_EXCEEDED,
@@ -39,6 +40,7 @@ from integration.authorization._hidden_alias_budget import (
     async_openai_client,
     base_url,
     budget_refusal_error_type,
+    chat_body,
     chat_statuses,
     clear_provider_script,
     error_type,
@@ -547,18 +549,15 @@ def _serving_deployment(candidate: Gateway, model: str) -> str | None:
     return response.headers.get("x-litellm-model-id") if response.status_code == 200 else None
 
 
-def _routes_alike(candidate: Gateway, name: str, target: str) -> bool:
-    served: Final = _serving_deployment(candidate, name)
-    return served is not None and served == _serving_deployment(candidate, target)
-
-
 def _await_alias(candidate: Gateway, name: str, target: str) -> None:
     """Wait until ``candidate`` serves ``name`` from ``target``'s deployment.
 
     ``/router/settings`` answers from the stored config before a replica's next reload applies it, and a
     shadowing alias's name answers 200 either way, so the serving deployment is the only signal on the wire.
     """
-    eventually(lambda: _routes_alike(candidate, name, target), bool, seconds=90)
+    route: Final = eventually(lambda: _serving_deployment(candidate, target), bool, seconds=90)
+    assert route is not None
+    _await_route(candidate, name, route)
 
 
 def _shadowing_alias(
@@ -646,7 +645,7 @@ def test_hidden_alias_shadow_chain_is_judged_by_the_deployment_it_is_served_from
 
 
 def _await_route(candidate: Gateway, name: str, route: str) -> None:
-    eventually(lambda: _serving_deployment(candidate, name), lambda served: served == route, seconds=90)
+    _await_served_within(candidate, name, frozenset({route}))
 
 
 def _deployment_named(rig: AliasRig, scenario: Scenario, name: str, **parameters: JsonValue) -> str:
@@ -887,7 +886,20 @@ async def test_exhausted_key_is_refused_on_shadowing_alias_through_streamed_anth
 
 
 def _await_served_within(candidate: Gateway, name: str, deployments: frozenset[str]) -> None:
-    eventually(lambda: _serving_deployment(candidate, name), lambda served: served in deployments, seconds=90)
+    if candidate.workers == 1:
+        eventually(lambda: _serving_deployment(candidate, name), lambda served: served in deployments, seconds=90)
+        return
+
+    def probe(client: httpx.Client) -> httpx.Response:
+        marker: Final = "route-" + uuid.uuid4().hex
+        return client.post("/v1/chat/completions", json=chat_body(name, marker), headers=spend_marker(marker))
+
+    wait_for_worker_response(
+        candidate,
+        candidate.workers,
+        probe,
+        lambda response: response.status_code == 200 and response.headers.get("x-litellm-model-id") in deployments,
+    )
 
 
 def _assert_served_by(

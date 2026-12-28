@@ -37,6 +37,19 @@ def wait_for_worker_readiness(
 def wait_for_worker_view(
     gateway: Gateway, path: str, workers: int, ready: Callable[[dict[str, JsonValue]], bool]
 ) -> None:
+    def observe(response: httpx.Response) -> bool:
+        assert response.status_code == 200, response.text
+        return ready(JSON_OBJECT.validate_json(response.content))
+
+    wait_for_worker_response(gateway, workers, lambda client: client.get(path), observe)
+
+
+def wait_for_worker_response(
+    gateway: Gateway,
+    workers: int,
+    send: Callable[[httpx.Client], httpx.Response],
+    ready: Callable[[httpx.Response], bool],
+) -> None:
     seconds: Final = 30 if workers == 1 else PROXY_CONFIG_RELOAD_INTERVAL_SECONDS * 2 + 30
     headers: Final = {"Authorization": f"Bearer {gateway.key}"}
 
@@ -47,17 +60,17 @@ def wait_for_worker_view(
                 timeout=seconds,
                 trust_env=False,
                 verify=False,
+                headers=headers,
             ) as client:
-                debug_response: Final = client.get("/debug/memory/summary", headers=headers)
-                response: Final = client.get(path, headers=headers)
+                debug_response: Final = client.get("/debug/memory/summary")
+                response: Final = send(client)
             assert debug_response.status_code == 200, debug_response.text
-            assert response.status_code == 200, response.text
             assert debug_response.extensions.get("network_stream") is not None
             assert debug_response.extensions.get("network_stream") is response.extensions.get("network_stream")
             debug_body: Final = JSON_OBJECT.validate_json(debug_response.content)
             worker_pid: Final = debug_body.get("worker_pid")
             assert isinstance(worker_pid, int), debug_body
-            yield worker_pid, ready(JSON_OBJECT.validate_json(response.content))
+            yield worker_pid, ready(response)
 
     initial: Final[Mapping[int, bool]] = MappingProxyType({})
     observations: Final = islice(accumulate(readbacks(), _record_latest_readback, initial=initial), 1, None)
