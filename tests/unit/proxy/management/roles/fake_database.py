@@ -4,9 +4,20 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Final
 
+from fastapi.testclient import TestClient
+
 
 def problem(response: object) -> tuple[int, str]:
     return response.status_code, response.json()["type"].rsplit(":", 1)[-1]
+
+
+def from_template(client: TestClient, template: str) -> str:
+    """The id of a new role saved as the template filled it."""
+    path: Final = "/management/v1/roles"
+    body: Final = next(each for each in client.get(path).json()["templates"] if each["name"] == template)
+    created: Final = client.post(path, json=body)
+    assert created.status_code == 201, created.text
+    return created.json()["role_id"]
 
 
 def _refusal(code: str) -> Exception:

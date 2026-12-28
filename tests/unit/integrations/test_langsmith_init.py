@@ -1184,3 +1184,51 @@ async def test_runs_logged_during_an_upload_follow_it_only_when_it_was_a_full_ba
         if logger._flush_task is not None:
             logger._flush_task.cancel()
             await asyncio.gather(logger._flush_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_run_that_completes_a_batch_is_uploaded_when_a_follow_up_upload_sent_part_of_it_early(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    first_upload_started: Final = asyncio.Event()
+    first_upload_may_finish: Final = asyncio.Event()
+
+    async def hold_the_first_upload(request: httpx.Request) -> httpx.Response:
+        if not first_upload_started.is_set():
+            first_upload_started.set()
+            await first_upload_may_finish.wait()
+        return httpx.Response(202)
+
+    route: Final = respx_mock.post("https://langsmith.example/api/v1/runs/batch").mock(
+        side_effect=hold_the_first_upload
+    )
+    logger: Final = LangsmithLogger(langsmith_api_key="key", langsmith_base_url="https://langsmith.example")
+    logger.async_httpx_client = AsyncHTTPHandler()
+    logger.batch_size = 2
+
+    def log(name: str) -> asyncio.Task[None]:
+        return asyncio.create_task(
+            logger.async_log_success_event(_sync_event(name), None, datetime.now(), datetime.now())
+        )
+
+    async def log_four_runs_with_the_third_during_the_first_upload() -> None:
+        first_upload: Final = [log("a"), log("b")]
+        await first_upload_started.wait()
+        await log("third")
+        first_upload_may_finish.set()
+        await asyncio.gather(*first_upload)
+        assert logger._follow_up_flush is not None, "the third run should start a follow-up upload"
+        await logger._follow_up_flush
+        await log("fourth")
+
+    try:
+        await asyncio.wait_for(log_four_runs_with_the_third_during_the_first_upload(), timeout=5)
+
+        assert _sent_names(route) == [["a", "b"], ["third"], ["fourth"]]
+        assert logger.log_queue == [], "the fourth run completes the second batch of two, so nothing waits for the timer"
+    finally:
+        first_upload_may_finish.set()
+        if logger._flush_task is not None:
+            logger._flush_task.cancel()
+            await asyncio.gather(logger._flush_task, return_exceptions=True)
