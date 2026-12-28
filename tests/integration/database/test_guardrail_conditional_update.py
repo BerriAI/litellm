@@ -8,7 +8,11 @@ import psycopg
 import pytest
 import pytest_asyncio
 
-from litellm.proxy.guardrails.guardrail_registry import GuardrailChangedMeanwhileError, GuardrailRegistry
+from litellm.proxy.guardrails.guardrail_registry import (
+    GuardrailChangedMeanwhileError,
+    GuardrailNotFoundError,
+    GuardrailRegistry,
+)
 from litellm.proxy.utils import PrismaClient
 from litellm.types.guardrails import Guardrail
 from tests.integration._support.client import eventually
@@ -118,3 +122,46 @@ async def test_an_update_without_a_version_makes_an_earlier_read_stale(
         await _save(client, guardrail_id, name, "stale", read_at)
 
     assert (await _read(client, guardrail_id))["guardrail_info"] == {"description": "unconditional"}
+
+
+async def _replaces_a_simultaneous_save(client: PrismaClient, guardrail_id: str, name: str) -> bool:
+    """True when a save from the version an earlier save answered with replaced a save that started alongside it."""
+    read_at: Final = (await _read(client, guardrail_id))["updated_at"]
+    mine, _ = await asyncio.gather(
+        _save(client, guardrail_id, name, "mine", read_at),
+        _REGISTRY.update_guardrail_in_db(guardrail_id, _guardrail(name, "other"), client),
+        return_exceptions=True,
+    )
+    if isinstance(mine, BaseException) or (await _read(client, guardrail_id))["guardrail_info"] != {
+        "description": "other"
+    }:
+        return False
+    try:
+        await _save(client, guardrail_id, name, "again", mine["updated_at"])
+    except GuardrailChangedMeanwhileError:
+        return False
+    return True
+
+
+@pytest.mark.asyncio
+async def test_a_save_in_the_same_millisecond_makes_the_version_before_it_stale(
+    stored: tuple[PrismaClient, str, str],
+) -> None:
+    client, guardrail_id, name = stored
+
+    replaced: Final = [await _replaces_a_simultaneous_save(client, guardrail_id, name) for _ in range(200)]
+
+    assert sum(replaced) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_conditional_update_of_a_deleted_guardrail_is_not_found() -> None:
+    name: Final = f"integration-conditional-{uuid.uuid4().hex}"
+    async with connected_proxy_prisma() as client:
+        created: Final = await _REGISTRY.add_guardrail_to_db(_guardrail(name, "created"), client)
+        guardrail_id: Final = str(created["guardrail_id"])
+        read_at: Final = (await _read(client, guardrail_id))["updated_at"]
+        await _REGISTRY.delete_guardrail_from_db(guardrail_id, client)
+
+        with pytest.raises(GuardrailNotFoundError, match=f"Guardrail not found, passed guardrail_id={guardrail_id}"):
+            await _save(client, guardrail_id, name, "after delete", read_at)

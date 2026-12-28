@@ -10,20 +10,12 @@ import yaml
 from integration._support.client import Gateway
 from integration._support.database import read_rows
 from integration._support.mcp import ARTIFACTS_SERVER_ID, forget_mcp
-from integration._support.process import OwnedState, owned_proxy
+from integration._support.process import owned_proxy
 
 pytestmark: Final = pytest.mark.shares_worker_state
 
 INSTALL: Final = "/v1/mcp/server/install"
 GITHUB_URL: Final = "https://api.githubcopilot.com/mcp/"
-CATALOG_ON: Final = {"LITELLM_ENABLE_MCP_CATALOG": "true"}
-
-
-@pytest.fixture(scope="module")
-def gateway(session_gateway: Gateway, tmp_path_factory: pytest.TempPathFactory) -> Iterator[Gateway]:
-    directory: Final = tmp_path_factory.mktemp("catalog")
-    with owned_proxy(session_gateway, directory, CATALOG_ON, state=OwnedState.SHARED_WITH_WORKER) as owned:
-        yield owned
 
 
 def _install(gateway: Gateway, body: Mapping[str, object], key: str | None = None) -> httpx.Response:
@@ -124,6 +116,7 @@ def test_a_rejected_submission_does_not_block_its_url(gateway: Gateway) -> None:
             headers={"x-litellm-api-key": key},
         )
         assert submitted.status_code in (200, 201), submitted.text
+        assert submitted.json().get("needs_oauth_client") is None
         identity: Final = submitted.json()["server_id"]
         assert gateway.request("GET", "/v1/mcp/server/submissions").status_code == 200
         rejected: Final = gateway.request("PUT", f"/v1/mcp/server/{identity}/reject", {"review_notes": "no"})
@@ -169,6 +162,43 @@ def test_a_request_cannot_carry_a_url(gateway: Gateway) -> None:
     assert _stored("notion") == []
 
 
+def test_the_list_names_the_catalog_entry_whose_client_is_missing(gateway: Gateway) -> None:
+    assert _install(gateway, {"servers": ["github", "gmail", "notion", "deepwiki"], "allow_all_keys": True}).is_success
+    servers: Final = _listed(gateway)
+    assert {alias: servers[alias].get("needs_oauth_client") for alias in ("github", "gmail", "notion", "deepwiki")} == {
+        "github": "github",
+        "gmail": "gmail",
+        "notion": None,
+        "deepwiki": None,
+    }
+    with gateway.scenario() as scenario:
+        user_key: Final = scenario.key(user_id=scenario.user(user_role="internal_user"))
+        assert _listed(gateway, user_key)["github"].get("needs_oauth_client") is None
+
+
+@pytest.mark.parametrize(("name", "kept"), [("github", "scopes"), ("zoom", "token_endpoint_auth_method")])
+def test_adding_the_client_clears_the_flag_and_keeps_the_vendor_settings(
+    gateway: Gateway, name: str, kept: str
+) -> None:
+    assert _install(gateway, {"servers": [name]}).is_success
+    server: Final = _listed(gateway)[name]
+    installed: Final = _stored(name)[0]["credentials"]
+    saved: Final = gateway.request(
+        "PUT",
+        "/v1/mcp/server",
+        {"server_id": server["server_id"], "credentials": {"client_id": "customer-app", "client_secret": "<SECRET>"}},
+    )
+    assert saved.is_success, saved.text
+    assert "<SECRET>" not in saved.text
+    updated: Final = _listed(gateway)[name]
+    assert updated.get("needs_oauth_client") is None
+    assert installed[kept]
+    assert _stored(name)[0]["credentials"][kept] == installed[kept]
+    assert {field: updated[field] for field in ("url", "alias", "description", "mcp_access_groups")} == {
+        field: server[field] for field in ("url", "alias", "description", "mcp_access_groups")
+    }
+
+
 def test_servers_in_the_config_file_count_as_existing(gateway: Gateway, tmp_path: Path) -> None:
     config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
     path: Final = tmp_path / "config.yaml"
@@ -184,11 +214,21 @@ def test_servers_in_the_config_file_count_as_existing(gateway: Gateway, tmp_path
                         "auth_type": "oauth2",
                         "oauth2_flow": "authorization_code",
                     },
+                    "own_client": {
+                        "url": "https://mcp.slack.com/mcp",
+                        "transport": "http",
+                        "auth_type": "oauth2",
+                        "oauth2_flow": "authorization_code",
+                        "client_id": "customer-app",
+                    },
                 },
             }
         )
     )
-    with owned_proxy(gateway, tmp_path, CATALOG_ON, config=path) as candidate:
+    with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
         body: Final = _install(candidate, {"servers": ["linear", "github", "sentry"]}).json()
         assert [entry["name"] for entry in body["imported"]] == ["sentry"]
         assert [entry["name"] for entry in body["skipped"]] == ["linear", "github"]
+        listed: Final = _listed(candidate)
+        assert listed["our_github"]["needs_oauth_client"] == "github"
+        assert listed["own_client"].get("needs_oauth_client") is None

@@ -85,6 +85,7 @@ from litellm.proxy.auth.model_checks import (
     WildcardDeployment,
     deployment_model_info,
     model_info_cost_map_entry,
+    run_model_info_lookup,
     wildcard_deployment_priced_model,
     wildcard_row_filled_model,
 )
@@ -230,7 +231,7 @@ from litellm.types.utils import (
     is_server_derived_pricing_key,
     without_server_derived_pricing,
 )
-from litellm.utils import get_utc_datetime
+from litellm.utils import get_utc_datetime, ollama_routed_model
 
 if TYPE_CHECKING:
     from prisma import models as prisma_models
@@ -1538,8 +1539,14 @@ def _displayed_entry(
     lookup: Final = _looked_up_model(db_model, incoming_model_info, listed_row)
     if lookup is None or COST_MAP_LOOKUP_KEY not in incoming_model_info:
         return MappingProxyType({})
+    served: Final = _served_litellm_params(db_model, listed_row.llm_router)
+    shown_model: Final = (
+        lookup
+        if isinstance(incoming_model_info.get("base_model"), str)
+        else ollama_routed_model(lookup, served.get("custom_llm_provider"))
+    )
     try:
-        return deployment_model_info(lookup, _served_litellm_params(db_model, listed_row.llm_router))
+        return deployment_model_info(shown_model, served)
     except Exception:  # noqa: BLE001  # the lookup raises bare Exception for unmapped models
         return MappingProxyType({})
 
@@ -2581,8 +2588,14 @@ async def _update_team_model_in_db(
     # No team_id in patch, proceed with standard update
     if patch_team_id is None:
         return await write_row(
-            update_db_model(
-                db_model=db_model, updated_patch=patch_data, llm_router=llm_router, caller_aliases=caller_aliases
+            await run_model_info_lookup(
+                partial(
+                    update_db_model,
+                    db_model=db_model,
+                    updated_patch=patch_data,
+                    llm_router=llm_router,
+                    caller_aliases=caller_aliases,
+                )
             )
         )
 
@@ -2606,12 +2619,15 @@ async def _update_team_model_in_db(
         }
     )
     row: Final = await write_row(
-        update_db_model(
-            db_model=db_model,
-            updated_patch=team_patch,
-            llm_router=llm_router,
-            caller_aliases=caller_aliases,
-            listed_name=patch_data.model_name,
+        await run_model_info_lookup(
+            partial(
+                update_db_model,
+                db_model=db_model,
+                updated_patch=team_patch,
+                llm_router=llm_router,
+                caller_aliases=caller_aliases,
+                listed_name=patch_data.model_name,
+            )
         )
     )
     if isinstance(row, _ModelRowChangedBeforeLock):

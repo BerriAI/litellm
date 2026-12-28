@@ -22,9 +22,11 @@ import {
   getGeneralSettingsCall,
   updateConfigFieldSetting,
 } from "@/components/networking";
+import { canDecideSubmission, type McpPageAccess, roleMayApprove } from "./mcpAccess";
 import { MCPServer, MCPSubmissionsSummary } from "@/components/mcp_tools/types";
 import type { generalSettingsItem } from "@/app/(dashboard)/router-settings/_components/general_settings";
 import { useZodForm } from "@/lib/forms/useZodForm";
+import { ApiError } from "@/lib/http/client";
 import { toast } from "@/lib/toast";
 import { toReviewNotes } from "./ConfirmDialog/mapper";
 import { rejectionSchema } from "./ConfirmDialog/schema";
@@ -33,6 +35,9 @@ import { toSubmissionRulesValues, toggleRequiredField } from "./SubmissionRulesP
 import { submissionRulesSchema } from "./SubmissionRulesPanel/schema";
 
 const DEFAULT_TRANSPORT = "sse";
+
+// A reviewer may get only the host of an address, and the answer does not say when the rest was cut.
+const isHostOnly = (url: string | null | undefined) => !!url && !url.split("//")[1]?.includes("/");
 
 type MCPStatus = "active" | "pending_review" | "rejected";
 
@@ -309,6 +314,8 @@ function SubmissionRulesPanel({ requiredFields, onChange, onSave, isSaving, disa
 
 type MCPServerCardProps = {
   server: MCPServer;
+  canDecide: boolean;
+  byRole: boolean;
   onApprove: () => void;
   onReject: () => void;
   requiredFields: string[];
@@ -323,17 +330,18 @@ type ComplianceCheck = {
 
 type CardReviewActionsProps = {
   approvalStatus: MCPStatus;
+  canApprove: boolean;
   onApprove: () => void;
   onReject: () => void;
 };
 
-function CardReviewActions({ approvalStatus, onApprove, onReject }: CardReviewActionsProps) {
+function CardReviewActions({ approvalStatus, canApprove, onApprove, onReject }: CardReviewActionsProps) {
   const { t } = useTranslation();
   return (
     <>
       {approvalStatus !== "rejected" && (
         <div className="flex items-center gap-2 shrink-0">
-          {approvalStatus !== "active" && (
+          {canApprove && approvalStatus !== "active" && (
             <button
               type="button"
               onClick={onApprove}
@@ -351,7 +359,7 @@ function CardReviewActions({ approvalStatus, onApprove, onReject }: CardReviewAc
           </button>
         </div>
       )}
-      {approvalStatus === "rejected" && (
+      {canApprove && approvalStatus === "rejected" && (
         <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
@@ -369,15 +377,19 @@ function CardReviewActions({ approvalStatus, onApprove, onReject }: CardReviewAc
 type ComplianceChecksPanelProps = {
   checks: ComplianceCheck[];
   approvalStatus: MCPStatus;
+  canDecide: boolean;
+  canApprove: boolean;
   onApprove: () => void;
   onReject: () => void;
 };
 
-function ComplianceChecksPanel({ checks, approvalStatus, onApprove, onReject }: ComplianceChecksPanelProps) {
+function ComplianceChecksPanel(props: ComplianceChecksPanelProps) {
+  const { checks, approvalStatus, canDecide, canApprove, onApprove, onReject } = props;
   const { t } = useTranslation();
   const passCount = checks.filter((c) => c.passed).length;
   const failCount = checks.length - passCount;
   const allPassed = checks.length > 0 && failCount === 0;
+  const awaitsApproval = approvalStatus !== "active" && approvalStatus !== "rejected";
 
   return (
     <div className="border-t border-border">
@@ -407,35 +419,37 @@ function ComplianceChecksPanel({ checks, approvalStatus, onApprove, onReject }: 
             {t("mcpServers.submissionsTab.compliance.summary", { passCount, failCount })}
           </div>
         </div>
-        <div className="flex items-center gap-2 shrink-0">
-          {approvalStatus !== "active" && approvalStatus !== "rejected" && (
-            <button
-              type="button"
-              onClick={onApprove}
-              className="text-xs bg-success hover:bg-success/80 text-success-foreground px-3 py-1.5 rounded-md transition-colors font-medium"
-            >
-              {t("mcpServers.submissionsTab.reviewActions.approve")}
-            </button>
-          )}
-          {approvalStatus === "rejected" && (
-            <button
-              type="button"
-              onClick={onApprove}
-              className="text-xs bg-success hover:bg-success/80 text-success-foreground px-3 py-1.5 rounded-md transition-colors font-medium"
-            >
-              {t("mcpServers.submissionsTab.reviewActions.reapprove")}
-            </button>
-          )}
-          {approvalStatus !== "rejected" && (
-            <button
-              type="button"
-              onClick={onReject}
-              className="text-xs border border-destructive/30 text-destructive hover:bg-destructive/10 bg-card px-3 py-1.5 rounded-md transition-colors font-medium"
-            >
-              {t("mcpServers.submissionsTab.reviewActions.reject")}
-            </button>
-          )}
-        </div>
+        {canDecide && (
+          <div className="flex items-center gap-2 shrink-0">
+            {canApprove && awaitsApproval && (
+              <button
+                type="button"
+                onClick={onApprove}
+                className="text-xs bg-success hover:bg-success/80 text-success-foreground px-3 py-1.5 rounded-md transition-colors font-medium"
+              >
+                {t("mcpServers.submissionsTab.reviewActions.approve")}
+              </button>
+            )}
+            {canApprove && approvalStatus === "rejected" && (
+              <button
+                type="button"
+                onClick={onApprove}
+                className="text-xs bg-success hover:bg-success/80 text-success-foreground px-3 py-1.5 rounded-md transition-colors font-medium"
+              >
+                {t("mcpServers.submissionsTab.reviewActions.reapprove")}
+              </button>
+            )}
+            {approvalStatus !== "rejected" && (
+              <button
+                type="button"
+                onClick={onReject}
+                className="text-xs border border-destructive/30 text-destructive hover:bg-destructive/10 bg-card px-3 py-1.5 rounded-md transition-colors font-medium"
+              >
+                {t("mcpServers.submissionsTab.reviewActions.reject")}
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="divide-y divide-border">
@@ -465,10 +479,14 @@ function ComplianceChecksPanel({ checks, approvalStatus, onApprove, onReject }: 
   );
 }
 
-function MCPServerCard({ server, onApprove, onReject, requiredFields }: MCPServerCardProps) {
+function MCPServerCard(props: MCPServerCardProps) {
+  const { server, canDecide, byRole, onApprove, onReject, requiredFields } = props;
   const { t } = useTranslation();
   const approvalStatus = (server.approval_status ?? "active") as MCPStatus;
   const statusCfg = STATUS_CONFIG[approvalStatus] ?? STATUS_CONFIG["active"];
+  const canApprove = !byRole || roleMayApprove(server);
+  const addressMayBeCut = byRole && approvalStatus === "pending_review" && isHostOnly(server.url);
+  const address = server.url === "[hidden]" ? t("mcpServers.submissionsTab.card.addressHidden") : server.url;
 
   const checks: ComplianceCheck[] = MCP_REQUIRED_FIELD_DEFS.filter((f) => requiredFields.includes(f.key)).map((f) => ({
     key: f.key,
@@ -499,8 +517,13 @@ function MCPServerCard({ server, onApprove, onReject, requiredFields }: MCPServe
             {server.url && (
               <div className="flex items-center gap-1.5 mt-1.5">
                 <ServerIcon className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
-                <code className="text-xs text-muted-foreground font-mono truncate">{server.url}</code>
+                <code className="text-xs text-muted-foreground font-mono truncate">{address}</code>
               </div>
+            )}
+            {addressMayBeCut && (
+              <p className="text-xs text-muted-foreground mt-1">
+                {t("mcpServers.submissionsTab.card.addressMayBeCut")}
+              </p>
             )}
             <div className="flex items-center gap-3 mt-1.5 text-xs text-muted-foreground">
               <span>
@@ -521,8 +544,13 @@ function MCPServerCard({ server, onApprove, onReject, requiredFields }: MCPServe
               </p>
             )}
           </div>
-          {checks.length === 0 && (
-            <CardReviewActions approvalStatus={approvalStatus} onApprove={onApprove} onReject={onReject} />
+          {checks.length === 0 && canDecide && (
+            <CardReviewActions
+              approvalStatus={approvalStatus}
+              canApprove={canApprove}
+              onApprove={onApprove}
+              onReject={onReject}
+            />
           )}
         </div>
       </div>
@@ -531,6 +559,8 @@ function MCPServerCard({ server, onApprove, onReject, requiredFields }: MCPServe
         <ComplianceChecksPanel
           checks={checks}
           approvalStatus={approvalStatus}
+          canDecide={canDecide}
+          canApprove={canApprove}
           onApprove={onApprove}
           onReject={onReject}
         />
@@ -541,10 +571,21 @@ function MCPServerCard({ server, onApprove, onReject, requiredFields }: MCPServe
 
 interface MCPSubmissionsTabProps {
   accessToken: string | null;
+  access: Pick<McpPageAccess, "isAdmin" | "isFullAdmin" | "canDecideSubmissions">;
+  userId: string | null;
 }
 
-export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
+export function MCPSubmissionsTab({ accessToken, access, userId }: MCPSubmissionsTabProps) {
+  const { isAdmin, isFullAdmin, canDecideSubmissions } = access;
+  // Only a proxy admin decides whatever is stored. A role decides the submission it read, named by its updated_at.
+  const byRole = !isFullAdmin && (canDecideSubmissions || !isAdmin);
+  const seenAt = (server: MCPServer) => (byRole ? server.updated_at ?? undefined : undefined);
   const { t } = useTranslation();
+  // The server's 403 does not say why, so a reviewer is told who can approve.
+  const approveRefusal = (error: unknown) =>
+    error instanceof ApiError && error.status === 403
+      ? t("mcpServers.submissionsTab.toasts.proxyAdminApproves")
+      : error;
   const [summary, setSummary] = useState<MCPSubmissionsSummary>(EMPTY_SUMMARY);
   const [{ sub_search: search, sub_status: statusFilter }, setSubmissionFilters] =
     useQueryStates(submissionFilterParsers);
@@ -553,6 +594,7 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
     serverName: string;
     action: "approve" | "reject";
     isCurrentlyActive?: boolean;
+    seenAt?: string;
   } | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -573,10 +615,12 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
     try {
       const [res, settings] = await Promise.all([
         fetchMCPSubmissions(accessToken),
-        getGeneralSettingsCall(accessToken).catch((err) => {
-          console.warn("MCPSubmissionsTab: failed to load general settings, compliance rules will be empty:", err);
-          return null;
-        }),
+        isAdmin
+          ? getGeneralSettingsCall(accessToken).catch((err) => {
+              console.warn("MCPSubmissionsTab: failed to load general settings, compliance rules will be empty:", err);
+              return null;
+            })
+          : null,
       ]);
       setSummary(res);
       if (Array.isArray(settings)) {
@@ -590,7 +634,7 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
     } finally {
       setIsLoading(false);
     }
-  }, [accessToken, reset, t]);
+  }, [accessToken, isAdmin, reset, t]);
 
   useEffect(() => {
     fetchData();
@@ -624,27 +668,30 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
 
   const showEmptyState = !isLoading && !error && filtered.length === 0;
 
-  async function handleApprove(serverId: string, serverName: string) {
+  async function handleApprove(serverId: string, serverName: string, seenAt?: string) {
     if (!accessToken) return;
     try {
-      await approveMCPServer(accessToken, serverId);
+      await approveMCPServer(accessToken, serverId, seenAt);
       await fetchData();
       toast.success(t("mcpServers.submissionsTab.toasts.approved", { serverName }));
-    } catch {
-      toast.fromError(t("mcpServers.submissionsTab.toasts.approveFailed"));
+    } catch (error) {
+      toast.fromError(seenAt ? approveRefusal(error) : t("mcpServers.submissionsTab.toasts.approveFailed"));
+      if (seenAt) await fetchData();
     } finally {
       setConfirmAction(null);
     }
   }
 
-  async function handleReject(serverId: string, serverName: string, reviewNotes?: string) {
+  async function handleReject(serverId: string, serverName: string, reviewNotes?: string, seenAt?: string) {
     if (!accessToken) return;
     try {
-      await rejectMCPServer(accessToken, serverId, reviewNotes);
+      await rejectMCPServer(accessToken, serverId, reviewNotes, seenAt);
       await fetchData();
       toast.success(t("mcpServers.submissionsTab.toasts.rejected", { serverName }));
-    } catch {
-      toast.fromError(t("mcpServers.submissionsTab.toasts.rejectFailed"));
+    } catch (error) {
+      // A role's refusal says who can decide instead, so it is shown as the server wrote it.
+      toast.fromError(seenAt ? error : t("mcpServers.submissionsTab.toasts.rejectFailed"));
+      if (seenAt) await fetchData();
     } finally {
       setConfirmAction(null);
     }
@@ -652,13 +699,15 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
 
   return (
     <div className="p-6">
-      <SubmissionRulesPanel
-        requiredFields={requiredFields}
-        onChange={requiredFieldsField.onChange}
-        onSave={handleSaveRules}
-        isSaving={isSavingRules}
-        disabled={isLoading}
-      />
+      {isAdmin && (
+        <SubmissionRulesPanel
+          requiredFields={requiredFields}
+          onChange={requiredFieldsField.onChange}
+          onSave={handleSaveRules}
+          isSaving={isSavingRules}
+          disabled={isLoading}
+        />
+      )}
 
       <div className="grid grid-cols-4 gap-4 mb-6">
         <StatCard label={t("mcpServers.submissionsTab.stats.total")} value={summary.total} color="text-foreground" />
@@ -714,20 +763,25 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
             <MCPServerCard
               key={server.server_id}
               server={server}
+              canDecide={byRole ? canDecideSubmission(server, access, userId) : isAdmin}
+              byRole={byRole}
               requiredFields={requiredFields}
-              onApprove={() =>
-                setConfirmAction({
+              onApprove={() => {
+                const approveAction: NonNullable<typeof confirmAction> = {
                   serverId: server.server_id,
                   serverName: server.alias ?? server.server_name ?? server.server_id,
                   action: "approve",
-                })
-              }
+                  seenAt: seenAt(server),
+                };
+                setConfirmAction(approveAction);
+              }}
               onReject={() => {
                 const rejectAction: NonNullable<typeof confirmAction> = {
                   serverId: server.server_id,
                   serverName: server.alias ?? server.server_name ?? server.server_id,
                   action: "reject",
                   isCurrentlyActive: server.approval_status === "active",
+                  seenAt: seenAt(server),
                 };
                 setConfirmAction(rejectAction);
               }}
@@ -742,8 +796,8 @@ export function MCPSubmissionsTab({ accessToken }: MCPSubmissionsTabProps) {
           isCurrentlyActive={confirmAction.isCurrentlyActive}
           onConfirm={(reviewNotes) =>
             confirmAction.action === "approve"
-              ? handleApprove(confirmAction.serverId, confirmAction.serverName)
-              : handleReject(confirmAction.serverId, confirmAction.serverName, reviewNotes)
+              ? handleApprove(confirmAction.serverId, confirmAction.serverName, confirmAction.seenAt)
+              : handleReject(confirmAction.serverId, confirmAction.serverName, reviewNotes, confirmAction.seenAt)
           }
           onCancel={() => setConfirmAction(null)}
         />

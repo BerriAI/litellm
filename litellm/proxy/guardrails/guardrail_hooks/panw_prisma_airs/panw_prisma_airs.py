@@ -56,6 +56,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.llms.openai.responses.guardrail_translation.handler import (
+    holds_tool_result,
     scannable_instructions,
     tool_output_texts,
 )
@@ -64,7 +65,6 @@ from litellm.proxy.common_utils.callback_utils import (
     add_guardrail_scan_id,
     add_guardrail_to_applied_guardrails_header,
 )
-from litellm.responses.litellm_completion_transformation.transformation import TOOL_CALL_OUTPUT_ITEM_TYPES
 from litellm.types.guardrails import GuardrailEventHooks
 from litellm.types.llms.base import LiteLLMBaseModel
 from litellm.types.llms.openai import AllMessageValues
@@ -138,7 +138,7 @@ class _ResponsesInputItem(LiteLLMBaseModel):
     call_id: object = None
 
     def text_count(self, *, skip_system: bool, skip_tool: bool) -> int:
-        is_tool_output: Final = self.type in TOOL_CALL_OUTPUT_ITEM_TYPES
+        is_tool_output: Final = holds_tool_result(self)
         role: Final = "tool" if is_tool_output else (self.role or "").lower()
         if role_out_of_guardrail_scope(role, skip_system_message=skip_system, skip_tool_message=skip_tool):
             return 0

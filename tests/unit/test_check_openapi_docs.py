@@ -30,14 +30,16 @@ def test_a_fully_documented_post_has_no_findings(request_type: str, response_typ
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
 
 
-def test_a_documented_created_response_satisfies_the_success_schema_rule() -> None:
-    operation: Final = {**_DOCUMENTED, "responses": {"201": _RESPONSES["200"]}}
+@pytest.mark.parametrize("status", ("201", "202"))
+def test_a_documented_created_or_accepted_response_satisfies_the_success_schema_rule(status: str) -> None:
+    operation: Final = {**_DOCUMENTED, "responses": {status: _RESPONSES["200"]}}
     assert checker.violations({"paths": {"/v1/thing": {"post": operation}}}) == ()
 
 
 @pytest.mark.parametrize("responses", (
     {},
     {"201": {"description": "Created"}},
+    {"202": {"description": "Accepted"}},
     {"201": {"content": {"application/json": {"schema": {}}}}},
     {"422": _RESPONSES["200"]},
 ))

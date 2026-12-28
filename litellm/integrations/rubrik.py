@@ -709,16 +709,6 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         return RubrikLogger._get_admin_metadata(request_data).get("rac_agent_id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # upstream helper takes and returns a bare dict; caller narrows to str
 
     @staticmethod
-    def _sanitize_proxy_server_request(proxy_server_request: Mapping[str, object] | str | None) -> object:
-        """Allowlist only routing fields (``url``, ``method``) when forwarding
-        ``proxy_server_request`` to an external webhook, dropping inbound
-        ``headers`` (Authorization, Cookie, x-api-key, ...) and the raw
-        request ``body`` so proxy credentials are not exfiltrated."""
-        if not isinstance(proxy_server_request, dict):
-            return proxy_server_request
-        return {key: proxy_server_request[key] for key in ("url", "method") if key in proxy_server_request}
-
-    @staticmethod
     def _resolve_model(request_data: _ResponseSource, call_details: _ModelSource) -> str:
         """Get the model name for the ModifyResponseException."""
         response: Final = request_data.get("response")

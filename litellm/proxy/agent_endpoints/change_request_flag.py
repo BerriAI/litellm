@@ -1,12 +1,8 @@
 from __future__ import annotations
 
-import os
-from typing import Final
-
-from litellm.secret_managers.main import str_to_bool
+from litellm.proxy.common_utils.general_settings_flag import general_setting_is_on
 
 
 def change_requests_enabled() -> bool:
-    """Change requests ship in parts, so they stay hidden unless this is on."""
-    value: Final = os.getenv("LITELLM_ENABLE_AGENT_CHANGE_REQUESTS")
-    return str_to_bool(value) is True
+    """Whether this proxy has the `enable_change_requests` general setting on. Without a proxy it is off."""
+    return general_setting_is_on("enable_change_requests")
