@@ -12877,6 +12877,9 @@
         "llmShieldProxy": {
           "description": "Self-hosted PII redaction that puts the original values back into the model's response, so the provider never receives personal data while the end user still sees it."
         },
+        "opamiProtect": {
+          "description": "Reversible PII masking: names and other personal data become labels before the model call and come back in the answer, streamed or not."
+        },
         "conduct": {
           "description": "Conduct Guard evaluates prompts against workspace rules before the model call: prompt injection, PII, and custom policies, with block, warning, and approval verdicts."
         },

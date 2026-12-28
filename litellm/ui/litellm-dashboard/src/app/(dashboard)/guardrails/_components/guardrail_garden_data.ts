@@ -760,6 +760,17 @@ export const PARTNER_GUARDRAIL_CARDS: GuardrailCardInfo[] = [
     tags: ["Security", "Policy"],
     providerKey: "Realmlabs",
   },
+  {
+    id: "opami_protect",
+    name: "Opami Protect",
+    description:
+      "Reversible PII masking: names and other personal data become labels before the model call and come back in the answer, streamed or not.",
+    descriptionKey: "guardrails.gardenCatalog.partner.opamiProtect.description",
+    category: "partner",
+    logo: guardrailLogoMap["Opami Protect"],
+    tags: ["PII", "Data Privacy", "Compliance", "Streaming"],
+    providerKey: "OpamiProtect",
+  },
 ];
 
 export const ALL_CARDS = [...LITELLM_CONTENT_FILTER_CARDS, ...DECISION_MODEL_CARDS, ...PARTNER_GUARDRAIL_CARDS];
