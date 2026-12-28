@@ -41,6 +41,7 @@ from litellm.constants import (
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list of deployment credential fields
     clientside_credential_keys,
+    is_blank_credential,
 )
 from litellm.litellm_core_utils.cloud_storage_security import REQUEST_S3_BUCKET_PARAMS, STORED_S3_BUCKET_PARAM
 from litellm.litellm_core_utils.core_helpers import prompt_management_callback_names
@@ -908,7 +909,9 @@ def parsed_body_skips_comma_batch(request: Request) -> bool:
 
     body: Final = safe_get_request_parsed_body(request)
     return body is not None and (
-        "api_key" in body or "api_base" in body or is_cursor_responses_request(get_request_route(request), body)
+        not is_blank_credential(body.get("api_key"))
+        or not is_blank_credential(body.get("api_base"))
+        or is_cursor_responses_request(get_request_route(request), body)
     )
 
 
