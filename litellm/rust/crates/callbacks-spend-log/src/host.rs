@@ -96,6 +96,7 @@ pub struct AccountingContext {
     /// The request carried no committed twins and charges a positive cost, so the host warms
     /// them (`warm_committed_counter_keys`) when committed spend is tracked.
     pub warm_committed: bool,
+    pub tags: Option<Vec<String>>,
 }
 
 fn counter_keys<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SpendCounter>, D::Error> {
@@ -118,6 +119,9 @@ pub struct Accounting {
     pub savings: Option<AccountingSavings>,
     pub model_access_groups: Vec<String>,
     pub chains_through_db: bool,
+    /// The request's tags that existed when it finished, so a tag created later starts from zero.
+    /// `None` when the host did not check, which counts every tag.
+    pub counted_tags: Option<Vec<String>>,
 }
 
 impl HostCall for AccountingContext {

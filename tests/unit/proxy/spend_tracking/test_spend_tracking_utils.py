@@ -393,6 +393,28 @@ def test_get_logging_payload_stores_request_and_response_only_without_no_log(
     assert ("stored prompt" in error["error_message"]) is not no_log, error
 
 
+@pytest.mark.parametrize("client_value", ["client supplied text", 7, ["a", "b"], True])
+def test_spend_row_is_built_when_request_metadata_carries_a_non_object_error_information(
+    client_value: object,
+) -> None:
+    now: Final = datetime.datetime(2026, 1, 1, tzinfo=timezone.utc)
+    payload: Final = get_logging_payload(
+        kwargs={
+            "model": "gpt-4o-mini",
+            "litellm_call_id": "non-object-error-information",
+            "call_type": "pass_through_endpoint",
+            "response_cost": 0.01,
+            "litellm_params": {"metadata": {"error_information": client_value}},
+        },
+        response_obj={},
+        start_time=now,
+        end_time=now,
+    )
+
+    assert payload["spend"] == 0.01
+    assert json.loads(payload["metadata"])["error_information"] == client_value
+
+
 @pytest.mark.parametrize("excluded_field", ["model_map_information", "metadata"])
 def test_spend_is_logged_when_a_payload_field_is_excluded_with_the_ledger_off(
     monkeypatch: pytest.MonkeyPatch, excluded_field: str
@@ -6770,12 +6792,20 @@ _REDACTION_ON: Final = MappingProxyType({"x-litellm-enable-message-redaction": "
             "arerank", _REDACTION_ON, dict.fromkeys(_RERANK_CONTENT, "redacted-by-litellm"), id="rerank_redaction_on"
         ),
         pytest.param("arerank", {}, _RERANK_CONTENT, id="rerank_redaction_off"),
-        pytest.param("asearch", _REDACTION_ON, _RERANK_CONTENT, id="search_redaction_on"),
-        pytest.param("avector_store_search", _REDACTION_ON, _RERANK_CONTENT, id="vector_store_search_redaction_on"),
+        pytest.param(
+            "asearch", _REDACTION_ON, {**_RERANK_CONTENT, "query": "redacted-by-litellm"}, id="search_redaction_on"
+        ),
+        pytest.param(
+            "avector_store_search",
+            _REDACTION_ON,
+            {**_RERANK_CONTENT, "query": "redacted-by-litellm"},
+            id="vector_store_search_redaction_on",
+        ),
+        pytest.param("avector_store_search", {}, _RERANK_CONTENT, id="vector_store_search_redaction_off"),
         pytest.param("aocr", _REDACTION_ON, _RERANK_CONTENT, id="ocr_redaction_on"),
     ],
 )
-def test_spend_log_redacts_query_and_documents_only_on_rerank_calls_with_message_logging_off(
+def test_spend_log_redacts_the_request_text_of_rerank_and_search_calls_with_message_logging_off(
     monkeypatch: pytest.MonkeyPatch,
     call_type: str,
     request_headers: Mapping[str, str],
