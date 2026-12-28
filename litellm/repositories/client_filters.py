@@ -35,11 +35,11 @@ class _Filter:
     terms: tuple[_Term, ...]
 
 
-def _join(parts: Iterable[_Filter], *, negate: bool, either: bool = False) -> _Filter:
+def _join(parts: Iterable[_Filter], *, negate: bool, either: bool = False, root: bool = False) -> _Filter:
     active: Final = tuple(part for part in parts if part.expression)
     if not active:
-        if either:
-            return _Filter("(true == true)" if negate else "(true == false)", ())
+        if either and root:
+            return _Filter("(true == false)", ())
         return _Filter("", ())
     if len(active) == 1:
         return active[0]
@@ -145,10 +145,15 @@ def _json_term(path: tuple[str, ...], op: str, value: object, negate: bool) -> _
         _invalid(field)
     if not isinstance(value, (str, Json)):
         _missing(field)
+    if op in ("equals", "not") and isinstance(value, str) and value in ("DbNull", "JsonNull", "AnyNull"):
+        null_op: Final = {"DbNull": "null", "JsonNull": "equals", "AnyNull": "anyNull"}[value]
+        return _test(path, null_op, None, negate != (op == "not"))
     try:
         parsed: Final[object] = json.loads(value) if isinstance(value, str) else value.data
     except ValueError:
         _invalid(field)
+    if op in _ORDER and (isinstance(parsed, bool) or not isinstance(parsed, (str, int, float))):
+        _bad_value(field)
     return _test(path, "equals" if op == "not" else op, parsed, negate != (op == "not"))
 
 
@@ -164,8 +169,6 @@ def _json(field: str, filters: Mapping[str, object], negate: bool) -> _Filter:
 
 
 def _operation(model: ClientFields, field: str, op: str, arg: object, negate: bool, insensitive: bool) -> _Filter:
-    if op == "not":
-        return _field(model, field, arg, not negate, insensitive)
     if op in _TEXT or (op == "equals" and insensitive and arg is not None):
         if field not in (model.identity, *model.text):
             _invalid(field)
@@ -183,8 +186,33 @@ def _operation(model: ClientFields, field: str, op: str, arg: object, negate: bo
     if op == "equals" or (op in _ORDER and field not in model.flags):
         if arg is None and op != "equals":
             _missing(field)
-        return _test((field,), "null" if arg is None else op, _value(model, field, arg), negate)
+        comparison: Final = f"{op}Insensitive" if insensitive and op in _ORDER else op
+        return _test((field,), "null" if arg is None else comparison, _value(model, field, arg), negate)
     _invalid(field)
+
+
+def _scalar_terms(
+    model: ClientFields,
+    field: str,
+    filters: Mapping[str, object],
+    negate: bool,
+    insensitive: bool,
+    *,
+    inverted: bool = False,
+) -> _Filter:
+    from prisma.errors import FieldNotFoundError
+
+    def term(op: str, arg: object) -> _Filter:
+        if op != "not":
+            return _operation(model, field, op, arg, negate != inverted, insensitive)
+        if not isinstance(arg, Mapping):
+            return _field(model, field, arg, not negate, insensitive)
+        try:
+            return _scalar_terms(model, field, _map(arg, field), negate, insensitive, inverted=not inverted)
+        except FieldNotFoundError:
+            _bad_value(field)
+
+    return _join((term(op, arg) for op, arg in filters.items()), negate=negate)
 
 
 def _field(model: ClientFields, field: str, value: object, negate: bool, insensitive: bool = False) -> _Filter:
@@ -206,30 +234,39 @@ def _field(model: ClientFields, field: str, value: object, negate: bool, insensi
         field not in (model.identity, *model.text) or filters["mode"] not in ("default", "insensitive")
     ):
         _invalid(field)
-    folded: Final = filters.get("mode") == "insensitive" or insensitive
-    return _join(
-        (_operation(model, field, op, arg, negate, folded) for op, arg in filters.items() if op != "mode"),
-        negate=negate,
-    )
+    comparisons: Final = {key: arg for key, arg in filters.items() if key != "mode"}
+    return _scalar_terms(model, field, comparisons, negate, filters.get("mode") == "insensitive")
 
 
-def _clause(model: ClientFields, field: str, value: object, negate: bool) -> _Filter:
-    if field not in ("AND", "OR", "NOT"):
+def _clause(model: ClientFields, field: str, value: object, negate: bool, parent: str | None) -> _Filter:
+    from prisma.errors import FieldNotFoundError
+
+    if field in ("AND", "OR", "NOT"):
+        items: Final = (value,) if isinstance(value, Mapping) and field != "OR" else _sequence(value, field)
+        return _join(
+            (_where(model, _map(item, field), negate != (field == "NOT"), field) for item in items),
+            negate=negate,
+            either=field == "OR",
+            root=parent is None,
+        )
+    try:
         return _field(model, field, value, negate)
-    items: Final = (value,) if isinstance(value, Mapping) and field != "OR" else _sequence(value, field)
-    return _join(
-        (_where(model, _map(item, field), negate != (field == "NOT")) for item in items),
-        negate=negate,
-        either=field == "OR",
-    )
+    except FieldNotFoundError:
+        if (
+            parent in ("AND", "NOT")
+            and field in model.create_fields
+            and field not in (*model.arrays, *model.json_fields)
+        ):
+            _bad_value(field)
+        raise
 
 
-def _where(model: ClientFields, criteria: Mapping[str, object], negate: bool) -> _Filter:
-    return _join((_clause(model, field, value, negate) for field, value in criteria.items()), negate=negate)
+def _where(model: ClientFields, criteria: Mapping[str, object], negate: bool, parent: str | None) -> _Filter:
+    return _join((_clause(model, field, value, negate, parent) for field, value in criteria.items()), negate=negate)
 
 
 def encode(model: ClientFields, criteria: Mapping[str, object]) -> str:
-    where: Final = _where(model, criteria, False)
+    where: Final = _where(model, criteria, False, None)
     terms: Final = tuple(
         {"position": index, "path": path, "op": op, "arg": arg} for index, (path, op, arg) in enumerate(where.terms)
     )

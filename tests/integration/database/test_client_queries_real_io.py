@@ -986,6 +986,94 @@ async def test_user_filter_combines_alternatives_without_broadening_the_result(w
 
 
 @pytest.mark.asyncio
+async def test_user_filter_applies_the_requested_case_mode_to_both_range_bounds(writer: str) -> None:
+    selected, other = uuid.uuid4().hex, uuid.uuid4().hex
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, user_alias) VALUES (%s, %s), (%s, %s)',
+        (selected, "Alpha", other, "Bravo"),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+        rows: Final = await client.get_data(
+            table_name="user",
+            query_type="find_all",
+            key_val={
+                "user_id": {"in": [selected, other]},
+                "user_alias": {"mode": "insensitive", "gte": "ALPHA", "lte": "alpha", "not": {"gt": "aLpHa"}},
+            },
+        )
+        assert [row.user_id for row in rows] == [selected]
+
+
+@pytest.mark.asyncio
+async def test_user_filter_distinguishes_sql_null_json_null_and_missing_paths(writer: str) -> None:
+    empty, literal, absent, nested = (uuid.uuid4().hex for _ in range(4))
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, budget_limits) VALUES (%s, NULL), (%s, %s), (%s, %s), (%s, %s)',
+        (empty, literal, "null", absent, "{}", nested, '{"limit":null}'),
+        database_url=writer,
+    )
+
+    async with connected_proxy_database(writer) as client:
+
+        async def matching(predicate: dict[str, object]) -> set[str]:
+            rows: Final = await client.get_data(
+                table_name="user",
+                query_type="find_all",
+                key_val={"user_id": {"in": [empty, literal, absent, nested]}, "budget_limits": predicate},
+            )
+            return {row.user_id for row in rows}
+
+        assert await matching({"equals": "DbNull"}) == {empty}
+        assert await matching({"equals": "JsonNull"}) == {literal}
+        assert await matching({"equals": "AnyNull"}) == {empty, literal}
+        assert await matching({"not": "null"}) == {absent, nested}
+        assert await matching({"path": ["limit"], "equals": "null"}) == {nested}
+        assert await matching({"path": ["limit"], "not": "DbNull"}) == {nested}
+
+
+@pytest.mark.asyncio
+async def test_json_filters_keep_only_compatible_values_even_under_negation(writer: str) -> None:
+    smaller, larger, text, array = (uuid.uuid4().hex for _ in range(4))
+    write_rows(
+        'INSERT INTO "LiteLLM_UserTable" (user_id, metadata) VALUES (%s, %s), (%s, %s), (%s, %s), (%s, %s)',
+        (smaller, '{"n":1}', larger, '{"n":7}', text, '{"n":"7"}', array, '{"n":[7]}'),
+        database_url=writer,
+    )
+    async with connected_proxy_database(writer) as client:
+
+        async def matching(criteria: dict[str, object]) -> set[str]:
+            rows: Final = await client.get_data(
+                table_name="user",
+                query_type="find_all",
+                key_val={"user_id": {"in": [smaller, larger, text, array]}, **criteria},
+            )
+            return {row.user_id for row in rows}
+
+        above: Final = {"metadata": {"path": ["n"], "gt": "5"}}
+        assert await matching(above) == {larger}
+        assert await matching({"NOT": above}) == {smaller}
+        assert await matching({"metadata": {"path": ["n"], "array_starts_with": "7"}}) == {array}
+        assert await matching({"NOT": {"metadata": {"path": ["n"], "string_contains": "1"}}}) == {text}
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_range_bounds_leave_the_client_usable(writer: str) -> None:
+    from prisma.errors import DataError
+
+    owner: Final = uuid.uuid4().hex
+    write_rows('INSERT INTO "LiteLLM_UserTable" (user_id) VALUES (%s)', (owner,), database_url=writer)
+    async with connected_proxy_database(writer) as client:
+        for bound in ("null", "true", "[]", "{}"):
+            with pytest.raises(DataError):
+                await client.get_data(
+                    table_name="user", query_type="find_all", key_val={"metadata": {"path": ["owner"], "lt": bound}}
+                )
+            user: Final = await client.get_generic_data("user_id", owner, "users")
+            assert user.user_id == owner
+
+
+@pytest.mark.asyncio
 async def test_read_validation_distinguishes_unknown_fields_nulls_and_invalid_operands(writer: str) -> None:
     from prisma.errors import DataError, FieldNotFoundError, MissingRequiredValueError
 
