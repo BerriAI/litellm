@@ -3,7 +3,34 @@
 from collections.abc import Hashable, Iterable, Mapping
 from typing import Final
 
-from litellm.integrations.otel.model.config import ExporterOwner, ExporterSpec, is_unconfigured_placeholder
+from pydantic import ValidationError
+
+from litellm._logging import verbose_logger
+from litellm.integrations.otel.model.config import (
+    ExporterOwner,
+    ExporterSpec,
+    OpenTelemetryV2Config,
+    is_unconfigured_placeholder,
+    otel_v2_yaml_settings,
+)
+
+_BAGGAGE_KEY_SETTINGS: Final = ("baggage_promoted_keys", "baggage_metadata_keys", "baggage_team_metadata_keys")
+
+
+def config_with_yaml_baggage_keys(yaml_settings: object) -> OpenTelemetryV2Config:
+    """The environment's config plus the baggage key lists of ``callback_settings.otel``. A list set by env var wins."""
+    env_config: Final = OpenTelemetryV2Config()
+    settings: Final = otel_v2_yaml_settings(yaml_settings)
+    overrides: Final = {
+        name: settings[name]
+        for name in _BAGGAGE_KEY_SETTINGS
+        if settings.get(name) is not None and name not in env_config.model_fields_set
+    }
+    try:
+        return OpenTelemetryV2Config.model_validate(overrides)
+    except ValidationError as e:
+        verbose_logger.warning("OTel V2: ignoring invalid baggage keys in callback_settings.otel: %s", e)
+        return env_config
 
 
 def ensure_mappers(mapper_names: Iterable[str], *names: str) -> list[str]:

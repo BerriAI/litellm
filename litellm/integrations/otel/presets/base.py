@@ -17,7 +17,7 @@ class Preset(Protocol):
     """Reads an integration's env config and returns an ``OpenTelemetryV2Config``.
 
     ``config_overrides`` lets one preset layer onto another's config (or onto
-    test-supplied defaults); the factory calls presets with no arguments.
+    test-supplied defaults); the factory passes the YAML baggage key lists in it.
 
     ``allow_missing_credentials`` lets a credential-mandatory backend (langfuse and
     weave) degrade to an exporter-less, mapper-only config instead of raising when the

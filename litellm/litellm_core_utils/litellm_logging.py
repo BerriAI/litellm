@@ -8927,6 +8927,7 @@ def _maybe_construct_otel_v2(callback_name: str, _in_memory_loggers: list[Custom
     from litellm.integrations.otel.logger import OpenTelemetryV2, build_otel_v2_logger
     from litellm.integrations.otel.plumbing.context import destination_backends
     from litellm.integrations.otel.presets import PRESET_BY_CALLBACK
+    from litellm.integrations.otel.presets.utils import config_with_yaml_baggage_keys
 
     preset_fn: Final = PRESET_BY_CALLBACK.get(callback_name)
     if preset_fn is None:
@@ -8945,7 +8946,10 @@ def _maybe_construct_otel_v2(callback_name: str, _in_memory_loggers: list[Custom
     if existing is not None and (serves_a_destination or not _exports_nowhere(existing.config)):
         return existing
     try:
-        built: Final = preset_fn(allow_missing_credentials=carried)
+        built: Final = preset_fn(
+            config_overrides=config_with_yaml_baggage_keys((litellm.callback_settings or {}).get("otel")),
+            allow_missing_credentials=carried,
+        )
     except Exception:
         # If env vars are missing or the preset raises, defer to the legacy path
         # so customers get the same error story they had before V2 landed.

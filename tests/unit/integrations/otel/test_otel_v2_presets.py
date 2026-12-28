@@ -3,6 +3,7 @@ event loop: the preset does no network I/O, and a custom exporter mints the JWT
 lazily on its first export (in the BatchSpanProcessor worker thread)."""
 
 import json
+from collections.abc import Callable, Iterator, Mapping
 from typing import Final
 
 import httpx
@@ -11,8 +12,10 @@ import requests_mock
 import respx
 from opentelemetry.sdk.trace.export import SpanExportResult
 
+import litellm
 from litellm.integrations.otel.plumbing import providers
-from litellm.integrations.otel.model.config import ExporterSpec
+from litellm.integrations.otel.model.config import ExporterSpec, OpenTelemetryV2Config, is_otel_v2_enabled
+from litellm.integrations.otel.presets import PRESET_BY_CALLBACK
 from litellm.integrations.otel.presets import agentops as agentops_mod
 from litellm.integrations.otel.presets.agentops import (
     _AGENTOPS_AUTH_ENDPOINT,
@@ -22,6 +25,7 @@ from litellm.integrations.otel.presets.agentops import (
     _fetch_agentops_jwt,
     agentops_preset,
 )
+from litellm.litellm_core_utils.litellm_logging import _maybe_construct_otel_v2
 
 
 def test_agentops_preset_does_no_network_io(monkeypatch):
@@ -367,3 +371,96 @@ def test_mixpanel_with_a_token_keeps_the_operators_collector_beside_its_own_expo
     cfg: Final = mixpanel_preset(config_overrides=OpenTelemetryV2Config(exporters=[collector]))
     assert [spec.owner for spec in cfg.exporters] == [None, ExporterOwner.MIXPANEL]
     assert "user.id" not in cfg.baggage_promoted_keys
+
+
+_BAGGAGE_ENV_VARS: Final = (
+    "LITELLM_OTEL_BAGGAGE_PROMOTED_KEYS",
+    "LITELLM_OTEL_BAGGAGE_METADATA_KEYS",
+    "LITELLM_OTEL_BAGGAGE_TEAM_METADATA_KEYS",
+)
+
+
+@pytest.fixture
+def preset_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> Iterator[Callable[[str, Mapping[str, object]], OpenTelemetryV2Config]]:
+    credentials: Final = {
+        "AGENTOPS_API_KEY": "k",
+        "ARIZE_SPACE_ID": "s",
+        "ARIZE_API_KEY": "k",
+        "PHOENIX_API_KEY": "k",
+        "LANGFUSE_PUBLIC_KEY": "pk",
+        "LANGFUSE_SECRET_KEY": "sk",
+        "LANGFUSE_HOST": "http://collector.local",
+        "LEVOAI_API_KEY": "k",
+        "LEVOAI_ORG_ID": "o",
+        "LEVOAI_WORKSPACE_ID": "w",
+        "LEVOAI_COLLECTOR_URL": "http://collector.local",
+        "MIXPANEL_PROJECT_TOKEN": "k",
+        "NEW_RELIC_LICENSE_KEY": "k",
+        "SIGNOZ_INGESTION_KEY": "k",
+        "WANDB_API_KEY": "k",
+        "WANDB_PROJECT_ID": "entity/project",
+        "OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector.local",
+        "LITELLM_OTEL_V2": "true",
+    }
+    for name in _BAGGAGE_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    is_otel_v2_enabled.cache_clear()
+
+    def build(callback_name: str, otel_settings: Mapping[str, object]) -> OpenTelemetryV2Config:
+        for name, value in credentials.items():
+            monkeypatch.setenv(name, value)
+        monkeypatch.delenv("OTEL_EXPORTER_OTLP_HEADERS", raising=False)
+        monkeypatch.setattr(litellm, "callback_settings", {"otel": otel_settings})
+        logger: Final = _maybe_construct_otel_v2(callback_name, [])
+        assert logger is not None
+        return logger.config
+
+    yield build
+    is_otel_v2_enabled.cache_clear()
+
+
+@pytest.mark.parametrize("callback_name", sorted(PRESET_BY_CALLBACK))
+def test_preset_reads_only_the_baggage_keys_from_yaml(
+    preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config], callback_name: str
+) -> None:
+    without_yaml: Final = preset_config(callback_name, {})
+    baggage_keys: Final = {
+        "baggage_promoted_keys": ["litellm.team.id"],
+        "baggage_metadata_keys": ["requester_metadata.trace_marker"],
+        "baggage_team_metadata_keys": ["cost_center"],
+    }
+    with_yaml: Final = preset_config(
+        callback_name,
+        {**baggage_keys, "capture_message_content": "span_only", "endpoint": "http://other.local", "service_name": "x"},
+    )
+    assert with_yaml.model_dump() == {**without_yaml.model_dump(), **baggage_keys}
+
+
+def test_baggage_env_var_wins_over_yaml_for_a_preset(
+    preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LITELLM_OTEL_BAGGAGE_METADATA_KEYS", "user_api_key_alias")
+    config: Final = preset_config(
+        "arize", {"baggage_metadata_keys": ["from_yaml"], "baggage_team_metadata_keys": ["cost_center"]}
+    )
+    assert config.baggage_metadata_keys == ["user_api_key_alias"]
+    assert config.baggage_team_metadata_keys == ["cost_center"]
+
+
+@pytest.mark.parametrize("unusable", [None, 5, {"a": "b"}])
+def test_unusable_yaml_baggage_keys_leave_the_preset_on_its_defaults(
+    preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config], unusable: object
+) -> None:
+    assert preset_config("arize", {"baggage_metadata_keys": unusable}) == preset_config("arize", {})
+
+
+def test_a_null_yaml_baggage_key_does_not_discard_the_others(
+    preset_config: Callable[[str, Mapping[str, object]], OpenTelemetryV2Config],
+) -> None:
+    config: Final = preset_config(
+        "arize", {"baggage_metadata_keys": None, "baggage_team_metadata_keys": ["cost_center"]}
+    )
+    assert config.baggage_metadata_keys == preset_config("arize", {}).baggage_metadata_keys
+    assert config.baggage_team_metadata_keys == ["cost_center"]
