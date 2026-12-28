@@ -4511,6 +4511,62 @@ def test_model_info_page_shows_and_does_not_pin_limits_read_from_the_provider(
     }
 
 
+@pytest.mark.parametrize("sibling_model_info", [None, {"tpm": 7}], ids=["alone", "beside-an-edited-sibling"])
+@pytest.mark.parametrize("provider", ["ollama", "ollama_chat"])
+def test_saving_the_model_info_page_does_not_pin_what_the_ollama_server_reported_for_a_dashboard_model(
+    provider: str, sibling_model_info: Mapping[str, object] | None, monkeypatch: pytest.MonkeyPatch
+):
+    from litellm.proxy.proxy_server import _enrich_model_info_with_litellm_data
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200, json={"capabilities": ["completion", "tools"], "model_info": {"llama.context_length": 8192}}
+        )
+
+    deployment: Final = MappingProxyType(
+        {
+            "model_name": "local",
+            "litellm_params": {
+                "model": f"unlisted-{uuid.uuid4().hex}",
+                "custom_llm_provider": provider,
+                "api_base": "http://own.test",
+            },
+            "model_info": {"id": "m1"},
+        }
+    )
+    siblings: Final = (
+        ()
+        if sibling_model_info is None
+        else (
+            {
+                "model_name": "edited",
+                "litellm_params": dict(deployment["litellm_params"]),
+                "model_info": {"id": "m0", **sibling_model_info},
+            },
+        )
+    )
+    with httpx.Client(transport=httpx.MockTransport(answer)) as client:
+        monkeypatch.setattr(litellm, "module_level_client", HTTPHandler(client=client))
+        router: Final = Router(model_list=[*siblings, json.loads(json.dumps(dict(deployment)))])
+        shown: Final = _enrich_model_info_with_litellm_data(
+            json.loads(json.dumps(dict(deployment))), llm_router=router
+        )["model_info"]
+        assert isinstance(shown, dict)
+        assert (shown["max_input_tokens"], shown["supports_function_calling"]) == (8192, True), shown
+        result: Final = update_db_model(
+            db_model=Deployment.model_validate(dict(deployment)),
+            updated_patch=updateDeployment(model_info=ModelInfo.model_validate({**shown, "tpm": 5})),
+            llm_router=router,
+        )
+
+    stored: Final = json.loads(result["model_info"])
+    assert {field: stored.get(field) for field in ("tpm", "max_input_tokens", "supports_function_calling")} == {
+        "tpm": 5,
+        "max_input_tokens": None,
+        "supports_function_calling": None,
+    }
+
+
 @pytest.mark.parametrize("team_id", [None, "team-1"])
 async def test_saving_the_model_info_page_leaves_the_event_loop_free_while_the_model_server_answers(
     team_id: str | None, monkeypatch: pytest.MonkeyPatch
@@ -6014,6 +6070,11 @@ class TestModelInfoCostMapEchoFilter:
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_tool_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_framing", 0),
             ("azure_ai/grok-4-1-fast-reasoning", "token_count_responses_tool_framing", 0),
+            ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_framing", 0),
+            ("refuseless/deepseek-v4.1-flash-abliterated", "token_count_non_thinking_framing", 0),
+            ("baseten/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_on_by_default", False),
+            ("deepinfra/deepseek-ai/DeepSeek-V4.1-Flash", "token_count_thinking_switches", ["reasoning_effort"]),
+            ("empiriolabs/deepseek-v4-1-flash-1017", "token_count_responses_thinking_switches", ["reasoning.effort"]),
         ],
     )
     def test_token_count_setting_is_stored_only_when_the_operator_changed_it(

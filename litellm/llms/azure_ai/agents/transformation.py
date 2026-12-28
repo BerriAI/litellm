@@ -79,15 +79,6 @@ class AzureAIAgentsConfig(BaseConfig):
         super().__init__(**kwargs)
 
     @staticmethod
-    def is_azure_ai_agents_route(model: str) -> bool:
-        """
-        Check if the model is an Azure AI Agents route.
-
-        Model format: azure_ai/agents/<agent_id>
-        """
-        return "agents/" in model
-
-    @staticmethod
     def get_agent_id_from_model(model: str) -> str:
         """
         Extract agent ID from the model string.

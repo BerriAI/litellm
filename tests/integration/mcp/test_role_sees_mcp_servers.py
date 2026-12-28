@@ -8,6 +8,7 @@ import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
 from integration._support.mcp import McpCaller, mcp_peer, register_mcp
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 from integration._support.wire import Reply, wire_server
@@ -48,12 +49,12 @@ OPENS: Final = {
     "guardrail.delete": NOTHING,
     "guardrail.approve": NOTHING,
 }
-BUILT_IN: Final = {
-    "mcp-viewer": READS,
-    "mcp-operator": INSPECTS,
-    "mcp-auditor": INSPECTS,
-    "mcp-security-reviewer": INSPECTS,
-    "mcp-admin": INSPECTS,
+TEMPLATES: Final = {
+    "MCP Viewer": READS,
+    "MCP Operator": INSPECTS,
+    "MCP Auditor": INSPECTS,
+    "MCP Security Reviewer": INSPECTS,
+    "MCP Admin": INSPECTS,
 }
 
 
@@ -131,11 +132,11 @@ def test_each_permission_opens_exactly_what_the_design_says(
             write_rows(UNASSIGN, (user_id,))
             assert _answers(first, key, server_id) == nothing, permission
 
-        for role_id, expected in BUILT_IN.items():
-            write_rows(ASSIGN, (user_id, role_id, "admin"))
+        for template, expected in TEMPLATES.items():
+            write_rows(ASSIGN, (user_id, template_role(scenario, template), "admin"))
             answers = _answers(second, key, server_id)  # rebind-ok: one role per turn
-            assert (role_id, _opened(answers)) == (role_id, expected)
-            assert secret not in str(answers), role_id
+            assert (template, _opened(answers)) == (template, expected)
+            assert secret not in str(answers), template
             write_rows(UNASSIGN, (user_id,))
 
         _give(scenario, user_id, *OPENS)
@@ -155,7 +156,7 @@ def test_the_same_persons_ordinary_key_gets_nothing_from_a_role(
         server_id: Final = register_mcp(servers, peer, "roleown" + uuid.uuid4().hex[:8])
         before: Final = _answers(second, ordinary, server_id)
 
-        write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+        write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
         assert _answers(second, ordinary, server_id) == before
         assert _opened(before) == NOTHING
         assert _opened(_answers(second, signed_in(first, scenario, user_id), server_id)) == INSPECTS
@@ -168,7 +169,7 @@ def test_a_server_opened_by_a_viewer_calls_the_upstream_only_for_its_tools(
     user_id: Final = scenario.user(user_role="internal_user")
     key: Final = signed_in(first, scenario, user_id)
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Viewer"), "admin"))
     with mcp_peer() as peer, first.scenario() as servers:
         server_id: Final = register_mcp(servers, peer, "roleview" + uuid.uuid4().hex[:8])
         second.request("GET", "/v1/mcp/server", key=key)
@@ -199,9 +200,10 @@ def test_a_role_adds_to_what_a_callers_own_grant_shows_and_takes_nothing_away(
         team_key: Final = scenario.key(user_id=user_id, team_id=scenario.team())
         own: Final = scenario.key(user_id=user_id, object_permission={"mcp_servers": [server_id]})
         before: Final = _answers(second, key, server_id)
+        admin: Final = template_role(scenario, "MCP Admin")
         others_before: Final = tuple(_answers(second, each, server_id) for each in (limited, team_key, own))
 
-        write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+        write_rows(ASSIGN, (user_id, admin, "admin"))
         after: Final = _answers(second, key, server_id)
         for seen, shown in ((before[0][1][0], after[0][1][0]), (before[2][1], after[2][1])):
             assert {name: shown[name] for name, value in seen.items() if value not in (None, "", [], {})} == {
@@ -216,7 +218,7 @@ def test_a_role_adds_to_what_a_callers_own_grant_shows_and_takes_nothing_away(
             with_role: Final = first.request("GET", "/v1/mcp/server", key=key, params=query).json()  # rebind-ok: loop
             write_rows(UNASSIGN, (user_id,))
             assert first.request("GET", "/v1/mcp/server", key=key, params=query).json() == with_role
-            write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+            write_rows(ASSIGN, (user_id, admin, "admin"))
 
 
 def test_a_pending_server_stays_closed_to_a_role(scenario: Scenario, two_proxies: tuple[Gateway, ...]) -> None:
@@ -237,7 +239,7 @@ def test_a_pending_server_stays_closed_to_a_role(scenario: Scenario, two_proxies
     scenario.cleanups.callback(first.request, "DELETE", f"/v1/mcp/server/{server_id}")
     before: Final = second.request("GET", f"/v1/mcp/server/{server_id}", key=key)
 
-    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
     after: Final = second.request("GET", f"/v1/mcp/server/{server_id}", key=key)
     assert (before.status_code, after.status_code, after.json()) == (403, 403, before.json())
     assert second.request("GET", f"/v1/mcp/server/{server_id}/tools", key=key).status_code == 404
@@ -249,7 +251,7 @@ def test_a_failing_upstream_is_described_in_our_words(scenario: Scenario, two_pr
     user_id: Final = scenario.user(user_role="internal_user")
     key: Final = signed_in(first, scenario, user_id)
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    write_rows(ASSIGN, (user_id, "mcp-operator", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Operator"), "admin"))
     name: Final = "rolefail" + uuid.uuid4().hex[:8]
     with wire_server(lambda _: Reply(status=500, body=f'{{"error": "{said}"}}'.encode())) as upstream:
         created: Final = first.request(
@@ -277,7 +279,7 @@ def test_a_role_changes_nothing_while_roles_are_off(scenario: Scenario, gateway:
     with mcp_peer() as peer, gateway.scenario() as servers:
         server_id: Final = register_mcp(servers, peer, "roleoff" + uuid.uuid4().hex[:8])
         before: Final = _answers(gateway, key, server_id)
-        write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+        write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
         assert _answers(gateway, key, server_id) == before
         assert before[3] == (404, {"detail": "Not Found"})
         assert "/tools" not in str([path for path in gateway.get("/routes")["routes"] if "v1/mcp/server" in str(path)])
@@ -297,7 +299,7 @@ def test_listing_a_server_for_management_does_not_move_a_call_by_bare_name(
     user_id: Final = scenario.user(user_role="internal_user")
     reader: Final = signed_in(first, scenario, user_id)
     scenario.cleanups.callback(write_rows, UNASSIGN, (user_id,))
-    write_rows(ASSIGN, (user_id, "mcp-viewer", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Viewer"), "admin"))
     with (
         mcp_peer(hosting=_searches("from-first", tool)) as first_peer,
         mcp_peer(hosting=_searches("from-second", tool)) as second_peer,

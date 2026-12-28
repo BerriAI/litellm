@@ -988,17 +988,6 @@ def _update_metadata_field(updated_kv: dict, field_name: str) -> None:
             updated_kv["metadata"] = {field_name: _value}
 
 
-def _has_non_empty_value(value: object) -> bool:
-    """Check if a value has real content (not None, not empty list, not blank string)."""
-    if value is None:
-        return False
-    if isinstance(value, list) and len(value) == 0:
-        return False
-    if isinstance(value, str) and value.strip() == "":
-        return False
-    return True
-
-
 def update_metadata_fields(updated_kv: dict) -> None:
     """
     Helper function to update all metadata fields (both premium and standard).
