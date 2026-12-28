@@ -5,10 +5,11 @@
 # +-------------------------------------------------------------+
 #  Qualifire - Evaluate LLM outputs for quality, safety, and reliability
 
+import asyncio
 import json
 import os
-from collections.abc import Mapping
-from typing import Final, Literal
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from typing import Final, Literal, TypeAlias
 
 from fastapi import HTTPException
 from pydantic import BaseModel, TypeAdapter
@@ -35,6 +36,22 @@ from litellm.types.utils import GenericGuardrailAPIInputs
 GUARDRAIL_NAME: Final = "qualifire"
 DEFAULT_QUALIFIRE_API_BASE: Final = "https://proxy.qualifire.ai"
 _DECODED_JSON: Final = TypeAdapter(object)
+
+_CheckScope: TypeAlias = Literal["every", "safety", "quality"]
+
+
+async def _raise_block_first(checks: Iterable[Awaitable[None]]) -> None:
+    outcomes: Final = await asyncio.gather(*checks, return_exceptions=True)
+    block: Final = next((outcome for outcome in outcomes if isinstance(outcome, HTTPException)), None)
+    if block is not None:
+        raise block
+    failure: Final = next((outcome for outcome in outcomes if isinstance(outcome, BaseException)), None)
+    if failure is not None:
+        raise failure
+
+
+def _assistant_turn(reply: str) -> tuple[AllMessageValues, ...]:
+    return ({"role": "assistant", "content": reply},)
 
 
 class _CustomGuardrailOptions(TypedDict, total=False, extra_items=object):
@@ -152,7 +169,29 @@ class QualifireGuardrail(CustomGuardrail):
             ]
         )
 
-    def _convert_messages_to_api_format(self, messages: list[AllMessageValues]) -> list[dict[str, object]]:
+    def _reply_gradings(
+        self, texts: Sequence[str], assertions: object, has_tools: bool
+    ) -> tuple[tuple[str, _CheckScope], ...]:
+        candidates: Final[tuple[tuple[str, _CheckScope, bool], ...]] = (
+            (
+                "\n".join(texts),
+                "safety",
+                bool(self.prompt_injections or self.pii_check or self.content_moderation_check),
+            ),
+            (
+                texts[-1],
+                "quality",
+                bool(
+                    self.hallucinations_check
+                    or self.grounding_check
+                    or assertions
+                    or (self.tool_selection_quality_check and has_tools)
+                ),
+            ),
+        )
+        return tuple((output, scope) for output, scope, wanted in candidates if wanted)
+
+    def _convert_messages_to_api_format(self, messages: Sequence[AllMessageValues]) -> list[dict[str, object]]:
         """
         Convert LiteLLM messages to Qualifire API format.
         Supports tool calls for tool_selection_quality_check.
@@ -218,7 +257,7 @@ class QualifireGuardrail(CustomGuardrail):
 
         return api_messages
 
-    def _convert_tools_to_api_format(self, tools: list[object] | None) -> list[dict[str, object]] | None:
+    def _convert_tools_to_api_format(self, tools: Sequence[object] | None) -> list[dict[str, object]] | None:
         """
         Convert OpenAI-format tools to Qualifire API format.
 
@@ -281,25 +320,28 @@ class QualifireGuardrail(CustomGuardrail):
         output: str | None,
         assertions: object,
         available_tools: list[dict[str, object]] | None,
+        scope: _CheckScope = "every",
     ) -> dict[str, object]:
         """Build payload dictionary for the /api/evaluation/evaluate endpoint."""
         payload: Final[dict[str, object]] = {"messages": api_messages}
+        safety: Final = scope != "quality"
+        quality: Final = scope != "safety"
 
         if output is not None:
             payload["output"] = output
 
         # Add enabled checks
-        if self.prompt_injections:
+        if safety and self.prompt_injections:
             payload["prompt_injections"] = True
-        if self.hallucinations_check:
+        if quality and self.hallucinations_check:
             payload["hallucinations_check"] = True
-        if self.grounding_check:
+        if quality and self.grounding_check:
             payload["grounding_check"] = True
-        if self.pii_check:
+        if safety and self.pii_check:
             payload["pii_check"] = True
-        if self.content_moderation_check:
+        if safety and self.content_moderation_check:
             payload["content_moderation_check"] = True
-        if self.tool_selection_quality_check:
+        if quality and self.tool_selection_quality_check:
             # Only enable tool_selection_quality_check if available_tools is provided
             if available_tools:
                 payload["tool_selection_quality_check"] = True
@@ -308,17 +350,18 @@ class QualifireGuardrail(CustomGuardrail):
                 verbose_proxy_logger.debug(
                     "Qualifire Guardrail: tool_selection_quality_check enabled but no available_tools provided, skipping this check"
                 )
-        if assertions:
+        if quality and assertions:
             payload["assertions"] = assertions
 
         return payload
 
     async def _run_qualifire_check(
         self,
-        messages: list[AllMessageValues],
+        messages: Sequence[AllMessageValues],
         output: str | None,
         dynamic_params: Mapping[str, object],
-        available_tools: list[object] | None = None,
+        available_tools: Sequence[object] | None = None,
+        scope: _CheckScope = "every",
     ) -> None:
         """
         Core Qualifire check logic - shared between hooks.
@@ -328,6 +371,7 @@ class QualifireGuardrail(CustomGuardrail):
             output: The LLM output text (for post_call)
             dynamic_params: Dynamic parameters from request body
             available_tools: Available tools from the request (for tool_selection_quality_check)
+            scope: Which checks to run, the safety ones, the quality ones, or every enabled check
 
         Raises:
             HTTPException: If content is blocked
@@ -381,6 +425,7 @@ class QualifireGuardrail(CustomGuardrail):
                     output=output,
                     assertions=assertions,
                     available_tools=api_tools,
+                    scope=scope,
                 )
                 url = f"{self.qualifire_api_base}/api/evaluation/evaluate"
 
@@ -433,6 +478,36 @@ class QualifireGuardrail(CustomGuardrail):
             verbose_proxy_logger.exception("Qualifire Guardrail error: %s", e)
             raise
 
+    async def _check_reply(
+        self,
+        messages: Sequence[AllMessageValues] | None,
+        pieces: Sequence[str],
+        dynamic_params: Mapping[str, object],
+        available_tools: Sequence[object] | None,
+    ) -> None:
+        if len(pieces) < 2 or dynamic_params.get("evaluation_id") or self.evaluation_id:
+            whole_reply: Final = "\n".join(pieces) if pieces else None
+            return await self._run_qualifire_check(
+                messages=messages or _assistant_turn(whole_reply or ""),
+                output=whole_reply,
+                dynamic_params=dynamic_params,
+                available_tools=available_tools,
+            )
+        await _raise_block_first(
+            self._run_qualifire_check(
+                messages=messages or _assistant_turn(graded_output),
+                output=graded_output,
+                dynamic_params=dynamic_params,
+                available_tools=available_tools,
+                scope=scope,
+            )
+            for graded_output, scope in self._reply_gradings(
+                pieces,
+                dynamic_params.get("assertions") or self.assertions,
+                bool(self._convert_tools_to_api_format(available_tools)),
+            )
+        )
+
     def supports_structured_messages(self) -> bool:
         return False
 
@@ -476,22 +551,10 @@ class QualifireGuardrail(CustomGuardrail):
         if not messages:
             messages = request_data.get("messages")
 
-        # For response (post_call), messages may not be available in the inputs
-        # We need to work with texts instead and construct messages if needed
-        output: str | None = None
         texts: Final = inputs.get("texts", [])
+        reply: Final = texts if input_type == "response" else ()
 
-        if input_type == "response":
-            # For post_call, extract output from texts
-            if texts:
-                output = texts[-1] if isinstance(texts, list) else str(texts)
-
-            # If no structured messages available, construct from texts
-            if not messages and texts:
-                # Create a simple message structure for the output
-                messages = [{"role": "assistant", "content": output or ""}]
-
-        if not messages:
+        if not messages and not reply:
             # For pre_call with no messages, try to construct from texts
             if texts:
                 messages = [{"role": "user", "content": texts[-1] if texts else ""}]
@@ -502,9 +565,9 @@ class QualifireGuardrail(CustomGuardrail):
         # Get available tools from request_data for tool_selection_quality_check
         available_tools: Final = request_data.get("tools")
 
-        await self._run_qualifire_check(
+        await self._check_reply(
             messages=messages,
-            output=output,
+            pieces=reply,
             dynamic_params=dynamic_params,
             available_tools=available_tools,
         )
