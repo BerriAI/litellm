@@ -7249,7 +7249,13 @@ def _stop_write_retry(error: Exception) -> bool:
         return not error.requeue_safe
     if isinstance(error.__cause__, database_transactions.QueryFailure):
         return not error.__cause__.requeue_safe
-    return isinstance(error, HTTPException) and error.status_code == 409
+    if isinstance(error, HTTPException):
+        return error.status_code == 409
+    try:
+        from prisma.errors import DataError, FieldNotFoundError, MissingRequiredValueError
+    except ImportError:
+        return False
+    return type(error) in (DataError, FieldNotFoundError, MissingRequiredValueError)
 
 
 def _raise_client_write_failure(error: Exception) -> Never:

@@ -307,6 +307,35 @@ async def test_a_lost_user_commit_reply_does_not_repeat_the_increment(writer: st
 
 
 @pytest.mark.asyncio
+async def test_rejected_input_reports_one_failure_per_write(writer: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import AsyncMock
+
+    from prisma.errors import DataError, FieldNotFoundError, MissingRequiredValueError
+
+    owner: Final = uuid.uuid4().hex
+    async with connected_proxy_database(writer) as client:
+        await client.insert_data({"token": owner, "spend": 2.0}, "key")
+        alerts: Final = AsyncMock()
+        monkeypatch.setattr(client.proxy_logging_obj, "failure_handler", alerts)
+        with pytest.raises(DataError):
+            await client.update_data(token=client.hash_token(owner), data={"spend": "1.5"})
+        with pytest.raises(FieldNotFoundError):
+            await client.insert_data({"user_id": owner, "spend": "1.5"}, "user")
+        with pytest.raises(MissingRequiredValueError):
+            await client.insert_data({"team_id": owner, "models": [None]}, "team")
+        assert tuple(report.kwargs["call_type"] for report in alerts.call_args_list) == (
+            "update_data",
+            "insert_data",
+            "insert_data",
+        )
+        assert read_rows(
+            'SELECT spend FROM "LiteLLM_VerificationToken" WHERE token = %s',
+            (client.hash_token(owner),),
+            database_url=writer,
+        ) == [{"spend": 2}]
+
+
+@pytest.mark.asyncio
 async def test_a_rolled_back_user_increment_retries_once(writer: str) -> None:
     owner: Final = uuid.uuid4().hex
     values: Final = {"user_id": owner, "spend": 1.5}
