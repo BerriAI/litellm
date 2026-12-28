@@ -1,0 +1,82 @@
+from collections.abc import Collection
+from dataclasses import dataclass
+
+import pytest
+
+from litellm.proxy.auth.requested_model import requested_models
+
+
+@dataclass(frozen=True, slots=True)
+class Groups:
+    azure: frozenset[str] = frozenset({"az-group"})
+    nim: frozenset[str] = frozenset({"nim", "nim/llama"})
+    other: frozenset[str] = frozenset({"plain"})
+
+    def names(self) -> Collection[str]:
+        return self.azure | self.nim | self.other
+
+    def azure_among(self, names: Collection[str]) -> Collection[str]:
+        return self.azure.intersection(names)
+
+    def nvidia_nim(self) -> Collection[str]:
+        return self.nim
+
+
+def _requested(route: str, *in_request: str, checks_url_model: bool = True) -> tuple[str, ...]:
+    return requested_models(route, in_request, Groups(), checks_url_model=checks_url_model)
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/bedrock/model/anthropic.claude/converse", ("anthropic.claude",)),
+        ("/BEDROCK/model/team/claude/invoke", ("team/claude",)),
+        ("/bedrock/model/application-inference-profile/p1/invoke", ("application-inference-profile/p1",)),
+        ("/azure/az-group/chat/completions", ("az-group",)),
+        ("/azure_ai/az-group/chat/completions", ("az-group",)),
+        ("/azure/openai/deployments/plain/chat/completions", ("plain",)),
+        ("/nvidia_nim/nim/llama/v1/chat/completions", ("nim/llama",)),
+        ("/NVIDIA_NIM/nim/llama/v1/chat/completions", ("nim/llama",)),
+        ("/fal_ai/fal-ai/flux/schnell", ("fal_ai/fal-ai/flux/schnell",)),
+        ("/fal_ai/fal-ai/flux/requests/job-1/status", ()),
+    ],
+)
+def test_a_provider_path_decides_the_model_over_the_request(route: str, expected: tuple[str, ...]) -> None:
+    assert _requested(route, "body-model") == expected
+
+
+@pytest.mark.parametrize(
+    "route",
+    [
+        "/bedrock/model/anthropic.claude/count-tokens",
+        "/bedrock/guardrail/g1/version/1/apply",
+        "/azure/openai/deployments/unconfigured/chat/completions",
+        "/azure/plain/chat/completions",
+        "/azure_ai/az-group",
+        "/nvidia_nim/plain/v1/chat/completions",
+        "/anthropic/v1/messages",
+        "/v1/chat/completions",
+    ],
+)
+def test_the_request_decides_where_the_path_names_no_model(route: str) -> None:
+    assert _requested(route, "body-model", "second-model") == ("body-model", "second-model")
+    assert _requested(route) == ()
+
+
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("/openai/deployments/gpt/chat/completions", ("gpt",)),
+        ("/vertex_ai/v1/projects/p/locations/l/publishers/google/models/gemini:generateContent", ("gemini",)),
+        ("/gemini/v1beta/models/gemini:generateContent", ("gemini",)),
+        ("/v1/models/team/gemini:countTokens", ("team/gemini",)),
+        ("/models/team/gemini:streamGenerateContent", ("team/gemini",)),
+    ],
+)
+def test_a_model_url_names_the_model_of_a_request_that_names_none(route: str, expected: tuple[str, ...]) -> None:
+    assert _requested(route) == expected
+
+
+def test_a_url_model_check_that_is_off_leaves_the_request_to_decide() -> None:
+    assert _requested("/fal_ai/fal-ai/flux/schnell", "body-model", checks_url_model=False) == ("body-model",)
+    assert _requested("/bedrock/model/claude/converse", "body-model", checks_url_model=False) == ("claude",)

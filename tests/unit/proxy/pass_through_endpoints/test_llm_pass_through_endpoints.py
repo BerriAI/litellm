@@ -52,7 +52,7 @@ from litellm.proxy._types import (
     SpecialHeaders,
     UserAPIKeyAuth,
 )
-from litellm.proxy.auth.auth_utils import fal_ai_models_in_route
+from litellm.proxy.auth.requested_model import fal_ai_models_in_route
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
 from litellm.proxy.proxy_server import UserApiKeyCache
