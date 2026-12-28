@@ -3,7 +3,8 @@ import re
 import sys
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import accumulate, chain, islice
+from itertools import accumulate, chain, islice, repeat
+from operator import sub
 from types import MappingProxyType, UnionType
 from typing import (
     Annotated,
@@ -432,6 +433,9 @@ class JsonNestedTooDeep:
     reason: str = f"nested deeper than {MAX_JSON_NESTING} levels"
 
 
+NESTED_TOO_DEEP_FOR_THIS_PYTHON: Final = "nested too deep for this Python version to decode"
+
+
 def _is_json_container(value: object) -> bool:
     return isinstance(value, (dict, list))
 
@@ -453,18 +457,36 @@ def _nested_deeper_than_limit(value: object) -> bool:
     return all(levels)
 
 
+_NESTING_STEP_PLUS_ONE: Final = bytes(2 if byte in b"[{" else 0 for byte in range(256))
+_NOT_A_JSON_BRACKET: Final = bytes(byte for byte in range(256) if byte not in b"[]{}")
+
+
+def _text_nests_deeper_than_limit(text: str) -> bool:
+    """Reads the depth off the brackets outside strings, which costs far less than walking the decoded value."""
+    if text.count("[") + text.count("{") <= MAX_JSON_NESTING:
+        return False
+    outside_strings: Final = "".join(text.replace("\\\\", "").replace('\\"', "").split('"')[::2])
+    steps_plus_one: Final = outside_strings.encode(errors="ignore").translate(
+        _NESTING_STEP_PLUS_ONE, _NOT_A_JSON_BRACKET
+    )
+    return max(accumulate(map(sub, steps_plus_one, repeat(1))), default=0) > MAX_JSON_NESTING
+
+
 def decode_json_within_nesting_limit(text: str | bytes) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
     """``json.loads`` has no depth limit, so JSON nested past ``meteorjson``'s limit would otherwise reach code that
     walks it recursively, the native bridge included, whose stack overflow kills the worker."""
     try:
         decoded: Final = _DECODED_JSON.validate_python(json.loads(text))
     except RecursionError:
+        if isinstance(text, str) and not _text_nests_deeper_than_limit(text):
+            return JsonNestedTooDeep(reason=NESTED_TOO_DEEP_FOR_THIS_PYTHON)
         return JsonNestedTooDeep()
     except (TypeError, ValueError) as e:
         return UndecodableJson(str(e))
-    if _nested_deeper_than_limit(decoded):
-        return JsonNestedTooDeep()
-    return DecodedJson(decoded)
+    too_deep: Final = (
+        _text_nests_deeper_than_limit(text) if isinstance(text, str) else _nested_deeper_than_limit(decoded)
+    )
+    return JsonNestedTooDeep() if too_deep else DecodedJson(decoded)
 
 
 def _decode_encodable_json_within_nesting_limit(text: str) -> DecodedJson | UndecodableJson | JsonNestedTooDeep:
@@ -613,7 +635,7 @@ def _parse_binary_body(body: bytes) -> dict[str, object]:
         return {}
     except meteorjson.JSONDecodeError as e:
         if parses_request_body_like_route():
-            return dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # meteorjson error is untyped
+            return dict(_parsed_or_refused(body, e))
     if not _over_repair_limit(body):
         _refuse_json_nested_too_deep(body)
     return {}
@@ -791,19 +813,12 @@ async def _read_form_data(request: Request, uncapped_fields: bool) -> FormData:
     return form_data
 
 
-def _check_json_repair_size(body: bytes, e: Exception) -> None:
+def _check_json_repair_size(body: bytes, e: ValueError) -> None:
     # The surrogate-repair fallback below runs two full-body re.sub
     # passes, which block the event loop on multi-MB malformed bodies.
     # Above the configured size, skip the repair and raise the 400 now.
-    repair_limit_bytes: Final = MAX_REQUEST_BODY_SIZE_TO_REPAIR_MB * 1024 * 1024
-    if repair_limit_bytes > 0 and len(body) > repair_limit_bytes:
-        verbose_proxy_logger.error("Invalid JSON payload received: %s", e)
-        raise ProxyException(
-            message=f"Invalid JSON payload: {e}",
-            type="invalid_request_error",
-            param="request_body",
-            code=status.HTTP_400_BAD_REQUEST,
-        )
+    if _over_repair_limit(body):
+        raise _invalid_json_payload(str(e))
 
 
 async def read_request_body(request: Request | None, *, uncapped_form_fields: bool = False) -> dict:
@@ -847,10 +862,10 @@ async def read_request_body(request: Request | None, *, uncapped_form_fields: bo
                 try:
                     parsed_body = dict(_decode_json_object(body))
                 except meteorjson.JSONDecodeError as e:
-                    _check_json_repair_size(body, e)  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                    _check_json_repair_size(body, e)
                     utf8: Final = _is_utf8(body)
                     if not utf8 and parses_request_body_like_route():
-                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))  # pyright: ignore[reportUnknownArgumentType]  # orjson error is untyped
+                        non_utf8_body: Final = dict(_parsed_or_refused(body, e))
                         safe_set_request_parsed_body(request=request, parsed_body=non_utf8_body)
                         return non_utf8_body
                     if not utf8:
