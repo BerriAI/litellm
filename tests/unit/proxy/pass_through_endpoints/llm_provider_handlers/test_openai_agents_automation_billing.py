@@ -20,8 +20,8 @@ from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_au
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_automation_store import (
     AgentsAutomationCreator,
     PrismaAgentsAutomationCreatorStore,
+    KeyLookup,
     PrismaAgentsAutomationRunStore,
-    current_key_hash,
 )
 from litellm.proxy.pass_through_endpoints.llm_provider_handlers.openai_agents_turn_billing import (
     AgentsTurnStart,
@@ -403,15 +403,46 @@ class _Proxy:
         return False
 
 
-async def _current_key_hash(key_hash: str) -> str:
-    return key_hash
+@dataclass(frozen=True, slots=True)
+class _KeyRow:
+    token: str
+    key_id: str | None
+
+
+class _KeyTable:
+    def __init__(self, *rows: _KeyRow) -> None:
+        self.rows: Final[list[_KeyRow]] = list(rows)
+
+    async def find_unique(self, *, where: Mapping[str, str]) -> _KeyRow | None:
+        field, value = next(iter(where.items()))
+        return next((row for row in self.rows if getattr(row, field) == value), None)
+
+    def regenerate(self, key_id: str, new_token: str) -> None:
+        self.rows[:] = [replace(row, token=new_token) if row.key_id == key_id else row for row in self.rows]
+
+
+@dataclass(frozen=True, slots=True)
+class _Rotation:
+    active_token_id: str
+
+
+class _RotationTable:
+    def __init__(self, rotations: Mapping[str, str]) -> None:
+        self.rotations: Final = rotations
+
+    async def find_unique(self, *, where: Mapping[str, str]) -> _Rotation | None:
+        active: Final = self.rotations.get(where["token"])
+        return None if active is None else _Rotation(active_token_id=active)
+
+
+NO_KEY_TABLES: Final = KeyLookup(keys=lambda: None, rotations=lambda: None)
 
 
 def _proxy(
     api: _AgentsApi,
     creators: _CreatorTable | None = None,
     runs: _RunTable | None = None,
-    current_key: Callable[[str], Awaitable[str]] = _current_key_hash,
+    key_lookup: KeyLookup = NO_KEY_TABLES,
 ) -> _Proxy:
     clock: Final = _Clock()
     released_slots: Final[list[str]] = []
@@ -445,7 +476,7 @@ def _proxy(
                 table=lambda: run_table, timeout_seconds=5, now=lambda: SWEEP_TIME
             ),
             agents_api_get=api.get,
-            current_key=current_key,
+            key_lookup=key_lookup,
         ),
         released_slots=released_slots,
         billing_tasks=[],
@@ -897,14 +928,13 @@ async def test_a_run_of_a_key_regenerated_after_it_created_the_automation_bills_
     local_model_cost_map: None,
 ):
     regenerated_key_hash: Final = hash_token("automation-creator-key-regenerated")
-
-    async def regenerated(key_hash: str) -> str:
-        return regenerated_key_hash if key_hash == CREATOR_KEY_HASH else key_hash
-
+    keys: Final = _KeyTable(_KeyRow(token=CREATOR_KEY_HASH, key_id="key-automation-creator"))
     proxy: Final = _proxy(
-        _AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))), current_key=regenerated
+        _AgentsApi(_new_session_run_replies((_invocation("ainv_new_1", NEW_SESSION_ID),))),
+        key_lookup=KeyLookup(keys=lambda: keys, rotations=lambda: _RotationTable({})),
     )
     await _create_automation(proxy)
+    keys.regenerate("key-automation-creator", regenerated_key_hash)
 
     await proxy.sweep().sweep()
     billed: Final = await proxy.billed()
@@ -1015,26 +1045,17 @@ async def test_an_automation_runs_tokens_count_toward_its_creators_tpm_limit(loc
         )
 
 
-@dataclass(frozen=True, slots=True)
-class _Rotation:
-    active_token_id: str
-
-
-class _RotationTable:
-    def __init__(self, rotations: Mapping[str, str]) -> None:
-        self.rotations: Final = rotations
-
-    async def find_unique(self, *, where: Mapping[str, str]) -> _Rotation | None:
-        active: Final = self.rotations.get(where["token"])
-        return None if active is None else _Rotation(active_token_id=active)
-
-
 @pytest.mark.asyncio
 async def test_a_key_regenerated_twice_resolves_to_its_newest_hash_and_a_rotation_loop_stops():
     first, second, third = (hash_token(f"rotated-key-{n}") for n in range(3))
     chain: Final = _RotationTable({first: second, second: third})
     loop: Final = _RotationTable({first: second, second: first})
 
-    assert await current_key_hash(first, table=lambda: chain) == third
-    assert await current_key_hash(third, table=lambda: chain) == third
-    assert await current_key_hash(first, table=lambda: loop) in (first, second)
+    no_key_rows: Final = _KeyTable()
+
+    assert await KeyLookup(keys=lambda: no_key_rows, rotations=lambda: chain).current_hash(first, None) == third
+    assert await KeyLookup(keys=lambda: no_key_rows, rotations=lambda: chain).current_hash(third, None) == third
+    assert await KeyLookup(keys=lambda: no_key_rows, rotations=lambda: loop).current_hash(first, None) in (
+        first,
+        second,
+    )

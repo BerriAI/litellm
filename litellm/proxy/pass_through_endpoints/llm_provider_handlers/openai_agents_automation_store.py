@@ -15,6 +15,7 @@ from litellm.repositories.table_repositories import (
     AgentsAutomationRunRepository,
     DeprecatedVerificationTokenRepository,
 )
+from litellm.repositories.verification_token_repository import VerificationTokenRepository
 
 from ..background_response_creator import BackgroundResponseCreateContext
 from ..background_response_settlement import CLAIM_UNRECORDED, CLAIMED, CLAIMED_BEFORE, ClaimOutcome
@@ -28,6 +29,7 @@ class _StoredCreator(BaseModel):
 
     scope_headers: Mapping[str, str]
     context: BackgroundResponseCreateContext
+    key_id: str | None = None
 
 
 class AgentsAutomationCreator(BaseModel):
@@ -37,6 +39,7 @@ class AgentsAutomationCreator(BaseModel):
     upstream_url: str
     scope_headers: Mapping[str, str]
     context: BackgroundResponseCreateContext
+    key_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,6 +151,7 @@ def _leased(row: _CreatorRow) -> tuple[LeasedAgentsAutomation, ...]:
                 upstream_url=row.upstream_url,
                 scope_headers=stored.scope_headers,
                 context=stored.context,
+                key_id=stored.key_id,
             ),
             last_invocation_id=row.last_invocation_id,
         ),
@@ -163,7 +167,9 @@ class PrismaAgentsAutomationCreatorStore:
     timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
 
     async def register(self, creator: AgentsAutomationCreator) -> None:
-        stored: Final = _StoredCreator(scope_headers=creator.scope_headers, context=creator.context)
+        stored: Final = _StoredCreator(
+            scope_headers=creator.scope_headers, context=creator.context, key_id=creator.key_id
+        )
         new_row: Final = _NewCreatorRow(
             automation_id=creator.automation_id,
             upstream_url=creator.upstream_url,
@@ -409,6 +415,25 @@ class KeyRotationTable(Protocol):
     def find_unique(self, *, where: _RotatedKey) -> Awaitable[_KeyRotation | None]: ...
 
 
+class _KeyRow(Protocol):
+    @property
+    def token(self) -> str: ...
+    @property
+    def key_id(self) -> str | None: ...
+
+
+class _KeyByToken(TypedDict):
+    token: ReadOnly[str]
+
+
+class _KeyById(TypedDict):
+    key_id: ReadOnly[str]
+
+
+class KeyTable(Protocol):
+    def find_unique(self, *, where: _KeyByToken | _KeyById) -> Awaitable[_KeyRow | None]: ...
+
+
 def _proxy_key_rotation_table() -> KeyRotationTable | None:
     from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global, set after load
 
@@ -417,15 +442,57 @@ def _proxy_key_rotation_table() -> KeyRotationTable | None:
     return DeprecatedVerificationTokenRepository(prisma_client).table
 
 
-async def current_key_hash(
-    key_hash: str,
-    table: Callable[[], KeyRotationTable | None] = _proxy_key_rotation_table,
-    hops_left: int = _MAX_KEY_ROTATION_HOPS,
-) -> str:
-    rotations: Final = table()
-    if rotations is None or hops_left == 0:
-        return key_hash
-    rotation: Final = await rotations.find_unique(where=_RotatedKey(token=key_hash))
-    if rotation is None:
-        return key_hash
-    return await current_key_hash(rotation.active_token_id, table, hops_left - 1)
+def _proxy_key_table() -> KeyTable | None:
+    from litellm.proxy.proxy_server import prisma_client  # noqa: PLC0415  # runtime global, set after load
+
+    if prisma_client is None:
+        return None
+    return VerificationTokenRepository(prisma_client).table
+
+
+@dataclass(frozen=True, slots=True)
+class KeyLookup:
+    keys: Callable[[], KeyTable | None] = _proxy_key_table
+    rotations: Callable[[], KeyRotationTable | None] = _proxy_key_rotation_table
+    timeout_seconds: float = BACKGROUND_RESPONSE_SETTLEMENT_TIMEOUT_SECONDS
+
+    async def key_id(self, key_hash: str) -> str | None:
+        keys: Final = self.keys()
+        if keys is None:
+            return None
+        try:
+            row: Final = await asyncio.wait_for(
+                keys.find_unique(where=_KeyByToken(token=key_hash)), timeout=self.timeout_seconds
+            )
+        except Exception as e:  # noqa: BLE001  # without the id a regenerated key is followed by its rotation record
+            verbose_proxy_logger.warning("OpenAI Agents passthrough: could not read the id of a creating key: %s", e)
+            return None
+        return None if row is None else row.key_id
+
+    async def current_hash(self, key_hash: str, key_id: str | None) -> str:
+        try:
+            by_id: Final = await self._hash_by_id(key_id)
+            return by_id if by_id is not None else await self._rotated(key_hash, _MAX_KEY_ROTATION_HOPS)
+        except Exception as e:  # noqa: BLE001  # an unreadable key table bills the hash the automation was created with
+            verbose_proxy_logger.warning("OpenAI Agents passthrough: could not read a creating key's hash: %s", e)
+            return key_hash
+
+    async def _hash_by_id(self, key_id: str | None) -> str | None:
+        keys: Final = self.keys()
+        if key_id is None or keys is None:
+            return None
+        row: Final = await asyncio.wait_for(
+            keys.find_unique(where=_KeyById(key_id=key_id)), timeout=self.timeout_seconds
+        )
+        return None if row is None else row.token
+
+    async def _rotated(self, key_hash: str, hops_left: int) -> str:
+        rotations: Final = self.rotations()
+        if rotations is None or hops_left == 0:
+            return key_hash
+        rotation: Final = await asyncio.wait_for(
+            rotations.find_unique(where=_RotatedKey(token=key_hash)), timeout=self.timeout_seconds
+        )
+        if rotation is None:
+            return key_hash
+        return await self._rotated(rotation.active_token_id, hops_left - 1)

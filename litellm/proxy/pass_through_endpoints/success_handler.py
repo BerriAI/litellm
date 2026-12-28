@@ -113,9 +113,9 @@ from .llm_provider_handlers.openai_agents_automation_store import (
     AgentsAutomationCreator,
     AgentsAutomationCreatorStore,
     AgentsAutomationRunStore,
+    KeyLookup,
     PrismaAgentsAutomationCreatorStore,
     PrismaAgentsAutomationRunStore,
-    current_key_hash,
 )
 from .llm_provider_handlers.openai_agents_turn_billing import (
     AgentsApiGet,
@@ -335,7 +335,7 @@ class PassThroughEndpointLogging:
         agents_automation_creators: AgentsAutomationCreatorStore | None = None,
         agents_automation_runs: AgentsAutomationRunStore | None = None,
         agents_api_get: AgentsApiGet = live_agents_api_get,
-        current_key: Callable[[str], Awaitable[str]] = current_key_hash,
+        key_lookup: KeyLookup | None = None,
     ):
         self.creator_logging_wiring: Final = creator_logging_wiring
         self.agents_automation_creators: Final[AgentsAutomationCreatorStore] = (
@@ -347,7 +347,7 @@ class PassThroughEndpointLogging:
             agents_automation_runs if agents_automation_runs is not None else PrismaAgentsAutomationRunStore()
         )
         self.agents_api_get: Final = agents_api_get
-        self.current_key: Final = current_key
+        self.key_lookup: Final = key_lookup if key_lookup is not None else KeyLookup()
         self.transcribe_passthrough_logging_handler: Final = (
             transcribe_handler if transcribe_handler is not None else TranscribePassthroughLoggingHandler()
         )
@@ -455,7 +455,7 @@ class PassThroughEndpointLogging:
         if created is None:
             return
         await self.agents_automation_creators.register(
-            AgentsAutomationCreator(
+            await self._automation_creator(
                 automation_id=created.automation_id,
                 upstream_url=created.upstream_url,
                 scope_headers=openai_scope_headers(
@@ -470,6 +470,22 @@ class PassThroughEndpointLogging:
                     start_time=start_time,
                 ).context,
             )
+        )
+
+    async def _automation_creator(
+        self,
+        automation_id: str,
+        upstream_url: str,
+        scope_headers: Mapping[str, str],
+        context: BackgroundResponseCreateContext,
+    ) -> AgentsAutomationCreator:
+        key_hash: Final = context.metadata.get("user_api_key")
+        return AgentsAutomationCreator(
+            automation_id=automation_id,
+            upstream_url=upstream_url,
+            scope_headers=scope_headers,
+            context=context,
+            key_id=await self.key_lookup.key_id(key_hash) if isinstance(key_hash, str) and key_hash else None,
         )
 
     async def track_agents_automation_run(
@@ -489,7 +505,7 @@ class PassThroughEndpointLogging:
     async def _agents_automation_run_row(
         self, creator: AgentsAutomationCreator, run: AgentsAutomationRun
     ) -> DeferredAgentsRow:
-        context: Final = await self._with_current_key(creator.context)
+        context: Final = await self._with_current_key(creator)
         wiring: Final = await self.creator_logging_wiring(context) if context.key_or_team_logging else None
         url_route: Final = (
             f"{creator.upstream_url}/agents/automations/{run.automation_id}/invocations/{run.invocation_id}"
@@ -543,11 +559,12 @@ class PassThroughEndpointLogging:
             record_agent_automations=self.record_agent_created_automations,
         )
 
-    async def _with_current_key(self, context: BackgroundResponseCreateContext) -> BackgroundResponseCreateContext:
+    async def _with_current_key(self, creator: AgentsAutomationCreator) -> BackgroundResponseCreateContext:
+        context: Final = creator.context
         key_hash: Final = context.metadata.get("user_api_key")
         if not isinstance(key_hash, str) or not key_hash:
             return context
-        current: Final = await self.current_key(key_hash)
+        current: Final = await self.key_lookup.current_hash(key_hash, creator.key_id)
         if current == key_hash:
             return context
         rotated: Final = {"user_api_key": current, "user_api_key_hash": current}
@@ -561,7 +578,7 @@ class PassThroughEndpointLogging:
         )
         for automation_id in automation_ids:
             await self.agents_automation_creators.register(
-                AgentsAutomationCreator(
+                await self._automation_creator(
                     automation_id=automation_id,
                     upstream_url=turn_start.base_url,
                     scope_headers=turn_start.scope_headers,
