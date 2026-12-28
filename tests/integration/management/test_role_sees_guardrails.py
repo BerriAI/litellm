@@ -7,6 +7,7 @@ from typing import Final
 import pytest
 from integration._support.client import Gateway, Scenario
 from integration._support.database import write_rows
+from integration._support.mcp_roles import template_role
 from integration._support.process import OwnedState, owned_proxy
 from integration._support.sign_in import signed_in
 
@@ -133,7 +134,7 @@ def test_guardrail_read_shows_another_teams_guardrail_without_its_settings(
 
     write_rows(UNASSIGN, (user_id,))
     assert _answers(first, key, guardrail_id, name) == nothing
-    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
     assert _answers(second, key, guardrail_id, name) == nothing
 
 
@@ -187,7 +188,7 @@ def test_a_limited_key_that_already_reaches_the_details_gets_mains_answer(
     path: Final = f"/guardrails/{guardrail_id}/info"
     before: Final = second.request("GET", path, key=limited)
 
-    write_rows(ASSIGN, (user_id, "mcp-admin", "admin"))
+    write_rows(ASSIGN, (user_id, template_role(scenario, "MCP Admin"), "admin"))
     _give(scenario, user_id, "guardrail.read")
     after: Final = second.request("GET", path, key=limited)
     assert (before.status_code, after.status_code, after.json()) == (403, 403, before.json())

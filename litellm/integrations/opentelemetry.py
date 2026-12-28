@@ -2726,6 +2726,15 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
 
         return kv_pairs
 
+    def _set_messages_attribute(self, span: Span, key: str, messages: Iterable[object] | str) -> None:
+        try:
+            transformed_messages: Final = self._transform_messages_to_otel_semantic_conventions(
+                logged_request_messages(messages)
+            )
+        except AttributeError:
+            return
+        self.safe_set_attribute(span=span, key=key, value=safe_dumps(transformed_messages))
+
     def set_attributes(self, span: Span, kwargs, response_obj: object):
         try:
             if self.callback_name == "langtrace":
@@ -2976,14 +2985,7 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                 self.set_tools_attributes(span, tools)
 
             if kwargs.get("messages") and standard_logging_payload["call_type"] not in _A2A_MESSAGE_CALL_TYPES:
-                transformed_messages = self._transform_messages_to_otel_semantic_conventions(
-                    logged_request_messages(kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType]  # kwargs is an untyped dict
-                )
-                self.safe_set_attribute(
-                    span=span,
-                    key=SpanAttributes.GEN_AI_INPUT_MESSAGES.value,
-                    value=safe_dumps(transformed_messages),
-                )
+                self._set_messages_attribute(span, SpanAttributes.GEN_AI_INPUT_MESSAGES.value, kwargs.get("messages"))  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # kwargs is an untyped dict
 
             # Coalesce the different kwarg names that carry the system
             # prompt depending on the call path:
@@ -3014,13 +3016,10 @@ class OpenTelemetry(OTELGenAISemconvMixin, CustomLogger):
                         value=system_instructions,
                     )
                 else:
-                    transformed_system_instructions: Final = self._transform_messages_to_otel_semantic_conventions(
-                        logged_request_messages(_system_content_blocks_as_message(system_instructions))
-                    )
-                    self.safe_set_attribute(
-                        span=span,
-                        key=SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
-                        value=safe_dumps(transformed_system_instructions),
+                    self._set_messages_attribute(
+                        span,
+                        SpanAttributes.GEN_AI_SYSTEM_INSTRUCTIONS.value,
+                        _system_content_blocks_as_message(system_instructions),
                     )
 
             if self._gen_ai_semconv_latest_experimental:

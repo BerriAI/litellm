@@ -16,6 +16,7 @@ import litellm
 from litellm._logging import verbose_logger
 from litellm.constants import STREAM_USAGE_METRICS_FIELD, VLLM_CHOICE_FIELDS, VLLM_STREAM_PROMPT_FIELDS
 from litellm.cost.shared.guardrail_cost import BEDROCK_TRACE_FIELDS, object_items, object_mapping
+from litellm.cost.shared.response_costs import provider_stated_cost_is_overridden
 from litellm.integrations.custom_guardrail import CustomGuardrail
 from litellm.integrations.custom_logger import CustomLogger, subclass_overrides_hook
 from litellm.litellm_core_utils.core_helpers import (
@@ -1688,14 +1689,48 @@ def _logged_provider(logging_obj: Optional["Logging"]) -> object:
     return provider
 
 
+def _opencode_chunk_usage(chunk: object) -> object:
+    chunk_fields: Final = as_str_mapping(chunk)
+    raw_metadata: Final = (
+        chunk_fields.get("usageMetadata") if chunk_fields is not None else getattr(chunk, "usageMetadata", None)
+    )
+    metadata: Final = as_str_mapping(raw_metadata)
+    if metadata:
+        billing: Final = {key: metadata[key] for key in ("cost", "opencode") if key in metadata}
+        if billing:
+            return billing
+    return chunk_usage(chunk)
+
+
+def _custom_price_beats_provider_cost(response: ModelResponse, logging_obj: Optional["Logging"]) -> bool:
+    if logging_obj is None:
+        return False
+    custom_pricing: Final = logging_obj.custom_pricing_for(response)
+    router_model_id: Final = logging_obj.get_router_model_id()
+    return provider_stated_cost_is_overridden(
+        custom_pricing=custom_pricing,
+        custom_cost_per_token=logging_obj.custom_cost_per_token if custom_pricing else None,
+        custom_cost_per_second=logging_obj.custom_cost_per_second if custom_pricing else None,
+        requested_model_info_override=logging_obj.custom_model_info
+        if custom_pricing and logging_obj.per_call_pricing_beats_provider_total
+        else None,
+        request_set_prices=logging_obj.prices_set_by_request,
+        router_model_id=router_model_id if isinstance(router_model_id, str) else None,
+        call_type=str(logging_obj.call_type),
+    )
+
+
 def _stream_builder_response_cost(
     response: ModelResponse, logging_obj: Optional["Logging"], chunks: Sequence[object]
 ) -> float | None:
-    if _logged_provider(logging_obj) == LlmProviders.OPENCODE_GO.value:
+    logged_provider: Final = _logged_provider(logging_obj)
+    if logged_provider in (
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    ) and not _custom_price_beats_provider_cost(response, logging_obj):
         # usage.opencode only survives on the chunks, the assembled Usage keeps declared fields
         reported: Final = (
-            provider_reported_usage_cost(chunk_usage(chunk), LlmProviders.OPENCODE_GO.value)
-            for chunk in reversed(chunks)
+            provider_reported_usage_cost(_opencode_chunk_usage(chunk), logged_provider) for chunk in reversed(chunks)
         )
         return next((cost for cost in reported if cost is not None), None)
     if logging_obj is not None:

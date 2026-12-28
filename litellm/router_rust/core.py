@@ -1074,29 +1074,37 @@ class Resolved:
 
     def _fallback_keys(self, model_names: Sequence[str]) -> Mapping[str, object]:
         """The spellings a fallback key matches besides the group name (`get_fallback_model_group`)."""
-        from litellm.router_utils.fallback_event_handlers import (
-            _provider_prefixed_model_group,  # pyright: ignore[reportPrivateUsage]  # the fallback walk's own spelling rule
-        )
-
-        keys: Final = tuple(  # comprehension-ok: the first group of each fallback entry, across the three lists
-            str(next(iter(mapping)))
-            for entries in (self.fallbacks, self.context_window_fallbacks, self.content_policy_fallbacks)
-            for entry in _as_list(entries)
-            if (mapping := as_str_mapping(entry))
-        )
-        # A bare name a wildcard serves is in no list of names: the keys' own bare spellings stand for it.
-        bare: Final = (key.split("/", 1)[1] for key in keys if "/" in key)
-        names: Final = {*model_names, *self.model_group_alias, *bare}
-        prefixed: Final = {
-            name: spelled for name in names if (spelled := _provider_prefixed_model_group(name, keys)) is not None
-        }
         from litellm.types.router import LiteLLMParamsTypedDict
 
         return {
             "providers": _PROVIDERS,
-            "provider_prefixed": prefixed,
+            "provider_prefixed": _provider_prefixed_keys(
+                self.fallbacks,
+                self.context_window_fallbacks,
+                self.content_policy_fallbacks,
+                names=(*model_names, *self.model_group_alias),
+            ),
             "param_keys": list(LiteLLMParamsTypedDict.__annotations__),
         }
+
+
+def _provider_prefixed_keys(*lists: Sequence[object] | None, names: Sequence[str] = ()) -> Mapping[str, str]:
+    if not any(lists):
+        return {}
+
+    from litellm.router_utils.fallback_event_handlers import (
+        _provider_prefixed_model_group,  # pyright: ignore[reportPrivateUsage]  # the fallback walk's own spelling rule
+    )
+
+    keys: Final = tuple(
+        str(next(iter(mapping)))
+        for entry in itertools.chain.from_iterable(entries for entries in lists if entries)
+        if (mapping := as_str_mapping(entry))
+    )
+    bare: Final = (key.split("/", 1)[1] for key in keys if "/" in key)
+    return {
+        name: spelled for name in {*names, *bare} if (spelled := _provider_prefixed_model_group(name, keys)) is not None
+    }
 
 
 def _alias_target(target: object) -> str | None:
@@ -1249,7 +1257,11 @@ def _start_fields(request: Mapping[str, object]) -> Mapping[str, object]:
         if omit
     }
     request_fields: Final = normalized.model_dump(exclude_unset=True, exclude=excluded)
+    prefixed: Final = _provider_prefixed_keys(
+        normalized.fallbacks, normalized.context_window_fallbacks, normalized.content_policy_fallbacks
+    )
     return {
+        **({"provider_prefixed": prefixed} if prefixed else {}),
         **request_retry_fields(request.get("num_retries")),
         **request_fields,
         **caller_fields(request),
@@ -4961,6 +4973,7 @@ class _Driver:
         self._request: Final = request
         self._cut_deployment: Final = cut_deployment if isinstance(cut_deployment, str) else None
         self._last_response: object = None
+        self._last_stream: StreamAttempt | None = None
         self._pending_pod_stream: tuple[object, StreamAttempt] | None = None
         self._caller_key_origin: str | None = caller_key_origin
         self._last_error: BaseException | None = None
@@ -5792,6 +5805,7 @@ class _Driver:
         self, call: "AttemptCall", response: object, host_op: str, stream: "StreamAttempt | None" = None
     ) -> Mapping[str, object]:
         self._last_response = response
+        self._last_stream = stream
         _log_attempt(self._plan, call.model_name)
         if self._fallback_depth > 0:
             from litellm._logging import verbose_router_logger
@@ -5945,6 +5959,7 @@ class _Driver:
         except Exception as error:  # noqa: BLE001  # handed to the Rust call loop like any attempt failure
             return {**self._failed(step, {}, None, error), "recorded": True}
         self._last_response = answered
+        self._last_stream = None
         self._served = (name, self._request)
         return {"ok": True, "total_tokens": total_tokens(answered)}
 
@@ -6455,6 +6470,7 @@ class _Driver:
             asyncify.run_async_function(await_all, pending)  # pyright: ignore[reportUnknownMemberType]  # the untyped sync bridge
 
     def finish(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = self._finish_sync(step)
         except BaseException:
@@ -6511,6 +6527,7 @@ class _Driver:
             await close_unclaimed_attempt_stream(response, stream)
 
     async def finish_async(self, step: Mapping[str, object]) -> object:
+        self.outcomes.hand_to_stream(self._last_stream)
         try:
             response: Final = await self._finish_async(step)
         except BaseException:
