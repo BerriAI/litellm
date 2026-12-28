@@ -1326,6 +1326,26 @@ async def test_retry_does_not_write_over_what_another_worker_wrote_to_the_file_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
+async def test_retry_whose_read_is_refused_does_not_write_over_what_another_worker_wrote(data_lake):
+    """An identity that may write but not read cannot tell what the file holds, so its retry writes nothing"""
+    data_lake.refuses_reads = True
+    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    data_lake.busy_once.append("call-1.json")
+    worker.log_queue.append(older)
+    await worker.flush_queue()
+    other_worker.log_queue.append(newer)
+    await other_worker.flush_queue()
+
+    await worker.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert len(data_lake.created) == 2
+    assert [item.payload["status"] for item in worker.log_queue] == ["failure"]
+
+
+@pytest.mark.asyncio
 async def test_retry_writes_a_newer_log_over_the_older_log_the_file_holds(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
