@@ -299,3 +299,51 @@ it("allows an authorized default-on edit on role-filtered judge details without 
   expect(networking.modelAvailableCall).not.toHaveBeenCalled();
   expect(screen.queryByLabelText("Judge Model")).not.toBeInTheDocument();
 });
+
+it("keeps each saved judge weight valid when an earlier criterion is removed", async () => {
+  vi.mocked(networking.updateGuardrailCall).mockClear();
+  vi.mocked(networking.getGuardrailProviderSpecificParams).mockReset().mockResolvedValue({});
+  vi.mocked(networking.getGuardrailUISettings).mockResolvedValue(UI_SETTINGS);
+  vi.mocked(networking.modelAvailableCall).mockResolvedValue({ data: [{ id: "judge-stored" }] });
+  const legacyCriteria = [
+    { name: "Remove", weight: 0 },
+    { name: "Accuracy", weight: 101 },
+    { name: "Offset", weight: -1 },
+  ];
+  const judge = {
+    ...stored({}),
+    litellm_params: {
+      guardrail: "llm_as_a_judge",
+      mode: "post_call",
+      default_on: true,
+      judge_model: "judge-stored",
+      overall_threshold: 67,
+      on_failure: "block",
+      criteria: legacyCriteria,
+    },
+  };
+  vi.mocked(networking.getGuardrailInfo).mockResolvedValue(judge);
+  const user = userEvent.setup({ delay: null });
+  render(<GuardrailInfoView guardrailId="123" onClose={vi.fn()} onDeleted={vi.fn()} accessToken="123" isAdmin />);
+  await user.click(await screen.findByText("Settings"));
+  await user.click(await screen.findByText("Edit Settings"));
+  await user.click(screen.getAllByRole("button", { name: "Remove criterion" })[0]);
+  const weights = screen.getAllByPlaceholderText("e.g. 50");
+  expect(weights).toHaveLength(2);
+  expect(weights[0]).toHaveValue(101);
+  expect(weights[1]).toHaveValue(-1);
+  weights.forEach((weight) => expect(weight).toBeValid());
+  await user.click(screen.getByRole("button", { name: "Add Criterion" }));
+  const newWeight = screen.getAllByPlaceholderText("e.g. 50")[2];
+  expect(newWeight).toHaveValue(0);
+  fireEvent.change(newWeight, { target: { value: "101" } });
+  fireEvent.blur(newWeight);
+  expect(newWeight).toHaveValue(100);
+  await user.click(screen.getAllByRole("button", { name: "Remove criterion" })[2]);
+  screen.getAllByPlaceholderText("e.g. 50").forEach((weight) => expect(weight).toBeValid());
+  await user.click(screen.getByText("Save Changes"));
+  await waitFor(() => expect(networking.updateGuardrailCall).toHaveBeenCalledTimes(1));
+  expect(vi.mocked(networking.updateGuardrailCall).mock.calls[0][2]).toEqual({
+    litellm_params: { criteria: legacyCriteria.slice(1) },
+  });
+});
