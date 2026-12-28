@@ -236,10 +236,12 @@ class AgentsTurnStart:
         return self.started_at - OPENAI_AGENTS_TURN_CLOCK_SKEW_SECONDS if self.input_texts else self.started_at
 
 
-class AgentCreatedAutomationsRecorder(Protocol):
-    def __call__(
+class AgentAutomationsRecorder(Protocol):
+    async def watch_agent_automations(self, turn_start: "AgentsTurnStart", row: "DeferredAgentsRow") -> None: ...
+
+    async def record_agent_automations(
         self, turn_start: "AgentsTurnStart", row: "DeferredAgentsRow", created_from: int, created_before: float
-    ) -> Awaitable[None]: ...
+    ) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,7 +254,7 @@ class DeferredAgentsRow:
     cache_hit: bool
     kwargs: Mapping[str, object]
     log: PassThroughLogDispatch
-    record_agent_automations: AgentCreatedAutomationsRecorder | None = None
+    agent_automations: AgentAutomationsRecorder | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -767,13 +769,13 @@ class OpenAIAgentsTurnBiller:
     async def _record_agent_automations(
         self, turn_start: AgentsTurnStart, row: DeferredAgentsRow, turns: tuple[_BilledTurn, ...]
     ) -> None:
-        record: Final = row.record_agent_automations
-        if record is None or not turns or not _creates_automations(turn_start.agent):
+        recorder: Final = row.agent_automations
+        if recorder is None or not turns or not _creates_automations(turn_start.agent):
             return
         root: Final = _ClaimedTurn(turn=turns[0].turn, turns_path=f"agents/sessions/{turn_start.session_id}/turns")
         try:
             next_root_created_at: Final = await self._next_root_created_at(turn_start, root)
-            await record(
+            await recorder.record_agent_automations(
                 turn_start,
                 row,
                 root.turn.created_at,
@@ -790,6 +792,9 @@ class OpenAIAgentsTurnBiller:
         self, turn_start: AgentsTurnStart, row: DeferredAgentsRow
     ) -> tuple[AgentsTurnStart, _TurnOutcome]:
         priced_turn_start: Final = await self._with_session_agent(turn_start)
+        recorder: Final = row.agent_automations
+        if recorder is not None and _creates_automations(priced_turn_start.agent):
+            await recorder.watch_agent_automations(priced_turn_start, row)
         outcome: Final = await _unless_set(
             self._turn_outcome(priced_turn_start, row.logging_obj.litellm_call_id), self._abandoning
         )

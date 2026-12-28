@@ -364,6 +364,10 @@ class AgentsAutomationRunRepository(PrismaTableRepository["prisma_models.LiteLLM
     table_name = "litellm_agentsautomationrun"
 
 
+class AgentsAutomationWatchRepository(PrismaTableRepository["prisma_models.LiteLLM_AgentsAutomationWatch"]):
+    table_name = "litellm_agentsautomationwatch"
+
+
 class RetiredAgentRepository(PrismaTableRepository["prisma_models.LiteLLM_RetiredAgent"]):
     table_name = "litellm_retiredagent"
 

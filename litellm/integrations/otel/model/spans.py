@@ -310,6 +310,7 @@ _PRISMA_MODELS: Final[frozenset[str]] = frozenset(
         "LiteLLM_BackgroundResponseCreator",
         "LiteLLM_AgentsAutomationCreator",
         "LiteLLM_AgentsAutomationRun",
+        "LiteLLM_AgentsAutomationWatch",
         "LiteLLM_ErrorLogs",
         "LiteLLM_UserNotifications",
         "LiteLLM_UserProviderCredentials",
