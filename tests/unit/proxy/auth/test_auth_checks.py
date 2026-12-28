@@ -2050,28 +2050,34 @@ async def test_a_teamless_users_group_keeps_a_global_deployment_that_shares_a_te
     )
 
 
-def _router_with_a_global_deployment_reserved_for_another_team(*, with_team_deployment: bool) -> litellm.Router:
-    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
+def _access_window_for_team_x(*, active: bool) -> Mapping[str, object]:
     now: Final = datetime.now(timezone.utc)
-    reserved_for_team_x_now: Final = {
-        "start": (now - timedelta(hours=1)).strftime("%H:%M"),
-        "end": (now + timedelta(hours=2)).strftime("%H:%M"),
+    start: Final = now - timedelta(hours=1) if active else now + timedelta(hours=2)
+    return {
+        "start": start.strftime("%H:%M"),
+        "end": (start + timedelta(hours=3 if active else 1)).strftime("%H:%M"),
         "timezone": "UTC",
         "team_ids": ["team-x"],
     }
+
+
+def _router_with_a_windowed_global_deployment(
+    *, global_group: str, window_active: bool, with_team_deployment: bool
+) -> litellm.Router:
+    params: Final = {"model": "openai/gpt-5.4-nano", "api_key": "k"}
     global_row: Final = {
         "model_name": "reserved",
         "litellm_params": dict(params),
         "model_info": {
             "id": "reserved-global",
-            "access_groups": ["reserved-group"],
-            "access_windows": [reserved_for_team_x_now],
+            "access_groups": [global_group],
+            "access_windows": [_access_window_for_team_x(active=window_active)],
         },
     }
     team_row: Final = {
         "model_name": "reserved",
         "litellm_params": dict(params),
-        "model_info": {"id": "reserved-team-b", "team_id": "team-b", "access_groups": ["reserved-group"]},
+        "model_info": {"id": "reserved-team-b", "team_id": "team-b", "access_groups": ["team-group"]},
     }
     return litellm.Router(model_list=[global_row, team_row] if with_team_deployment else [global_row])
 
@@ -2081,19 +2087,39 @@ def _router_with_a_global_deployment_reserved_for_another_team(*, with_team_depl
 async def test_a_teamless_key_is_left_to_routing_while_another_teams_window_holds_back_the_global_deployment(
     with_team_deployment: bool,
 ):
-    router: Final = _router_with_a_global_deployment_reserved_for_another_team(
-        with_team_deployment=with_team_deployment
+    router: Final = _router_with_a_windowed_global_deployment(
+        global_group="team-group", window_active=True, with_team_deployment=with_team_deployment
     )
 
     assert (
         await can_key_call_model(
             model="reserved",
             llm_model_list=None,
-            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["reserved-group"]),
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
             llm_router=router,
         )
         is True
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window_active", [True, False])
+async def test_a_teamless_keys_group_is_refused_when_only_a_windowed_global_deployment_outside_it_serves_the_name(
+    window_active: bool,
+):
+    router: Final = _router_with_a_windowed_global_deployment(
+        global_group="other-group", window_active=window_active, with_team_deployment=True
+    )
+
+    with pytest.raises(ProxyException) as refused:
+        await can_key_call_model(
+            model="reserved",
+            llm_model_list=None,
+            valid_token=UserAPIKeyAuth(api_key="hashed-key", models=["team-group"]),
+            llm_router=router,
+        )
+
+    assert refused.value.code == "403"
 
 
 # ---------------------------------------------------------------------------
