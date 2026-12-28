@@ -2,7 +2,7 @@ import asyncio
 import json
 import os
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -167,7 +167,7 @@ def _date_folder() -> str:
 
 
 @contextmanager
-def _writing_to(date_folder: str | None) -> Iterator[None]:
+def _writing_to(date_folder: str | None) -> Generator[None, None, None]:
     """A retried log keeps the date folder of its first try. The folder is not an argument of the upload methods,
     so a subclass that overrides one with its earlier signature still works"""
     token: Final = _date_folder_of_the_log_being_uploaded.set(date_folder)
@@ -425,25 +425,29 @@ class AzureBlobStorageLogger(CustomBatchLogger):
             (item for item in batch if item.retry_at <= now), key=lambda item: item.first_failed_at is not None
         )
         arrival: Final = {id(item): position for position, item in enumerate(batch)}
+        dated: Final[dict[int, AzureStorageLogQueueItem]] = {}  # mutable-ok: each log with the folder of its try
         newest_upload: Final[dict[str, int]] = {}  # mutable-ok: filled as each upload of this flush lands
         tried: Final[list[AzureStorageLogQueueItem]] = []  # mutable-ok: uploads stop early, one at a time
         attempts: Final[list[AzureStorageLogQueueItem | None]] = []  # mutable-ok: same, one result per tried log
         for item in due:
             if self._flush_stops(attempts[-_MAX_FAILED_UPLOADS_IN_A_ROW:], item):
                 break
-            if arrival[id(item)] < newest_upload.get(self._file_path_of(item), -1):
+            dated[id(item)] = replace(item, date_folder=item.date_folder or _date_folder())
+            if arrival[id(item)] < newest_upload.get(self._file_path_of(dated[id(item)]), -1):
                 continue
             tried.append(item)
-            attempts.append(await self._upload_or_keep(item))
+            attempts.append(await self._upload_or_keep(dated[id(item)]))
             if attempts[-1] is None:
-                newest_upload[self._file_path_of(item)] = arrival[id(item)]
+                newest_upload[self._file_path_of(dated[id(item)])] = arrival[id(item)]
         failed: Final = tuple(item for item in attempts if item is not None)
         kept_after_its_try: Final = {
             id(item): result if result is not None and result.retry_at >= now else None
             for item, result in zip(tried, attempts, strict=True)
         }
         still_wanted: Final = tuple(
-            item for item in batch if arrival[id(item)] >= newest_upload.get(self._file_path_of(item), -1)
+            item
+            for item in batch
+            if arrival[id(item)] >= newest_upload.get(self._file_path_of(dated.get(id(item), item)), -1)
         )
         if not failed:
             self.log_queue[len(batch) : len(batch)] = (item for item in still_wanted if item.retry_at > now)
@@ -480,11 +484,10 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 len(held) - _MAX_LOGS_HELD_FOR_RETRY,
             )
 
-    async def _upload_or_keep(self, item: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
+    async def _upload_or_keep(self, attempt: AzureStorageLogQueueItem) -> AzureStorageLogQueueItem | None:
         """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
         to, so a retry on a later day writes the same file again, and the time of its next retry, which is in the
         past once the log has failed for an hour"""
-        attempt: Final = replace(item, date_folder=item.date_folder or _date_folder())
         try:
             with _writing_to(attempt.date_folder):
                 await self.async_upload_payload_to_azure_blob_storage(
@@ -492,7 +495,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
                 )
         except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
             now: Final = self._clock()
-            first_failed_at: Final = now if item.first_failed_at is None else item.first_failed_at
+            first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
             retry_at: Final = min(
                 2 * now - first_failed_at, now + _MAX_RETRY_WAIT_SECONDS, first_failed_at + _MAX_RETRY_AGE_SECONDS
             )

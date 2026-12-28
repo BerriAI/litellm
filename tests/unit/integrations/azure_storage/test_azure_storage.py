@@ -1268,6 +1268,33 @@ async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file
     assert logger.log_queue == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data_lake", ["account-key"], indirect=True)
+async def test_log_that_failed_before_midnight_is_kept_when_a_log_of_the_same_name_lands_after_midnight(
+    data_lake, monkeypatch
+):
+    """The two logs go to different date folders, so they are two files and the older one is still owed"""
+
+    class _TheNextDayOnceAnUploadWasTried(_FrozenDatetime):
+        @classmethod
+        def now(cls, tz=None):
+            return _FrozenDatetime.now(tz) + timedelta(days=int(bool(data_lake.created)))
+
+    monkeypatch.setattr(azure_storage_module, "datetime", _TheNextDayOnceAnUploadWasTried)
+    logger: Final = _logger_holding_a_token()
+    data_lake.busy_once.append("call-1.json")
+    logger.log_queue.extend(_two_logs_of_one_file())
+
+    await logger.flush_queue()
+    await logger.flush_queue()
+
+    assert {path: json.loads(content)["status"] for path, content in data_lake.files.items()} == {
+        "2026-09-29/call-1.json": "failure",
+        "2026-09-30/call-1.json": "success",
+    }
+    assert logger.log_queue == []
+
+
 class _LoggerWithUploadsOverriddenAsBefore(AzureBlobStorageLogger):
     async def async_upload_payload_to_azure_blob_storage(
         self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
