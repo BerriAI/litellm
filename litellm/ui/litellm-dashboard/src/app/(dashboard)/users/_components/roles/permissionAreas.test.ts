@@ -8,10 +8,10 @@ const summary = (permissions: string[]) =>
 describe("roleAreas", () => {
   it("groups by the start of the name, in the order the screens show", () => {
     expect(
-      summary(["guardrail.read", "mcp.audit.read", "mcp.server.config.read", "mcp.logs.read", "mcp.toolset.write"]),
+      summary(["guardrail.read", "mcp.audit.read", "mcp.server.config.read", "mcp.logs.read", "mcp.toolset.create"]),
     ).toEqual([
       ["servers", ["mcp.server.config.read"]],
-      ["toolsets", ["mcp.toolset.write"]],
+      ["toolsets", ["mcp.toolset.create"]],
       ["history", ["mcp.audit.read", "mcp.logs.read"]],
       ["guardrails", ["guardrail.read"]],
     ]);
