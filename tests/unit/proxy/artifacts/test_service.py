@@ -35,6 +35,7 @@ from tests.unit.proxy.artifacts.fakes import (
     s3_settings,
     stored_pages,
 )
+from tests.unit.proxy.rust_auth_stores import native_database_failure
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -947,7 +948,8 @@ async def test_sharing_conflict_preserves_the_latest_recipients():
 
 
 @pytest.mark.asyncio
-async def test_delete_returns_not_found_if_a_concurrent_delete_committed():
+@pytest.mark.parametrize("native", [True, False])
+async def test_delete_returns_not_found_if_a_concurrent_delete_committed(native: bool) -> None:
     from unittest.mock import AsyncMock
 
     from prisma.errors import RecordNotFoundError
@@ -955,7 +957,9 @@ async def test_delete_returns_not_found_if_a_concurrent_delete_committed():
     prisma = fake_prisma()
     artifact = await _publish(prisma)
     prisma.db.litellm_artifacttable.delete = AsyncMock(
-        side_effect=RecordNotFoundError({"user_facing_error": {"message": "record gone", "meta": {}}})
+        side_effect=native_database_failure("not_found")
+        if native
+        else RecordNotFoundError({"user_facing_error": {"message": "record gone", "meta": {}}})
     )
 
     assert await service.delete(prisma, db_settings(), OWNER, artifact.artifact_id) == service.NOT_FOUND

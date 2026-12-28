@@ -47,6 +47,7 @@ from litellm.rust_bridge._rust import (
     RustOrganizationRepository,
     RustProjectRepository,
     RustProxyModelRepository,
+    RustRecordNotFound,
     RustSpendLogRepository,
     RustTagRepository,
     RustTeamMembershipRepository,
@@ -55,10 +56,16 @@ from litellm.rust_bridge._rust import (
 )
 
 
-def native_database_failure(kind: Literal["unreachable", "capacity", "other"]) -> RustDatabaseFailure:
-    failure: Final = RustDatabaseFailure(f"database query failed: {kind}")
-    failure.kind = kind
-    failure.unavailable = kind != "other"
+def native_database_failure(kind: Literal["unreachable", "capacity", "other", "not_found"]) -> RustDatabaseFailure:
+    variant: Final = RustRecordNotFound if kind == "not_found" else RustDatabaseFailure
+    failure: Final = variant(f"database query failed: {kind}")
+    failure.kind = "other" if kind == "not_found" else kind
+    failure.unavailable = kind in ("unreachable", "capacity")
+    failure.sqlstate = None
+    failure.constraint = None
+    failure.transaction_expired = False
+    failure.statement_timed_out = False
+    failure.tls_rejected = False
     failure.requeue_safe = False
     return failure
 

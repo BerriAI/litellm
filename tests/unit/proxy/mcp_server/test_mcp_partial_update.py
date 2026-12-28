@@ -25,6 +25,7 @@ from litellm.proxy.mcp_server.db import (
     update_mcp_server,
 )
 from litellm.types.mcp_server.mcp_server_manager import PinnedMCPTool
+from tests.unit.proxy.rust_auth_stores import native_database_failure
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -1070,18 +1071,21 @@ async def test_toolset_audit_falls_back_only_after_a_failed_snapshot(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("audited", [True, False])
-async def test_editing_a_toolset_that_was_just_deleted_reports_it_missing(audited: bool) -> None:
+@pytest.mark.parametrize("failure", [None, native_database_failure("not_found")])
+async def test_editing_a_toolset_that_was_just_deleted_reports_it_missing(
+    audited: bool, failure: Exception | None
+) -> None:
     from typing import Final
 
     from litellm.proxy.mcp_server.toolset_db import update_mcp_toolset
     from litellm.types.mcp_server.mcp_toolset import MCPToolset, UpdateMCPToolsetRequest
 
     client: Final = _mock_toolset_prisma()
-    client.db.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    client.db.litellm_mcptoolsettable.update = AsyncMock(return_value=None, side_effect=failure)
     tx: Final = client.tx.return_value.__aenter__.return_value
     tx.execute_raw = AsyncMock()
     tx.litellm_mcptoolsettable.find_unique = AsyncMock(return_value=None)
-    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=None)
+    tx.litellm_mcptoolsettable.update = AsyncMock(return_value=None, side_effect=failure)
     snapshots: Final[list[MCPToolset]] = []
 
     saved: Final = await update_mcp_toolset(
@@ -1096,13 +1100,14 @@ async def test_editing_a_toolset_that_was_just_deleted_reports_it_missing(audite
 
 
 @pytest.mark.asyncio
-async def test_deleting_a_toolset_that_is_already_gone_reports_it_missing() -> None:
+@pytest.mark.parametrize("failure", [None, native_database_failure("not_found")])
+async def test_deleting_a_toolset_that_is_already_gone_reports_it_missing(failure: Exception | None) -> None:
     from typing import Final
 
     from litellm.proxy.mcp_server.toolset_db import delete_mcp_toolset
 
     client: Final = _mock_toolset_prisma()
-    client.db.litellm_mcptoolsettable.delete = AsyncMock(return_value=None)
+    client.db.litellm_mcptoolsettable.delete = AsyncMock(return_value=None, side_effect=failure)
 
     assert await delete_mcp_toolset(client, "gone") is None
 

@@ -42,7 +42,7 @@ from litellm.proxy.utils import PrismaClient, get_prisma_client_or_throw
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
-from litellm.repositories.base_repository import is_unique_violation
+from litellm.repositories.base_repository import is_unique_violation, record_not_found_errors
 from litellm.types.access_group import (
     AccessGroupCreateRequest,
     AccessGroupResource,
@@ -676,7 +676,10 @@ async def delete_access_group(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail=CommonProxyErrors.db_not_connected_error.value,
             )
-        if "P2025" in str(e) or ("record" in str(e).lower() and "not found" in str(e).lower()):
+        if isinstance(e, record_not_found_errors()) or (
+            not isinstance(e, database_transactions.QueryFailure)
+            and ("P2025" in str(e) or ("record" in str(e).lower() and "not found" in str(e).lower()))
+        ):
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Access group '{access_group_id}' not found",

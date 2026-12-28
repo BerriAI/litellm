@@ -49,7 +49,7 @@ from litellm.rust_bridge._rust import RustOrganizationRepository, RustTeamReposi
 from litellm.types.mcp import MCPAuth, MCPCredentials
 from litellm.types.mcp_server.mcp_server_manager import MCPOAuthIdentityBinding, MCPServer, PinnedMCPTool
 from litellm.types.proxy.auth.user_api_key_auth import MCPUnsignedCaller
-from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores
+from tests.unit.proxy.rust_auth_stores import FakeAuditLogStore, FakeUserStore, RustAuthStores, native_database_failure
 
 pytestmark = pytest.mark.usefixtures("row_stores")
 
@@ -6172,7 +6172,8 @@ async def test_non_full_admin_cannot_revoke_another_users_byok_credential(role):
 
 
 @pytest.mark.asyncio
-async def test_user_naming_themselves_still_deletes_own_byok_credential():
+@pytest.mark.parametrize("already_deleted", [False, True])
+async def test_user_naming_themselves_still_deletes_own_byok_credential(already_deleted: bool) -> None:
     if not mgmt_endpoints.MCP_AVAILABLE:
         pytest.skip("MCP module not installed")
 
@@ -6185,6 +6186,8 @@ async def test_user_naming_themselves_still_deletes_own_byok_credential():
 
     async def _fake_delete_user_credential(_prisma_client: object, user_id: str, server_id: str) -> None:
         deleted_rows.append((user_id, server_id))
+        if already_deleted:
+            raise native_database_failure("not_found")
 
     with (
         patch(  # test-quality-ok: endpoint test stubs the Prisma client lookup

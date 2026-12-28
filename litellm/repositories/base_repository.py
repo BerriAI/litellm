@@ -128,6 +128,16 @@ class BaseRepository(ABC, Generic[T]):
         return record is not None
 
 
+def record_not_found_errors() -> tuple[type[Exception], ...]:
+    from litellm.repositories.transactions import RecordNotFound
+
+    try:
+        from prisma.errors import RecordNotFoundError
+    except ImportError:
+        return (RecordNotFound,)
+    return RecordNotFound, RecordNotFoundError
+
+
 def is_unique_violation(exc: BaseException) -> bool:
     from litellm.repositories.transactions import QueryFailure, UniqueViolation
 

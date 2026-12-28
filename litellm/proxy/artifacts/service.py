@@ -40,6 +40,7 @@ from litellm.proxy.artifacts.limits import UNLIMITED, Audience, Limit, Scope
 from litellm.proxy.list_api.common import escape_like
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories.base_repository import record_not_found_errors
 from litellm.repositories.user_repository import UserRepository
 
 if TYPE_CHECKING:
@@ -1569,11 +1570,9 @@ async def delete(
     existing: Final = await _found(prisma_client, artifact_id)
     if existing is None or not can_edit(existing, viewer):
         return NOT_FOUND
-    from prisma.errors import RecordNotFoundError
-
     try:
         deleted: Final = await database_rows.ArtifactRowsRepository(prisma_client).delete_by_artifact_id(artifact_id)
-    except RecordNotFoundError:
+    except record_not_found_errors():
         return NOT_FOUND
     if deleted is None:
         return NOT_FOUND

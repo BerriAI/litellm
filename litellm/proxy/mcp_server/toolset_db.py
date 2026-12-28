@@ -9,6 +9,7 @@ from litellm._uuid import uuid
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories import rows as database_rows
 from litellm.repositories import transactions as database_transactions
+from litellm.repositories.base_repository import record_not_found_errors
 from litellm.repositories.strict_cache_refill import strict_cache_refill
 from litellm.types.mcp_server.mcp_toolset import (
     MCPToolset,
@@ -158,12 +159,8 @@ async def update_mcp_toolset(
         row: Final = await database_rows.McpToolsetRowsRepository(prisma_client).change_toolset(
             data.toolset_id, data_dict
         )
-    except Exception as e:
-        from prisma.errors import RecordNotFoundError
-
-        if isinstance(e, RecordNotFoundError):
-            return None
-        raise
+    except record_not_found_errors():
+        return None
     return _toolset_from_row(row) if row is not None else None
 
 
@@ -173,10 +170,6 @@ async def delete_mcp_toolset(
 ) -> MCPToolset | None:
     try:
         row: Final = await database_rows.McpToolsetRowsRepository(prisma_client).delete_by_toolset_id(toolset_id)
-    except Exception as e:
-        from prisma.errors import RecordNotFoundError
-
-        if isinstance(e, RecordNotFoundError):
-            return None
-        raise
+    except record_not_found_errors():
+        return None
     return _toolset_from_row(row) if row is not None else None

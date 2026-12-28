@@ -27,6 +27,7 @@ from litellm.proxy.proxy_server import app
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.agents import AgentResponse
 from litellm.vector_stores.vector_store_registry import VectorStoreRegistry
+from tests.unit.proxy.rust_auth_stores import native_database_failure
 from tests.unit.redis.stores.cache_invalidation_double import Worker, channel
 
 pytestmark = pytest.mark.usefixtures("row_stores")
@@ -889,13 +890,15 @@ def test_delete_access_group_503_on_db_connection_error(client_and_mocks):
     assert resp.json()["detail"] == CommonProxyErrors.db_not_connected_error.value
 
 
-def test_delete_access_group_404_on_p2025_or_record_not_found(client_and_mocks):
-    """Delete returns 404 when Prisma raises P2025 or record-not-found error."""
+@pytest.mark.parametrize(
+    "failure", [Exception("P2025: Record to delete does not exist"), native_database_failure("not_found")]
+)
+def test_delete_access_group_404_on_p2025_or_record_not_found(client_and_mocks, failure: Exception):
     client, _, mock_table, *_ = client_and_mocks
 
     existing = _make_access_group_record(access_group_id="ag-to-delete")
     mock_table.find_unique = AsyncMock(return_value=existing)
-    mock_table.delete = AsyncMock(side_effect=Exception("P2025: Record to delete does not exist"))
+    mock_table.delete = AsyncMock(side_effect=failure)
 
     resp = client.delete("/v1/access_group/ag-to-delete")
     assert resp.status_code == 404

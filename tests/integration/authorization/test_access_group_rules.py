@@ -8,16 +8,45 @@ import jwt
 import pytest
 import yaml
 from cryptography.hazmat.primitives.asymmetric import rsa
+from psycopg import sql
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
 
 from litellm.proxy.mcp_server.idp_token_exchange import REJECTED_SUBJECT_TOKEN
+from tests.integration._support.auth_accounts import refused_writes
 from tests.integration._support.client import Gateway, string_value
 from tests.integration._support.database import read_rows
 from tests.integration._support.process import owned_proxy
 from tests.integration._support.wire import Reply, Request, wire_server
 
 pytestmark: Final = pytest.mark.shares_worker_state
+
+
+def test_a_failed_team_detach_cannot_make_an_existing_access_group_look_missing(gateway: Gateway) -> None:
+    with gateway.scenario() as scenario:
+        team: Final = scenario.team()
+        created: Final = gateway.request(
+            "POST", "/v1/access_group", {"access_group_name": uuid.uuid4().hex, "assigned_team_ids": [team]}
+        )
+        assert created.status_code == 201, created.text
+        group: Final = string_value(created.json()["access_group_id"])
+        path: Final = f"/v1/access_group/{group}"
+        scenario.cleanups.callback(gateway.request, "DELETE", path)
+        with refused_writes(
+            "LiteLLM_TeamTable",
+            sql.SQL("NEW.team_id = {}").format(sql.Literal(team)),
+            sqlstate="23514",
+            message="Related record not found",
+        ):
+            failed: Final = gateway.request("DELETE", path)
+        assert gateway.rows(
+            'SELECT t.access_group_ids, g.assigned_team_ids FROM "LiteLLM_TeamTable" t '
+            'JOIN "LiteLLM_AccessGroupTable" g ON g.access_group_id = %s WHERE t.team_id = %s',
+            (group, team),
+        ) == [{"access_group_ids": [group], "assigned_team_ids": [team]}]
+        assert failed.status_code == 500, failed.text
+        assert gateway.request("DELETE", path).status_code == 204
+        assert gateway.request("DELETE", path).status_code == 404
 
 
 def _websocket_handshake_status(url: str, token: str) -> int:

@@ -54,16 +54,6 @@ from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
-from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
-from litellm.proxy.route_metadata import RouteCategory, route_category
-from litellm.repositories import rows as database_rows
-from litellm.repositories.base_repository import is_unique_violation
-
-try:
-    from prisma.errors import RecordNotFoundError
-except ImportError:
-    RecordNotFoundError = Exception
-
 import litellm
 from litellm._internal_context import with_service_target
 from litellm._logging import verbose_logger, verbose_proxy_logger
@@ -84,6 +74,7 @@ from litellm.proxy.management_helpers.audit_logs import (
     get_audit_log_changed_by,
     is_audit_logging_enabled,
 )
+from litellm.proxy.mcp_server.catalog import catalog_operation, public_catalog_operation
 from litellm.proxy.mcp_server.role_toolsets import check_role_toolset, servers_open_to_roles
 from litellm.proxy.mcp_server.role_view import server_shown, servers_shown, submission_shown
 from litellm.proxy.mcp_server.role_writes import (
@@ -107,6 +98,9 @@ from litellm.proxy.mcp_server.utils import (
 from litellm.proxy.mcp_server.utils import (
     validate_and_normalize_mcp_server_payload as _base_validate_and_normalize_mcp_server_payload,
 )
+from litellm.proxy.route_metadata import RouteCategory, route_category
+from litellm.repositories import rows as database_rows
+from litellm.repositories.base_repository import is_unique_violation, record_not_found_errors
 
 router: Final = APIRouter(prefix="/v1/mcp", tags=["mcp"])
 
@@ -3128,8 +3122,8 @@ if MCP_AVAILABLE:
         target_user_id: Final = _resolve_credential_target_user_id(user_api_key_dict, user_id)
         try:
             await delete_user_credential(prisma_client, target_user_id, server_id)
-        except RecordNotFoundError:
-            pass  # Already deleted or didn't exist
+        except record_not_found_errors():
+            pass
         from litellm.proxy.mcp_server.server import (
             _invalidate_byok_cred_cache,
         )
