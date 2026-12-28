@@ -1,21 +1,25 @@
+import json
 import os
 import re
 import secrets
+import ssl
 from collections import Counter
-from collections.abc import AsyncGenerator, Iterator, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import replace
+from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 from urllib.parse import quote, unquote, urlsplit
 
+from cachetools import TTLCache
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import JsonValue, TypeAdapter
 from starlette.datastructures import Headers
+from starlette.responses import JSONResponse
 from starlette.routing import Mount
-from starlette.types import ASGIApp, Receive, Scope, Send
+from starlette.types import Receive, Scope, Send
 
 from litellm.constants import STANDARD_CUSTOMER_ID_HEADERS
 from litellm.models.user import LiteLLM_UserTable
@@ -27,19 +31,171 @@ from litellm.proxy._types import (
     ProxyException,
     SpecialHeaders,
     UserAPIKeyAuth,
+    hash_token,
 )
 from litellm.proxy.auth.route_checks import RouteChecks
-from litellm.proxy.management.roles.authorize import WITHOUT_ROLES_SCOPE_KEY
 from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEASE_SCOPE_KEY
 from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
-    from litellm_admin_mcp.catalog import Operation  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-        Authorization,
-        Gateway,
-    )
-    from mcp.types import Tool
+    import httpx2
+    from fastmcp import FastMCP
+    from mcp.server.transport_security import TransportSecuritySettings
+    from starlette.applications import Starlette
+
+
+@dataclass(frozen=True, slots=True)
+class Authorization:
+    principal: str
+    tools: frozenset[str]
+    allow_snapshots: bool = False
+
+
+class AdminError(Exception):
+    def __init__(self, message: str, status: int = 403) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+@dataclass(frozen=True, slots=True)
+class Operation:
+    name: str
+    method: str
+    path: str
+    operation_id: str
+
+    @property
+    def read_only(self) -> bool:
+        return self.name in {"get_budgets", "get_organization_legacy"} or (
+            self.method == "GET" and self.path not in {"/cache/ping", "/health/readiness"}
+        )
+
+
+# Preserve public names and existing client allowlists. New routes need no entry.
+_ALIASES: Final = MappingProxyType(
+    {
+        ("POST", "/model/new"): "add_model",
+        ("GET", "/v2/model/info"): "list_models",
+        ("GET", "/v1/model/info"): "get_model",
+        ("POST", "/key/generate"): "create_key",
+        ("POST", "/key/service-account/generate"): "create_service_account_key",
+        ("POST", "/key/update"): "update_key",
+        ("POST", "/key/bulk_update"): "bulk_update_keys",
+        ("POST", "/team/key/bulk_update"): "bulk_update_team_keys",
+        ("POST", "/key/delete"): "delete_keys",
+        ("GET", "/key/info"): "get_key",
+        ("POST", "/key/regenerate"): "regenerate_key",
+        ("POST", "/key/{key}/regenerate"): "regenerate_key_by_id",
+        ("POST", "/key/{key}/reset_spend"): "reset_key_spend",
+        ("GET", "/key/list"): "list_keys",
+        ("GET", "/key/aliases"): "list_key_aliases",
+        ("POST", "/key/block"): "block_key",
+        ("POST", "/key/unblock"): "unblock_key",
+        ("POST", "/key/health"): "check_key_health",
+        ("GET", "/user/info"): "get_user",
+        ("GET", "/user/list"): "list_users",
+        ("GET", "/user/daily/activity"): "get_user_activity",
+        ("POST", "/team/new"): "create_team",
+        ("POST", "/team/update"): "update_team",
+        ("PATCH", "/team/{team_id}"): "patch_team",
+        ("POST", "/team/member_add"): "add_team_member",
+        ("POST", "/team/member_delete"): "remove_team_member",
+        ("POST", "/team/member_update"): "update_team_member",
+        ("POST", "/team/{team_id}/member/{user_id}/reset_spend"): "reset_team_member_spend",
+        ("POST", "/team/{team_id}/member/{user_id}/reset_budget"): "reset_team_member_budget",
+        ("POST", "/team/bulk_member_add"): "bulk_add_team_members",
+        ("POST", "/team/delete"): "delete_teams",
+        ("GET", "/team/info"): "get_team",
+        ("GET", "/team/{team_id}/members/me"): "get_my_team_membership",
+        ("POST", "/team/block"): "block_team",
+        ("POST", "/team/unblock"): "unblock_team",
+        ("GET", "/team/metadata_schema"): "get_team_metadata_schema",
+        ("GET", "/team/available"): "list_available_teams",
+        ("GET", "/team/list"): "list_teams",
+        ("POST", "/team/model/add"): "add_team_model",
+        ("POST", "/team/model/delete"): "remove_team_model",
+        ("GET", "/team/permissions_list"): "list_team_permissions",
+        ("POST", "/team/permissions_update"): "update_team_permissions",
+        ("POST", "/team/permissions_bulk_update"): "bulk_update_team_permissions",
+        ("GET", "/team/daily/activity"): "get_team_activity",
+        ("GET", "/team/daily/activity/aggregated"): "get_team_activity_aggregated",
+        ("GET", "/team/spend/by_user"): "get_team_spend_by_user",
+        ("GET", "/organization/daily/activity"): "get_organization_activity",
+        ("GET", "/organization/list"): "list_organizations",
+        ("GET", "/organization/info"): "get_organization",
+        ("POST", "/organization/info"): "get_organization_legacy",
+        ("GET", "/global/spend/report"): "get_spend_report",
+        ("GET", "/key/spend/report"): "get_key_spend_report",
+        ("GET", "/team/spend/report"): "get_team_spend_report",
+        ("GET", "/spend/logs/v2"): "list_request_logs_v2",
+        ("GET", "/spend/logs"): "list_request_logs",
+        ("POST", "/team/{team_id}/callback"): "add_team_callbacks",
+        ("GET", "/team/{team_id}/callback"): "get_team_callbacks",
+        ("DELETE", "/team/{team_id}/callback/{callback_name}"): "delete_team_callback",
+        ("POST", "/team/{team_id}/disable_logging"): "disable_team_logging",
+        ("POST", "/budget/new"): "create_budget",
+        ("POST", "/budget/update"): "update_budget",
+        ("POST", "/budget/info"): "get_budgets",
+        ("GET", "/budget/settings"): "get_budget_settings",
+        ("GET", "/budget/list"): "list_budgets",
+        ("POST", "/budget/delete"): "delete_budget",
+        ("GET", "/v1/mcp/server"): "list_mcp_servers",
+        ("GET", "/v1/mcp/server/{server_id}"): "get_mcp_server",
+        ("POST", "/v1/mcp/server"): "create_mcp_server",
+        ("PUT", "/v1/mcp/server"): "update_mcp_server",
+        ("DELETE", "/v1/mcp/server/{server_id}"): "delete_mcp_server",
+        ("POST", "/v1/mcp/server/import"): "import_mcp_servers",
+        ("POST", "/v1/mcp/server/register"): "register_mcp_server",
+        ("GET", "/v1/mcp/server/submissions"): "list_mcp_server_submissions",
+        ("PUT", "/v1/mcp/server/{server_id}/approve"): "approve_mcp_server",
+        ("PUT", "/v1/mcp/server/{server_id}/reject"): "reject_mcp_server",
+        ("GET", "/v1/mcp/discover"): "discover_mcp_servers",
+        ("GET", "/v1/mcp/server/health"): "get_mcp_server_health",
+        ("GET", "/v1/mcp/access_groups"): "list_mcp_access_groups",
+        ("GET", "/v1/mcp/tools"): "list_mcp_tools",
+        ("POST", "/v1/mcp/server/{server_id}/pin"): "pin_mcp_server_tools",
+        ("DELETE", "/v1/mcp/server/{server_id}/pin"): "unpin_mcp_server_tools",
+        ("GET", "/v1/mcp/server/{server_id}/oauth-user-credential/status"): "get_mcp_oauth_status",
+        ("GET", "/v1/mcp/user-credentials"): "list_mcp_connections",
+        ("GET", "/v1/mcp/toolset"): "list_mcp_toolsets",
+        ("GET", "/v1/mcp/toolset/{toolset_id}"): "get_mcp_toolset",
+        ("POST", "/v1/mcp/toolset"): "create_mcp_toolset",
+        ("PUT", "/v1/mcp/toolset"): "update_mcp_toolset",
+        ("DELETE", "/v1/mcp/toolset/{toolset_id}"): "delete_mcp_toolset",
+        ("GET", "/skill-hub/skills"): "list_skills",
+        ("GET", "/skill-hub/skills/{name}"): "get_skill",
+        ("POST", "/skill-hub/skills/upload"): "upload_skill",
+        ("POST", "/skill-hub/skills/import"): "import_skill",
+        ("POST", "/skill-hub/skills/scan"): "scan_skill",
+        ("PUT", "/skill-hub/skills/{name}"): "update_skill",
+        ("PUT", "/skill-hub/skills/{name}/upload"): "replace_skill_archive",
+        ("POST", "/skill-hub/skills/{name}/refresh"): "refresh_skill",
+        ("POST", "/skill-hub/skills/{name}/publish"): "publish_skill",
+        ("POST", "/skill-hub/skills/{name}/unpublish"): "unpublish_skill",
+        ("DELETE", "/skill-hub/skills/{name}"): "delete_skill",
+        ("GET", "/skill-hub/skills/{name}/content"): "get_skill_content",
+        ("GET", "/skill-hub/skills/{name}/archive"): "download_skill_archive",
+        ("GET", "/skill-hub/skills/{plugin_name}/downloads"): "get_skill_downloads",
+        ("GET", "/skill-hub/skills/{name}/downloads/export"): "export_skill_downloads",
+        ("GET", "/skill-hub/skills/{name}/versions"): "list_skill_versions",
+        ("GET", "/skill-hub/skills/{name}/versions/{version_id}"): "get_skill_version",
+        ("GET", "/skill-hub/skills/{name}/versions/{version_id}/archive"): "download_skill_version",
+        ("POST", "/skill-hub/skills/{name}/versions/{version_id}/restore"): "restore_skill_version",
+        ("GET", "/skill-hub/submissions"): "list_skill_submissions",
+        ("GET", "/skill-hub/submissions/{submission_id}"): "get_skill_submission",
+        ("PUT", "/skill-hub/submissions/{submission_id}"): "update_skill_submission",
+        ("PUT", "/skill-hub/submissions/{submission_id}/upload"): "replace_skill_submission_archive",
+        ("GET", "/skill-hub/submissions/{submission_id}/archive"): "download_skill_submission",
+        ("GET", "/skill-hub/submissions/{submission_id}/scan"): "get_skill_submission_scan",
+        ("POST", "/skill-hub/submissions/{submission_id}/scan"): "scan_skill_submission",
+        ("PUT", "/skill-hub/submissions/{submission_id}/approve"): "approve_skill_submission",
+        ("PUT", "/skill-hub/submissions/{submission_id}/reject"): "reject_skill_submission",
+        ("PUT", "/skill-hub/submissions/{submission_id}/withdraw"): "withdraw_skill_submission",
+        ("GET", "/skill-hub/refresh-schedule"): "get_skill_refresh_schedule",
+        ("POST", "/skill-hub/refresh-schedule"): "set_skill_refresh_schedule",
+        ("DELETE", "/skill-hub/refresh-schedule"): "delete_skill_refresh_schedule",
+    }
+)
 
 
 _REQUEST_HEADERS: Final = frozenset(
@@ -80,6 +236,11 @@ _RESERVED_KEY_HEADERS: Final = (
     | frozenset(STANDARD_CUSTOMER_ID_HEADERS)
     | frozenset(name.decode("ascii") for name in _REQUEST_HEADERS - {b"authorization"})
 )
+_SECRET: Final = re.compile(
+    r"(?:^|_)(?:api_key|password|secret|token|authorization|headers|credentials|credential_values|env_vars|private_key|litellm_params)$",
+    re.I,
+)
+_ARGUMENTS: Final[TypeAdapter[Mapping[str, JsonValue]]] = TypeAdapter(Mapping[str, JsonValue])
 _JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _IDENTITY_MAPPINGS: Final[TypeAdapter[tuple[dict[str, object], ...] | dict[str, object] | None]] = TypeAdapter(
@@ -161,47 +322,27 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
 
 
 def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Operation"]:
-    try:
-        from litellm_admin_mcp.catalog import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-            BY_NAME,
-            Operation,
-        )
-    except ImportError as exc:
-        raise HTTPException(
-            status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group"
-        ) from exc
-
-    existing: Final = frozenset((item.method, item.path) for item in BY_NAME.values())
-
     def tool_name(method: str, path: str, route: APIRoute) -> str:
         stem: Final = re.sub(r"[^a-z0-9]+", "_", (method + path).lower()).strip("_")
         return route.name if path.startswith(("/fallback", "/router/")) or len(stem) > 56 else stem
 
-    def extra() -> Iterator["Operation"]:
+    def eligible() -> Iterator[Operation]:
         for (method, path), route in routes.items():
-            if (
-                (method, path) in existing
-                or not route.include_in_schema
-                or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}
-            ):
+            if not route.include_in_schema or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}:
                 continue
-            if category_of(route) != RouteCategory.MANAGEMENT and (method, path) != ("PATCH", "/router/settings"):
+            if (
+                (method, path) not in _ALIASES
+                and category_of(route) != RouteCategory.MANAGEMENT
+                and (method, path) != ("PATCH", "/router/settings")
+            ):
                 continue
             if path.startswith("/public/"):
                 continue
-            if (name := tool_name(method, path, route)) not in BY_NAME:
-                yield Operation(
-                    name,
-                    method,
-                    path,
-                    route.unique_id,
-                    route.summary or route.name.replace("_", " "),
-                    False if path in ("/cache/ping", "/health/readiness") else None,
-                )
+            yield Operation(_ALIASES.get((method, path), tool_name(method, path, route)), method, path, route.unique_id)
 
-    generated: Final = tuple(extra())
+    generated: Final = tuple(eligible())
     counts: Final = Counter(op.name for op in generated)
-    return MappingProxyType({**BY_NAME, **{op.name: op for op in generated if counts[op.name] == 1}})
+    return MappingProxyType({op.name: op for op in generated if counts[op.name] == 1})
 
 
 async def get_admin_mcp_permissions(
@@ -294,12 +435,6 @@ def _require_enterprise_license() -> None:
 async def _authorize_hosted_caller(
     request: Request, credential: str, tool: str | None, path: str | None
 ) -> "Authorization":
-    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-        AdminError,
-        Authorization,
-    )
-
-    from litellm.proxy._types import hash_token
     from litellm.proxy.auth import jwt as proxy_jwt
     from litellm.proxy.auth.auth_checks import get_user_role
     from litellm.proxy.auth.user_api_key_auth import (
@@ -360,7 +495,6 @@ async def _authorize_hosted_caller(
             principal=f"{principal.principal_type.value}:{principal.subject}",
             tools=frozenset(permissions.tools),
             allow_snapshots=bool(stored and stored.user_role == "proxy_admin" and auth.user_role == "proxy_admin"),
-            changed_by=None,
         )
     except AdminError:
         raise
@@ -370,131 +504,197 @@ async def _authorize_hosted_caller(
         raise AdminError("Gateway could not authorize this request.", code) from None
 
 
-class _CallerContext:
-    def __init__(self, app: ASGIApp, caller: ContextVar[Request]) -> None:
-        self.app = app
-        self.caller = caller
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http":
-            await self.app(scope, receive, send)
-            return
-        _require_enterprise_license()
-        token: Final = self.caller.set(Request(scope))
-        try:
-            await self.app(scope, receive, send)
-        finally:
-            self.caller.reset(token)
-
-
-def _management_gateway(app: FastAPI, allowed: frozenset[str], transport: ASGIApp) -> type["Gateway"]:
-    import httpx2
-    from fastmcp import FastMCP
+def _create_http_app(
+    factory: type["FastMCP"],
+    app: FastAPI,
+    client: "httpx2.AsyncClient",
+    security: "TransportSecuritySettings",
+    identity: ContextVar[Authorization],
+    invoked: ContextVar[str],
+    resource: ContextVar[str],
+    caller: ContextVar[Request],
+    verify: Callable[[str, str], Awaitable[None]],
+) -> "Starlette":
     from fastmcp.server.providers.openapi import MCPType, RouteMap
-    from litellm_admin_mcp.catalog import BY_NAME  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-        AdminError,
-        Gateway,
-        catalog_tool,  # pyright: ignore[reportUnknownVariableType]  # connector accepts arbitrary JSON schemas
-        safe_result,
+    from mcp import types
+    from mcp.server import Server
+
+    allowed: Final = frozenset(n.strip() for n in os.getenv("LITELLM_ADMIN_TOOLS", "").split(",") if n.strip())
+    read_only: Final = os.getenv("LITELLM_ADMIN_READ_ONLY", "false").strip().lower()
+    if read_only not in {"true", "false", "0", "1"}:
+        raise ValueError("LITELLM_ADMIN_READ_ONLY must be true or false")
+    operations: Final = _operations(dict(_admin_routes(app)))
+    selected: Final = {
+        op.operation_id: op
+        for op in operations.values()
+        if (not allowed or op.name in allowed) and (op.read_only or read_only in {"false", "0"})
+    }
+    provider: Final = factory.from_openapi(
+        app.openapi(),
+        client=client,
+        forward_client_headers=False,
+        allow_path_slashes=True,
+        validate_output=False,
+        mcp_names={key: item.name for key, item in selected.items()},
+        route_maps=[RouteMap(mcp_type=MCPType.EXCLUDE)],
+        route_map_fn=lambda route, _: (
+            MCPType.TOOL
+            if route.operation_id
+            and (item := selected.get(route.operation_id))
+            and (item.method, item.path) == (route.method, route.path)
+            else MCPType.EXCLUDE
+        ),
+    )
+    snapshots: Final = TTLCache[str, tuple[str, str, str, str, str]](maxsize=64, ttl=300)
+    helpers: Final = (
+        types.Tool(
+            name="describe_admin_tool",
+            input_schema={"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]},
+        ),
+        types.Tool(
+            name="read_admin_result",
+            input_schema={
+                "type": "object",
+                "properties": {"result_id": {"type": "string"}, "view": {"const": "full"}},
+                "required": ["result_id"],
+            },
+        ),
     )
 
-    class ManagementGateway(Gateway):
-        _legacy: Mapping[str, "Tool"] | None = None
-
-        async def _load_tools(
-            self, credential: str
-        ) -> dict[str, "Tool"]:  # mutable-ok: matches the connector's tool cache
-            legacy: Final = await super()._load_tools(credential)
-            async with self._schema_lock:
-                if self._legacy is not legacy:
-                    operations: Final = _operations(dict(_admin_routes(app)))
-                    selected: Final = {
-                        item.operation_id: item
-                        for item in operations.values()
-                        if item.name not in BY_NAME and self._enabled(item) and (not allowed or item.name in allowed)
-                    }
-                    names: Final = {key: item.name for key, item in selected.items()}
-                    # from_openapi accepts the authenticated ASGI client that from_fastapi would replace.
-                    provider: Final = FastMCP.from_openapi(
-                        app.openapi(),
-                        client=self.api,
-                        mcp_names=names,
-                        forward_client_headers=False,
-                        route_maps=[RouteMap(mcp_type=MCPType.EXCLUDE)],
-                        route_map_fn=lambda route, _: (
-                            MCPType.TOOL
-                            if route.operation_id
-                            and (item := selected.get(route.operation_id))
-                            and (item.method, item.path) == (route.method, route.path)
-                            else MCPType.EXCLUDE
-                        ),
-                        allow_path_slashes=True,
-                        validate_output=False,
-                    )
-                    self.generated = {
-                        tool.name: tool
-                        for tool in await provider.list_tools()
-                        if tool.name in operations and tool.name not in BY_NAME
-                    }
-                    self.combined = {
-                        **{key: tool for key, tool in legacy.items() if not allowed or key in allowed},
-                        **{key: catalog_tool(operations[key], tool.parameters) for key, tool in self.generated.items()},
-                    }
-                    self._legacy = legacy
-                return self.combined
-
-        async def __aenter__(self) -> "ManagementGateway":
-            self.invocation = ContextVar[tuple[str, str, str]]("management_call")
-            self.resource = ContextVar[str]("management_resource")
-
-            async def authorized(scope: Scope, receive: Receive, send: Send) -> None:
-                name, credential, principal = self.invocation.get()
-                path: Final = quote(Request(scope).url.path, safe="/")
-                auth: Final = await self._verify(credential, principal, tool=name, path=path)
-                self.resource.set(path)
-                headers: Final = Headers(scope=scope)
-                forwarded: Final = [
-                    (key, val) for key, val in headers.raw if key in (b"content-type", b"content-length")
-                ]
-                audit: Final = [(b"litellm-changed-by", auth.changed_by.encode())] if auth.changed_by else []
-                identity: Final = [(b"authorization", f"Bearer {credential}".encode("ascii"))]
-                await transport({**scope, "headers": forwarded + identity + audit}, receive, send)
-
-            self.api = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=authorized), base_url="http://localhost")
-            return self
-
-        async def __aexit__(self, *args: object) -> None:
-            await self.api.aclose()
-            await super().__aexit__(*args)  # pyright: ignore[reportUnknownMemberType]  # untyped connector lifespan
-
-        async def _execute(
-            self, name: str, arguments: Mapping[str, JsonValue], credential: str, principal: str, view: str
-        ) -> object:
-            if name in BY_NAME:
-                return await super()._execute(name, arguments, credential, principal, view)  # pyright: ignore[reportUnknownMemberType]  # untyped connector dispatch
-            token: Final = self.invocation.set((name, credential, principal))
-            try:
-                result: Final = await self.generated[name].run(dict(arguments))
-                path: Final = self.resource.get()
-                auth: Final = await self._verify(credential, principal, tool=name, path=path)
-                content: Final = (
-                    result.structured_content
-                    if result.structured_content is not None
-                    else [block.model_dump(mode="json") for block in result.content]
+    async def visible() -> Mapping[str, types.Tool]:
+        auth: Final = identity.get()
+        return MappingProxyType(
+            {
+                tool.name: tool.to_mcp_tool(
+                    outputSchema=None,
+                    annotations=types.ToolAnnotations(
+                        read_only_hint=operations[tool.name].read_only,
+                        destructive_hint=not operations[tool.name].read_only,
+                    ),
                 )
-                value: Final = _JSON.validate_python(safe_result(content, credential, mcp=True))
-                return _JSON.validate_python(
-                    self._view(name, value, credential, principal, view if auth.allow_snapshots else "full", path=path)
-                )
-            except AdminError:
-                raise
-            except Exception as exc:  # noqa: BLE001  # FastMCP errors can include upstream credentials and response bodies
-                raise AdminError("Management call failed. Check gateway state before retrying a write.", 502) from exc
-            finally:
-                self.invocation.reset(token)
+                for tool in await provider.list_tools()
+                if tool.name in auth.tools and tool.name in operations
+            }
+        )
 
-    return ManagementGateway
+    async def list_tools(_: object, params: types.PaginatedRequestParams | None) -> types.ListToolsResult:
+        return types.ListToolsResult(
+            tools=[*(await visible()).values(), *helpers[: 2 if identity.get().allow_snapshots else 1]]
+        )
+
+    async def execute(name: str, args: Mapping[str, JsonValue]) -> str:
+        auth: Final = identity.get()
+        owner: Final = hash_token(caller.get().headers["authorization"])
+        if name == "describe_admin_tool":
+            return (await visible())[str(args["name"])].model_dump_json(by_alias=True, exclude_none=True)
+        if name == "read_admin_result" and auth.allow_snapshots:
+            saved_owner, subject, source, path, text = snapshots[str(args["result_id"])]
+            if saved_owner != owner or subject != auth.principal or source not in auth.tools:
+                raise AdminError("Access denied")
+            await verify(source, path)
+            return text
+        if name not in auth.tools or name not in operations:
+            raise AdminError("Access denied")
+        tool: Final = await provider.get_tool(name)
+        if tool is None:
+            raise AdminError("Tool disabled")
+        token: Final = invoked.set(name)
+        try:
+            result: Final = await tool.run(dict(_arguments(args)))
+        finally:
+            invoked.reset(token)
+        concrete: Final = resource.get()
+        await verify(name, concrete)
+        value: Final = _JSON.validate_python(
+            result.structured_content
+            if result.structured_content is not None
+            else [block.model_dump(mode="json") for block in result.content]
+        )
+        output: Final = json.dumps(_redact(value)).replace(
+            caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
+        )
+        view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
+            "view", os.getenv("LITELLM_ADMIN_RESPONSE_VIEW", "full")
+        )
+        compact: Final = view == "compact" and auth.allow_snapshots and operations[name].read_only
+        if compact and 16000 < len(output) <= 2_000_000 and "sk-" not in output:
+            handle: Final = ssl.RAND_bytes(24).hex()
+            snapshots[handle] = (owner, auth.principal, name, concrete, output)
+            return json.dumps({"result_id": handle, "full_read": {"result_id": handle, "view": "full"}})
+        return output
+
+    async def call_tool(_: object, params: types.CallToolRequestParams) -> types.CallToolResult:
+        try:
+            answer: Final = await execute(params.name, _ARGUMENTS.validate_python(params.arguments or {}))
+            return types.CallToolResult(content=[types.TextContent(type="text", text=answer)])
+        except Exception:  # noqa: BLE001  # provider errors may contain secrets
+            return types.CallToolResult(
+                is_error=True,
+                content=[
+                    types.TextContent(type="text", text="Management call failed. Check state before retrying writes.")
+                ],
+            )
+
+    server: Final = Server("litellm-admin-mcp", on_list_tools=list_tools, on_call_tool=call_tool)
+    return server.streamable_http_app(
+        stateless_http=True, json_response=True, max_request_body_size=256_000, transport_security=security
+    )
+
+
+def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    if not args.keys() <= {"path", "body", "query", "response"}:
+        return args
+    return MappingProxyType(
+        {
+            **_ARGUMENTS.validate_python(args.get("path", {})),
+            **_ARGUMENTS.validate_python(args.get("query", {})),
+            **_ARGUMENTS.validate_python(args.get("body", {})),
+        }
+    )
+
+
+def _redact(value: JsonValue) -> JsonValue:
+    if isinstance(value, list):
+        return [_redact(item) for item in value]
+    if isinstance(value, dict):
+        return {key: "[redacted]" if _SECRET.search(key) else _redact(item) for key, item in value.items()}
+    return value
+
+
+def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
+    if response.status_code != 200:
+        raise AdminError("Access denied", 401 if response.status_code == 401 else 403)
+    data: Final = _SETTINGS.validate_json(response.content)
+    user: Final = _SETTINGS.validate_python(data.get("user_info") or {})
+    subject: Final = user.get("user_id")
+    if not isinstance(subject, str) or not subject or subject != data.get("user_id"):
+        raise AdminError("Access denied")
+    if user.get("blocked") or user.get("deleted") or user.get("is_active") is False:
+        raise AdminError("Access denied")
+    permissions: Final = AdminMCPPermissions.model_validate(data.get("admin_mcp_permissions") or {"tools": ()})
+    if tool and not permissions.action_allowed:
+        raise AdminError("Access denied")
+    return Authorization(subject, frozenset(permissions.tools), user.get("user_role") == "proxy_admin")
+
+
+def _transport_security() -> "TransportSecuritySettings":
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
+    public_url: Final = urlsplit(configured_url)
+    invalid: Final = public_url.scheme != "https" or not public_url.hostname or public_url.username
+    if configured_url and invalid:
+        raise ValueError("Expected an HTTPS gateway origin")
+    origin: Final = f"https://{public_url.netloc}"
+    return TransportSecuritySettings(
+        allowed_hosts=["localhost:*", "127.0.0.1:*", "[::1]:*", *([public_url.netloc] if configured_url else [])],
+        allowed_origins=[
+            "http://localhost:*",
+            "http://127.0.0.1:*",
+            "http://[::1]:*",
+            *([origin] if configured_url else []),
+        ],
+    )
 
 
 @asynccontextmanager
@@ -510,35 +710,18 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     try:
         import httpx2
-        from litellm_admin_mcp.config import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-            Config,
-            env_bool,
-        )
-        from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
-            AdminError,
-        )
-        from litellm_admin_mcp.server import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
-            create_http_app,
-        )
+        from fastmcp import FastMCP
     except ImportError as exc:
         raise RuntimeError(
             "Admin MCP requires Python 3.12+ and the admin-mcp dependency group. "
             "Use a LiteLLM image that bundles it, or run uv sync --extra proxy --group admin-mcp."
         ) from exc
 
-    configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
-    public_url: Final = urlsplit(configured_url)
-    allowed: Final = frozenset(
-        name.strip() for name in os.environ.get("LITELLM_ADMIN_TOOLS", "").split(",") if name.strip()
-    )
-    config: Final = Config(
-        base_url="http://localhost",
-        public_url=f"{public_url.scheme}://{public_url.netloc}" if public_url.netloc else configured_url,
-        read_only=env_bool("LITELLM_ADMIN_READ_ONLY"),
-        response_view=os.environ.get("LITELLM_ADMIN_RESPONSE_VIEW", "full").strip(),
-        schema_mode=os.environ.get("LITELLM_ADMIN_SCHEMA_MODE", "full").strip(),
-    )
+    security: Final = _transport_security()
     caller: Final[ContextVar[Request]] = ContextVar("admin_mcp_caller")
+    identity: Final[ContextVar[Authorization]] = ContextVar("admin_mcp_identity")
+    invoked: Final[ContextVar[str]] = ContextVar("admin_mcp_operation", default="")
+    resource: Final[ContextVar[str]] = ContextVar("admin_mcp_resource")
 
     async def management_api(scope: Scope, receive: Receive, send: Send) -> None:
         request: Final = caller.get()
@@ -550,20 +733,32 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         )
         caller_headers: Final = tuple(pair for pair in request.headers.raw if pair[0].lower() not in excluded)
         generated_headers: Final = Headers(scope=scope)
-        api_headers: Final = tuple(pair for pair in generated_headers.raw if pair[0] in _REQUEST_HEADERS)
+        if invoked.get():
+            path: Final = quote(Request(scope).url.path, safe="/")
+            await verify(invoked.get(), path)
+            resource.set(path)
+        bearer: Final = request.headers["authorization"].encode("ascii")
+        api_headers: Final = tuple(
+            pair for pair in generated_headers.raw if pair[0] in {b"content-type", b"content-length", b"accept"}
+        )
         configured_auth: Final = (
-            ((configured_header, generated_headers["authorization"].encode("ascii")),)
-            if configured_header is not None and configured_header != b"authorization"
+            ((configured_header, bearer),) if configured_header and configured_header != b"authorization" else ()
+        )
+        audit: Final = (
+            ((b"litellm-changed-by", identity.get().principal.encode()),)
+            if invoked.get() and identity.get().allow_snapshots
             else ()
         )
-        headers: Final = list(caller_headers + api_headers + configured_auth)
+        headers: Final = list(
+            caller_headers + api_headers + configured_auth + audit + ((b"authorization", bearer), (b"cookie", b""))
+        )
         gateway_scope: Final[Scope] = {
             **scope,
             "client": request.client,
             "scheme": request.url.scheme,
             "headers": headers,
             ADMISSION_LEASE_SCOPE_KEY: request.scope.get(ADMISSION_LEASE_SCOPE_KEY),
-            WITHOUT_ROLES_SCOPE_KEY: True,
+            "state": dict(request.scope.get("state", {})),
         }
         await app(gateway_scope, receive, send)
 
@@ -578,35 +773,67 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             }
         )
 
-    async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=management_api)) as client:
+    async with httpx2.AsyncClient(
+        transport=httpx2.ASGITransport(app=management_api), base_url="http://localhost"
+    ) as client:
         from litellm.proxy import proxy_server
         from litellm.proxy.auth.user_api_key_auth import is_no_auth_dev_mode
         from litellm.proxy.mcp_server.bridge_token_flow import custom_auth_configured
 
-        async def hosted_authorizer(credential: str, tool: str | None, path: str | None) -> "Authorization":
+        async def authorize(tool: str | None = None, path: str | None = None) -> Authorization:
+            credential: Final = caller.get().headers["authorization"].partition(" ")[2]
             settings: Final = _gateway_settings()
             master: Final = proxy_server.master_key
-            if master and secrets.compare_digest(master.encode(), credential.encode()):
-                return await gateway.authorize_admin(credential, tool=tool, path=path)
-            if (
-                is_no_auth_dev_mode(proxy_server.master_key, settings)
+            if not (
+                (master and secrets.compare_digest(master.encode(), credential.encode()))
+                or is_no_auth_dev_mode(master, settings)
                 or custom_auth_configured()
-                or any(settings.get(key) for key in ("enable_oauth2_auth", "enable_oauth2_proxy_auth"))
+                or settings.get("enable_oauth2_auth")
+                or settings.get("enable_oauth2_proxy_auth")
             ):
-                return await gateway.authorize_admin(credential, tool=tool, path=path)
-            authorization: Final = await _authorize_hosted_caller(identity_request(credential), credential, tool, path)
-            if authorization.allow_snapshots:
-                try:
-                    return await gateway.authorize_admin(credential, tool=tool, path=path)
-                except AdminError as exc:
-                    if exc.status not in (401, 403, 404):
-                        raise
-                return replace(authorization, allow_snapshots=False)
-            return authorization
+                return await _authorize_hosted_caller(identity_request(credential), credential, tool, path)
+            reset: Final = invoked.set("")
+            try:
+                response: Final = await client.get(
+                    "/user/info", params={"admin_mcp": "true", **({"mcp_tool": tool, "mcp_path": path} if tool else {})}
+                )
+            finally:
+                invoked.reset(reset)
+            profile: Final = _profile(response, tool)
+            if not profile.allow_snapshots and (
+                is_no_auth_dev_mode(master, settings) or settings.get("enable_oauth2_proxy_auth")
+            ):
+                raise AdminError("Access denied")
+            return profile
 
-        gateway: Final = _management_gateway(app, allowed, management_api)(config, client, authorizer=hosted_authorizer)
-        admin_app: Final = create_http_app(gateway)
-        route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
+        async def verify(name: str, path: str) -> None:
+            current: Final = await authorize(name, path)
+            if current.principal != identity.get().principal or name not in current.tools:
+                raise AdminError("Access denied")
+
+        async def protected(scope: Scope, receive: Receive, send: Send) -> None:
+            _require_enterprise_license()
+            request: Final = Request(scope)
+            scheme, _, credential = request.headers.get("authorization", "").partition(" ")
+            token: Final = caller.set(request)
+            try:
+                if scheme.lower() != "bearer" or not credential:
+                    raise AdminError("Bearer credential required", 401)
+                auth: Final = identity.set(await authorize())
+                try:
+                    await admin_app(scope, receive, send)
+                finally:
+                    identity.reset(auth)
+            except AdminError as exc:
+                await JSONResponse({"error": str(exc)}, status_code=exc.status, headers={"Cache-Control": "no-store"})(
+                    scope, receive, send
+                )
+            finally:
+                caller.reset(token)
+
+        await load_lazy_features(app, _ADMIN_FEATURES)
+        admin_app: Final = _create_http_app(FastMCP, app, client, security, identity, invoked, resource, caller, verify)
+        route: Final = Mount("/admin", app=protected, name="admin_mcp")
         async with admin_app.router.lifespan_context(admin_app):
             app.router.routes.insert(0, route)
             try:

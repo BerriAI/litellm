@@ -270,7 +270,6 @@ e2e-dev = [
 ]
 admin-mcp = [
     "fastmcp-slim[server]==4.2.11 ; python_version >= '3.12'",
-    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz#sha256=a2498f46757dc36537e464a05570438f2cde2fdd3615cba42f762ae49dac36bf ; python_version >= '3.12'",
 ]
 proxy-dev = [
     "sqlalchemy==2.0.49",

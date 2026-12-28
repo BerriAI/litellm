@@ -88,10 +88,8 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
 ) -> None:
     from apscheduler.schedulers.asyncio import AsyncIOScheduler
     from apscheduler.schedulers.base import STATE_PAUSED
-    from litellm_admin_mcp import server as connector_server
-    from litellm_admin_mcp.gateway import Gateway
 
-    from litellm.proxy import proxy_server
+    from litellm.proxy import admin_mcp, proxy_server
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
     from litellm.proxy.shutdown.scheduled_jobs import AwaitableAsyncIOExecutor
 
@@ -114,10 +112,10 @@ async def test_admin_mcp_failure_still_closes_proxy_resources(
         if failure_phase == "shutdown":
             raise RuntimeError("shutdown failed")
 
-    def connector_app(_gateway: Gateway) -> FastAPI:
+    def connector_app(*_args: object) -> FastAPI:
         return FastAPI(lifespan=failing_connector)
 
-    monkeypatch.setattr(connector_server, "create_http_app", connector_app)
+    monkeypatch.setattr(admin_mcp, "_create_http_app", connector_app)
     expected_error: Final = (
         HTTPException if failure_phase == "license"
         else asyncio.CancelledError if failure_phase == "cancelled"

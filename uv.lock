@@ -5400,7 +5400,6 @@ utils = [
 [package.dev-dependencies]
 admin-mcp = [
     { name = "fastmcp-slim", extra = ["server"], marker = "python_full_version >= '3.12'" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'" },
 ]
 benchmarks = [
     { name = "a2a-sdk" },
@@ -5507,7 +5506,6 @@ proxy-dev = [
     { name = "fastmcp-slim", extra = ["server"], marker = "python_full_version >= '3.12'" },
     { name = "httptools" },
     { name = "hypercorn" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'" },
     { name = "meteorjson" },
     { name = "nemo-switchyard" },
     { name = "opentelemetry-api" },
@@ -5659,10 +5657,7 @@ requires-dist = [
 provides-extras = ["switchyard", "proxy", "cli", "extra-proxy", "utils", "mcp", "saml", "semantic-router", "mlflow", "grpc", "stt-vertex-chirp", "stt-nvidia-riva", "google", "bedrock-realtime", "proxy-runtime"]
 
 [package.metadata.requires-dev]
-admin-mcp = [
-    { name = "fastmcp-slim", extras = ["server"], marker = "python_full_version >= '3.12'", specifier = "==4.2.11" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz" },
-]
+admin-mcp = [{ name = "fastmcp-slim", extras = ["server"], marker = "python_full_version >= '3.12'", specifier = "==4.2.11" }]
 benchmarks = [
     { name = "a2a-sdk", specifier = "==1.1.0" },
     { name = "fastapi", specifier = ">=0.136.3,<1.0" },
@@ -5767,7 +5762,6 @@ proxy-dev = [
     { name = "fastmcp-slim", extras = ["server"], marker = "python_full_version >= '3.12'", specifier = "==4.2.11" },
     { name = "httptools", specifier = ">=0.7.1,<0.8" },
     { name = "hypercorn", specifier = "==0.17.3" },
-    { name = "litellm-admin-mcp", marker = "python_full_version >= '3.12'", url = "https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz" },
     { name = "meteorjson", specifier = ">=3.13.0,<4.0" },
     { name = "nemo-switchyard", specifier = "==0.4.0a1" },
     { name = "opentelemetry-api", specifier = "==1.45.2" },
@@ -5781,30 +5775,6 @@ proxy-dev = [
     { name = "sentry-sdk", specifier = "==2.21.0" },
     { name = "sqlalchemy", specifier = "==2.0.49" },
 ]
-
-[[package]]
-name = "litellm-admin-mcp"
-version = "0.1.0"
-source = { url = "https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz" }
-dependencies = [
-    { name = "httpx2" },
-    { name = "jsonschema" },
-    { name = "mcp" },
-    { name = "uvicorn" },
-]
-sdist = { hash = "sha256:a2498f46757dc36537e464a05570438f2cde2fdd3615cba42f762ae49dac36bf" }
-
-[package.metadata]
-requires-dist = [
-    { name = "aiohttp", marker = "extra == 'test'", specifier = "==3.14.3" },
-    { name = "httpx2", specifier = "==2.13.0" },
-    { name = "jsonschema", specifier = "==4.26.0" },
-    { name = "mcp", specifier = "==2.2.0" },
-    { name = "pytest", marker = "extra == 'test'", specifier = "==9.1.1" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = "==1.4.0" },
-    { name = "uvicorn", specifier = ">=0.30,<1" },
-]
-provides-extras = ["test"]
 
 [[package]]
 name = "litellm-enterprise"

@@ -6,7 +6,7 @@ from typing import Final
 
 import httpx2
 import pytest
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
 from starlette.testclient import TestClient
@@ -134,7 +134,7 @@ def management_app(monkeypatch: pytest.MonkeyPatch) -> FastAPI:
 @pytest.mark.parametrize("enabled", [None, "false", "0", "off", "No"])
 def test_disabled_preserves_existing_admin_namespace(monkeypatch: pytest.MonkeyPatch, enabled: str | None) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", False)
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     if enabled is None:
         monkeypatch.delenv("LITELLM_ENABLE_ADMIN_MCP", raising=False)
     else:
@@ -154,7 +154,7 @@ def test_disabled_preserves_existing_admin_namespace(monkeypatch: pytest.MonkeyP
 def test_enabled_without_connector_explains_installation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", True)
     monkeypatch.setenv("LITELLM_ENABLE_ADMIN_MCP", "true")
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     with pytest.raises(RuntimeError, match="admin-mcp dependency group"):
         with TestClient(FastAPI(lifespan=admin_mcp_lifespan)):
             pytest.fail("Enabling the connector without its dependency must fail startup")
@@ -166,7 +166,7 @@ def test_unlicensed_opt_in_fails_before_loading_connector(
 ) -> None:
     monkeypatch.setattr(proxy_server, "premium_user", False)
     monkeypatch.setenv("LITELLM_ENABLE_ADMIN_MCP", enabled)
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.config", None)
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     with pytest.raises(HTTPException) as exc:
         with TestClient(management_app):
             pytest.fail("An unlicensed deployment must not serve the hosted admin connector")
@@ -747,34 +747,11 @@ async def test_admin_mcp_preserves_http_prefix_grants(permissions_request: Reque
 
 
 @pytest.mark.asyncio
-async def test_user_info_explains_missing_admin_mcp_dependency(
-    permissions_request: Request, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setitem(sys.modules, "litellm_admin_mcp.catalog", None)
+async def test_permissions_available_without_mcp_server(permissions_request: Request, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "fastmcp", None)
     auth: Final = UserAPIKeyAuth(user_id="admin", user_role=LitellmUserRoles.PROXY_ADMIN)
-    with pytest.raises(ProxyException, match="admin-mcp dependency group") as exc:
-        await internal_user_endpoints.user_info(
-            request=permissions_request,
-            user_id=None,
-            user_api_key_dict=auth,
-            admin_mcp=True,
-            mcp_tool=None,
-            mcp_path=None,
-        )
-    assert exc.value.code == "503"
-
-
-@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
-def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
-    from litellm_admin_mcp.catalog import OPERATIONS
-
-    paths: Final = proxy_server.app.openapi()["paths"]
-    served: Final = {
-        operation.name: paths.get(operation.path, {}).get(operation.method.lower(), {}).get("operationId")
-        for operation in OPERATIONS
-    }
-
-    assert served == {operation.name: operation.operation_id for operation in OPERATIONS}
+    permissions: Final = await get_admin_mcp_permissions(auth, permissions_request)
+    assert {"create_key", "list_keys", "get_team", "create_fallback", "update_router_settings"} <= set(permissions.tools)
 
 
 @pytest.mark.asyncio
@@ -850,3 +827,25 @@ def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch:
         assert invoke("get_fallback", {"model": "provider/model", "fallback_type": "general"}) == {
             "model": "provider/model", "type": "general",
         }
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_management_tool_runs_native_route_dependency(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_widgets")
+
+    def require_owner(request: Request) -> None:
+        if _native_credential(request) != "admin-a":
+            raise HTTPException(status_code=403, detail="not the resource owner")
+
+    @management_app.get("/widgets", dependencies=[Depends(require_owner)], openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def widgets() -> dict[str, bool]:
+        return {"available": True}
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        for caller, expected in (("admin-a", 200), ("admin-b", 403)):
+            headers: Final = {"Authorization": "Bearer " + caller, "Accept": "application/json, text/event-stream"}
+            assert client.get("/widgets", headers=headers).status_code == expected
+            result: Final = client.post("/admin/mcp", headers=headers, json={
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_widgets"},
+            }).json()["result"]
+            assert result["isError"] is (expected == 403)
