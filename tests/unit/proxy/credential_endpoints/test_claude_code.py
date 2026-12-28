@@ -1,4 +1,5 @@
 import asyncio
+import json
 import secrets
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -146,3 +147,24 @@ def test_unstreamed_personal_request_never_gets_keepalive_pings(connected, monke
     upstream.side_effect = slow_upstream
     response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6"})
     assert response.text == '{"type":"message"}'
+
+
+def test_anthropic_error_after_keepalive_pings_reaches_claude_code_as_an_error_event(connected, monkeypatch):
+    client, headers, _, _, upstream = connected
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    overloaded = {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+
+    async def anthropic_error():
+        yield json.dumps(overloaded).encode()
+
+    async def slow_upstream(**_: object) -> StreamingResponse:
+        await asyncio.sleep(0.3)
+        return StreamingResponse(anthropic_error(), status_code=529, media_type="application/json")
+
+    upstream.side_effect = slow_upstream
+    response = client.post(_AREA, headers=headers, json={"model": "claude-sonnet-4-6", "stream": True})
+    frames = [frame for frame in response.text.split("\n\n") if frame and frame != ": ping"]
+    assert len(frames) == 1, response.text
+    event, data = frames[0].split("\n")
+    assert event == "event: error", response.text
+    assert json.loads(data.removeprefix("data: ")) == overloaded, response.text

@@ -81,8 +81,23 @@ async def _verify_owner(request: Request, auth: UserAPIKeyAuth, name: str) -> No
         raise HTTPException(403, "Connect your own Claude Code client in User connections.")
 
 
+def _late_body_frames(produced: object) -> tuple[bytes, ...]:
+    """Frame a body that arrives after keepalive pings: Claude Code only reads an error from an `event: error` frame."""
+    from litellm.anthropic_interface.exceptions import anthropic_error_sse_frame
+    from litellm.proxy.common_request_processing import ANTHROPIC_LATE_SSE_FRAMING
+
+    if not isinstance(produced, Response) or produced.status_code < 400:
+        return ANTHROPIC_LATE_SSE_FRAMING.body(produced)
+    raw: Final = bytes(produced.body).decode("utf-8", "replace")
+    return (anthropic_error_sse_frame(status_code=produced.status_code, raw_message=raw).encode(),)
+
+
 async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAuth) -> Response:
-    from litellm.proxy.common_request_processing import ANTHROPIC_LATE_SSE_FRAMING, open_sse_before_first_byte
+    from litellm.proxy.common_request_processing import (
+        ANTHROPIC_LATE_SSE_FRAMING,
+        LateSseFraming,
+        open_sse_before_first_byte,
+    )
     from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import (
         caller_headers_without_litellm_secrets,
         is_streaming_request_fn,
@@ -126,5 +141,7 @@ async def relay_claude_code(endpoint: str, request: Request, auth: UserAPIKeyAut
             follow_redirects=False,
         ),
         ping_interval_seconds=litellm.sse_keepalive_ping_interval_seconds if stream else None,
-        late_framing=ANTHROPIC_LATE_SSE_FRAMING,
+        late_framing=LateSseFraming(
+            failure=ANTHROPIC_LATE_SSE_FRAMING.failure, body=_late_body_frames, frames_error_status_streams=True
+        ),
     )
