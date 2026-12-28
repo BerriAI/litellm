@@ -1,5 +1,6 @@
 import asyncio
 import copy
+import dataclasses
 import functools
 import json
 import logging
@@ -26,6 +27,7 @@ from litellm.proxy.guardrails.guardrail_hooks.opami_protect.opami_protect import
 )
 from litellm.proxy.guardrails.init_guardrails import init_guardrails_v2
 from litellm.proxy.utils import ProxyLogging
+from litellm.types.litellm_params import PromptOptions
 from litellm.types.llms.openai import (
     FunctionCallArgumentsDeltaEvent,
     FunctionCallArgumentsDoneEvent,
@@ -1694,7 +1696,26 @@ def _shapes() -> list[tuple[str, str, dict]]:
         "user": "u",
         "safety_identifier": "s",
         "metadata": {"a": {"b": ["c"]}, "type": "t", "name": "n", "id": "i"},
-        "extra_body": {"metadata": {"a": "b"}, "user": "u", "documents": [{"text": "t"}], "unknown": {"name": "n"}},
+        "extra_body": {
+            "metadata": {"a": "b"},
+            "user": "u",
+            "documents": [{"text": "t"}],
+            "unknown": {"name": "n"},
+            "organization": "o",
+            "timeout": "t",
+            "tags": ["t"],
+            "mock_response": "r",
+            "fallbacks": [{"model": "m2", "messages": [{"role": "user", "content": "t"}]}],
+        },
+        "fallbacks": [
+            "m2",
+            {
+                "model": "m3",
+                "messages": [{"role": "user", "content": "t"}],
+                "system": "s",
+                "tools": [{"type": "function", "function": {"name": "send", "description": "d"}}],
+            },
+        ],
         "an_unknown_field": {"role": "r", "name": "n", "data": "d"},
     }
     responses = {
@@ -1740,6 +1761,8 @@ def _shapes() -> list[tuple[str, str, dict]]:
 # The protocol positions: the model needs these as sent, so a name standing there is not hidden.
 _PROTOCOL_POSITIONS = re.compile(
     r"^(model|previous_response_id)$"
+    r"|(^|\.)fallbacks\.\d+(\.model)?$"  # the models to fall back to
+    r"|fallbacks\.\d+\.messages\.\d+\.role$"
     r"|^(messages|input)\.\d+\.(role|type|id|call_id|tool_call_id|status)$"
     r"|^messages\.3\.name$"  # the function name of a tool message
     r"|(content|output|outputs|summary|system)\.\d+\.(type|id|tool_use_id)$"
@@ -1818,7 +1841,15 @@ def _with_credentials() -> list[tuple[str, str, dict]]:
     }
     server = {"type": "url", "name": "n", "url": _SECRET, "authorization_token": _SECRET}
     hello = [{"role": "user", "content": "hello"}]
-    chat = {"model": "m", "messages": hello, "tools": [mcp], **params, "extra_body": {**params, "tools": [mcp]}}
+    fallback = {"model": "m2", "messages": hello, "tools": [mcp], **params}
+    chat = {
+        "model": "m",
+        "messages": hello,
+        "tools": [mcp],
+        **params,
+        "extra_body": {**params, "tools": [mcp], "fallbacks": [fallback]},
+        "fallbacks": [fallback],
+    }
     messages = {"model": "m", "messages": hello, "mcp_servers": [server], "extra_body": {"mcp_servers": [server]}}
     responses = {"model": "m", "input": "hello", "tools": [mcp]}
     return [
@@ -1941,3 +1972,31 @@ async def test_a_short_name_inside_a_longer_word_is_not_what_the_user_typed(monk
     answer = await proxy.restore(data, _reply("[PERSON_1]"))
 
     assert answer.choices[0].message.content == "Li Wei"
+
+
+# The prompt options of LiteLLM that only pick or tune a template, so nothing in them reaches the model.
+_PROMPT_SETTINGS = frozenset(
+    (
+        "disable_add_transform_inline_image_block",
+        "ensure_alternating_roles",
+        "hf_model_name",
+        "prompt_environment",
+        "prompt_id",
+        "prompt_label",
+        "prompt_version",
+        "supports_system_message",
+    )
+)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("holder", ["root", "extra_body", "fallbacks"])
+async def test_every_prompt_option_of_litellm_is_hidden_or_named_as_not_sent(monkeypatch, holder):
+    options = {field.name for field in dataclasses.fields(PromptOptions)} - _PROMPT_SETTINGS
+    values = {name: {"any_key": ["Ana Silva"]} for name in options}
+    body = {"root": values, "extra_body": {"extra_body": values}, "fallbacks": {"fallbacks": [values]}}[holder]
+    proxy = Proxy(monkeypatch, _guardrail(FakeOpami()), "/v1/chat/completions")
+
+    sent = await proxy.hide({**_chat("hello"), **copy.deepcopy(body)})
+
+    assert "Ana Silva" not in repr(sent), "a new prompt option must be walked or listed as not sent"

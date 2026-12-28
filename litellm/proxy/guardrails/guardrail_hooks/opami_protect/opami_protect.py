@@ -116,12 +116,16 @@ _SPEND_ROW_KEYS: Final = frozenset(
 _SENT_ON_PARAMS: Final = frozenset(
     (
         "assistant_continue_message",
+        "bos_token",
         "custom_prompt_dict",
+        "eos_token",
+        "fallbacks",
         "final_prompt_value",
         "initial_prompt_value",
         "litellm_system_prompt",
         "metadata",
         "prompt_variables",
+        "roles",
         "user_continue_message",
     )
 )
@@ -167,13 +171,14 @@ def _each(types: str, shape: _Shape) -> Mapping[str, _Shape]:
 _SHAPES: Final[Mapping[str, _Shape]] = MappingProxyType(
     {
         "request": _shape(
-            "conversation include modalities model previous_response_id reasoning_effort service_tier "
+            "conversation fallbacks include modalities model previous_response_id reasoning_effort service_tier "
             "tool_choice truncation",
             {
                 "mcp_servers": "mcp_server",
                 "audio": "options",
                 "cache_control": "options",
                 "extra_body": "request",
+                "fallbacks": "request",
                 "functions": "function",
                 "input": "message",
                 "messages": "message",
@@ -611,8 +616,8 @@ def _is_protocol(fields: Mapping[str, object], name: str, value: object, protoco
 
 
 @functools.cache
-def _owned_params() -> frozenset[str]:
-    """The request fields LiteLLM keeps to itself or that hold credentials, from its own registries."""
+def _secret_params() -> frozenset[str]:
+    """The credential, endpoint and callback fields of a request, from LiteLLM's own registries."""
     from litellm.litellm_core_utils.clientside_credential_handler import clientside_credential_keys
     from litellm.litellm_core_utils.initialize_dynamic_callback_params import (
         _supported_callback_params,  # pyright: ignore[reportPrivateUsage]  # the one list of callback variables
@@ -622,22 +627,34 @@ def _owned_params() -> frozenset[str]:
     )
     from litellm.proxy.litellm_pre_call_utils import (
         _TEAM_CALLBACK_LIST_FIELDS,  # pyright: ignore[reportPrivateUsage]  # success_callback and its kin
+    )
+    from litellm.types.router import CredentialLiteLLMParams
+
+    return frozenset(
+        itertools.chain(
+            clientside_credential_keys,
+            CredentialLiteLLMParams.model_fields,
+            _supported_callback_params,
+            _BANNED_REQUEST_BODY_PARAMS,
+            _TEAM_CALLBACK_LIST_FIELDS,
+            ("extra_headers", "extra_query"),  # the SDK's transport arguments, which carry keys
+        )
+    )
+
+
+@functools.cache
+def _owned_params() -> frozenset[str]:
+    """The fields LiteLLM keeps to itself at the root of a request and does not send on."""
+    from litellm.proxy.litellm_pre_call_utils import (
         _UNTRUSTED_ROOT_CONTROL_FIELDS,  # pyright: ignore[reportPrivateUsage]  # control fields
     )
     from litellm.types.router import GenericLiteLLMParams
     from litellm.types.utils import all_litellm_params
 
     registries: Final = itertools.chain(
-        all_litellm_params,
-        GenericLiteLLMParams.model_fields,
-        clientside_credential_keys,
-        _supported_callback_params,
-        _BANNED_REQUEST_BODY_PARAMS,
-        _TEAM_CALLBACK_LIST_FIELDS,
-        _UNTRUSTED_ROOT_CONTROL_FIELDS,
-        ("extra_headers", "extra_query"),  # the SDK's transport arguments, which carry keys
+        all_litellm_params, GenericLiteLLMParams.model_fields, _UNTRUSTED_ROOT_CONTROL_FIELDS
     )
-    return frozenset(registries) - _SENT_ON_PARAMS
+    return frozenset(registries) - _SENT_ON_PARAMS | _secret_params()
 
 
 def _callback_params() -> frozenset[str]:
@@ -708,9 +725,9 @@ def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_N
     holds: Final[Mapping[str, str]] = MappingProxyType({}) if shape is None else shape.holds
     sink: Final = _written_by(fields, node.position, node.sink)
     signed: Final = shape is not None and fields.get("type") == "thinking"
-    owned: Final = _owned_params() if node.position == "request" else skipped
+    secret: Final = _secret_params() if node.position == "request" else skipped  # in `extra_body` and fallbacks too
     for name, value in fields.items():
-        if name not in skipped and name not in owned and not _is_protocol(fields, name, value, protocol):
+        if name not in skipped and name not in secret and not _is_protocol(fields, name, value, protocol):
             write = None if signed and name == "thinking" else functools.partial(fields.__setitem__, name)
             yield _Node(value, write, holds.get(name), _sink_of(name, node.position, sink))
 
@@ -1052,7 +1069,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
     def _locate(self, data: MutableRequest, key_hash: str | None) -> Sequence[tuple[int, str, Callable[[str], None]]]:
         """Every text of a request and who wrote it: the application's first, the caller's in request order."""
         # `user` holding the key hash is LiteLLM's own stamp; metadata is read by `_metadata_nodes`
-        skipped: Final = frozenset(("metadata",) if key_hash is None else ("metadata", "user"))
+        stamped: Final = ("metadata",) if key_hash is None else ("metadata", "user")
+        skipped: Final = _owned_params().union(stamped)
         request: Final = _Node(data, None, "request", _PRIVILEGED)
         try:
             roots: Final = itertools.chain(_children(request, skipped), _metadata_nodes(data))
