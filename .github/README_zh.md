@@ -77,7 +77,7 @@ model_list:
 先设置主密钥与所需提供商的环境变量，再启动本地网关：
 
 ```bash
-export LITELLM_MASTER_KEY="<YOUR_MASTER_KEY>"
+export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 24)"
 
 docker run \
   -v "$(pwd)/config.yaml:/app/config.yaml" \

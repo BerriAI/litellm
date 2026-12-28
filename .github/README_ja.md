@@ -80,7 +80,7 @@ model_list:
 マスターキーと利用するプロバイダーの環境変数を設定してから起動します（Bedrock / Vertex AI を使う場合は AWS 認証情報や GCP サービスアカウント JSON のマウント／環境変数も渡してください）：
 
 ```bash
-export LITELLM_MASTER_KEY="<YOUR_MASTER_KEY>"
+export LITELLM_MASTER_KEY="sk-$(openssl rand -hex 24)"
 
 docker run \
   -v "$(pwd)/config.yaml:/app/config.yaml" \
