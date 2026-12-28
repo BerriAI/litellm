@@ -1120,6 +1120,40 @@ async def test_generic_filters_find_only_the_matching_key_config_and_charge(writ
 
 
 @pytest.mark.asyncio
+async def test_json_null_filter_skips_missing_paths_for_keys_configs_and_spend(writer: str) -> None:
+    import json
+
+    marker, neighbor = uuid.uuid4().hex, uuid.uuid4().hex
+    present: Final = json.dumps({marker: None})
+    write_rows(
+        'INSERT INTO "LiteLLM_VerificationToken" (token, metadata) VALUES (%s, %s), (%s, %s)',
+        (neighbor, "{}", marker, present),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_Config" (param_name, param_value) VALUES (%s, %s), (%s, %s)',
+        (neighbor, "{}", marker, present),
+        database_url=writer,
+    )
+    write_rows(
+        'INSERT INTO "LiteLLM_SpendLogs" (request_id, call_type, "startTime", "endTime", metadata) '
+        "VALUES (%s, %s, now(), now(), %s), (%s, %s, now(), now(), %s)",
+        (neighbor, "test", "{}", marker, "test", present),
+        database_url=writer,
+    )
+    predicate: Final = {"path": [marker], "equals": "null"}
+    async with connected_proxy_database(writer) as client:
+        key: Final = await client.get_generic_data("metadata", predicate, "keys")
+        config: Final = await client.get_generic_data("param_value", predicate, "config")
+        charges: Final = await client.get_data(
+            table_name="spend", query_type="find_all", key_val={"key": "metadata", "value": predicate}
+        )
+        assert key.token == marker
+        assert config.param_name == marker
+        assert [charge.request_id for charge in charges] == [marker]
+
+
+@pytest.mark.asyncio
 async def test_unsupported_client_filters_cannot_silently_return_an_unrelated_row(writer: str) -> None:
     from prisma.errors import FieldNotFoundError, MissingRequiredValueError, UnknownRelationalFieldError
 
