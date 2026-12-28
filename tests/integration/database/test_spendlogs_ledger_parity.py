@@ -299,7 +299,7 @@ def parity_database(ledger_schema: str) -> Iterator[str]:
             'INSERT INTO "LiteLLM_ProjectTable" (project_id, created_by, updated_by) '
             "VALUES ('project', 'test', 'test')"
         )
-        connection.execute("INSERT INTO \"LiteLLM_TagTable\" (tag_name) VALUES ('tag')")
+        connection.execute("INSERT INTO \"LiteLLM_TagTable\" (tag_name, created_at) VALUES ('tag', %s)", (_NOW,))
         connection.execute("INSERT INTO \"LiteLLM_ModelAccessGroupBudgetTable\" (access_group_name) VALUES ('group')")
         yield url
 
@@ -582,6 +582,7 @@ async def _assert_legacy_database_parity(
         assert not differences, differences
         prior_spend = 5 if reset_kind is not None and reset_kind != "scheduled" else 0
         assert results[-1]["LiteLLM_UserTable"][0]["spend"] == cost + prior_spend
+        assert results[-1]["LiteLLM_TagTable"][0]["spend"] == cost + (0 if reset_kind is None else 5)
         daily = results[-1]["LiteLLM_DailyUserSpend"][0]
         assert daily["compression_savings_spend"] > 0, results[-1]["LiteLLM_DailyUserSpend"]
         assert daily["prompt_caching_savings_spend"] != 0

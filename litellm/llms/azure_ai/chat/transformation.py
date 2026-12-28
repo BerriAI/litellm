@@ -56,7 +56,10 @@ from litellm.llms.azure_ai.common_utils import (
 )
 from litellm.llms.base_llm.chat.transformation import LiteLLMLoggingObj
 from litellm.llms.fireworks_ai.common_utils import AZURE_FOUNDRY_FIREWORKS_MODEL_ID_PREFIX
-from litellm.llms.openai.chat.gpt_reasoning_transformation import OpenAIGPT5Config
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    refuses_tool_choice_without_the_flag,
+)
 from litellm.llms.openai.common_utils import drop_params_from_unprocessable_entity_error
 from litellm.llms.openai.openai import OpenAIChatCompletionResponseIterator, OpenAIConfig
 from litellm.llms.xai.chat.transformation import XAIChatConfig
@@ -419,7 +422,11 @@ class AzureAIStudioConfig(OpenAIConfig):
         if not supports_tool_choice(model=f"azure_ai/{model}"):
             model_supports_tool_choice = False
         supported_params = (
-            azureAIGPT5Config.get_supported_openai_params(model)
+            list(
+                azureAIGPT5Config.supported_openai_params(
+                    model, refuses_tool_choice=refuses_tool_choice_without_the_flag
+                )
+            )
             if azureAIGPT5Config.is_model_gpt_5_model(model)
             else _with_reasoning_effort(
                 cast(  # cast-ok: OpenAIConfig returns parameter names but leaves the list elements untyped
@@ -727,10 +734,7 @@ class AzureAIStudioConfig(OpenAIConfig):
         chat_has_explicit_entra: bool = False,
     ) -> tuple[str | None, str | None, str]:
         api_base = api_base or get_secret_str("AZURE_AI_API_BASE")
-        skip_ambient_key: Final = (
-            chat_has_explicit_entra and AzureFoundryModelInfo.get_azure_ai_route(model) != "agents"
-        )
-        dynamic_api_key: Final = api_key or (None if skip_ambient_key else get_secret_str("AZURE_AI_API_KEY"))
+        dynamic_api_key: Final = api_key or (None if chat_has_explicit_entra else get_secret_str("AZURE_AI_API_KEY"))
 
         if self._is_azure_openai_model(model=model, api_base=api_base):
             verbose_logger.debug("Model=%s is Azure OpenAI model. Setting custom_llm_provider='azure'.", model)

@@ -653,7 +653,8 @@ class TestOCIChatConfig:
         # Usage.completion_tokens_details.reasoning_tokens.
         assert result.usage.completion_tokens_details is not None
         assert result.usage.completion_tokens_details.reasoning_tokens == 20
-        assert result.usage.prompt_tokens_details is None
+        assert result.usage.prompt_tokens_details is not None
+        assert result.usage.prompt_tokens_details.cached_tokens == 10
 
     def test_transform_response_with_tool_calls(self):
         """
@@ -2392,3 +2393,86 @@ def test_cohere_model_receives_tool_search_results_as_loaded_tool_lines(
     tool_entry: Final = request["chatRequest"]["chatHistory"][-1]
     assert tool_entry["role"] == "TOOL"
     assert [output["output"] for output in tool_entry["toolResults"][0]["outputs"]] == [expected_output]
+
+
+@pytest.mark.parametrize(
+    ("oci_usage", "billed_output_tokens", "cached_tokens"),
+    [
+        pytest.param(
+            {
+                "promptTokens": 10142,
+                "completionTokens": 1,
+                "totalTokens": 10762,
+                "completionTokensDetails": {"acceptedPredictionTokens": 0, "reasoningTokens": 619},
+                "promptTokensDetails": {"cachedTokens": 10112},
+            },
+            620,
+            10112,
+            id="reasoning_reported_outside_completion_tokens",
+        ),
+        pytest.param(
+            {
+                "promptTokens": 108,
+                "completionTokens": 158,
+                "totalTokens": 266,
+                "completionTokensDetails": {"reasoningTokens": 147},
+                "promptTokensDetails": {"cachedTokens": 64},
+            },
+            158,
+            64,
+            id="reasoning_already_inside_completion_tokens",
+        ),
+        pytest.param(
+            {
+                "promptTokens": 227,
+                "totalTokens": 741,
+                "completionTokensDetails": {"reasoningTokens": 514},
+            },
+            514,
+            None,
+            id="only_reasoning_and_no_completion_tokens",
+        ),
+        pytest.param(
+            {"promptTokens": 76, "completionTokens": 176, "totalTokens": 252},
+            176,
+            None,
+            id="no_token_details",
+        ),
+    ],
+)
+def test_generic_response_usage_counts_reasoning_once_and_keeps_cached_tokens(
+    oci_usage: dict[str, object], billed_output_tokens: int, cached_tokens: int | None
+) -> None:
+    from litellm.llms.oci.chat.generic import handle_generic_response
+
+    oci_response: Final = {
+        "modelId": "xai.grok-4.20-reasoning",
+        "modelVersion": "1.0",
+        "chatResponse": {
+            "apiFormat": "GENERIC",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "ASSISTANT", "content": [{"type": "TEXT", "text": "ok"}]},
+                    "finishReason": "STOP",
+                }
+            ],
+            "timeCreated": "2026-12-28T00:00:00Z",
+            "usage": oci_usage,
+        },
+    }
+
+    usage: Final = litellm.Usage.model_validate(
+        handle_generic_response(
+            json_data=oci_response,
+            model="xai.grok-4.20-reasoning",
+            model_response=ModelResponse(),
+            raw_response=httpx.Response(status_code=200, json=oci_response),
+        ).model_dump()["usage"]
+    )
+
+    assert usage.completion_tokens == billed_output_tokens, usage
+    assert usage.prompt_tokens == oci_usage["promptTokens"], usage
+    assert usage.total_tokens == oci_usage["totalTokens"], usage
+    reported_cached: Final = usage.prompt_tokens_details.cached_tokens if usage.prompt_tokens_details else None
+    assert reported_cached == cached_tokens, usage
