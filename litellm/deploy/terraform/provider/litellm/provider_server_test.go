@@ -193,25 +193,41 @@ func TestUnreadableModelAccessGroupsStopTheRun(t *testing.T) {
 				_, _ = io.WriteString(w, tc.reply)
 			}))
 			defer proxy.Close()
+			ctx := context.Background()
 			server := configuredProviderServer(t, proxy.URL)
-			upgrade, err := server.UpgradeResourceState(context.Background(), &tfprotov5.UpgradeResourceStateRequest{
+			modelType := resourceLiteLLMModel().CoreConfigSchema().ImpliedType()
+			upgrade, err := server.UpgradeResourceState(ctx, &tfprotov5.UpgradeResourceStateRequest{
 				TypeName: "litellm_model",
-				RawState: &tfprotov5.RawState{JSON: []byte(`{"id": "model-123", "model_name": "sonnet"}`)},
+				RawState: &tfprotov5.RawState{JSON: []byte(`{"id": "model-123", "model_name": "sonnet", "custom_llm_provider": "anthropic", "base_model": "claude-sonnet-4-5"}`)},
+			})
+			failOnDiagnostics(t, "upgrade of a model that may not be planned, such as one a removed block forgets", err, upgrade.Diagnostics)
+			state := decodeDynamicValue(t, upgrade.UpgradedState, modelType)
+
+			config := nullObject(modelType, map[string]cty.Value{
+				"model_name":          cty.StringVal("sonnet"),
+				"custom_llm_provider": cty.StringVal("anthropic"),
+				"base_model":          cty.StringVal("claude-sonnet-4-5"),
+			})
+			plan, err := server.PlanResourceChange(ctx, &tfprotov5.PlanResourceChangeRequest{
+				TypeName:         "litellm_model",
+				PriorState:       upgrade.UpgradedState,
+				ProposedNewState: dynamicValue(t, state),
+				Config:           dynamicValue(t, config),
 			})
 			if err != nil {
-				t.Fatalf("upgrade returned %v, want an error diagnostic", err)
+				t.Fatalf("plan returned %v, want an error diagnostic", err)
 			}
-			if upgrade.UpgradedState != nil {
-				t.Errorf("returned a state Terraform would plan from without the model's groups")
+			if plan.PlannedState != nil {
+				t.Errorf("returned a plan Terraform would use without the model's groups")
 			}
 			failed := false
-			for _, d := range upgrade.Diagnostics {
+			for _, d := range plan.Diagnostics {
 				if d.Severity == tfprotov5.DiagnosticSeverityError && strings.Contains(d.Detail, "model-123") {
 					failed = true
 				}
 			}
 			if !failed {
-				t.Errorf("diagnostics %#v, want an error naming the model", upgrade.Diagnostics)
+				t.Errorf("diagnostics %#v, want an error naming the model", plan.Diagnostics)
 			}
 		})
 	}

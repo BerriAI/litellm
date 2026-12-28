@@ -581,6 +581,26 @@ describe("CredentialModal with Anthropic workload identity federation", () => {
 });
 
 describe("Anthropic credentials", () => {
+  it("saves a Claude Code marker without retaining deployment secrets", async () => {
+    const user = userEvent.setup();
+    const onSubmit = renderModal({ initialProvider: "Anthropic" });
+    await screen.findByLabelText("API Key");
+    fill("Credential Name:", "personal-claude");
+    fill("API Key", "previous-key");
+    fill("Upstream API Base", "https://example.org");
+    await chooseOption(user, /^Authentication:/, "Claude Code per user");
+    expect(screen.queryByLabelText(/Subscription OAuth token/)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Add Credential" }));
+    expect(onSubmit).toHaveBeenCalledWith(
+      {
+        credential_name: "personal-claude",
+        custom_llm_provider: "Anthropic",
+        credential_values: { anthropic_auth_type: "claude_subscription_per_user" },
+      },
+      [],
+    );
+  });
+
   it("saves Claude subscription OAuth without the prior API key or endpoint", async () => {
     const user = userEvent.setup();
     const onSubmit = renderModal({ initialProvider: "Anthropic" });

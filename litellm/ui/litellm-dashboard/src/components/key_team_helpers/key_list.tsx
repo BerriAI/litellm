@@ -1,6 +1,7 @@
 import { Member } from "../networking";
 import type { components } from "@/lib/http/schema";
 import type { ObjectPermission } from "../object_permission_types";
+import type { BudgetLimitUsage, StoredBudgetLimit } from "./budgetLimitsPayload";
 import type { ModelBudgetUsage, ModelMaxBudget } from "./ModelMaxBudgetEditor";
 
 export interface Team {
@@ -110,7 +111,8 @@ export interface KeyResponse {
   access_group_ids?: string[];
   budget_fallbacks?: Record<string, string[]>;
   router_settings?: Record<string, unknown> | null;
-  budget_limits?: Array<{ budget_duration: string; max_budget: number; reset_at?: string }>;
+  budget_limits?: StoredBudgetLimit[];
+  budget_limits_usage?: Record<string, BudgetLimitUsage> | null;
   auto_rotate?: boolean;
   rotation_interval?: string;
   last_rotation_at?: string;

@@ -892,6 +892,16 @@ def test_require_key_mcp_access_defined_is_a_validated_bool_setting() -> None:
         ConfigGeneralSettings.model_validate({"require_key_mcp_access_defined": "not-a-bool"})
 
 
+def test_mcp_user_permissions_mode_is_a_validated_setting() -> None:
+    assert ConfigGeneralSettings().model_dump().get("mcp_user_permissions_mode", "missing") is None
+    modes: Final = ("additive", "restrictive", None)
+    parsed: Final = tuple(ConfigGeneralSettings.model_validate({"mcp_user_permissions_mode": m}) for m in modes)
+    assert tuple(settings.model_dump()["mcp_user_permissions_mode"] for settings in parsed) == modes
+    for invalid in ("addtive", True, ""):
+        with pytest.raises(ValidationError):
+            ConfigGeneralSettings.model_validate({"mcp_user_permissions_mode": invalid})
+
+
 _IMPORT_SDK_CALLERS_OF_PROXY_TYPES_WITHOUT_FASTAPI: Final = """
 import sys
 
