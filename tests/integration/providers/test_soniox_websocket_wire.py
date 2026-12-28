@@ -28,8 +28,8 @@ MODEL: Final = "soniox/stt-rt-v5"
 AUDIO: Final = b"\x00\xfb\x00\xfc"
 FINALIZE: Final = '{ "type": "finalize" }'
 KEEPALIVE: Final = '{ "type": "keepalive" }'
-TRANSCRIPT: Final = '{ "tokens": [{"text": "hello", "is_final": true}], "total_audio_proc_ms": 2500 }'
-FINISHED: Final = '{"finished":true,"total_audio_proc_ms":2500}'
+TRANSCRIPT: Final = '{ "tokens": [{"text": "hello", "is_final": true}], "total_audio_proc_ms": 100 }'
+FINISHED: Final = '{"finished":true,"total_audio_proc_ms":100}'
 PROVIDER_KEY: Final = "<Soniox API key>"
 PEER_ADDRESS: Final = TypeAdapter(tuple[str, int])
 JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
@@ -50,7 +50,7 @@ pytestmark: Final = pytest.mark.timeout(2 * graceful_stop_seconds() + 120)
         pytest.param(b"", FINISHED, 1000, "success", "", False, id="empty_binary"),
         pytest.param(
             "",
-            '{"error_code":503,"error_message":"Service unavailable","total_audio_proc_ms":2500}',
+            '{"error_code":503,"error_message":"Service unavailable","total_audio_proc_ms":100}',
             1000,
             "failure",
             "",

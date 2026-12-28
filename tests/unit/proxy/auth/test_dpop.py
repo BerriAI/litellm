@@ -171,7 +171,12 @@ async def test_a_key_bound_credential_authenticates_only_with_a_proof_from_its_k
     ],
 )
 async def test_websocket_upgrade_accepts_dpop_proof_for_its_http_or_ws_url(
-    monkeypatch: pytest.MonkeyPatch, path: str, fixed_model: bool, websocket_scheme: str, proof_scheme: str, accepted: bool
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    fixed_model: bool,
+    websocket_scheme: str,
+    proof_scheme: str,
+    accepted: bool,
 ) -> None:
     credential: Final = f"sk-{secrets.token_hex(16)}"
     token: Final = hash_token(credential)
