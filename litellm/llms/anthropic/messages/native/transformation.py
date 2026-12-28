@@ -20,6 +20,7 @@ from litellm.anthropic_beta_headers_manager import (
     is_beta_header_supported_by_bundled_config,
 )
 from litellm.constants import ANTHROPIC_BILLING_METADATA_PREFIX
+from litellm.constants import ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
 from litellm.exceptions import AuthenticationError, UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import drops_unsupported_params, keyword_arguments
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -148,6 +149,48 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
     ) -> None:
         optional_params.pop("thinking", None)
         self._drop_clear_thinking_edits(optional_params, model, custom_llm_provider, max_tokens)
+
+    def _normalize_client_thinking_budget(
+        self,
+        model: str,
+        optional_params: dict[str, object],
+        max_tokens: int | None,
+        custom_llm_provider: str,
+    ) -> int | None:
+        """Fit a caller-supplied legacy ``thinking.budget_tokens`` into Anthropic's
+        ``1024 <= budget_tokens < max_tokens`` rule instead of forwarding a value
+        strict upstreams reject with a 400. A budget below the minimum is raised
+        to it; a budget that does not fit under ``max_tokens`` raises
+        ``max_tokens`` to ``budget_tokens + 1024`` when the model allows that,
+        and otherwise the budget is capped below ``max_tokens`` (or thinking is
+        dropped when even the minimum budget cannot fit). Returns the effective
+        ``max_tokens`` for the upstream request.
+        """
+        thinking: Final = optional_params.get("thinking")
+        if not isinstance(thinking, dict) or thinking.get("type") != "enabled":
+            return max_tokens
+        budget: Final = thinking.get("budget_tokens")
+        if not isinstance(budget, int) or isinstance(budget, bool):
+            return max_tokens
+        if not isinstance(max_tokens, int) or isinstance(max_tokens, bool):
+            return max_tokens
+
+        fitted_budget: Final = max(budget, ANTHROPIC_MIN_THINKING_BUDGET_TOKENS)
+        if fitted_budget != budget:
+            optional_params["thinking"] = {**thinking, "budget_tokens": fitted_budget}
+        if fitted_budget < max_tokens:
+            return max_tokens
+
+        from litellm.llms.anthropic.chat.transformation import AnthropicConfig
+
+        raised_max_tokens: Final = fitted_budget + ANTHROPIC_MIN_THINKING_BUDGET_TOKENS
+        if raised_max_tokens <= AnthropicConfig.get_max_tokens_for_model(model, custom_llm_provider):
+            return raised_max_tokens
+        if max_tokens > ANTHROPIC_MIN_THINKING_BUDGET_TOKENS:
+            optional_params["thinking"] = {**thinking, "budget_tokens": max_tokens - 1}
+        else:
+            self._drop_thinking(optional_params, model, custom_llm_provider, max_tokens)
+        return max_tokens
 
     def _drop_clear_thinking_edits(
         self,
@@ -851,6 +894,12 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
             max_tokens=max_tokens,
             custom_llm_provider=self._resolved_provider,
         )
+        effective_max_tokens: Final = self._normalize_client_thinking_budget(
+            model=model,
+            optional_params=anthropic_messages_optional_request_params,  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
+            max_tokens=max_tokens,  # pyright: ignore[reportUnknownArgumentType]  # max_tokens is popped from the bare request dict
+            custom_llm_provider=self._resolved_provider,
+        )
         always_on_thinking_dropped: Final = (
             "thinking_always_on" in self._deployment_thinking_capabilities
             and "thinking" not in anthropic_messages_optional_request_params
@@ -945,7 +994,7 @@ class AnthropicMessagesConfig(BaseAnthropicMessagesConfig):
                 custom_llm_provider=self._resolved_provider,
                 api_base=getattr(litellm_params, "api_base", None),
             ),
-            max_tokens=max_tokens,
+            max_tokens=effective_max_tokens,
             model=model,
             **{  # pyright: ignore[reportUnknownArgumentType]  # the request params arrive as a bare dict
                 name: value
