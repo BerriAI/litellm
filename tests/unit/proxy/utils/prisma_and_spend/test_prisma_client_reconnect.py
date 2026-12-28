@@ -31,6 +31,7 @@ import time
 from typing import Any, Final
 from unittest.mock import AsyncMock, MagicMock, call
 
+import httpx
 import pytest
 
 from litellm.proxy.db.routing_prisma_wrapper import RoutingPrismaWrapper
@@ -460,71 +461,31 @@ async def test_stop_db_health_watchdog_task_noop_when_no_task(
 
 
 @pytest.mark.asyncio
-async def test_db_health_watchdog_loop_triggers_reconnect_on_timeout(
-    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
+async def test_db_health_watchdog_does_not_reconnect_when_postgres_is_unreachable(
+    prisma_client: PrismaClient,
 ) -> None:
-    """The watchdog loop reconnects when ``wait_for`` raises TimeoutError
-    or a recognized DB connection error.
-    """
-    prisma_client._db_health_watchdog_interval_seconds = 0
-    prisma_client.attempt_db_reconnect = AsyncMock(return_value=True)
+    engine_status: Final = AsyncMock(return_value={"status": "ok"})
+    writer_query: Final = AsyncMock(side_effect=httpx.ConnectError("PostgreSQL unavailable"))
+    reconnect: Final = AsyncMock()
+    prisma_client.writer_db.query_engine_status = engine_status
+    prisma_client.writer_db.query_raw = writer_query
+    prisma_client.attempt_db_reconnect = reconnect
 
-    call_count = {"n": 0}
+    await prisma_client._db_health_watchdog_iteration()
 
-    async def _timeout_then_cancel(*args: Any, **kwargs: Any) -> None:
-        call_count["n"] += 1
-        if call_count["n"] >= 2:
-            raise asyncio.CancelledError()
-        raise asyncio.TimeoutError()
-
-    monkeypatch.setattr("asyncio.wait_for", _timeout_then_cancel)
-    await prisma_client._db_health_watchdog_loop()
-    pinned = {
-        "reconnect_called": prisma_client.attempt_db_reconnect.await_count,
-        "reconnect_reason": prisma_client.attempt_db_reconnect.await_args.kwargs["reason"],
-        "wait_for_calls": call_count["n"],
-        "loop_exited_clean": True,
-    }
-    assert pinned == {
-        "reconnect_called": 1,
-        "reconnect_reason": "db_health_watchdog_connection_error",
-        "wait_for_calls": 2,
-        "loop_exited_clean": True,
-    }
-
-
-@pytest.mark.asyncio
-async def test_db_health_watchdog_loop_swallows_non_db_errors(
-    prisma_client: PrismaClient, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A non-DB error during the probe should NOT trigger reconnect; the
-    loop logs and continues until cancellation.
-    """
-    prisma_client._db_health_watchdog_interval_seconds = 0
-    prisma_client.attempt_db_reconnect = AsyncMock()
-
-    call_count = {"n": 0}
-
-    async def _raise_then_cancel(*args: Any, **kwargs: Any) -> None:
-        call_count["n"] += 1
-        if call_count["n"] >= 2:
-            raise asyncio.CancelledError()
-        raise ValueError("not a db error")
-
-    monkeypatch.setattr("asyncio.wait_for", _raise_then_cancel)
-    await prisma_client._db_health_watchdog_loop()
-    assert prisma_client.attempt_db_reconnect.await_count == 0
+    engine_status.assert_awaited_once()
+    writer_query.assert_awaited_once()
+    reconnect.assert_not_awaited()
 
 
 def _routing_db_with_writer_sessions(*transaction_read_only: str) -> tuple[RoutingPrismaWrapper, MagicMock]:
     """One watchdog cycle per value, then the loop is cancelled."""
     writer: Final = MagicMock()
     writer.query_raw = AsyncMock(side_effect=[[{"transaction_read_only": value}] for value in transaction_read_only])
-    reader: Final = MagicMock()
-    reader.query_raw = AsyncMock(
-        side_effect=[[{"?column?": 1}] for _ in transaction_read_only] + [asyncio.CancelledError()]
+    writer.query_engine_status = AsyncMock(
+        side_effect=[None] * len(transaction_read_only) + [asyncio.CancelledError()]
     )
-    return RoutingPrismaWrapper(writer=writer, reader=reader), writer
+    return RoutingPrismaWrapper(writer=writer, reader=MagicMock()), writer
 
 
 @pytest.mark.asyncio

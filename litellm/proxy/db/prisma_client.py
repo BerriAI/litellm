@@ -14,7 +14,7 @@ import urllib
 import urllib.parse
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Final, Protocol, TypeVar
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeVar
 
 from pydantic import TypeAdapter
 
@@ -240,6 +240,9 @@ class _PrismaEngine(Protocol):
 
     async def rollback_transaction(self, tx_id: str) -> None: ...
 
+    @property
+    def request(self) -> Callable[[Literal["GET"], str], Awaitable[object]]: ...
+
 
 class _PrismaClient(Protocol):
     @property
@@ -297,6 +300,10 @@ class _TrackedPrismaEngine:
     @property
     def process(self) -> _PrismaProcess:
         return self._engine.process
+
+    @property
+    def request(self) -> Callable[[Literal["GET"], str], Awaitable[object]]:
+        return self._engine.request
 
     def __getattr__(self, name: str) -> object:
         return _ENGINE_ATTRIBUTE.validate_python(getattr(self._engine, name))
@@ -604,6 +611,10 @@ class PrismaWrapper:
         await self._connect_prisma(self._original_prisma, timeout)
         self._engine_db_url = db_url
         self._active_drain_tracker = self._instrument_prisma_client(self._original_prisma)
+
+    async def query_engine_status(self) -> object:
+        engine: Final = self._read_engine(self._original_prisma)
+        return await engine.request("GET", "/status")
 
     @staticmethod
     async def _connect_prisma(prisma_client: "Prisma", timeout: int | timedelta | None = None) -> None:

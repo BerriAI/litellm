@@ -2034,8 +2034,7 @@ _DB_NOT_READY_TTL: Final = timedelta(seconds=2)
 # Bounds each DB round-trip on the probe path so a hung connection during a
 # failover cannot make the probe fail by timeout (k8s default timeoutSeconds: 5).
 DB_READINESS_CHECK_TIMEOUT_SECONDS: Final = 2.0
-# One deadline for the whole probe-path DB check (initial check + reconnect +
-# re-check, including reconnect lock waits), kept under timeoutSeconds: 5.
+# One deadline for the readiness check across all configured DB pools.
 DB_READINESS_PROBE_DEADLINE_SECONDS: Final = 4.0
 
 
