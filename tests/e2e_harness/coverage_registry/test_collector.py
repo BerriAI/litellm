@@ -773,6 +773,10 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         """export default /test("Update key TPM and RPM limits", /;""",
         """export default !/test("Update key TPM and RPM limits", /.test(source);""",
         """const ready = loaded\n!/test("Update key TPM and RPM limits", /.test(source) && run();""",
+        """const share = total! / 2; // test("Update key TPM and RPM limits", async () => {});""",
+        """const share = count++ / 2; // test("Update key TPM and RPM limits", async () => {});""",
+        """const share = { wide: 4 }.wide / 2; /* test("Update key TPM and RPM limits", async () => {}); */""",
+        """const share = total! / 2; const path = "a/b"; const snippet = 'test("Update key TPM and RPM limits", ';""",
         """const quoted = /"/; const snippet = 'test("Update key TPM and RPM limits", async () => {})';""",
     ],
     ids=[
@@ -792,6 +796,10 @@ def test_a_comment_does_not_swallow_the_titles_after_it(tmp_path: Path) -> None:
         "regex-after-export-default",
         "regex-after-a-negation-following-a-keyword",
         "regex-after-a-negation-on-a-new-line",
+        "comment-after-a-non-null-division",
+        "comment-after-a-postfix-increment-division",
+        "comment-after-an-object-literal-division",
+        "string-after-a-non-null-division",
         "string-after-a-regex-holding-a-quote",
     ],
 )
@@ -835,6 +843,10 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "const share = limits.in / 2;",
         "const share = 10 / 2;",
         "const share = `${total}`.length / 2;",
+        "const share = total! / 2;",
+        "const share = count++ / 2;",
+        "const share = ({ wide: 4 }) / 2;",
+        "const share = wide ? { wide: 4 } / 2 : 0;",
     ],
     ids=[
         "after-a-call-paren",
@@ -842,6 +854,10 @@ def test_a_real_test_after_a_division_and_a_regex_still_validates(tmp_path: Path
         "after-a-keyword-named-member",
         "after-a-number",
         "after-a-template",
+        "after-a-non-null-assertion",
+        "after-a-postfix-increment",
+        "after-a-parenthesised-object",
+        "after-an-object-literal",
     ],
 )
 def test_a_division_does_not_hide_the_test_sharing_its_line(tmp_path: Path, statement: str) -> None:
