@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -177,7 +179,26 @@ def _scannable_part(item: object) -> object | None:
     file: Final = item.get("file")
     if item.get("type") != "file" or not _is_mapping(file):
         return item
-    return {**item, "file": {key: value for key, value in file.items() if key != "file_data"}}
+    file_data: Final = file.get("file_data")
+    rest: Final = {key: value for key, value in file.items() if key != "file_data"}
+    if not isinstance(file_data, str):
+        return item
+    text: Final = _scannable_file_data(file_data)
+    return {**item, "file": rest if text is None else {**rest, "file_data": text}}
+
+
+def _scannable_file_data(file_data: str) -> str | None:
+    """The text a file part's `file_data` gives the scanner, or None for encoded bytes it cannot read."""
+
+    header, separator, payload = file_data.partition(";base64,")
+    if not separator or not header.startswith("data:"):
+        return file_data
+    if not header.removeprefix("data:").lower().startswith("text/"):
+        return None
+    try:
+        return base64.b64decode(payload, validate=True).decode("utf-8", errors="replace")
+    except binascii.Error:
+        return file_data
 
 
 def _scannable_text(content: object) -> str:
@@ -185,7 +206,8 @@ def _scannable_text(content: object) -> str:
 
     Image parts and a file's encoded bytes are dropped: the endpoint accepts one string, so they would only
     reach it as a stringified base64 blob or URL, which is not text the scanner can evaluate. A file part keeps
-    its filename and file id, which are text the client chose.
+    its filename and file id, which are text the client chose, and its `file_data` when that is text: a
+    base64 `text/*` data URL is decoded, and a value that is not a base64 data URL is scanned as sent.
     """
 
     if not isinstance(content, list):
