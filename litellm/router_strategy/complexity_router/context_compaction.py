@@ -254,13 +254,23 @@ async def _count(ctx: RoutingContext, payload: Mapping[str, object]) -> int:
     )
 
 
+def _router_model_info(ctx: RoutingContext, deployment: Mapping[str, object], model: str) -> Mapping[str, object]:
+    from litellm.exceptions import ModelNotMappedError
+
+    try:
+        return _MAPPING.validate_python(
+            ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
+        )
+    except ModelNotMappedError:
+        declared: Final = deployment.get("model_info")
+        return _MAPPING.validate_python(declared) if isinstance(declared, Mapping) else _EMPTY
+
+
 def _budget(
     ctx: RoutingContext, deployment: Mapping[str, object], payload: Mapping[str, object], ratio: float
 ) -> InputBudget:
     model: Final = str(payload.get("model", ""))
-    info: Final = _MAPPING.validate_python(
-        ctx.registry().router_model_info(deployment=_DICT.validate_python(deployment), received_model_name=model)
-    )
+    info: Final = _router_model_info(ctx, deployment, model)
     raw_window: Final = info.get("max_input_tokens")
     window: Final = raw_window if isinstance(raw_window, int) and not isinstance(raw_window, bool) else None
     output: Final = next(

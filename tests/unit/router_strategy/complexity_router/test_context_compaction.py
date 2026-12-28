@@ -656,3 +656,36 @@ def _python_messages(monkeypatch: pytest.MonkeyPatch) -> None:
             if not (rule.route is catalog.Route.MESSAGES and rule.rollout is Rollout.RUST_REQUIRED)
         ),
     )
+
+
+async def test_tier_served_by_a_wildcard_deployment_answers_when_its_model_has_no_cost_map_row(
+    respx_mock: respx.MockRouter,
+) -> None:
+    answer: Final = respx_mock.route(method="POST", host="answer.test").mock(
+        side_effect=partial(answer_reply, expected_model="unmapped-q4")
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "auto",
+                "litellm_params": {
+                    "model": "auto_router/complexity_router",
+                    "complexity_router_config": {
+                        "tiers": {tier: "openai/unmapped-q4" for tier in ("SIMPLE", "MEDIUM", "COMPLEX", "REASONING")},
+                    },
+                },
+            },
+            {
+                "model_name": "openai/*",
+                "litellm_params": {"model": "openai/*", "api_base": "https://answer.test/v1", "api_key": "answer-test"},
+            },
+        ]
+    )
+    assert "openai/unmapped-q4" not in litellm.model_cost
+
+    response: Final = await router.acompletion(
+        model="auto", messages=[{"role": "user", "content": "hello"}], num_retries=0
+    )
+
+    assert response.choices[0].message.content == "MAPLE-47"
+    assert answer.call_count == 1
