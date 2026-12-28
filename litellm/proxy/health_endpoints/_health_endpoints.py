@@ -28,7 +28,9 @@ from litellm.integrations.SlackAlerting.ms_teams import (
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
     _ADMIN_CONFIG_FIELDS_TO_CLEAR_ON_BASE_OVERRIDE,  # pyright: ignore[reportPrivateUsage]  # one canonical list, shared with the router path
+    blank_request_credentials_over_configured,
     clientside_credential_keys,
+    is_blank_credential,
 )
 from litellm.litellm_core_utils.custom_logger_registry import CustomLoggerRegistry
 from litellm.litellm_core_utils.routing_common_utils import resolve_model_group_alias
@@ -193,11 +195,16 @@ def _request_inherits_config_credentials(
     requested_credential: Final = request_params.get("litellm_credential_name")
     if requested_credential and requested_credential != config_params.get("litellm_credential_name"):
         return False
-    if not selected_by_id and request_params.get("api_key"):
+    if not selected_by_id and not is_blank_credential(request_params.get("api_key")):
         return False
     if allow_client_side_credentials:
         return True
-    return not any(param in request_params for param in _BANNED_CONNECTION_PARAMS)
+    set_params: Final = frozenset(
+        key
+        for key, value in request_params.items()
+        if key not in clientside_credential_keys or not is_blank_credential(value)
+    )
+    return not any(param in set_params for param in _BANNED_CONNECTION_PARAMS)
 
 
 def _admin_api_key_from_request(
@@ -2762,16 +2769,21 @@ async def test_model_connection(
             )
         )
         # Merge: config params (from proxy config) as base, request params override
-        litellm_params = {
-            **_config_base_for_health_check(
-                config_litellm_params,
-                request_litellm_params,
-                allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
-                selected_by_id=selected_by_id,
-            ),
-            **CustomPricingLiteLLMParams.strip_custom_pricing_fields(
+        config_base: Final = _config_base_for_health_check(
+            config_litellm_params,
+            request_litellm_params,
+            allow_client_side_credentials=general_settings.get("allow_client_side_credentials") is True,
+            selected_by_id=selected_by_id,
+        )
+        request_params: Final = _OBJECT_MAPPING.validate_python(
+            CustomPricingLiteLLMParams.strip_custom_pricing_fields(
                 dict(_OBJECT_MAPPING.validate_python(request_litellm_params))
-            ),
+            )
+        )
+        blank_credentials: Final = blank_request_credentials_over_configured(request_params, config_base)
+        litellm_params = {
+            **config_base,
+            **{key: value for key, value in request_params.items() if key not in blank_credentials},
         }
 
         resolved_model_info: Final = loaded_model_info if loaded_model_info is not None else model_info

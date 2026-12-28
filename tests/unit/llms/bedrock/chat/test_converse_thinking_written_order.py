@@ -106,11 +106,52 @@ def test_request_keeps_thinking_after_the_text_of_an_earlier_assistant_message(u
 
 
 @pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_thinking_after_earlier_text_when_a_front_proxy_forwarded_its_position(use_async: bool):
+    """A front LiteLLM proxy moves ``text_offset`` off the block into ``thinking_text_offsets``."""
+    content: Final = _assistant_content(
+        {
+            "content": "Answer",
+            "thinking_blocks": [_thinking("t1", "s1")],
+            "provider_specific_fields": {"thinking_text_offsets": [0]},
+        },
+        use_async,
+        earlier_text="Plan",
+    )
+    assert content == [{"text": "Plan"}, _reasoning("t1", "s1"), {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
 def test_request_sends_thinking_first_when_an_unrelated_assistant_message_comes_before_it(use_async: bool):
     content: Final = _assistant_content(
         {"content": "Answer", "thinking_blocks": [_thinking("t0", "s0")]}, use_async, earlier_text="Sure, on it."
     )
     assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_sends_list_content_thinking_first_when_an_unrelated_assistant_message_comes_before_it(
+    use_async: bool,
+):
+    content: Final = _assistant_content(
+        {"content": [_thinking("t0", "s0"), {"type": "text", "text": "Answer"}]}, use_async, earlier_text="Sure, on it."
+    )
+    assert content == [_reasoning("t0", "s0"), {"text": "Sure, on it."}, {"text": "Answer"}]
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_request_keeps_a_cache_point_on_the_text_written_before_thinking(use_async: bool):
+    """Bedrock answers 400 "Cache point cannot be inserted after reasoning block" otherwise."""
+    content: Final = _assistant_content(
+        {
+            "content": [
+                {"type": "text", "text": "Plan", "cache_control": {"type": "ephemeral"}},
+                _thinking("t1", "s1"),
+            ]
+        },
+        use_async,
+        model="us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+    )
+    assert content == [{"text": "Plan"}, {"cachePoint": {"type": "default"}}, _reasoning("t1", "s1")]
 
 
 @pytest.mark.parametrize("use_async", [False, True])
@@ -171,6 +212,18 @@ def test_stream_marks_first_fragment_of_thinking_written_after_text():
         for block in decoder.converse_chunk_parser(event).choices[0].delta.get("thinking_blocks") or ()
     ]
     assert offsets == [None, None, 4, None, 10]
+
+
+def test_stream_marks_the_first_fragment_with_content_when_thinking_opens_with_an_empty_piece():
+    decoder: Final = AWSEventStreamDecoder(model=MODEL)
+    decoder.converse_chunk_parser({"contentBlockIndex": 0, "delta": {"text": "Plan"}})
+    events: Final = [
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"text": ""}}},
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"text": "t1"}}},
+        {"contentBlockIndex": 1, "delta": {"reasoningContent": {"signature": "s1"}}},
+    ]
+    blocks: Final = [decoder.converse_chunk_parser(event).choices[0].delta["thinking_blocks"][0] for event in events]
+    assert [(block["thinking"], block.get("text_offset")) for block in blocks] == [("", None), ("t1", 4), ("", None)]
 
 
 def test_json_answer_drops_offsets_measured_on_the_text_it_replaced():

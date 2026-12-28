@@ -1,5 +1,6 @@
 suite: test monolith mode
 templates:
+  - NOTES.txt
   - monolith/deployment.yaml
   - monolith/service.yaml
   - monolith/hpa.yaml
@@ -28,6 +29,50 @@ templates:
 values:
   - ./values/required.yaml
 tests:
+  - it: install notes suggest a port-forward only for the gateway when backend and ui are disabled
+    template: NOTES.txt
+    set:
+      backend.enabled: false
+      ui.enabled: false
+      gateway.service.port: 4100
+    asserts:
+      - matchRegexRaw:
+          pattern: '(?m)port-forward svc/\S+-gateway 4100$'
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(backend|ui) '
+
+  - it: install notes suggest a port-forward only for the backend when gateway and ui are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      ui.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-backend '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|ui) '
+
+  - it: install notes suggest a port-forward only for the ui when gateway and backend are disabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+    asserts:
+      - matchRegexRaw:
+          pattern: 'port-forward svc/\S+-ui '
+      - notMatchRegexRaw:
+          pattern: 'port-forward svc/\S+-(gateway|backend) '
+
+  - it: install notes drop the component and port-forward headings when no component is enabled
+    template: NOTES.txt
+    set:
+      gateway.enabled: false
+      backend.enabled: false
+      ui.enabled: false
+    asserts:
+      - notMatchRegexRaw:
+          pattern: 'Components:|Port-forward examples:|port-forward svc/'
+
   - it: monolith ignores a leftover invalid UI public URL
     set:
       monolith.enabled: true
