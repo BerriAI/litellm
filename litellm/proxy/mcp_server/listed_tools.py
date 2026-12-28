@@ -39,8 +39,10 @@ class _Caller:
     refreshed: Mapping[str, _Shown] = field(default_factory=lambda: MappingProxyType({}))
 
     def find(self, name: str) -> _Shown | None:
+        """A refused tool sits in ``refreshed`` with no definition, which hides the one in the listing."""
         listed: Final = (shown for shown in self.listings if name in shown.definitions.by_name)
-        return self.refreshed.get(name) or next(listed, None)
+        shown: Final = self.refreshed.get(name) or next(listed, None)
+        return shown if shown is not None and name in shown.definitions.by_name else None
 
     def entries(self) -> tuple[_Shown, ...]:
         return (*self.listings, *self.refreshed.values())
@@ -89,10 +91,6 @@ class ListedToolsCache:
         self._paused_until.pop(server_id, None)
         self._generations[server_id] = self.generation(server_id) + 1
 
-    def drop_caller(self, server_id: str, caller: str | None) -> None:
-        self._forget(server_id, caller)
-        self._generations[server_id] = self.generation(server_id) + 1
-
     def save_listing(
         self,
         server_id: str,
@@ -125,10 +123,18 @@ class ListedToolsCache:
         self._by_server[server_id].move_to_end(caller)
         return MCPTool.model_validate(_STORED_TOOL.validate_python(json.loads(shown.definitions.by_name[name])))
 
+    def was_refused(self, server_id: str, caller: str | None, name: str) -> bool:
+        """Whether a refresh refused this tool and the caller has not been shown it again since."""
+        known: Final = self._callers.get((server_id, caller), _Caller())
+        return name in known.refreshed and known.find(name) is None
+
     def refresh_due(self, server_id: str, caller: str | None, name: str) -> bool:
         shown: Final = self._find(server_id, caller, name)
+        return shown is not None and shown.refresh_at <= self._clock() and not self.paused(server_id)
+
+    def paused(self, server_id: str) -> bool:
         now: Final = self._clock()
-        return shown is not None and shown.refresh_at <= now and self._paused_until.get(server_id, now) <= now
+        return self._paused_until.get(server_id, now) > now
 
     def refresh_started(self, server_id: str, caller: str | None, name: str) -> None:
         """Claim the refresh, so the caller's other calls use the saved copy instead of fetching it too."""
@@ -140,6 +146,12 @@ class ListedToolsCache:
         """Save the refreshed tool, unless the claim is gone because the caller listed again or was forgotten."""
         if self._claim(server_id, caller, tool.name) is not None:
             self._set_tool(server_id, caller, tool.name, self._shown((tool,)))
+
+    def refresh_refused(self, server_id: str, caller: str | None, name: str) -> None:
+        """Forget this tool only. Listings already under way are ignored, since they may still carry it."""
+        if (server_id, caller) in self._callers:
+            self._set_tool(server_id, caller, name, self._shown(()))
+        self._generations[server_id] = self.generation(server_id) + 1
 
     def refresh_failed(self, server_id: str, caller: str | None, name: str, *, pause: bool) -> None:
         """Make the tool due again. ``pause`` holds off every refresh of the server for a minute first."""
@@ -155,7 +167,8 @@ class ListedToolsCache:
 
     def _claim(self, server_id: str, caller: str | None, name: str) -> _Shown | None:
         """A refresh keeps its tool apart from the listing, and a new listing of that tool removes it."""
-        return self._callers.get((server_id, caller), _Caller()).refreshed.get(name)
+        known: Final = self._callers.get((server_id, caller), _Caller())
+        return known.find(name) if name in known.refreshed else None
 
     def _set_tool(self, server_id: str, caller: str | None, name: str, shown: _Shown) -> None:
         known: Final = self._callers.get((server_id, caller), _Caller())

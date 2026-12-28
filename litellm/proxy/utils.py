@@ -2641,7 +2641,11 @@ def _may_read_mcp_tool_definitions(callback: object) -> bool:
     hook_owner: Final = next(
         (cls for cls in type(callback).__mro__ if "async_pre_call_hook" in vars(cls)), CustomLogger
     )
-    return hook_owner.__module__.partition(".")[0] not in LITELLM_PACKAGES
+    return not _ships_with_litellm(hook_owner)
+
+
+def _ships_with_litellm(cls: type) -> bool:
+    return cls.__module__.partition(".")[0] in LITELLM_PACKAGES
 
 
 def _overrides_hook(callback: object, hook_name: str) -> bool:
@@ -4229,7 +4233,10 @@ class ProxyLogging:
         capabilities: Final = ProxyLogging.callback_capabilities()
         return (
             capabilities.has_content_enforcer
-            or hook_subscribers(Hook.pre_call, capabilities.hook_callbacks).has_v2
+            or any(
+                not _ships_with_litellm(type(callback)) and hook_subscribers(Hook.pre_call, (callback,)).has_v2
+                for callback in capabilities.hook_callbacks
+            )
             or any(_may_read_mcp_tool_definitions(callback) for callback in capabilities.resolved_callbacks)
             or (
                 capabilities.has_guardrail

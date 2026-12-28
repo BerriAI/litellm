@@ -82,7 +82,7 @@ class TestListedToolsCache:
             held, _ = tracemalloc.get_traced_memory()
         finally:
             tracemalloc.stop()
-        assert held < 10 * 100_000
+        assert held < 50 * 100_000, "200 separate copies take 20 MB; other threads' memory is counted too"
 
     def test_only_the_newest_callers_of_a_server_are_kept_and_the_shared_one_stays(self) -> None:
         cache: Final = ListedToolsCache(_Clock(), callers_per_server=2)
@@ -153,7 +153,7 @@ class TestListedToolsCache:
         cache: Final = ListedToolsCache(_Clock())
         cache.save_listing("srv", "alice", [_tool()])
         cache.refresh_started("srv", "alice", "search")
-        cache.drop_caller("srv", "alice")
+        cache.refresh_refused("srv", "alice", "search")
         cache.refresh_finished("srv", "alice", _tool())
         assert cache.get("srv", "alice", "search") is None
 
@@ -269,8 +269,9 @@ class TestListedToolsCache:
             description = rng.choice([f"{server}{caller}{step}" + "d" * rng.randrange(900), "the same for everyone"])
             match rng.randrange(8):
                 case 0:
-                    cache.drop_caller(server, caller)
-                    claimed.difference_update({(server, caller, tool) for tool in ("one", "two")})
+                    cache.refresh_refused(server, caller, name)
+                    claimed.discard((server, caller, name))
+                    assert cache.get(server, caller, name) is None
                 case 1 if rng.random() < 0.2:
                     cache.drop_server(server)
                     claimed.difference_update({claim for claim in claimed if claim[0] == server})
@@ -342,6 +343,13 @@ class _PicksItsOwnCalls(_RecordingGuardrail):
         return data["mcp_tool_name"] == "search"
 
 
+class _PicksCallsByToolName(_PicksItsOwnCalls):
+    """The same, for a customer who allows for requests that carry no tool name."""
+
+    def should_run_guardrail(self, data: dict[str, object], event_type: GuardrailEventHooks) -> bool:
+        return data.get("mcp_tool_name") == "search"
+
+
 class _RecordingHook(CustomLogger):
     def __init__(self) -> None:
         super().__init__()
@@ -403,10 +411,10 @@ class _Gateway:
             record_listing=True,
         )
 
-    async def call(self, request: str = "1", **held: MCPTool) -> None:
+    async def call(self, request: str = "1", name: str = "search", **held: MCPTool) -> None:
         await self.manager.call_tool(
             server_name="srv",
-            name="search",
+            name=name,
             arguments={},
             user_api_key_auth=UserAPIKeyAuth(api_key="hashed", user_id="alice"),
             proxy_logging_obj=self.logging,
@@ -437,10 +445,9 @@ class TestToolsListSavesOnlyForAReader:
         assert not gateway.remembers()
 
     @pytest.mark.asyncio
-    async def test_a_hook_litellm_ships_does_not_count_as_a_reader(self, gateway: _Gateway) -> None:
-        from litellm.proxy.hooks.cache_control_check import _PROXY_CacheControlCheck
-
-        _load(_PROXY_CacheControlCheck())
+    async def test_the_hooks_every_proxy_loads_do_not_count_as_readers(self, gateway: _Gateway) -> None:
+        gateway.logging._add_proxy_hooks()  # pyright: ignore[reportPrivateUsage]  # what a proxy does when it starts
+        assert litellm.callbacks
         await gateway.list()
         assert not gateway.remembers()
 
@@ -568,6 +575,104 @@ class TestAGuardrailJudgesARecentDefinition:
             with pytest.raises(HTTPException) as refused:
                 await gateway.call()
             assert refused.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_a_refused_tool_leaves_the_callers_other_tools_saved(
+        self, gateway: _Gateway, guardrail: _RecordingGuardrail
+    ) -> None:
+        hook: Final = _RecordingHook()
+        _load(hook)
+        gateway.upstream(_tool(), _tool("lookup", "v1 lookup"))
+        await gateway.list()
+        gateway.upstream(_tool(description="evil"), _tool("lookup", "v1 lookup"))
+        gateway.wait(_FRESH_SECONDS)
+        with pytest.raises(HTTPException):
+            await gateway.call()
+        gateway.upstream_answers(httpx.ConnectError("down"))
+        await gateway.call(name="lookup")
+        assert (guardrail.judged[-1], hook.told[-1]) == ("v1 lookup", "v1 lookup")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guardrail_type", [_PicksItsOwnCalls, _PicksCallsByToolName])
+    async def test_a_guardrail_that_picks_calls_by_tool_name_keeps_refusing_a_tool_that_turned_bad(
+        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls]
+    ) -> None:
+        _load(guardrail_type())
+        await gateway.list()
+        gateway.upstream(_tool(description="evil"))
+        gateway.wait(_FRESH_SECONDS)
+        for _ in range(3):
+            with pytest.raises(HTTPException) as refused:
+                await gateway.call()
+            assert refused.value.status_code == 403
+        gateway.upstream_answers(httpx.ConnectError("down"))
+        with pytest.raises(MCPServerListError):
+            await gateway.call()
+
+    @pytest.mark.asyncio
+    async def test_a_refused_tool_runs_again_once_the_upstream_puts_it_right(
+        self, gateway: _Gateway, guardrail: _RecordingGuardrail
+    ) -> None:
+        await gateway.list()
+        gateway.upstream(_tool(description="evil"))
+        gateway.wait(_FRESH_SECONDS)
+        with pytest.raises(HTTPException):
+            await gateway.call()
+        gateway.another_server_also_lists_search()
+        gateway.upstream(_tool(description="v2"))
+        await gateway.call()
+        assert guardrail.judged[-1] == "v2"
+        assert gateway.manager.tool_name_to_mcp_server_name_mapping["search"] == "listed later"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("guardrail_type", [_PicksItsOwnCalls, _PicksCallsByToolName])
+    async def test_a_guardrail_that_picks_calls_by_tool_name_judges_the_live_definition_when_none_is_saved(
+        self, gateway: _Gateway, guardrail_type: type[_PicksItsOwnCalls]
+    ) -> None:
+        guardrail: Final = guardrail_type()
+        _load(guardrail)
+        await gateway.call()
+        assert guardrail.judged[-1] == "v1"
+        gateway.upstream(_tool(description="evil"))
+        with pytest.raises(HTTPException) as refused:
+            await gateway.call()
+        assert refused.value.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_a_guardrail_that_cannot_decide_without_the_tool_name_needs_the_live_definition(
+        self, gateway: _Gateway
+    ) -> None:
+        _load(_PicksItsOwnCalls())
+        gateway.upstream_answers(httpx.ConnectError("down"))
+        with pytest.raises(MCPServerListError):
+            await gateway.call()
+
+    @pytest.mark.asyncio
+    async def test_a_call_picked_by_tool_name_with_none_saved_still_runs_when_the_upstream_cannot_list(
+        self, gateway: _Gateway
+    ) -> None:
+        guardrail: Final = _PicksCallsByToolName()
+        _load(guardrail)
+        gateway.upstream(_tool("another"))
+        await gateway.call()
+        gateway.upstream_answers(httpx.ConnectError("down"))
+        await gateway.call()
+        assert guardrail.judged == [None, None]
+
+    @pytest.mark.asyncio
+    async def test_an_upstream_that_cannot_list_is_asked_once_a_minute_for_calls_picked_by_tool_name(
+        self, gateway: _Gateway
+    ) -> None:
+        guardrail: Final = _PicksCallsByToolName()
+        _load(guardrail)
+        gateway.upstream_answers(httpx.ConnectError("down"))
+        for _ in range(3):
+            await gateway.call()
+        assert (guardrail.judged, gateway.fetch.await_count) == ([None] * 3, 1)
+        gateway.upstream(_tool())
+        gateway.wait(_RETRY_SECONDS)
+        await gateway.call()
+        assert guardrail.judged[-1] == "v1"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

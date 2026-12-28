@@ -8953,6 +8953,7 @@ async def test_execute_mcp_tool_implicit_listing_before_the_first_call_hands_hoo
     upstream.call_tool.return_value = CallToolResult(content=[TextContent(type="text", text="ok")], isError=False)
     proxy_logging = _mock_mcp_proxy_logging()
     proxy_logging.has_pre_call_guardrails.return_value = False
+    proxy_logging.request_has_pre_call_guardrails.return_value = False
     proxy_logging.create_mcp_request_object_from_kwargs = MagicMock(return_value={})
     proxy_logging._convert_mcp_to_llm_format = MagicMock(return_value={})
     proxy_logging.convert_mcp_to_llm_format = MagicMock(return_value={})

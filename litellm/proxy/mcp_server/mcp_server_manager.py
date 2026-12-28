@@ -7204,16 +7204,16 @@ class MCPServerManager:
         saved: MCPTool | None,
         listed_caller: ListedToolsCaller | None,
         guarded: Callable[[], bool],
-        fetch: Callable[[], Awaitable[MCPTool | BlockedTool | None]],
+        guarded_by_metadata: Callable[[], bool],
+        fetch: Callable[[bool], Awaitable[MCPTool | BlockedTool | None]],
     ) -> MCPTool | BlockedTool | None:
         """``saved``, or what the upstream lists now when a guardrail would otherwise judge nothing or an old definition.
 
-        A caller that never listed the tool gets it judged live on every call, so what is fetched then is not saved.
         A refresh that fails, takes too long or no longer finds the tool falls back to ``saved``, so it never fails a
         call that would have worked without it.
         """
         if saved is None:
-            return (await fetch() or _unavailable_tool(name, server)) if guarded() else None
+            return await self._unsaved_tool_for_hooks(name, server, listed_caller, guarded, guarded_by_metadata, fetch)
         cache: Final = self._listed_tools
         caller: Final = self._listed_tools_identity(server, listed_caller)
         if listed_caller is None or not cache.refresh_due(server.server_id, caller, name):
@@ -7223,7 +7223,7 @@ class MCPServerManager:
                 return saved
             cache.refresh_started(server.server_id, caller, name)
             with anyio.fail_after(_TOOL_DEFINITION_REFRESH_TIMEOUT_SECONDS):
-                current: Final = await fetch()
+                current: Final = await fetch(False)
         except BaseException as e:
             cache.refresh_failed(server.server_id, caller, name, pause=isinstance(e, Exception))
             if not isinstance(e, Exception):
@@ -7235,11 +7235,43 @@ class MCPServerManager:
             )
             return saved
         if isinstance(current, BlockedTool):
-            cache.drop_caller(server.server_id, caller)
+            cache.refresh_refused(server.server_id, caller, name)
             self.invalidate_discovery_lists(server.server_id)
         elif current is not None:
             cache.refresh_finished(server.server_id, caller, current)
         return current or saved
+
+    async def _unsaved_tool_for_hooks(
+        self,
+        name: str,
+        server: MCPServer,
+        listed_caller: ListedToolsCaller | None,
+        guarded: Callable[[], bool],
+        guarded_by_metadata: Callable[[], bool],
+        fetch: Callable[[bool], Awaitable[MCPTool | BlockedTool | None]],
+    ) -> MCPTool | BlockedTool | None:
+        """What the upstream lists now, judged live on every call and never saved.
+
+        The call fails without it when a guardrail is chosen by the request's metadata, or the tool was refused before.
+        A guardrail that only the tool's name selects gets it when it can be had within the refresh timeout.
+        """
+        caller: Final = self._listed_tools_identity(server, listed_caller)
+        refused: Final = listed_caller is not None and self._listed_tools.was_refused(server.server_id, caller, name)
+        if (refused and guarded()) or guarded_by_metadata():
+            return await fetch(not refused) or _unavailable_tool(name, server)
+        if listed_caller is None or self._listed_tools.paused(server.server_id) or not guarded():
+            return None
+        try:
+            with anyio.fail_after(_TOOL_DEFINITION_REFRESH_TIMEOUT_SECONDS):
+                return await fetch(False)
+        except Exception as e:  # noqa: BLE001  # whatever stops the listing, the call goes on without a definition
+            self._listed_tools.refresh_failed(server.server_id, caller, name, pause=True)
+            verbose_logger.warning(
+                "Could not fetch a tool definition from MCP server %s, its guardrails will not see one: %s",
+                server.name,
+                type(e).__name__,
+            )
+            return None
 
     async def pre_call_tool_check(
         self,
@@ -7377,18 +7409,22 @@ class MCPServerManager:
         initial_data: Final = proxy_logging_obj.convert_mcp_to_llm_format(mcp_request_obj, pre_hook_kwargs)
 
         def guarded() -> bool:
-            if saved_tool is not None:
-                return proxy_logging_obj.request_has_pre_call_guardrails(
-                    {**initial_data, MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ())},
-                    GuardrailEventHooks.pre_mcp_call,
-                )
-            return proxy_logging_obj.has_pre_call_guardrails(
-                TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
-                event_type=GuardrailEventHooks.pre_mcp_call,
-                server_guardrails=tuple(server.guardrails or ()),
+            return proxy_logging_obj.request_has_pre_call_guardrails(
+                {**initial_data, MCP_SERVER_GUARDRAILS_KEY: list(server.guardrails or ())},
+                GuardrailEventHooks.pre_mcp_call,
             )
 
-        async def fetch() -> MCPTool | BlockedTool | None:
+        def guarded_by_metadata() -> bool:
+            try:
+                return proxy_logging_obj.has_pre_call_guardrails(
+                    TypeAdapter(Mapping[str, object]).validate_python(initial_data.get("metadata") or {}),
+                    event_type=GuardrailEventHooks.pre_mcp_call,
+                    server_guardrails=tuple(server.guardrails or ()),
+                )
+            except Exception:  # noqa: BLE001  # a guardrail that needs the whole call to decide can raise anything here
+                return guarded()
+
+        async def fetch(register_tool_names: bool) -> MCPTool | BlockedTool | None:
             return await self._resolve_guarded_tool_for_call(
                 name=name,
                 server=server,
@@ -7404,10 +7440,12 @@ class MCPServerManager:
                 guardrail_auth=checked_auth,
                 guardrail_context=guardrail_context,
                 litellm_logging_obj=litellm_logging_obj,
-                register_tool_names=saved_tool is None,
+                register_tool_names=register_tool_names,
             )
 
-        checked_tool: Final = await self._tool_for_hooks(name, server, saved_tool, listed_caller, guarded, fetch)
+        checked_tool: Final = await self._tool_for_hooks(
+            name, server, saved_tool, listed_caller, guarded, guarded_by_metadata, fetch
+        )
         match checked_tool:
             case BlockedTool():
                 raise HTTPException(status_code=403, detail={"error": checked_tool.reason})
