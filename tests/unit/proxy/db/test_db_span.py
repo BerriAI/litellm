@@ -1,4 +1,5 @@
 import asyncio
+import sys
 from collections.abc import Iterator
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -8,8 +9,13 @@ import pytest
 from prisma.errors import PrismaError
 
 from litellm._service_logger import ServiceTypes
-from litellm.proxy.db.db_span import db_span
+from litellm.proxy.db.db_span import db_span, proxy_service_logging
 from litellm.proxy.db.log_db_metrics import record_db_io
+
+
+def test_a_standalone_query_has_no_proxy_service_logger(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delitem(sys.modules, "litellm.proxy.proxy_server", raising=False)
+    assert proxy_service_logging() is None
 
 
 @pytest.fixture

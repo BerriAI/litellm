@@ -15,6 +15,7 @@ whose Prisma client never reached the engine emits nothing at all.
 from __future__ import annotations
 
 import asyncio
+import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -33,6 +34,8 @@ _T = TypeVar("_T")
 
 
 def proxy_service_logging() -> ServiceLogging | None:
+    if "litellm.proxy.proxy_server" not in sys.modules:
+        return None
     try:
         from litellm.proxy.proxy_server import proxy_logging_obj
     except ImportError:
