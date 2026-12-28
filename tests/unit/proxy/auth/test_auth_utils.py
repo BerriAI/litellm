@@ -4054,8 +4054,17 @@ def _no_host_gigachat_settings(monkeypatch: pytest.MonkeyPatch) -> None:
         {"base_url": _CALLER_BASE},
         {"api_base": _CALLER_BASE, "api_key": "caller-credentials"},
         {"api_base": _CALLER_BASE, "gigachat_access_token": ""},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": "   "},
+        {"api_base": _CALLER_BASE, "gigachat_access_token": True},
     ),
-    ids=("api_base", "base_url", "api_base with an api_key", "api_base with a blank access token"),
+    ids=(
+        "api_base",
+        "base_url",
+        "api_base with an api_key",
+        "api_base with a blank access token",
+        "api_base with a whitespace access token",
+        "api_base with a non-string access token",
+    ),
 )
 def test_router_never_sends_a_pinned_gigachat_token_to_an_endpoint_the_request_chose(
     call: Callable[[Router, Mapping[str, object]], object], request_params: Mapping[str, object]
@@ -4525,6 +4534,10 @@ class TestIsRequestBodySafeBlocksEndpointTargetingFields:
 _CALLER_TOKEN_URL: Final = "https://auth.caller.example/oauth"
 
 
+def _user_config_gigachat(litellm_params: Mapping[str, object]) -> Mapping[str, object]:
+    return {"model_name": "gigachat", "litellm_params": {"model": "gigachat/GigaChat-2-Max", **litellm_params}}
+
+
 @pytest.mark.parametrize(
     "request_body",
     (
@@ -4536,8 +4549,50 @@ _CALLER_TOKEN_URL: Final = "https://auth.caller.example/oauth"
             "api_key": "caller-credentials",
             "fallbacks": [{"gigachat": [{"model": "gigachat-backup", "gigachat_auth_url": _CALLER_TOKEN_URL}]}],
         },
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": True},
+        {"gigachat_auth_url": _CALLER_TOKEN_URL, "gigachat_access_token": []},
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup", "api_key": ""}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "gigachat_access_token": "caller-token",
+            "fallbacks": [{"model": "gigachat-backup", "gigachat_access_token": None}],
+        },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "litellm_embedding_config": {"api_key": ""},
+        },
+        {"user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]}},
+        {
+            "user_config": {
+                "default_litellm_params": {"gigachat_auth_url": _CALLER_TOKEN_URL},
+                "model_list": [_user_config_gigachat({})],
+            }
+        },
+        {
+            "api_key": "caller-credentials",
+            "user_config": {"model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})]},
+        },
     ),
-    ids=("root", "whitespace api_key", "blank access token", "extra_body", "fallback target without its own key"),
+    ids=(
+        "root",
+        "whitespace api_key",
+        "blank access token",
+        "extra_body",
+        "fallback target without its own key",
+        "non-string access token",
+        "list access token",
+        "fallback target clears the key",
+        "fallback target nulls the token",
+        "embedding config clears the key",
+        "user_config deployment without a key",
+        "user_config defaults without a key",
+        "user_config deployment relying on the root key",
+    ),
 )
 def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_under_the_opt_in(
     request_body: Mapping[str, object],
@@ -4567,8 +4622,35 @@ def test_gigachat_auth_url_without_the_requests_own_credentials_is_rejected_unde
                 }
             ]
         },
+        {
+            "gigachat_auth_url": _CALLER_TOKEN_URL,
+            "api_key": "caller-credentials",
+            "fallbacks": [{"model": "gigachat-backup"}],
+        },
+        {
+            "user_config": {
+                "model_list": [
+                    _user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL, "api_key": "caller-credentials"})
+                ]
+            }
+        },
+        {
+            "user_config": {
+                "default_litellm_params": {"api_key": "caller-credentials"},
+                "model_list": [_user_config_gigachat({"gigachat_auth_url": _CALLER_TOKEN_URL})],
+            }
+        },
     ),
-    ids=("own api_key", "own access token", "root key over extra_body", "extra_body key", "fallback target key"),
+    ids=(
+        "own api_key",
+        "own access token",
+        "root key over extra_body",
+        "extra_body key",
+        "fallback target key",
+        "fallback target inherits the root key",
+        "user_config deployment key",
+        "user_config defaults key",
+    ),
 )
 def test_gigachat_auth_url_with_the_requests_own_credentials_is_admitted_under_the_opt_in(
     request_body: Mapping[str, object],

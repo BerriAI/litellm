@@ -113,6 +113,10 @@ def is_whitespace_only(value: object) -> bool:
     return isinstance(value, str) and value != "" and not value.strip()
 
 
+def is_credential_string(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _named_credential_values(
     request: Mapping[str, object], configured: tuple[Mapping[str, object], ...]
 ) -> Mapping[str, object]:
@@ -183,7 +187,7 @@ def _sends_pinned_gigachat_token_to_request_endpoint(
     litellm_params: Mapping[str, object], request_kwargs: Mapping[str, object]
 ) -> bool:
     return (
-        is_blank_credential(request_kwargs.get("gigachat_access_token"))
+        not is_credential_string(request_kwargs.get("gigachat_access_token"))
         and configures_credential("gigachat_access_token", request_kwargs, litellm_params)
         and any(_request_chooses_endpoint(litellm_params, key, request_kwargs.get(key)) for key in _ENDPOINT_KEYS)
     )
