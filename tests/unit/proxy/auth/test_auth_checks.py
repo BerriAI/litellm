@@ -93,9 +93,15 @@ def test_opaque_controls_reject_restrictions_nested_in_lists_and_mappings(contro
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "scope,expected",
-    [("project", "model restrictions"), ("user", "model restrictions"), ("member", "model restrictions"),
-     ("missing-user", "owner"), ("missing-project", "inherited policies"), ("personal-key", "personal-key"),
-     ("member-model-budget", "model_max_budget")],
+    [
+        ("project", "model restrictions"),
+        ("user", "model restrictions"),
+        ("member", "model restrictions"),
+        ("missing-user", "owner"),
+        ("missing-project", "inherited policies"),
+        ("personal-key", "personal-key"),
+        ("member-model-budget", "model_max_budget"),
+    ],
 )
 async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
     monkeypatch: pytest.MonkeyPatch, scope: str, expected: str
@@ -123,8 +129,10 @@ async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
         else None
     )
     user: Final = LiteLLM_UserTable(
-        user_id="opaque-user", models=["scoped-model"] if scope == "user" else [],
-        teams=["restricted-owner-team"] if scope == "personal-key" else [], user_role=LitellmUserRoles.PROXY_ADMIN
+        user_id="opaque-user",
+        models=["scoped-model"] if scope == "user" else [],
+        teams=["restricted-owner-team"] if scope == "personal-key" else [],
+        user_role=LitellmUserRoles.PROXY_ADMIN,
     )
     identity: Final = UserAPIKeyAuth(
         user_id="opaque-user" if scope in {"member", "missing-user", "personal-key"} else None,
@@ -154,17 +162,27 @@ async def test_cursor_opaque_admission_rejects_inherited_model_scopes(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scope", [
-    "owner-budget", "customer-model", "customer-tokens", "customer-budget",
-    "customer_org_id", "customer_team_id", "customer_member_id", "resolved-customer-model",
-])
+@pytest.mark.parametrize(
+    "scope",
+    [
+        "owner-budget",
+        "customer-model",
+        "customer-tokens",
+        "customer-budget",
+        "customer_org_id",
+        "customer_team_id",
+        "customer_member_id",
+        "resolved-customer-model",
+    ],
+)
 async def test_opaque_admission_checks_tuple_backed_inherited_controls(scope: str) -> None:
     from litellm.models.budget import BudgetLimit
     from litellm.models.team import BudgetLimitEntry
     from litellm.types.proxy.auth.customer_hierarchy import CustomerHierarchyAuth, CustomerScopeAuth
 
     customer_scope: Final = CustomerScopeAuth(
-        key="customer_org", entity_id="restricted-customer",
+        key="customer_org",
+        entity_id="restricted-customer",
         allowed_models=("restricted-model",) if scope == "customer-model" else None,
         tpm_limit=1000 if scope == "customer-tokens" else None,
         budget_limits=(BudgetLimit(budget_duration="1mo", max_budget=10),) if scope == "customer-budget" else (),
@@ -174,15 +192,23 @@ async def test_opaque_admission_checks_tuple_backed_inherited_controls(scope: st
         metadata={scope: "bound-customer"} if scope.endswith("_id") else {},
     ).with_customer_model_scopes((("restricted-model",),) if scope == "resolved-customer-model" else ())
     user: Final = LiteLLM_UserTable(
-        user_id="restricted-owner", user_role=LitellmUserRoles.PROXY_ADMIN,
+        user_id="restricted-owner",
+        user_role=LitellmUserRoles.PROXY_ADMIN,
         budget_limits=(BudgetLimitEntry(budget_duration="1d", max_budget=10),) if scope == "owner-budget" else None,
     )
     route: Final = "/cursor-cli/agent.v1.AgentService/RunSSE"
     with pytest.raises(HTTPException) as denied:
         await common_checks(
-            request_body={}, team_object=None, user_object=user, end_user_object=None,
-            global_proxy_spend=None, general_settings={}, route=route, llm_router=None,
-            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()), valid_token=identity,
+            request_body={},
+            team_object=None,
+            user_object=user,
+            end_user_object=None,
+            global_proxy_spend=None,
+            general_settings={},
+            route=route,
+            llm_router=None,
+            proxy_logging_obj=ProxyLogging(user_api_key_cache=UserApiKeyCache()),
+            valid_token=identity,
             request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
             skip_budget_checks=True,
         )
@@ -193,16 +219,14 @@ async def test_opaque_admission_checks_tuple_backed_inherited_controls(scope: st
 @pytest.mark.asyncio
 @pytest.mark.parametrize("lookup_error", [False, True])
 async def test_opaque_member_budget_lookup_fails_closed_when_budget_checks_are_skipped(
-    monkeypatch: pytest.MonkeyPatch, lookup_error: bool
+    monkeypatch: pytest.MonkeyPatch, lookup_error: bool, rust_auth_stores: RustAuthStores
 ) -> None:
     from litellm.proxy import proxy_server
 
-    database: Final = MagicMock()
-    database.db.litellm_budgettable.find_unique = AsyncMock(
-        return_value=None, side_effect=ConnectionError("budget unavailable") if lookup_error else None
-    )
+    if lookup_error:
+        rust_auth_stores.budget.rows["member-budget"] = ConnectionError("budget unavailable")
     cache: Final = UserApiKeyCache()
-    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", cache)
     await cache.async_set_cache(
         key=AuthObject.team_membership_reservation(user_id="member", team_id="team"),
@@ -210,8 +234,9 @@ async def test_opaque_member_budget_lookup_fails_closed_when_budget_checks_are_s
         model_type=LiteLLM_TeamMembership,
     )
     route: Final = "/cursor-cli/agent.v1.AgentService/RunSSE"
-    with pytest.raises(HTTPException) as denied:
-        await common_checks(
+
+    async def authorize() -> bool:
+        return await common_checks(
             request_body={},
             team_object=LiteLLM_TeamTable(team_id="team", metadata={"team_member_budget_id": "member-budget"}),
             user_object=LiteLLM_UserTable(user_id="member", user_role=LitellmUserRoles.PROXY_ADMIN),
@@ -225,8 +250,13 @@ async def test_opaque_member_budget_lookup_fails_closed_when_budget_checks_are_s
             request=Request({"type": "http", "method": "POST", "path": route, "headers": [], "query_string": b""}),
             skip_budget_checks=True,
         )
+
+    with pytest.raises(HTTPException) as denied:
+        await authorize()
     assert denied.value.status_code == 403
     assert "member" in denied.value.detail
+    rust_auth_stores.budget.rows["member-budget"] = {"budget_id": "member-budget"}
+    assert await authorize()
 
 
 async def _run_team_trace_id_check(
@@ -833,8 +863,6 @@ async def test_can_key_call_model(model, expect_to_work):
             await can_key_call_model(**args)
 
         print(e)
-
-
 
 
 @pytest.mark.parametrize(
@@ -3010,7 +3038,7 @@ def test_request_skips_budget_checks_for_mcp_tool_calls_that_cost_nothing(
 
 
 @pytest.mark.asyncio
-async def test_get_skill_names_from_access_groups_reads_cached_group_rows():
+async def test_get_skill_names_from_access_groups_reads_cached_group_rows(rust_auth_stores: RustAuthStores) -> None:
     from litellm.proxy._types import LiteLLM_AccessGroupTable
     from litellm.proxy.auth.auth_checks import cache_access_object, get_skill_names_from_access_groups
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
@@ -3024,17 +3052,13 @@ async def test_get_skill_names_from_access_groups_reads_cached_group_rows():
             ),
             user_api_key_cache=cache,
         )
-    untouched_prisma = MagicMock()
-    untouched_prisma.db.litellm_accessgrouptable.find_unique = AsyncMock(
-        side_effect=AssertionError("cache hit must not reach the DB")
-    )
-
     assert await get_skill_names_from_access_groups(
         access_group_ids=("group-a", "group-b"),
-        prisma_client=untouched_prisma,
+        prisma_client=MagicMock(),
         user_api_key_cache=cache,
         proxy_logging_obj=MagicMock(),
     ) == frozenset({"skill-a", "skill-b", "shared"})
+    assert rust_auth_stores.access_group.lookups == []
 
 
 class _GatedChannel(FakeChannel):
@@ -3086,10 +3110,7 @@ async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_broad
     handle: Final = _GatedChannel()
     _install_channel(monkeypatch, handle)
     cache: Final = UserApiKeyCache(max_size_in_memory=2_000)
-    hashed_tokens: Final = tuple(
-        hashlib.sha256(f"token-{index}".encode()).hexdigest()
-        for index in range(600)
-    )
+    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
     for hashed_token in hashed_tokens:
         cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
     seeded: Final = tuple(
@@ -3100,9 +3121,7 @@ async def test_bulk_eviction_clears_this_worker_before_waiting_on_a_wedged_broad
         delete_cache_key_objects(hashed_tokens=hashed_tokens, user_api_key_cache=cache, proxy_logging_obj=None)
     )
     await asyncio.sleep(0.05)
-    still_cached: Final = tuple(
-        token for token in seeded if cache.get_local(AuthObject.virtual_key(token)) is not None
-    )
+    still_cached: Final = tuple(token for token in seeded if cache.get_local(AuthObject.virtual_key(token)) is not None)
     handle.release.set()
     await eviction
 
@@ -3145,10 +3164,7 @@ async def test_bulk_eviction_clears_the_redis_copies_before_waiting_on_a_wedged_
 ) -> None:
     handle: Final = _GatedChannel()
     _install_channel(monkeypatch, handle)
-    hashed_tokens: Final = tuple(
-        hashlib.sha256(f"token-{index}".encode()).hexdigest()
-        for index in range(600)
-    )
+    hashed_tokens: Final = tuple(hashlib.sha256(f"token-{index}".encode()).hexdigest() for index in range(600))
     cache, redis = shared_cache(FakeAuthCache(redis={token: {"token": token} for token in hashed_tokens}))
     for hashed_token in hashed_tokens:
         cache.set_local(AuthObject.virtual_key(hashed_token), {"token": hashed_token}, None)
@@ -3158,9 +3174,7 @@ async def test_bulk_eviction_clears_the_redis_copies_before_waiting_on_a_wedged_
     )
     await asyncio.sleep(0.05)
     refilled: Final = [
-        token
-        for token in hashed_tokens
-        if await cache.async_get_cache(key=AuthObject.virtual_key(token)) is not None
+        token for token in hashed_tokens if await cache.async_get_cache(key=AuthObject.virtual_key(token)) is not None
     ]
     handle.release.set()
     await eviction

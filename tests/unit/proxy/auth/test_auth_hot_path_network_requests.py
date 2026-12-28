@@ -19,8 +19,8 @@ it tests at the auth_checks level, not the full proxy_server level.
 """
 
 import time
-from typing import Any, Dict, List, Optional
-from unittest.mock import AsyncMock, MagicMock
+from typing import Any, Dict, Final, List, Optional
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -66,14 +66,11 @@ class CacheCallTracker:
             "total_cache_reads": len(self.cache_reads),
             "total_cache_writes": len(self.cache_writes),
             "total_db_queries": len(self.db_queries),
-            "total_network_requests": len(self.cache_reads)
-            + len(self.cache_writes)
-            + len(self.db_queries),
+            "total_network_requests": len(self.cache_reads) + len(self.cache_writes) + len(self.db_queries),
             "cache_read_keys": [r["key"] for r in self.cache_reads],
             "cache_write_keys": [w["key"] for w in self.cache_writes],
             "db_query_details": self.db_queries,
         }
-
 
 
 def _wrap_cache_with_tracker(cache: DualCache, tracker: CacheCallTracker) -> DualCache:
@@ -237,7 +234,7 @@ async def test_get_key_object_cold_cache(rust_auth_stores: RustAuthStores):
 
 
 @pytest.mark.asyncio
-async def test_get_team_object_warm_cache():
+async def test_get_team_object_warm_cache(rust_auth_stores: RustAuthStores) -> None:
     """
     Test get_team_object with a warm cache - should hit cache, no DB query.
     """
@@ -251,14 +248,9 @@ async def test_get_team_object_warm_cache():
     tracker = CacheCallTracker()
     tracked_cache = _wrap_cache_with_tracker(cache, tracker)
 
-    mock_prisma = MagicMock()
-    mock_prisma.db = MagicMock()
-    mock_prisma.db.litellm_teamtable = MagicMock()
-    mock_prisma.db.litellm_teamtable.find_unique = AsyncMock()
-
-    await get_team_object(
+    team: Final = await get_team_object(
         team_id=team_id,
-        prisma_client=mock_prisma,
+        prisma_client=MagicMock(),
         user_api_key_cache=tracked_cache,
         parent_otel_span=None,
         proxy_logging_obj=None,
@@ -269,8 +261,8 @@ async def test_get_team_object_warm_cache():
     assert summary["total_cache_reads"] >= 1
     assert cache_key in summary["cache_read_keys"]
 
-    # DB should NOT have been called
-    mock_prisma.db.litellm_teamtable.find_unique.assert_not_called()
+    assert team.team_id == team_id
+    assert rust_auth_stores.team.lookups == []
 
 
 # ============================================================================
@@ -318,7 +310,7 @@ async def test_get_user_object_warm_cache(rust_auth_stores: RustAuthStores):
 
 
 @pytest.mark.asyncio
-async def test_get_team_membership_warm_cache():
+async def test_get_team_membership_warm_cache(rust_auth_stores: RustAuthStores) -> None:
     """
     Test get_team_membership with a warm cache - should hit cache, no DB query.
     """
@@ -343,15 +335,10 @@ async def test_get_team_membership_warm_cache():
     tracker = CacheCallTracker()
     tracked_cache = _wrap_cache_with_tracker(cache, tracker)
 
-    mock_prisma = MagicMock()
-    mock_prisma.db = MagicMock()
-    mock_prisma.db.litellm_teammembership = MagicMock()
-    mock_prisma.db.litellm_teammembership.find_unique = AsyncMock()
-
-    await get_team_membership(
+    membership: Final = await get_team_membership(
         user_id=user_id,
         team_id=team_id,
-        prisma_client=mock_prisma,
+        prisma_client=MagicMock(),
         user_api_key_cache=tracked_cache,
         parent_otel_span=None,
         proxy_logging_obj=None,
@@ -362,8 +349,9 @@ async def test_get_team_membership_warm_cache():
     assert summary["total_cache_reads"] >= 1
     assert cache_key in summary["cache_read_keys"]
 
-    # DB should NOT have been called
-    mock_prisma.db.litellm_teammembership.find_unique.assert_not_called()
+    assert membership is not None
+    assert membership.spend == membership_dict["spend"]
+    assert rust_auth_stores.team_membership.lookups == []
 
 
 # ============================================================================
@@ -386,9 +374,7 @@ async def test_full_hot_path_network_count():
     hashed_token = hash_token(api_key)
 
     # Create all objects
-    valid_token = _create_valid_token(
-        api_key, team_id, user_id, has_team_member_spend=True
-    )
+    valid_token = _create_valid_token(api_key, team_id, user_id, has_team_member_spend=True)
     team_obj = _create_team_object(team_id)
     user_obj = _create_user_object(user_id)
     membership_data = LiteLLM_TeamMembership(
@@ -458,19 +444,15 @@ async def test_full_hot_path_network_count():
 
     # Assertions for expected baseline
     # On warm cache: 4 reads (key, team, user, team_membership)
-    assert (
-        summary["total_cache_reads"] == 4
-    ), f"Expected 4 cache reads on warm path, got {summary['total_cache_reads']}"
+    assert summary["total_cache_reads"] == 4, f"Expected 4 cache reads on warm path, got {summary['total_cache_reads']}"
 
     # No DB queries on warm cache
-    assert (
-        summary["total_db_queries"] == 0
-    ), f"Expected 0 DB queries on warm path, got {summary['total_db_queries']}"
+    assert summary["total_db_queries"] == 0, f"Expected 0 DB queries on warm path, got {summary['total_db_queries']}"
 
     # Total network requests should be exactly 4 on warm cache
-    assert (
-        summary["total_network_requests"] == 4
-    ), f"Expected 4 total network requests on warm path, got {summary['total_network_requests']}"
+    assert summary["total_network_requests"] == 4, (
+        f"Expected 4 total network requests on warm path, got {summary['total_network_requests']}"
+    )
 
 
 # ============================================================================

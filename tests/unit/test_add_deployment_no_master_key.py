@@ -18,7 +18,9 @@ from litellm.proxy.utils import PrismaClient, ProxyLogging
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("salt_key", [None, "salt-key"])
-async def test_add_deployment_without_master_key(monkeypatch: pytest.MonkeyPatch, salt_key: str | None) -> None:
+async def test_add_deployment_without_master_key(
+    monkeypatch: pytest.MonkeyPatch, salt_key: str | None, row_stores: None
+) -> None:
     """add_deployment logs every exception instead of raising it, so only reaching its last step shows that the
     missing master key did not stop it."""
     if salt_key is None:
@@ -27,7 +29,8 @@ async def test_add_deployment_without_master_key(monkeypatch: pytest.MonkeyPatch
         monkeypatch.setenv("LITELLM_SALT_KEY", salt_key)
     prisma_client: Final = MagicMock(spec=PrismaClient)
     prisma_client.db = MagicMock()
-    prisma_client.db.litellm_config.find_first = AsyncMock(return_value=None)
+    prisma_client.db.litellm_config.find_many = AsyncMock(return_value=[])
+    prisma_client.get_generic_data = AsyncMock(return_value=None)
     proxy_config: Final = ProxyConfig()
     proxy_config._should_load_db_object = MagicMock(return_value=False)
     proxy_config._init_non_llm_objects_in_db = AsyncMock()
@@ -58,7 +61,5 @@ def test_add_deployment_sync_without_master_key():
                 assert result == 0
             except Exception as e:
                 if "Master key is not initialized" in str(e):
-                    pytest.fail(
-                        f"_add_deployment raised exception about master_key: {e}"
-                    )
+                    pytest.fail(f"_add_deployment raised exception about master_key: {e}")
                 raise

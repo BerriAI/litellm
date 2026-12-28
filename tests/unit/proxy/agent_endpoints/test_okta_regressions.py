@@ -125,7 +125,7 @@ class Plain:
 
 
 @pytest.fixture
-def plain(monkeypatch: pytest.MonkeyPatch) -> Plain:
+def plain(monkeypatch: pytest.MonkeyPatch, row_stores: None) -> Plain:
     return Plain(monkeypatch, install_rust_auth_stores(monkeypatch))
 
 

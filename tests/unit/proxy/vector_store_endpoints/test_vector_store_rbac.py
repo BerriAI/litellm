@@ -12,6 +12,20 @@ import pytest
 from fastapi import HTTPException
 
 from litellm.proxy._types import LitellmUserRoles, UserAPIKeyAuth
+from litellm.types.vector_stores import LiteLLM_ManagedVectorStore
+
+
+@pytest.fixture
+def vector_store_rows(monkeypatch: pytest.MonkeyPatch, row_stores: None) -> AsyncMock:
+    import litellm
+    from litellm.proxy import proxy_server
+
+    client: Final = MagicMock()
+    rows: Final = AsyncMock(return_value=[])
+    client.db.litellm_managedvectorstorestable.find_many = rows
+    monkeypatch.setattr(proxy_server, "prisma_client", client)
+    monkeypatch.setattr(litellm, "vector_store_registry", None)
+    return rows
 
 
 def _make_internal_user(user_id: str = "user-1") -> UserAPIKeyAuth:
@@ -48,28 +62,16 @@ async def test_list_vector_stores_blocked_when_disabled():
 
 
 @pytest.mark.asyncio
-async def test_list_vector_stores_allowed_when_not_disabled():
+async def test_list_vector_stores_allowed_when_not_disabled(vector_store_rows: AsyncMock) -> None:
     """list_vector_stores should not raise 403 when vector stores are not disabled."""
     from litellm.proxy.vector_store_endpoints.management_endpoints import (
         list_vector_stores,
     )
 
-    import litellm
-
-    user = _make_internal_user()
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_managedvectorstorestable.find_many = AsyncMock(return_value=[])
-
+    user: Final = _make_internal_user()
     with patch.dict("litellm.proxy.proxy_server.general_settings", _ENABLED_GS, clear=True):
-        with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-            with patch.object(litellm, "vector_store_registry", None):
-                with patch(
-                    "litellm.proxy.vector_store_endpoints.management_endpoints.VectorStoreRegistry.get_vector_stores_from_db",
-                    new=AsyncMock(return_value=[]),
-                ):
-                    # Must not raise any HTTPException — if mocking is incomplete the
-                    # test should fail loudly rather than silently swallowing errors.
-                    await list_vector_stores(user_api_key_dict=user)
+        response: Final = await list_vector_stores(user_api_key_dict=user)
+    assert response["data"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -99,31 +101,21 @@ async def test_new_vector_store_blocked_when_disabled():
 
 
 @pytest.mark.asyncio
-async def test_list_vector_stores_admin_not_blocked():
+async def test_list_vector_stores_admin_not_blocked(vector_store_rows: AsyncMock) -> None:
     """Proxy admin should never be blocked, even when vector stores are disabled."""
     from litellm.proxy.vector_store_endpoints.management_endpoints import (
         list_vector_stores,
     )
 
-    import litellm
-
-    admin = UserAPIKeyAuth(
+    admin: Final = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN.value,
         user_id="admin-1",
     )
 
-    mock_prisma = MagicMock()
-    mock_prisma.db.litellm_managedvectorstorestable.find_many = AsyncMock(return_value=[])
-
+    vector_store_rows.return_value = [LiteLLM_ManagedVectorStore(vector_store_id="visible", team_id="other")]
     with patch.dict("litellm.proxy.proxy_server.general_settings", _DISABLED_GS, clear=True):
-        with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-            with patch.object(litellm, "vector_store_registry", None):
-                with patch(
-                    "litellm.proxy.vector_store_endpoints.management_endpoints.VectorStoreRegistry.get_vector_stores_from_db",
-                    new=AsyncMock(return_value=[]),
-                ):
-                    # Must not raise any HTTPException — admin is always allowed.
-                    await list_vector_stores(user_api_key_dict=admin)
+        response: Final = await list_vector_stores(user_api_key_dict=admin)
+    assert [store["vector_store_id"] for store in response["data"]] == ["visible"]
 
 
 @pytest.mark.asyncio
@@ -142,29 +134,18 @@ async def test_list_vector_stores_rejects_non_positive_page_size_with_400(page_s
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("page", [0, -1])
-async def test_list_vector_stores_accepts_non_positive_page_like_base(page):
+async def test_list_vector_stores_accepts_non_positive_page_like_base(page: int, vector_store_rows: AsyncMock) -> None:
     from litellm.proxy.vector_store_endpoints.management_endpoints import (
         list_vector_stores,
     )
-
-    import litellm
 
     admin: Final = UserAPIKeyAuth(
         user_role=LitellmUserRoles.PROXY_ADMIN.value,
         user_id="admin-1",
     )
 
-    mock_prisma: Final = MagicMock()
-    mock_prisma.db.litellm_managedvectorstorestable.find_many = AsyncMock(return_value=[])
-
     with patch.dict("litellm.proxy.proxy_server.general_settings", _DISABLED_GS, clear=True):
-        with patch("litellm.proxy.proxy_server.prisma_client", mock_prisma):
-            with patch.object(litellm, "vector_store_registry", None):
-                with patch(
-                    "litellm.proxy.vector_store_endpoints.management_endpoints.VectorStoreRegistry.get_vector_stores_from_db",
-                    new=AsyncMock(return_value=[]),
-                ):
-                    response: Final = await list_vector_stores(user_api_key_dict=admin, page=page, page_size=10)
+        response: Final = await list_vector_stores(user_api_key_dict=admin, page=page, page_size=10)
 
     assert response["current_page"] == page
     assert response["total_count"] == 0
