@@ -30,14 +30,24 @@ class RoleResponse(BaseModel):
         default=(),
         description="Stored by a newer LiteLLM version. They grant nothing here. Send them in `permissions` to keep them",
     )
-    built_in: bool
-    version: int | None = Field(default=None, description="Send it back to change the role. Built-in roles have none")
+    version: int = Field(description="Send it back to change the role")
+
+
+class RoleTemplateResponse(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    name: str
+    description: str
+    permissions: tuple[str, ...]
 
 
 class RolesResponse(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     roles: tuple[RoleResponse, ...]
+    templates: tuple[RoleTemplateResponse, ...] = Field(
+        description="Starting points for a new role. They grant nothing"
+    )
     permissions: tuple[PermissionResponse, ...]
 
 
@@ -58,7 +68,7 @@ class AssignedRoleResponse(BaseModel):
 
     role_id: str
     name: str | None
-    known: bool = Field(description="False when the role was deleted or ships with another version. It grants nothing")
+    known: bool = Field(description="False when no role has this id. It grants nothing")
     assigned_by: str
     created_at: datetime
 
