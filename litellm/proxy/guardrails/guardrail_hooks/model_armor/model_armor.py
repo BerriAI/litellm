@@ -977,6 +977,12 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 else self._should_block_content(armor_response, allow_sanitization=self.mask_response_content)
             )
             self._log_post_call_armor_response(data, armor_response, blocked=blocked)
+            _, metadata = get_or_create_metadata_bucket(data)
+            metadata[MODEL_ARMOR_LOGGED_SCANS_METADATA_KEY] = self._logged_scans_with(
+                metadata,
+                response=self._build_logging_response(armor_response),
+                status="blocked" if blocked else "success",
+            )
 
             # Add guardrail to applied_guardrails BEFORE potential blocking
             # This ensures guardrail is recorded even when it blocks the request
@@ -1166,41 +1172,47 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
         )
         return tuple(content for content in contents if content)
 
-    async def _recorded_scan(
+    async def _scan_or_none(
         self,
         text: str,
         *,
         scanned: Callable[[str], Awaitable[_ModelArmorResponse]],
         fails_open: Callable[[Exception], bool],
-        request_data: dict[str, object],
-        mask: bool,
-        partial_scan_fails: bool,
     ) -> _ModelArmorResponse | None:
-        start_time: Final = time.time()
         try:
-            scan: Final = await scanned(text)
+            return await scanned(text)
         except Exception as e:
             if not fails_open(e):
                 raise
             return None
+
+    def _record_scans(
+        self,
+        scans: tuple[_ModelArmorResponse, ...],
+        *,
+        request_data: dict[str, object],
+        start_time: float,
+        mask: bool,
+        partial_scan_fails: bool,
+    ) -> None:
+        logged: Final = tuple(self._build_logging_response(scan) for scan in scans)
         end_time: Final = time.time()
         self.add_standard_logging_guardrail_information_to_request_data(
-            guardrail_json_response=self._build_logging_response(scan),
+            guardrail_json_response=logged[0] if len(logged) == 1 else list(logged),
             request_data=request_data,
-            guardrail_status=self._scan_status(scan, mask=mask, partial_scan_fails=partial_scan_fails),
+            guardrail_status=self._scans_status(scans, mask=mask, partial_scan_fails=partial_scan_fails),
             guardrail_provider="model_armor",
             start_time=start_time,
             end_time=end_time,
             duration=end_time - start_time,
         )
-        return scan
 
-    def _scan_status(
-        self, scan: _ModelArmorResponse, *, mask: bool, partial_scan_fails: bool
+    def _scans_status(
+        self, scans: tuple[_ModelArmorResponse, ...], *, mask: bool, partial_scan_fails: bool
     ) -> Literal["guardrail_flagged", "guardrail_failed_to_respond", "success"]:
-        if self._should_block_content(scan, allow_sanitization=mask):
+        if any(self._should_block_content(scan, allow_sanitization=mask) for scan in scans):
             return "guardrail_flagged"
-        if partial_scan_fails and self._skipped_a_filter(scan):
+        if partial_scan_fails and any(self._skipped_a_filter(scan) for scan in scans):
             return "guardrail_failed_to_respond"
         return "success"
 
@@ -1569,24 +1581,28 @@ class ModelArmorGuardrail(CustomGuardrail, VertexBase):
                 raise incomplete
             return scan
 
-        recorded_scan: Final = partial(
-            self._recorded_scan,
-            scanned=scanned,
-            fails_open=fails_open,
+        scan_or_none: Final = partial(self._scan_or_none, scanned=scanned, fails_open=fails_open)
+        record_scans: Final = partial(
+            self._record_scans,
             request_data=request_data,
+            start_time=start_time,
             mask=mask,
             partial_scan_fails=fails_on_a_skipped_filter,
         )
 
         if logged_request:
-            for text in contents:
-                _ = await recorded_scan(text)
+            logged_scans: Final = tuple(
+                scan for scan in [await scan_or_none(text) for text in contents] if scan is not None
+            )
+            if logged_scans:
+                record_scans(logged_scans)
             return inputs
 
         content: Final = contents[0]
-        armor_response: Final = await recorded_scan(content)
+        armor_response: Final = await scan_or_none(content)
         if armor_response is None:
             return inputs
+        record_scans((armor_response,))
         flagged: Final = self._should_block_content(armor_response, allow_sanitization=mask)
         if flagged and not logging_only:
             raise HTTPException(

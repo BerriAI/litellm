@@ -5702,9 +5702,65 @@ async def test_logging_only_scans_exactly_what_pre_call_and_post_call_scan_and_n
     unscanned: Final = _send_email_reply(reply_text)
     assert response.model_dump(exclude={"id", "created"}) == unscanned.model_dump(exclude={"id", "created"})
     assert [entry["guardrail_status"] for entry in _metadata_entries(out_kwargs)] == [
-        *(["success"] * (1 - len(expected_prompt_scans))),
-        *(["guardrail_flagged"] * len(enforced)),
+        "guardrail_flagged" if expected_prompt_scans else "success",
+        "guardrail_flagged",
     ]
+
+
+@pytest.mark.asyncio
+async def test_logging_only_logs_one_request_entry_with_every_scan_of_a_tool_output_turn():
+    observing: Final = _logging_only_guardrail(
+        [_clean_armor_response(), _flagged_armor_response(), _clean_armor_response()]
+    )
+    messages: Final = [
+        *_EARLIER_TURNS,
+        {"role": "tool", "tool_call_id": "call_0", "content": "first tool result"},
+        {"role": "tool", "tool_call_id": "call_1", "content": "second tool result"},
+        {"role": "user", "content": "now summarize"},
+    ]
+
+    out_kwargs, _ = await observing.async_logging_hook(
+        kwargs={**_logged_kwargs(), "messages": messages}, result=None, call_type="acompletion"
+    )
+
+    entries: Final = _metadata_entries(out_kwargs)
+    assert [entry["guardrail_status"] for entry in entries] == ["guardrail_flagged"]
+    assert entries[0]["guardrail_response"] == [
+        _clean_armor_response(),
+        _flagged_armor_response(),
+        _clean_armor_response(),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_post_call_model_armor_guardrail_logs_its_own_response_scan_after_a_pre_call_one():
+    response_scan: Final[dict[str, object]] = {
+        "sanitizationResult": {
+            "filterMatchState": "NO_MATCH_FOUND",
+            "filterResults": {"rai": {"raiFilterResult": {"matchState": "NO_MATCH_FOUND"}}},
+        }
+    }
+    pre_call: Final = _tool_turn_guardrail([_clean_armor_response()], GuardrailEventHooks.pre_call, "ma-pre")
+    post_call: Final = _tool_turn_guardrail([response_scan], GuardrailEventHooks.post_call, "ma-post")
+    data: Final[dict[str, object]] = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "metadata": {"guardrails": ["ma-pre", "ma-post"]},
+    }
+
+    await pre_call.async_pre_call_hook(
+        user_api_key_dict=UserAPIKeyAuth(), cache=DualCache(), data=data, call_type="acompletion"
+    )
+    await post_call.async_post_call_success_hook(
+        data=data, user_api_key_dict=UserAPIKeyAuth(), response=_send_email_reply("sending it now")
+    )
+
+    entries: Final = cast(
+        list[dict[str, object]], cast(dict[str, object], data["metadata"])["standard_logging_guardrail_information"]
+    )
+    assert {cast(str, entry["guardrail_name"]): entry["guardrail_response"] for entry in entries} == {
+        "ma-pre": _clean_armor_response(),
+        "ma-post": response_scan,
+    }
 
 
 @pytest.mark.asyncio
