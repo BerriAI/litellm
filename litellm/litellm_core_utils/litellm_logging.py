@@ -2384,6 +2384,7 @@ class Logging(LiteLLMLoggingBaseClass):
         request_kwargs: dict[str, object] | None = None,  # mutable-ok: marker stamped into live request kwargs
         injected_for_every_deployment: bool = False,
         template_applied: bool = False,
+        custom_llm_provider: str | None = None,
     ) -> tuple[str, list[AllMessageValues], dict[str, object]]:
         from litellm.integrations.anthropic_cache_control_hook import AnthropicCacheControlHook
 
@@ -2394,7 +2395,7 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
             template_applied=template_applied,
-            custom_llm_provider=(request_kwargs or {}).get("custom_llm_provider"),
+            custom_llm_provider=custom_llm_provider,
         )
 
         if custom_logger:
@@ -2447,7 +2448,6 @@ class Logging(LiteLLMLoggingBaseClass):
             prompt_id=prompt_id,
             prompt_spec=prompt_spec,
             dynamic_callback_params=self.standard_callback_dynamic_params,
-            custom_llm_provider=(request_kwargs or {}).get("custom_llm_provider"),
         )
 
         if custom_logger:

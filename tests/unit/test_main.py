@@ -10293,8 +10293,9 @@ _ANTHROPIC_BLUE_REPLY: Final = MappingProxyType(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("is_async", [False, True], ids=["completion", "acompletion"])
+@pytest.mark.parametrize("unset_provider", [None, ""], ids=["none", "empty"])
 async def test_a_litellm_agent_model_without_a_prompt_id_reaches_the_model_after_its_prefix(
-    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, is_async: bool, unset_provider: str | None
 ) -> None:
     monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
     openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
@@ -10302,7 +10303,11 @@ async def test_a_litellm_agent_model_without_a_prompt_id_reaches_the_model_after
     )
 
     await _call_completion(
-        is_async, model="litellm_agent/openai/gpt-4.1-mini", messages=[SKY_QUESTION], api_key="test-key"
+        is_async,
+        model="litellm_agent/openai/gpt-4.1-mini",
+        messages=[SKY_QUESTION],
+        api_key="test-key",
+        custom_llm_provider=unset_provider,
     )
 
     assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
@@ -10412,6 +10417,43 @@ async def test_a_router_reaches_the_provider_behind_an_agent_group_of_several_de
         "claude-haiku-5-5",
         "claude-haiku-5-5",
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("request_provider", ["openai", ""], ids=["named", "empty"])
+async def test_a_router_agent_group_reaches_the_model_after_its_prefix_whatever_provider_the_request_names(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, request_provider: str
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    openai_route: Final = respx_mock.post("https://api.openai.com/v1/chat/completions").respond(
+        200, json=dict(_OPENAI_BLUE_REPLY)
+    )
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "agent",
+                "litellm_params": {"model": "litellm_agent/openai/gpt-4.1-mini", "api_key": "openai-key"},
+            }
+        ],
+        num_retries=0,
+    )
+
+    await router.acompletion(
+        model="agent",
+        messages=[SKY_QUESTION],
+        custom_llm_provider=request_provider,
+        litellm_logging_obj=LiteLLMLogging(
+            model="agent",
+            messages=[SKY_QUESTION],
+            stream=False,
+            call_type="acompletion",
+            start_time=datetime.now(),
+            litellm_call_id="agent-group-request-provider",
+            function_id="agent-group",
+        ),
+    )
+
+    assert [json.loads(call.request.content)["model"] for call in openai_route.calls] == ["gpt-4.1-mini"]
 
 
 @pytest.mark.asyncio

@@ -17,7 +17,7 @@ LITELLM_AGENT_PREFIX: Final = "litellm_agent/"
 
 
 def routes_behind_the_agent_prefix(model: object, custom_llm_provider: object) -> bool:
-    return isinstance(model, str) and model.startswith(LITELLM_AGENT_PREFIX) and custom_llm_provider is None
+    return isinstance(model, str) and model.startswith(LITELLM_AGENT_PREFIX) and not custom_llm_provider
 
 
 class LiteLLMAgentModelResolver(CustomLogger):

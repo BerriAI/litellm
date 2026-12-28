@@ -5211,6 +5211,7 @@ def completion(
             prompt_version=cast(int | None, kwargs.get("prompt_version", None)),  # cast-ok: read from untyped kwargs
             request_kwargs=kwargs,
             template_applied=prompt_template_applied(routing_kwargs),
+            custom_llm_provider=custom_llm_provider,
         )
         if prompt_logging is not None
         and prompt_logging.should_run_prompt_management_hooks(
