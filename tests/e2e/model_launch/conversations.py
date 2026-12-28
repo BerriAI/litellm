@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import secrets
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
@@ -69,6 +69,9 @@ def _fresh_units() -> int:
 
 def _tool_result(units: int) -> str:
     return json.dumps({"units": units})
+
+
+MODEL_CHOICE_ATTEMPTS: Final = 3
 
 
 class ConversationStalled(AssertionError):
@@ -293,3 +296,28 @@ def hold_messages_conversation(client: anthropic.Anthropic, model: str) -> Conve
         else:
             raise ConversationStalled(f"{model} was still calling tools after {MAX_REQUESTS_PER_TURN} requests")
     return Conversation(tool_calls, text, units)
+
+
+def _with_tool_call(hold_conversation: Callable[[], Conversation], attempts: int) -> Conversation:
+    try:
+        conversation: Final = hold_conversation()
+    except ModelRefused:
+        if attempts == 1:
+            raise
+    else:
+        if conversation.tool_calls or attempts == 1:
+            return conversation
+    return _with_tool_call(hold_conversation, attempts - 1)
+
+
+def assert_agent_finishes(hold_conversation: Callable[[], Conversation]) -> None:
+    """A refusal or an answer with no tool call is the model's choice on that run, so only those are tried again."""
+    conversation: Final = _with_tool_call(hold_conversation, MODEL_CHOICE_ATTEMPTS)
+    assert conversation.tool_calls, (
+        f"the model never called the tool in {MODEL_CHOICE_ATTEMPTS} conversations, so no tool turn was replayed: "
+        f"{conversation.last_answer!r}"
+    )
+    assert str(conversation.units) in conversation.last_answer, (
+        f"the tool returned {conversation.units} units in the first turn, and the last answer does not repeat it, so "
+        f"the model lost the tool result or the earlier turns: {conversation.last_answer!r}"
+    )
