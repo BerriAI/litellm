@@ -2176,7 +2176,7 @@ def test_multipart_object_input_reference_reaches_upstream_as_bracketed_text_par
 
 def test_json_object_input_reference_reaches_upstream_as_bracketed_text_parts(gateway: Gateway) -> None:
     pytest.skip(
-        "BUG: JSON input_reference {image_url} or {file_id} to /v1/videos returns 400 'dict' object has no "
+        "BUG: JSON input_reference {image_url} or {file_id} to /v1/videos returns 500 'dict' object has no "
         "attribute 'read' and the provider gets an empty multipart body"
     )
     seen: Final[list[Request]] = []

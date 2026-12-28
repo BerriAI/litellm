@@ -1610,17 +1610,17 @@ def test_create_interaction_accepts_input_or_a_continuation_token(data: dict[str
         (
             "anthropic_messages",
             {"messages": 123, "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got an integer instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got an integer instead.",
         ),
         (
             "anthropic_messages",
             {"messages": "Hello", "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got a string instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got a string instead.",
         ),
         (
             "anthropic_messages",
             {"messages": None, "max_tokens": 16},
-            "anthropic_messages: Invalid type for 'messages': expected an array, but got null instead.",
+            "/v1/messages: Invalid type for 'messages': expected an array, but got null instead.",
         ),
         (
             "aresponses",
@@ -1652,11 +1652,167 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
 
 
 @pytest.mark.parametrize(
+    ("route_type", "data", "param", "message"),
+    [
+        (
+            "acompletion",
+            {"messages": ["Hello"]},
+            "messages[0]",
+            "/chat/completions: Invalid type for 'messages[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}, None]},
+            "messages[1]",
+            "/chat/completions: Invalid type for 'messages[1]': expected an object, but got null instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "system", "content": [7]}, {"role": "user", "content": "Hello"}]},
+            "messages[0].content[0]",
+            "/chat/completions: Invalid type for 'messages[0].content[0]': expected an object or a string, but got "
+            "an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}, None]}]},
+            "messages[0].content[1]",
+            "/chat/completions: Invalid type for 'messages[0].content[1]': expected an object or a string, but got "
+            "null instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": ["Hello"], "max_tokens": 16},
+            "messages[0]",
+            "/v1/messages: Invalid type for 'messages[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "aresponses",
+            {"input": [{"role": "user", "content": "Hello"}, ["Hello"]]},
+            "input[1]",
+            "/responses: Invalid type for 'input[1]': expected an object, but got an array instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "user_config": ""},
+            "user_config",
+            "/chat/completions: Invalid type for 'user_config': expected an object, but got a string instead.",
+        ),
+        (
+            "aembedding",
+            {"input": "Hello", "user_config": 7},
+            "user_config",
+            "/embeddings: Invalid type for 'user_config': expected an object, but got an integer instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "user_config": {"model_list": ["gpt-4o"]}},
+            "user_config.model_list[0]",
+            "/chat/completions: Invalid type for 'user_config.model_list[0]': expected an object, but got a string "
+            "instead.",
+        ),
+        (
+            "aembedding",
+            {"input": "Hello", "user_config": {"model_list": [{"model_name": "gpt-4o"}, None]}},
+            "user_config.model_list[1]",
+            "/embeddings: Invalid type for 'user_config.model_list[1]': expected an object, but got null instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [], "max_tokens": 16, "user_config": {"model_list": {"model_name": "gpt-4o"}}},
+            "user_config.model_list",
+            "/v1/messages: Invalid type for 'user_config.model_list': expected an array, but got an object instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "extra_body": ["x"]},
+            "extra_body",
+            "/chat/completions: Invalid type for 'extra_body': expected an object, but got an array instead.",
+        ),
+        (
+            "aresponses",
+            {"input": "Hello", "extra_body": "x"},
+            "extra_body",
+            "/responses: Invalid type for 'extra_body': expected an object, but got a string instead.",
+        ),
+        (
+            "avideo_edit",
+            {"extra_body": '{"custom_llm_provider": "openai"}'},
+            "extra_body",
+            "/videos/edits: Invalid type for 'extra_body': expected an object, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}, True]}], "max_tokens": 16},
+            "messages[0].content[1]",
+            "/v1/messages: Invalid type for 'messages[0].content[1]': expected an object, but got a boolean instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": ["Say hi"]}], "max_tokens": 16},
+            "messages[0].content[0]",
+            "/v1/messages: Invalid type for 'messages[0].content[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 16, "system": ["Be brief."]},
+            "system[0]",
+            "/v1/messages: Invalid type for 'system[0]': expected an object, but got a string instead.",
+        ),
+        (
+            "aresponses",
+            {"input": [{"role": "user", "content": [["Say hi"]]}]},
+            "input[0].content[0]",
+            "/responses: Invalid type for 'input[0].content[0]': expected an object or a string, but got an array "
+            "instead.",
+        ),
+        (
+            "aresponses",
+            {"input": {"role": "user", "content": [None]}},
+            "input.content[0]",
+            "/responses: Invalid type for 'input.content[0]': expected an object or a string, but got null instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "stream": True, "stream_options": "x"},
+            "stream_options",
+            "/chat/completions: Invalid type for 'stream_options': expected an object, but got a string instead.",
+        ),
+        (
+            "acompletion",
+            {"messages": [{"role": "user", "content": "Hello"}], "cache": "no-cache"},
+            "cache",
+            "/chat/completions: Invalid type for 'cache': expected an object, but got a string instead.",
+        ),
+        (
+            "anthropic_messages",
+            {"messages": [], "max_tokens": 16, "cache": True},
+            "cache",
+            "/v1/messages: Invalid type for 'cache': expected an object, but got a boolean instead.",
+        ),
+    ],
+)
+def test_mistyped_item_or_object_param_is_a_400_naming_where_it_is(
+    route_type: str, data: dict[str, object], param: str, message: str
+) -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data})
+
+    assert exc_info.value.code == "400"
+    assert exc_info.value.type == "invalid_request_error"
+    assert exc_info.value.param == param
+    assert exc_info.value.message == message
+
+
+@pytest.mark.parametrize(
     ("route_type", "data"),
     [
         ("acompletion", {"messages": [{"role": "user", "content": "Hello"}]}),
         ("acompletion", {"messages": []}),
         ("acompletion", {"messages": None}),
+        ("acompletion", {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]}),
+        ("acompletion", {"messages": [{"role": "system", "content": ["Be brief."]}]}),
+        ("acompletion", {"messages": [{"role": "assistant", "content": None, "tool_calls": []}]}),
         ("acompletion", {}),
         ("anthropic_messages", {"messages": [{"role": "user", "content": "Hello"}], "max_tokens": 16}),
         ("aresponses", {"input": "Hello"}),
@@ -1664,10 +1820,52 @@ def test_wrong_typed_conversation_field_is_a_400_naming_it(
         ("aresponses", {"input": {"role": "user", "content": "Hello"}}),
         ("aresponses", {"previous_response_id": "resp_1"}),
         ("atext_completion", {"messages": 123}),
+        ("acompletion", {"user_config": None}),
+        ("acompletion", {"user_config": {"model_list": []}}),
+        ("acompletion", {"user_config": {"model_list": None}}),
+        ("aembedding", {"user_config": {"model_list": [{"model_name": "gpt-4o", "litellm_params": {}}]}}),
+        ("aembedding", {"extra_body": {"input_type": "query"}}),
+        ("acompletion", {"extra_body": None}),
+        ("acompletion", {"cache": None}),
+        ("aembedding", {"cache": {"no-cache": True}}),
+        (
+            "anthropic_messages",
+            {"messages": [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}], "max_tokens": 16},
+        ),
+        ("aresponses", {"input": [{"role": "user", "content": [{"type": "input_text", "text": "Hello"}]}]}),
+        ("aresponses", {"input": [{"type": "function_call_output", "call_id": "c1", "output": "42"}]}),
+        ("aresponses", {"input": [{"role": "user", "content": ["Say hi"]}]}),
+        ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": "Be brief."}),
+        ("anthropic_messages", {"messages": [], "max_tokens": 16, "system": [{"type": "text", "text": "Be brief."}]}),
+        ("acompletion", {"stream": True, "stream_options": {"include_usage": True}}),
+        ("acompletion", {"stream_options": None}),
+        ("call_mcp_tool", {"cache": "no-cache", "extra_body": "x", "user_config": "x"}),
+        ("asend_message", {"cache": True, "extra_body": "x"}),
+        ("apply_guardrail", {"cache": "no-cache"}),
     ],
 )
 def test_well_typed_or_unchecked_body_passes_the_type_check(route_type: str, data: dict[str, object]) -> None:
     assert raise_if_body_param_mistyped(route_type, {"model": "gpt-4o", **data}) is None
+
+
+@pytest.mark.parametrize(
+    ("route_type", "extra_body"),
+    [
+        ("aupload_container_file", '{"purpose": "assistants"}'),
+        ("avideo_generation", '{"seed": 7}'),
+        ("aimage_edit", '{"quality": "high"}'),
+        ("atranscription", '{"prompt": "Hello"}'),
+    ],
+)
+def test_form_body_accepts_extra_body_sent_as_a_form_field(route_type: str, extra_body: str) -> None:
+    assert raise_if_body_param_mistyped(route_type, {"extra_body": extra_body}, form_body=True) is None
+
+
+def test_form_body_still_rejects_a_non_object_user_config() -> None:
+    with pytest.raises(ProxyMistypedBodyParamError) as exc_info:
+        raise_if_body_param_mistyped("aupload_container_file", {"user_config": "x"}, form_body=True)
+
+    assert exc_info.value.param == "user_config"
 
 
 def test_create_interaction_without_input_or_continuation_token_names_input() -> None:

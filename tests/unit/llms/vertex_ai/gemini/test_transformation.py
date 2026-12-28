@@ -1942,3 +1942,94 @@ def test_gemini_conversion_rejects_speech_metadata_on_an_assistant_message_unles
         messages=messages, model=SPEECH_TTS_MODEL, custom_llm_provider="vertex_ai", litellm_params={"drop_params": True}
     )
     assert dropped[1] == {"role": "model", "parts": [{"text": TTS_TEXT}]}
+
+
+_NON_OBJECT_CONTENT_ITEMS: Final = (
+    ([{"role": "user", "content": ["Say hi"]}], "messages[0].content[0]"),
+    ([{"role": "user", "content": [{"type": "text", "text": "a"}, None]}], "messages[0].content[1]"),
+    ([{"role": "system", "content": ["Be brief."]}, {"role": "user", "content": "hi"}], "messages[0].content[0]"),
+    (
+        [{"role": "user", "content": "hi"}, {"role": "assistant", "content": ["hello"]}],
+        "messages[1].content[0]",
+    ),
+    (
+        [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}],
+            },
+            {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "ok"}, "x"]},
+        ],
+        "messages[2].content[1]",
+    ),
+)
+
+
+def _sync_gemini_request_body(
+    messages: list[dict[str, object]], custom_llm_provider: Literal["vertex_ai", "gemini"]
+) -> RequestBody:
+    return transformation.sync_transform_request_body(
+        gemini_api_key=None,
+        messages=cast(list[openai.AllMessageValues], messages),  # cast-ok: malformed messages on purpose
+        api_base=None,
+        model="gemini-2.5-flash",
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params={},
+        logging_obj=Mock(),
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={},
+        vertex_project="qa-project",
+        vertex_location="us-central1",
+        vertex_auth_header=None,
+    )
+
+
+async def _async_gemini_request_body(
+    messages: list[dict[str, object]], custom_llm_provider: Literal["vertex_ai", "gemini"]
+) -> RequestBody:
+    return await transformation.async_transform_request_body(
+        gemini_api_key=None,
+        messages=cast(list[openai.AllMessageValues], messages),  # cast-ok: malformed messages on purpose
+        api_base=None,
+        model="gemini-2.5-flash",
+        client=None,
+        timeout=None,
+        extra_headers=None,
+        optional_params={},
+        logging_obj=Mock(),
+        custom_llm_provider=custom_llm_provider,
+        litellm_params={},
+        vertex_project="qa-project",
+        vertex_location="us-central1",
+        vertex_auth_header=None,
+    )
+
+
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+@pytest.mark.parametrize(("messages", "path"), _NON_OBJECT_CONTENT_ITEMS)
+def test_a_non_object_content_item_is_a_400_naming_where_it_is(
+    custom_llm_provider: Literal["vertex_ai", "gemini"], messages: list[dict[str, object]], path: str
+) -> None:
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        _sync_gemini_request_body(messages, custom_llm_provider)
+
+    assert exc_info.value.status_code == 400
+    assert f"Invalid type for '{path}': expected an object" in exc_info.value.message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("custom_llm_provider", ["gemini", "vertex_ai"])
+async def test_a_non_object_content_item_is_a_400_on_the_async_path_too(
+    custom_llm_provider: Literal["vertex_ai", "gemini"],
+) -> None:
+    messages: Final[list[dict[str, object]]] = [{"role": "user", "content": [{"type": "text", "text": "a"}, "b"]}]
+
+    with pytest.raises(litellm.BadRequestError) as exc_info:
+        await _async_gemini_request_body(messages, custom_llm_provider)
+
+    assert exc_info.value.status_code == 400
+    assert "Invalid type for 'messages[0].content[1]': expected an object" in exc_info.value.message

@@ -733,6 +733,32 @@ class TestOpenAIResponsesHandlerInputProcessing:
         assert result["input"][0]["content"][1]["image_url"]["url"] == "https://example.com/image.jpg"
 
     @pytest.mark.asyncio
+    async def test_bare_string_content_parts_are_scanned_and_rewritten_in_place(self) -> None:
+        guardrail: Final = RecordingMaskingGuardrail(guardrail_name="test")
+        data: Final = {
+            "input": [
+                {"role": "user", "content": ["first secret"]},
+                {"role": "user", "content": ["second secret", {"type": "input_text", "text": "hi"}, "third secret"]},
+            ],
+            "model": "claude-sonnet-5-5",
+        }
+
+        result: Final = await OpenAIResponsesHandler().process_input_messages(data, guardrail)
+
+        assert guardrail.seen_texts == [["first secret", "second secret", "hi", "third secret"]]
+        assert result["input"] == [
+            {"role": "user", "content": ["first secret [GUARDRAILED]"]},
+            {
+                "role": "user",
+                "content": [
+                    "second secret [GUARDRAILED]",
+                    {"type": "input_text", "text": "hi [GUARDRAILED]"},
+                    "third secret [GUARDRAILED]",
+                ],
+            },
+        ]
+
+    @pytest.mark.asyncio
     async def test_process_input_with_empty_content(self):
         """Test processing input with empty or None content"""
         handler = OpenAIResponsesHandler()

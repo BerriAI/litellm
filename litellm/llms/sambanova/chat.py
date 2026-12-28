@@ -31,6 +31,14 @@ def _is_text_or_accepted_image(part: object) -> bool:
             return False
 
 
+def _is_image_part(part: object) -> bool:
+    match part:
+        case {"type": "image_url"}:
+            return True
+        case _:
+            return False
+
+
 class SambanovaConfig(OpenAIGPTConfig):
     """
     Reference: https://docs.sambanova.ai/cloud/api-reference/
@@ -153,7 +161,7 @@ class SambanovaConfig(OpenAIGPTConfig):
 
     def _with_image_parts_kept(self, message: AllMessageValues, flattened: AllMessageValues) -> AllMessageValues:
         parts: Final = self._user_content_parts(message) or ()
-        has_image: Final = any(part.get("type") == "image_url" for part in parts)
+        has_image: Final = any(_is_image_part(part) for part in parts)
         if not has_image or not all(_is_text_or_accepted_image(part) for part in parts):
             return flattened
         return self._user_message_for_openai(message)

@@ -587,18 +587,32 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         return [self._user_message_for_openai(message) for message in hoisted_messages]
 
     @staticmethod
-    def _user_content_parts(message: AllMessageValues) -> Sequence[OpenAIMessageContentListBlock] | None:
+    def _user_content_parts(message: AllMessageValues) -> Sequence[object] | None:
         message_content: Final = message.get("content")
         if message.get("role") != "user" or not message_content or not isinstance(message_content, list):
             return None
-        return cast(Sequence[OpenAIMessageContentListBlock], message_content)
+        return cast(Sequence[object], message_content)  # cast-ok: a user content list, each part checked as it is read
+
+    def _content_part_for_openai(self, part: object) -> object:
+        if not isinstance(part, Mapping):
+            return part
+        return self._transform_content_item(
+            cast(OpenAIMessageContentListBlock, part)  # cast-ok: the transform reads a part only through dict .get
+        )
+
+    async def _async_content_part_for_openai(self, part: object) -> object:
+        if not isinstance(part, Mapping):
+            return part
+        return await self._async_transform_content_item(
+            cast(OpenAIMessageContentListBlock, part)  # cast-ok: the transform reads a part only through dict .get
+        )
 
     def _user_message_for_openai(self, message: AllMessageValues) -> AllMessageValues:
         parts: Final = self._user_content_parts(message)
         if parts is None:
             return message
         return cast(  # cast-ok: the same user message with each content part rebuilt for OpenAI
-            AllMessageValues, {**message, "content": [self._transform_content_item(part) for part in parts]}
+            AllMessageValues, {**message, "content": [self._content_part_for_openai(part) for part in parts]}
         )
 
     async def _async_user_message_for_openai(self, message: AllMessageValues) -> AllMessageValues:
@@ -606,7 +620,8 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         if parts is None:
             return message
         return cast(  # cast-ok: the same user message with each content part rebuilt for OpenAI
-            AllMessageValues, {**message, "content": [await self._async_transform_content_item(part) for part in parts]}
+            AllMessageValues,
+            {**message, "content": [await self._async_content_part_for_openai(part) for part in parts]},
         )
 
     def transform_messages(

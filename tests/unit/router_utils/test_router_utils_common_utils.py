@@ -23,6 +23,7 @@ from litellm.litellm_core_utils.routing_common_utils import (
     PROVIDER_SCOPED_CREDENTIAL_PARAMS,
     warn_on_provider_credential_mismatch,
 )
+from litellm.litellm_core_utils.secret_redaction import redact_internal_details
 from litellm.types.router import Deployment, FallbackSkipReason, LiteLLM_Params, ModelInfo, SkippedFallbackTarget
 from litellm.types.utils import ProviderSpecificModelInfo
 
@@ -619,6 +620,25 @@ class TestTruncateFallbackErrorDetail:
         output volume that starves the process."""
         assert len(truncate_fallback_error_detail("x" * 1_000_000)) < 3_000
 
+    def test_a_traceback_past_the_cut_never_reaches_the_client(self) -> None:
+        detail: Final = (
+            "item failed\n" * 300
+            + "Traceback (most recent call last):\n"
+            + '  File "/srv/app/main.py", line 3, in handler\n'
+            + "RuntimeError: login failed for user qa-madeup-user"
+        )
+
+        client_message: Final = redact_internal_details(truncate_fallback_error_detail(detail))
+
+        assert "qa-madeup-user" not in client_message
+        assert len(client_message) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
+
+    def test_a_huge_final_exception_line_stays_bounded(self) -> None:
+        frames: Final = "  frame\n" * 500
+        detail: Final = f"Traceback (most recent call last):\n{frames}RuntimeError: {'y' * 1_000_000}"
+
+        assert len(truncate_fallback_error_detail(detail)) < ROUTER_FALLBACK_ERROR_DETAIL_MAX_CHARS + 100
+
 
 def test_format_fallback_outcome_reports_unauthorized_skips_without_failure_detail() -> None:
     message: Final = format_fallback_outcome_message(
@@ -648,6 +668,31 @@ def test_format_fallback_outcome_separates_attempted_failures_from_skipped_targe
     assert "restricted-model" not in failed_sentence
 
 
+def test_skipped_fallback_note_survives_a_truncated_fallback_traceback_in_the_client_message() -> None:
+    frames: Final = "".join(f'  File "/srv/app/step_{index}.py", line {index}, in run\n    step()\n' for index in range(200))
+    fallback_detail: Final = truncate_fallback_error_detail(
+        f"Traceback (most recent call last):\n{frames}ValueError: boom"
+    )
+    note: Final = format_fallback_outcome_message(
+        "primary",
+        ("restricted-model", "chat-only", "dead-allowed"),
+        fallback_detail,
+        skipped=(
+            SkippedFallbackTarget("restricted-model", FallbackSkipReason.NOT_AUTHORIZED),
+            SkippedFallbackTarget("chat-only", FallbackSkipReason.MODE_INCOMPATIBLE),
+        ),
+    )
+
+    client_message: Final = redact_internal_details(f"upstream failed{note}")
+
+    assert "Fallback to restricted-model was skipped because the caller is not authorized to call it." in client_message
+    assert "Fallback to chat-only was skipped because it cannot serve this call type." in client_message
+    assert client_message.endswith("Fallback to dead-allowed also failed:")
+    assert "ValueError: boom" not in client_message
+    assert "Traceback" not in client_message
+    assert "/srv/app" not in client_message
+
+
 def test_format_fallback_outcome_uses_plural_for_multiple_over_budget_skips() -> None:
     message: Final = format_fallback_outcome_message(
         "primary",
@@ -674,8 +719,8 @@ def test_format_fallback_outcome_names_every_group_skipped_for_its_configured_mo
     )
 
     assert message.endswith(
-        "Fallback to reachable also failed: boom "
-        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type."
+        "Fallback to chat-one, chat-two was skipped because they cannot serve this call type. "
+        "Fallback to reachable also failed: boom"
     )
 
 

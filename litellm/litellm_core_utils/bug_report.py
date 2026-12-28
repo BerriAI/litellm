@@ -10,6 +10,7 @@ from urllib.parse import urlencode
 
 import litellm
 from litellm._version import version as litellm_version
+from litellm.constants import ROUTER_OUTCOME_LEAD
 from litellm.types.utils import LlmProviders
 
 ISSUE_URL_BASE: Final = "https://github.com/BerriAI/litellm/issues/new"
@@ -180,12 +181,13 @@ def bug_report_issue_url(report: BugReport) -> str:
     )
 
 
+def _without_notice(segment: str) -> str:
+    index: Final = segment.find(NOTICE_PREFIX)
+    return segment if index == -1 else segment[:index].removesuffix("\n")
+
+
 def strip_bug_report_notice(message: str) -> str:
-    index: Final = message.find(NOTICE_PREFIX)
-    if index == -1:
-        return message
-    head: Final = message[:index]
-    return head.removesuffix("\n")
+    return ROUTER_OUTCOME_LEAD.join(map(_without_notice, message.split(ROUTER_OUTCOME_LEAD)))
 
 
 def bug_report_notice(report: BugReport) -> str:

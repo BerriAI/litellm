@@ -3228,6 +3228,35 @@ class _LastTextOnlyBlockingGuardrail(CustomGuardrail):
         return inputs
 
 
+class TestStringContentPartsInput:
+    @pytest.mark.asyncio
+    async def test_string_parts_are_guardrailed_in_place_next_to_text_parts(self) -> None:
+        data: Final = {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": ["Hi alice@example.com", {"type": "text", "text": "Bye alice@example.com"}, "Mail it"],
+                }
+            ]
+        }
+
+        await OpenAIChatCompletionsHandler().process_input_messages(
+            data=data, guardrail_to_apply=_EmailMaskingGuardrail(guardrail_name="mask")
+        )
+
+        assert data["messages"] == [
+            {"role": "user", "content": ["Hi <EMAIL>", {"type": "text", "text": "Bye <EMAIL>"}, "Mail it"]}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_a_string_part_reaches_a_blocking_guardrail(self) -> None:
+        with pytest.raises(_Blocked, match="pineapple"):
+            await OpenAIChatCompletionsHandler().process_input_messages(
+                data={"messages": [{"role": "user", "content": ["I love pineapple pizza."]}]},
+                guardrail_to_apply=_LastTextOnlyBlockingGuardrail(guardrail_name="last-only"),
+            )
+
+
 class TestSpeechMetadataInput:
     @pytest.mark.asyncio
     async def test_style_is_guardrailed_into_a_new_speech_metadata_and_the_speaker_is_kept(self) -> None:

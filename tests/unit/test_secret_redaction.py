@@ -216,6 +216,163 @@ def test_diagnostic_redaction_policy_matches_across_backends(monkeypatch: pytest
 
 
 @pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            "image https://example.com/images/cat.png returned 404",
+            "image https://example.com/images/cat.png returned 404",
+            id="url_path_kept",
+        ),
+        pytest.param("failed at /home/app/keys.json", "failed at REDACTED", id="server_path_redacted"),
+        pytest.param(
+            "open failed at /app/tmp/cache/key.json", "open failed at REDACTED", id="nested_system_folder_redacted"
+        ),
+        pytest.param("cannot read ./var/lib/x and ../tmp/y", "cannot read REDACTED and REDACTED", id="relative_redacted"),
+        pytest.param("loaded file:///tmp/model.bin", "loaded file://REDACTED", id="file_url_path_redacted"),
+        pytest.param(
+            "model hosted_vllm//mnt/models/llama-3 failed", "model hosted_vllm/REDACTED failed", id="double_slash_path"
+        ),
+        pytest.param("socket unix:///var/run/engine.sock", "socket unix://REDACTED", id="empty_host_url_path"),
+        pytest.param("db sqlite:////tmp/cache.db", "db sqlite:///REDACTED", id="absolute_sqlite_path"),
+        pytest.param("//tmp/cache/key.json missing", "/REDACTED missing", id="doubled_slash_at_the_start"),
+        pytest.param("config ~/tmp/app/config.yaml", "config ~REDACTED", id="home_relative_path"),
+        pytest.param("clone user@/home/git/repo.git", "clone user@REDACTED", id="path_after_an_at_sign"),
+        pytest.param(
+            "read /data/date=2026-01-01/tmp/part-0.parquet",
+            "read /data/date=2026-01-01REDACTED",
+            id="folder_after_an_unmatched_segment",
+        ),
+        pytest.param("loaded file://tmp/model.bin", "loaded file:/REDACTED", id="file_url_with_a_folder_as_host"),
+        pytest.param("open C://Users/alice/app.py failed", "open C:/REDACTED failed", id="drive_letter_scheme"),
+        pytest.param("sock unix://var/run/docker.sock", "sock unix:/REDACTED", id="folder_as_host"),
+        pytest.param(
+            "src file://localhost/home/alice/app.py", "src file://localhostREDACTED", id="file_url_on_localhost"
+        ),
+        pytest.param("clone ssh://git@/home/git/repo.git", "clone ssh://git@REDACTED", id="empty_host_after_user"),
+        pytest.param(
+            "image https://example.com/app/tmp/cat.png returned 404",
+            "image https://example.com/appREDACTED returned 404",
+            id="url_path_with_system_folder_cut_as_main_does",
+        ),
+        pytest.param(
+            r"upstream said\nfile://localhost/home/alice/app.py",
+            r"upstream said\nfile://localhostREDACTED",
+            id="file_url_after_escaped_newline",
+        ),
+        pytest.param("open D://data/home/alice/x", "open D://dataREDACTED", id="drive_letter_scheme_with_nested_folder"),
+        pytest.param("call http://:8000/home/x", "call http://:8000REDACTED", id="url_with_only_a_port"),
+        pytest.param("sock unix://./var/run/docker.sock", "sock unix://.REDACTED", id="dot_host"),
+        pytest.param(
+            r"engine crashed\n\t/usr/local/lib/python3.12/site-packages/vllm/engine/core.py:512 RuntimeError",
+            r"engine crashed\n\tREDACTED RuntimeError",
+            id="server_path_after_escaped_tab_redacted",
+        ),
+        pytest.param(
+            r'{"detail": "boom\n/srv/app/main.py"}',
+            r'{"detail": "boom\nREDACTED"}',
+            id="server_path_after_escaped_newline_redacted",
+        ),
+    ],
+)
+def test_client_redaction_scrubs_every_server_path_main_scrubs(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+_UPSTREAM_TRACEBACK: Final = """OpenAIException - Traceback (most recent call last):
+  File "/srv/model/server.py", line 88, in generate
+    output = model(**batch)
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 2.00 GiB"""
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        pytest.param(
+            _UPSTREAM_TRACEBACK,
+            "OpenAIException -",
+            id="upstream_reason_stays_in_the_log",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "AttributeError: 'str' object has no attribute 'get'",
+            "litellm.APIConnectionError: 'str' object has no attribute 'get'",
+            id="reason_already_in_the_message",
+        ),
+        pytest.param(
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "RuntimeError: upstream said no\nsecond line of the reason",
+            "litellm.APIConnectionError: upstream said no\nsecond line of the reason",
+            id="multi_line_reason_already_in_the_message",
+        ),
+        pytest.param(
+            "OpenAIException - ValueError: unknown adapter, check the adapter field\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: unknown adapter",
+            "OpenAIException - ValueError: unknown adapter, check the adapter field",
+            id="reason_already_named_before_the_traceback",
+        ),
+        pytest.param(
+            "lookup failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "The above exception was the direct cause of the following exception:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "lookup failed",
+            id="chained_traceback_dropped_whole",
+        ),
+        pytest.param(
+            "first failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "KeyError: 'deployment'\n"
+            "second failed\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 5, in handler\n'
+            "ValueError: no healthy deployment\n\n"
+            "During handling of the above exception, another exception occurred:\n\n"
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 7, in handler\n'
+            "RuntimeError: routing gave up",
+            "first failed",
+            id="everything_from_the_first_traceback_dropped",
+        ),
+        pytest.param(
+            "litellm.BadRequestError: invalid request\nTraceback (most recent call last):\n"
+            '  File "/srv/app/main.py", line 3, in handler\n'
+            "ValueError: invalid",
+            "litellm.BadRequestError: invalid request",
+            id="reason_after_the_message_dropped",
+        ),
+        pytest.param(
+            "upstream failed Traceback (most recent call last): see the log\nValueError: boom",
+            "upstream failed",
+            id="marker_line_that_is_not_a_python_traceback",
+        ),
+    ],
+)
+def test_client_redaction_drops_an_embedded_traceback_whole(
+    monkeypatch: pytest.MonkeyPatch, native: bool, message: str, expected: str
+) -> None:
+    monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
+
+    assert redact_internal_details(message) == expected
+
+
+@pytest.mark.parametrize("native", (False, True), ids=("python", "rust"))
 def test_an_mcp_authorization_token_is_redacted_by_its_key_name(monkeypatch: pytest.MonkeyPatch, native: bool) -> None:
     monkeypatch.setenv("LITELLM_RUST", "1" if native else "0")
     body: Final = '{"mcp_servers": [{"name": "docs", "authorization_token": "opaque-mcp-credential"}]}'

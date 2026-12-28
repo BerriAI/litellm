@@ -5,6 +5,7 @@ import math
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, Final, Literal, Protocol
@@ -451,18 +452,70 @@ class BodyParamShape:
     accepted: tuple[type, ...]
     description: str
     null_allowed: bool = True
+    items: "BodyParamShape | None" = None
+    fields: "Mapping[str, BodyParamShape]" = dataclass_field(default_factory=lambda: MappingProxyType({}))
 
 
-_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array")
-_REQUIRED_ARRAY: Final = BodyParamShape(accepted=(list,), description="an array", null_allowed=False)
+_OBJECT: Final = BodyParamShape(accepted=(Mapping,), description="an object")
+_CONTENT_ITEM: Final = BodyParamShape(accepted=(Mapping, str), description="an object or a string", null_allowed=False)
+_CONTENT_ITEMS: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"content": BodyParamShape(accepted=(object,), description="any value", items=_CONTENT_ITEM)}
+)
+_MESSAGE: Final = BodyParamShape(
+    accepted=(Mapping,), description="an object", null_allowed=False, fields=_CONTENT_ITEMS
+)
+_CHAT_MESSAGES: Final = BodyParamShape(accepted=(list,), description="an array", items=_MESSAGE)
+_OBJECT_ITEMS: Final = BodyParamShape(
+    accepted=(object,),
+    description="any value",
+    items=BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False),
+)
+_ANTHROPIC_MESSAGES: Final = BodyParamShape(
+    accepted=(list,),
+    description="an array",
+    null_allowed=False,
+    items=BodyParamShape(
+        accepted=(Mapping,),
+        description="an object",
+        null_allowed=False,
+        fields=MappingProxyType({"content": _OBJECT_ITEMS}),
+    ),
+)
 # A single input item object is still accepted because the bridged providers wrap it into a one-item list.
-_RESPONSES_INPUT: Final = BodyParamShape(accepted=(str, list, Mapping), description="a string or an array")
+_RESPONSES_INPUT: Final = BodyParamShape(
+    accepted=(str, list, Mapping), description="a string or an array", items=_MESSAGE, fields=_CONTENT_ITEMS
+)
+_USER_CONFIG: Final = BodyParamShape(
+    accepted=(Mapping,),
+    description="an object",
+    fields=MappingProxyType(
+        {
+            "model_list": BodyParamShape(
+                accepted=(list,),
+                description="an array",
+                items=BodyParamShape(accepted=(Mapping,), description="an object", null_allowed=False),
+            )
+        }
+    ),
+)
+_LLM_CALL_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"user_config": _USER_CONFIG, "extra_body": _OBJECT, "cache": _OBJECT}
+)
+_ROUTES_WITHOUT_LLM_CALL_PARAMS: Final = frozenset({"call_mcp_tool", "asend_message", "apply_guardrail"})
+_FORM_BODY_PARAM_SHAPES: Final[Mapping[str, BodyParamShape]] = MappingProxyType(
+    {"extra_body": BodyParamShape(accepted=(Mapping, str), description="an object")}
+)
+
+_BODY_PARAM_ERROR_ROUTES: Final = MappingProxyType(
+    {**ROUTE_ENDPOINT_MAPPING, "anthropic_messages": "/v1/messages", "aimage_generation": "/images/generations"}
+)
 
 BODY_PARAM_SHAPES_BY_ROUTE: Final[Mapping[str, Mapping[str, BodyParamShape]]] = MappingProxyType(
     {
-        "acompletion": MappingProxyType({"messages": _ARRAY}),
-        "anthropic_messages": MappingProxyType({"messages": _REQUIRED_ARRAY}),
+        "acompletion": MappingProxyType({"messages": _CHAT_MESSAGES, "stream_options": _OBJECT}),
+        "anthropic_messages": MappingProxyType({"messages": _ANTHROPIC_MESSAGES, "system": _OBJECT_ITEMS}),
         "aresponses": MappingProxyType({"input": _RESPONSES_INPUT}),
+        "aimage_generation": MappingProxyType({"prompt": _OBJECT_ITEMS}),
     }
 )
 
@@ -504,23 +557,72 @@ def _fits(value: object, shape: BodyParamShape) -> bool:
     return isinstance(value, shape.accepted) or (value is None and shape.null_allowed)
 
 
-def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object]) -> None:
-    mistyped: Final = next(
+@dataclass(frozen=True, slots=True)
+class _MistypedBodyParam:
+    path: tuple[str | int, ...]
+    expected: str
+    received: object
+
+    def under(self, step: str | int) -> "_MistypedBodyParam":
+        return _MistypedBodyParam(path=(step, *self.path), expected=self.expected, received=self.received)
+
+
+def _param_path(path: tuple[str | int, ...]) -> str:
+    return "".join(f"[{step}]" if isinstance(step, int) else f".{step}" for step in path).removeprefix(".")
+
+
+def _first_mistyped_item(value: object, item_shape: BodyParamShape | None) -> _MistypedBodyParam | None:
+    items: Final = as_object_list(value)
+    if item_shape is None or items is None:
+        return None
+    return next(
         (
-            (param, shape)
-            for param, shape in BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})).items()
-            if param in data and not _fits(data[param], shape)
+            mistyped.under(index)
+            for index, item in enumerate(items)
+            if (mistyped := _mistyped_value(item, item_shape)) is not None
         ),
         None,
     )
+
+
+def _first_mistyped_field(value: object, field_shapes: Mapping[str, BodyParamShape]) -> _MistypedBodyParam | None:
+    fields: Final = as_str_mapping(value)
+    if fields is None:
+        return None
+    return next(
+        (
+            mistyped.under(field)
+            for field, shape in field_shapes.items()
+            if field in fields and (mistyped := _mistyped_value(fields[field], shape)) is not None
+        ),
+        None,
+    )
+
+
+def _mistyped_value(value: object, shape: BodyParamShape) -> _MistypedBodyParam | None:
+    if not _fits(value, shape):
+        return _MistypedBodyParam(path=(), expected=shape.description, received=value)
+    if shape.items is None and not shape.fields:
+        return None
+    return _first_mistyped_item(value, shape.items) or _first_mistyped_field(value, shape.fields)
+
+
+def raise_if_body_param_mistyped(route_type: str, data: Mapping[str, object], *, form_body: bool = False) -> None:
+    shapes: Final = MappingProxyType(
+        {
+            **(MappingProxyType({}) if route_type in _ROUTES_WITHOUT_LLM_CALL_PARAMS else _LLM_CALL_BODY_PARAM_SHAPES),
+            **BODY_PARAM_SHAPES_BY_ROUTE.get(route_type, MappingProxyType({})),
+            **(_FORM_BODY_PARAM_SHAPES if form_body else MappingProxyType({})),
+        }
+    )
+    mistyped: Final = _first_mistyped_field(data, shapes)
     if mistyped is None:
         return
-    param, shape = mistyped
     raise ProxyMistypedBodyParamError(
-        route=ROUTE_ENDPOINT_MAPPING.get(route_type, route_type),
-        param=param,
-        expected=shape.description,
-        received=data.get(param),
+        route=_BODY_PARAM_ERROR_ROUTES.get(route_type, route_type),
+        param=_param_path(mistyped.path),
+        expected=mistyped.expected,
+        received=mistyped.received,
     )
 
 

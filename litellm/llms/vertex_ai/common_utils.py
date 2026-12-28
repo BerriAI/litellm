@@ -25,7 +25,12 @@ from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils import model_cost_table
 from litellm.litellm_core_utils.fallback_generalizations import match_fill_missing_generalizations
 from litellm.litellm_core_utils.model_cost_table import AliasedCostEntry
-from litellm.litellm_core_utils.prompt_templates.common_utils import unpack_defs
+from litellm.litellm_core_utils.prompt_templates.common_utils import (
+    SubschemaNotAnObjectError,
+    first_non_object_subschema,
+    invalid_type_message,
+    unpack_defs,
+)
 from litellm.llms.base_llm.base_utils import BaseLLMModelInfo, BaseTokenCounter
 from litellm.llms.base_llm.chat.transformation import BaseLLMException
 from litellm.llms.gemini.common_utils import (
@@ -1299,6 +1304,7 @@ def build_vertex_schema(
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
+    schema_path: str = "response_schema",
 ) -> dict[str, object]:
     """
     This is a modified version of https://github.com/google-gemini/generative-ai-python/blob/8f77cc6ac99937cd3a81299ecf79608b91b06bbb/google/generativeai/types/content_types.py#L419
@@ -1321,6 +1327,7 @@ def build_vertex_schema(
             add_property_ordering=add_property_ordering,
             send_integer_enums=send_integer_enums,
             pin_consts=pin_consts,
+            schema_path=schema_path,
         )
     )
 
@@ -1331,6 +1338,7 @@ def build_vertex_schema_within(
     add_property_ordering: bool = False,
     send_integer_enums: bool = False,
     pin_consts: bool = True,
+    schema_path: str = "parameters",
 ) -> tuple[dict[str, object], AnyOfMergeBudget]:
     # Get valid fields from Schema TypedDict
     valid_schema_fields: Final = set(get_type_hints(Schema).keys())
@@ -1344,6 +1352,9 @@ def build_vertex_schema_within(
     _replace_boolean_subschemas(
         cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data
     )
+    non_object: Final = first_non_object_subschema(parameters, schema_path)
+    if non_object is not None:
+        raise SubschemaNotAnObjectError(invalid_type_message(*non_object, expected="an object"))
     if pin_consts:
         _pin_scalar_consts(
             cast(JsonValue, parameters),  # cast-ok: tool and response schemas are JSON request data

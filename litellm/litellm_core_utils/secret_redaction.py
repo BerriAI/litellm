@@ -11,7 +11,7 @@ import sys
 from functools import lru_cache
 from typing import Final
 
-from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH
+from litellm.constants import MINIMUM_CUSTOM_KEY_LENGTH, ROUTER_OUTCOME_LEAD
 from litellm.rust_bridge import _rust, diagnostics
 
 REDACTED: Final = "REDACTED"
@@ -174,7 +174,12 @@ def redact_tokens(value: str, replacement: str = REDACTED) -> str:
     return value if redacted is None else redacted
 
 
-_UNIX_SYSTEM_PATH: Final = r"/(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+_SYSTEM_FOLDER_AND_REST: Final = r"(?:etc|var|opt|usr|home|root|private|Users|tmp|mnt|srv)/[^\s'\"\)\]}>,]+"
+_UNIX_SYSTEM_PATH: Final = (
+    r"(?:(?:(?<![\w.@+~%/-])|(?<=\\[nrt]))(?:\.\.?)?/|(?:(?<=://)|(?<=:///)|(?<=[^\s:/]/))/)"
+    r"(?:[\w.@+~%-]+/)*" + _SYSTEM_FOLDER_AND_REST
+)
+_ANY_SYSTEM_FOLDER_PATH_RE: Final = re.compile("/" + _SYSTEM_FOLDER_AND_REST, re.IGNORECASE)
 _WINDOWS_DRIVE_PATH: Final = r"[A-Za-z]:\\[^\s'\"\)\]}>,]+"
 _PRIVATE_OR_LOOPBACK_IPV4: Final = (
     r"\b(?:10(?:\.\d{1,3}){3}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|192\.168(?:\.\d{1,3}){2}|127(?:\.\d{1,3}){3})\b"
@@ -187,18 +192,35 @@ _INTERNAL_DETAIL_RE: Final = re.compile(
 _TRACEBACK_MARKER: Final = "Traceback (most recent call last):"
 
 
+def _without_traceback(segment: str) -> str:
+    head, marker, _ = segment.partition(_TRACEBACK_MARKER)
+    return head.rstrip() if marker else segment
+
+
+def strip_embedded_traceback(value: str) -> str:
+    return ROUTER_OUTCOME_LEAD.join(map(_without_traceback, value.split(ROUTER_OUTCOME_LEAD)))
+
+
 def _python_redact_internal_details(value: str) -> str:
     """Drop an embedded traceback and scrub filesystem paths and internal hostnames,
     on top of redact_string(). For client-facing messages only: server logs keep this detail."""
     marker_index: Final = value.find(_TRACEBACK_MARKER)
     without_traceback: Final = value[:marker_index].rstrip() if marker_index != -1 else value
-    return _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
+    return _ANY_SYSTEM_FOLDER_PATH_RE.sub(
+        REDACTED, _INTERNAL_DETAIL_RE.sub(REDACTED, python_redact_string(without_traceback))
+    )
+
+
+def _redact_internal_segment(segment: str) -> str:
+    without_traceback: Final = _without_traceback(segment)
+    return diagnostics.run(
+        lambda native: native.redact_client_message(without_traceback),
+        lambda: _python_redact_internal_details(without_traceback),
+    )
 
 
 def redact_internal_details(value: str) -> str:
-    return diagnostics.run(
-        lambda native: native.redact_client_message(value), lambda: _python_redact_internal_details(value)
-    )
+    return ROUTER_OUTCOME_LEAD.join(map(_redact_internal_segment, value.split(ROUTER_OUTCOME_LEAD)))
 
 
 def python_redact_structured_value(key: str | None, value: str) -> str:

@@ -5,9 +5,11 @@ string ``"None"`` satisfies."""
 import re
 import sys
 from collections.abc import Mapping
+from itertools import chain
 from types import MappingProxyType
 from typing import Final, Literal, Protocol
 
+import httpx
 from fastapi import HTTPException, status
 from pydantic import TypeAdapter
 from typing_extensions import TypeIs  # noqa: TID251  # narrows the .headers a callback set freely
@@ -18,9 +20,10 @@ from litellm.constants import (
     STRINGIFIED_NONE,
     UNSAFE_PROXY_RESPONSE_HEADERS,
 )
-from litellm.exceptions import LITELLM_EXCEPTION_TYPES
+from litellm.exceptions import LITELLM_EXCEPTION_TYPES, BadRequestError, MidStreamFallbackError
 from litellm.litellm_core_utils.attribute_shapes import has_attributes
 from litellm.litellm_core_utils.core_helpers import error_status_code
+from litellm.litellm_core_utils.exception_mapping_utils import malformed_request_field_error
 from litellm.litellm_core_utils.provider_error_fields import (
     redacted_provider_specific_fields as _redacted_provider_specific_fields,
 )
@@ -36,6 +39,7 @@ from litellm.types.proxy.auth.user_api_key_auth import UserAPIKeyAuth, user_api_
 LITELLM_CALL_ID_HEADER: Final = "x-litellm-call-id"
 redacted_provider_specific_fields: Final = _redacted_provider_specific_fields
 SHOULD_RETRY_HEADER: Final = "x-should-retry"
+_RETRY_SIGNAL_HEADER_NAMES: Final = frozenset({SHOULD_RETRY_HEADER, "retry-after"})
 _SERVER_IS_OVERLOADED_CODE: Final = "server_is_overloaded"
 
 _OPENAI_ERROR_TYPE_BY_STATUS: Final[Mapping[int, str]] = MappingProxyType(
@@ -434,6 +438,43 @@ def _with_create_notice(exc: ProxyException, error: BaseException, notice: str) 
         openai_code=None if exc.openai_code is None else str(exc.openai_code),
         provider_specific_fields=exc.provider_specific_fields,  # pyright: ignore[reportUnknownMemberType]  # ProxyException omits generic arguments
     )
+
+
+def no_retry_headers_for_attribute_errors(
+    exc: BaseException, answered_status: int, answer_headers: Mapping[str, str]
+) -> Mapping[str, str]:
+    if answered_status != status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return MappingProxyType({})
+    if any(name.lower() in _RETRY_SIGNAL_HEADER_NAMES for name in answer_headers):
+        return MappingProxyType({})
+    links: Final = tuple(exception_chain(exc))
+    wrapped_links: Final = chain.from_iterable(
+        exception_chain(link.original_exception)
+        for link in links
+        if isinstance(link, MidStreamFallbackError) and link.original_exception is not None
+    )
+    if any(isinstance(link, AttributeError) for link in chain(links, wrapped_links)):
+        return MappingProxyType({SHOULD_RETRY_HEADER: "false"})
+    return MappingProxyType({})
+
+
+def _answered_status(exc: BaseException) -> int:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code
+    return error_status_code(exc, status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+
+def caller_malformed_field_error(exc: BaseException, request: Mapping[str, object]) -> BadRequestError | None:
+    if _answered_status(exc) < status.HTTP_500_INTERNAL_SERVER_ERROR:
+        return None
+    requested_model: Final = request.get("model")
+    model: Final = requested_model if isinstance(requested_model, str) else None
+    found: Final = (
+        malformed_request_field_error(link, request, model, None)
+        for link in exception_chain(exc)
+        if isinstance(link, AttributeError)
+    )
+    return next((error for error in found if error is not None), None)
 
 
 def headers_with_litellm_call_id(headers: Mapping[str, str] | None, litellm_call_id: str) -> Mapping[str, str]:
