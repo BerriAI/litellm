@@ -146,6 +146,7 @@ from litellm.proxy.auth.auth_utils import (
     pass_through_serving_entries,
     pre_db_read_auth_checks,
     refusals_fail_authentication,
+    refused_caller,
     request_dispatched_to_pass_through_endpoint,
     request_dispatched_to_provider_pass_through,
     request_fallback_model_names,
@@ -2760,6 +2761,8 @@ async def user_api_key_auth_builder(
         )
 
     except Exception as e:
+        refused: Final = refused_caller(e)
+        record_request_caller(refused)
         return await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
             e=e,
             request=request,
@@ -2767,7 +2770,7 @@ async def user_api_key_auth_builder(
             route=route,
             parent_otel_span=parent_otel_span,
             api_key=api_key,
-            resolved_identity=denied_key,
+            resolved_identity=denied_key if refused is None else refused,
         )
 
 

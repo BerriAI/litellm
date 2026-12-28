@@ -8742,7 +8742,8 @@ async def _authenticate_session_token_against_db(
     user_error=None,
     team_error=None,
     membership_error: Exception | None = None,
-    route="/chat/completions",
+    route: str = "/chat/completions",
+    failure_hook: AsyncMock | None = None,
 ):
     """Drive the real builder for a session token with the DB row readers replaced by the given rows or
     errors. Returns the token the builder admits; a denial surfaces as the exception the builder raises."""
@@ -8751,6 +8752,8 @@ async def _authenticate_session_token_against_db(
     from starlette.datastructures import URL
 
     attrs = _proxy_attrs_for_db_lookup()
+    if failure_hook is not None:
+        attrs["proxy_logging_obj"].post_call_failure_hook = failure_hook
     memberships: Final = FakeTeamMembershipStore(
         rows={(SESSION_USER_ID, SESSION_TEAM_ID): membership_error}
         if membership_error is not None
@@ -8891,6 +8894,38 @@ async def test_session_token_is_refused_once_the_user_is_scim_deactivated(
     assert exc_info.value.type == ProxyErrorTypes.auth_error
     assert exc_info.value.param is None
     assert is_authentication_failure(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("role", [LitellmUserRoles.INTERNAL_USER, LitellmUserRoles.PROXY_ADMIN])
+async def test_a_refused_scim_deactivated_session_token_still_names_its_caller_in_logs_and_callbacks(
+    monkeypatch: pytest.MonkeyPatch, role: LitellmUserRoles
+) -> None:
+    from litellm.proxy.request_auth_context import RequestAuthSlot, capture_request_auth
+
+    cli_token: Final = _mint_session_token(monkeypatch, role=role)
+    deactivated_row: Final = _session_user_row(role=role).model_copy(
+        update={"metadata": {"scim_active": False}, "user_email": "current@example.com"}
+    )
+    hook: Final = AsyncMock(return_value=None)
+    slot: Final = RequestAuthSlot()
+
+    with capture_request_auth(slot), pytest.raises(ProxyException, match="deactivated via SCIM"):
+        await _authenticate_session_token_against_db(
+            cli_token,
+            user_row=deactivated_row,
+            team_row=LiteLLM_TeamTableCachedObj(team_id=SESSION_TEAM_ID),
+            failure_hook=hook,
+        )
+
+    hook.assert_awaited_once()
+    for caller in (slot.auth, hook.await_args.kwargs["user_api_key_dict"]):
+        assert (caller.user_id, caller.user_email, caller.team_id, caller.user_role) == (
+            SESSION_USER_ID,
+            "current@example.com",
+            SESSION_TEAM_ID,
+            role,
+        )
 
 
 @pytest.mark.asyncio

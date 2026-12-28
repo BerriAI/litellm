@@ -65,7 +65,7 @@ from litellm.proxy.auth.auth_checks import (
     resolve_and_validate_end_user_id,
 )
 from litellm.proxy.auth.auth_object_prefetch import prefetch_identity_keys
-from litellm.proxy.auth.auth_utils import refusals_fail_authentication
+from litellm.proxy.auth.auth_utils import refusals_fail_authentication, refusals_name_caller
 from litellm.proxy.auth.host.facts import (
     AliasMissing,
     EndUserRow,
@@ -376,8 +376,14 @@ class PythonAuthHost:
             case LookupDegraded(error=error):
                 verbose_proxy_logger.debug("Session token grants not refreshed, keeping minted grants: %s", error)
                 return key
-            case UserGone() | UserDeactivated():
+            case UserGone():
                 with refusals_fail_authentication():
+                    raise_public(outcome)
+            case UserDeactivated(user=user):
+                caller: Final = key.model_copy(
+                    update={"user_role": get_user_role(user), "user_email": user.user_email, "via_virtual_key": True}
+                )
+                with refusals_fail_authentication(), refusals_name_caller(caller):
                     raise_public(outcome)
             case _:
                 raise_public(outcome)

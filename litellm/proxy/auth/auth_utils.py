@@ -37,6 +37,7 @@ from litellm.constants import (
     MINIMUM_CUSTOM_KEY_LENGTH,
     MODEL_BATCH_ENQUEUED_TOKEN_LIMIT_METADATA_KEY,
     MODEL_LIMIT_MAX_BORROW_MULTIPLE_METADATA_KEY,
+    REFUSED_CALLER_MARKER,
     STANDARD_CUSTOMER_ID_HEADERS,
 )
 from litellm.litellm_core_utils.clientside_credential_handler import (
@@ -183,6 +184,21 @@ def refusals_fail_authentication() -> Generator[None, None, None]:
     except Exception as e:
         mark_authentication_failure(e)
         raise
+
+
+@contextmanager
+def refusals_name_caller(caller: UserAPIKeyAuth) -> Generator[None, None, None]:
+    """Attaches the caller to whatever the block raises, so the failure log and metrics still name them."""
+    try:
+        yield
+    except Exception as e:
+        setattr(e, REFUSED_CALLER_MARKER, caller)
+        raise
+
+
+def refused_caller(exception: BaseException) -> UserAPIKeyAuth | None:
+    caller: Final[object] = getattr(exception, REFUSED_CALLER_MARKER, None)
+    return caller if isinstance(caller, UserAPIKeyAuth) else None
 
 
 def log_model_access_denial(exc: BaseException) -> None:

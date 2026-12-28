@@ -114,7 +114,7 @@ class UserGone:
 
 @dataclass(frozen=True, slots=True)
 class UserDeactivated:
-    user_id: str
+    user: LiteLLM_UserTable
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,10 +204,10 @@ def raise_public(denial: GrantDenial) -> NoReturn:
                 param="user_id",
                 code=status.HTTP_401_UNAUTHORIZED,
             )
-        case UserDeactivated(user_id=user_id):
+        case UserDeactivated(user=user):
             raise ProxyException(
                 message=(
-                    f"Authentication Error, User={user_id} has been deactivated via SCIM. "
+                    f"Authentication Error, User={user.user_id} has been deactivated via SCIM. "
                     "Keys owned by this user cannot be used."
                 ),
                 type=ProxyErrorTypes.auth_error,
@@ -279,7 +279,7 @@ class GrantResolver:
         try:
             user_object: Final = await self._user(lookup) if lookup.user_id else None
             if user_object is not None and deactivated(user_object):
-                return UserDeactivated(user_id=user_object.user_id)
+                return UserDeactivated(user=user_object)
             effective_user_id: Final = _effective_user_id(lookup, user_object)
             membership: Final = await self._membership(user_id=effective_user_id, team_id=team_id)
         except UserNotFoundError:
