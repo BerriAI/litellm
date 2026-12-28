@@ -50,7 +50,7 @@ def test_transform_image_edit_response_returns_the_model_the_provider_reported(
     )
     result: Final = config.transform_image_edit_response(
         model="gpt-image-2",
-        raw_response=httpx.Response(200, json={"created": 1234567890, "data": [], **provider_model}),
+        raw_response=httpx.Response(200, json={"created": 1234567890, "data": [{"b64_json": "/9j/4AAQSkZJRg=="}], **provider_model}),
         logging_obj=logging_obj,
     )
     served: Final = result.model_dump()

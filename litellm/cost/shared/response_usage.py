@@ -60,6 +60,8 @@ def get_response_model(completion_response: object) -> str | None:
 
     if isinstance(completion_response, InteractionsAPIResponse):
         return completion_response.model or completion_response.agent
+    if isinstance(completion_response, ImageResponse):
+        return None
     if isinstance(completion_response, BaseModel):
         return getattr(completion_response, "model", None)
     elif isinstance(completion_response, dict):
