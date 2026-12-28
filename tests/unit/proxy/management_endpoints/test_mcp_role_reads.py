@@ -144,6 +144,65 @@ def test_held_is_only_what_roles_gave() -> None:
     assert held(_caller(user_role=LitellmUserRoles.PROXY_ADMIN)) == frozenset()
 
 
+def _marks(caller: UserAPIKeyAuth) -> dict[str, object]:
+    status, servers = _get(caller, "/v1/mcp/server")
+    assert status == 200
+    return {server["server_id"]: server["can_add_to_toolset"] for server in servers if "can_add_to_toolset" in server}
+
+
+class Rows:
+    """The server table and the accounts query as a save reads them, counting each read."""
+
+    def __init__(self) -> None:
+        self.reads: list[str] = []
+        self.fails = False
+
+    async def find_many(self, **_query: object) -> list[object]:  # kwargs-ok: stands in for Prisma's query arguments
+        self.reads.append("servers")
+        if self.fails:
+            raise RuntimeError("database down")
+        return []
+
+    async def query_raw(self, *_query: object) -> list[object]:
+        self.reads.append("accounts")
+        return []
+
+
+@pytest.fixture
+def rows(monkeypatch: pytest.MonkeyPatch) -> Rows:
+    fake: Final = Rows()
+    table: Final = SimpleNamespace(find_unique=NoRows().find_unique, find_many=fake.find_many)
+    database: Final = SimpleNamespace(litellm_mcpservertable=table, query_raw=fake.query_raw)
+    monkeypatch.setattr(proxy_server, "prisma_client", SimpleNamespace(db=database, writer_db=database))
+    monkeypatch.setattr(global_mcp_server_manager, "config_mcp_servers", {"other": _server("other")})
+    return fake
+
+
+@pytest.mark.parametrize("sees", [frozenset[Permission](), READ])
+def test_a_role_that_changes_toolsets_is_told_which_listed_servers_it_may_add(
+    sees: frozenset[Permission], rows: Rows
+) -> None:
+    marks: Final = _marks(_caller(Permission.MCP_TOOLSET_WRITE, *sees))
+
+    assert marks == ({"other": True, BUILT_IN: False} if sees else {BUILT_IN: False})
+
+
+@pytest.mark.parametrize(
+    "caller",
+    [_caller(), _caller(Permission.MCP_SERVER_READ), _caller(user_role=LitellmUserRoles.PROXY_ADMIN)],
+    ids=["no-role", "other-permission", "proxy-admin"],
+)
+def test_nobody_else_gets_the_mark_or_an_extra_read(caller: UserAPIKeyAuth, rows: Rows) -> None:
+    assert _marks(caller) == {}
+    assert rows.reads == ["servers"]  # the one read the list makes for everyone
+
+
+def test_a_list_whose_marks_cannot_be_read_is_answered_without_them(rows: Rows) -> None:
+    rows.fails = True
+
+    assert _marks(_caller(Permission.MCP_TOOLSET_WRITE)) == {}
+
+
 def test_the_list_shows_every_server_to_server_read_without_its_secrets() -> None:
     assert [server["server_id"] for server in _get(_caller(), "/v1/mcp/server")[1]] == [BUILT_IN]
     status, servers = _get(_caller(Permission.MCP_SERVER_READ), "/v1/mcp/server")

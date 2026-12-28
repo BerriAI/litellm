@@ -22,7 +22,10 @@ from typing import (
 
 import fastapi
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, TypeAdapter
+from starlette.routing import Match
+from starlette.types import Scope
 from typing_extensions import assert_never
 
 import litellm
@@ -2551,6 +2554,19 @@ def _parse_spend_log_ui_date(value: str | None) -> datetime | None:
         ) from error
 
 
+class _SlashRequestIdRoute(APIRoute):
+    """Leaves unmatched the URLs the router has always redirected, the bare list URL and a single segment plus slash."""
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        match, child_scope = super().matches(scope)
+        if match is Match.NONE:
+            return match, child_scope
+        request_id: Final = str(child_scope["path_params"]["request_id"])
+        if (not request_id or request_id.endswith("/")) and "/" not in request_id[:-1]:
+            return Match.NONE, {}
+        return match, child_scope
+
+
 @router.get(
     "/spend/logs/ui/{request_id}",
     tags=["Budget & Spend Tracking"],
@@ -2640,6 +2656,17 @@ async def ui_view_request_response_for_request_id(
 
     resolved: Final = await _resolve_request_response_payload(spend_log_row, cold_storage_handler=ColdStorageHandler())
     return resolved._asdict()
+
+
+router.add_api_route(
+    "/spend/logs/ui/{request_id:path}",
+    ui_view_request_response_for_request_id,
+    methods=["GET"],
+    tags=["Budget & Spend Tracking"],
+    dependencies=[Depends(user_api_key_auth)],
+    include_in_schema=False,
+    route_class_override=_SlashRequestIdRoute,
+)
 
 
 @router.get(
