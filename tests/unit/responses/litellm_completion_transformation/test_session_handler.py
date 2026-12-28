@@ -722,9 +722,7 @@ async def test_follow_up_to_a_cached_silent_model_answer_replays_it_after_the_tu
         "cache_key": "ca235665:2e5540de",
     }
     silent_copy["cache_key"] = cache_hit["cache_key"]
-    fake_prisma_client: Final = _FakePrismaClient(
-        results=[[answered_turn, silent_copy, another_question, cache_hit]]
-    )
+    fake_prisma_client: Final = _FakePrismaClient(results=[[answered_turn, silent_copy, another_question, cache_hit]])
 
     with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
         result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
@@ -738,6 +736,39 @@ async def test_follow_up_to_a_cached_silent_model_answer_replays_it_after_the_tu
         ("assistant", "5938741"),
     ]
     assert result["previous_response_ids"] == ("resp_3333", silent_request_id)
+
+
+@pytest.mark.asyncio
+async def test_a_cache_hit_that_served_another_answer_under_the_same_key_leaves_the_silent_model_answer_in_place():
+    session_id: Final = "0d0c6f1e-6a55-4f0b-8a3e-3b7f3a2a9c11"
+    silent_request_id: Final = "resp_2222"
+    cache_key: Final = "ca235665:2e5540de"
+    silent_copy: Final = {
+        **_spend_log(silent_request_id, session_id, "Pick a number", "5938741"),
+        "metadata": {"is_silent_experiment": True},
+        "cache_key": cache_key,
+    }
+    another_question: Final = {**_spend_log("resp_3333", session_id, "Name an animal", "platypus"), "metadata": {}}
+    hit_on_a_refreshed_entry: Final = {
+        **_spend_log("resp_4444_cache_hit1798393296.1350234", session_id, "Pick a number", "1112223"),
+        "metadata": {},
+        "cache_hit": "True",
+        "cache_key": cache_key,
+    }
+    fake_prisma_client: Final = _FakePrismaClient(results=[[silent_copy, another_question, hit_on_a_refreshed_entry]])
+
+    with patch("litellm.proxy.proxy_server.prisma_client", fake_prisma_client):
+        result: Final = await ResponsesSessionHandler.get_chat_completion_message_history_for_previous_response_id(
+            silent_request_id
+        )
+
+    assert [(message.get("role"), message.get("content")) for message in result["messages"]] == [
+        ("user", "Pick a number"),
+        ("assistant", "5938741"),
+        ("user", "Name an animal"),
+        ("assistant", "platypus"),
+    ]
+    assert result["previous_response_ids"] == (silent_request_id, "resp_3333")
 
 
 @pytest.mark.asyncio

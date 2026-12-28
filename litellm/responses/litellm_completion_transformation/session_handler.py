@@ -360,14 +360,30 @@ def _repeats_a_shown_copy(
     )
 
 
+def _stored_answer(spend_log: Mapping[str, object]) -> object:
+    """What identifies the answer a row holds: its output item ids, or its choices when it stored a chat completion."""
+    stored_response: Final = as_str_mapping(_stored_response(spend_log))
+    return _output_item_ids(spend_log) or (None if stored_response is None else stored_response.get("choices"))
+
+
+def _served_the_answer_of(cache_hit: Mapping[str, object], silent_copy: Mapping[str, object]) -> bool:
+    """A cache key can hold another answer once its entry expires, so the served answer must be the copy's own."""
+    answer: Final = _stored_answer(silent_copy)
+    return (
+        bool(answer)
+        and cache_hit.get("cache_key") == silent_copy.get("cache_key")
+        and (_stored_answer(cache_hit) == answer)
+    )
+
+
 def _in_the_order_the_caller_saw(spend_logs: Sequence[Mapping[str, object]]) -> Sequence[Mapping[str, object]]:
     """A silent_model copy ran when the request it mirrors did, but the caller saw its answer when a cache hit last
     served it, so it replays there, after the turns sent in between."""
-    last_serve_of: Final = {
-        spend_log.get("cache_key"): index for index, spend_log in enumerate(spend_logs) if _is_a_cache_hit(spend_log)
-    }
+    cache_hits: Final = tuple(
+        (index, spend_log) for index, spend_log in enumerate(spend_logs) if _is_a_cache_hit(spend_log)
+    )
     positions: Final = (
-        max(index, last_serve_of.get(spend_log.get("cache_key") or None, index))
+        max((index, *(served_at for served_at, cache_hit in cache_hits if _served_the_answer_of(cache_hit, spend_log))))
         if _is_a_silent_model_copy(spend_log)
         else index
         for index, spend_log in enumerate(spend_logs)
