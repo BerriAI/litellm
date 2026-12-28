@@ -427,6 +427,8 @@ def _launch_key_overlay_args(
     settings_hide_key: bool,
     environ: Mapping[str, str],
     write_overlay: Callable[[str, str, Mapping[str, str]], Path],
+    *,
+    override_saved_model: bool = False,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """A `--settings` overlay carrying the key this launch resolved, and the proxy it was issued for, when Claude
     Code's settings would hide it. It merges the user's last `--settings`, since Claude Code keeps only the last.
@@ -435,9 +437,11 @@ def _launch_key_overlay_args(
         return (), tuple(command[1:])
     user_value, rest = _split_settings_flags(tuple(command[1:]))
     base: Final[Mapping[str, JsonValue]] = _load_settings_override(user_value) if user_value is not None else {}
-    forced_model_env: Final = {key: environ[key] for key in _CLAUDE_MODEL_ENV_KEYS if environ.get(key)}
+    forced_model_env: Final[Mapping[str, str]] = (
+        {key: environ[key] for key in _CLAUDE_MODEL_ENV_KEYS if environ.get(key)} if override_saved_model else {}
+    )
     overlay_model: Final[Mapping[str, JsonValue]] = (
-        {"model": environ["ANTHROPIC_MODEL"]} if environ.get("ANTHROPIC_MODEL") else {}
+        {"model": environ["ANTHROPIC_MODEL"]} if override_saved_model and environ.get("ANTHROPIC_MODEL") else {}
     )
     overlay: Final = {
         API_KEY_HELPER_KEY: "",
@@ -1929,6 +1933,7 @@ def run_agent(
     write_overlay: Callable[[str, str, Mapping[str, str]], Path] = write_settings_overlay,
     project_dir: Path | None = None,
     key_from_stored_login: bool = False,
+    override_saved_model: bool = False,
 ) -> None:
     """Validate, wire the environment, and hand off to the agent.
 
@@ -1970,7 +1975,7 @@ def run_agent(
             or _claude_settings_blank_auth_token(read_settings, env_before_sync, project)
             or _claude_settings_override_auth_token(read_settings, env_before_sync, project, api_key)
             or _claude_settings_override_proxy(read_settings, env_before_sync, project, base_url)
-            or _claude_settings_override_model(read_settings, env_before_sync, project)
+            or (override_saved_model and _claude_settings_override_model(read_settings, env_before_sync, project))
         )
     )
     synced: Final = (
@@ -2014,7 +2019,15 @@ def run_agent(
             write_overlay,
         )
         if subscription and os.path.basename(command[0]) == "claude"
-        else _launch_key_overlay_args(command, base_url, api_key, settings_hide_key, env_before_sync, write_overlay)
+        else _launch_key_overlay_args(
+            command,
+            base_url,
+            api_key,
+            settings_hide_key,
+            env_before_sync,
+            write_overlay,
+            override_saved_model=override_saved_model,
+        )
     )
     if reattach_terminal is not None:
         reattach_terminal()
@@ -2232,6 +2245,7 @@ def _launch(
                 launcher=target.launcher,
                 reattach_terminal=(_restore_controlling_terminal if started_interactive else None),
                 key_from_stored_login=target.key_from_stored_login,
+                override_saved_model=bool(target.extra_env),
             )
         else:
             run_agent(

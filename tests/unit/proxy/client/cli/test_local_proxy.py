@@ -585,8 +585,23 @@ def test_claude_settings_model_pin_triggers_overlay_and_strip_helper(tmp_path: o
         True,
         env,
         _capture_overlay,
+        override_saved_model=True,
     )
     assert args[0] == "--settings"
     overlay_payload = json.loads(next(iter(written.values())))
     assert overlay_payload["model"] == "openai/gpt-4o-mini"
     assert overlay_payload["env"]["ANTHROPIC_MODEL"] == "openai/gpt-4o-mini"
+
+    written.clear()
+    _launch_key_overlay_args(
+        ["claude"],
+        "https://proxy.example.com",
+        "remote-tok",
+        True,
+        env,
+        _capture_overlay,
+        override_saved_model=False,
+    )
+    remote_overlay = json.loads(next(iter(written.values())))
+    assert "model" not in remote_overlay
+    assert "ANTHROPIC_MODEL" not in remote_overlay["env"]
