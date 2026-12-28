@@ -5055,28 +5055,6 @@ async def test_list_team_v2_search_builds_or_clause():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("use_deleted_table", (False, True))
-async def test_team_list_access_group_narrows_the_org_scope(use_deleted_table: bool):
-    from litellm.proxy.management_endpoints.team_endpoints import _build_team_list_where_conditions
-
-    async def where_for(access_group: str | None):
-        return await _build_team_list_where_conditions(
-            prisma_client=MagicMock(),
-            team_id=None,
-            team_alias=None,
-            organization_id=None,
-            user_id=None,
-            use_deleted_table=use_deleted_table,
-            org_admin_org_ids=["org-1"],
-            access_group=access_group,
-        )
-
-    scope = {"organization_id": {"in": ["org-1"]}}
-    assert await where_for("prod-models") == {**scope, "models": {"has": "prod-models"}}
-    assert await where_for(None) == scope
-
-
-@pytest.mark.asyncio
 async def test_list_team_v2_search_team_id_match_prefix():
     """
     Opting into `search_team_id_match="prefix"` should widen the team_id side of

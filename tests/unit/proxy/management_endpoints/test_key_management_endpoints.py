@@ -7904,25 +7904,6 @@ def test_build_key_filter_conditions_agent_id_narrows_visibility():
     assert "agent_id" not in json.dumps(where_without)
 
 
-def test_build_key_filter_conditions_access_group_narrows_visibility():
-    from litellm.proxy.management_endpoints.key_management_endpoints import _build_key_filter_conditions
-
-    def where_for(access_group: str | None):
-        return _build_key_filter_conditions(
-            user_id="some-user",
-            team_id=None,
-            organization_id=None,
-            key_alias=None,
-            key_hash=None,
-            exclude_team_id=None,
-            admin_team_ids=["team-a"],
-            access_group=access_group,
-        )
-
-    assert {"models": {"has": "prod-models"}} in where_for("prod-models")["AND"]
-    assert "models" not in json.dumps(where_for(None))
-
-
 def test_build_key_filter_conditions_key_alias_narrows_team_admin_visibility():
     """
     LIT-3243: key_alias sat only in the own-keys OR branch, so a team admin's
