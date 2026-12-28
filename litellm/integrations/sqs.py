@@ -26,6 +26,7 @@ from litellm.constants import (
     DEFAULT_SQS_FLUSH_INTERVAL_SECONDS,
     SQS_API_VERSION,
     SQS_SEND_MESSAGE_ACTION,
+    SQS_SEND_TIMEOUT_SECONDS,
 )
 from litellm.integrations.batch_utils import is_retryable_status
 from litellm.integrations.custom_logger_v2.derivations import mapping
@@ -369,6 +370,7 @@ class SQSLogger(CustomBatchLogger, BaseAWSLLM):
             self.sqs_queue_url,
             data=body,
             headers=signed_headers,
+            timeout=SQS_SEND_TIMEOUT_SECONDS,
         )
         response.raise_for_status()
 

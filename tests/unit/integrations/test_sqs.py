@@ -14,6 +14,7 @@ import pytest
 import respx
 
 import litellm
+from litellm.constants import SQS_SEND_TIMEOUT_SECONDS
 from litellm.integrations.sqs import SQSLogger
 from litellm.types.utils import StandardLoggingPayload
 
@@ -399,6 +400,9 @@ async def test_flush_stops_sending_a_backlog_once_sqs_takes_none_of_a_batch(
     await logger.flush_queue()
 
     assert route.call_count == 2, "only the first batch of 2 should be tried while SQS is down"
+    assert all(call.request.extensions["timeout"]["read"] <= SQS_SEND_TIMEOUT_SECONDS for call in route.calls), (
+        "a send that SQS never answers must give up instead of holding the flush for the client's default timeout"
+    )
     assert logger.log_queue == backlog
 
     route.mock(return_value=httpx.Response(200))
