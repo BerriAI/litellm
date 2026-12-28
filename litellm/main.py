@@ -7044,6 +7044,7 @@ def embedding(
 
             if "token" in credentials:
                 optional_params["token"] = credentials["token"]
+            optional_params["zen_api_key"] = credentials["zen_api_key"]
 
             response = base_llm_http_handler.embedding(
                 model=model,

@@ -626,7 +626,7 @@ def rerank(
             )
         elif _custom_llm_provider == litellm.LlmProviders.WATSONX:
             credentials: Final = IBMWatsonXMixin.get_watsonx_credentials(
-                optional_params=dict(optional_params),
+                optional_params={**dict(optional_params), "zen_api_key": kwargs.get("zen_api_key")},
                 api_key=dynamic_api_key,
                 api_base=dynamic_api_base,
             )
@@ -636,10 +636,7 @@ def rerank(
 
             call_auth_params: Final = {
                 name: value
-                for name, value in (
-                    ("token", credentials.get("token")),
-                    ("zen_api_key", kwargs.get("zen_api_key")),
-                )
+                for name, value in (("token", credentials["token"]), ("zen_api_key", credentials["zen_api_key"]))
                 if value
             }
 

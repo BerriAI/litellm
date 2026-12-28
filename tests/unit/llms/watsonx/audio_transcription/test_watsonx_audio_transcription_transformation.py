@@ -5,16 +5,20 @@ Validates the WatsonX transcription response transformation.
 """
 
 import traceback
+from typing import Final
 from unittest.mock import MagicMock
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
+import respx
 from pydantic import ValidationError
 
 from litellm.llms.watsonx.audio_transcription.transformation import (
     IBMWatsonXAudioTranscriptionConfig,
 )
 from litellm.types.utils import TranscriptionResponse
+from litellm.llms.watsonx.common_utils import iam_token_cache
 
 
 class TestWatsonXAudioTranscription:
@@ -155,3 +159,30 @@ def test_transform_audio_transcription_response_keeps_a_non_json_body_out_of_the
         IBMWatsonXAudioTranscriptionConfig().transform_audio_transcription_response(raw_response)
 
     assert "sensitive" not in str(exc_info.value)
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize(
+    ("api_key", "expected_authorization"),
+    (("deployment-apikey", "Bearer iam-for-deployment-apikey"), (None, "Bearer env-token")),
+    ids=("own api key over env token", "env token fallback"),
+)
+def test_audio_transcription_authenticates_with_its_own_api_key_over_the_env_token(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, api_key: str | None, expected_authorization: str
+):
+    for env_name in ("WATSONX_ZENAPIKEY", "WATSONX_APIKEY", "WATSONX_API_KEY", "WX_API_KEY", "WATSONX_IAM_URL"):
+        monkeypatch.delenv(env_name, raising=False)
+    monkeypatch.setenv("WATSONX_TOKEN", "env-token")
+    iam_token_cache.flush_cache()
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json={"access_token": f"iam-for-{parse_qs(request.content.decode())['apikey'][0]}", "expires_in": 3600},
+        )
+    )
+
+    headers: Final = IBMWatsonXAudioTranscriptionConfig().validate_environment(
+        headers={}, model="ibm/model", messages=[], optional_params={}, litellm_params={}, api_key=api_key
+    )
+
+    assert headers["Authorization"] == expected_authorization

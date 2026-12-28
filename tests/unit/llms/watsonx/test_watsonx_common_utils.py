@@ -1,3 +1,4 @@
+import asyncio
 from typing import Final
 from unittest.mock import MagicMock, call, patch
 from urllib.parse import parse_qs
@@ -354,3 +355,161 @@ def test_a_url_param_never_redirects_the_host_credentials(
         send()
 
     assert caller_route.call_count == 0
+
+
+_TEXT_RESPONSE: Final = {
+    "model_id": "ibm/granite-3-8b-instruct",
+    "created_at": "2026-01-01T00:00:00.000Z",
+    "results": [{"generated_text": "ok", "generated_token_count": 1, "input_token_count": 1, "stop_reason": "eos_token"}],
+}
+_EMBEDDING_RESPONSE: Final = {"results": [{"embedding": [0.0, 1.0]}], "input_token_count": 1}
+_RERANK_RESPONSE: Final = {"results": [{"index": 0, "score": 0.5}], "input_token_count": 1}
+
+
+def _watsonx_routes(respx_mock: respx.MockRouter, host: str) -> respx.Route:
+    return respx_mock.route(host=host).mock(
+        side_effect=lambda request: httpx.Response(
+            200,
+            json=_CHAT_RESPONSE
+            if request.url.path.endswith("/chat")
+            else _TEXT_RESPONSE
+            if request.url.path.endswith("/generation")
+            else _EMBEDDING_RESPONSE
+            if request.url.path.endswith("/embeddings")
+            else _RERANK_RESPONSE,
+        )
+    )
+
+
+_ROUTES: Final = {
+    "chat": lambda **params: litellm.completion(
+        model="watsonx/ibm/granite-3-8b-instruct", messages=[{"role": "user", "content": "hi"}], **params
+    ),
+    "text completion": lambda **params: litellm.completion(
+        model="watsonx_text/ibm/granite-3-8b-instruct", messages=[{"role": "user", "content": "hi"}], **params
+    ),
+    "embedding": lambda **params: litellm.embedding(model="watsonx/ibm/slate-30m-english-rtrvr", input="hi", **params),
+    "rerank": lambda **params: litellm.rerank(model="watsonx/ibm/slate-rr", query="q", documents=["a"], **params),
+}
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", tuple(_ROUTES), ids=tuple(_ROUTES))
+@pytest.mark.parametrize(
+    ("credentials", "expected_authorization"),
+    (
+        ({"apikey": "caller-apikey"}, "Bearer iam-for-caller-apikey"),
+        ({"zen_api_key": "caller-zen"}, "ZenApiKey caller-zen"),
+        ({"token": "caller-token"}, "Bearer caller-token"),
+    ),
+    ids=("api key", "zen key", "token"),
+)
+def test_watsonx_credentials_are_the_calls_whole_credential(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route: str,
+    credentials: dict[str, str],
+    expected_authorization: str,
+):
+    _use_watsonx_env(
+        monkeypatch, {"WATSONX_TOKEN": "env-token", "WATSONX_APIKEY": "host-apikey", "WATSONX_URL": "https://wx.example"}
+    )
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    caller_route: Final = _watsonx_routes(respx_mock, "caller.example")
+
+    _ROUTES[route](token="call-token", watsonx_credentials={"url": "https://caller.example", **credentials})
+
+    sent: Final = caller_route.calls.last.request
+    assert sent.headers["authorization"] == expected_authorization
+    assert "caller-" not in sent.content.decode()
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("embedding", "rerank", "text completion"))
+@pytest.mark.parametrize(
+    "call_params",
+    ({"url": ""}, {"url": "https://caller.example", "api_base": "https://wx.example"}),
+    ids=("empty url", "url beside an api_base"),
+)
+def test_a_url_param_that_names_no_endpoint_is_ignored(
+    monkeypatch: pytest.MonkeyPatch, respx_mock: respx.MockRouter, route: str, call_params: dict[str, str]
+):
+    _use_watsonx_env(monkeypatch, {"WATSONX_APIKEY": "host-apikey", "WATSONX_URL": "https://wx.example"})
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    host_route: Final = _watsonx_routes(respx_mock, "wx.example")
+    caller_route: Final = _watsonx_routes(respx_mock, "caller.example")
+
+    _ROUTES[route](**call_params)
+
+    assert host_route.calls.last.request.headers["authorization"] == "Bearer iam-for-host-apikey"
+    assert '"url"' not in host_route.calls.last.request.content.decode()
+    assert caller_route.call_count == 0
+
+
+@pytest.mark.respx(assert_all_called=False)
+@pytest.mark.parametrize("route", ("chat", "embedding", "rerank"))
+@pytest.mark.parametrize(
+    ("deployment_credential", "caller_params", "expected_host", "expected_authorization"),
+    (
+        ({"token": "deploy-token"}, {"api_key": "caller-apikey"}, "wx.example", "Bearer iam-for-caller-apikey"),
+        ({"zen_api_key": "deploy-zen"}, {"api_key": "caller-apikey"}, "wx.example", "Bearer iam-for-caller-apikey"),
+        (
+            {"token": "deploy-token"},
+            {"api_key": "caller-apikey", "api_base": "https://caller.example"},
+            "caller.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        (
+            {"zen_api_key": "deploy-zen"},
+            {"api_key": "caller-apikey", "api_base": "https://caller.example"},
+            "caller.example",
+            "Bearer iam-for-caller-apikey",
+        ),
+        ({"token": "deploy-token"}, {}, "wx.example", "Bearer deploy-token"),
+        ({"zen_api_key": "deploy-zen"}, {}, "wx.example", "ZenApiKey deploy-zen"),
+    ),
+    ids=(
+        "caller key over deployment token",
+        "caller key over deployment zen key",
+        "caller endpoint never gets the deployment token",
+        "caller endpoint never gets the deployment zen key",
+        "deployment token without caller credentials",
+        "deployment zen key without caller credentials",
+    ),
+)
+def test_a_callers_credential_replaces_the_deployments_through_the_router(
+    monkeypatch: pytest.MonkeyPatch,
+    respx_mock: respx.MockRouter,
+    route: str,
+    deployment_credential: dict[str, str],
+    caller_params: dict[str, str],
+    expected_host: str,
+    expected_authorization: str,
+):
+    _use_watsonx_env(monkeypatch, {})
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    respx_mock.post("https://iam.cloud.ibm.com/identity/token").mock(side_effect=_iam_token_for_apikey)
+    routes: Final = {host: _watsonx_routes(respx_mock, host) for host in ("wx.example", "caller.example")}
+    model: Final = {
+        "chat": "watsonx/ibm/granite-3-8b-instruct",
+        "embedding": "watsonx/ibm/slate-30m-english-rtrvr",
+        "rerank": "watsonx/ibm/slate-rr",
+    }[route]
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": "wx",
+                "litellm_params": {"model": model, "api_base": "https://wx.example", **deployment_credential},
+            }
+        ]
+    )
+
+    if route == "chat":
+        router.completion(model="wx", messages=[{"role": "user", "content": "hi"}], **caller_params)
+    elif route == "embedding":
+        router.embedding(model="wx", input="hi", **caller_params)
+    else:
+        asyncio.run(router.arerank(model="wx", query="q", documents=["a"], **caller_params))
+
+    assert routes[expected_host].calls.last.request.headers["authorization"] == expected_authorization
+    assert all("deploy-" not in sent.request.headers["authorization"] for sent in routes["caller.example"].calls)

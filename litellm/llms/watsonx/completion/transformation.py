@@ -23,10 +23,13 @@ from ...base_llm.chat.transformation import BaseConfig
 from ..common_utils import (
     IBMWatsonXMixin,
     WatsonXAIError,
+    WatsonXCallAuth,
     aconvert_watsonx_messages_to_prompt,
     convert_watsonx_messages_to_prompt,
     get_api_params,
+    optional_str,
     reject_url_param,
+    with_watsonx_credentials,
 )
 
 if TYPE_CHECKING:
@@ -392,7 +395,7 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
 
     def resolve_chat_call_target(self, target: ChatCallTarget) -> ChatCallTarget:
         params: Final = target.optional_params
-        reject_url_param(params)
+        reject_url_param(params.pop("url", None), target.api_base)
         api_key: Final = (
             target.api_key
             or params.pop("apikey", None)
@@ -408,17 +411,18 @@ class IBMWatsonXAIConfig(IBMWatsonXMixin, BaseConfig):
             or get_secret_str("WX_URL")
             or get_secret_str("WML_URL")
         )
-        credentials: Final = params.pop("wx_credentials", params.pop("watsonx_credentials", None))
-        if not isinstance(credentials, Mapping):
-            return replace(target, api_key=api_key, api_base=api_base)
-        token: Final = credentials.get("token", credentials.get("watsonx_token"))
-        if token is not None:
-            params["token"] = token
-        return replace(
-            target,
-            api_key=credentials.get("apikey", credentials.get("api_key", api_key)),
-            api_base=credentials.get("url", api_base),
+        auth: Final = with_watsonx_credentials(
+            params.pop("wx_credentials", params.pop("watsonx_credentials", None)),
+            WatsonXCallAuth(
+                api_key=optional_str(api_key),
+                api_base=optional_str(api_base),
+                token=optional_str(params.get("token")),
+                zen_api_key=optional_str(params.get("zen_api_key")),
+            ),
         )
+        params["token"] = auth.token
+        params["zen_api_key"] = auth.zen_api_key
+        return replace(target, api_key=auth.api_key, api_base=auth.api_base)
 
 
 class WatsonxTextCompletionResponseIterator(BaseModelResponseIterator):

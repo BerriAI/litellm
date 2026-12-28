@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Final
+from typing import Final, cast
 
 import httpx
 
@@ -8,7 +8,13 @@ from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 from litellm.types.utils import CustomStreamingDecoder, ModelResponse
 
 from ...openai_like.chat.handler import OpenAILikeChatHandler
-from ..common_utils import get_api_params
+from ..common_utils import (
+    WatsonXCallAuth,
+    get_api_params,
+    optional_str,
+    watsonx_authorization_header,
+    with_watsonx_credentials,
+)
 from .transformation import IBMWatsonXChatConfig
 
 watsonx_chat_transformation: Final = IBMWatsonXChatConfig()
@@ -42,15 +48,34 @@ class WatsonXChatHandler(OpenAILikeChatHandler):
         streaming_decoder: CustomStreamingDecoder | None = None,
         fake_stream: bool = False,
     ):
+        call_params: Final = cast(  # cast-ok: the caller's optional_params dict is untyped, popped here as plain values
+            "dict[str, object]", optional_params
+        )
+        credentials: Final = call_params.pop("wx_credentials", call_params.pop("watsonx_credentials", None))
+        auth: Final = with_watsonx_credentials(
+            credentials,
+            WatsonXCallAuth(
+                api_key=api_key,
+                api_base=api_base,
+                token=optional_str(call_params.get("token")),
+                zen_api_key=optional_str(call_params.get("zen_api_key")),
+            ),
+        )
+        call_headers: Final = headers or {}
+        credential_headers: Final = (
+            {"Authorization": watsonx_authorization_header(auth.token, auth.zen_api_key, auth.api_key)}
+            if credentials is not None and "Authorization" not in call_headers
+            else {}
+        )
         api_params: Final = get_api_params(params=optional_params, model=model)
 
         ## UPDATE HEADERS
         headers = watsonx_chat_transformation.validate_environment(
-            headers=headers or {},
+            headers={**call_headers, **credential_headers},
             model=model,
             messages=messages,
             optional_params=optional_params,
-            api_key=api_key,
+            api_key=auth.api_key,
             litellm_params=litellm_params,
         )
 
@@ -63,8 +88,8 @@ class WatsonXChatHandler(OpenAILikeChatHandler):
 
         ## GET API URL
         api_base = watsonx_chat_transformation.get_complete_url(
-            api_base=api_base,
-            api_key=api_key,
+            api_base=auth.api_base,
+            api_key=auth.api_key,
             model=model,
             optional_params=optional_params,
             litellm_params=litellm_params,
@@ -80,7 +105,7 @@ class WatsonXChatHandler(OpenAILikeChatHandler):
             model_response=model_response,
             print_verbose=print_verbose,
             encoding=encoding,
-            api_key=api_key,
+            api_key=auth.api_key,
             logging_obj=logging_obj,
             optional_params=optional_params,
             acompletion=acompletion,

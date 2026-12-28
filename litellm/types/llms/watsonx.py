@@ -1,6 +1,6 @@
 from enum import Enum
 
-from typing_extensions import NotRequired, TypedDict
+from typing_extensions import NotRequired, ReadOnly, TypedDict
 
 
 class WatsonXAPIParams(TypedDict):
@@ -10,9 +10,10 @@ class WatsonXAPIParams(TypedDict):
 
 
 class WatsonXCredentials(TypedDict):
-    api_key: str | None
+    api_key: ReadOnly[str | None]
     api_base: str
     token: str | None
+    zen_api_key: ReadOnly[str | None]
 
 
 class WatsonXAudioTranscriptionRequestBody(TypedDict):

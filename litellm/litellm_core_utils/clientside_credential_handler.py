@@ -71,6 +71,10 @@ def _admin_config_fields_to_clear_on_base_override() -> list[str]:
         # ``api_base`` for the same reason as the OCI entries above.
         "nvcf_function_id",
         "use_ssl",
+        "token",
+        "zen_api_key",
+        "watsonx_credentials",
+        "wx_credentials",
         # Server-owned federation and OAuth token-exchange fields, restated here from
         # server_owned_wif_litellm_params the same way azure_ad_token above is restated
         # despite also being declared on CredentialLiteLLMParams (hence covered by
@@ -91,6 +95,18 @@ def is_clientside_credential(request_kwargs: Mapping[str, object]) -> bool:
     Check if the credential is a clientside credential.
     """
     return any(not is_blank_credential(request_kwargs.get(key)) for key in clientside_credential_keys)
+
+
+_CREDENTIALS_OUTRANKING_API_KEY: Final = ("token", "zen_api_key")
+
+
+def without_credentials_the_caller_replaced(
+    deployment_params: Mapping[str, object], request: Mapping[str, object]
+) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
+    caller_credentials: Final = (*clientside_credential_keys, *_CREDENTIALS_OUTRANKING_API_KEY)
+    if all(is_blank_credential(request.get(key)) for key in caller_credentials):
+        return dict(deployment_params)
+    return {key: value for key, value in deployment_params.items() if key not in _CREDENTIALS_OUTRANKING_API_KEY}
 
 
 CONFIGURABLE_CREDENTIAL_KEYS: Final = (*clientside_credential_keys, "litellm_credential_name", "organization")

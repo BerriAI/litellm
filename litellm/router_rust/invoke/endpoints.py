@@ -34,6 +34,7 @@ from litellm.litellm_core_utils.batch_utils import get_router_metadata_variable_
 from litellm.litellm_core_utils.clientside_credential_handler import (
     UPSTREAM_BOUND_PARAMS,
     blank_request_credentials_over_configured,
+    without_credentials_the_caller_replaced,
 )
 from litellm.litellm_core_utils.core_helpers import (
     independent_snapshot,  # pyright: ignore[reportUnknownVariableType]  # the shared helper uses untyped dicts
@@ -1028,9 +1029,9 @@ _VECTOR_STORE_SEARCH_OPS: Final = frozenset({"vector_stores.main.asearch", "vect
 
 
 def _deployment_params(
-    plan: Plan, deployment: Mapping[str, object]
+    plan: Plan, deployment: Mapping[str, object], request: Mapping[str, object]
 ) -> dict[str, object]:  # mutable-ok: the attempt's own copy of the deployment params
-    params: Final = as_dict(deployment.get("litellm_params"))
+    params: Final = without_credentials_the_caller_replaced(as_dict(deployment.get("litellm_params")), request)
     return as_dict(store_search_params(params)) if plan.host_op in _VECTOR_STORE_SEARCH_OPS else params
 
 
@@ -1085,7 +1086,7 @@ def _attempt_call(
     shaping: Final = core.shaping
     kwargs: Final = without(request, *ROUTING_KEYS)
     named: Final = {name: kwargs.pop(name) for name in plan.named if name in kwargs}
-    data: Final = _deployment_params(plan, deployment)
+    data: Final = _deployment_params(plan, deployment, kwargs)
     model_name: Final = str(data.get("model"))
     _validate_decisions_connection(plan, data, request)
     caching: Final = shaping.cache_responses
