@@ -189,7 +189,9 @@ def test_personal_route_under_a_server_root_path_still_counts_as_client_oauth(mo
             "type": "http",
             "method": "POST",
             "path": "/gateway/anthropic/claude-code/personal/v1/messages",
-            "headers": [(b"authorization", b"Bearer sk-ant-oat01-subscription")],
+            "headers": [
+                (b"authorization", ("Bearer " + ANTHROPIC_OAUTH_TOKEN_PREFIX + secrets.token_urlsafe(16)).encode())
+            ],
         }
     )
     assert asyncio.run(anthropic_route_uses_client_oauth(request, UserAPIKeyAuth(user_id="owner"))) is True
