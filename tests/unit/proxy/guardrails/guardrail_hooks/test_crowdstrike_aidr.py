@@ -1,3 +1,4 @@
+import functools
 import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -1893,3 +1894,94 @@ async def test_structured_rewrite_lands_on_shapes_the_flat_path_cannot_align(
 
     assert data["input"] == redacted_input, case
     assert data["instructions"] == "be terse", case
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("input_type", "inputs", "scanned"),
+    [
+        ("request", {"structured_messages": [{"role": "user", "content": "abc\x00def"}]}, "abc def"),
+        (
+            "request",
+            {"structured_messages": [{"role": "user", "content": [{"type": "text", "text": "abc\x00def"}]}]},
+            "abc def",
+        ),
+        (
+            "request",
+            {
+                "structured_messages": [
+                    {"role": "user", "content": "first"},
+                    {"role": "tool", "tool_call_id": "t1", "content": "ELF\x00\x00binary"},
+                ]
+            },
+            "ELF  binary",
+        ),
+        (
+            "request",
+            {
+                "structured_messages": [{"role": "user", "content": "hi"}],
+                "tools": [{"type": "function", "function": {"name": "f", "description": "abc\x00def"}}],
+            },
+            "abc def",
+        ),
+        ("request", {"texts": ["clean", "abc\x00def"]}, "abc def"),
+        ("response", {"texts": ["abc\x00def"]}, "abc def"),
+    ],
+    ids=["string-content", "text-block", "later-tool-message", "tool-definition", "later-text", "response-text"],
+)
+async def test_apply_guardrail_sends_aidr_nuls_as_spaces_and_returns_the_original(
+    input_type: str, inputs: GenericGuardrailAPIInputs, scanned: str
+) -> None:
+    sent: Final[list[bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"result": {"blocked": False, "transformed": False}}, request=request)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler: Final = AsyncHTTPHandler()
+        handler.client = client
+        guardrail: Final = CrowdStrikeAIDRHandler(
+            mode="pre_call",
+            guardrail_name="crowdstrike-aidr-guard",
+            api_key="<API_KEY>",
+            api_base="https://api.crowdstrike.com/aidr/aiguard",
+            async_handler=handler,
+        )
+        result: Final = await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type=input_type)
+
+    assert len(sent) == 1
+    assert "\\u0000" not in sent[0].decode()
+    assert scanned in sent[0].decode()
+    assert result is inputs
+
+
+@pytest.mark.asyncio
+async def test_apply_guardrail_sends_aidr_tool_text_nested_past_the_depth_bound() -> None:
+    sent: Final[list[bytes]] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        sent.append(request.content)
+        return httpx.Response(200, json={"result": {"blocked": False, "transformed": False}}, request=request)
+
+    nested: Final = functools.reduce(
+        lambda inner, _: {"properties": {"x": inner}}, range(60), {"description": "deep tool text"}
+    )
+    inputs: Final[GenericGuardrailAPIInputs] = {
+        "structured_messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "f", "parameters": nested}}],
+    }
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        handler: Final = AsyncHTTPHandler()
+        handler.client = client
+        guardrail: Final = CrowdStrikeAIDRHandler(
+            mode="pre_call",
+            guardrail_name="crowdstrike-aidr-guard",
+            api_key="<API_KEY>",
+            api_base="https://api.crowdstrike.com/aidr/aiguard",
+            async_handler=handler,
+        )
+        await guardrail.apply_guardrail(inputs=inputs, request_data={}, input_type="request")
+
+    assert len(sent) == 1
+    assert "deep tool text" in sent[0].decode()

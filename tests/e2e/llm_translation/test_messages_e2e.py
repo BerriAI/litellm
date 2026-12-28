@@ -37,7 +37,7 @@ from anthropic.types import (
 from e2e_config import (
     PROVIDER_EDGE_ADVERTISE_HOST,
     PROVIDER_EDGE_BIND_HOST,
-    STREAM_MIN_LEAD_SECONDS,
+    STREAM_MIN_LEAD_SHARE,
     provider_edge_base,
     provider_paces_stream,
     unique_marker,
@@ -206,9 +206,11 @@ class TestAnthropicMessages:
         Asserts what the proxy controls: the event grammar (usage between the last
         content delta and ``message_stop``) and, on the clock, that the relay is
         incremental. How many deltas a reply is split into is the provider's choice, so
-        the first content delta must instead reach the client well before
-        ``message_stop``, which a buffered response cannot do. Replay serves chunks back
-        to back, so only live and record runs judge the timing."""
+        the first content delta must instead reach the client with a share of the
+        response's own duration still to come before ``message_stop``, which holds at
+        any provider speed and which a buffered response, one burst at the end, cannot
+        do. Replay serves chunks back to back, so only live and record runs judge the
+        timing."""
         model, key = _register(proxy, resources)
         client = sdk.anthropic(key)
 
@@ -249,10 +251,11 @@ class TestAnthropicMessages:
         first_delta_at: Final = arrivals[delta_positions[0]][1]
         stop_at: Final = arrivals[stop_position][1]
         if provider_paces_stream():
-            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SECONDS, (
+            assert stop_at - first_delta_at >= STREAM_MIN_LEAD_SHARE * stop_at, (
                 f"first content delta reached the client {first_delta_at:.2f}s after the request "
                 f"and message_stop {stop_at:.2f}s after it; a relayed stream shows the first delta "
-                f"at least {STREAM_MIN_LEAD_SECONDS}s before the end, so the response was buffered"
+                f"with at least {STREAM_MIN_LEAD_SHARE:.0%} of that time still to come, so the "
+                f"response was buffered"
             )
 
     @pytest.mark.covers("llm.messages.anthropic.tool_use.nonstream.works")

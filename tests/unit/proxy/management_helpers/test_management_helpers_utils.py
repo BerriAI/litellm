@@ -426,6 +426,52 @@ async def test_handle_budget_for_entity_updates_with_existing_budget_id_in_reque
 
 
 @pytest.mark.parametrize(
+    ("request_fields", "expects_reset_at"),
+    cast(
+        Sequence[tuple[Mapping[str, object], bool]],
+        (
+            ({"max_budget": 5, "budget_duration": "30d"}, True),
+            ({"max_budget": 5}, False),
+            ({"max_budget": 5, "budget_duration": "2mo"}, False),
+            ({"max_budget": 5, "budget_duration": "abc"}, False),
+            ({"max_budget": 5, "budget_duration": "0d"}, False),
+        ),
+    ),
+)
+@pytest.mark.asyncio
+async def test_handle_budget_for_entity_sets_reset_time_on_new_budget_with_duration(
+    request_fields: Mapping[str, object], expects_reset_at: bool
+) -> None:
+    from litellm.proxy.management_helpers.utils import handle_budget_for_entity
+    from litellm.proxy.utils import jsonify_object
+    from litellm.types.tag_management import TagNewRequest
+
+    budget_create: Final = AsyncMock(return_value=SimpleNamespace(budget_id="new-budget"))
+    db: Final = SimpleNamespace(litellm_budgettable=SimpleNamespace(create=budget_create))
+    prisma_client: Final = cast(PrismaClient, SimpleNamespace(db=db, writer_db=db, jsonify_object=jsonify_object))
+    created_after: Final = datetime.now(timezone.utc)
+
+    budget_id: Final = await handle_budget_for_entity(
+        data=TagNewRequest.model_validate({"name": "budget-tag", **request_fields}),
+        existing_budget_id=None,
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        prisma_client=prisma_client,
+        litellm_proxy_admin_name="admin",
+    )
+
+    assert budget_id == "new-budget"
+    create_args: Final = budget_create.await_args
+    assert create_args is not None
+    budget_data: Final = cast(Mapping[str, object], create_args.kwargs["data"])
+    if not expects_reset_at:
+        assert "budget_reset_at" not in budget_data
+        return
+    reset_at: Final = budget_data["budget_reset_at"]
+    assert isinstance(reset_at, datetime)
+    assert reset_at > created_after
+
+
+@pytest.mark.parametrize(
     ("request_fields", "cleared_budget_fields", "should_update", "expected_max_budget"),
     cast(
         Sequence[tuple[Mapping[str, object], frozenset[str], bool, float | None]],
@@ -1762,3 +1808,38 @@ async def test_add_new_member_gives_a_new_user_the_default_budget_windows(new_me
         in (resets_before_call[window["budget_duration"]], resets_after_call[window["budget_duration"]])
         for window in windows
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_max_budget",
+    [{"openai/gpt-4o-mini": {"max_budget": 1.0, "budget_duration": "1d"}}, None],
+    ids=["model-keyed-dict", "none"],
+)
+async def test_clone_team_default_budget_writes_model_max_budget_as_json_text(
+    model_max_budget: Mapping[str, object] | None,
+) -> None:
+    """model_max_budget uses keys like openai/gpt-4o-mini, which aren't GraphQL names, so it goes in as JSON text."""
+    from litellm.proxy.management_helpers.utils import _clone_team_default_budget_for_member
+
+    budget_table: Final = MagicMock()
+    budget_table.find_unique = AsyncMock(
+        return_value=LiteLLM_BudgetTable(budget_id="default", max_budget=5.0, model_max_budget=model_max_budget)
+    )
+    budget_table.create = AsyncMock(return_value=SimpleNamespace(budget_id="clone"))
+
+    budget_id: Final = await _clone_team_default_budget_for_member(
+        prisma_client=MagicMock(),
+        default_team_budget_id="default",
+        user_api_key_dict=UserAPIKeyAuth(user_id="admin"),
+        litellm_proxy_admin_name="admin",
+        tx=SimpleNamespace(litellm_budgettable=budget_table),
+    )
+
+    assert budget_id == "clone"
+    written: Final = budget_table.create.await_args.kwargs["data"]
+    if model_max_budget is None:
+        assert "model_max_budget" not in written
+    else:
+        assert written["model_max_budget"] == json.dumps(model_max_budget)
+    assert written["max_budget"] == 5.0

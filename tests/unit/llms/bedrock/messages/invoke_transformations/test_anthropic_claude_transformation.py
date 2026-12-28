@@ -34,6 +34,7 @@ from litellm.llms.bedrock.messages.invoke_transformations.anthropic_claude_trans
     AmazonAnthropicClaudeMessagesConfig,
 )
 from litellm.llms.custom_httpx.http_handler import HTTPHandler
+from tests.unit.conftest import write_cost_map_field
 
 REASONING_BODY_ADAPTER: Final = TypeAdapter(dict[str, object])
 
@@ -738,8 +739,6 @@ def test_bedrock_messages_forwards_output_config_with_output_format():
 def test_bedrock_messages_converts_output_config_format_to_inline_schema():
     """Without native structured-output support, ``output_config.format`` falls back
     to the inline schema so Bedrock does not see an unknown nested key."""
-    from unittest.mock import patch
-
     from litellm.types.router import GenericLiteLLMParams
 
     cfg = AmazonAnthropicClaudeMessagesConfig()
@@ -756,17 +755,13 @@ def test_bedrock_messages_converts_output_config_format_to_inline_schema():
         },
     }
 
-    with patch(
-        "litellm.llms.bedrock.common_utils._bedrock_model_supports",
-        side_effect=lambda _model, key, *_: key == "supports_output_config",
-    ):
-        result = cfg.transform_anthropic_messages_request(
-            model="anthropic.claude-opus-4-7",
-            messages=messages,
-            anthropic_messages_optional_request_params=optional_params,
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+    result = cfg.transform_anthropic_messages_request(
+        model="us-gov.anthropic.claude-fable-5-1",
+        messages=messages,
+        anthropic_messages_optional_request_params=optional_params,
+        litellm_params=GenericLiteLLMParams(model_info={"supports_native_structured_output": False}),
+        headers={},
+    )
 
     assert result.get("output_config") == {"effort": "xhigh"}
     assert "output_format" not in result
@@ -811,8 +806,6 @@ def test_bedrock_messages_normalizes_output_config_effort_for_opus(model, expect
 def test_bedrock_messages_does_not_mutate_callers_messages_when_embedding_schema():
     """Inline-schema embedding must not mutate the caller's ``messages`` list,
     message dicts, or content list."""
-    from unittest.mock import patch
-
     from litellm.types.router import GenericLiteLLMParams
 
     cfg = AmazonAnthropicClaudeMessagesConfig()
@@ -828,17 +821,13 @@ def test_bedrock_messages_does_not_mutate_callers_messages_when_embedding_schema
         },
     }
 
-    with patch(
-        "litellm.llms.bedrock.common_utils._bedrock_model_supports",
-        side_effect=lambda _model, key, *_: key == "supports_output_config",
-    ):
-        result = cfg.transform_anthropic_messages_request(
-            model="anthropic.claude-opus-4-7",
-            messages=caller_messages,
-            anthropic_messages_optional_request_params=optional_params,
-            litellm_params=GenericLiteLLMParams(),
-            headers={},
-        )
+    result = cfg.transform_anthropic_messages_request(
+        model="us-gov.anthropic.claude-fable-5-1",
+        messages=caller_messages,
+        anthropic_messages_optional_request_params=optional_params,
+        litellm_params=GenericLiteLLMParams(model_info={"supports_native_structured_output": False}),
+        headers={},
+    )
 
     assert caller_messages == [{"role": "user", "content": [{"type": "text", "text": "Hello"}]}]
     assert caller_message == {
@@ -1646,6 +1635,72 @@ def test_bedrock_clear_thinking_keeps_enabled_for_non_adaptive_models():
     assert "output_config" not in request
 
 
+def test_bedrock_invoke_transform_forwards_client_interleaved_thinking_beta(local_beta_headers_config: None) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 400 "`max_tokens` must be greater than `thinking.budget_tokens`" to a
+    Haiku 4.5 request with a 3000 budget and max_tokens 2000, and 200 once the client's interleaved beta reached it."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 2000,
+            "stream": False,
+            "thinking": {"type": "enabled", "budget_tokens": 3000},
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={"anthropic-beta": "interleaved-thinking-2025-05-14"},
+    )
+
+    assert "interleaved-thinking-2025-05-14" in result["anthropic_beta"]
+
+
+CLEAR_THINKING_WITHOUT_THINKING: Final = {
+    "max_tokens": 32000,
+    "stream": False,
+    "context_management": {"edits": [{"type": "clear_thinking_20251015", "keep": "all"}]},
+}
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5-v1:0", "us.anthropic.claude-opus-4-8"])
+def test_bedrock_invoke_adds_no_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    """The client sent no interleaved beta, so the thinking LiteLLM turns on for a clear_thinking edit must not make
+    Claude think between tool calls on Bedrock Invoke."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result["thinking"]["type"] in ("enabled", "adaptive")
+    assert "interleaved-thinking-2025-05-14" not in (result.get("anthropic_beta") or [])
+
+
+@pytest.mark.parametrize("model", ["anthropic.claude-opus-4-5", "anthropic.claude-opus-4-8"])
+def test_bedrock_mantle_still_adds_the_interleaved_beta_to_the_thinking_clear_thinking_turns_on(
+    local_beta_headers_config: None, model: str
+) -> None:
+    from litellm.llms.bedrock.messages.mantle_transformation import AmazonMantleMessagesConfig
+    from litellm.types.router import GenericLiteLLMParams
+
+    sent_headers: Final[dict[str, str]] = {}  # mutable-ok: Mantle moves the betas into the headers it is handed
+    AmazonMantleMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params=copy.deepcopy(CLEAR_THINKING_WITHOUT_THINKING),
+        litellm_params=GenericLiteLLMParams(),
+        headers=sent_headers,
+    )
+
+    assert "interleaved-thinking-2025-05-14" in sent_headers["anthropic-beta"].split(",")
+
+
 def test_bedrock_invoke_transform_emits_adaptive_thinking_for_opus_4_8():
     """End-to-end: a Claude Code clear_thinking payload (no ``thinking`` field) on
     Opus 4.8 must produce a Bedrock Invoke body with adaptive thinking and an
@@ -1669,6 +1724,36 @@ def test_bedrock_invoke_transform_emits_adaptive_thinking_for_opus_4_8():
 
     assert result["thinking"] == {"type": "adaptive"}
     assert result["output_config"]["effort"] == "low"
+
+
+@pytest.mark.parametrize(
+    "thinking_params",
+    [
+        pytest.param({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, id="adaptive-effort"),
+        pytest.param({"reasoning_effort": "none"}, id="reasoning-effort-none"),
+    ],
+)
+def test_bedrock_invoke_keeps_thinking_for_clear_thinking_edit_when_base_drops_thinking(
+    thinking_params: dict[str, object],
+) -> None:
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model="anthropic.claude-opus-4-5-20251101-v1:0",
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={
+            "max_tokens": 32000,
+            **thinking_params,
+            "context_management": {
+                "edits": [{"type": "clear_thinking_20251015", "keep": "all"}, {"type": "clear_tool_uses_20250919"}]
+            },
+        },
+        litellm_params=GenericLiteLLMParams(),
+        headers={},
+    )
+
+    assert result["thinking"] == {"type": "enabled", "budget_tokens": BEDROCK_MIN_THINKING_BUDGET_TOKENS}
+    assert result["context_management"] == {"edits": [{"type": "clear_tool_uses_20250919"}]}
 
 
 def test_bedrock_invoke_transform_normalizes_system_role_message_into_system():
@@ -2034,6 +2119,53 @@ def test_bedrock_invoke_drops_the_server_side_fallback_beta_under_drop_params_wh
     )
 
     assert result.get("anthropic_beta", []) == expected_betas
+
+
+THINKING_TOKEN_COUNT_BETA: Final = "thinking-token-count-2026-05-13"
+
+
+@pytest.mark.parametrize(
+    ("model", "litellm_params", "forwarded"),
+    [
+        pytest.param(BEDROCK_HAIKU_4_5, {}, True, id="haiku_4_5"),
+        pytest.param("us.anthropic.claude-sonnet-4-6", {}, True, id="sonnet_4_6"),
+        pytest.param("global.anthropic.claude-opus-5-6", {}, True, id="opus_5_6"),
+        pytest.param(f"invoke/{BEDROCK_HAIKU_4_5}", {}, True, id="invoke_routed_haiku_4_5"),
+        pytest.param(BEDROCK_OPUS_4_1, {}, False, id="opus_4_1"),
+        pytest.param(
+            "us.anthropic.claude-sonnet-4-6",
+            {"model_info": {"supports_thinking_token_count": False}},
+            False,
+            id="deployment_turns_it_off",
+        ),
+        pytest.param(
+            BEDROCK_OPUS_4_1,
+            {"model_info": {"supports_thinking_token_count": True}},
+            True,
+            id="deployment_turns_it_on",
+        ),
+    ],
+)
+def test_bedrock_invoke_forwards_the_thinking_token_count_beta_only_where_the_model_takes_it(
+    local_model_cost_map: None,
+    local_beta_headers_config: None,
+    model: str,
+    litellm_params: Mapping[str, object],
+    forwarded: bool,
+) -> None:
+    """On 2026-12-23 Bedrock Invoke answered 200 to thinking-token-count-2026-05-13 on every Claude 4.5 and newer
+    model and 400 invalid beta flag on Opus 4.1. The beta adds estimated_tokens to streamed thinking."""
+    from litellm.types.router import GenericLiteLLMParams
+
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=model,
+        messages=[{"role": "user", "content": "hi"}],
+        anthropic_messages_optional_request_params={"max_tokens": 256, "stream": True},
+        litellm_params=GenericLiteLLMParams(**litellm_params),
+        headers={"anthropic-beta": THINKING_TOKEN_COUNT_BETA},
+    )
+
+    assert (THINKING_TOKEN_COUNT_BETA in result.get("anthropic_beta", [])) is forwarded
 
 
 def test_bedrock_invoke_transform_converts_mid_conversation_system_for_older_claude(local_model_cost_map):
@@ -2686,7 +2818,7 @@ def test_bedrock_messages_thinking_shape_follows_exact_bedrock_entry_flag(local_
     assert result.get("thinking") == {"type": "adaptive", "display": "summarized"}
     assert result.get("output_config") == {"effort": "medium"}
 
-    monkeypatch.setitem(litellm.model_cost[model], "supports_adaptive_thinking", False)
+    write_cost_map_field(monkeypatch, model, "supports_adaptive_thinking", False)
     litellm.get_model_info.cache_clear()
 
     flipped = transform()
@@ -2845,6 +2977,31 @@ def test_bedrock_messages_forwards_output_config_format_natively(local_model_cos
     assert "zebra_count" not in json.dumps(result["messages"])
 
 
+@pytest.mark.parametrize("base_model", ["anthropic.claude-opus-5", "bedrock/us.anthropic.claude-opus-5"])
+def test_bedrock_messages_profile_arn_takes_native_output_from_its_base_model(local_model_cost_map, base_model):
+    from litellm.types.router import GenericLiteLLMParams
+
+    schema_format: Final = {
+        "type": "json_schema",
+        "schema": {
+            "type": "object",
+            "properties": {"zebra_count": {"type": "integer"}},
+            "required": ["zebra_count"],
+            "additionalProperties": False,
+        },
+    }
+    result: Final = AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
+        model=BEDROCK_PROFILE_ARN,
+        messages=[{"role": "user", "content": [{"type": "text", "text": "count the zebras"}]}],
+        anthropic_messages_optional_request_params={"max_tokens": 100, "output_config": {"format": schema_format}},
+        litellm_params=GenericLiteLLMParams(base_model=base_model),
+        headers={},
+    )
+
+    assert result.get("output_config", {}).get("format") == schema_format
+    assert "zebra_count" not in json.dumps(result["messages"])
+
+
 def test_bedrock_messages_inlines_schema_for_a_profile_without_native_output(set_native_structured_output):
     """On a profile without native structured output the schema falls back to the
     inline-text path instead of a deterministic 400."""
@@ -2873,7 +3030,11 @@ def test_bedrock_messages_inlines_schema_for_a_profile_without_native_output(set
     assert json.loads(last_content[-1]["text"]) == schema
 
 
-def _bedrock_messages_request_with_schema(model: str, schema: Mapping[str, object]) -> Mapping[str, object]:
+def _bedrock_messages_request_with_schema(
+    model: str,
+    schema: Mapping[str, object],
+    model_info: dict[str, object] | None = None,
+) -> Mapping[str, object]:
     from litellm.types.router import GenericLiteLLMParams
 
     return AmazonAnthropicClaudeMessagesConfig().transform_anthropic_messages_request(
@@ -2883,7 +3044,7 @@ def _bedrock_messages_request_with_schema(model: str, schema: Mapping[str, objec
             "max_tokens": 100,
             "output_config": {"format": {"type": "json_schema", "schema": schema}},
         },
-        litellm_params=GenericLiteLLMParams(),
+        litellm_params=GenericLiteLLMParams(model_info=model_info),
         headers={},
     )
 
@@ -2956,13 +3117,14 @@ MESSAGES_OPEN_OBJECT_SCHEMA: Final = {
 @pytest.mark.parametrize(
     "schema", [MESSAGES_TREE_SCHEMA, MESSAGES_OPEN_OBJECT_SCHEMA], ids=["recursive", "open-object"]
 )
-def test_bedrock_messages_schema_native_output_cannot_hold_is_inlined_on_a_bedrock_native_profile(
-    set_native_structured_output, schema
-):
-    model: Final = "us.anthropic.claude-sonnet-5"
-    set_native_structured_output(model, "bedrock")
+def test_bedrock_messages_schema_is_inlined_when_native_output_is_disabled(schema):
+    model: Final = "us-gov.anthropic.claude-fable-5-1"
 
-    result: Final = _bedrock_messages_request_with_schema(model, schema)
+    result: Final = _bedrock_messages_request_with_schema(
+        model,
+        schema,
+        model_info={"supports_native_structured_output": False},
+    )
 
     assert "output_config" not in result
     assert json.loads(result["messages"][-1]["content"][-1]["text"]) == schema
@@ -3532,8 +3694,6 @@ _ANTHROPIC_MESSAGE: Final = {
     "stop_sequence": None,
     "usage": {"input_tokens": 1, "output_tokens": 1},
 }
-
-
 # Bedrock's 400 bodies for requests past Claude's strict tool limits, seen live on us.anthropic.claude-sonnet-4-6 on 2026-10-29
 
 

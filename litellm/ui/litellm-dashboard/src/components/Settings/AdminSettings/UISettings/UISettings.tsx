@@ -20,6 +20,7 @@ import { Label } from "@/components/ui/label";
 import PageVisibilitySettings from "./PageVisibilitySettings";
 import BackgroundChatSettings from "./BackgroundChatSettings";
 import { productNames } from "@/i18n/untranslated/productNames";
+import { isProxyAdminRole } from "@/utils/roles";
 
 const ariaAccessValues = ["none", "own_usage", "own_and_team_usage"] as const;
 
@@ -66,7 +67,7 @@ function moyaiStatusLabel(t: TFunction, isEnabled: boolean, url: string | null):
 export default function UISettings() {
   const { t } = useTranslation();
   const term = useTerminology();
-  const { accessToken } = useAuthorized();
+  const { accessToken, userRole, isViewOnly } = useAuthorized();
   const { data, isLoading, isError, error } = useUISettings();
   const { mutate: updateSettings, isPending: isUpdating, error: updateError } = useUpdateUISettings(accessToken);
 
@@ -74,9 +75,14 @@ export default function UISettings() {
   const property = schema?.properties?.disable_model_add_for_internal_users;
   const disableTeamAdminDeleteProperty = schema?.properties?.disable_team_admin_delete_team_user;
   const requireAuthForPublicAIHubProperty = schema?.properties?.require_auth_for_public_ai_hub;
+  const showAgentsAndMcp = schema?.properties?.show_agents_and_mcp_on_public_ai_hub;
+  const showAgentsAndMcpConfigOwned = data?.source?.show_agents_and_mcp_on_public_ai_hub === "config";
+  const canEditPublicHub = isProxyAdminRole(userRole) && !isViewOnly;
+  const showAgentsAndMcpLabel = term(t("adminPanel.uiSettings.settings.showAgentsAndMcpOnPublicAIHub.label"));
   const forwardClientHeadersProperty = schema?.properties?.forward_client_headers_to_llm_api;
   const forwardLLMProviderAuthHeadersProperty = schema?.properties?.forward_llm_provider_auth_headers;
   const enableChatUIProperty = schema?.properties?.enable_chat_ui;
+  const enableNewChatUIProperty = schema?.properties?.enable_new_chat_ui;
   const enableMoyaiUIProperty = schema?.properties?.enable_moyai_ui;
   const enabledPagesProperty = schema?.properties?.enabled_ui_pages_internal_users;
   const disableAgentsProperty = schema?.properties?.disable_agents_for_internal_users;
@@ -85,11 +91,14 @@ export default function UISettings() {
   const allowVectorStoresTeamAdminsProperty = schema?.properties?.allow_vector_stores_for_team_admins;
   const scopeUserSearchProperty = schema?.properties?.scope_user_search_to_org;
   const disableCustomApiKeysProperty = schema?.properties?.disable_custom_api_keys;
+  const uiThemeImageUploadsProperty = schema?.properties?.enable_ui_theme_image_uploads;
+  const uiThemeImageUploadsConfigOwned = data?.source?.enable_ui_theme_image_uploads === "config";
   const values = data?.values ?? {};
   const usageRange = getUsageTimeRangeOption(values.usage_default_time_range).settingValue;
   const usageRangeConfigOwned = data?.source?.usage_default_time_range === "config";
   const ariaConfigOwned = data?.source?.disable_aria === "config";
   const ariaAccessConfigOwned = data?.source?.aria_internal_user_access === "config";
+  const blogPostsConfigOwned = data?.source?.disable_blog_posts === "config";
   const moyaiUrl = (values.moyai_url as string | undefined) ?? null;
   const isMoyaiEnabled = values.enable_moyai_ui !== false;
   const moyaiConfigOwned = data?.source?.enable_moyai_ui === "config";
@@ -181,6 +190,20 @@ export default function UISettings() {
     );
   };
 
+  const handleToggleEnableNewChatUI = (checked: boolean) => {
+    updateSettings(
+      { enable_new_chat_ui: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
   const handleToggleEnableMoyaiUI = (checked: boolean) => {
     updateSettings(
       { enable_moyai_ui: checked },
@@ -195,9 +218,12 @@ export default function UISettings() {
     );
   };
 
-  const handleToggleRequireAuthForPublicAIHub = (checked: boolean) => {
+  const updatePublicHubSetting = (
+    setting: "require_auth_for_public_ai_hub" | "show_agents_and_mcp_on_public_ai_hub",
+    checked: boolean,
+  ) => {
     updateSettings(
-      { require_auth_for_public_ai_hub: checked },
+      { [setting]: checked },
       {
         onSuccess: () => {
           toast.success(t("adminPanel.uiSettings.toasts.updated"));
@@ -293,6 +319,20 @@ export default function UISettings() {
     );
   };
 
+  const handleToggleUiThemeImageUploads = (checked: boolean) => {
+    updateSettings(
+      { enable_ui_theme_image_uploads: checked },
+      {
+        onSuccess: () => {
+          toast.success(t("adminPanel.uiSettings.toasts.updated"));
+        },
+        onError: (error) => {
+          toast.fromError(error);
+        },
+      },
+    );
+  };
+
   const handleToggleDisableCustomApiKeys = (checked: boolean) => {
     updateSettings(
       { disable_custom_api_keys: checked },
@@ -334,6 +374,25 @@ export default function UISettings() {
                 <AlertTitle>{t("adminPanel.uiSettings.errors.updateFailed")}</AlertTitle>
                 {updateError instanceof Error && <AlertDescription>{updateError.message}</AlertDescription>}
               </Alert>
+            )}
+
+            {isProxyAdminRole(userRole) && !isViewOnly && (
+              <SettingRow
+                ariaLabel={t("lensPrivacy.allowSelfOptOut")}
+                label={t("lensPrivacy.allowSelfOptOut")}
+                description={t("lensPrivacy.allowSelfOptOutDescription")}
+                checked={values.allow_lens_self_opt_out === true}
+                disabled={isUpdating}
+                onCheckedChange={(checked) =>
+                  updateSettings(
+                    { allow_lens_self_opt_out: checked },
+                    {
+                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
+                      onError: (error) => toast.fromError(error),
+                    },
+                  )
+                }
+              />
             )}
 
             <div className="space-y-2">
@@ -439,6 +498,29 @@ export default function UISettings() {
                 </p>
               )}
             </div>
+            <div className="space-y-2">
+              <SettingRow
+                checked={values.disable_blog_posts === true}
+                disabled={isUpdating || blogPostsConfigOwned}
+                onCheckedChange={(checked) =>
+                  updateSettings(
+                    { disable_blog_posts: checked },
+                    {
+                      onSuccess: () => toast.success(t("adminPanel.uiSettings.toasts.updated")),
+                      onError: (error) => toast.fromError(error),
+                    },
+                  )
+                }
+                ariaLabel={t("adminPanel.uiSettings.settings.disableBlogPosts.label")}
+                label={t("adminPanel.uiSettings.settings.disableBlogPosts.label")}
+                description={t("adminPanel.uiSettings.settings.disableBlogPosts.description")}
+              />
+              {blogPostsConfigOwned && (
+                <p className="text-sm text-muted-foreground">
+                  {t("adminPanel.uiSettings.settings.disableBlogPosts.managedByConfig")}
+                </p>
+              )}
+            </div>
             <SettingRow
               checked={isDisabledForInternalUsers}
               disabled={isUpdating}
@@ -461,7 +543,7 @@ export default function UISettings() {
             <SettingRow
               checked={Boolean(values.require_auth_for_public_ai_hub)}
               disabled={isUpdating}
-              onCheckedChange={handleToggleRequireAuthForPublicAIHub}
+              onCheckedChange={(checked) => updatePublicHubSetting("require_auth_for_public_ai_hub", checked)}
               ariaLabel={term(
                 requireAuthForPublicAIHubProperty?.description ??
                   t("adminPanel.uiSettings.settings.requireAuthForPublicAIHub.label"),
@@ -471,6 +553,20 @@ export default function UISettings() {
                 requireAuthForPublicAIHubProperty?.description && term(requireAuthForPublicAIHubProperty.description)
               }
             />
+            {showAgentsAndMcp && canEditPublicHub && (
+              <SettingRow
+                checked={values.show_agents_and_mcp_on_public_ai_hub === true}
+                disabled={isUpdating || showAgentsAndMcpConfigOwned}
+                onCheckedChange={(checked) => updatePublicHubSetting("show_agents_and_mcp_on_public_ai_hub", checked)}
+                ariaLabel={showAgentsAndMcpLabel}
+                label={showAgentsAndMcpLabel}
+                description={
+                  showAgentsAndMcpConfigOwned
+                    ? t("adminPanel.uiSettings.settings.disableAria.managedByConfig")
+                    : showAgentsAndMcp.description && term(showAgentsAndMcp.description)
+                }
+              />
+            )}
             <SettingRow
               checked={Boolean(values.forward_client_headers_to_llm_api)}
               disabled={isUpdating}
@@ -507,6 +603,16 @@ export default function UISettings() {
               label={t("adminPanel.uiSettings.settings.enableChat.label")}
               description={
                 enableChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableChat.description")
+              }
+            />
+            <SettingRow
+              checked={Boolean(values.enable_new_chat_ui)}
+              disabled={isUpdating || !values.enable_chat_ui}
+              onCheckedChange={handleToggleEnableNewChatUI}
+              ariaLabel={t("adminPanel.uiSettings.settings.enableNewChat.ariaLabel")}
+              label={t("adminPanel.uiSettings.settings.enableNewChat.label")}
+              description={
+                enableNewChatUIProperty?.description ?? t("adminPanel.uiSettings.settings.enableNewChat.description")
               }
             />
             <div className="space-y-1">
@@ -625,6 +731,29 @@ export default function UISettings() {
                 t("adminPanel.uiSettings.settings.disableCustomApiKeys.description")
               }
             />
+
+            <Separator />
+            <SettingRow
+              checked={Boolean(values.enable_ui_theme_image_uploads)}
+              disabled={isUpdating || uiThemeImageUploadsConfigOwned}
+              onCheckedChange={handleToggleUiThemeImageUploads}
+              ariaLabel={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
+              label={t("adminPanel.uiSettings.settings.uiThemeImageUploads.label")}
+              description={
+                uiThemeImageUploadsProperty?.description ??
+                t("adminPanel.uiSettings.settings.uiThemeImageUploads.description")
+              }
+            />
+            {uiThemeImageUploadsConfigOwned && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.uiThemeImageUploads.managedByConfig")}
+              </p>
+            )}
+            {Boolean(values.enable_ui_theme_image_uploads) && data?.ui_theme_image_uploads_available === false && (
+              <p className="ml-8 text-sm text-muted-foreground">
+                {t("adminPanel.uiSettings.settings.uiThemeImageUploads.unavailable")}
+              </p>
+            )}
 
             <Separator />
             <PageVisibilitySettings

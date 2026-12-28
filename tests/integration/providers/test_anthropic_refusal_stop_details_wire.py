@@ -29,6 +29,7 @@ from integration._support.anthropic_refusal import (
     UNVALIDATED_USAGE_DETAILS,
     Ledger,
     Location,
+    cached_response,
     frame_types,
     frames,
     hidden_params_probe,
@@ -1174,8 +1175,9 @@ def test_stream_cache_hit_skips_cached_provider_fields_that_are_not_an_object(ri
             ).decode()
         )
         assert _streamed_text(filled) == "ready now", filled
+        cached: Final = cached_response(openai_id(marker))
         _logged(rig, key)
-        stale_id: Final = rewrite_cached_message_fields(openai_id(marker), MALFORMED_STOP_DETAILS[variant])
+        stale_id: Final = rewrite_cached_message_fields(cached, MALFORMED_STOP_DETAILS[variant])
         replayed: Final = eventually(
             lambda: _chat_stream(rig, key, model, text, cached=True),
             lambda chunks: {chunk["id"] for chunk in chunks} == {stale_id},
@@ -1364,8 +1366,9 @@ def test_stream_cache_hit_skips_cached_usage_details_that_fail_validation(rig: R
         }
         filled: Final = chunks_of(_post(rig, "/v1/chat/completions", {**request, "cache": {"ttl": 2}}, key).decode())
         assert (_streamed_text(filled), _chat_usage_counts(filled)) == ("ready now", ((7, 4),)), filled
+        cached: Final = cached_response(openai_id(marker))
         _logged(rig, key)
-        stale_id: Final = rewrite_cached_usage_details(openai_id(marker), UNVALIDATED_USAGE_DETAILS[variant])
+        stale_id: Final = rewrite_cached_usage_details(cached, UNVALIDATED_USAGE_DETAILS[variant])
         replayed: Final = eventually(
             lambda: rig.gateway.request("POST", "/v1/chat/completions", request, key=key),
             lambda response: response.status_code != 200 or _served_ids(response) == {stale_id},

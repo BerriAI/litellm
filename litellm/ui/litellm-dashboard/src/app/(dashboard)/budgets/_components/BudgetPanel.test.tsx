@@ -91,7 +91,7 @@ describe("Budget Panel", () => {
     expect(await screen.findByRole("heading", { level: 1, name: "Budgets" })).toBeInTheDocument();
     expect(
       screen.getByText(
-        "Spend, TPM and RPM limits you can assign to keys, customers, organizations, projects and tags.",
+        "Create reusable budget templates with spend, TPM, and RPM limits for your keys, customers, organizations, projects, and tags. Build it once, assign it everywhere.",
       ),
     ).toBeInTheDocument();
     expect(container.querySelector(".lucide-wallet")).not.toBeNull();
