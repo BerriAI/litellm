@@ -581,7 +581,7 @@ def test_model_info_never_derives_max_tokens_from_an_own_output_limit_the_clamp_
 
     enriched: Final = proxy_server._get_proxy_model_info(model=deployment)["model_info"]
 
-    assert enriched.get("max_tokens") != 8192
+    assert enriched.get("max_tokens") is None
     publish(litellm.model_cost)
 
 
