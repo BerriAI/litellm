@@ -81,15 +81,15 @@ def flatten_content_parts(message: Mapping[str, object]) -> FlattenedContentPart
 
 
 def _part_provider_fields(parts: Sequence[Mapping[str, object]], texts: Sequence[str]) -> Mapping[str, object]:
-    offsets: Final = accumulate(map(len, texts), initial=0)
+    offsets: Final = tuple(accumulate(map(len, texts), initial=0))
     references: Final = tuple(
         {**part, "text_offset": offset}
         for part, offset in zip(parts, offsets, strict=False)
         if part.get("type") == "reference"
     )
     citations: Final = tuple(
-        [{**citation, "supported_text": part.get("text")} for citation in part_citations]
-        for part in parts
+        [{**citation, "text_offset": offset, "text_length": len(text)} for citation in part_citations]
+        for part, offset, text in zip(parts, offsets, texts, strict=False)
         if (part_citations := _text_part_citations(part))
     )
     return {

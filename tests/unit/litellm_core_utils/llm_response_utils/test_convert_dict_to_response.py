@@ -3733,14 +3733,25 @@ def test_references_do_not_replace_citations_the_provider_already_sent() -> None
     assert [reference["reference_ids"] for reference in message.provider_specific_fields["references"]] == [[1], [2, 3]]
 
 
-def test_text_part_citations_come_back_one_list_per_text_part() -> None:
-    cited: Final = {"type": "char_location", "cited_text": "17 C", "document_index": 0}
+def test_text_part_citations_come_back_one_list_per_text_part_pointing_into_content() -> None:
+    first: Final = {"type": "char_location", "cited_text": "sunny", "document_index": 0}
+    second: Final = {"type": "char_location", "cited_text": "17 C", "document_index": 1}
     message: Final = _message_from_provider(
-        {"content": [{"type": "text", "text": "High of 17 C", "citations": [cited]}, {"type": "text", "text": "."}]}
+        {
+            "content": [
+                {"type": "text", "text": "Sunny", "citations": [first]},
+                {"type": "text", "text": ", "},
+                {"type": "text", "text": "high of 17 C", "citations": [second]},
+                {"type": "text", "text": "."},
+            ]
+        }
     )
 
-    assert message.content == "High of 17 C."
-    assert message.provider_specific_fields["citations"] == [[{**cited, "supported_text": "High of 17 C"}]]
+    assert message.content == "Sunny, high of 17 C."
+    assert message.provider_specific_fields["citations"] == [
+        [{**first, "text_offset": 0, "text_length": 5}],
+        [{**second, "text_offset": 7, "text_length": 12}],
+    ]
 
 
 def test_image_parts_come_back_as_message_images() -> None:
