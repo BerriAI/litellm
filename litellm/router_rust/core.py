@@ -36,7 +36,12 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError,
 from typing_extensions import assert_never
 
 from litellm._internal_context import request_parent_otel_span, service_target
-from litellm.constants import DEFAULT_COOLDOWN_TIME_SECONDS, DEFAULT_MAX_RECURSE_DEPTH, SEMANTIC_CACHE_POLICY_KEY
+from litellm.constants import (
+    DEFAULT_COOLDOWN_TIME_SECONDS,
+    DEFAULT_MAX_RECURSE_DEPTH,
+    PROXY_REJECTED_BEFORE_ROUTING_KEY,
+    SEMANTIC_CACHE_POLICY_KEY,
+)
 from litellm.exceptions import MissingResponsesMessageRoleError, Timeout, UnknownPreviousResponseError
 from litellm.integrations.custom_guardrail import is_guardrail_intervention
 from litellm.litellm_core_utils.add_retry_fallback_headers import (
@@ -592,12 +597,15 @@ def _context_chain(error: BaseException, links_left: int = _LONGEST_CONTEXT_CHAI
 
 def _raised_before_provider(error: BaseException) -> bool:
     """A request litellm refused before it reached the provider (a parameter the provider does not
-    take, a malformed priority): neither a failure nor a request of the deployment it picked."""
+    take, a malformed priority, a rejection flagged so): neither a failure nor a request of the
+    deployment it picked."""
     from litellm.exceptions import UnsupportedParamsError
 
     body: Final = getattr(error, "body", None)
-    return isinstance(error, UnsupportedParamsError) or (
-        not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority"
+    return (
+        getattr(error, PROXY_REJECTED_BEFORE_ROUTING_KEY, False) is True
+        or isinstance(error, UnsupportedParamsError)
+        or (not getattr(error, "llm_provider", "") and isinstance(body, Mapping) and body.get("param") == "priority")
     )
 
 
@@ -5681,6 +5689,7 @@ class _Driver:
             slot=slot,
             pod_lease=pod_lease,
             explain_failure=self._hop_failure_explainer(step),
+            generic=self._plan.kind in _GENERIC_API_KINDS,
             caller_key_origin=self._caller_key_origin,
             total_deadline=current_total_deadline(),
         )
@@ -5770,18 +5779,9 @@ class _Driver:
         self, failed: Mapping[str, object], call: "AttemptCall | None", error: BaseException, in_call: bool
     ) -> bool:
         """Record a failure the shared logging object skipped (a retry or later hop), like the first one."""
-        from litellm.router_utils.fallback_event_handlers import (
-            _failure_callbacks_blocked_logging_object,  # pyright: ignore[reportPrivateUsage]  # the fallback path's own rule
-        )
-
         if not in_call or call is None:
             return False
         if failed.get("outside_deployment") is True and not _answered_without_an_image(error):
-            return False
-        if self._plan.sync:
-            if not failure_already_logged(call.kwargs, "sync_failure"):
-                return False
-        elif _failure_callbacks_blocked_logging_object(call.kwargs) is None:
             return False
         if not self._core.outcome_callbacks(call.kwargs, sync=self._plan.sync).get("failure", True):
             return False
@@ -6044,6 +6044,7 @@ class _Driver:
             router_defaults=self._core._port.shaping.default_litellm_params,  # pyright: ignore[reportPrivateUsage]  # the driver serves its own core
             rechecks_header_scope=shape.is_fallback or self._cut_deployment is not None,
             header_forwarding_admits=partial(client_header_forwarding_admits, group, self._request, self._core),
+            names_a_deployment=self._plan.kind != "search",
         )
 
     def _caller_key_owner(self, deployment: Mapping[str, object]) -> str | None:

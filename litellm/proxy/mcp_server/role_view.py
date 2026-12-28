@@ -75,6 +75,7 @@ NEVER: Final = frozenset(
         "oauth_identity_binding",
         "needs_oauth_client",
         "can_add_to_toolset",
+        "auth_profiles",
     }
 )
 _SHOWN_INFO: Final = frozenset(
