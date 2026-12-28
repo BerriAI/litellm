@@ -306,7 +306,7 @@ type MCPServerRequest struct {
 
 	ForwardClientMeta    bool                     `json:"forward_client_meta,omitempty"`
 	OAuthIdentityBinding *mcpOAuthIdentityBinding `json:"oauth_identity_binding,omitempty"`
-	AdditionalAuth       json.RawMessage          `json:"additional_auth,omitempty"`
+	AdditionalAuth       json.RawMessage          `json:"auth_profiles,omitempty"`
 }
 
 type MCPCredentials struct {

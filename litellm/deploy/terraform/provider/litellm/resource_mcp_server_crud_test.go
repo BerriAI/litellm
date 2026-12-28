@@ -1497,9 +1497,12 @@ func TestMCPServerAdditionalAuthWO(t *testing.T) {
 		if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
 			t.Fatalf("create failed: %v", err)
 		}
-		got, ok := sent["additional_auth"].([]interface{})
+		if _, legacy := sent["additional_auth"]; legacy {
+			t.Errorf("create must send auth_profiles, not legacy additional_auth: %#v", sent["additional_auth"])
+		}
+		got, ok := sent["auth_profiles"].([]interface{})
 		if !ok || len(got) != 2 {
-			t.Fatalf("create additional_auth = %#v, want 2-element array", sent["additional_auth"])
+			t.Fatalf("create auth_profiles = %#v, want 2-element array", sent["auth_profiles"])
 		}
 		first, _ := got[0].(map[string]interface{})
 		if first["id"] != "readonly" || first["authentication_token"] != "readonly-token-fixture" {
@@ -1532,8 +1535,8 @@ func TestMCPServerAdditionalAuthWO(t *testing.T) {
 		if err := resourceLiteLLMMCPServerCreate(d, NewClient(srv.URL, "test-key", true)); err != nil {
 			t.Fatalf("create failed: %v", err)
 		}
-		if _, present := sent["additional_auth"]; present {
-			t.Errorf("create without additional_auth_wo must omit additional_auth, got %#v", sent["additional_auth"])
+		if _, present := sent["auth_profiles"]; present {
+			t.Errorf("create without additional_auth_wo must omit auth_profiles, got %#v", sent["auth_profiles"])
 		}
 	})
 
@@ -1629,22 +1632,25 @@ func TestMCPServerAdditionalAuthWO(t *testing.T) {
 					t.Fatalf("update failed: %v", err)
 				}
 
-				val, present := sent["additional_auth"]
+				if _, legacy := sent["additional_auth"]; legacy {
+					t.Errorf("update must send auth_profiles, not legacy additional_auth: %#v", sent["additional_auth"])
+				}
+				val, present := sent["auth_profiles"]
 				if present != tc.wantPresent {
-					t.Fatalf("additional_auth present = %v (val=%#v), want %v", present, val, tc.wantPresent)
+					t.Fatalf("auth_profiles present = %v (val=%#v), want %v", present, val, tc.wantPresent)
 				}
 				if !tc.wantPresent {
 					return
 				}
 				if tc.wantNil {
 					if val != nil {
-						t.Errorf("additional_auth = %#v, want nil", val)
+						t.Errorf("auth_profiles = %#v, want nil", val)
 					}
 					return
 				}
 				list, ok := val.([]interface{})
 				if !ok || len(list) != tc.wantLen {
-					t.Errorf("additional_auth = %#v, want array of len %d", val, tc.wantLen)
+					t.Errorf("auth_profiles = %#v, want array of len %d", val, tc.wantLen)
 				}
 			})
 		}

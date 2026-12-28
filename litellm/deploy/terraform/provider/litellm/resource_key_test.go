@@ -2292,6 +2292,78 @@ func TestKeyMCPServersAndAuthProfiles(t *testing.T) {
 		}
 	})
 
+	t.Run("create_sends_explicit_empty_mcp_servers_and_omits_unconfigured", func(t *testing.T) {
+		var createPayloads []map[string]interface{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/key/generate":
+				var payload map[string]interface{}
+				_ = json.NewDecoder(r.Body).Decode(&payload)
+				createPayloads = append(createPayloads, payload)
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{"key": "tok-mcp-create", "token": "tok-mcp-create"})
+			case "/key/info":
+				_ = json.NewEncoder(w).Encode(map[string]interface{}{
+					"info": map[string]interface{}{
+						"token":             "tok-mcp-create",
+						"object_permission": map[string]interface{}{"mcp_servers": []string{}},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		res := resourceKey()
+		client := NewClient(srv.URL, "<API_KEY>", true)
+		attrTypes := res.CoreConfigSchema().ImpliedType().AttributeTypes()
+		makeRawConfig := func(mcpServers cty.Value) cty.Value {
+			vals := make(map[string]cty.Value, len(attrTypes))
+			for name, ty := range attrTypes {
+				vals[name] = cty.NullVal(ty)
+			}
+			vals["mcp_servers"] = mcpServers
+			return cty.ObjectVal(vals)
+		}
+
+		emptyData, err := schema.InternalMap(res.Schema).Data(nil, &terraform.InstanceDiff{
+			RawConfig: makeRawConfig(cty.ListValEmpty(cty.String)),
+		})
+		if err != nil {
+			t.Fatalf("build explicit empty ResourceData: %v", err)
+		}
+		if diags := resourceKeyCreate(context.Background(), emptyData, client); diags.HasError() {
+			t.Fatalf("create with explicit empty mcp_servers failed: %+v", diags)
+		}
+		perm, ok := createPayloads[0]["object_permission"].(map[string]interface{})
+		if !ok {
+			t.Fatalf("create with explicit empty mcp_servers omitted object_permission: %#v", createPayloads[0])
+		}
+		rawEmpty, present := perm["mcp_servers"]
+		if !present {
+			t.Fatalf("create with explicit empty mcp_servers omitted object_permission.mcp_servers: %#v", perm)
+		}
+		if list, ok := rawEmpty.([]interface{}); !ok || len(list) != 0 {
+			t.Fatalf("create with explicit empty mcp_servers sent %#v, want []", rawEmpty)
+		}
+
+		omittedData, err := schema.InternalMap(res.Schema).Data(nil, &terraform.InstanceDiff{
+			RawConfig: makeRawConfig(cty.NullVal(cty.List(cty.String))),
+		})
+		if err != nil {
+			t.Fatalf("build omitted ResourceData: %v", err)
+		}
+		if diags := resourceKeyCreate(context.Background(), omittedData, client); diags.HasError() {
+			t.Fatalf("create with omitted mcp_servers failed: %+v", diags)
+		}
+		if perm, ok := createPayloads[1]["object_permission"].(map[string]interface{}); ok {
+			if _, present := perm["mcp_servers"]; present {
+				t.Fatalf("create with omitted mcp_servers sent object_permission.mcp_servers = %v, want omitted", perm["mcp_servers"])
+			}
+		}
+	})
+
 	t.Run("mcp_servers_valid_without_mcp_auth_profiles_and_profiles_require_servers", func(t *testing.T) {
 		res := resourceKey()
 		if diags := res.Validate(terraform.NewResourceConfigRaw(map[string]interface{}{

@@ -506,16 +506,16 @@ func resourceLiteLLMMCPServerUpdate(d *schema.ResourceData, m interface{}) error
 		body["credentials"] = credentials
 	}
 
-	delete(body, "additional_auth")
+	delete(body, "auth_profiles")
 	if d.HasChange("additional_auth_wo_version") {
 		additionalAuth, err := parseMCPAdditionalAuthWO(d)
 		if err != nil {
 			return err
 		}
 		if additionalAuth != nil {
-			body["additional_auth"] = additionalAuth
+			body["auth_profiles"] = additionalAuth
 		} else {
-			body["additional_auth"] = nil
+			body["auth_profiles"] = nil
 		}
 	}
 

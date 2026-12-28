@@ -350,9 +350,15 @@ func keyObjectPermission(d *schema.ResourceData, update bool) map[string]interfa
 			permission["mcp_servers"] = expandStringList(d.Get("mcp_servers").([]interface{}))
 		}
 	} else {
-		if raw, ok := d.GetOk("mcp_servers"); ok {
+		mcpServersConfigured, hasMCPServersRaw := attrConfigured(d, "mcp_servers")
+		if mcpServersConfigured {
 			ensure()
-			permission["mcp_servers"] = expandStringList(raw.([]interface{}))
+			permission["mcp_servers"] = expandStringList(d.Get("mcp_servers").([]interface{}))
+		} else if !hasMCPServersRaw {
+			if raw, ok := d.GetOk("mcp_servers"); ok {
+				ensure()
+				permission["mcp_servers"] = expandStringList(raw.([]interface{}))
+			}
 		}
 		if raw, ok := d.GetOk("mcp_auth_profiles"); ok {
 			profiles := map[string]string{}
