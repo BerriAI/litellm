@@ -13,6 +13,7 @@ blocks back through ``encrypted_content``, which LiteLLM itself writes as a
 JSON array of thinking blocks on the response side.
 """
 
+import base64
 import json
 from collections.abc import Mapping, Sequence
 from itertools import chain
@@ -28,6 +29,22 @@ from litellm.responses.litellm_completion_transformation.transformation import (
     routes_to_snowflake,
 )
 from litellm.types.utils import Message
+
+
+def _signature_naming(model: str) -> str:
+    return base64.b64encode(
+        b"\x12\x40\x0a\x02\x08\x24\x32" + bytes([len(model)]) + model.encode() + b"\x38\x00"
+    ).decode()
+
+
+_PROFILE_ARN: Final = "arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123def456"
+
+
+def _sealed_signature_of_kind(kind: str) -> str:
+    """The clear part of a signature Claude Opus 5.6 returned from Bedrock on 2026-12-26, with its sealed part cut."""
+    header: Final = b"\x08\x24\x10\x01\x18\x02\x38\x01\x42" + bytes([len(kind)]) + kind.encode()
+    sealed: Final = b"\x0a" + bytes([len(header)]) + header
+    return base64.b64encode(b"\x08\x04\x12" + bytes([len(sealed)]) + sealed + b"\x18\x01").decode()
 
 
 def _transform_item(item):
@@ -461,6 +478,153 @@ class TestEncryptedReasoningRoundTrip:
         assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
         assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
         assert [len(message["tool_calls"]) for message in assistants] == [1]
+
+    @pytest.mark.parametrize(("second_block_kind", "kept_blocks"), [("narration", 2), ("thinking", 1)])
+    @pytest.mark.parametrize(
+        ("model", "custom_llm_provider"),
+        [
+            pytest.param(_PROFILE_ARN, "bedrock", id="bedrock_profile_arn"),
+            pytest.param(f"converse/{_PROFILE_ARN}", "bedrock", id="bedrock_converse_profile_arn"),
+            pytest.param("team-claude", "azure_ai", id="azure_deployment_name"),
+        ],
+    )
+    def test_a_target_whose_name_hides_its_model_gets_back_a_thinking_block_and_the_narration_written_after_it(
+        self, model: str, custom_llm_provider: str, second_block_kind: str, kept_blocks: int
+    ) -> None:
+        blocks: Final = [
+            {"type": "thinking", "thinking": text, "signature": _sealed_signature_of_kind(kind)}
+            for text, kind in (("17 * 23 is 391.", "thinking"), ("The total is 396.", second_block_kind))
+        ]
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model=model,
+            input=[
+                {"role": "user", "content": "Work it out, tell me, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(blocks)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "It is 396."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [{"type": "function", "name": "record_result", "parameters": {"type": "object"}}]
+            },
+            custom_llm_provider=custom_llm_provider,
+        )
+        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [blocks[-kept_blocks:]]
+
+    @pytest.mark.parametrize(
+        ("writer", "mcp_tools", "kept_blocks"),
+        [
+            pytest.param("claude-sonnet-4-6", 1, 1, id="older_model_with_remote_mcp"),
+            pytest.param("claude-opus-4-5-20251101", 1, 1, id="older_dated_model_with_remote_mcp"),
+            pytest.param("claude-sonnet-5-6", 1, 2, id="model_that_binds_with_remote_mcp"),
+            pytest.param("claude-sonnet-4-6", 0, 2, id="older_model_without_remote_mcp"),
+        ],
+    )
+    def test_a_model_that_binds_thinking_blocks_gets_one_block_of_an_older_models_turn_around_a_remote_mcp_step(
+        self, writer: str, mcp_tools: int, kept_blocks: int
+    ) -> None:
+        older_turn: Final = [
+            {"type": "thinking", "thinking": text, "signature": _signature_naming(writer)}
+            for text in ("Look.", "Pick.")
+        ]
+        own_turn: Final = [
+            {"type": "thinking", "thinking": "", "signature": base64.b64encode(sealed).decode()}
+            for sealed in (b"\x08\x04sealed-first", b"\x08\x04sealed-second")
+        ]
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="claude-sonnet-5-6",
+            input=[
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(older_turn)},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(own_turn)},
+                {"type": "function_call", "call_id": "call_2", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_2", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [
+                    *[{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}]
+                    * mcp_tools,
+                    {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+                ]
+            },
+            custom_llm_provider="anthropic",
+        )
+        assistants: Final = [message for message in request["messages"] if message["role"] == "assistant"]
+        assert [message["thinking_blocks"] for message in assistants] == [older_turn[-kept_blocks:], own_turn]
+
+    def test_an_older_models_text_answer_is_replayed_the_same_when_a_remote_mcp_tool_is_dropped_then_listed_again(
+        self,
+    ) -> None:
+        older_turn: Final = [
+            {"type": "thinking", "thinking": text, "signature": _signature_naming("claude-opus-4-6")}
+            for text in ("Look.", "Pick.")
+        ]
+        own_turn: Final = [
+            {"type": "thinking", "thinking": "", "signature": base64.b64encode(b"\x08\x04sealed").decode()}
+        ]
+        with_and_without_remote_mcp: Final = [
+            LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+                model="claude-opus-5-6",
+                input=[
+                    {"role": "user", "content": "Where does the wiki explain dependency injection?"},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(older_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Here."}]},
+                    {"role": "user", "content": "How many sessions does a request open?"},
+                    {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(own_turn)},
+                    {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "One."}]},
+                    {"role": "user", "content": "And without the cache?"},
+                ],
+                responses_api_request={"tools": tools},
+                custom_llm_provider="anthropic",
+            )["messages"]
+            for tools in (
+                [],
+                [{"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"}],
+            )
+        ]
+        assert with_and_without_remote_mcp[1] == with_and_without_remote_mcp[0], (
+            "Claude 5.6 wrote rs_2 over the history sent without the remote MCP tool, so listing it again must not "
+            "add or drop a thinking block of the older turn"
+        )
+        assert [
+            message.get("thinking_blocks") for message in with_and_without_remote_mcp[1] if message["role"] == "assistant"
+        ][1] == own_turn
+
+    def test_an_older_models_text_between_thinking_ahead_of_a_client_tool_call_keeps_one_block_per_reasoning_item(
+        self,
+    ) -> None:
+        first, second = (
+            [
+                {"type": "thinking", "thinking": text, "signature": _signature_naming("claude-opus-4-6")}
+                for text in texts
+            ]
+            for texts in (("Look.", "Pick."), ("Check.", "Record."))
+        )
+        request: Final = LiteLLMCompletionResponsesConfig.transform_responses_api_request_to_chat_completion_request(
+            model="claude-opus-5-6",
+            input=[
+                {"role": "user", "content": "Read the wiki, then record the result."},
+                {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": json.dumps(first)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Reading."}]},
+                {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": json.dumps(second)},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Found."}]},
+                {"type": "function_call", "call_id": "call_1", "name": "record_result", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": "call_1", "output": "recorded"},
+            ],
+            responses_api_request={
+                "tools": [
+                    {"type": "mcp", "server_label": "deepwiki", "server_url": "https://mcp.deepwiki.com/mcp"},
+                    {"type": "function", "name": "record_result", "parameters": {"type": "object"}},
+                ]
+            },
+            custom_llm_provider="anthropic",
+        )
+        assert [
+            message.get("thinking_blocks") for message in request["messages"] if message["role"] == "assistant"
+        ] == [first[-1:], second[-1:]]
 
     @pytest.mark.parametrize("reasoning_after_answer", [False, True], ids=["reasoning_first", "reasoning_after"])
     def test_merge_keeps_the_newest_block_on_an_answer_carrying_claude_server_tool_state(
@@ -1151,6 +1315,7 @@ def _answer_item(text: str) -> dict[str, object]:
 
 
 _OPENING: Final = {"type": "thinking", "thinking": "", "signature": "sig-opening"}
+_BEFORE_SECOND_SILENT_STEP: Final = {"type": "thinking", "thinking": "", "signature": "sig-before-second-silent-step"}
 _AFTER_PART_1: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-1", "text_offset": 0}
 _AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-after-part-2", "text_offset": 0}
 
@@ -1209,6 +1374,39 @@ _AFTER_PART_2: Final = {"type": "thinking", "thinking": "", "signature": "sig-af
                 {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
             ],
             id="thinking_written_after_its_answer_text",
+        ),
+        pytest.param(
+            [
+                _answer_item("Let me check. "),
+                _reasoning_item(1, _AFTER_PART_1),
+                _reasoning_item(2, _AFTER_PART_2),
+                _answer_item("Done."),
+            ],
+            [
+                {"type": "text", "text": "Let me check. "},
+                {k: v for k, v in _AFTER_PART_1.items() if k != "text_offset"},
+                {"type": "text", "text": "Done."},
+            ],
+            id="two_silent_steps_after_a_short_text",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _BEFORE_SECOND_SILENT_STEP),
+                _reasoning_item(3, _AFTER_PART_1),
+                _answer_item("Done."),
+            ],
+            [_OPENING, {"type": "text", "text": "Done."}],
+            id="regrouped_answer_that_opened_with_two_silent_steps",
+        ),
+        pytest.param(
+            [
+                _reasoning_item(1, _OPENING),
+                _reasoning_item(2, _BEFORE_SECOND_SILENT_STEP),
+                _reasoning_item(3, _AFTER_PART_1),
+            ],
+            [_OPENING],
+            id="reasoning_of_two_silent_steps_resent_without_its_answer",
         ),
     ],
 )

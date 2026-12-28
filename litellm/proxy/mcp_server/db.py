@@ -790,7 +790,7 @@ class _KindEdit:
         if takes_profiles(row.transport, spec_path=row.spec_path, is_byok=row.is_byok, auth_type=row.auth_type):
             return
         if await servers_with_accounts(tx, (row.server_id,)):
-            needed: Final = "Remove this server's accounts first, or send additional_auth: [] in the same edit."
+            needed: Final = "Remove this server's accounts first, or send auth_profiles: [] in the same edit."
             raise AccountsRefused(status_code=400, detail={"error": needed})
 
 
@@ -872,6 +872,21 @@ async def get_mcp_catalog_revision(prisma_client: PrismaClient) -> int | None:
     return int(row.reload_revision or 0)
 
 
+async def _replace_under_lock(
+    prisma_client: PrismaClient,
+    server_id: str,
+    data: "prisma_db_types.LiteLLM_MCPServerTableUpdateInput",
+) -> "tuple[prisma_db_models.LiteLLM_MCPServerTable | None, prisma_db_models.LiteLLM_MCPServerTable | None]":
+    """The row this write replaced, read under its lock, and the row it wrote."""
+    where: Final = {"server_id": server_id}
+    async with _conditional_write_transaction(prisma_client) as tx:
+        await _lock_mcp_server(tx, server_id)
+        replaced: Final = await tx.litellm_mcpservertable.find_unique(where=where)
+        row: Final = await tx.litellm_mcpservertable.update(where=where, data=data)
+    await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    return replaced, row
+
+
 async def _db_update_mcp_server_row(
     prisma_client: PrismaClient,
     server_id: str,
@@ -879,16 +894,11 @@ async def _db_update_mcp_server_row(
     audit: ServerChange | None = None,
 ) -> "prisma_db_models.LiteLLM_MCPServerTable":
     """With ``audit``, the replaced row is read under its lock, so it is what this write changed."""
-    replaced: prisma_db_models.LiteLLM_MCPServerTable | None = None  # rebind-ok: read under the lock
-    where: Final = {"server_id": server_id}
-    if audit is None:
-        row = await _mcp_server_table_actions(prisma_client).update(where=where, data=data)  # rebind-ok: one branch
-    else:
-        async with _conditional_write_transaction(prisma_client) as tx:
-            await _lock_mcp_server(tx, server_id)
-            replaced = await tx.litellm_mcpservertable.find_unique(where=where)  # rebind-ok: see declaration
-            row = await tx.litellm_mcpservertable.update(where=where, data=data)  # rebind-ok: one branch
-        await publish_config_change_for_object_type(MCPServerRepository.table_name)
+    replaced, row = (
+        (None, await _mcp_server_table_actions(prisma_client).update(where={"server_id": server_id}, data=data))
+        if audit is None
+        else await _replace_under_lock(prisma_client, server_id, data)
+    )
     if row is None:
         raise ValueError(f"MCP server not found, passed server_id={server_id}")
     _report_change(audit, server_id, replaced, row)
@@ -1531,6 +1541,7 @@ async def update_mcp_server(
     audit: ServerChange | None = None,
     accounts: AccountsWrite | None = None,
     check: Callable[[LiteLLM_MCPServerTable, LiteLLM_MCPServerTable], None] | None = None,
+    discovered_issuer: str | None = None,
 ) -> LiteLLM_MCPServerTable | McpServerWriteFailure | None:
     """
     Update a new mcp server record in the db
@@ -1540,6 +1551,9 @@ async def update_mcp_server(
 
     ``check(stored, saved)`` runs once the write is final and raises to stop it. ``saved`` is the row as
     this write would leave it.
+
+    ``discovered_issuer`` is the issuer discovery found for a server whose row stores none. The server's
+    client was registered with it, so it stands in for the stored issuer when deciding whether the client is kept.
     """
     from litellm.litellm_core_utils.safe_json_dumps import safe_dumps
 
@@ -1570,7 +1584,7 @@ async def update_mcp_server(
     # A url change re-points the server at a potentially different upstream, so any discovered or
     # trust-on-first-use OAuth endpoints/issuer belong to the old upstream and must re-discover.
     url_changed: Final = bool(url_provided and existing and existing.url != prepared_data["url"])
-    old_issuer: Final = _blank_to_none(getattr(existing, "issuer", None)) if existing else None
+    old_issuer: Final = (_blank_to_none(existing.issuer) or _blank_to_none(discovered_issuer)) if existing else None
     issuer_changed: Final = bool(
         issuer_provided and existing is not None and _blank_to_none(prepared_data.get("issuer")) != old_issuer
     )

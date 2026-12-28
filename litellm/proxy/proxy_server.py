@@ -275,6 +275,7 @@ from litellm.utils import (
     cost_map_omits_token_price,
     model_cost_registration_batch,
     native_structured_output_support,
+    ollama_routed_model,
     with_named_credential,
 )
 
@@ -678,7 +679,11 @@ from litellm.proxy.common_utils.http_parsing_utils import (  # noqa: F401, RUF10
 from litellm.proxy.common_utils.http_parsing_utils import (
     resolve_realtime_route_model as _resolve_realtime_route_model,
 )
-from litellm.proxy.common_utils.load_config_utils import BucketReadErrorLog, get_config_from_bucket
+from litellm.proxy.common_utils.load_config_utils import (
+    BucketReadErrorLog,
+    config_file_text,
+    get_config_from_bucket,
+)
 from litellm.proxy.common_utils.meteorjson_response import MeteorJSONResponse, rendered_model_response
 from litellm.proxy.common_utils.model_deprecation import collect_model_deprecations
 from litellm.proxy.common_utils.model_listing_utils import (
@@ -6711,8 +6716,8 @@ class ProxyConfig:
         Load and parse a YAML file
         """
         try:
-            with open(file_path, "r") as file:
-                return yaml.safe_load(file) or {}
+            with open(file_path, "rb") as file:
+                return yaml.safe_load(config_file_text(file)) or {}
         except Exception as e:
             raise Exception(f"Error loading yaml file {file_path}: {e}")
 
@@ -6732,8 +6737,8 @@ class ProxyConfig:
         # Load existing config
         ## Yaml
         if os.path.exists(f"{file_path}"):
-            with open(f"{file_path}", "r") as config_file:
-                config = yaml.safe_load(config_file)
+            with open(f"{file_path}", "rb") as config_file:
+                config = yaml.safe_load(config_file_text(config_file))
         elif file_path is not None:
             raise Exception(f"Config file not found: {file_path}")
         else:
@@ -12588,7 +12593,7 @@ def get_litellm_model_info(model: Mapping[str, object] = MappingProxyType({})) -
         provider_base_model_key(priced_base_model, own_model, litellm_params.get("custom_llm_provider"))
         or priced_base_model
         if "azure" in own_model or priced_base_model
-        else own_model
+        else ollama_routed_model(own_model, litellm_params.get("custom_llm_provider"))
     )
     if model_to_lookup is None:
         return {}
@@ -16506,7 +16511,6 @@ def _get_provider_token_counter(
             api_key=deployment.get("litellm_params", {}).get("api_key"),
         )
 
-        # Switch case pattern using get_provider_token_counter_model_info
         from litellm.utils import ProviderConfigManager
 
         # Convert string provider to LlmProviders enum
@@ -18639,6 +18643,7 @@ async def transform_request(
             llm_router=llm_router,
             model=request.request_body.get("model", ""),
             team_id=user_api_key_dict.team_id,
+            admits_stored_credential_name=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail={"error": str(e)})
@@ -23346,6 +23351,7 @@ _GENERAL_SETTINGS_CONFIG_LIST_FIELD_TYPES: Final[Mapping[str, str]] = MappingPro
         "apply_user_budget_to_team_keys": "Boolean",
         "agent_access_default_deny": "Boolean",
         "enable_change_requests": "Boolean",
+        "enable_roles": "Boolean",
         "user_api_key_cache_max_size": "Integer",
         "transcribe_media_buckets": "List",
     }

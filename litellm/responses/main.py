@@ -134,6 +134,7 @@ from litellm.types.llms.openai import (
 if TYPE_CHECKING:
     from litellm.responses.streaming_iterator import (
         ResponsesWsFrameGuard,
+        ResponsesWsModelCheck,
         ResponsesWsTurnAdmission,
         ResponsesWsTurnUsageRecorder,
     )
@@ -2105,6 +2106,7 @@ def responses(
                             "session_id": kwargs.get("session_id"),
                             "metadata": metadata,
                             "litellm_metadata": kwargs.get("litellm_metadata"),
+                            "proxy_server_request": kwargs.get("proxy_server_request"),
                         }
                     ),
                     default_header=default_affinity_header,
@@ -3510,6 +3512,7 @@ async def _aresponses_websocket(
     turn_usage_recorder: "ResponsesWsTurnUsageRecorder | None" = None,
     responses_ws_frame_guard: "ResponsesWsFrameGuard | None" = None,
     responses_ws_on_unfinished_turn: Callable[[], None] | None = None,
+    responses_ws_socket_model_check: "ResponsesWsModelCheck | None" = None,
     **kwargs: object,
 ) -> Exception | None:
     """
@@ -3621,5 +3624,6 @@ async def _aresponses_websocket(
         turn_usage_recorder=turn_usage_recorder,
         frame_guard=responses_ws_frame_guard,
         on_unfinished_turn=responses_ws_on_unfinished_turn,
+        socket_model_check=responses_ws_socket_model_check,
         **remaining_kwargs,
     )

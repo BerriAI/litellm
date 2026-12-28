@@ -1295,7 +1295,7 @@ class TestMCPServerManager:
             "client_id": "interactive",
             "client_secret": "<INTERACTIVE_SECRET>",
         }
-        await manager.load_servers_from_config({"tickets": {**interactive, "additional_auth": [profile]}})
+        await manager.load_servers_from_config({"tickets": {**interactive, "auth_profiles": [profile]}})
         server: Final = manager.config_mcp_servers["tickets"]
         grant: Final = ({"tickets": "reader"},)
         selected: Final = select_auth_profile(server, grant)
@@ -1308,7 +1308,7 @@ class TestMCPServerManager:
             "https://idp.example.com/machine",
         )
         assert server.needs_user_oauth_token and select_auth_profile(server, ()) is None
-        assert _redacted_registry_dump({"tickets": server})["tickets"]["additional_auth"] == "**REDACTED**"
+        assert _redacted_registry_dump({"tickets": server})["tickets"]["auth_profiles"] == "**REDACTED**"
 
         await manager.load_servers_from_config({"tickets": interactive})
         plain: Final = manager.config_mcp_servers["tickets"]
@@ -1364,7 +1364,7 @@ class TestMCPServerManager:
                 "oauth2_flow": "authorization_code",
                 "authorization_url": "https://idp.example.com/authorize",
                 "token_url": "https://idp.example.com/token",
-                "additional_auth": [profile, {**profile, "id": "Writer", **overrides}],
+                "auth_profiles": [profile, {**profile, "id": "Writer", **overrides}],
                 **host,
             },
         )
@@ -2788,6 +2788,7 @@ class TestMCPServerManager:
         manager = MCPServerManager()
         mock_client = AsyncMock()
         mock_client.call_tool = AsyncMock(side_effect=self._upstream_status_error(401, challenge))
+        mock_client.list_tools_page = AsyncMock(side_effect=self._upstream_status_error(401, challenge))
         manager.create_mcp_client = AsyncMock(return_value=mock_client)
 
         with pytest.raises(MCPUpstreamAuthError) as exc_info:
@@ -2795,6 +2796,7 @@ class TestMCPServerManager:
 
         assert exc_info.value.status_code == 401
         assert exc_info.value.www_authenticate == challenge
+        assert exc_info.value.client_reauth is True
         assert mock_client.call_tool.call_args.kwargs.get("raise_on_error") is True
 
     @pytest.mark.asyncio
@@ -12816,6 +12818,81 @@ async def _outcome(operation: Awaitable[object]) -> object:
         return await operation
     except Exception as error:
         return error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_type", "listing_status", "timeout", "asks_for_sign_in", "upstream_calls"),
+    [
+        (MCPAuth.oauth_delegate, 200, None, False, ["tools/call", "tools/list"]),
+        (MCPAuth.true_passthrough, 200, None, False, ["tools/call", "tools/list"]),
+        (MCPAuth.oauth_delegate, 401, None, True, ["tools/call", "tools/list"]),
+        (MCPAuth.true_passthrough, 401, None, True, ["tools/call", "tools/list"]),
+        (MCPAuth.oauth_delegate, 200, 1.0, True, ["tools/call"]),
+    ],
+    ids=[
+        "delegate-token-still-lists",
+        "passthrough-token-still-lists",
+        "delegate-token-refused",
+        "passthrough-token-refused",
+        "no-time-left-to-recheck",
+    ],
+)
+async def test_a_tool_call_401_asks_for_sign_in_only_when_the_upstream_no_longer_accepts_the_token(
+    auth_type: MCPAuth,
+    listing_status: int,
+    timeout: float | None,
+    asks_for_sign_in: bool,
+    upstream_calls: list[str],
+) -> None:
+    seen: Final[list[str]] = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.method != "POST":
+            return httpx2.Response(200)
+        payload: Final = json.loads(request.content)
+        if "id" not in payload:
+            return httpx2.Response(202)
+        method: Final = payload["method"]
+        if method in ("tools/call", "tools/list"):
+            seen.append(method)
+        if method == "tools/call" or (method == "tools/list" and listing_status == 401):
+            return httpx2.Response(401, headers={"www-authenticate": "Bearer"})
+        result: Final = (
+            {"tools": []}
+            if method == "tools/list"
+            else {
+                "protocolVersion": (payload.get("params") or {}).get("protocolVersion"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "upstream", "version": "1"},
+            }
+        )
+        return httpx2.Response(200, json={"jsonrpc": "2.0", "id": payload["id"], "result": result})
+
+    server: Final = MCPServer(
+        server_id="pt-call",
+        name="pt-call-server",
+        url="https://up.example.com/mcp",
+        transport=MCPTransport.http,
+        auth_type=auth_type,
+        timeout=timeout,
+    )
+    manager: Final = MCPServerManager(upstream_transport=httpx2.MockTransport(respond))
+
+    with pytest.raises(MCPUpstreamAuthError) as refusal:
+        await manager._call_regular_mcp_tool(
+            mcp_server=server,
+            original_tool_name="tool",
+            arguments={},
+            tasks=[],
+            mcp_auth_header=None,
+            mcp_server_auth_headers=None,
+            oauth2_headers=None,
+            raw_headers={"authorization": "Bearer caller-upstream-token"},
+            proxy_logging_obj=None,
+        )
+
+    assert (refusal.value.status_code, refusal.value.client_reauth, seen) == (401, asks_for_sign_in, upstream_calls)
 
 
 class TestMCPToolsListAuthSurfacing:
@@ -24361,7 +24438,7 @@ def test_the_debug_registry_dump_hides_the_credentials_of_a_servers_profiles(sec
     )
     assert isinstance(profiles, tuple)
     server: Final = MCPServer(
-        server_id="tickets", name="tickets", transport=MCPTransport.http, additional_auth=profiles
+        server_id="tickets", name="tickets", transport=MCPTransport.http, auth_profiles=profiles
     )
 
     assert secret not in json.dumps(_redacted_registry_dump({"tickets": server}))
@@ -24775,7 +24852,7 @@ _NOT_A_HOST: Final = "HTTP or SSE"
 @pytest.mark.parametrize(
     "host, overrides, message",
     [
-        ({"server_id": None}, {}, "additional_auth requires a pinned server_id"),
+        ({"server_id": None}, {}, "auth_profiles requires a pinned server_id"),
         ({"transport": "stdio"}, {}, _NOT_A_HOST),
         ({"transport": "unknown"}, {}, _NOT_A_HOST),
         ({"spec_path": "example.yaml"}, {}, _NOT_A_HOST),
@@ -24797,7 +24874,7 @@ async def test_profile_config_refusals(
             "server_id": "tickets",
             "url": "https://example.com/mcp",
             "auth_type": MCPAuth.oauth2,
-            "additional_auth": [_REFUSED_PROFILE, {**_REFUSED_PROFILE, "id": "Writer", **overrides}],
+            "auth_profiles": [_REFUSED_PROFILE, {**_REFUSED_PROFILE, "id": "Writer", **overrides}],
             **host,
         },
     )

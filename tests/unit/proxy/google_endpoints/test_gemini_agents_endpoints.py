@@ -558,20 +558,27 @@ def test_agent_routes_reject_a_template_endpoint_override_with_default_settings(
 
 
 @pytest.mark.parametrize(("method", "path"), _AGENT_ROUTES)
-def test_agent_routes_reject_a_template_api_base_when_client_side_credentials_are_allowed(
-    proxy_client: TestClient, respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch, method: str, path: str
-):
+@pytest.mark.parametrize(
+    ("field", "value"), [("api_base", _OVERRIDE_URL), ("litellm_credential_name", "team-b-key")]
+)
+def test_agent_routes_reject_a_template_override_when_client_side_credentials_are_allowed(
+    proxy_client: TestClient,
+    respx_mock: respx.MockRouter,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    field: str,
+    value: str,
+) -> None:
     from litellm.proxy import proxy_server
 
     monkeypatch.setitem(proxy_server.general_settings, "allow_client_side_credentials", True)
     upstream: Final = respx_mock.route(host=_OVERRIDE_HOST).mock(return_value=httpx.Response(200, json={}))
 
-    response: Final = _send_with_template(
-        proxy_client, method, path, {"api_key": "caller-key", "api_base": _OVERRIDE_URL}
-    )
+    response: Final = _send_with_template(proxy_client, method, path, {"api_key": "caller-key", field: value})
 
     assert response.status_code == 400, response.text
-    assert "api_base" in response.json()["detail"]["error"]
+    assert field in response.json()["detail"]["error"]
     assert "allow_client_side_credentials" not in response.text
     assert not upstream.called
 
