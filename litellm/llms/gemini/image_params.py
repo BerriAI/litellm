@@ -109,10 +109,18 @@ def _is_gemini_image_setting(field: str, value: object, row: Mapping[str, object
         return False
     if field == "aspectRatio":
         return value in _listed(row, "gemini_image_aspect_ratios", tuple(GEMINI_IMAGE_ASPECT_RATIOS))
-    if _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None:
+    if _is_pixel_image_size(value):
         return row.get("gemini_supports_custom_image_size") is not False
     tier: Final = _GEMINI_IMAGE_SIZE_ALIASES.get(value.upper(), value.upper())
     return tier in _listed(row, "gemini_image_sizes", _GEMINI_IMAGE_SIZE_TIERS)
+
+
+def _is_pixel_image_size(value: object) -> bool:
+    return isinstance(value, str) and _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None
+
+
+def _without_aspect_ratio(config: Mapping[str, object], drop: bool) -> Mapping[str, object]:
+    return {key: value for key, value in config.items() if not (drop and key == "aspectRatio")}
 
 
 def _usable_image_settings(
@@ -158,12 +166,20 @@ def map_gemini_image_params(
         return openai_param_rejection
     mapped_configs: Final = tuple(config for _, config in image_configs if config is not None)
     row: Final = gemini_image_row(model, llm_provider) if drop_params else _EMPTY
-    explicit_config: Final = _usable_image_settings(
+    usable_explicit_config: Final = _usable_image_settings(
         dict(chain.from_iterable(config.items() for config in reversed(mapped_configs))), drop_params, row
     )
+    usable_flat_settings: Final = _usable_image_settings(_flat_image_settings(params), drop_params, row)
+    pixel_size: Final = _is_pixel_image_size(
+        usable_flat_settings.get("imageSize", usable_explicit_config.get("imageSize"))
+    )
+    explicit_config: Final = _without_aspect_ratio(usable_explicit_config, pixel_size and drop_params)
+    size_settings: Final = {
+        key: value for key, value in (size_config or _EMPTY).items() if key not in usable_explicit_config
+    }
     return {
-        **{key: value for key, value in (size_config or _EMPTY).items() if key not in explicit_config},
-        **_usable_image_settings(_flat_image_settings(params), drop_params, row),
+        **_without_aspect_ratio(size_settings, pixel_size),
+        **_without_aspect_ratio(usable_flat_settings, pixel_size and drop_params),
         **({"imageConfig": dict(explicit_config)} if explicit_config else {}),
     }
 

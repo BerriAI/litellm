@@ -614,7 +614,7 @@ _UNLISTED_IMAGE_ROUTES: Final = ("gemini/gemini-unlisted-image", "vertex_ai/gemi
         ({"imageConfig": {"aspectRatio": "banana", "imageSize": "2K"}}, {"imageSize": "2K"}),
         ({"size": "2048x2048", "aspect_ratio": "banana"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
         ({"size": "2048x2048", "imageConfig": {"aspectRatio": "banana"}}, {"aspectRatio": "1:1", "imageSize": "2K"}),
-        ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"aspectRatio": "3:2", "imageSize": "1536x1024"}),
+        ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"imageSize": "1536x1024"}),
         ({"image_size": "2k", "aspect_ratio": "1:8"}, {"aspectRatio": "1:8", "imageSize": "2k"}),
     ),
 )
@@ -674,3 +674,19 @@ def test_gemini_image_generation_reads_the_limits_of_the_route_it_serves(monkeyp
     assert _sent_image_config("vertex_ai/gemini-listed-image", aspect_ratio="1:8", drop_params=True) == {
         "aspectRatio": "1:8"
     }
+
+
+@pytest.mark.parametrize("model", _UNLISTED_IMAGE_ROUTES)
+@pytest.mark.parametrize(
+    ("params", "image_config"),
+    (
+        ({"size": "1024x1024", "imageConfig": {"imageSize": "1536x1024"}}, {"imageSize": "1536x1024"}),
+        ({"size": "1024x1024", "image_size": "1536x1024"}, {"imageSize": "1536x1024"}),
+        ({"aspect_ratio": "3:2", "image_size": "1536x1024"}, {"aspectRatio": "3:2", "imageSize": "1536x1024"}),
+        ({"size": "1024x1024", "image_size": "2K"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
+    ),
+)
+def test_gemini_image_generation_leaves_the_size_derived_aspect_ratio_out_beside_a_pixel_image_size(
+    model: str, params: Mapping[str, object], image_config: object
+) -> None:
+    assert _sent_image_config(model, **params) == image_config
