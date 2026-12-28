@@ -22,6 +22,8 @@ _ASYNC_UNARY_ENTRYPOINT_MARKERS: Final = ("agenerate_content",)
 _CHAT_PATH_GENERATION_SETTINGS: Final = frozenset(
     ("temperature", "maxOutputTokens", "max_output_tokens", "topP", "top_p", "stopSequences", "stop_sequences")
 )
+_FUNCTION_CALLING_CONFIG_KEYS: Final = ("functionCallingConfig", "function_calling_config")
+_CHAT_PATH_TOOL_MODES: Final = frozenset(("AUTO", "ANY", "NONE"))
 _FUNCTION_TOOL_KEYS: Final = frozenset(("functionDeclarations", "function_declarations"))
 _NATIVE_ONLY_REQUEST_FIELDS: Final = (
     "cachedContent",
@@ -96,14 +98,21 @@ def _first_present(fields: Mapping[str, object], names: Sequence[str]) -> object
     return next((fields[name] for name in names if fields.get(name) is not None), None)
 
 
-def _allows_named_functions(tool_config: object) -> bool:
-    fields: Final = as_str_mapping(tool_config)
-    calling: Final = (
-        None
-        if fields is None
-        else as_str_mapping(_first_present(fields, ("functionCallingConfig", "function_calling_config")))
+def _sets_tool_config_beyond_a_chat_mode(tool_config: object) -> bool:
+    """A tool config the chat path cannot carry: anything other than a functionCallingConfig whose only setting is
+    one of the modes in ``_CHAT_PATH_TOOL_MODES``, so allowedFunctionNames and VALIDATED stay native."""
+    if tool_config is None:
+        return False
+    fields: Final = {
+        key: value for key, value in (as_str_mapping(tool_config) or {"": None}).items() if value is not None
+    }
+    calling: Final = as_str_mapping(_first_present(fields, _FUNCTION_CALLING_CONFIG_KEYS)) or {}
+    settings: Final = {key: value for key, value in calling.items() if value is not None}
+    return (
+        any(key not in _FUNCTION_CALLING_CONFIG_KEYS for key in fields)
+        or any(key != "mode" for key in settings)
+        or settings.get("mode", "AUTO") not in _CHAT_PATH_TOOL_MODES
     )
-    return calling is not None and bool(_first_present(calling, ("allowedFunctionNames", "allowed_function_names")))
 
 
 def _is_function_tool(tool: object) -> bool:
@@ -122,7 +131,7 @@ def _has_several_system_parts(system_instruction: object) -> bool:
 
 def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_config: Mapping[str, object]) -> bool:
     """Whether the request sets anything the chat path would drop. The chat path keeps the contents, plain tools,
-    a tool mode, a one-part system instruction and the generation settings in ``_CHAT_PATH_GENERATION_SETTINGS``.
+    a tool mode of AUTO, ANY or NONE, a one-part system instruction and the generation settings in ``_CHAT_PATH_GENERATION_SETTINGS``.
     Everything else, such as thinkingConfig, seed, topK, a googleSearch tool, allowedFunctionNames, cachedContent, safetySettings,
     labels and an ``extra_body``, reaches the model only on the native call."""
     return (
@@ -131,7 +140,7 @@ def _sets_native_only_control(request_kwargs: Mapping[str, object], generation_c
         or bool(request_kwargs.get("extra_body"))
         or _has_a_tool_other_than_functions(request_kwargs.get("tools"))
         or _has_several_system_parts(_first_present(request_kwargs, ("systemInstruction", "system_instruction")))
-        or _allows_named_functions(_first_present(request_kwargs, ("toolConfig", "tool_config")))
+        or _sets_tool_config_beyond_a_chat_mode(_first_present(request_kwargs, ("toolConfig", "tool_config")))
     )
 
 

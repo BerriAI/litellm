@@ -1792,6 +1792,7 @@ async def test_opencode_go_generate_content_cache_namespace_keeps_one_tenants_re
         {"config": {"topK": 5}},
         {"labels": {"team": "search"}},
         {"tools": [{"googleSearch": {}}]},
+        {"toolConfig": {"functionCallingConfig": {"mode": "VALIDATED"}}},
         {"extra_body": {"cachedContent": "cachedContents/abc"}},
     ],
 )
