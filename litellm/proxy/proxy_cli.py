@@ -1661,6 +1661,7 @@ def run_server(
         from litellm.proxy.local_mode import (
             DEFAULT_LOCAL_HOST,
             LOCAL_MODE_ENV_VAR,
+            LOCAL_MODE_IGNORED_CONFIG_ENV_VARS,
             LOCAL_MODE_IGNORED_DB_ENV_VARS,
             LocalModeError,
             discover_local_providers,
@@ -1673,14 +1674,18 @@ def run_server(
         )
 
         host_source: Final = ctx.get_parameter_source("host")
-        if host_source is click.core.ParameterSource.DEFAULT:
-            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback
+        if host_source is not click.core.ParameterSource.COMMANDLINE:
+            host = DEFAULT_LOCAL_HOST  # rebind-ok: --local defaults bind address to loopback unless --host is passed
         master_key_env: Final = os.environ.get("LITELLM_MASTER_KEY")
         try:
             validate_local_host(host, master_key_env)
         except LocalModeError as err:
             raise click.ClickException(str(err)) from None
 
+        if ProxyInitializationHelpers.is_port_in_use(port):
+            raise click.ClickException(
+                f"Port {port} is already in use. Pass `--port <other>` or `--local-port <other>`."
+            )
         resolved_local_port: Final = ProxyInitializationHelpers.serving_port(port)
         port = resolved_local_port  # rebind-ok: resolve serving port before writing rendezvous
         if ProxyInitializationHelpers.is_port_in_use(port):
@@ -1689,12 +1694,13 @@ def run_server(
         os.environ[LOCAL_MODE_ENV_VAR] = "true"
         has_explicit_master_key: Final = bool(master_key_env and master_key_env.strip())
         local_banner_api_key: Final[str | None] = None if has_explicit_master_key else generate_ephemeral_local_token()
-        if local_banner_api_key is not None and is_loopback_host(host):
-            os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
-            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key)
+        if is_loopback_host(host):
+            if local_banner_api_key is not None:
+                os.environ["LITELLM_MASTER_KEY"] = local_banner_api_key
+            write_local_proxy_rendezvous(host=host, port=port, token=local_banner_api_key or "")
         if config is None:
-            for db_env_var in LOCAL_MODE_IGNORED_DB_ENV_VARS:
-                os.environ.pop(db_env_var, None)
+            for ignored_env_var in (*LOCAL_MODE_IGNORED_DB_ENV_VARS, *LOCAL_MODE_IGNORED_CONFIG_ENV_VARS):
+                os.environ.pop(ignored_env_var, None)
             try:
                 discovery: Final = discover_local_providers(os.environ)
                 config = str(write_ephemeral_local_config(discovery))  # rebind-ok: --local generates ephemeral config

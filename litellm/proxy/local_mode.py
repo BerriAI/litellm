@@ -16,6 +16,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
+from urllib.parse import urlparse
 
 import httpx
 import yaml
@@ -36,6 +37,14 @@ LOCAL_MODE_IGNORED_DB_ENV_VARS: Final[tuple[str, ...]] = (
     "DATABASE_NAME",
     "DATABASE_SCHEMA",
 )
+LOCAL_MODE_IGNORED_CONFIG_ENV_VARS: Final[tuple[str, ...]] = (
+    "CONFIG_FILE_PATH",
+    "LITELLM_CONFIG_BUCKET_NAME",
+    "LITELLM_CONFIG_BUCKET_OBJECT_KEY",
+    "LITELLM_CONFIG_BUCKET_TYPE",
+    "AWS_BUCKET_NAME",
+    "GCS_BUCKET_NAME",
+)
 
 
 class _OllamaTagModel(BaseModel, frozen=True):
@@ -47,6 +56,14 @@ class _OllamaTagsPayload(BaseModel, frozen=True):
 
 
 _OLLAMA_TAGS_ADAPTER: Final = TypeAdapter(_OllamaTagsPayload)
+
+
+class _RendezvousRecord(BaseModel, frozen=True):
+    pid: int = 0
+    token: str = ""
+
+
+_RENDEZVOUS_RECORD_ADAPTER: Final = TypeAdapter(_RendezvousRecord)
 
 
 class LocalModeError(RuntimeError):
@@ -151,10 +168,13 @@ def discover_ollama_models(
 
     base: Final = (api_base or os.environ.get("OLLAMA_API_BASE") or DEFAULT_OLLAMA_API_BASE).rstrip("/")
     tags_url: Final = f"{base}/api/tags"
+    parsed_host: Final = urlparse(base).hostname or ""
+    trust_env: Final = not is_loopback_host(parsed_host)
     try:
-        response: Final = httpx.get(tags_url, timeout=timeout_s, verify=get_ssl_configuration())
-        response.raise_for_status()
-        raw_bytes: Final[bytes] = response.content
+        with httpx.Client(timeout=timeout_s, verify=get_ssl_configuration(), trust_env=trust_env) as client:
+            response: Final = client.get(tags_url)
+            response.raise_for_status()
+            raw_bytes: Final[bytes] = response.content
     except (httpx.HTTPError, OSError):
         return ()
 
@@ -227,7 +247,13 @@ def write_ephemeral_local_config(discovery: LocalDiscoveryResult) -> Path:
     serialized: Final = yaml.safe_dump(dict(config_data), sort_keys=False)
 
     fd, raw_path = tempfile.mkstemp(prefix="litellm-local-", suffix=".yaml")
-    os.fchmod(fd, 0o600)
+    if hasattr(os, "fchmod"):
+        os.fchmod(fd, 0o600)
+    else:
+        try:
+            os.chmod(raw_path, 0o600)
+        except OSError:
+            pass
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         handle.write(serialized)
 
@@ -269,7 +295,8 @@ def write_local_proxy_rendezvous(
     except OSError:
         pass
 
-    payload: Final = json.dumps({"pid": os.getpid(), "host": host, "port": port, "token": token})
+    owner_pid: Final = os.getpid()
+    payload: Final = json.dumps({"pid": owner_pid, "host": host, "port": port, "token": token})
     fd, tmp_raw = tempfile.mkstemp(prefix=f".local-proxy-{port}-", suffix=".tmp", dir=str(path.parent))
     tmp_path: Final = Path(tmp_raw)
     try:
@@ -283,9 +310,14 @@ def write_local_proxy_rendezvous(
 
     def _cleanup() -> None:
         try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+            current: Final = _RENDEZVOUS_RECORD_ADAPTER.validate_json(path.read_bytes())
+        except (OSError, ValidationError, ValueError):
+            return
+        if current.pid == owner_pid and current.token == token:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     atexit.register(_cleanup)
     return path

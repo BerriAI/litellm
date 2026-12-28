@@ -85,28 +85,73 @@ def test_discover_ollama_models_parses_tags_response_and_uses_ssl_config() -> No
     ssl_ctx = ssl.create_default_context()
     captured: dict[str, object] = {}
 
-    def _fake_get(url: str, *, timeout: float, verify: object) -> httpx.Response:
-        captured["url"] = url
-        captured["timeout"] = timeout
-        captured["verify"] = verify
-        return httpx.Response(200, content=payload, request=httpx.Request("GET", url))
+    class _FakeClient:
+        def __init__(self, *, timeout: float, verify: object, trust_env: bool) -> None:
+            captured["timeout"] = timeout
+            captured["verify"] = verify
+            captured["trust_env"] = trust_env
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def get(self, url: str) -> httpx.Response:
+            captured["url"] = url
+            return httpx.Response(200, content=payload, request=httpx.Request("GET", url))
 
     with (
         patch("litellm.llms.custom_httpx.http_handler.get_ssl_configuration", return_value=ssl_ctx),
-        patch("litellm.proxy.local_mode.httpx.get", side_effect=_fake_get),
+        patch("litellm.proxy.local_mode.httpx.Client", _FakeClient),
     ):
         models = discover_ollama_models("https://ollama.example.test:11434", timeout_s=0.1)
 
     assert models == ("llama3.2:latest", "qwen2.5-coder:7b")
     assert captured["url"] == "https://ollama.example.test:11434/api/tags"
     assert captured["verify"] is ssl_ctx
+    assert captured["trust_env"] is True
+
+
+def test_discover_ollama_models_disables_trust_env_for_loopback() -> None:
+    payload = json.dumps({"models": [{"name": "llama3.2:latest"}]}).encode("utf-8")
+    captured: dict[str, object] = {}
+
+    class _FakeClient:
+        def __init__(self, *, timeout: float, verify: object, trust_env: bool) -> None:
+            captured["trust_env"] = trust_env
+
+        def __enter__(self) -> "_FakeClient":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def get(self, url: str) -> httpx.Response:
+            return httpx.Response(200, content=payload, request=httpx.Request("GET", url))
+
+    with patch("litellm.proxy.local_mode.httpx.Client", _FakeClient):
+        models = discover_ollama_models("http://127.0.0.1:11434", timeout_s=0.1)
+
+    assert models == ("llama3.2:latest",)
+    assert captured["trust_env"] is False
 
 
 def test_discover_ollama_models_returns_empty_when_unreachable() -> None:
-    with patch(
-        "litellm.proxy.local_mode.httpx.get",
-        side_effect=httpx.ConnectError("connection refused"),
-    ):
+    class _FailingClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def __enter__(self) -> "_FailingClient":
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def get(self, _url: str) -> httpx.Response:
+            raise httpx.ConnectError("connection refused")
+
+    with patch("litellm.proxy.local_mode.httpx.Client", _FailingClient):
         assert discover_ollama_models("http://127.0.0.1:11434", timeout_s=0.1) == ()
 
 

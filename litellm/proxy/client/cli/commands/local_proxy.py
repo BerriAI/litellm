@@ -4,6 +4,7 @@ import atexit
 import importlib
 import importlib.util
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -124,7 +125,10 @@ def _is_pid_alive(pid: int) -> bool:
     return True
 
 
-def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = None) -> str | None:
+def _read_local_proxy_rendezvous_payload(
+    port: int,
+    environ: Mapping[str, str] | None = None,
+) -> _LocalRendezvousPayload | None:
     path: Final = local_proxy_rendezvous_path(port, environ)
     try:
         file_stat: Final = os.lstat(path)
@@ -149,8 +153,19 @@ def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = N
         except OSError:
             pass
         return None
+    return payload
+
+
+def read_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = None) -> str | None:
+    payload: Final = _read_local_proxy_rendezvous_payload(port, environ)
+    if payload is None:
+        return None
     token: Final = payload.token.strip()
     return token or None
+
+
+def has_owned_local_proxy_rendezvous(port: int, environ: Mapping[str, str] | None = None) -> bool:
+    return _read_local_proxy_rendezvous_payload(port, environ) is not None
 
 
 def explicit_cli_api_key(ctx: click.Context) -> str | None:
@@ -175,10 +190,14 @@ def resolve_local_api_key(
     if explicit_api_key and explicit_api_key.strip():
         return explicit_api_key.strip()
     env: Final = environ if environ is not None else os.environ
+    payload: Final = _read_local_proxy_rendezvous_payload(port, env)
+    if payload is None:
+        return None
+    rendezvous_token: Final = payload.token.strip()
+    if rendezvous_token:
+        return rendezvous_token
     master_key: Final = env.get("LITELLM_MASTER_KEY", "").strip()
-    if master_key:
-        return master_key
-    return read_local_proxy_rendezvous(port, env)
+    return master_key or None
 
 
 def verify_local_proxy_token(
@@ -190,10 +209,32 @@ def verify_local_proxy_token(
 ) -> bool:
     url: Final = f"{base_url.rstrip('/')}/v1/models"
     try:
+        unauth_response: Final = get(url, timeout=timeout_s)
+    except requests.RequestException:
+        return False
+    if unauth_response.status_code not in (401, 403):
+        return False
+    try:
         response: Final = get(url, headers={"Authorization": f"Bearer {api_key}"}, timeout=timeout_s)
     except requests.RequestException:
         return False
     return _is_models_list_response(response)
+
+
+def _candidate_local_tokens(
+    explicit_api_key: str | None,
+    port: int,
+    token_resolver: Callable[[str | None, int], str | None],
+) -> tuple[str, ...]:
+    if explicit_api_key and explicit_api_key.strip():
+        resolved_explicit: Final = token_resolver(explicit_api_key, port)
+        return (resolved_explicit,) if resolved_explicit else ()
+    primary: Final = token_resolver(None, port)
+    master_key: Final = (
+        os.environ.get("LITELLM_MASTER_KEY", "").strip() if has_owned_local_proxy_rendezvous(port) else ""
+    )
+    ordered: Final = tuple(tok for tok in (primary, master_key) if tok)
+    return tuple(dict.fromkeys(ordered))
 
 
 def _default_resolve_token(explicit: str | None, target_port: int) -> str | None:
@@ -216,10 +257,11 @@ def ensure_local_proxy(
     token_resolver: Final[Callable[[str | None, int], str | None]] = (
         resolve_token if resolve_token is not None else _default_resolve_token
     )
-    existing_token: Final = token_resolver(explicit_api_key, port)
+    existing_tokens: Final = _candidate_local_tokens(explicit_api_key, port, token_resolver)
     if is_running(base_url):
-        if existing_token and verify_token(base_url, existing_token):
-            return base_url, existing_token, None
+        for candidate in existing_tokens:
+            if verify_token(base_url, candidate):
+                return base_url, candidate, None
         raise LocalProxyError(
             f"A server is already listening at {base_url}, but no matching local rendezvous token or valid "
             "--api-key / LITELLM_MASTER_KEY was found for it. Refusing to attach to an unverified listener. "
@@ -246,8 +288,20 @@ def ensure_local_proxy(
     }
     python_flags: Final[tuple[str, ...]] = ("-P",) if sys.version_info >= (3, 11) else ()
     cmd: Final = [sys.executable, *python_flags, "-m", "litellm.proxy.proxy_cli", "--local", "--port", str(port)]
+    popen_extra: Final[Mapping[str, object]] = (
+        {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        if sys.platform == "win32"
+        else {"start_new_session": True}
+    )
     with tempfile.TemporaryFile() as stderr_log:
-        proc: Final = popen(cmd, stdout=subprocess.DEVNULL, stderr=stderr_log, env=spawn_env, cwd=str(state_dir))
+        proc: Final = popen(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_log,
+            env=spawn_env,
+            cwd=str(state_dir),
+            **popen_extra,
+        )
 
         def _cleanup() -> None:
             stop_local_proxy(proc)
@@ -401,12 +455,22 @@ def local_model_launch_overrides(binary: str, model: str) -> tuple[Mapping[str, 
 
 def _run_subprocess_exit_code(binary: str, argv: Sequence[str], env: Mapping[str, str]) -> int:
     command: Final[str | tuple[str, ...]] = _managed_command(binary, argv)
+    previous_sigint: Final = signal.getsignal(signal.SIGINT)
+    try:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+    except (OSError, ValueError):
+        pass
     try:
         completed: Final = subprocess.run(command, env=dict(env), check=False)
     except KeyboardInterrupt:
         return 130
     else:
         return completed.returncode
+    finally:
+        try:
+            signal.signal(signal.SIGINT, previous_sigint)
+        except (OSError, ValueError):
+            pass
 
 
 def _managed_command(binary: str, argv: Sequence[str]) -> str | tuple[str, ...]:

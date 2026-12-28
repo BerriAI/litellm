@@ -160,6 +160,12 @@ def _restore_and_report() -> None:
         click.echo(f"Removed {CLAUDE_SETTINGS_PATH} (it did not exist before `lite up`).")
 
 
+def _pick_up_local_model(base_url: str, api_key: str) -> str | None:
+    from .local_proxy import pick_local_model
+
+    return pick_local_model(base_url, api_key=api_key, binary="claude")
+
+
 def _resolve_up_target(
     ctx: click.Context,
     *,
@@ -198,8 +204,14 @@ def _resolve_up_target(
     help="Connect to a zero-config local LiteLLM proxy on 127.0.0.1 (auto-starts one if `litellm[proxy]` is installed).",
 )
 @click.option("--local-port", default=4000, type=int, help="Port for the --local LiteLLM proxy (default: 4000).")
+@click.option(
+    "--model",
+    "model",
+    default=None,
+    help="Model to pin in Claude Code settings while `lite up --local` is active.",
+)
 @click.pass_context
-def up(ctx: click.Context, local: bool, local_port: int) -> None:
+def up(ctx: click.Context, local: bool, local_port: int, model: str | None) -> None:
     """Route every Claude Code session through your LiteLLM proxy until stopped.
 
     Patches ~/.claude/settings.json so Claude Code picks up the proxy on its own
@@ -211,6 +223,11 @@ def up(ctx: click.Context, local: bool, local_port: int) -> None:
     no equivalent file-based config to patch.
     """
     base_url, api_key, spawned_proxy = _resolve_up_target(ctx, local=local, local_port=local_port)
+    chosen_model: Final[str | None] = (
+        (model.strip() if model and model.strip() else _pick_up_local_model(base_url, api_key))
+        if local
+        else (model.strip() if model and model.strip() else None)
+    )
 
     try:
         if BACKUP_PATH.exists():
@@ -231,7 +248,12 @@ def up(ctx: click.Context, local: bool, local_port: int) -> None:
 
         CLAUDE_SETTINGS_PATH.parent.mkdir(exist_ok=True)
         merged: Final = merge_claude_settings(
-            original_settings, base_url, StaticToken(api_key), status_line=status_line
+            original_settings,
+            base_url,
+            StaticToken(api_key),
+            default_model=chosen_model,
+            tier_model=chosen_model,
+            status_line=status_line,
         )
         write_claude_settings(CLAUDE_SETTINGS_PATH, merged)
     except (AgentRunError, ClaudeSettingsError) as e:

@@ -474,3 +474,64 @@ def test_read_local_proxy_rendezvous_rejects_and_removes_stale_dead_pid(tmp_path
 
     assert read_local_proxy_rendezvous(4123, environ={"LITELLM_LOCAL_STATE_DIR": str(tmp_path)}) is None
     assert not rendezvous.exists()
+
+
+def test_verify_local_proxy_token_rejects_unauthenticated_proxy() -> None:
+    from litellm.proxy.client.cli.commands.local_proxy import verify_local_proxy_token
+
+    expected_token = "tok-" + "valid"
+    expected_auth = " ".join(("Bearer", expected_token))
+
+    def _open_get(_url: str, **_kwargs: object) -> requests.Response:
+        return _response(200, {"object": "list", "data": []})
+
+    assert verify_local_proxy_token("http://127.0.0.1:4000", expected_token, get=_open_get) is False
+
+    def _auth_get(_url: str, **kwargs: object) -> requests.Response:
+        headers = kwargs.get("headers")
+        if isinstance(headers, dict) and headers.get("Authorization") == expected_auth:
+            return _response(200, {"object": "list", "data": []})
+        return _response(401, {"error": "unauthorized"})
+
+    assert verify_local_proxy_token("http://127.0.0.1:4000", expected_token, get=_auth_get) is True
+    assert verify_local_proxy_token("http://127.0.0.1:4000", "wrong-tok", get=_auth_get) is False
+
+
+def test_resolve_local_api_key_requires_owned_rendezvous_before_using_master_key(tmp_path: object) -> None:
+    import json
+    import os
+    from pathlib import Path
+
+    from litellm.proxy.client.cli.commands.local_proxy import resolve_local_api_key
+
+    assert isinstance(tmp_path, Path)
+    env_with_master = {
+        "LITELLM_LOCAL_STATE_DIR": str(tmp_path),
+        "LITELLM_MASTER_KEY": "env-master-key",
+    }
+    assert resolve_local_api_key(port=4125, environ=env_with_master) is None
+
+    rendezvous = tmp_path / "local-proxy-4125.json"
+    rendezvous.write_text(
+        json.dumps({"pid": os.getpid(), "host": "127.0.0.1", "port": 4125, "token": "ephemeral-tok"}),
+        encoding="utf-8",
+    )
+    rendezvous.chmod(0o600)
+    assert resolve_local_api_key(port=4125, environ=env_with_master) == "ephemeral-tok"
+
+    rendezvous.write_text(
+        json.dumps({"pid": os.getpid(), "host": "127.0.0.1", "port": 4125, "token": ""}),
+        encoding="utf-8",
+    )
+    assert resolve_local_api_key(port=4125, environ=env_with_master) == "env-master-key"
+
+
+def test_user_connection_rejects_explicit_local_port() -> None:
+    from click.testing import CliRunner
+
+    from litellm.proxy.client.cli.main import cli
+
+    runner = CliRunner()
+    result = runner.invoke(cli, ["claude", "--user-connection", "work", "--local-port", "4123"])
+    assert result.exit_code != 0
+    assert "Use --user-connection NAME alone" in result.output

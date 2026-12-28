@@ -397,6 +397,22 @@ def _sorted_string_names(names: object) -> tuple[str, ...]:
     return tuple(sorted(_extract_str_keys(names)))
 
 
+def _visible_local_model_names(
+    names: object,
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> tuple[str, ...]:
+    all_names: Final = _sorted_string_names(names)
+    if user_api_key_dict is None:
+        return all_names
+    key_models: Final = _extract_str_keys(
+        user_api_key_dict.models  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped UserAPIKeyAuth.models
+    )
+    if not key_models or "all-proxy-models" in key_models or "*" in key_models:
+        return all_names
+    allowed: Final = frozenset(key_models)
+    return tuple(name for name in all_names if name in allowed)
+
+
 class ProxyModelNotFoundError(HTTPException):
     def __init__(
         self,
@@ -1474,8 +1490,9 @@ async def _route_request_single_attempt(
                 )
                 if unmatched_local_model is not None:
                     local_route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
-                    available_names: Final = _sorted_string_names(
-                        router_model_names  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+                    available_names: Final = _visible_local_model_names(
+                        router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+                        user_api_key_dict,
                     )
                     raise ProxyModelNotFoundError(
                         route=local_route_name,
@@ -1548,8 +1565,19 @@ async def _route_request_single_attempt(
         return direct_litellm_endpoint()(**direct_litellm_kwargs())
 
     # if no route found then it's a bad request
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
     route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+    local_available_models: Final[tuple[str, ...] | None] = (
+        _visible_local_model_names(
+            llm_router.get_model_names(),  # pyright: ignore[reportUnknownArgumentType]  # legacy router model names
+            user_api_key_dict,
+        )
+        if llm_router is not None and is_local_mode_enabled()
+        else None
+    )
     raise ProxyModelNotFoundError(
         route=route_name,
         model_name=data.get("model", ""),
+        available_models=local_available_models,
     )
