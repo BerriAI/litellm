@@ -8596,14 +8596,15 @@ def test_bedrock_system_prompt_follows_native_responses_capability(
 
 
 def _bedrock_turn(system: str | list[dict[str, object]], turns: int, first_question: str) -> dict[str, object]:
-    history: Final = [
-        message
-        for turn in range(1, turns)
-        for message in (
-            {"role": "user", "content": first_question if turn == 1 else f"question {turn}"},
-            {"role": "assistant", "content": f"answer {turn}"},
+    history: Final = list(
+        itertools.chain.from_iterable(
+            (
+                {"role": "user", "content": first_question if turn == 1 else f"question {turn}"},
+                {"role": "assistant", "content": f"answer {turn}"},
+            )
+            for turn in range(1, turns)
         )
-    ]
+    )
     last: Final = {"role": "user", "content": first_question if turns == 1 else f"question {turns}"}
     return _bridged_transform_request(
         "qa-native", [{"role": "system", "content": system}, *history, last], {"custom_llm_provider": "bedrock"}
@@ -8650,8 +8651,7 @@ def test_bedrock_chats_that_share_their_history_keep_their_own_stable_system_pro
     monkeypatch.setitem(litellm.model_cost, "bedrock/qa-native", {"supported_endpoints": ["/v1/responses"]})
     requests: Final = [
         _bedrock_turn(system, turn, "the same opening question in both chats")
-        for turn in range(1, 5)
-        for system in ("You serve tenant A.", "You serve tenant B.")
+        for turn, system in itertools.product(range(1, 5), ("You serve tenant A.", "You serve tenant B."))
     ]
     assert [request.get("instructions") for request in requests] == [None] * 8
     assert {
