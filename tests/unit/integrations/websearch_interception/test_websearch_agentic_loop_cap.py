@@ -1779,9 +1779,11 @@ async def test_bedrock_turn_at_the_cap_ends_without_a_last_call_when_converse_ca
 
 BEDROCK_INVOKE_URL: Final = r"^https://bedrock-runtime\.us-east-1\.amazonaws\.com/model/.+/invoke$"
 BEDROCK_INVOKE_CLAUDE: Final = "bedrock/invoke/anthropic.claude-sonnet-4-5-20250929-v1:0"
+BEDROCK_CLAUDE_PLATFORM_URL: Final = r"^https://aws-external-anthropic\.us-east-1\.api\.aws/v1/messages$"
+BEDROCK_CLAUDE_PLATFORM: Final = "bedrock/claude_platform/claude-haiku-4-5"
 
 
-def _invoke_claude_reply_calling_any_tool_it_may(request: httpx.Request) -> httpx.Response:
+def _bedrock_claude_reply_calling_any_tool_it_may(request: httpx.Request) -> httpx.Response:
     body: Final = json.loads(request.content)
     tool_names: Final = [tool["name"] for tool in body.get("tools") or []]
     callable_names: Final = [] if (body.get("tool_choice") or {}).get("type") == "none" else tool_names
@@ -1808,32 +1810,44 @@ def _invoke_claude_reply_calling_any_tool_it_may(request: httpx.Request) -> http
     )
 
 
-async def _invoke_claude_chat_tool_calls_and_answer() -> tuple[list[str], str]:
+async def _bedrock_claude_chat_tool_calls_and_answer(model: str) -> tuple[list[str], str]:
     response: Final = await litellm.acompletion(
-        model=BEDROCK_INVOKE_CLAUDE,
+        model=model,
         messages=[{"role": "user", "content": WORLD_CUP_QUESTION}],
         tools=[{"type": "web_search"}],
         max_agentic_loops=1,
+        workspace_id="wrkspc_test",
     )
     message: Final = response.choices[0].message
     return [call.function.name for call in message.tool_calls or []], message.content or ""
 
 
-async def _invoke_claude_responses_tool_calls_and_answer() -> tuple[list[str], str]:
+async def _bedrock_claude_responses_tool_calls_and_answer(model: str) -> tuple[list[str], str]:
     response: Final = await litellm.aresponses(
-        model=BEDROCK_INVOKE_CLAUDE, input=WORLD_CUP_QUESTION, tools=[{"type": "web_search"}], max_agentic_loops=1
+        model=model,
+        input=WORLD_CUP_QUESTION,
+        tools=[{"type": "web_search"}],
+        max_agentic_loops=1,
+        workspace_id="wrkspc_test",
     )
     return [item.name for item in response.output if item.type == "function_call"], response.output_text
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "ask_invoke_claude",
-    [_invoke_claude_chat_tool_calls_and_answer, _invoke_claude_responses_tool_calls_and_answer],
+    ("model", "model_url"),
+    [(BEDROCK_INVOKE_CLAUDE, BEDROCK_INVOKE_URL), (BEDROCK_CLAUDE_PLATFORM, BEDROCK_CLAUDE_PLATFORM_URL)],
+    ids=["invoke", "claude platform"],
+)
+@pytest.mark.parametrize(
+    "ask_bedrock_claude",
+    [_bedrock_claude_chat_tool_calls_and_answer, _bedrock_claude_responses_tool_calls_and_answer],
     ids=["chat", "responses"],
 )
-async def test_bedrock_invoke_claude_turn_at_the_agentic_loop_cap_never_hands_the_client_a_tool_it_did_not_declare(
-    ask_invoke_claude: Callable[[], Awaitable[tuple[list[str], str]]],
+async def test_bedrock_claude_turn_at_the_agentic_loop_cap_never_hands_the_client_a_tool_it_did_not_declare(
+    ask_bedrock_claude: Callable[[str], Awaitable[tuple[list[str], str]]],
+    model: str,
+    model_url: str,
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     perplexity_search: respx.Route,
@@ -1843,9 +1857,9 @@ async def test_bedrock_invoke_claude_turn_at_the_agentic_loop_cap_never_hands_th
     monkeypatch.setenv("AWS_REGION_NAME", "us-east-1")
     monkeypatch.setattr(litellm, "callbacks", [WebSearchInterceptionLogger(enabled_providers=["bedrock"])])
     litellm.in_memory_llm_clients_cache.flush_cache()
-    respx_mock.post(url__regex=BEDROCK_INVOKE_URL).mock(side_effect=_invoke_claude_reply_calling_any_tool_it_may)
+    respx_mock.post(url__regex=model_url).mock(side_effect=_bedrock_claude_reply_calling_any_tool_it_may)
 
-    tool_calls, answer = await ask_invoke_claude()
+    tool_calls, answer = await ask_bedrock_claude(model)
 
     assert tool_calls == []
     assert answer == WORLD_CUP_ANSWER

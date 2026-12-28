@@ -64,6 +64,7 @@ from litellm.litellm_core_utils.reasoning_effort_capability import (
     model_group_from_metadata,
     resolve_chat_reasoning,
 )
+from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.messages.convertible_blocks import non_string_user_text_error
 from litellm.llms.base_llm.search.transformation import BaseSearchConfig, SearchResponse
 from litellm.llms.bedrock.chat.invoke_transformations.anthropic_claude_transformation import AmazonAnthropicClaudeConfig
@@ -575,9 +576,10 @@ def _is_bedrock_invoke_claude(model: str, custom_llm_provider: str) -> bool:
 
 
 def _accepts_tool_choice_none(model: str, custom_llm_provider: object) -> bool:
-    return custom_llm_provider != LlmProviders.BEDROCK.value or _is_bedrock_invoke_claude(
-        model, LlmProviders.BEDROCK.value
-    )
+    if custom_llm_provider != LlmProviders.BEDROCK.value:
+        return True
+    resolved_model, _ = resolve_model_and_provider_for_metadata(model, LlmProviders.BEDROCK.value)
+    return isinstance(get_bedrock_chat_config(resolved_model), AnthropicConfig)
 
 
 def _tool_choice_leaves_room_for_a_search(tool_choice: object) -> bool:
