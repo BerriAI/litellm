@@ -931,9 +931,12 @@ async def _sockets_on_every_worker(
     enough: Final = len(opened) >= CAPPED_SOCKETS_MINIMUM
     if enough and (holders >= workers or len(opened) >= CAPPED_SOCKETS_MAXIMUM):
         return opened
-    path: Final = CAPPED_PATHS[len(opened) % len(CAPPED_PATHS)]
-    next_socket: Final = await _open_capped_socket(proxy, key, path, workers)
-    return await _sockets_on_every_worker(proxy, key, workers, (*opened, next_socket))
+    stop: Final = min(len(opened) + CAPPED_SOCKETS_MINIMUM, CAPPED_SOCKETS_MAXIMUM)
+    connections: Final = tuple(
+        _open_capped_socket(proxy, key, CAPPED_PATHS[i % len(CAPPED_PATHS)], workers) for i in range(len(opened), stop)
+    )
+    batch: Final = await asyncio.gather(*connections)
+    return await _sockets_on_every_worker(proxy, key, workers, (*opened, *batch))
 
 
 async def _capped_close(socket: OpenedSocket) -> CappedSocket:
@@ -1018,8 +1021,7 @@ async def _kill_workload(owned: OwnedProxy, key: str, model: str) -> KillResults
             asyncio.gather(*tuple(_wait_for_close(connection, 30) for connection in victims)),
             asyncio.gather(
                 *tuple(
-                    _turn_result(connection, _create(model, f"survivor-{uuid.uuid4().hex}"))
-                    for connection in survivors
+                    _turn_result(connection, _create(model, f"survivor-{uuid.uuid4().hex}")) for connection in survivors
                 )
             ),
         )
