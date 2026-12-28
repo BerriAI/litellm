@@ -1,3 +1,4 @@
+from copy import copy
 import json
 import re
 from collections.abc import AsyncIterator, Mapping, Sequence
@@ -14,7 +15,6 @@ from fastapi.testclient import TestClient
 from prisma.errors import ClientNotConnectedError, UniqueViolationError
 
 from litellm.proxy._types import (
-    BudgetNewRequest,
     LiteLLM_OrganizationMembershipTable,
     LiteLLM_UserTable,
     LitellmUserRoles,
@@ -2540,12 +2540,14 @@ class _OrgMemberTables:
     Email is not a unique column, so a find_unique by email is refused the way Prisma refuses it. The read
     replica lags, so it has none of the users or memberships."""
 
-    def __init__(self, users: tuple[LiteLLM_UserTable, ...]) -> None:
+    def __init__(self, users: tuple[LiteLLM_UserTable, ...], insert_error: Exception | None = None) -> None:
         self.users = users
+        self.insert_error = insert_error
         self.budgets: tuple[tuple[str | None, float | None], ...] = ()
         self.memberships: tuple[LiteLLM_OrganizationMembershipTable, ...] = ()
         self.db = SimpleNamespace(
             litellm_organizationtable=SimpleNamespace(find_unique=self._organization),
+            litellm_budgettable=SimpleNamespace(create=self._create_budget),
             litellm_usertable=SimpleNamespace(
                 find_unique=AsyncMock(return_value=None), find_many=AsyncMock(return_value=[])
             ),
@@ -2553,6 +2555,7 @@ class _OrgMemberTables:
                 create=self._create_membership, find_unique=AsyncMock(return_value=None)
             ),
         )
+        self.db.tx = self.tx
         self.writer_db = SimpleNamespace(
             litellm_usertable=SimpleNamespace(find_unique=self._user_by_id, find_many=self._users_by_email),
             litellm_organizationmembership=SimpleNamespace(
@@ -2577,6 +2580,8 @@ class _OrgMemberTables:
         return [user for user in self.users if re.fullmatch(pattern, user.user_email or "", re.IGNORECASE)]
 
     async def _create_membership(self, data: dict[str, str]) -> LiteLLM_OrganizationMembershipTable:
+        if self.insert_error is not None:
+            raise self.insert_error
         key: Final = (data["user_id"], data["organization_id"])
         if key in {(row.user_id, row.organization_id) for row in self.memberships}:
             raise UniqueViolationError({}, message="Unique constraint failed")
@@ -2606,8 +2611,18 @@ class _OrgMemberTables:
         self.users = (*self.users, user)
         return user
 
-    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
-        self.budgets = (*self.budgets, (budget_obj.budget_id, budget_obj.max_budget))
+    async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
+        self.budgets = (*self.budgets, (cast(str, data["budget_id"]), cast(float, data["max_budget"])))
+        return SimpleNamespace(**data)
+
+    @asynccontextmanager
+    async def tx(self, **_: object) -> AsyncIterator[SimpleNamespace]:
+        staged: Final = copy(self)
+        yield SimpleNamespace(
+            litellm_budgettable=SimpleNamespace(create=staged._create_budget),
+            litellm_organizationmembership=SimpleNamespace(create=staged._create_membership),
+        )
+        self.budgets, self.memberships = staged.budgets, staged.memberships
 
 
 async def _add_org_members(
@@ -2619,7 +2634,6 @@ async def _add_org_members(
     from litellm.proxy.management_endpoints import organization_endpoints
 
     monkeypatch.setattr("litellm.proxy.proxy_server.prisma_client", tables)
-    monkeypatch.setattr(organization_endpoints, "new_budget", tables.new_budget)
     monkeypatch.setattr(organization_endpoints, "verify_org_access", AsyncMock())
     return await organization_endpoints.organization_member_add(
         data=OrganizationMemberAddRequest(organization_id="org-1", **request),
@@ -2783,6 +2797,37 @@ async def test_a_refused_member_leaves_no_budget_or_membership(
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
 
 
+@pytest.mark.asyncio
+async def test_a_member_whose_membership_insert_fails_leaves_no_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(
+        users=(LiteLLM_UserTable(user_id="u1"),), insert_error=RuntimeError("membership insert refused")
+    )
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch, tables, member={"role": "internal_user", "user_id": "u1"}, max_budget_in_organization=7.0
+        )
+
+    assert "membership insert refused" in exc_info.value.message
+    assert (tables.budgets, tables.memberships) == ((), ())
+
+
+@pytest.mark.asyncio
+async def test_a_negative_member_budget_is_refused_before_the_user_is_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    tables: Final = _OrgMemberTables(users=())
+
+    with pytest.raises(ProxyException) as exc_info:
+        await _add_org_members(
+            monkeypatch,
+            tables,
+            member={"role": "internal_user", "user_id": "newcomer"},
+            max_budget_in_organization=-5.0,
+        )
+
+    assert str(exc_info.value.code) == "400"
+    assert (tables.users, tables.budgets, tables.memberships) == ((), (), ())
+
+
 def _assert_already_in_organization(error: ProxyException) -> None:
     assert (error.type, error.param, error.code) == (
         ProxyErrorTypes.organization_member_already_in_organization,
@@ -2869,10 +2914,10 @@ class _FailingOrgMemberTables(_OrgMemberTables):
             raise UniqueViolationError({}, message="Unique constraint failed")
         return await super().insert_data(data, table_name)
 
-    async def new_budget(self, *, budget_obj: BudgetNewRequest, user_api_key_dict: UserAPIKeyAuth) -> None:
+    async def _create_budget(self, data: dict[str, object]) -> SimpleNamespace:
         if self.failure == "outage":
             raise ClientNotConnectedError()
-        await super().new_budget(budget_obj=budget_obj, user_api_key_dict=user_api_key_dict)
+        return await super()._create_budget(data)
 
 
 @pytest.mark.asyncio

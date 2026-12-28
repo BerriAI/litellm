@@ -1,3 +1,4 @@
+import asyncio
 import math
 
 """
@@ -13,8 +14,8 @@ Endpoints for /organization operations
 
 #### ORGANIZATION MANAGEMENT ####
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
-from functools import partial
+from collections.abc import Mapping, Sequence
+from datetime import timedelta
 from types import MappingProxyType
 from typing import (
     TYPE_CHECKING,
@@ -53,6 +54,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.management_endpoints.budget_management_endpoints import (
     new_budget,
     update_budget,
+    validate_budget_amounts,
 )
 from litellm.proxy.management_endpoints.common_daily_activity import get_daily_activity, unless_database_fails
 from litellm.proxy.management_endpoints.common_utils import (  # noqa: F401  # legacy module exports
@@ -83,6 +85,7 @@ from litellm.repositories.budget_repository import BudgetRepository
 from litellm.repositories.chunked_in import find_many_in
 from litellm.repositories.object_permission_repository import ObjectPermissionRepository
 from litellm.repositories.organization_repository import OrganizationRepository
+from litellm.repositories.prisma_protocols import TransactionDatabase
 from litellm.repositories.table_repositories import OrganizationMembershipRepository
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository
@@ -347,6 +350,8 @@ _STR_OBJECT_DICT_ADAPTER: Final = TypeAdapter(dict[str, object], config=ConfigDi
 _BUDGET_SETTABLE_FIELDS: Final = (
     frozenset(LiteLLM_BudgetTable.model_fields.keys()) - {"budget_id"} - CUSTOMER_ONLY_BUDGET_FIELDS
 )
+_MEMBER_ADD_WAIT: Final = timedelta(seconds=25)  # under the 30s the database client waits for any reply
+_MEMBER_ADD_SLOTS: Final = asyncio.Semaphore(4)
 _ORG_COLUMN_FIELDS: Final = frozenset({"organization_alias", "models"})
 _ORG_METADATA_FIELDS: Final = tuple(
     field for field in LiteLLM_ManagementEndpoint_MetadataFields if field not in _BUDGET_SETTABLE_FIELDS
@@ -1497,8 +1502,8 @@ async def organization_member_add(
         updated_users: Final[list[LiteLLM_UserTable]] = []
         updated_organization_memberships: Final[list[LiteLLM_OrganizationMembershipTable]] = []
 
-        create_budget: Final = (
-            partial(_create_member_budget, data.max_budget_in_organization, user_api_key_dict)
+        member_budget: Final = (
+            _MemberBudget(data.max_budget_in_organization, created_by=user_api_key_dict)
             if data.max_budget_in_organization is not None
             else None
         )
@@ -1508,7 +1513,7 @@ async def organization_member_add(
                 member=member,
                 organization_id=data.organization_id,
                 prisma_client=prisma_client,
-                create_budget=create_budget,
+                member_budget=member_budget,
                 may_match_email=user_api_key_dict.user_role == LitellmUserRoles.PROXY_ADMIN,
             )
             if added is None:
@@ -1536,12 +1541,26 @@ async def organization_member_add(
         raise proxy_exception_for(e, default_status_code=status.HTTP_500_INTERNAL_SERVER_ERROR) from e
 
 
-async def _create_member_budget(max_budget: float, user_api_key_dict: UserAPIKeyAuth) -> str:
-    budget_id: Final = str(uuid.uuid4())
-    await new_budget(
-        budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=max_budget), user_api_key_dict=user_api_key_dict
-    )
-    return budget_id
+class _MemberBudget(NamedTuple):
+    max_budget: float
+    created_by: UserAPIKeyAuth
+
+
+async def _create_membership(
+    data: Mapping[str, object], member_budget: _MemberBudget | None, prisma_client: PrismaClient
+) -> "PrismaOrganizationMembership":
+    if member_budget is None:
+        return await _table(OrganizationMembershipRepository(prisma_client)).create(data=data)
+
+    async with _MEMBER_ADD_SLOTS, prisma_client.db.tx(max_wait=_MEMBER_ADD_WAIT, timeout=_MEMBER_ADD_WAIT) as tx:
+        transaction: Final = TransactionDatabase(tx)
+        budget_id: Final = str(uuid.uuid4())
+        await new_budget(
+            budget_obj=BudgetNewRequest(budget_id=budget_id, max_budget=member_budget.max_budget),
+            user_api_key_dict=member_budget.created_by,
+            transaction=transaction,
+        )
+        return await _table(OrganizationMembershipRepository(transaction)).create(data={**data, "budget_id": budget_id})
 
 
 async def _find_users_by_email(user_email: str, prisma_client: PrismaClient) -> "Sequence[PrismaUserTable]":
@@ -1844,7 +1863,7 @@ async def add_member_to_organization(
     member: OrgMember,
     organization_id: str,
     prisma_client: PrismaClient,
-    create_budget: Callable[[], Awaitable[str]] | None = None,
+    member_budget: _MemberBudget | None = None,
     may_match_email: bool = False,
 ) -> tuple[LiteLLM_UserTable, LiteLLM_OrganizationMembershipTable] | None:
     """
@@ -1854,8 +1873,7 @@ async def add_member_to_organization(
     - If not found, create a new user in LiteLLM_UserTable
     - Add user to organization in LiteLLM_OrganizationMembership
 
-    create_budget makes the member's budget. It runs only once the member is known to be addable,
-    so a refused member leaves no budget behind
+    member_budget is saved together with the membership, so a member who is not added leaves no budget behind
 
     may_match_email lets the caller add an existing user by email, which is kept to proxy admins
     """
@@ -1893,7 +1911,7 @@ async def add_member_to_organization(
             )
 
         existing_user: Final = existing_user_id_row or next(iter(users_with_email), None)
-        if existing_user is not None and create_budget is not None:
+        if existing_user is not None and member_budget is not None:
             memberships: Final = _table(OrganizationMembershipRepository(prisma_client, use_writer=True))
             existing_membership: Final = await memberships.find_unique(
                 where={
@@ -1902,7 +1920,8 @@ async def add_member_to_organization(
             )
             if existing_membership is not None:
                 return None
-        budget_id: Final = await create_budget() if create_budget is not None else None
+        if member_budget is not None:
+            validate_budget_amounts(BudgetNewRequest(max_budget=member_budget.max_budget))
 
         ## If user does not exist, create a new user
         if existing_user is None:
@@ -1926,13 +1945,10 @@ async def add_member_to_organization(
 
         # Add user to organization
         try:
-            _organization_membership: Final = await _table(OrganizationMembershipRepository(prisma_client)).create(
-                data={
-                    "organization_id": organization_id,
-                    "user_id": user_object.user_id,
-                    "user_role": member.role,
-                    **({"budget_id": budget_id} if budget_id is not None else {}),
-                }
+            _organization_membership: Final = await _create_membership(
+                {"organization_id": organization_id, "user_id": user_object.user_id, "user_role": member.role},
+                member_budget,
+                prisma_client,
             )
         except Exception as e:
             if is_unique_violation(e):
