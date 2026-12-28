@@ -46,6 +46,7 @@ from litellm.integrations.prometheus_helpers.bounded_prometheus_series_tracker i
     BoundedPrometheusSeriesTracker,
     PrometheusSeriesLimits,
 )
+from litellm.integrations.prometheus_helpers.event_loop_lag import start_event_loop_lag_sampler
 from litellm.integrations.prometheus_helpers.metrics_export_mode import (
     DEFAULT_PUSHED_ONLY_GAUGE_TTL_SECONDS,
     metrics_export_mode,
@@ -1569,6 +1570,8 @@ class PrometheusLogger(CustomLogger):
                 labelnames=self.get_labels_for_metric("litellm_mcp_tool_call_spend_metric"),
             )
 
+            self._event_loop_lag_sampler: Final = start_event_loop_lag_sampler(self._gauge_factory)
+
         except Exception as e:
             print_verbose(f"Got exception on init prometheus client {e}")
             raise e
@@ -1876,6 +1879,8 @@ class PrometheusLogger(CustomLogger):
         return metric_name in self.enabled_metrics
 
     async def async_close_proxy(self) -> None:
+        if self._event_loop_lag_sampler is not None:
+            self._event_loop_lag_sampler.cancel()
         if self.otlp_metrics_pusher is not None:
             await asyncio.to_thread(self.otlp_metrics_pusher.stop)
 

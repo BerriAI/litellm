@@ -72,6 +72,12 @@ def test_read_shows_every_toolset_and_changes_none(scenario: Scenario, two_proxi
     assert [response.status_code for response in writes] == [403, 403, 403]
 
 
+def test_with_roles_off_a_holder_is_told_nothing_about_toolset_servers(gateway: Gateway, scenario: Scenario) -> None:
+    saved_server(gateway, scenario)
+
+    assert _marks(gateway, holder(scenario, WRITE)) == {}
+
+
 def test_with_roles_off_a_holder_is_answered_like_anyone_else(gateway: Gateway, scenario: Scenario) -> None:
     toolset_id: Final = _created(gateway, scenario, gateway.key)
     name: Final = _name()
@@ -201,24 +207,30 @@ def test_a_role_adds_only_tools_of_servers_it_may_hand_out(
     assert _entries(made_by_admin) == [_tool(remote)]
 
 
+def _marks(proxy: Gateway, key: str) -> dict[str, object]:
+    """``can_add_to_toolset`` of every listed server that carries it."""
+    response: Final = proxy.request("GET", "/v1/mcp/server", key=key)
+    assert response.status_code == 200, response.text
+    return {str(each["server_id"]): each["can_add_to_toolset"] for each in response.json() if "can_add_to_toolset" in each}
+
+
+@pytest.mark.parametrize("sees", [(), ("mcp.server.read",)], ids=["granted-servers", "every-server"])
 def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
-    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway], sees: tuple[str, ...]
 ) -> None:
     first, second = two_proxies
-    writer: Final = holder(scenario, WRITE)
-    remote, program, waiting = saved_server(first, scenario), _program(first, scenario), saved_server(first, scenario)
+    remote: Final = saved_server(first, scenario, allow_all_keys=True)
+    program, waiting = _program(first, scenario), saved_server(first, scenario)
     write_rows(
         'UPDATE "LiteLLM_MCPServerTable" SET approval_status = %s WHERE server_id = %s', ("pending_review", waiting)
     )
+    every: Final = (remote, program, waiting)
+    writer: Final = holder(scenario, WRITE, *sees)
 
-    asked: Final = {"server_ids": [remote, program, waiting]}
-    told: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=writer)
-    untold: Final = second.request("POST", "/v1/mcp/toolset/addable_servers", asked, key=holder(scenario, READ))
-    assert told.status_code == 200, told.text
-    addable: Final = set(told.json()["server_ids"])
+    marks: Final = _marks(second, writer)
     answers: Final = {
         each: second.request("POST", "/v1/mcp/toolset", {"toolset_name": _name(), "tools": [_tool(each)]}, key=writer)
-        for each in (remote, program, waiting)
+        for each in every
     }
     made: Final = tuple(str(each.json()["toolset_id"]) for each in answers.values() if each.status_code == 201)
     scenario.cleanups.callback(
@@ -226,9 +238,22 @@ def test_a_role_is_told_which_servers_it_may_add_and_the_save_agrees(
     )
     saves: Final = {each: answer.status_code for each, answer in answers.items()}
 
-    assert {each: each in addable for each in saves} == {remote: True, program: False, waiting: False}
     assert saves == {remote: 201, program: 403, waiting: 403}
-    assert untold.status_code == 403, untold.text
+    assert marks[remote] is True
+    assert {each: marks[each] for each in every if each in marks} == {
+        each: saves[each] == 201 for each in every if each in marks
+    }
+    assert set(marks) >= ({remote, program} if sees else {remote})  # a waiting server is not listed
+
+
+def test_only_a_role_that_changes_toolsets_is_told(
+    scenario: Scenario, two_proxies: tuple[Gateway, Gateway]
+) -> None:
+    first, second = two_proxies
+    saved_server(first, scenario)
+    others: Final = (first.key, holder(scenario), holder(scenario, READ), holder(scenario, "mcp.server.read"))
+
+    assert [_marks(second, key) for key in others] == [{}, {}, {}, {}]
 
 
 def test_a_role_naming_more_servers_than_one_query_binds_is_refused(

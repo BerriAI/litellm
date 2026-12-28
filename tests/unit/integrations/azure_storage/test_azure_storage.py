@@ -1322,25 +1322,39 @@ async def test_cold_storage_reads_give_up_on_a_silent_identity_after_the_sign_in
     assert (first_open, later_opens, len(asked_while_silent), reopened) == (None, [None] * 4, 1, _STORED_LOG)
 
 
-@pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
-def test_reads_one_after_another_during_a_silent_sign_in_wait_once_in_total_not_once_each(
-    auth_env_vars, request, monkeypatch
+@pytest.mark.parametrize(
+    ("auth_env_vars", "sign_ins_by_later_reads"), [("mock_env_vars", 0), ("workload_identity_env_vars", 2)]
+)
+def test_reads_one_after_another_during_a_sign_in_slower_than_the_wait_lose_only_the_turn_read_before_it_answered(
+    auth_env_vars, sign_ins_by_later_reads, request, monkeypatch
 ):
     request.getfixturevalue(auth_env_vars)
     _store_holding_the_log(monkeypatch)
     entra: Final = _ScriptedEntra()
     monkeypatch.setattr(azure_storage_module, "get_azure_ad_token_from_entra_id", lambda **_: entra)
+    sign_in_answers_after: Final = _COLD_STORAGE_SIGN_IN_WAIT_SECONDS + 10
 
-    async def follow_up_reading_five_earlier_turns(loop: _SkippableClockLoop) -> object:
+    async def follow_up_reading_four_earlier_turns(loop: _SkippableClockLoop) -> object:
         logger: Final = AzureBlobStorageLogger(build_credential_chain_token_provider=lambda: entra)
-        earlier_turns: Final = asyncio.create_task(_read_one_after_another(logger, 5))
-        await entra.next_ask()
-        loop.skip(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS - 1)
-        finished_before_the_wait_ran_out, _ = await asyncio.wait({earlier_turns}, timeout=0.1)
-        loop.skip(1)
-        return finished_before_the_wait_ran_out, await asyncio.wait_for(earlier_turns, _DEADLOCK_GUARD_SECONDS)
+        first_read_done: Final = asyncio.Event()
 
-    assert _run_on_a_skippable_clock(entra, follow_up_reading_five_earlier_turns) == (set(), [None] * 5)
+        async def follow_up() -> list[dict[str, object] | None]:
+            first: Final = await logger.get_proxy_server_request_from_cold_storage_with_object_key(_OBJECT_KEY)
+            first_read_done.set()
+            return [first, *await _read_one_after_another(logger, 3)]
+
+        earlier_turns: Final = asyncio.create_task(follow_up())
+        await entra.next_ask()
+        loop.skip(_COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+        await asyncio.wait_for(first_read_done.wait(), _DEADLOCK_GUARD_SECONDS)
+        loop.skip(sign_in_answers_after - _COLD_STORAGE_SIGN_IN_WAIT_SECONDS)
+        entra.answer("token")
+        for _ in range(sign_ins_by_later_reads):
+            await entra.next_ask()
+            entra.answer("token")
+        return await asyncio.wait_for(earlier_turns, _DEADLOCK_GUARD_SECONDS)
+
+    assert _run_on_a_skippable_clock(entra, follow_up_reading_four_earlier_turns) == [None, *[_STORED_LOG] * 3]
 
 
 @pytest.mark.parametrize("auth_env_vars", ["mock_env_vars", "workload_identity_env_vars"])
