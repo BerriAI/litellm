@@ -1597,9 +1597,14 @@ async def answer(
                 ]
             }
         )
-    if name == "scim_member_candidates":
+    if name in ("login_by_email", "scim_member_candidates"):
+        from litellm.proxy.auth.auth_checks import escape_ilike
+
+        address: Final = {"user_email": {"equals": escape_ilike(str(args[0])), "mode": "insensitive"}}
+        if name == "login_by_email":
+            return await rows.find_first(where=address)
         return await rows.find_many(
-            where={"OR": [{"sso_user_id": args[0]}, {"user_email": {"equals": args[0], "mode": "insensitive"}}]},
+            where={"OR": [{"sso_user_id": args[0]}, address]},
             take=args[1],
         )
     if name == "add_missing_memberships":
@@ -1649,8 +1654,6 @@ async def answer(
         )
     if name == "key_counts_by_team_id":
         return await rows.group_by(by=["team_id"], where={"team_id": {"in": args[0]}}, count={"team_id": True})
-    if name == "login_by_email":
-        return await rows.find_first(where={"user_email": {"equals": args[0], "mode": "insensitive"}})
     if name == "refresh_sso_profile":
         return await rows.update_many(where={"user_id": args[0]}, data=args[1])
     if name == "refresh_if_subject_matches":
