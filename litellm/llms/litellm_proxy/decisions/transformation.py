@@ -9,15 +9,16 @@ from pydantic import TypeAdapter, ValidationError
 
 import litellm
 from litellm.caching.in_memory_cache import InMemoryCache
-from litellm.constants import NON_LLM_CONNECTION_TIMEOUT
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
+    DropParamsReader,
     input_images,
     kept_image_positions,
     systemone_image,
 )
 from litellm.llms.bivia.decisions.transformation import BiviaDecisionsConfig
+from litellm.llms.custom_httpx.http_handler import HTTPResponseLimitError
 from litellm.llms.openai.decisions.transformation import (
     OpenAIDecisionsConfig,
     ir_to_openai_request,
@@ -39,21 +40,26 @@ from litellm.types.decisions import (
 
 _RESPONSE_ADAPTER: Final[TypeAdapter[OpenAIDecisionResponse]] = TypeAdapter(OpenAIDecisionResponse)
 _COST_ADAPTER: Final[TypeAdapter[float]] = TypeAdapter(float)
+_LIVENESS_ADAPTER: Final[TypeAdapter[str]] = TypeAdapter(str)
 _COST_HEADER: Final = "x-litellm-response-cost"
 _DROPPED_IMAGE_PART: Final = OpenAIDecisionInputImage(type="input_image", image_url="")
 _LIVENESS_PATH: Final = "/health/liveliness"
 _LIVENESS_ANSWER: Final = "I'm alive!"
 _LIVENESS_MAX_BYTES: Final = 1024
+_LIVENESS_TIMEOUT_SECONDS: Final = 5.0
+_ANSWERED_TTL_SECONDS: Final = 3600
+_UNANSWERED_TTL_SECONDS: Final = 60
+_NO_SUCH_ROUTE_STATUSES: Final = frozenset({404, 405, 410})
 _Slotted = TypeVar("_Slotted")
 
 
 class _ProbeCache(Protocol):
     def get_cache(self, key: str) -> object: ...
 
-    def set_cache(self, key: str, value: bool) -> None: ...
+    def set_cache(self, key: str, value: str, *, ttl: int, replace_ttl: bool) -> None: ...
 
 
-_LITELLM_PROXY_ROOTS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=3600)
+_NEXT_HOP_READERS: Final[_ProbeCache] = InMemoryCache(max_size_in_memory=1000, default_ttl=_ANSWERED_TTL_SECONDS)
 
 
 def _wire_clip(clip: DecisionsAudio | DecisionsVideo | DecisionsDocument) -> str | Mapping[str, str]:
@@ -134,41 +140,48 @@ def _response_cost(raw_response: httpx.Response) -> float | None:
         return None
 
 
-def _liveness_answer(response: httpx.Response) -> bool | None:
-    if response.status_code >= 500:
-        return None
+def _says_alive(response: httpx.Response) -> bool:
     try:
-        return response.status_code == 200 and response.json() == _LIVENESS_ANSWER
-    except ValueError:
+        return _LIVENESS_ADAPTER.validate_json(response.content) == _LIVENESS_ANSWER
+    except ValidationError:
         return False
 
 
-def _probed_liveness(api_root: str, headers: Mapping[str, str]) -> bool | None:
+def _liveness_reader(response: httpx.Response) -> DropParamsReader:
+    if response.status_code in _NO_SUCH_ROUTE_STATUSES:
+        return DropParamsReader.OTHER_SERVER
+    if response.status_code != 200:
+        return DropParamsReader.UNANSWERED
+    return DropParamsReader.LITELLM_PROXY if _says_alive(response) else DropParamsReader.OTHER_SERVER
+
+
+def _probed_reader(api_root: str, headers: Mapping[str, str]) -> DropParamsReader:
     try:
         response: Final = litellm.module_level_client.get(
             join_api_base(api_root, _LIVENESS_PATH),
             headers=dict(headers),
             follow_redirects=False,
-            timeout=NON_LLM_CONNECTION_TIMEOUT,
+            timeout=_LIVENESS_TIMEOUT_SECONDS,
             max_response_bytes=_LIVENESS_MAX_BYTES,
         )
+    except HTTPResponseLimitError:
+        return DropParamsReader.OTHER_SERVER
     except (httpx.HTTPError, ValueError):
-        return None
-    return _liveness_answer(response)
+        return DropParamsReader.UNANSWERED
+    return _liveness_reader(response)
 
 
-def _answers_as_litellm_proxy(
-    api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _LITELLM_PROXY_ROOTS
-) -> bool:
+def _next_hop_reader(
+    api_base: str, headers: Mapping[str, str], cache: _ProbeCache = _NEXT_HOP_READERS
+) -> DropParamsReader:
     api_root: Final = api_base.rstrip("/").removesuffix("/v1")
     cached: Final = cache.get_cache(api_root)
-    if isinstance(cached, bool):
-        return cached
-    answer: Final = _probed_liveness(api_root, headers)
-    if answer is None:
-        return False
-    cache.set_cache(api_root, answer)
-    return answer
+    if isinstance(cached, str):
+        return DropParamsReader(cached)
+    reader: Final = _probed_reader(api_root, headers)
+    ttl: Final = _UNANSWERED_TTL_SECONDS if reader is DropParamsReader.UNANSWERED else _ANSWERED_TTL_SECONDS
+    cache.set_cache(api_root, reader.value, ttl=ttl, replace_ttl=True)
+    return reader
 
 
 class _LiteLLMProxyHop(BaseDecisionsConfig):
@@ -196,15 +209,15 @@ class _LiteLLMProxyHop(BaseDecisionsConfig):
     ) -> str | None:
         return api_key
 
-    def forwards_global_drop_params(
+    def drop_params_reader(
         self,
         model: str,
         api_base: str,
         api_key: str | None,
         headers: Mapping[str, str],
         litellm_params: Mapping[str, object],
-    ) -> bool:
-        return _answers_as_litellm_proxy(
+    ) -> DropParamsReader:
+        return _next_hop_reader(
             api_base,
             self.validate_environment(headers=headers, model=model, api_key=api_key, litellm_params=litellm_params),
         )

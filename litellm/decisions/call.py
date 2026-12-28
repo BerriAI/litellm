@@ -30,6 +30,7 @@ from litellm.llms.base_llm.decisions.message_assets import fits_an_asset
 from litellm.llms.base_llm.decisions.transformation import (
     BaseDecisionsConfig,
     DecisionsResponseValidationError,
+    DropParamsReader,
     catalog_mode,
     has_file_input,
     has_json_input,
@@ -573,10 +574,19 @@ def _sends_drop_params(
     headers: Mapping[str, str],
     kwargs: Mapping[str, object],
 ) -> bool:
-    return _caller_drops_params(kwargs) or (
-        litellm.drop_params is True
-        and provider_config.forwards_global_drop_params(model, api_base, api_key, headers, kwargs)
-    )
+    caller_drops: Final = _caller_drops_params(kwargs)
+    if not caller_drops and litellm.drop_params is not True:
+        return False
+    reader: Final = provider_config.drop_params_reader(model, api_base, api_key, headers, kwargs)
+    match reader:
+        case DropParamsReader.LITELLM_PROXY:
+            return True
+        case DropParamsReader.UNANSWERED:
+            return caller_drops
+        case DropParamsReader.OTHER_SERVER:
+            return False
+        case _:
+            assert_never(reader)
 
 
 def _request_safety_identifier(
