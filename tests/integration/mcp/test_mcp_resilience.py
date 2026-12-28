@@ -1,5 +1,7 @@
 import itertools
 import re
+import threading
+import time
 import uuid
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -8,12 +10,14 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Final
 
+import httpx
 import pytest
 import yaml
 from integration._support.client import Gateway, eventually
 from integration._support.database import read_rows
 from integration._support.mcp import (
     ENTRY_POINTS,
+    INITIALIZE,
     EntryPoint,
     JsonRpc,
     McpCaller,
@@ -29,6 +33,7 @@ from integration._support.mcp import (
     text_result,
     tool_calls,
 )
+from integration._support.oauth_server import oauth_server
 from integration._support.process import owned_proxy_process
 from integration._support.wire import Reply
 from pydantic import BaseModel, TypeAdapter
@@ -184,6 +189,76 @@ def test_slow_peer_beyond_configured_timeout_errors_and_does_not_hang_the_gatewa
         assert outcome.text != "slept"
         quick: Final = caller.call(f"{alias}-echo", {"k": "v"})
         assert quick.text == '{"k": "v"}', quick.raw
+
+
+def test_slow_oauth_tool_past_30s_succeeds_and_queued_same_session_ping_returns_200(gateway: Gateway) -> None:
+    tool_started: Final = threading.Event()
+
+    def slow_nap(_params: JsonRpc) -> JsonRpc:
+        tool_started.set()
+        time.sleep(32)
+        return text_result("slept")
+
+    with scripted_peer(ScriptedTool("nap", slow_nap)) as peer, oauth_server() as auth, gateway.scenario() as scenario:
+        alias: Final = "slowoauth" + uuid.uuid4().hex[:8]
+        identity: Final = register_mcp(
+            scenario,
+            peer,
+            alias,
+            issuer=auth.issuer,
+            authorization_url=auth.issuer + "/authorize",
+            token_url=auth.issuer + "/token",
+            registration_url=auth.issuer + "/register",
+            auth_type="oauth2",
+            oauth2_flow="client_credentials",
+            credentials={"client_id": "slow-client", "client_secret": "slow-" + uuid.uuid4().hex},
+            timeout=45,
+        )
+        key: Final = scenario.key(object_permission={"mcp_servers": [identity]})
+        base_headers: Final = {
+            "x-litellm-api-key": key,
+            "Accept": "application/json, text/event-stream",
+            "Content-Type": "application/json",
+        }
+        init: Final = gateway.client.post(
+            "/mcp",
+            headers=base_headers,
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": INITIALIZE},
+            timeout=20.0,
+        )
+        assert init.status_code == 200, init.text
+        session_id: Final = init.headers.get("mcp-session-id")
+        assert session_id, init.headers
+        session_headers: Final = {**base_headers, "mcp-session-id": session_id}
+        initialized: Final = gateway.client.post(
+            "/mcp",
+            headers=session_headers,
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+            timeout=20.0,
+        )
+        assert initialized.status_code in (200, 202), initialized.text
+
+        def post_mcp(payload: dict[str, object]) -> httpx.Response:
+            return gateway.client.post("/mcp", headers=session_headers, json=payload, timeout=60.0)
+
+        call_body: Final[dict[str, object]] = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": f"{alias}-nap", "arguments": {}},
+        }
+        ping_body: Final[dict[str, object]] = {"jsonrpc": "2.0", "id": 3, "method": "ping", "params": {}}
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            tool_future: Final = pool.submit(post_mcp, call_body)
+            assert tool_started.wait(timeout=20.0), "slow tool never reached upstream"
+            ping_future: Final = pool.submit(post_mcp, ping_body)
+            tool_resp: Final = tool_future.result(timeout=60.0)
+            ping_resp: Final = ping_future.result(timeout=60.0)
+
+        assert tool_resp.status_code == 200, tool_resp.text
+        assert "slept" in tool_resp.text, tool_resp.text
+        assert ping_resp.status_code == 200, ping_resp.text
 
 
 def test_peer_disconnecting_mid_response_errors_and_the_next_call_succeeds(gateway: Gateway) -> None:

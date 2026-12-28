@@ -93,7 +93,9 @@ from litellm.proxy.mcp_server.scope_challenge import (
     LISTING_METHODS,
     SCOPE_RESPONSE_KEY,
     OAuthScopeResponse,
+    SessionDeadlineTracker,
     finish_scope_response,
+    header_deadline,
     is_listing_request,
     is_tool_call_request,
     request_method,
@@ -780,6 +782,7 @@ if MCP_AVAILABLE:
     # auth headers / mcp_servers / oauth state while in-flight callbacks are
     # still reading the shared object.
     _stateful_session_locks: Final[dict[str, asyncio.Lock]] = {}
+    _stateful_session_deadline_tracker: Final = SessionDeadlineTracker()
     _stateful_session_active_request_counts: Final[dict[str, int]] = {}
     _stateful_session_client_info: Final[dict[str, Implementation]] = {}  # mutable-ok: cleared on session teardown
     _admin_terminated_session_ids: Final[dict[str, float]] = {}  # mutable-ok: admin-closed id -> last replay
@@ -800,6 +803,7 @@ if MCP_AVAILABLE:
         _stateful_session_auth_context_last_seen.pop(session_id, None)
         _stateful_session_owners.pop(session_id, None)
         _stateful_session_locks.pop(session_id, None)
+        _stateful_session_deadline_tracker.discard(session_id)
         _stateful_session_active_request_counts.pop(session_id, None)
         _stateful_session_client_info.pop(session_id, None)
         operations.global_mcp_server_manager.release_upstream_sessions(session_id)
@@ -3122,8 +3126,10 @@ if MCP_AVAILABLE:
                         _remove_stateful_session_tracking(session_id)
 
             try:
-                if session_lock is not None:
-                    async with session_lock:
+                if session_lock is not None and session_id is not None:
+                    async with _stateful_session_deadline_tracker.acquire(
+                        session_lock, session_id, header_deadline(scope)
+                    ):
                         await _dispatch()
                 else:
                     await _dispatch()
@@ -3142,6 +3148,7 @@ if MCP_AVAILABLE:
                     # so locks for untracked sessions must be dropped here.
                     if active_request_count <= 0 and active_request_session_id not in _stateful_session_auth_contexts:
                         _stateful_session_locks.pop(active_request_session_id, None)
+                        _stateful_session_deadline_tracker.discard(active_request_session_id)
         except MCPUpstreamAuthError as e:
             # Upstream delegated auth returned 401; surface it to the client so
             # standards-compliant MCP clients trigger the upstream OAuth flow.

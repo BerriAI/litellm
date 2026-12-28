@@ -733,3 +733,234 @@ async def test_listing_wait_extends_only_for_fetch_and_join(monkeypatch: pytest.
     await run(hit)
     assert (first.end, second.end, hit.end) == (120.0, 120.0, 30.0)
     client.list_tools_page.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("queue_before_extend", [False, True])
+async def test_queued_same_session_request_survives_extended_holder_deadline(
+    monkeypatch: pytest.MonkeyPatch, queue_before_extend: bool
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import SessionDeadlineTracker, header_deadline
+    from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+    loop: Final = asyncio.get_running_loop()
+    real_time: Final = loop.time
+    offset: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
+
+    tracker: Final = SessionDeadlineTracker()
+    session_lock: Final = asyncio.Lock()
+    holder_acquired: Final = asyncio.Event()
+    allow_extend: Final = asyncio.Event()
+    holder_extended: Final = asyncio.Event()
+    holder_done: Final = asyncio.Event()
+    waiter_queued: Final = asyncio.Event()
+
+    async def tool_handler(scope: Scope, receive: Receive, send: Send) -> None:
+        async with tracker.acquire(session_lock, "session-1", header_deadline(scope)):
+            holder_acquired.set()
+            await allow_extend.wait()
+            deadline: Final = header_deadline(scope)
+            assert deadline is not None
+            deadline.extend(48.0, listing=False)
+            holder_extended.set()
+            await holder_done.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"tool-ok", "more_body": False})
+
+    async def ping_handler(scope: Scope, receive: Receive, send: Send) -> None:
+        waiter_queued.set()
+        async with tracker.acquire(session_lock, "session-1", header_deadline(scope)):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"pong", "more_body": False})
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    tool_task: Final = asyncio.create_task(_stream_mcp_asgi_response(tool_handler, {"type": "http"}, receive))
+    await holder_acquired.wait()
+
+    if not queue_before_extend:
+        allow_extend.set()
+        await holder_extended.wait()
+
+    offset[0] = 3.0
+    ping_task: Final = asyncio.create_task(_stream_mcp_asgi_response(ping_handler, {"type": "http"}, receive))
+    await waiter_queued.wait()
+    await asyncio.sleep(0)
+
+    if queue_before_extend:
+        allow_extend.set()
+        await holder_extended.wait()
+
+    offset[0] = 34.0
+    await asyncio.sleep(0.02)
+    assert not tool_task.done()
+    assert not ping_task.done()
+
+    offset[0] = 42.0
+    holder_done.set()
+    tool_resp, ping_resp = await asyncio.wait_for(asyncio.gather(tool_task, ping_task), timeout=1.0)
+    assert tool_resp.status_code == 200
+    assert ping_resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import SessionDeadlineTracker, header_deadline
+    from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+    loop: Final = asyncio.get_running_loop()
+    real_time: Final = loop.time
+    offset: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
+
+    tracker: Final = SessionDeadlineTracker()
+    session_lock: Final = asyncio.Lock()
+    first_extended: Final = asyncio.Event()
+    first_done: Final = asyncio.Event()
+    second_queued: Final = asyncio.Event()
+    second_extended: Final = asyncio.Event()
+    second_done: Final = asyncio.Event()
+    third_queued: Final = asyncio.Event()
+
+    async def first_tool(scope: Scope, receive: Receive, send: Send) -> None:
+        async with tracker.acquire(session_lock, "session-chain", header_deadline(scope)):
+            deadline: Final = header_deadline(scope)
+            assert deadline is not None
+            deadline.extend(48.0, listing=False)
+            first_extended.set()
+            await first_done.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"one", "more_body": False})
+
+    async def second_tool(scope: Scope, receive: Receive, send: Send) -> None:
+        second_queued.set()
+        async with tracker.acquire(session_lock, "session-chain", header_deadline(scope)):
+            deadline: Final = header_deadline(scope)
+            assert deadline is not None
+            deadline.extend(60.0, listing=False)
+            second_extended.set()
+            await second_done.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"two", "more_body": False})
+
+    async def third_ping(scope: Scope, receive: Receive, send: Send) -> None:
+        third_queued.set()
+        async with tracker.acquire(session_lock, "session-chain", header_deadline(scope)):
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"three", "more_body": False})
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    t1: Final = asyncio.create_task(_stream_mcp_asgi_response(first_tool, {"type": "http"}, receive))
+    await first_extended.wait()
+    offset[0] = 2.0
+    t2: Final = asyncio.create_task(_stream_mcp_asgi_response(second_tool, {"type": "http"}, receive))
+    await second_queued.wait()
+    await asyncio.sleep(0)
+    t3: Final = asyncio.create_task(_stream_mcp_asgi_response(third_ping, {"type": "http"}, receive))
+    await third_queued.wait()
+    await asyncio.sleep(0)
+
+    offset[0] = 42.0
+    first_done.set()
+    await asyncio.wait_for(second_extended.wait(), timeout=1.0)
+
+    offset[0] = 95.0
+    await asyncio.sleep(0.02)
+    assert not t2.done()
+    assert not t3.done()
+
+    second_done.set()
+    r1, r2, r3 = await asyncio.wait_for(asyncio.gather(t1, t2, t3), timeout=1.0)
+    assert (r1.status_code, r2.status_code, r3.status_code) == (200, 200, 200)
+
+
+@pytest.mark.asyncio
+async def test_queued_request_behind_unextended_hang_keeps_30s_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import SessionDeadlineTracker, header_deadline
+    from litellm.proxy.proxy_server import _stream_mcp_asgi_response
+
+    loop: Final = asyncio.get_running_loop()
+    real_time: Final = loop.time
+    offset: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
+
+    tracker: Final = SessionDeadlineTracker()
+    session_lock: Final = asyncio.Lock()
+    holder_entered: Final = asyncio.Event()
+    waiter_entered: Final = asyncio.Event()
+
+    async def hung_handler(scope: Scope, receive: Receive, send: Send) -> None:
+        async with tracker.acquire(session_lock, "session-hang", header_deadline(scope)):
+            holder_entered.set()
+            await asyncio.Future()
+
+    async def queued_hung_handler(scope: Scope, receive: Receive, send: Send) -> None:
+        async with tracker.acquire(session_lock, "session-hang", header_deadline(scope)):
+            waiter_entered.set()
+            await asyncio.Future()
+
+    async def receive() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    t1: Final = asyncio.create_task(_stream_mcp_asgi_response(hung_handler, {"type": "http"}, receive))
+    await holder_entered.wait()
+    offset[0] = 5.0
+    t2: Final = asyncio.create_task(_stream_mcp_asgi_response(queued_hung_handler, {"type": "http"}, receive))
+    await asyncio.sleep(0)
+
+    offset[0] = 31.0
+    with pytest.raises(HTTPException) as first_err:
+        await asyncio.wait_for(t1, timeout=1.0)
+    assert first_err.value.status_code == 504
+    await asyncio.wait_for(waiter_entered.wait(), timeout=1.0)
+
+    offset[0] = 36.0
+    with pytest.raises(HTTPException) as second_err:
+        await asyncio.wait_for(t2, timeout=1.0)
+    assert second_err.value.status_code == 504
+
+
+@pytest.mark.asyncio
+async def test_cancelled_queued_waiter_cleans_up_without_releasing_holder_lock() -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionDeadlineTracker
+
+    tracker: Final = SessionDeadlineTracker()
+    session_lock: Final = asyncio.Lock()
+    holder_acquired: Final = asyncio.Event()
+    release_holder: Final = asyncio.Event()
+    holder_deadline: Final = MCPHeaderDeadline()
+    waiter_deadline: Final = MCPHeaderDeadline()
+
+    async def holder() -> None:
+        async with tracker.acquire(session_lock, "session-cancel", holder_deadline):
+            holder_deadline.extend(60.0, listing=False)
+            holder_acquired.set()
+            await release_holder.wait()
+
+    async def waiter() -> None:
+        async with tracker.acquire(session_lock, "session-cancel", waiter_deadline):
+            pass
+
+    holder_task: Final = asyncio.create_task(holder())
+    await holder_acquired.wait()
+    waiter_task: Final = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    assert waiter_deadline.extended
+
+    waiter_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter_task
+    assert session_lock.locked()
+
+    release_holder.set()
+    await holder_task
+    assert not session_lock.locked()
+    assert "session-cancel" not in tracker._slots
