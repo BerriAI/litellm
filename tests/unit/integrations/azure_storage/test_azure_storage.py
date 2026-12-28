@@ -13,7 +13,8 @@ from typing import Final, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
 from dataclasses import replace
 
 import pytest
@@ -858,40 +859,48 @@ def _file_a_url_names(url: str) -> str:
 
 class _DataLakeOverRest:
     """The REST surface the Entra ID paths use: keeps what is appended and serves it back by file path. A file named
-    in `busy_once` gets one 503 when it is created"""
+    in `busy_once` gets one 503 when it is created, and one named in `append_fails_once` when it is appended to. A
+    create with `If-None-Match: *` or `If-Match` is refused the way the service refuses it"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
+        self.etags: Final[dict[str, str]] = {}
         self.asked_for: Final[list[str]] = []
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
-        self.unreadable_once: Final[list[str]] = []
+        self.append_fails_once: Final[list[str]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
-        self.refuses_reads = False
 
     async def put(self, url: str, headers: dict[str, str]) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
+        request: Final = httpx.Request("PUT", url)
         self.created.append(file_path)
         if file_path.rsplit("/", 1)[-1] in self.busy_once:
             self.busy_once.remove(file_path.rsplit("/", 1)[-1])
-            return httpx.Response(503, request=httpx.Request("PUT", url))
-        return httpx.Response(201, request=httpx.Request("PUT", url))
+            return httpx.Response(503, request=request)
+        if headers.get("If-None-Match") == "*" and file_path in self.etags:
+            return httpx.Response(409, request=request)
+        if "If-Match" in headers and headers["If-Match"] != self.etags.get(file_path):
+            return httpx.Response(412, request=request)
+        self.etags[file_path] = f'"created-{len(self.created)}"'
+        return httpx.Response(201, headers={"ETag": self.etags[file_path]}, request=request)
 
     async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
-        if data is not None:
-            self.files[_file_a_url_names(url)] = data.encode()
+        file_path: Final = _file_a_url_names(url)
+        if data is None:
+            self.etags[file_path] = f'"flushed-{len(self.created)}"'
+        elif file_path.rsplit("/", 1)[-1] in self.append_fails_once:
+            self.append_fails_once.remove(file_path.rsplit("/", 1)[-1])
+            return httpx.Response(503, request=httpx.Request("PATCH", url))
+        else:
+            self.files[file_path] = data.encode()
         return httpx.Response(202, request=httpx.Request("PATCH", url))
 
     async def get(self, url: str, headers: dict[str, str]) -> httpx.Response:
         self.asked_for.append(_file_a_url_names(url))
         if not self.answers:
             await self.hangs.wait()
-        if self.refuses_reads:
-            return httpx.Response(403, request=httpx.Request("GET", url))
-        if _file_a_url_names(url).rsplit("/", 1)[-1] in self.unreadable_once:
-            self.unreadable_once.remove(_file_a_url_names(url).rsplit("/", 1)[-1])
-            return httpx.Response(503, request=httpx.Request("GET", url))
         stored: Final = self.files.get(_file_a_url_names(url))
         request: Final = httpx.Request("GET", url)
         return (
@@ -903,13 +912,15 @@ class _DataLakeOverRest:
 
 class _DataLakeOverSdk:
     """The SDK surface the account key paths use: one file system that keeps what is appended. A file named in
-    `busy_once` fails once when it is created"""
+    `busy_once` fails once when it is created, and one named in `append_fails_once` when it is appended to. A create
+    with a match condition is refused with the error the SDK raises"""
 
     def __init__(self) -> None:
         self.files: Final[dict[str, bytes]] = {}
+        self.etags: Final[dict[str, str]] = {}
         self.created: Final[list[str]] = []
         self.busy_once: Final[list[str]] = []
-        self.unreadable_once: Final[list[str]] = []
+        self.append_fails_once: Final[list[str]] = []
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
@@ -927,25 +938,33 @@ class _SdkFile:
         self.files: Final = store.files
         self.file_path: Final = file_path
 
-    async def create_file(self) -> None:
+    async def create_file(
+        self, *, etag: str | None = None, match_condition: MatchConditions | None = None
+    ) -> dict[str, str]:
         self.store.created.append(self.file_path)
         if self.file_path.rsplit("/", 1)[-1] in self.store.busy_once:
             self.store.busy_once.remove(self.file_path.rsplit("/", 1)[-1])
             raise RuntimeError("503 ServerBusy")
+        if match_condition is MatchConditions.IfMissing and self.file_path in self.store.etags:
+            raise ResourceExistsError(self.file_path)
+        if match_condition is MatchConditions.IfNotModified and etag != self.store.etags.get(self.file_path):
+            raise ResourceModifiedError(self.file_path)
         self.files[self.file_path] = b""
+        self.store.etags[self.file_path] = f'"created-{len(self.store.created)}"'
+        return {"etag": self.store.etags[self.file_path]}
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> None:
+        if self.file_path.rsplit("/", 1)[-1] in self.store.append_fails_once:
+            self.store.append_fails_once.remove(self.file_path.rsplit("/", 1)[-1])
+            raise RuntimeError("503 ServerBusy")
         self.files[self.file_path] = data
 
     async def flush_data(self, *, position: int, offset: int) -> None:
-        return None
+        self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}"'
 
     async def download_file(self) -> "_SdkFile":
-        if self.file_path.rsplit("/", 1)[-1] in self.store.unreadable_once:
-            self.store.unreadable_once.remove(self.file_path.rsplit("/", 1)[-1])
-            raise RuntimeError("503 ServerBusy")
         if self.file_path not in self.files:
-            raise ResourceNotFoundError(self.file_path)
+            raise FileNotFoundError(self.file_path)
         return self
 
     async def readall(self) -> bytes:
@@ -1233,12 +1252,8 @@ async def test_long_outage_drops_the_oldest_retried_logs_before_any_newer_log(da
 def _two_logs_of_one_file() -> tuple[AzureStorageLogQueueItem, AzureStorageLogQueueItem]:
     """A failed call and the fallback that answered it share a call id, so both logs name the same file"""
     older, newer = (
-        _queued_log(
-            *_success_event(
-                {**_logged_request(object_key=None, payload_id="call-1"), "status": status, "endTime": ended}
-            )
-        )
-        for status, ended in (("failure", 1_000.0), ("success", 1_001.0))
+        _queued_log(*_success_event({**_logged_request(object_key=None, payload_id="call-1"), "status": status}))
+        for status in ("failure", "success")
     )
     return older, newer
 
@@ -1286,9 +1301,7 @@ async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
-async def test_worker_drops_its_older_log_of_a_file_it_wrote_since_without_reading_the_file(data_lake):
-    data_lake.refuses_reads = True
+async def test_worker_does_not_send_its_older_log_of_a_file_once_it_wrote_the_newer_one(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
     data_lake.busy_once.append("call-1.json")
@@ -1299,19 +1312,21 @@ async def test_worker_drops_its_older_log_of_a_file_it_wrote_since_without_readi
     await logger.flush_queue()
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
-    assert data_lake.asked_for == []
+    assert len(data_lake.created) == 2
     assert logger.log_queue == []
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failed_step", ["create", "append"])
 @pytest.mark.parametrize("written_by_the_other_worker", ["the newer log", "the same log"])
-async def test_retry_does_not_write_over_what_another_worker_wrote_to_the_file_since_the_failed_try(
-    data_lake, written_by_the_other_worker: str
+async def test_retry_does_not_replace_what_another_worker_wrote_to_the_file_since_the_failed_try(
+    data_lake, failed_step: str, written_by_the_other_worker: str
 ):
-    """Each proxy worker has its own queue, so only the file can tell a retry that it is out of date"""
+    """Each proxy worker has its own queue, so storage is asked to refuse the retry's create when the file is no
+    longer what the failed try left: no file after a failed create, its own empty file after a failed append"""
     worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
-    data_lake.busy_once.append("call-1.json")
+    (data_lake.busy_once if failed_step == "create" else data_lake.append_fails_once).append("call-1.json")
     worker.log_queue.append(older)
     await worker.flush_queue()
 
@@ -1321,32 +1336,27 @@ async def test_retry_does_not_write_over_what_another_worker_wrote_to_the_file_s
     await worker.flush_queue()
 
     assert data_lake.files == stored
-    assert len(data_lake.created) == 2
+    assert json.loads(next(iter(stored.values())))["id"] == "call-1"
     assert worker.log_queue == []
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
-async def test_retry_whose_read_is_refused_does_not_write_over_what_another_worker_wrote(data_lake):
-    """An identity that may write but not read cannot tell what the file holds, so its retry writes nothing"""
-    data_lake.refuses_reads = True
-    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
-    older, newer = _two_logs_of_one_file()
-    data_lake.busy_once.append("call-1.json")
-    worker.log_queue.append(older)
-    await worker.flush_queue()
-    other_worker.log_queue.append(newer)
-    await other_worker.flush_queue()
+async def test_log_whose_append_failed_is_retried_into_the_empty_file_its_own_try_left(data_lake):
+    logger: Final = _logger_holding_a_token()
+    data_lake.append_fails_once.append("chatcmpl-1.json")
+    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
 
-    await worker.flush_queue()
+    await logger.flush_queue()
+    await logger.flush_queue()
 
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert [json.loads(content)["id"] for content in data_lake.files.values()] == ["chatcmpl-1"]
     assert len(data_lake.created) == 2
-    assert [item.payload["status"] for item in worker.log_queue] == ["failure"]
+    assert logger.log_queue == []
 
 
 @pytest.mark.asyncio
-async def test_retry_writes_a_newer_log_over_the_older_log_the_file_holds(data_lake):
+async def test_retry_leaves_a_file_that_already_held_a_log_before_the_failed_try_as_it_is(data_lake):
+    """As before the retry, the file keeps the older log when the upload of the newer one fails"""
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
     logger.log_queue.append(older)
@@ -1357,13 +1367,12 @@ async def test_retry_writes_a_newer_log_over_the_older_log_the_file_holds(data_l
     await logger.flush_queue()
     await logger.flush_queue()
 
-    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
     assert logger.log_queue == []
 
 
 @pytest.mark.asyncio
-async def test_first_upload_of_a_log_is_written_without_reading_the_file_first(data_lake):
-    """As before the retry, the last log uploaded to a file is the one it holds"""
+async def test_first_upload_of_a_log_replaces_the_file_as_before(data_lake):
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
     logger.log_queue.extend([newer, older])
@@ -1371,27 +1380,6 @@ async def test_first_upload_of_a_log_is_written_without_reading_the_file_first(d
     await logger.flush_queue()
 
     assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
-
-
-@pytest.mark.asyncio
-async def test_retry_whose_read_of_the_file_fails_keeps_the_log_and_writes_nothing(data_lake):
-    now: Final = [1_000.0]
-    logger: Final = AzureBlobStorageLogger(clock=lambda: now[0])
-    logger.azure_auth_token, logger.token_expiry = "held-token", datetime.now() + timedelta(hours=1)
-    data_lake.busy_once.append("chatcmpl-1.json")
-    data_lake.unreadable_once.append("chatcmpl-1.json")
-    logger.log_queue.extend(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))
-
-    await logger.flush_queue()
-    now[0] += 10.0
-    await logger.flush_queue()
-    after_the_failed_read: Final = (len(data_lake.created), len(data_lake.files), len(logger.log_queue))
-    now[0] += 600.0
-    await logger.flush_queue()
-
-    assert after_the_failed_read == (1, 0, 1)
-    assert _file_names(sorted(data_lake.files)) == ["chatcmpl-1.json"]
-    assert logger.log_queue == []
 
 
 @pytest.mark.asyncio

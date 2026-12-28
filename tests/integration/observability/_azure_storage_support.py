@@ -108,6 +108,7 @@ class RecordingDataLakeSink:
         default_factory=list
     )  # mutable-ok: targets whose SharedKey signature did not verify
     downloads: list[str] = field(default_factory=list)  # mutable-ok: file paths a reader asked for, hit or miss
+    etags: dict[str, str] = field(default_factory=dict)  # mutable-ok: a create or flush gives the file a new ETag
     appends_released: threading.Event | None = None
     held: list[str] = field(default_factory=list)  # mutable-ok: file paths whose append waits for appends_released
     in_flight: int = 0
@@ -179,8 +180,22 @@ class RecordingDataLakeSink:
                 self.directories.add(path)
                 return Reply(status=201, headers=stamp, body=b"", content_type=empty)
             assert query.get("resource") == "file", request.target
+            only_if: Final = {name.lower(): value for name, value in request.headers.items()}
+            if only_if.get("if-none-match") == "*" and path in self.etags:
+                return Reply(
+                    status=409,
+                    headers={"x-ms-error-code": "PathAlreadyExists"},
+                    body=b'{"error":{"code":"PathAlreadyExists"}}',
+                )
+            if "if-match" in only_if and only_if["if-match"] != self.etags.get(path):
+                return Reply(
+                    status=412,
+                    headers={"x-ms-error-code": "ConditionNotMet"},
+                    body=b'{"error":{"code":"ConditionNotMet"}}',
+                )
             self.pending[path] = bytearray()
-            return Reply(status=201, headers=stamp, body=b"", content_type=empty)
+            self.etags[path] = f'"0x{self.attempt_count:X}"'
+            return Reply(status=201, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
         assert request.method == "PATCH", request.method
         if query.get("action") == "append":
             assert int(query["position"]) == len(self.pending[path]), request.target
@@ -190,7 +205,8 @@ class RecordingDataLakeSink:
         assert int(query["position"]) == len(self.pending[path]), request.target
         self.files[path] = bytes(self.pending.pop(path))
         self.flush_count[path] = self.flush_count.get(path, 0) + 1
-        return Reply(status=200, headers=stamp, body=b"", content_type=empty)
+        self.etags[path] = f'"0x{self.attempt_count:X}"'
+        return Reply(status=200, headers={**stamp, "etag": self.etags[path]}, body=b"", content_type=empty)
 
     def attempts(self) -> int:
         with self.lock:

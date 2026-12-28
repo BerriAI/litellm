@@ -12,7 +12,6 @@ from typing import Final, Protocol
 from urllib.parse import quote, unquote
 
 import httpx
-from pydantic import TypeAdapter
 from typing_extensions import ReadOnly, TypedDict
 
 import litellm
@@ -110,7 +109,7 @@ class _DataLakeFileDownload(Protocol):
 
 
 class _DataLakeFileClient(Protocol):
-    async def create_file(self) -> object: ...
+    async def create_file(self, *, etag: str | None = None, match_condition: object = None) -> object: ...
 
     async def download_file(self) -> _DataLakeFileDownload: ...
 
@@ -155,11 +154,11 @@ class AzureStorageLogQueueItem:
     file_name: str
     cold_storage_path: str | None = None
     date_folder: str | None = None
+    created_etag: str | None = None
     first_failed_at: float | None = None
     retry_at: float = 0.0
 
 
-_stored_log: Final = TypeAdapter[Mapping[str, object]](Mapping[str, object])
 _date_folder_of_the_log_being_uploaded: Final[ContextVar[str | None]] = ContextVar(
     "azure_storage_date_folder_of_the_log_being_uploaded", default=None
 )
@@ -169,15 +168,39 @@ def _date_folder() -> str:
     return _date_folder_of_the_log_being_uploaded.get() or datetime.now().strftime("%Y-%m-%d")
 
 
+_ANY_FILE: Final = "*"
+_file_a_retry_may_replace: Final[ContextVar[str | None]] = ContextVar(
+    "azure_storage_file_a_retry_may_replace", default=None
+)
+_etag_of_the_file_just_created: Final[ContextVar[str | None]] = ContextVar(
+    "azure_storage_etag_of_the_file_just_created", default=None
+)
+
+
 @contextmanager
-def _writing_to(date_folder: str | None) -> Generator[None, None, None]:
-    """A retried log keeps the date folder of its first try. The folder is not an argument of the upload methods,
-    so a subclass that overrides one with its earlier signature still works"""
-    token: Final = _date_folder_of_the_log_being_uploaded.set(date_folder)
+def _writing_to(date_folder: str | None, may_replace: str | None = None) -> Generator[None, None, None]:
+    """A retried log keeps the date folder of its first try, and creates its file only if storage still holds what
+    that try left: no file, or the empty file with the ETag `may_replace`. Neither is an argument of the upload
+    methods, so a subclass that overrides one with its earlier signature still works"""
+    folder: Final = _date_folder_of_the_log_being_uploaded.set(date_folder)
+    condition: Final = _file_a_retry_may_replace.set(may_replace)
+    _ = _etag_of_the_file_just_created.set(None)
     try:
         yield
     finally:
-        _date_folder_of_the_log_being_uploaded.reset(token)
+        _date_folder_of_the_log_being_uploaded.reset(folder)
+        _file_a_retry_may_replace.reset(condition)
+
+
+def _another_log_was_written_since(error: Exception) -> bool:
+    """Storage refused a retry's create because the file is no longer what the failed try left"""
+    if isinstance(error, httpx.HTTPStatusError):
+        return error.response.status_code in (409, 412)
+    try:
+        from azure.core.exceptions import ResourceExistsError, ResourceModifiedError
+    except ImportError:
+        return False
+    return isinstance(error, (ResourceExistsError, ResourceModifiedError))
 
 
 def _queued_log(kwargs: Mapping[str, object], payload: StandardLoggingPayload) -> AzureStorageLogQueueItem:
@@ -475,7 +498,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     def _file_path_of(self, item: AzureStorageLogQueueItem) -> str:
         """Two logs with one path are two writes of one file, as with a failed call and its fallback that share a
-        call id. Once this worker writes the newer one it drops the older one, without a read"""
+        call id. Once this worker writes the newer one it drops the older one"""
         with _writing_to(item.date_folder):
             return item.cold_storage_path or self._log_file_path(item.payload, item.file_name)
 
@@ -491,49 +514,27 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """None once the log is uploaded. A log whose upload failed comes back holding the date folder it was sent
         to, so a retry on a later day writes the same file again, and the time of its next retry, which is in the
         past once the log has failed for an hour"""
+        may_replace: Final = None if attempt.first_failed_at is None else attempt.created_etag or _ANY_FILE
         try:
-            with _writing_to(attempt.date_folder):
-                if attempt.first_failed_at is None or not await self._file_holds_this_log_or_a_later_one(attempt):
-                    await self.async_upload_payload_to_azure_blob_storage(
-                        payload=attempt.payload,
-                        file_name=attempt.file_name,
-                        cold_storage_path=attempt.cold_storage_path,
-                    )
-        except Exception:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
+            with _writing_to(attempt.date_folder, may_replace):
+                await self.async_upload_payload_to_azure_blob_storage(
+                    payload=attempt.payload, file_name=attempt.file_name, cold_storage_path=attempt.cold_storage_path
+                )
+        except Exception as error:  # noqa: BLE001  # whatever failed the upload, the log is kept for the next flush
+            if may_replace is not None and _another_log_was_written_since(error):
+                return None
             now: Final = self._clock()
             first_failed_at: Final = now if attempt.first_failed_at is None else attempt.first_failed_at
             retry_at: Final = min(
                 2 * now - first_failed_at, now + _MAX_RETRY_WAIT_SECONDS, first_failed_at + _MAX_RETRY_AGE_SECONDS
             )
-            return replace(attempt, first_failed_at=first_failed_at, retry_at=retry_at)
+            return replace(
+                attempt,
+                first_failed_at=first_failed_at,
+                retry_at=retry_at,
+                created_etag=_etag_of_the_file_just_created.get() or attempt.created_etag,
+            )
         return None
-
-    async def _file_holds_this_log_or_a_later_one(self, item: AzureStorageLogQueueItem) -> bool:
-        """Read before a retry, since another worker may have written the file after the failed try. A retry
-        never puts an older log back on top of a newer one, and a log that did land is not written twice. A retry
-        whose read fails or is refused writes nothing, since it cannot tell"""
-        ended: Final = item.payload.get("endTime", float("inf"))
-        content: Final = await self._file_content_if_any(self._file_path_of(item))
-        try:
-            stored_ended: Final = _stored_log.validate_json(content or b"").get("endTime")
-        except ValueError:
-            return False
-        return isinstance(stored_ended, (int, float)) and stored_ended >= ended
-
-    async def _file_content_if_any(self, file_path: str) -> bytes | None:
-        if self.azure_storage_account_key:
-            from azure.core.exceptions import ResourceNotFoundError
-
-            try:
-                return await self._download_file(file_path)
-            except ResourceNotFoundError:
-                return None
-        try:
-            return await self._download_file(file_path)
-        except httpx.HTTPStatusError as error:
-            if error.response.status_code == 404:
-                return None
-            raise
 
     async def async_upload_payload_to_azure_blob_storage(
         self, payload: StandardLoggingPayload, file_name: str | None = None, cold_storage_path: str | None = None
@@ -579,13 +580,17 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """Helper method to create the file resource"""
         try:
             verbose_logger.debug("Creating file resource at: %s", base_url)
+            may_replace: Final = _file_a_retry_may_replace.get()
             headers: Final = {
                 "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
                 "Content-Length": "0",
                 "Authorization": f"Bearer {self.azure_auth_token}",
+                **({"If-None-Match": "*"} if may_replace == _ANY_FILE else {}),
+                **({"If-Match": may_replace} if may_replace not in (None, _ANY_FILE) else {}),
             }
-            response: Final = await client.put(f"{base_url}?resource=file", headers=headers)
-            response.raise_for_status()
+            response: Final[httpx.Response] = await client.put(f"{base_url}?resource=file", headers=headers)
+            _ = response.raise_for_status()
+            _ = _etag_of_the_file_just_created.set(dict(response.headers).get("etag"))
             verbose_logger.debug("Successfully created file resource")
         except Exception as e:
             verbose_logger.exception("Error creating file resource: %s", e)
@@ -800,6 +805,17 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         file_client: Final = service_client.get_file_system_client(
             file_system=self.azure_storage_file_system
         ).get_file_client(file_path)
-        await file_client.create_file()
+        from azure.core import MatchConditions
+
+        may_replace: Final = _file_a_retry_may_replace.get()
+        created: Final = await (
+            file_client.create_file()
+            if may_replace is None
+            else file_client.create_file(match_condition=MatchConditions.IfMissing)
+            if may_replace == _ANY_FILE
+            else file_client.create_file(etag=may_replace, match_condition=MatchConditions.IfNotModified)
+        )
+        etag: Final = (as_str_mapping(created) or {}).get("etag")
+        _ = _etag_of_the_file_just_created.set(etag if isinstance(etag, str) else None)
         await file_client.append_data(data=content, offset=0, length=len(content))
         await file_client.flush_data(position=len(content), offset=0)
