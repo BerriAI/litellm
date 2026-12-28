@@ -189,7 +189,8 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
         optional_params: &Map<String, Value>,
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
-        if let Some(token) = bearer_token(api_key, env_lookup) {
+        let params = AwsParams::from_optional_params(optional_params);
+        if let Some(token) = bearer_token(api_key, &params, env_lookup) {
             return Ok(ValidatedEnvironment {
                 headers,
                 auth: AuthScheme::Credential {
@@ -199,7 +200,6 @@ impl BaseAudioTranscriptionConfig for BedrockAudioTranscriptionConfig {
             });
         }
         let (_, model_region) = bedrock_model_id_and_region(model);
-        let params = AwsParams::from_optional_params(optional_params);
         Ok(ValidatedEnvironment {
             headers,
             auth: AuthScheme::AwsSigV4 {

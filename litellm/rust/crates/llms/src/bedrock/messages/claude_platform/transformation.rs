@@ -485,7 +485,7 @@ mod tests {
 
     #[rstest]
     #[case::static_keys(json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}))]
-    #[case::session_token(json!({"workspace_id": "w", "aws_session_token": "caller-session"}))]
+    #[case::session_keys(json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret", "aws_session_token": "caller-session"}))]
     #[case::web_identity(json!({"workspace_id": "w", "aws_web_identity_token": "caller-oidc"}))]
     #[case::role(json!({"workspace_id": "w", "aws_role_name": "arn:aws:iam::123456789012:role/r"}))]
     #[case::profile(json!({"workspace_id": "w", "aws_profile_name": "caller-profile"}))]
@@ -507,6 +507,8 @@ mod tests {
     #[rstest]
     #[case::blank_keys(json!({"workspace_id": "w", "aws_access_key_id": "", "aws_secret_access_key": ""}))]
     #[case::region_alone(json!({"workspace_id": "w", "aws_region_name": "us-west-2"}))]
+    #[case::session_token_alone(json!({"workspace_id": "w", "aws_session_token": "caller-session"}))]
+    #[case::key_id_alone(json!({"workspace_id": "w", "aws_access_key_id": "caller-key-id"}))]
     fn a_call_without_its_own_aws_credential_still_uses_the_host_key(#[case] fields: Value) {
         let environment = validated(
             &[],

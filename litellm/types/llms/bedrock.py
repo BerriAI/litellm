@@ -1048,15 +1048,8 @@ class AwsAuthParams(LiteLLMBaseModel):
     aws_session_tags: object = None
 
     def names_sigv4_identity(self) -> bool:
-        return any(
-            (
-                self.aws_access_key_id,
-                self.aws_secret_access_key,
-                self.aws_session_token,
-                self.aws_web_identity_token,
-                self.aws_role_name,
-                self.aws_profile_name,
-            )
+        return bool(self.aws_access_key_id and self.aws_secret_access_key) or any(
+            (self.aws_web_identity_token, self.aws_role_name, self.aws_profile_name)
         )
 
 

@@ -977,8 +977,20 @@ CALLER_SIGV4_PARAMS: Final = {
             "Bearer env-token",
         ),
         ({"aws_region_name": "us-west-2"}, None, "Bearer env-token"),
+        ({"aws_session_token": "caller-session", "aws_region_name": "us-west-2"}, None, "Bearer env-token"),
+        ({"aws_access_key_id": "caller-key-id", "aws_region_name": "us-west-2"}, None, "Bearer env-token"),
+        ({"aws_secret_access_key": "caller-secret", "aws_region_name": "us-west-2"}, None, "Bearer env-token"),
     ],
-    ids=["caller_keys", "caller_session_keys", "caller_api_key_over_keys", "blank_keys", "no_call_credential"],
+    ids=[
+        "caller_keys",
+        "caller_session_keys",
+        "caller_api_key_over_keys",
+        "blank_keys",
+        "no_call_credential",
+        "session_token_alone",
+        "key_id_alone",
+        "secret_alone",
+    ],
 )
 def test_sign_request_prefers_the_call_s_own_credential_over_the_env_bearer_token(
     monkeypatch, optional_params, api_key, expected_authorization

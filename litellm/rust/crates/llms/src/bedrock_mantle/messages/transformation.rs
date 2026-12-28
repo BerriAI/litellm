@@ -621,7 +621,7 @@ fn bedrock_route_environment(
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> ValidatedEnvironment {
     let api_key = api_key.filter(|key| key.is_empty() || !key.trim().is_empty());
-    match bearer_token(api_key, env_lookup) {
+    match bearer_token(api_key, &litellm_params.aws, env_lookup) {
         Some(token) => bearer_environment(headers, &token),
         None => sigv4_environment(
             headers,

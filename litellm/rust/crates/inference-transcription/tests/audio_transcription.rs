@@ -27,6 +27,10 @@ fn aws_params(region: &str) -> Map<String, Value> {
     ])
 }
 
+fn region_params() -> Map<String, Value> {
+    Map::from_iter([("aws_region_name".to_string(), json!("us-east-1"))])
+}
+
 #[fixture]
 fn request() -> AudioTranscriptionRequest<'static> {
     AudioTranscriptionRequest {
@@ -100,6 +104,7 @@ async fn a_bedrock_api_key_is_sent_as_a_bearer_token_instead_of_signing(
         .execute(AudioTranscriptionRequest {
             api_key,
             api_base: Some(&base),
+            optional_params: region_params(),
             ..request
         })
         .await
@@ -109,6 +114,40 @@ async fn a_bedrock_api_key_is_sent_as_a_bearer_token_instead_of_signing(
     let sent = only_request(&upstream).await;
     assert_eq!(sent.header("authorization"), Some(authorization));
     assert_eq!(sent.header("x-amz-date"), None);
+}
+
+#[rstest]
+#[case::the_call_s_keys(aws_params("us-east-1"), "AWS4-HMAC-SHA256 Credential=access-key/")]
+#[case::a_key_id_without_its_secret(
+    Map::from_iter([("aws_access_key_id".to_string(), json!("access-key"))]),
+    "Bearer env-token"
+)]
+#[case::no_call_identity(region_params(), "Bearer env-token")]
+#[tokio::test]
+async fn the_env_bearer_token_applies_only_when_the_call_names_no_aws_identity(
+    request: AudioTranscriptionRequest<'static>,
+    #[case] optional_params: Map<String, Value>,
+    #[case] authorization_prefix: &str,
+) {
+    let upstream = upstream([transcript_response("hello")]).await;
+    let base = upstream.uri();
+    let secrets = RecordingSecrets::new([("AWS_BEARER_TOKEN_BEDROCK", "env-token")]);
+
+    audio_transcription_route_with(Arc::new(secrets))
+        .execute(AudioTranscriptionRequest {
+            api_base: Some(&base),
+            optional_params,
+            ..request
+        })
+        .await
+        .expect("transcription");
+
+    let sent = only_request(&upstream).await;
+    let authorization = sent.header("authorization").expect("request is authorized");
+    assert!(
+        authorization.starts_with(authorization_prefix),
+        "{authorization}"
+    );
 }
 
 #[rstest]

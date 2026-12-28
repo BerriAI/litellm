@@ -35,6 +35,7 @@ use crate::{
             },
         },
     },
+    bedrock::messages::invoke::transformation::bearer_token,
 };
 
 /// Converse parameter names, post `map_openai_params`, that the Rust path can
@@ -271,13 +272,7 @@ impl BaseConfig for AmazonConverseConfig {
         env_lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Result<ValidatedEnvironment, Error> {
         let params = AwsParams::from_optional_params(optional_params);
-        let bearer = match api_key {
-            Some(key) => Some(key.to_string()),
-            None if params.names_sigv4_identity() => None,
-            None => env_lookup(AWS_BEARER_TOKEN_BEDROCK),
-        }
-        .filter(|token| !token.is_empty());
-        if let Some(token) = bearer {
+        if let Some(token) = bearer_token(api_key, &params, env_lookup) {
             return Ok(ValidatedEnvironment {
                 headers,
                 auth: AuthScheme::Credential {
@@ -924,7 +919,10 @@ mod tests {
 
     #[rstest]
     #[case::static_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}), None, Err("eu-central-1".to_string()))]
-    #[case::session_token(json!({"aws_session_token": "caller-session"}), None, Err("eu-central-1".to_string()))]
+    #[case::session_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret", "aws_session_token": "caller-session"}), None, Err("eu-central-1".to_string()))]
+    #[case::session_token_alone(json!({"aws_session_token": "caller-session"}), None, Ok("env-token".to_string()))]
+    #[case::key_id_alone(json!({"aws_access_key_id": "caller-key-id"}), None, Ok("env-token".to_string()))]
+    #[case::secret_alone(json!({"aws_secret_access_key": "caller-secret"}), None, Ok("env-token".to_string()))]
     #[case::web_identity(json!({"aws_web_identity_token": "caller-oidc"}), None, Err("eu-central-1".to_string()))]
     #[case::api_key_over_keys(json!({"aws_access_key_id": "caller-key-id", "aws_secret_access_key": "caller-secret"}), Some("caller-token"), Ok("caller-token".to_string()))]
     #[case::blank_keys(json!({"aws_access_key_id": "", "aws_secret_access_key": ""}), None, Ok("env-token".to_string()))]

@@ -181,16 +181,18 @@ impl AwsParams {
     }
 
     pub fn names_sigv4_identity(&self) -> bool {
-        [
-            &self.aws_access_key_id,
-            &self.aws_secret_access_key,
-            &self.aws_session_token,
-            &self.aws_web_identity_token,
-            &self.aws_role_name,
-            &self.aws_profile_name,
-        ]
-        .iter()
-        .any(|value| value.as_deref().is_some_and(|value| !value.is_empty()))
+        let is_set =
+            |value: &&Option<String>| value.as_deref().is_some_and(|value| !value.is_empty());
+        [&self.aws_access_key_id, &self.aws_secret_access_key]
+            .iter()
+            .all(is_set)
+            || [
+                &self.aws_web_identity_token,
+                &self.aws_role_name,
+                &self.aws_profile_name,
+            ]
+            .iter()
+            .any(is_set)
     }
 
     /// The value under a wire name, read through serde so the names can never drift from

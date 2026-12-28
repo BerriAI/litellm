@@ -546,8 +546,16 @@ def test_chat_completion_claude_platform_sends_exact_body_through_strict_gateway
             "AWS4-HMAC-SHA256 Credential=caller-key-id/",
         ),
         ({}, "env-platform-key", None),
+        ({"aws_session_token": "caller-session"}, "env-platform-key", None),
+        ({"aws_access_key_id": "caller-key-id"}, "env-platform-key", None),
     ],
-    ids=["call_carries_keys", "call_carries_session_keys", "call_carries_none"],
+    ids=[
+        "call_carries_keys",
+        "call_carries_session_keys",
+        "call_carries_none",
+        "call_carries_only_a_session_token",
+        "call_carries_only_a_key_id",
+    ],
 )
 def test_chat_completion_claude_platform_uses_the_call_s_aws_keys_before_the_env_api_key(
     monkeypatch, call_credentials, expected_api_key, expected_authorization
