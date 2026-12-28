@@ -1353,10 +1353,6 @@ jobs:
         timeout-minutes: 3
         run: uv run --no-sync prisma generate --schema litellm/proxy/schema.prisma
 
-      - name: Test the admin MCP connector
-        working-directory: litellm/packaging/litellm-admin-mcp
-        run: ../../../.venv/bin/python -m pytest -q tests
-
       - name: Check import safety
         if: needs.plan.outputs.release-base != 'true'
         run: |

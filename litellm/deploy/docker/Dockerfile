@@ -137,14 +137,13 @@ ENV UV_PROJECT_ENVIRONMENT=/app/.venv \
 
 # Copy dependency metadata first for layer caching
 COPY pyproject.toml uv.lock ./
-COPY litellm/packaging/litellm-admin-mcp/pyproject.toml litellm/packaging/litellm-admin-mcp/
 COPY litellm/enterprise/pyproject.toml litellm/enterprise/
 COPY litellm/proxy-extras/pyproject.toml litellm/proxy-extras/
 COPY litellm/packaging/litellm-proxy/pyproject.toml litellm/packaging/litellm-proxy/
 
 FROM builder-deps AS builder-deps-standard
 # Install third-party dependencies (cached unless pyproject.toml/uv.lock change)
-RUN uv sync --frozen --no-install-project --no-install-workspace --no-install-package litellm-admin-mcp --no-default-groups --no-editable \
+RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --extra proxy \
     --extra proxy-runtime \
     --group admin-mcp \
@@ -157,7 +156,7 @@ RUN uv sync --frozen --no-install-project --no-install-workspace --no-install-pa
 FROM builder-deps AS builder-deps-fips
 RUN uv venv --system-site-packages --python python3.13 /app/.venv
 
-RUN uv sync --frozen --no-install-project --no-install-workspace --no-install-package litellm-admin-mcp --no-default-groups --no-editable \
+RUN uv sync --frozen --no-install-project --no-install-workspace --no-default-groups --no-editable \
     --no-install-package cryptography --no-install-package grpcio --no-install-package psycopg-binary \
     --extra proxy \
     --extra proxy-runtime \

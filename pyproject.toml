@@ -269,7 +269,7 @@ e2e-dev = [
     "mcp>=2.3.0,<3",
 ]
 admin-mcp = [
-    "litellm-admin-mcp ; python_version >= '3.12'",
+    "litellm-admin-mcp @ https://github.com/BerriAI/liteadmin-mcp/archive/569b4a8a7e5c4178d55d1d350a82496768165fca.tar.gz#sha256=a2498f46757dc36537e464a05570438f2cde2fdd3615cba42f762ae49dac36bf ; python_version >= '3.12'",
 ]
 proxy-dev = [
     "sqlalchemy==2.0.49",
@@ -452,7 +452,6 @@ brotli = "2026-10-22T14:01:00Z"
 meteorjson = "2026-12-09T17:07:00Z"
 
 [tool.uv.sources]
-litellm-admin-mcp = { path = "litellm/packaging/litellm-admin-mcp", editable = true }
 litellm-proxy = { workspace = true }
 litellm-proxy-extras = { workspace = true }
 litellm-enterprise = { workspace = true }

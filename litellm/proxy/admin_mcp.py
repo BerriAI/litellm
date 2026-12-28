@@ -1,17 +1,18 @@
 import os
 import re
 import secrets
+from collections import Counter
 from collections.abc import AsyncGenerator, Iterator, Mapping
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
-from urllib.parse import unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.routing import APIRoute
-from pydantic import TypeAdapter
+from pydantic import JsonValue, TypeAdapter
 from starlette.datastructures import Headers
 from starlette.routing import Mount
 from starlette.types import ASGIApp, Receive, Scope, Send
@@ -33,7 +34,12 @@ from litellm.proxy.middleware.admission_control_middleware import ADMISSION_LEAS
 from litellm.proxy.route_metadata import RouteCategory, category_of
 
 if TYPE_CHECKING:
-    from litellm_admin_mcp.gateway import Authorization  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+    from litellm_admin_mcp.catalog import Operation  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+        Authorization,
+        Gateway,
+    )
+    from mcp.types import Tool
 
 
 _REQUEST_HEADERS: Final = frozenset(
@@ -74,6 +80,7 @@ _RESERVED_KEY_HEADERS: Final = (
     | frozenset(STANDARD_CUSTOMER_ID_HEADERS)
     | frozenset(name.decode("ascii") for name in _REQUEST_HEADERS - {b"authorization"})
 )
+_JSON: Final[TypeAdapter[JsonValue]] = TypeAdapter(JsonValue)
 _SETTINGS: Final = TypeAdapter(Mapping[str, object])
 _IDENTITY_MAPPINGS: Final[TypeAdapter[tuple[dict[str, object], ...] | dict[str, object] | None]] = TypeAdapter(
     tuple[dict[str, object], ...] | dict[str, object] | None
@@ -81,9 +88,7 @@ _IDENTITY_MAPPINGS: Final[TypeAdapter[tuple[dict[str, object], ...] | dict[str, 
 _OAUTH_MAPPINGS: Final = TypeAdapter(dict[str, str])
 _ROUTE_GRANTS: Final = TypeAdapter(tuple[str, ...])
 _ADMIN_FEATURES: Final = frozenset(
-    feature.name
-    for feature in LAZY_FEATURES
-    if feature.route_category in (RouteCategory.MANAGEMENT, RouteCategory.SCIM)
+    feature.name for feature in LAZY_FEATURES if feature.route_category == RouteCategory.MANAGEMENT
 )
 
 
@@ -100,8 +105,7 @@ def _scope_app(scope: Mapping[str, object]) -> object:
     return scope["app"]
 
 
-def _admin_routes(request: Request) -> Iterator[tuple[tuple[str, str], APIRoute]]:
-    app: Final = _scope_app(request.scope)
+def _admin_routes(app: object) -> Iterator[tuple[tuple[str, str], APIRoute]]:
     if not isinstance(app, FastAPI):
         return
     for route in app.routes:
@@ -156,6 +160,50 @@ def _role_can_use_tool(auth: UserAPIKeyAuth, request: Request, method: str, rout
     return True
 
 
+def _operations(routes: Mapping[tuple[str, str], APIRoute]) -> Mapping[str, "Operation"]:
+    try:
+        from litellm_admin_mcp.catalog import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+            BY_NAME,
+            Operation,
+        )
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group"
+        ) from exc
+
+    existing: Final = frozenset((item.method, item.path) for item in BY_NAME.values())
+
+    def tool_name(method: str, path: str, route: APIRoute) -> str:
+        stem: Final = re.sub(r"[^a-z0-9]+", "_", (method + path).lower()).strip("_")
+        return route.name if path.startswith(("/fallback", "/router/")) or len(stem) > 64 else stem
+
+    def extra() -> Iterator["Operation"]:
+        for (method, path), route in routes.items():
+            if (
+                (method, path) in existing
+                or not route.include_in_schema
+                or method not in {"GET", "POST", "PUT", "PATCH", "DELETE"}
+            ):
+                continue
+            if category_of(route) != RouteCategory.MANAGEMENT and (method, path) != ("PATCH", "/router/settings"):
+                continue
+            if path.startswith("/public/"):
+                continue
+            if (name := tool_name(method, path, route)) not in BY_NAME:
+                yield Operation(
+                    name,
+                    method,
+                    path,
+                    route.unique_id,
+                    route.summary or route.name.replace("_", " "),
+                    False if path in ("/cache/ping", "/health/readiness") else None,
+                )
+
+    generated: Final = tuple(extra())
+    counts: Final = Counter(op.name for op in generated)
+    return MappingProxyType({**BY_NAME, **{op.name: op for op in generated if counts[op.name] == 1}})
+
+
 async def get_admin_mcp_permissions(
     auth: UserAPIKeyAuth,
     request: Request,
@@ -165,36 +213,16 @@ async def get_admin_mcp_permissions(
     scoped: bool = False,
     org_admin: bool = False,
 ) -> AdminMCPPermissions:
-    try:
-        from litellm_admin_mcp.catalog import (  # pyright: ignore[reportMissingTypeStubs]  # connector has no py.typed marker
-            operation_for,
-        )
-    except ImportError as exc:
-        raise HTTPException(
-            status_code=503, detail="Admin MCP permissions require the admin-mcp dependency group (Python 3.12+)"
-        ) from exc
-
     app: Final = _scope_app(request.scope)
     if isinstance(app, FastAPI):
         await load_lazy_features(app, _ADMIN_FEATURES)
-    routes: Final = dict(_admin_routes(request))
-    operations: Final = MappingProxyType(
-        {
-            operation.name: operation
-            for (method, path_format), route in routes.items()
-            if route.include_in_schema
-            and (
-                operation := operation_for(
-                    method, path_format, category_of(route), route.unique_id, route.summary or ""
-                )
-            )
-            is not None
-        }
-    )
+    routes: Final = dict(_admin_routes(app))
+    operations: Final = _operations(routes)
     allowed: Final = tuple(
         operation.name
         for operation in operations.values()
-        if _admin_tool_visible(auth, request, operation.method, (route := routes[(operation.method, operation.path)]))
+        if (route := routes.get((operation.method, operation.path))) is not None
+        and _admin_tool_visible(auth, request, operation.method, route)
         and (not scoped or _role_can_use_tool(auth, request, operation.method, route, org_admin))
     )
     if tool is None:
@@ -206,7 +234,15 @@ async def get_admin_mcp_permissions(
         return AdminMCPPermissions(tools=allowed, action_allowed=True)
     registered: Final = routes[(requested.method, requested.path)]
     decoded_path: Final = unquote(path)
-    action_allowed: Final = registered.path_regex.fullmatch(decoded_path) is not None and _admin_route_allowed(
+    matched: Final = next(
+        (
+            candidate
+            for (verb, _), candidate in routes.items()
+            if verb == requested.method and candidate.path_regex.fullmatch(decoded_path)
+        ),
+        None,
+    )
+    action_allowed: Final = matched is registered and _admin_route_allowed(
         auth, request, requested.method, decoded_path
     )
     return AdminMCPPermissions(tools=allowed, action_allowed=action_allowed)
@@ -351,6 +387,99 @@ class _CallerContext:
             self.caller.reset(token)
 
 
+def _management_gateway(app: FastAPI, allowed: frozenset[str]) -> type["Gateway"]:
+    from litellm_admin_mcp.catalog import BY_NAME  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+    from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
+        RESPONSE_SCHEMA,
+        AdminError,
+        Gateway,
+        catalog_tool,  # pyright: ignore[reportUnknownVariableType]  # connector leaves its schema dictionary untyped
+        safe_result,
+    )
+    from litellm_admin_mcp.schema import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+        SchemaError,
+        tool_schema,  # pyright: ignore[reportUnknownVariableType]  # connector leaves OpenAPI dictionaries untyped
+    )
+    from litellm_admin_mcp.skills import FORM_TOOLS  # pyright: ignore[reportMissingTypeStubs]  # optional connector
+
+    class ManagementGateway(Gateway):
+        _schema: object = None
+
+        async def _load_tools(
+            self, credential: str
+        ) -> dict[str, "Tool"]:  # mutable-ok: the connector override must return its dictionary of MCP tools
+            async with self._schema_lock:
+                spec: Final = app.openapi()
+                if self._tools is not None and self._schema is spec:
+                    return self._tools
+                paths: Final = TypeAdapter(Mapping[str, dict[str, dict[str, object]]]).validate_python(spec["paths"])
+                self.operations = _operations(dict(_admin_routes(app)))
+
+                def build(item: "Operation") -> "Tool | None":
+                    if (allowed and item.name not in allowed) or not self._enabled(item):
+                        return None
+                    path: Final = paths.get(item.path, {})
+                    entry: Final = path.get(item.method.lower())
+                    if not entry or entry.get("operationId") != item.operation_id:
+                        return None
+                    try:
+                        schema: Final = _SETTINGS.validate_python(
+                            tool_schema(spec, path, entry, skill_form=item.name in FORM_TOOLS)
+                        )
+                    except SchemaError:
+                        return None
+                    properties: Final = _SETTINGS.validate_python(schema["properties"])
+                    return catalog_tool(item, {**schema, "properties": {**properties, "response": RESPONSE_SCHEMA}})
+
+                self._tools = {
+                    item.name: tool for item in self.operations.values() if (tool := build(item)) is not None
+                }
+                self._schema = spec
+                return self._tools
+
+        async def _execute(
+            self, name: str, arguments: Mapping[str, JsonValue], credential: str, principal: str, view: str
+        ) -> object:
+            if name in BY_NAME:
+                return await super()._execute(name, arguments, credential, principal, view)  # pyright: ignore[reportUnknownMemberType]  # untyped connector dispatch
+            item: Final = self.operations[name]
+
+            def segment(match: re.Match[str]) -> str:
+                raw: Final = str(_SETTINGS.validate_python(arguments.get("path", {}))[match[1]])
+                parts: Final = raw.split("/") if item.path == "/fallback/{model}" else [raw]
+                if any(part in {"", ".", ".."} or re.search(r"[/\\%\x00-\x1f]", part) for part in parts):
+                    raise AdminError("Invalid resource identifier.")
+                return "/".join(quote(part, safe="") for part in parts)
+
+            path: Final = re.sub(r"\{(\w+)\}", segment, item.path)
+            auth: Final = await self._verify(credential, principal, tool=name, path=path)
+            headers: Final = {"litellm-changed-by": auth.changed_by} if auth.changed_by else {}
+            result: Final = _JSON.validate_python(
+                await self._request(  # pyright: ignore[reportUnknownMemberType]  # connector forwards HTTP keyword arguments
+                    item.method,
+                    path,
+                    credential,
+                    tool=name,
+                    headers=headers,
+                    params=arguments.get("query"),
+                    json=arguments.get("body"),
+                )
+            )
+            checked: Final = await self._verify(credential, principal, tool=name, path=path)
+            return _JSON.validate_python(
+                self._view(
+                    name,
+                    safe_result(result, credential, mcp=True),
+                    credential,
+                    principal,
+                    view if checked.allow_snapshots else "full",
+                    path=path,
+                )
+            )
+
+    return ManagementGateway
+
+
 @asynccontextmanager
 async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     enabled: Final = os.environ.get("LITELLM_ENABLE_ADMIN_MCP", "false").strip().lower()
@@ -368,9 +497,8 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             Config,
             env_bool,
         )
-        from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
+        from litellm_admin_mcp.gateway import (  # pyright: ignore[reportMissingTypeStubs]  # optional connector
             AdminError,
-            Gateway,
         )
         from litellm_admin_mcp.server import (  # pyright: ignore[reportMissingTypeStubs]  # upstream has no py.typed marker
             create_http_app,
@@ -383,13 +511,13 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
     configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
     public_url: Final = urlsplit(configured_url)
+    allowed: Final = frozenset(
+        name.strip() for name in os.environ.get("LITELLM_ADMIN_TOOLS", "").split(",") if name.strip()
+    )
     config: Final = Config(
         base_url="http://localhost",
         public_url=f"{public_url.scheme}://{public_url.netloc}" if public_url.netloc else configured_url,
         read_only=env_bool("LITELLM_ADMIN_READ_ONLY"),
-        allowed_tools=frozenset(
-            name.strip() for name in os.environ.get("LITELLM_ADMIN_TOOLS", "").split(",") if name.strip()
-        ),
         response_view=os.environ.get("LITELLM_ADMIN_RESPONSE_VIEW", "full").strip(),
         schema_mode=os.environ.get("LITELLM_ADMIN_SCHEMA_MODE", "full").strip(),
     )
@@ -459,7 +587,7 @@ async def admin_mcp_lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 return replace(authorization, allow_snapshots=False)
             return authorization
 
-        gateway: Final = Gateway(config, client, authorizer=hosted_authorizer)
+        gateway: Final = _management_gateway(app, allowed)(config, client, authorizer=hosted_authorizer)
         admin_app: Final = create_http_app(gateway)
         route: Final = Mount("/admin", app=_CallerContext(admin_app, caller), name="admin_mcp")
         async with admin_app.router.lifespan_context(admin_app):

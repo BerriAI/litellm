@@ -766,7 +766,7 @@ async def test_user_info_explains_missing_admin_mcp_dependency(
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
-    from litellm_admin_mcp.catalog import OPERATIONS, discover
+    from litellm_admin_mcp.catalog import OPERATIONS
 
     paths: Final = proxy_server.app.openapi()["paths"]
     served: Final = {
@@ -775,13 +775,6 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     }
 
     assert served == {operation.name: operation.operation_id for operation in OPERATIONS}
-    discovered: Final = frozenset((op.method, op.path) for op in discover(paths).values())
-    for path, verbs in paths.items():
-        if path.startswith("/public/"):
-            continue
-        for verb, entry in verbs.items():
-            if verb in ("get", "post", "put", "patch", "delete") and entry.get("x-litellm-route-category") in ("management", "scim"):
-                assert (verb.upper(), path) in discovered
 
 
 @pytest.mark.asyncio
@@ -791,8 +784,7 @@ def test_gateway_serves_every_operation_id_the_connector_pins() -> None:
     [
         ("/v1/mcp/server", {"create_mcp_server"}),
         ("/skill-hub/skills/upload", {"upload_skill"}),
-        ("/guardrails/list", {"list_guardrails"}),
-        ("/scim/v2/Groups", {"scim_get_groups"}),
+        ("/guardrails/list", {"get_guardrails_list"}),
         ("/key/list", set()),
     ],
 )
@@ -807,7 +799,7 @@ async def test_first_admin_mcp_discovery_respects_route_grants_on_a_cold_worker(
         response: Final = await client.get("/user/info", params={"admin_mcp": "true"})
     assert response.status_code == 200, response.text
     tools: Final = response.json()["admin_mcp_permissions"]["tools"]
-    assert {"create_mcp_server", "upload_skill", "list_guardrails", "scim_get_groups"}.intersection(tools) == visible
+    assert {"create_mcp_server", "upload_skill", "get_guardrails_list"}.intersection(tools) == visible
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
@@ -827,3 +819,32 @@ async def test_new_management_route_uses_the_same_discovery_and_resource_permiss
     assert allowed.tools == ("get_widgets",)
     assert allowed.action_allowed is True
     assert denied.action_allowed is False
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_fallback,create_fallback")
+
+    @management_app.get("/fallback/{model:path}", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def get_fallback(model: str, fallback_type: str) -> dict[str, str]:
+        return {"model": model, "type": fallback_type}
+
+    @management_app.post("/fallback", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def create_fallback(payload: dict[str, str]) -> dict[str, str]:
+        return payload
+
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        def invoke(name: str, arguments: dict[str, object]) -> dict[str, object]:
+            response: Final = client.post(
+                "/admin/mcp", headers={"Authorization": "Bearer " + "admin-a", "Accept": "application/json, text/event-stream"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": arguments}},
+            )
+            assert response.status_code == 200, response.text
+            result: Final = response.json()["result"]
+            assert not result["isError"], result
+            return json.loads(result["content"][0]["text"])
+
+        assert invoke("create_fallback", {"body": {"model": "primary"}}) == {"model": "primary"}
+        assert invoke("get_fallback", {"path": {"model": "provider/model"}, "query": {"fallback_type": "general"}}) == {
+            "model": "provider/model", "type": "general",
+        }

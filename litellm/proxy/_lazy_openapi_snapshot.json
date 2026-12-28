@@ -152,8 +152,7 @@
           "summary": "Invoke Agent A2A",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/a2a/{agent_id}/.well-known/agent-card.json": {
@@ -199,8 +198,7 @@
           "summary": "Get Agent Card",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/a2a/{agent_id}/.well-known/agent.json": {
@@ -246,8 +244,7 @@
           "summary": "Get Agent Card",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/a2a/{agent_id}/message/send": {
@@ -293,8 +290,7 @@
           "summary": "Invoke Agent A2A",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/a2a/{agent_id}/message/stream": {
@@ -407,8 +403,7 @@
           "summary": "Invoke Agent A2A",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/a2a/{agent_id}/message/send": {
@@ -454,8 +449,7 @@
           "summary": "Invoke Agent A2A",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/a2a/{agent_id}/message/stream": {
@@ -568,8 +562,7 @@
           "summary": "Invoke Agent A2A",
           "tags": [
             "a2a"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -737,8 +730,7 @@
           "summary": "Discover Agent Card",
           "tags": [
             "a2a_registration"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -2068,8 +2060,7 @@
           "summary": "List Access Groups",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "operationId": "create_access_group_v1_access_group_post",
@@ -2113,8 +2104,7 @@
           "summary": "Create Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/access_group/{access_group_id}": {
@@ -2154,8 +2144,7 @@
           "summary": "Delete Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "operationId": "get_access_group_v1_access_group__access_group_id__get",
@@ -2200,8 +2189,7 @@
           "summary": "Get Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "operationId": "update_access_group_v1_access_group__access_group_id__put",
@@ -2256,8 +2244,7 @@
           "summary": "Update Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/unified_access_group": {
@@ -2287,8 +2274,7 @@
           "summary": "List Access Groups",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "operationId": "create_access_group_v1_unified_access_group_post",
@@ -2332,8 +2318,7 @@
           "summary": "Create Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/unified_access_group/{access_group_id}": {
@@ -2373,8 +2358,7 @@
           "summary": "Delete Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "operationId": "get_access_group_v1_unified_access_group__access_group_id__get",
@@ -2419,8 +2403,7 @@
           "summary": "Get Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "operationId": "update_access_group_v1_unified_access_group__access_group_id__put",
@@ -2475,8 +2458,7 @@
           "summary": "Update Access Group",
           "tags": [
             "access_groups"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -5511,8 +5493,7 @@
           "summary": "Get Agent Daily Activity",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/agent/daily/activity/aggregated": {
@@ -6532,8 +6513,7 @@
           "summary": "Get Agents",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Create a new agent\n\nExample Request:\n```bash\ncurl -X POST \"http://localhost:4000/v1/agents\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"agent_name\": \"my-custom-agent\",\n        \"agent_card_params\": {\n            \"protocolVersion\": \"1.0\",\n            \"name\": \"Hello World Agent\",\n            \"description\": \"Just a hello world agent\",\n            \"url\": \"http://localhost:9999/\",\n            \"version\": \"1.0.0\",\n            \"defaultInputModes\": [\"text\"],\n            \"defaultOutputModes\": [\"text\"],\n            \"capabilities\": {\n                \"streaming\": true\n            },\n            \"skills\": [\n                {\n                    \"id\": \"hello_world\",\n                    \"name\": \"Returns hello world\",\n                    \"description\": \"just returns hello world\",\n                    \"tags\": [\"hello world\"],\n                    \"examples\": [\"hi\", \"hello world\"]\n                }\n            ]\n        },\n        \"litellm_params\": {\n            \"make_public\": true\n        }\n    }'\n```",
@@ -6578,8 +6558,7 @@
           "summary": "Create Agent",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/identity/providers": {
@@ -6609,8 +6588,7 @@
           "summary": "Get Agent Identity Providers",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/identity/providers/okta": {
@@ -6640,8 +6618,7 @@
           "summary": "Get Okta Agent Identity Providers",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/make_public": {
@@ -6688,8 +6665,7 @@
           "summary": "Make Agents Public",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/{agent_id}": {
@@ -6735,8 +6711,7 @@
           "summary": "Delete Agent",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get a specific agent by ID\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/v1/agents/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```",
@@ -6782,8 +6757,7 @@
           "summary": "Get Agent By Id",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "patch": {
           "description": "Update an existing agent\n\nExample Request:\n```bash\ncurl -X PATCH \"http://localhost:4000/v1/agents/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"agent_name\": \"updated-agent\",\n        \"agent_card_params\": {\n            \"protocolVersion\": \"1.0\",\n            \"name\": \"Updated Agent\",\n            \"description\": \"Updated description\",\n            \"url\": \"http://localhost:9999/\",\n            \"version\": \"1.1.0\",\n            \"defaultInputModes\": [\"text\"],\n            \"defaultOutputModes\": [\"text\"],\n            \"capabilities\": {\n                \"streaming\": true\n            },\n            \"skills\": []\n        },\n        \"litellm_params\": {\n            \"make_public\": false\n        }\n    }'\n```",
@@ -6839,8 +6813,7 @@
           "summary": "Patch Agent",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing agent\n\nExample Request:\n```bash\ncurl -X PUT \"http://localhost:4000/v1/agents/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"agent_name\": \"updated-agent\",\n        \"agent_card_params\": {\n            \"protocolVersion\": \"1.0\",\n            \"name\": \"Updated Agent\",\n            \"description\": \"Updated description\",\n            \"url\": \"http://localhost:9999/\",\n            \"version\": \"1.1.0\",\n            \"defaultInputModes\": [\"text\"],\n            \"defaultOutputModes\": [\"text\"],\n            \"capabilities\": {\n                \"streaming\": true\n            },\n            \"skills\": []\n        },\n        \"litellm_params\": {\n            \"make_public\": false\n        }\n    }'\n```",
@@ -6896,8 +6869,7 @@
           "summary": "Update Agent",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/{agent_id}/identity": {
@@ -6944,8 +6916,7 @@
           "summary": "Get Agent Identity Status",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/{agent_id}/kill_switch": {
@@ -6993,8 +6964,7 @@
           "summary": "Trigger Agent Kill Switch",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/{agent_id}/make_public": {
@@ -7042,8 +7012,7 @@
           "summary": "Make Agent Public",
           "tags": [
             "agents"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/agents/{agent_id}/rollback": {
@@ -7229,8 +7198,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -7274,8 +7242,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -7319,8 +7286,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -7364,8 +7330,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -7409,8 +7374,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/api/event_logging/batch": {
@@ -7430,8 +7394,7 @@
           "summary": "Event Logging Batch",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/messages": {
@@ -7456,8 +7419,7 @@
           "summary": "Anthropic Response",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/messages/count_tokens": {
@@ -7482,8 +7444,7 @@
           "summary": "Count Tokens",
           "tags": [
             "anthropic_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -7812,8 +7773,7 @@
           "summary": "List Skills",
           "tags": [
             "anthropic_skills"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a new skill on Anthropic.\n\nRequires `?beta=true` query parameter.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: claude-account-1`\n- Pass model via query: `?model=claude-account-1`\n- Pass model via form field: `model=claude-account-1`\n\nExample usage:\n```bash\n# Basic usage\ncurl -X POST \"http://localhost:4000/v1/skills?beta=true\"       -H \"Content-Type: multipart/form-data\"       -H \"Authorization: Bearer your-key\"       -F \"display_title=My Skill\"       -F \"files[]=@skill.zip\"\n\n# With model-based routing\ncurl -X POST \"http://localhost:4000/v1/skills?beta=true\"       -H \"Content-Type: multipart/form-data\"       -H \"Authorization: Bearer your-key\"       -H \"x-litellm-model: claude-account-1\"       -F \"display_title=My Skill\"       -F \"files[]=@skill.zip\"\n```\n\nReturns: Skill object with id, display_title, etc.",
@@ -7867,8 +7827,7 @@
           "summary": "Create Skill",
           "tags": [
             "anthropic_skills"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/skills/{skill_id}": {
@@ -7933,8 +7892,7 @@
           "summary": "Delete Skill",
           "tags": [
             "anthropic_skills"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Get a specific skill by ID from Anthropic.\n\nRequires `?beta=true` query parameter.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: claude-account-1`\n- Pass model via query: `?model=claude-account-1`\n- Pass model via body: `{\"model\": \"claude-account-1\"}`\n\nExample usage:\n```bash\n# Basic usage\ncurl \"http://localhost:4000/v1/skills/skill_123?beta=true\"       -H \"Authorization: Bearer your-key\"\n\n# With model-based routing\ncurl \"http://localhost:4000/v1/skills/skill_123?beta=true\"       -H \"Authorization: Bearer your-key\"       -H \"x-litellm-model: claude-account-1\"\n```\n\nReturns: Skill object",
@@ -7997,8 +7955,7 @@
           "summary": "Get Skill",
           "tags": [
             "anthropic_skills"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/skills/{skill_id}/archive": {
@@ -8117,8 +8074,7 @@
           "summary": "Status",
           "tags": [
             "antigravity_subscription"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/antigravity/code-assist/v1internal/operations/{operation}": {
@@ -8158,8 +8114,7 @@
           "summary": "Code Assist Operation",
           "tags": [
             "antigravity_subscription"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/antigravity/code-assist/v1internal:{method}": {
@@ -8220,8 +8175,7 @@
           "summary": "Code Assist Method",
           "tags": [
             "antigravity_subscription"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -9333,8 +9287,7 @@
           "summary": "List Plugins",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Register a new plugin in the LiteLLM marketplace.\n\nLiteLLM acts as a registry/discovery layer. Plugins are hosted on\nGitHub/GitLab/Bitbucket or as a zip archive on any https host (e.g. S3).\nClaude Code clones the git source or downloads the archive when users install.\n\nThis endpoint is create-only and never overwrites. If a plugin with\nthe same name already exists it returns 409 Conflict; use\nPUT /claude-code/plugins/{plugin_name} to update an existing plugin.\n\nRequires a proxy admin API key.\n\nParameters:\n    - name: Plugin name (kebab-case)\n    - source: Plugin source reference (github, url, git-subdir, or archive format)\n    - version: Semantic version (optional)\n    - description: Plugin description (optional)\n    - author: Author information (optional)\n    - homepage: Plugin homepage URL (optional)\n    - keywords: Search keywords (optional)\n    - category: Plugin category (optional)\n    - installation_preference: 'available', 'auto_install', or 'required' (optional)\n\nReturns:\n    Registration status (action is always \"created\") and plugin information.\n\nExample:\n    ```bash\n    curl -X POST http://localhost:4000/claude-code/plugins \\\n      -H \"Authorization: Bearer sk-...\" \\\n      -H \"Content-Type: application/json\" \\\n      -d '{\n        \"name\": \"my-plugin\",\n        \"source\": {\"source\": \"github\", \"repo\": \"org/my-plugin\"},\n        \"version\": \"1.0.0\",\n        \"description\": \"My awesome plugin\"\n      }'\n    ```",
@@ -9379,8 +9332,7 @@
           "summary": "Register Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/claude-code/plugins/upload": {
@@ -9474,8 +9426,7 @@
           "summary": "Delete Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get details of a specific plugin.\n\nParameters:\n    - plugin_name: The name of the plugin\n\nReturns:\n    Plugin details including source and metadata.",
@@ -9519,8 +9470,7 @@
           "summary": "Get Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing plugin in the LiteLLM marketplace.\n\nThe plugin is identified by its name in the path, which is the resource\nidentity and cannot be changed here. This is a full replace, not a merge:\nthe manifest is rebuilt from the request body, so any optional field left\nout is reset to its default, except version which automatically increments\nthe published patch version when omitted or null.\nSend the full desired state.\n\nReturns 404 if no plugin with the given name exists; use\nPOST /claude-code/plugins to create a new plugin.\n\nRequires a proxy admin API key.\n\nParameters:\n    - plugin_name: Name of the plugin to update (path parameter)\n    - source: Plugin source reference (github, url, git-subdir, or archive format)\n    - version: Semantic version (optional)\n    - description: Plugin description (optional)\n    - author: Author information (optional)\n    - homepage: Plugin homepage URL (optional)\n    - keywords: Search keywords (optional)\n    - category: Plugin category (optional)\n    - installation_preference: 'available', 'auto_install', or 'required' (optional)\n\nReturns:\n    Update status (action is always \"updated\") and plugin information.\n\nExample:\n    ```bash\n    curl -X PUT http://localhost:4000/claude-code/plugins/my-plugin \\\n      -H \"Authorization: Bearer sk-...\" \\\n      -H \"Content-Type: application/json\" \\\n      -d '{\n        \"source\": {\"source\": \"github\", \"repo\": \"org/my-plugin\"},\n        \"version\": \"2.0.0\",\n        \"description\": \"My awesome plugin\"\n      }'\n    ```",
@@ -9576,8 +9526,7 @@
           "summary": "Update Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/claude-code/plugins/{plugin_name}/archive/{digest}.zip": {
@@ -9630,8 +9579,7 @@
           "summary": "Download Plugin Archive",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/claude-code/plugins/{plugin_name}/disable": {
@@ -9677,8 +9625,7 @@
           "summary": "Disable Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/claude-code/plugins/{plugin_name}/downloads": {
@@ -9759,8 +9706,7 @@
           "summary": "Get Plugin Downloads",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/claude-code/plugins/{plugin_name}/enable": {
@@ -9806,8 +9752,7 @@
           "summary": "Enable Plugin",
           "tags": [
             "claude_code_marketplace"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -10146,8 +10091,7 @@
           "summary": "Delete Cloudzero Settings",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/cloudzero/dry-run": {
@@ -10194,8 +10138,7 @@
           "summary": "Cloudzero Dry Run Export",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/cloudzero/export": {
@@ -10242,8 +10185,7 @@
           "summary": "Cloudzero Export",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/cloudzero/init": {
@@ -10290,8 +10232,7 @@
           "summary": "Init Cloudzero Settings",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/cloudzero/settings": {
@@ -10318,8 +10259,7 @@
           "summary": "Get Cloudzero Settings",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update existing CloudZero settings.\n\nAllows updating individual CloudZero configuration fields without requiring all fields.\nOnly provided fields will be updated; others will remain unchanged.\n\nParameters:\n- api_key: (Optional) New CloudZero API key for authentication\n- connection_id: (Optional) New CloudZero connection ID for data submission\n- timezone: (Optional) New timezone for date handling\n\nOnly admin users can update CloudZero settings.",
@@ -10364,8 +10304,7 @@
           "summary": "Update Cloudzero Settings",
           "tags": [
             "cloudzero"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -10476,8 +10415,7 @@
           "summary": "Codex Passthrough Route",
           "tags": [
             "codex_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Forward a client's ChatGPT subscription with separate LiteLLM authentication, listing and serving the\nkey's other chat models through LiteLLM.",
@@ -10544,8 +10482,7 @@
           "summary": "Codex Passthrough Route",
           "tags": [
             "codex_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -10771,8 +10708,7 @@
           "summary": "Check Eu Ai Act Compliance",
           "tags": [
             "compliance"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/compliance/gdpr": {
@@ -10819,8 +10755,7 @@
           "summary": "Check Gdpr Compliance",
           "tags": [
             "compliance"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -11237,8 +11172,7 @@
           "summary": "Delete Cyberark Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get current CyberArk Conjur configuration.\nReturns decrypted values from DB, or falls back to current env vars.\nSensitive fields are masked before leaving the server.",
@@ -11263,8 +11197,7 @@
           "summary": "Get Cyberark Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Update CyberArk Conjur secret manager configuration.\nSets environment variables, encrypts sensitive fields, and stores in DB.\nReinitializes the secret manager on this pod.",
@@ -11333,8 +11266,7 @@
           "summary": "Update Cyberark Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/config_overrides/cyberark/test_connection": {
@@ -11421,8 +11353,7 @@
           "summary": "Delete Hashicorp Vault Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get current Hashicorp Vault configuration.\nReturns decrypted values from DB, or falls back to current env vars.",
@@ -11447,8 +11378,7 @@
           "summary": "Get Hashicorp Vault Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Update Hashicorp Vault secret manager configuration.\nSets environment variables, encrypts sensitive fields, and stores in DB.\nReinitializes the secret manager on this pod.",
@@ -11511,8 +11441,7 @@
           "summary": "Update Hashicorp Vault Config",
           "tags": [
             "config_overrides"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/config_overrides/hashicorp_vault/test_connection": {
@@ -11677,8 +11606,7 @@
           "summary": "Cursor Cli Passthrough",
           "tags": [
             "cursor_cli_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -13487,8 +13415,7 @@
           "summary": "Ask questions about an input (OpenAI Decisions format)",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/extraction": {
@@ -13885,8 +13812,7 @@
           "summary": "Extract typed fields from a state",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/systemone": {
@@ -14978,8 +14904,7 @@
           "summary": "Ask named questions about a state (System One format)",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/decisions": {
@@ -15721,8 +15646,7 @@
           "summary": "Ask questions about an input (OpenAI Decisions format)",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/extraction": {
@@ -16119,8 +16043,7 @@
           "summary": "Extract typed fields from a state",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/systemone": {
@@ -17212,8 +17135,7 @@
           "summary": "Ask named questions about a state (System One format)",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1beta/decisions": {
@@ -17754,8 +17676,7 @@
           "summary": "Ask named questions about an input (Google Decisions format)",
           "tags": [
             "decisions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -18468,8 +18389,7 @@
           "summary": "List Evals",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a new evaluation.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n- Pass model via body: `{\"model\": \"gpt-4-account-1\"}`\n\nExample usage:\n```bash\ncurl -X POST \"http://localhost:4000/v1/evals\"       -H \"Authorization: Bearer your-key\"       -H \"Content-Type: application/json\"       -d '{\n    \"name\": \"Test Eval\",\n    \"data_source_config\": {\"type\": \"file\", \"file_id\": \"file-abc123\"},\n    \"testing_criteria\": {\"graders\": [{\"type\": \"llm_as_judge\"}]}\n  }'\n```\n\nReturns: Eval object with id, status, timestamps, etc.",
@@ -18523,8 +18443,7 @@
           "summary": "Create Eval",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/evals/{eval_id}": {
@@ -18589,8 +18508,7 @@
           "summary": "Delete Eval",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Get a specific evaluation by ID.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n- Pass model via body: `{\"model\": \"gpt-4-account-1\"}`\n\nExample usage:\n```bash\ncurl \"http://localhost:4000/v1/evals/eval_123\"       -H \"Authorization: Bearer your-key\"\n```\n\nReturns: Eval object",
@@ -18653,8 +18571,7 @@
           "summary": "Get Eval",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Update an evaluation.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n- Pass model via body: `{\"model\": \"gpt-4-account-1\"}`\n\nExample usage:\n```bash\ncurl -X POST \"http://localhost:4000/v1/evals/eval_123\"       -H \"Authorization: Bearer your-key\"       -H \"Content-Type: application/json\"       -d '{\"name\": \"Updated Name\"}'\n```\n\nReturns: Updated Eval object",
@@ -18717,8 +18634,7 @@
           "summary": "Update Eval",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/evals/{eval_id}/cancel": {
@@ -18783,8 +18699,7 @@
           "summary": "Cancel Eval",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/evals/{eval_id}/runs": {
@@ -18914,8 +18829,7 @@
           "summary": "List Runs",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a new run for an evaluation.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n- Pass model via body: `{\"model\": \"gpt-4-account-1\"}`\n- Pass model via completion.model: `{\"completion\": {\"model\": \"gpt-4-account-1\"}}`\n\nExample usage:\n```bash\ncurl -X POST \"http://localhost:4000/v1/evals/eval_123/runs\"       -H \"Authorization: Bearer your-key\"       -H \"Content-Type: application/json\"       -d '{\n    \"data_source\": {\"type\": \"dataset\", \"dataset_id\": \"dataset_123\"},\n    \"completion\": {\"model\": \"gpt-4\", \"temperature\": 0.7}\n  }'\n```\n\nReturns: Run object with id, status, timestamps, etc.",
@@ -18978,8 +18892,7 @@
           "summary": "Create Run",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/evals/{eval_id}/runs/{run_id}": {
@@ -19053,8 +18966,7 @@
           "summary": "Delete Run",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Get a specific run by ID.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n\nExample usage:\n```bash\ncurl \"http://localhost:4000/v1/evals/eval_123/runs/run_456\"       -H \"Authorization: Bearer your-key\"\n```\n\nReturns: Run object with full details",
@@ -19126,8 +19038,7 @@
           "summary": "Get Run",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Cancel a running run.\n\nModel-based routing (for multi-account support):\n- Pass model via header: `x-litellm-model: gpt-4-account-1`\n- Pass model via query: `?model=gpt-4-account-1`\n\nExample usage:\n```bash\ncurl -X POST \"http://localhost:4000/v1/evals/eval_123/runs/run_456/cancel\"       -H \"Authorization: Bearer your-key\"\n```\n\nReturns: CancelRunResponse with cancellation confirmation",
@@ -19199,8 +19110,7 @@
           "summary": "Cancel Run",
           "tags": [
             "evals"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -19286,8 +19196,7 @@
           "summary": "List Gemini Agents",
           "tags": [
             "gemini_agents"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a named custom agent on the Gemini side.\n\nExample:\n```bash\ncurl -X POST \"http://localhost:4000/v1beta/agents\" \\\n    -H \"Authorization: Bearer sk-...\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"id\": \"my-custom-slides-agent\",\n        \"base_agent\": \"antigravity-preview-09-2026\",\n        \"system_instruction\": \"You are a helpful assistant that creates slides.\",\n        \"agent_config\": {\"type\": \"antigravity\", \"model\": \"gemini-3.8-flash\"},\n        \"base_environment\": {\n            \"type\": \"remote\",\n            \"sources\": [\n                {\"type\": \"gcs\", \"source\": \"gs://eap-templates/slides-skill\",\n                 \"target\": \"/.agents/skills/slides-skill\"}\n            ]\n        }\n    }'\n```",
@@ -19310,8 +19219,7 @@
           "summary": "Create Gemini Agent",
           "tags": [
             "gemini_agents"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1beta/agents/{name}": {
@@ -19357,8 +19265,7 @@
           "summary": "Delete Gemini Agent",
           "tags": [
             "gemini_agents"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Get a specific custom agent by name.\n\nPass per-request Gemini credentials via the JSON-encoded\n``litellm_params_template`` query parameter. Flat query parameters\n(e.g. ``?api_key=AIza...``) are intentionally ignored \u2014 see\n``_merge_query_params_into_data`` for the rationale.\n\n```bash\ncurl \"http://localhost:4000/v1beta/agents/my-custom-slides-agent?litellm_params_template=%7B%22api_key%22%3A%22AIza...%22%7D\" \\\n    -H \"Authorization: Bearer sk-...\"\n```",
@@ -19402,8 +19309,7 @@
           "summary": "Get Gemini Agent",
           "tags": [
             "gemini_agents"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1beta/agents/{name}/versions": {
@@ -19449,8 +19355,7 @@
           "summary": "List Gemini Agent Versions",
           "tags": [
             "gemini_agents"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -24774,8 +24679,7 @@
           "summary": "Create Guardrail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/apply_guardrail": {
@@ -24867,8 +24771,7 @@
           "summary": "List Guardrails",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/register": {
@@ -24915,8 +24818,7 @@
           "summary": "Register Guardrail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/submissions": {
@@ -25003,8 +24905,7 @@
           "summary": "List Guardrail Submissions",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/submissions/{guardrail_id}": {
@@ -25052,8 +24953,7 @@
           "summary": "Get Guardrail Submission",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/submissions/{guardrail_id}/approve": {
@@ -25117,8 +25017,7 @@
           "summary": "Approve Guardrail Submission",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/submissions/{guardrail_id}/reject": {
@@ -25182,8 +25081,7 @@
           "summary": "Reject Guardrail Submission",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/test_custom_code": {
@@ -25258,8 +25156,7 @@
           "summary": "Get Guardrail Ui Settings",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/ui/category_yaml/{category_name}": {
@@ -25305,8 +25202,7 @@
           "summary": "Get Category Yaml",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/ui/major_airlines": {
@@ -25331,8 +25227,7 @@
           "summary": "Get Major Airlines",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/ui/provider_specific_params": {
@@ -25357,8 +25252,7 @@
           "summary": "Get Provider Specific Params",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/usage/detail/{guardrail_id}": {
@@ -25438,8 +25332,7 @@
           "summary": "Guardrails Usage Detail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/usage/logs": {
@@ -25581,8 +25474,7 @@
           "summary": "Guardrails Usage Logs",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/usage/overview": {
@@ -25657,8 +25549,7 @@
           "summary": "Guardrails Usage Overview",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/validate_blocked_words_file": {
@@ -25707,8 +25598,7 @@
           "summary": "Validate Blocked Words File",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/{guardrail_id}": {
@@ -25754,8 +25644,7 @@
           "summary": "Delete Guardrail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get detailed information about a specific guardrail by ID\n\n\ud83d\udc49 [Guardrail docs](https://docs.litellm.ai/docs/proxy/guardrails/quick_start)\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/guardrails/123e4567-e89b-12d3-a456-426614174000/info\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```\n\nExample Response:\n```json\n{\n    \"guardrail_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n    \"guardrail_name\": \"my-bedrock-guard\",\n    \"litellm_params\": {\n        \"guardrail\": \"bedrock\",\n        \"mode\": \"pre_call\",\n        \"guardrailIdentifier\": \"ff6ujrregl1q\",\n        \"guardrailVersion\": \"DRAFT\",\n        \"default_on\": true\n    },\n    \"guardrail_info\": {\n        \"description\": \"Bedrock content moderation guardrail\"\n    },\n    \"created_at\": \"2023-11-09T12:34:56.789Z\",\n    \"updated_at\": \"2023-11-09T12:34:56.789Z\"\n}\n```",
@@ -25799,8 +25688,7 @@
           "summary": "Get Guardrail Info",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "patch": {
           "description": "Partially update an existing guardrail\n\n\ud83d\udc49 [Guardrail docs](https://docs.litellm.ai/docs/proxy/guardrails/quick_start)\n\nThis endpoint allows updating specific fields of a guardrail without sending the entire object.\nOnly the following fields can be updated:\n- guardrail_name: The name of the guardrail\n- default_on: Whether the guardrail is enabled by default\n- guardrail_info: Additional information about the guardrail\n\nExample Request:\n```bash\ncurl -X PATCH \"http://localhost:4000/guardrails/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"guardrail_name\": \"updated-name\",\n        \"default_on\": true,\n        \"guardrail_info\": {\n            \"description\": \"Updated description\"\n        }\n    }'\n```\n\nExample Response:\n```json\n{\n    \"guardrail_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n    \"guardrail_name\": \"updated-name\",\n    \"litellm_params\": {\n        \"guardrail\": \"bedrock\",\n        \"mode\": \"pre_call\",\n        \"guardrailIdentifier\": \"ff6ujrregl1q\",\n        \"guardrailVersion\": \"DRAFT\",\n        \"default_on\": true\n    },\n    \"guardrail_info\": {\n        \"description\": \"Updated description\"\n    },\n    \"created_at\": \"2023-11-09T12:34:56.789Z\",\n    \"updated_at\": \"2023-11-09T14:22:33.456Z\"\n}\n```",
@@ -25854,8 +25742,7 @@
           "summary": "Patch Guardrail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing guardrail\n\n\ud83d\udc49 [Guardrail docs](https://docs.litellm.ai/docs/proxy/guardrails/quick_start)\n\nExample Request:\n```bash\ncurl -X PUT \"http://localhost:4000/guardrails/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"guardrail\": {\n            \"guardrail_name\": \"updated-bedrock-guard\",\n            \"litellm_params\": {\n                \"guardrail\": \"bedrock\",\n                \"mode\": \"pre_call\",\n                \"guardrailIdentifier\": \"ff6ujrregl1q\",\n                \"guardrailVersion\": \"1.0\",\n                \"default_on\": true\n            },\n            \"guardrail_info\": {\n                \"description\": \"Updated Bedrock content moderation guardrail\"\n            }\n        }\n    }'\n```\n\nExample Response:\n```json\n{\n    \"guardrail_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n    \"guardrail_name\": \"updated-bedrock-guard\",\n    \"litellm_params\": {\n        \"guardrail\": \"bedrock\",\n        \"mode\": \"pre_call\",\n        \"guardrailIdentifier\": \"ff6ujrregl1q\",\n        \"guardrailVersion\": \"1.0\",\n        \"default_on\": true\n    },\n    \"guardrail_info\": {\n        \"description\": \"Updated Bedrock content moderation guardrail\"\n    },\n    \"created_at\": \"2023-11-09T12:34:56.789Z\",\n    \"updated_at\": \"2023-11-09T13:45:12.345Z\"\n}\n```",
@@ -25909,8 +25796,7 @@
           "summary": "Update Guardrail",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/guardrails/{guardrail_id}/info": {
@@ -25956,8 +25842,7 @@
           "summary": "Get Guardrail Info",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/usage/overview": {
@@ -26032,8 +25917,7 @@
           "summary": "Policies Usage Overview",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v2/guardrails/list": {
@@ -26084,8 +25968,7 @@
           "summary": "List Guardrails V2",
           "tags": [
             "guardrails"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -26417,8 +26300,7 @@
           "summary": "Delete Jwt Key Mapping",
           "tags": [
             "jwt_mappings"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/jwt/key/mapping/info": {
@@ -26465,8 +26347,7 @@
           "summary": "Info Jwt Key Mapping",
           "tags": [
             "jwt_mappings"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/jwt/key/mapping/list": {
@@ -26529,8 +26410,7 @@
           "summary": "List Jwt Key Mappings",
           "tags": [
             "jwt_mappings"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/jwt/key/mapping/new": {
@@ -26576,8 +26456,7 @@
           "summary": "Create Jwt Key Mapping",
           "tags": [
             "jwt_mappings"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/jwt/key/mapping/update": {
@@ -26623,8 +26502,7 @@
           "summary": "Update Jwt Key Mapping",
           "tags": [
             "jwt_mappings"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -26726,8 +26604,7 @@
           "summary": "Langfuse Proxy Route",
           "tags": [
             "langfuse_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call Langfuse via LiteLLM proxy. Works with Langfuse SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/langfuse)",
@@ -26766,8 +26643,7 @@
           "summary": "Langfuse Proxy Route",
           "tags": [
             "langfuse_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call Langfuse via LiteLLM proxy. Works with Langfuse SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/langfuse)",
@@ -26806,8 +26682,7 @@
           "summary": "Langfuse Proxy Route",
           "tags": [
             "langfuse_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call Langfuse via LiteLLM proxy. Works with Langfuse SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/langfuse)",
@@ -26846,8 +26721,7 @@
           "summary": "Langfuse Proxy Route",
           "tags": [
             "langfuse_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call Langfuse via LiteLLM proxy. Works with Langfuse SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/langfuse)",
@@ -26886,8 +26760,7 @@
           "summary": "Langfuse Proxy Route",
           "tags": [
             "langfuse_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -26919,8 +26792,7 @@
           "summary": "Create Live Session",
           "tags": [
             "live_sessions"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -34548,8 +34420,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -34593,8 +34464,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -34638,8 +34508,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -34683,8 +34552,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/anthropic_completion)",
@@ -34728,8 +34596,7 @@
           "summary": "Anthropic Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/assemblyai/{endpoint}": {
@@ -34774,8 +34641,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "assemblyai_proxy_route_assemblyai__endpoint__get",
@@ -34818,8 +34684,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "operationId": "assemblyai_proxy_route_assemblyai__endpoint__patch",
@@ -34862,8 +34727,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "assemblyai_proxy_route_assemblyai__endpoint__post",
@@ -34906,8 +34770,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "operationId": "assemblyai_proxy_route_assemblyai__endpoint__put",
@@ -34950,8 +34813,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/azure/{endpoint}": {
@@ -34997,8 +34859,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35042,8 +34903,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35087,8 +34947,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35132,8 +34991,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35177,8 +35035,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/azure_ai/{endpoint}": {
@@ -35224,8 +35081,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35269,8 +35125,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35314,8 +35169,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35359,8 +35213,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call any azure endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/azure/{endpoint:path}`\n\nChecks if the deployment id in the url is a litellm model name. If so, it will route using the llm_router.allm_passthrough_route.",
@@ -35404,8 +35257,7 @@
           "summary": "Azure Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/azure_speech/{endpoint}": {
@@ -35451,8 +35303,7 @@
           "summary": "Azure Speech Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Pass-through for the Azure AI Speech REST APIs (speech to text), e.g.\n`POST /azure_speech/speech/recognition/conversation/cognitiveservices/v1?language=en-US`\nwith the raw audio as the body, or `POST /azure_speech/speechtotext/v3.2/transcriptions`.\n\nThe body is forwarded byte for byte and the proxy injects its own\n`Ocp-Apim-Subscription-Key`; the caller's `Authorization` header is the LiteLLM key\nand is never forwarded.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/azure_speech)",
@@ -35496,8 +35347,7 @@
           "summary": "Azure Speech Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Pass-through for the Azure AI Speech REST APIs (speech to text), e.g.\n`POST /azure_speech/speech/recognition/conversation/cognitiveservices/v1?language=en-US`\nwith the raw audio as the body, or `POST /azure_speech/speechtotext/v3.2/transcriptions`.\n\nThe body is forwarded byte for byte and the proxy injects its own\n`Ocp-Apim-Subscription-Key`; the caller's `Authorization` header is the LiteLLM key\nand is never forwarded.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/azure_speech)",
@@ -35541,8 +35391,7 @@
           "summary": "Azure Speech Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Pass-through for the Azure AI Speech REST APIs (speech to text), e.g.\n`POST /azure_speech/speech/recognition/conversation/cognitiveservices/v1?language=en-US`\nwith the raw audio as the body, or `POST /azure_speech/speechtotext/v3.2/transcriptions`.\n\nThe body is forwarded byte for byte and the proxy injects its own\n`Ocp-Apim-Subscription-Key`; the caller's `Authorization` header is the LiteLLM key\nand is never forwarded.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/azure_speech)",
@@ -35586,8 +35435,7 @@
           "summary": "Azure Speech Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Pass-through for the Azure AI Speech REST APIs (speech to text), e.g.\n`POST /azure_speech/speech/recognition/conversation/cognitiveservices/v1?language=en-US`\nwith the raw audio as the body, or `POST /azure_speech/speechtotext/v3.2/transcriptions`.\n\nThe body is forwarded byte for byte and the proxy injects its own\n`Ocp-Apim-Subscription-Key`; the caller's `Authorization` header is the LiteLLM key\nand is never forwarded.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/azure_speech)",
@@ -35631,8 +35479,7 @@
           "summary": "Azure Speech Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/bedrock/{endpoint}": {
@@ -35678,8 +35525,7 @@
           "summary": "Bedrock Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "This is the v1 passthrough for Bedrock.\nV2 is handled by the `/bedrock/v2` endpoint.\n[Docs](https://docs.litellm.ai/docs/pass_through/bedrock)",
@@ -35723,8 +35569,7 @@
           "summary": "Bedrock Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "This is the v1 passthrough for Bedrock.\nV2 is handled by the `/bedrock/v2` endpoint.\n[Docs](https://docs.litellm.ai/docs/pass_through/bedrock)",
@@ -35768,8 +35613,7 @@
           "summary": "Bedrock Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "This is the v1 passthrough for Bedrock.\nV2 is handled by the `/bedrock/v2` endpoint.\n[Docs](https://docs.litellm.ai/docs/pass_through/bedrock)",
@@ -35813,8 +35657,7 @@
           "summary": "Bedrock Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "This is the v1 passthrough for Bedrock.\nV2 is handled by the `/bedrock/v2` endpoint.\n[Docs](https://docs.litellm.ai/docs/pass_through/bedrock)",
@@ -35858,8 +35701,7 @@
           "summary": "Bedrock Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/bespoke/v1/systemone": {
@@ -35883,8 +35725,7 @@
           "summary": "Bespoke Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/cohere/{endpoint}": {
@@ -35930,8 +35771,7 @@
           "summary": "Cohere Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/cohere)",
@@ -35975,8 +35815,7 @@
           "summary": "Cohere Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/cohere)",
@@ -36020,8 +35859,7 @@
           "summary": "Cohere Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/cohere)",
@@ -36065,8 +35903,7 @@
           "summary": "Cohere Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/cohere)",
@@ -36110,8 +35947,7 @@
           "summary": "Cohere Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/comprehendmedical": {
@@ -36136,8 +35972,7 @@
           "summary": "Comprehend Medical Sdk Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/comprehendmedical/{operation}": {
@@ -36183,8 +36018,7 @@
           "summary": "Comprehend Medical Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/cursor/chat/completions": {
@@ -36308,8 +36142,7 @@
           "summary": "Cursor Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Pass-through endpoint for the Cursor Cloud Agents API.\n\nSupports all Cursor Cloud Agents endpoints:\n- GET    /v0/agents         \u2014 List agents\n- POST   /v0/agents         \u2014 Launch an agent\n- GET    /v0/agents/{id}    \u2014 Agent status\n- GET    /v0/agents/{id}/conversation \u2014 Agent conversation\n- POST   /v0/agents/{id}/followup    \u2014 Add follow-up\n- POST   /v0/agents/{id}/stop        \u2014 Stop an agent\n- DELETE /v0/agents/{id}    \u2014 Delete an agent\n- GET    /v0/me             \u2014 API key info\n- GET    /v0/models         \u2014 List models\n- GET    /v0/repositories   \u2014 List GitHub repositories\n\nUses Basic Authentication (base64-encoded `API_KEY:`).\n\nCredential lookup order:\n1. passthrough_endpoint_router (config.yaml deployments with use_in_pass_through)\n2. litellm.credential_list (credentials added via UI)\n3. CURSOR_API_KEY environment variable",
@@ -36353,8 +36186,7 @@
           "summary": "Cursor Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Pass-through endpoint for the Cursor Cloud Agents API.\n\nSupports all Cursor Cloud Agents endpoints:\n- GET    /v0/agents         \u2014 List agents\n- POST   /v0/agents         \u2014 Launch an agent\n- GET    /v0/agents/{id}    \u2014 Agent status\n- GET    /v0/agents/{id}/conversation \u2014 Agent conversation\n- POST   /v0/agents/{id}/followup    \u2014 Add follow-up\n- POST   /v0/agents/{id}/stop        \u2014 Stop an agent\n- DELETE /v0/agents/{id}    \u2014 Delete an agent\n- GET    /v0/me             \u2014 API key info\n- GET    /v0/models         \u2014 List models\n- GET    /v0/repositories   \u2014 List GitHub repositories\n\nUses Basic Authentication (base64-encoded `API_KEY:`).\n\nCredential lookup order:\n1. passthrough_endpoint_router (config.yaml deployments with use_in_pass_through)\n2. litellm.credential_list (credentials added via UI)\n3. CURSOR_API_KEY environment variable",
@@ -36398,8 +36230,7 @@
           "summary": "Cursor Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Pass-through endpoint for the Cursor Cloud Agents API.\n\nSupports all Cursor Cloud Agents endpoints:\n- GET    /v0/agents         \u2014 List agents\n- POST   /v0/agents         \u2014 Launch an agent\n- GET    /v0/agents/{id}    \u2014 Agent status\n- GET    /v0/agents/{id}/conversation \u2014 Agent conversation\n- POST   /v0/agents/{id}/followup    \u2014 Add follow-up\n- POST   /v0/agents/{id}/stop        \u2014 Stop an agent\n- DELETE /v0/agents/{id}    \u2014 Delete an agent\n- GET    /v0/me             \u2014 API key info\n- GET    /v0/models         \u2014 List models\n- GET    /v0/repositories   \u2014 List GitHub repositories\n\nUses Basic Authentication (base64-encoded `API_KEY:`).\n\nCredential lookup order:\n1. passthrough_endpoint_router (config.yaml deployments with use_in_pass_through)\n2. litellm.credential_list (credentials added via UI)\n3. CURSOR_API_KEY environment variable",
@@ -36443,8 +36274,7 @@
           "summary": "Cursor Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Pass-through endpoint for the Cursor Cloud Agents API.\n\nSupports all Cursor Cloud Agents endpoints:\n- GET    /v0/agents         \u2014 List agents\n- POST   /v0/agents         \u2014 Launch an agent\n- GET    /v0/agents/{id}    \u2014 Agent status\n- GET    /v0/agents/{id}/conversation \u2014 Agent conversation\n- POST   /v0/agents/{id}/followup    \u2014 Add follow-up\n- POST   /v0/agents/{id}/stop        \u2014 Stop an agent\n- DELETE /v0/agents/{id}    \u2014 Delete an agent\n- GET    /v0/me             \u2014 API key info\n- GET    /v0/models         \u2014 List models\n- GET    /v0/repositories   \u2014 List GitHub repositories\n\nUses Basic Authentication (base64-encoded `API_KEY:`).\n\nCredential lookup order:\n1. passthrough_endpoint_router (config.yaml deployments with use_in_pass_through)\n2. litellm.credential_list (credentials added via UI)\n3. CURSOR_API_KEY environment variable",
@@ -36488,8 +36318,7 @@
           "summary": "Cursor Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/eu.assemblyai/{endpoint}": {
@@ -36534,8 +36363,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "assemblyai_proxy_route_eu_assemblyai__endpoint__get",
@@ -36578,8 +36406,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "operationId": "assemblyai_proxy_route_eu_assemblyai__endpoint__patch",
@@ -36622,8 +36449,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "assemblyai_proxy_route_eu_assemblyai__endpoint__post",
@@ -36666,8 +36492,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "operationId": "assemblyai_proxy_route_eu_assemblyai__endpoint__put",
@@ -36710,8 +36535,7 @@
           "summary": "Assemblyai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/eu_jev/v1/systemone": {
@@ -37020,8 +36844,7 @@
           "summary": "Eu Jev Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/fal_ai/{endpoint}": {
@@ -37066,8 +36889,7 @@
           "summary": "Fal Ai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "fal_ai_proxy_route_fal_ai__endpoint__get",
@@ -37110,8 +36932,7 @@
           "summary": "Fal Ai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "operationId": "fal_ai_proxy_route_fal_ai__endpoint__patch",
@@ -37154,8 +36975,7 @@
           "summary": "Fal Ai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "fal_ai_proxy_route_fal_ai__endpoint__post",
@@ -37198,8 +37018,7 @@
           "summary": "Fal Ai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "operationId": "fal_ai_proxy_route_fal_ai__endpoint__put",
@@ -37242,8 +37061,7 @@
           "summary": "Fal Ai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/gemini/{endpoint}": {
@@ -37284,8 +37102,7 @@
           "summary": "Gemini Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/google_ai_studio)",
@@ -37324,8 +37141,7 @@
           "summary": "Gemini Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/google_ai_studio)",
@@ -37364,8 +37180,7 @@
           "summary": "Gemini Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/google_ai_studio)",
@@ -37404,8 +37219,7 @@
           "summary": "Gemini Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/google_ai_studio)",
@@ -37444,8 +37258,7 @@
           "summary": "Gemini Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/gigachat/{endpoint}": {
@@ -37491,8 +37304,7 @@
           "summary": "Gigachat Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/gigachat)",
@@ -37536,8 +37348,7 @@
           "summary": "Gigachat Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/gigachat)",
@@ -37581,8 +37392,7 @@
           "summary": "Gigachat Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/gigachat)",
@@ -37626,8 +37436,7 @@
           "summary": "Gigachat Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/gigachat)",
@@ -37671,8 +37480,7 @@
           "summary": "Gigachat Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/laya/v1/systemone": {
@@ -37696,8 +37504,7 @@
           "summary": "Laya Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/milvus/{endpoint}": {
@@ -37743,8 +37550,7 @@
           "summary": "Milvus Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Enable using Milvus `/vectors` endpoint as a pass-through endpoint.",
@@ -37788,8 +37594,7 @@
           "summary": "Milvus Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Enable using Milvus `/vectors` endpoint as a pass-through endpoint.",
@@ -37833,8 +37638,7 @@
           "summary": "Milvus Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Enable using Milvus `/vectors` endpoint as a pass-through endpoint.",
@@ -37878,8 +37682,7 @@
           "summary": "Milvus Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Enable using Milvus `/vectors` endpoint as a pass-through endpoint.",
@@ -37923,8 +37726,7 @@
           "summary": "Milvus Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mistral/{endpoint}": {
@@ -37970,8 +37772,7 @@
           "summary": "Mistral Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/mistral)",
@@ -38015,8 +37816,7 @@
           "summary": "Mistral Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/mistral)",
@@ -38060,8 +37860,7 @@
           "summary": "Mistral Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/mistral)",
@@ -38105,8 +37904,7 @@
           "summary": "Mistral Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/mistral)",
@@ -38150,8 +37948,7 @@
           "summary": "Mistral Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/nvidia_nim/{endpoint}": {
@@ -38197,8 +37994,7 @@
           "summary": "Nvidia Nim Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Relay a native NVIDIA NIM request through a LiteLLM model group.\n\n`{PROXY_BASE_URL}/nvidia_nim/{model_group}/v1/infer` forwards the body unchanged to the deployment's\n`api_base`, so object detection and OCR NIMs whose payload carries no `model` field still go through\nvirtual key auth, model access checks, and spend logging.",
@@ -38242,8 +38038,7 @@
           "summary": "Nvidia Nim Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Relay a native NVIDIA NIM request through a LiteLLM model group.\n\n`{PROXY_BASE_URL}/nvidia_nim/{model_group}/v1/infer` forwards the body unchanged to the deployment's\n`api_base`, so object detection and OCR NIMs whose payload carries no `model` field still go through\nvirtual key auth, model access checks, and spend logging.",
@@ -38287,8 +38082,7 @@
           "summary": "Nvidia Nim Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Relay a native NVIDIA NIM request through a LiteLLM model group.\n\n`{PROXY_BASE_URL}/nvidia_nim/{model_group}/v1/infer` forwards the body unchanged to the deployment's\n`api_base`, so object detection and OCR NIMs whose payload carries no `model` field still go through\nvirtual key auth, model access checks, and spend logging.",
@@ -38332,8 +38126,7 @@
           "summary": "Nvidia Nim Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Relay a native NVIDIA NIM request through a LiteLLM model group.\n\n`{PROXY_BASE_URL}/nvidia_nim/{model_group}/v1/infer` forwards the body unchanged to the deployment's\n`api_base`, so object detection and OCR NIMs whose payload carries no `model` field still go through\nvirtual key auth, model access checks, and spend logging.",
@@ -38377,8 +38170,7 @@
           "summary": "Nvidia Nim Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/deployments/{model}/chat/completions": {
@@ -38756,8 +38548,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/v1/realtime/client_secrets": {
@@ -38784,8 +38575,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/v1/realtime/transcription_sessions": {
@@ -38812,8 +38602,7 @@
           "summary": "Create Realtime Transcription Session",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/v1/responses": {
@@ -39238,8 +39027,7 @@
           "summary": "Openai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -39283,8 +39071,7 @@
           "summary": "Openai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -39328,8 +39115,7 @@
           "summary": "Openai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -39373,8 +39159,7 @@
           "summary": "Openai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Pass-through endpoint for OpenAI API calls.\n\nAvailable on both routes:\n- /openai/{endpoint:path} - Standard OpenAI passthrough route\n- /openai_passthrough/{endpoint:path} - Dedicated passthrough route (recommended for Responses API)\n\nUse /openai_passthrough/* when you need guaranteed passthrough to OpenAI without conflicts\nwith LiteLLM's native implementations (e.g., for the Responses API at /v1/responses).\n\nExamples:\n    Standard route:\n    - /openai/v1/chat/completions\n\n    Dedicated passthrough (for Responses API):\n    - /openai_passthrough/v1/responses\n    - /openai_passthrough/v1/responses/{response_id}\n    - /openai_passthrough/v1/responses/{response_id}/input_items\n\n[Docs](https://docs.litellm.ai/docs/pass_through/openai_passthrough)",
@@ -39418,8 +39203,7 @@
           "summary": "Openai Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai_passthrough/{endpoint}": {
@@ -39691,8 +39475,7 @@
           "summary": "Openrouter Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "openrouter_proxy_route_openrouter__endpoint__get",
@@ -39735,8 +39518,7 @@
           "summary": "Openrouter Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "operationId": "openrouter_proxy_route_openrouter__endpoint__patch",
@@ -39779,8 +39561,7 @@
           "summary": "Openrouter Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "openrouter_proxy_route_openrouter__endpoint__post",
@@ -39823,8 +39604,7 @@
           "summary": "Openrouter Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "operationId": "openrouter_proxy_route_openrouter__endpoint__put",
@@ -39867,8 +39647,7 @@
           "summary": "Openrouter Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/opensearch/{endpoint}": {
@@ -39933,8 +39712,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call an OpenSearch index through the proxy, e.g. `POST /opensearch/<index>/_search`.\n\n`<index>` is a LiteLLM vector store index on an OpenSearch vector store. The key or its team needs `read` or\n`write` on it in `allowed_vector_store_indexes`, and LiteLLM signs the call with the vector store's AWS identity.",
@@ -39997,8 +39775,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "head": {
           "description": "Call an OpenSearch index through the proxy, e.g. `POST /opensearch/<index>/_search`.\n\n`<index>` is a LiteLLM vector store index on an OpenSearch vector store. The key or its team needs `read` or\n`write` on it in `allowed_vector_store_indexes`, and LiteLLM signs the call with the vector store's AWS identity.",
@@ -40061,8 +39838,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call an OpenSearch index through the proxy, e.g. `POST /opensearch/<index>/_search`.\n\n`<index>` is a LiteLLM vector store index on an OpenSearch vector store. The key or its team needs `read` or\n`write` on it in `allowed_vector_store_indexes`, and LiteLLM signs the call with the vector store's AWS identity.",
@@ -40125,8 +39901,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call an OpenSearch index through the proxy, e.g. `POST /opensearch/<index>/_search`.\n\n`<index>` is a LiteLLM vector store index on an OpenSearch vector store. The key or its team needs `read` or\n`write` on it in `allowed_vector_store_indexes`, and LiteLLM signs the call with the vector store's AWS identity.",
@@ -40189,8 +39964,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call an OpenSearch index through the proxy, e.g. `POST /opensearch/<index>/_search`.\n\n`<index>` is a LiteLLM vector store index on an OpenSearch vector store. The key or its team needs `read` or\n`write` on it in `allowed_vector_store_indexes`, and LiteLLM signs the call with the vector store's AWS identity.",
@@ -40253,8 +40027,7 @@
           "summary": "Opensearch Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/tinyfish/{endpoint}": {
@@ -40300,8 +40073,7 @@
           "summary": "Tinyfish Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Pass-through for the TinyFish Agent API (goal-based web automation).\n\nForwarded endpoints:\n- POST /v1/automation/run        \u2014 run to completion (blocking)\n- POST /v1/automation/run-async  \u2014 submit a run, poll GET /v1/runs/{id} for the result\n- POST /v1/automation/run-sse    \u2014 run with SSE progress events\n- GET  /v1/runs/{id}             \u2014 run status / result\n- POST /v1/runs/{id}/cancel      \u2014 cancel a run\n\nEvery other Agent API endpoint (vault, wallet, browser profiles, and the GET /v1/runs\nlisting, which would let any caller discover other callers' run ids) returns 403: all\nproxy callers share one upstream key.\n\nCredential lookup order:\n1. passthrough_endpoint_router (config.yaml deployments with use_in_pass_through)\n2. TINYFISH_API_KEY environment variable\n\n[Docs](https://docs.litellm.ai/docs/pass_through/tinyfish)",
@@ -40345,8 +40117,7 @@
           "summary": "Tinyfish Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/transcribe": {
@@ -40371,8 +40142,7 @@
           "summary": "Transcribe Sdk Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/transcribe/{operation}": {
@@ -40418,8 +40188,7 @@
           "summary": "Transcribe Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vertex_ai/discovery/{endpoint}": {
@@ -40465,8 +40234,7 @@
           "summary": "Vertex Discovery Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call any vertex discovery endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/vertex_ai/discovery/{endpoint:path}`\n\nTarget url: `https://discoveryengine.googleapis.com`",
@@ -40510,8 +40278,7 @@
           "summary": "Vertex Discovery Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call any vertex discovery endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/vertex_ai/discovery/{endpoint:path}`\n\nTarget url: `https://discoveryengine.googleapis.com`",
@@ -40555,8 +40322,7 @@
           "summary": "Vertex Discovery Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call any vertex discovery endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/vertex_ai/discovery/{endpoint:path}`\n\nTarget url: `https://discoveryengine.googleapis.com`",
@@ -40600,8 +40366,7 @@
           "summary": "Vertex Discovery Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call any vertex discovery endpoint using the proxy.\n\nJust use `{PROXY_BASE_URL}/vertex_ai/discovery/{endpoint:path}`\n\nTarget url: `https://discoveryengine.googleapis.com`",
@@ -40645,8 +40410,7 @@
           "summary": "Vertex Discovery Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vertex_ai/{endpoint}": {
@@ -40692,8 +40456,7 @@
           "summary": "Vertex Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Call LiteLLM proxy via Vertex AI SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/vertex_ai)",
@@ -40737,8 +40500,7 @@
           "summary": "Vertex Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Call LiteLLM proxy via Vertex AI SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/vertex_ai)",
@@ -40782,8 +40544,7 @@
           "summary": "Vertex Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Call LiteLLM proxy via Vertex AI SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/vertex_ai)",
@@ -40827,8 +40588,7 @@
           "summary": "Vertex Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Call LiteLLM proxy via Vertex AI SDK.\n\n[Docs](https://docs.litellm.ai/docs/pass_through/vertex_ai)",
@@ -40872,8 +40632,7 @@
           "summary": "Vertex Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vllm/{endpoint}": {
@@ -40919,8 +40678,7 @@
           "summary": "Vllm Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/vllm)",
@@ -40964,8 +40722,7 @@
           "summary": "Vllm Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/vllm)",
@@ -41009,8 +40766,7 @@
           "summary": "Vllm Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/vllm)",
@@ -41054,8 +40810,7 @@
           "summary": "Vllm Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "[Docs](https://docs.litellm.ai/docs/pass_through/vllm)",
@@ -41099,8 +40854,7 @@
           "summary": "Vllm Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/watsonx/{endpoint}": {
@@ -41146,8 +40900,7 @@
           "summary": "Watsonx Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Watsonx pass-through endpoint.\nAllows using Watsonx APIs with automatic IAM token management and version parameter injection.\n\nExample:\n    POST /watsonx/ml/v1/text/tokenization\n    POST /watsonx/ml/v1/text/generation",
@@ -41191,8 +40944,7 @@
           "summary": "Watsonx Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "patch": {
           "description": "Watsonx pass-through endpoint.\nAllows using Watsonx APIs with automatic IAM token management and version parameter injection.\n\nExample:\n    POST /watsonx/ml/v1/text/tokenization\n    POST /watsonx/ml/v1/text/generation",
@@ -41236,8 +40988,7 @@
           "summary": "Watsonx Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Watsonx pass-through endpoint.\nAllows using Watsonx APIs with automatic IAM token management and version parameter injection.\n\nExample:\n    POST /watsonx/ml/v1/text/tokenization\n    POST /watsonx/ml/v1/text/generation",
@@ -41281,8 +41032,7 @@
           "summary": "Watsonx Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "put": {
           "description": "Watsonx pass-through endpoint.\nAllows using Watsonx APIs with automatic IAM token management and version parameter injection.\n\nExample:\n    POST /watsonx/ml/v1/text/tokenization\n    POST /watsonx/ml/v1/text/generation",
@@ -41326,8 +41076,7 @@
           "summary": "Watsonx Proxy Route",
           "tags": [
             "llm_passthrough"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -42504,8 +42253,7 @@
           "summary": "Test Connection",
           "tags": [
             "mcp_app"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/test/tools/list": {
@@ -42550,8 +42298,7 @@
           "summary": "Test Tools List",
           "tags": [
             "mcp_app"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/tools/call": {
@@ -42576,8 +42323,7 @@
           "summary": "Call Tool Rest Api",
           "tags": [
             "mcp_app"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/tools/list": {
@@ -42684,8 +42430,7 @@
           "summary": "List Tool Rest Api",
           "tags": [
             "mcp_app"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp/proxy": {
@@ -42929,8 +42674,7 @@
           "summary": "Oauth Authorization Server Mcp",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/mcp": {
@@ -42950,8 +42694,7 @@
           "summary": "Oauth Authorization Server Aggregate",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/mcp/{mcp_server_name}": {
@@ -42992,8 +42735,7 @@
           "summary": "Oauth Authorization Server Mcp Standard",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/{mcp_server_name}": {
@@ -43041,8 +42783,7 @@
           "summary": "Oauth Authorization Server Mcp",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/{mcp_server_name}/mcp": {
@@ -43083,8 +42824,7 @@
           "summary": "Oauth Authorization Server Legacy",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource": {
@@ -43119,8 +42859,7 @@
           "summary": "Oauth Protected Resource Root",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/mcp": {
@@ -43140,8 +42879,7 @@
           "summary": "Oauth Protected Resource Aggregate",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/mcp/{mcp_server_name}": {
@@ -43182,8 +42920,7 @@
           "summary": "Oauth Protected Resource Mcp Standard",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/{mcp_server_name}/mcp": {
@@ -43231,8 +42968,7 @@
           "summary": "Oauth Protected Resource Mcp",
           "tags": [
             "mcp_byok_oauth"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       }
     }
@@ -45579,8 +45315,7 @@
           "summary": "Jwks Json",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/litellm-cli-auth": {
@@ -45600,8 +45335,7 @@
           "summary": "Native Client Auth Discovery",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server": {
@@ -45649,8 +45383,7 @@
           "summary": "Oauth Authorization Server Mcp",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/mcp": {
@@ -45670,8 +45403,7 @@
           "summary": "Oauth Authorization Server Aggregate",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/mcp/{mcp_server_name}": {
@@ -45712,8 +45444,7 @@
           "summary": "Oauth Authorization Server Mcp Standard",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/{mcp_server_name}": {
@@ -45761,8 +45492,7 @@
           "summary": "Oauth Authorization Server Mcp",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-authorization-server/{mcp_server_name}/mcp": {
@@ -45803,8 +45533,7 @@
           "summary": "Oauth Authorization Server Legacy",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource": {
@@ -45839,8 +45568,7 @@
           "summary": "Oauth Protected Resource Root",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/mcp": {
@@ -45860,8 +45588,7 @@
           "summary": "Oauth Protected Resource Aggregate",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/mcp/{mcp_server_name}": {
@@ -45902,8 +45629,7 @@
           "summary": "Oauth Protected Resource Mcp Standard",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/oauth-protected-resource/{mcp_server_name}/mcp": {
@@ -45951,8 +45677,7 @@
           "summary": "Oauth Protected Resource Mcp",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/.well-known/openid-configuration": {
@@ -45971,8 +45696,7 @@
           "summary": "Openid Configuration",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/authorize": {
@@ -46150,8 +45874,7 @@
           "summary": "Authorize",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/authorize/complete": {
@@ -46191,8 +45914,7 @@
           "summary": "Authorize Complete",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/authorize/flow": {
@@ -46232,8 +45954,7 @@
           "summary": "Authorize Flow",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/authorize/mcp-session": {
@@ -46372,8 +46093,7 @@
           "summary": "Authorize Mcp Session",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/callback": {
@@ -46501,8 +46221,7 @@
           "summary": "Callback",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/callbacks/configs": {
@@ -46603,8 +46322,7 @@
           "summary": "Register Guardrail",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/introspect": {
@@ -46649,8 +46367,7 @@
           "summary": "Introspect Endpoint",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/register": {
@@ -46697,8 +46414,7 @@
           "summary": "Register Client",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/revoke": {
@@ -46738,8 +46454,7 @@
           "summary": "Revoke Endpoint",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/token": {
@@ -46797,8 +46512,7 @@
           "summary": "Token Endpoint",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/v1/mcp/server/register": {
@@ -46845,8 +46559,7 @@
           "summary": "Register Mcp Server",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/{mcp_server_name}/authorize": {
@@ -47024,8 +46737,7 @@
           "summary": "Authorize",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/{mcp_server_name}/register": {
@@ -47072,8 +46784,7 @@
           "summary": "Register Client",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       },
       "/{mcp_server_name}/token": {
@@ -47131,8 +46842,7 @@
           "summary": "Token Endpoint",
           "tags": [
             "mcp_discoverable"
-          ],
-          "x-litellm-route-category": "auth"
+          ]
         }
       }
     }
@@ -51446,8 +51156,7 @@
           "summary": "Get Mcp Access Groups",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/discover": {
@@ -51542,8 +51251,7 @@
           "summary": "Discover Mcp Servers",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/logs": {
@@ -51722,8 +51430,7 @@
           "summary": "Fetch Mcp Tool Calls",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/make_public": {
@@ -51768,8 +51475,7 @@
           "summary": "Make Mcp Servers Public",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/network/client-ip": {
@@ -51820,8 +51526,7 @@
           "summary": "Get Openapi Registry",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/registry.json": {
@@ -51841,8 +51546,7 @@
           "summary": "Get Mcp Registry",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server": {
@@ -51933,8 +51637,7 @@
           "summary": "Fetch All Mcp Servers",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Allows creation of mcp servers",
@@ -51999,8 +51702,7 @@
           "summary": "Add Mcp Server",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Allows deleting mcp serves in the db",
@@ -52065,8 +51767,7 @@
           "summary": "Edit Mcp Server",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/health": {
@@ -52136,8 +51837,7 @@
           "summary": "Health Check Servers",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/import": {
@@ -52184,8 +51884,7 @@
           "summary": "Import Mcp Servers",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/install": {
@@ -52232,8 +51931,7 @@
           "summary": "Install Mcp Servers",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/oauth/session": {
@@ -52346,8 +52044,7 @@
           "summary": "Register Mcp Server",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/submissions": {
@@ -52374,8 +52071,7 @@
           "summary": "Get Mcp Server Submissions",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}": {
@@ -52439,8 +52135,7 @@
           "summary": "Remove Mcp Server",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Returns the mcp server info",
@@ -52498,8 +52193,7 @@
           "summary": "Fetch Mcp Server",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/approve": {
@@ -52565,8 +52259,7 @@
           "summary": "Approve Mcp Server Submission",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/oauth-user-credential": {
@@ -52790,8 +52483,7 @@
           "summary": "Unpin Mcp Server Tools",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Pin the server's current upstream tool list, descriptions and input schemas (admin only). tools/list serves the pinned catalog from now on and an upstream change raises an mcp_pinned_tools_changed alert.",
@@ -52841,8 +52533,7 @@
           "summary": "Pin Mcp Server Tools",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/reject": {
@@ -52918,8 +52609,7 @@
           "summary": "Reject Mcp Server Submission",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/tools": {
@@ -52979,8 +52669,7 @@
           "summary": "Fetch Mcp Server Tools",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/user-credential": {
@@ -53155,8 +52844,7 @@
           "summary": "List Mcp Server User Credentials",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/server/{server_id}/user-env-vars": {
@@ -53382,8 +53070,7 @@
           "summary": "Delete Mcp Gateway Sessions",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Live stateful MCP gateway sessions on this proxy worker, grouped by AI client and by user.",
@@ -53408,8 +53095,7 @@
           "summary": "Get Mcp Gateway Sessions",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/tools": {
@@ -53434,8 +53120,7 @@
           "summary": "Get Mcp Tools",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/toolset": {
@@ -53460,8 +53145,7 @@
           "summary": "Fetch Mcp Toolsets",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Create a new MCP toolset (admin only)",
@@ -53522,8 +53206,7 @@
           "summary": "Add Mcp Toolset",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing MCP toolset (admin only)",
@@ -53584,8 +53267,7 @@
           "summary": "Edit Mcp Toolset",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/toolset/{toolset_id}": {
@@ -53647,8 +53329,7 @@
           "summary": "Remove Mcp Toolset",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get a specific MCP toolset by ID",
@@ -53692,8 +53373,7 @@
           "summary": "Fetch Mcp Toolset",
           "tags": [
             "mcp_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/mcp/user-credentials": {
@@ -54799,8 +54479,7 @@
           "summary": "Test Connection",
           "tags": [
             "mcp_rest"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/test/tools/list": {
@@ -54845,8 +54524,7 @@
           "summary": "Test Tools List",
           "tags": [
             "mcp_rest"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/tools/call": {
@@ -54871,8 +54549,7 @@
           "summary": "Call Tool Rest Api",
           "tags": [
             "mcp_rest"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/mcp-rest/tools/list": {
@@ -54979,8 +54656,7 @@
           "summary": "List Tool Rest Api",
           "tags": [
             "mcp_rest"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -55387,8 +55063,7 @@
           "summary": "Get Model Insights",
           "tags": [
             "model_insights"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/model-insights/tasks": {
@@ -55479,8 +55154,7 @@
           "summary": "Get Model Insight Tasks",
           "tags": [
             "model_insights"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -57357,8 +57031,7 @@
           "summary": "Get Policy Info",
           "tags": [
             "policies"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policy/list": {
@@ -57385,8 +57058,7 @@
           "summary": "List Policies",
           "tags": [
             "policies"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policy/templates": {
@@ -57415,8 +57087,7 @@
           "summary": "Get Policy Templates",
           "tags": [
             "policies"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policy/templates/enrich": {
@@ -57705,8 +57376,7 @@
           "summary": "Validate Policy",
           "tags": [
             "policies"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/utils/test_policies_and_guardrails": {
@@ -59043,8 +58713,7 @@
           "summary": "Create Policy",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/attachments": {
@@ -59091,8 +58760,7 @@
           "summary": "Create Policy Attachment",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/attachments/estimate-impact": {
@@ -59139,8 +58807,7 @@
           "summary": "Estimate Attachment Impact",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/attachments/list": {
@@ -59167,8 +58834,7 @@
           "summary": "List Policy Attachments",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/attachments/{attachment_id}": {
@@ -59214,8 +58880,7 @@
           "summary": "Delete Policy Attachment",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get a policy attachment by ID.\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/policies/attachments/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```",
@@ -59261,8 +58926,7 @@
           "summary": "Get Policy Attachment",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/compare": {
@@ -59319,8 +58983,7 @@
           "summary": "Compare Policy Versions",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/list": {
@@ -59375,8 +59038,7 @@
           "summary": "List Policies",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/name/{policy_name}/all-versions": {
@@ -59422,8 +59084,7 @@
           "summary": "Delete All Policy Versions",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/name/{policy_name}/versions": {
@@ -59471,8 +59132,7 @@
           "summary": "List Policy Versions",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Create a new draft version of a policy. Copies all fields from the source.\nSource is current production if source_policy_id is not provided.",
@@ -59528,8 +59188,7 @@
           "summary": "Create Policy Version",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/resolve": {
@@ -59590,8 +59249,7 @@
           "summary": "Resolve Policies For Context",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/test-pipeline": {
@@ -59712,8 +59370,7 @@
           "summary": "Policies Usage Overview",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/{policy_id}": {
@@ -59759,8 +59416,7 @@
           "summary": "Delete Policy",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get a policy by ID.\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/policies/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```",
@@ -59806,8 +59462,7 @@
           "summary": "Get Policy",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing policy.\n\nExample Request:\n```bash\ncurl -X PUT \"http://localhost:4000/policies/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"description\": \"Updated description\",\n        \"guardrails_add\": [\"pii_masking\", \"toxicity_filter\"]\n    }'\n```",
@@ -59863,8 +59518,7 @@
           "summary": "Update Policy",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/{policy_id}/resolved-guardrails": {
@@ -59910,8 +59564,7 @@
           "summary": "Get Resolved Guardrails",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/{policy_id}/status": {
@@ -59969,8 +59622,7 @@
           "summary": "Update Policy Version Status",
           "tags": [
             "policy_engine"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -60342,8 +59994,7 @@
           "summary": "Estimate Attachment Impact",
           "tags": [
             "policy_resolve"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/policies/resolve": {
@@ -60404,8 +60055,7 @@
           "summary": "Resolve Policies For Context",
           "tags": [
             "policy_resolve"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -60905,8 +60555,7 @@
           "summary": "Create Prompt",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/prompts/list": {
@@ -60961,8 +60610,7 @@
           "summary": "List Prompts",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/prompts/test": {
@@ -61070,8 +60718,7 @@
           "summary": "Delete Prompt",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get detailed information about a specific prompt by ID, including prompt content\n\n    \ud83d\udc49 [Prompt docs](https://docs.litellm.ai/docs/proxy/prompt_management)\n\n    Example Request:\n    ```bash\n    curl -X GET \"http://localhost:4000/prompts/my_prompt_id/info\" \\\n        -H \"Authorization: Bearer <your_api_key>\"\n    ```\n\n    Example Response:\n    ```json\n    {\n        \"prompt_id\": \"my_prompt_id\",\n        \"litellm_params\": {\n            \"prompt_id\": \"my_prompt_id\",\n            \"prompt_integration\": \"dotprompt\",\n            \"prompt_directory\": \"/path/to/prompts\"\n        },\n        \"prompt_info\": {\n            \"prompt_type\": \"config\"\n        },\n        \"created_at\": \"2023-11-09T12:34:56.789Z\",\n        \"updated_at\": \"2023-11-09T12:34:56.789Z\",\n        \"content\": \"System: You are a helpful assistant.\n\nUser: {{user_message}}\"\n    }\n    ```",
@@ -61133,8 +60780,7 @@
           "summary": "Get Prompt Info",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "patch": {
           "description": "Partially update an existing prompt\n\n\ud83d\udc49 [Prompt docs](https://docs.litellm.ai/docs/proxy/prompt_management)\n\nThis endpoint allows updating specific fields of a prompt without sending the entire object.\nOnly the following fields can be updated:\n- litellm_params: LiteLLM parameters for the prompt\n- prompt_info: Additional information about the prompt\n\nExample Request:\n```bash\ncurl -X PATCH \"http://localhost:4000/prompts/my_prompt_id\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"prompt_info\": {\n            \"prompt_type\": \"db\"\n        }\n    }'\n```",
@@ -61204,8 +60850,7 @@
           "summary": "Patch Prompt",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing prompt\n\n\ud83d\udc49 [Prompt docs](https://docs.litellm.ai/docs/proxy/prompt_management)\n\nExample Request:\n```bash\ncurl -X PUT \"http://localhost:4000/prompts/my_prompt_id\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"prompt_id\": \"my_prompt\",\n        \"litellm_params\": {\n            \"prompt_id\": \"my_prompt\",\n                \"prompt_integration\": \"dotprompt\",\n                \"prompt_directory\": \"/path/to/prompts\"\n            },\n            \"prompt_info\": {\n                \"prompt_type\": \"config\"\n            }\n        }\n    }'\n```",
@@ -61259,8 +60904,7 @@
           "summary": "Update Prompt",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/prompts/{prompt_id}/info": {
@@ -61324,8 +60968,7 @@
           "summary": "Get Prompt Info",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/prompts/{prompt_id}/versions": {
@@ -61389,8 +61032,7 @@
           "summary": "Get Prompt Versions",
           "tags": [
             "prompts"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/utils/dotprompt_json_converter": {
@@ -61525,8 +61167,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/v1/realtime/client_secrets": {
@@ -61553,8 +61194,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/openai/v1/realtime/transcription_sessions": {
@@ -61581,8 +61221,7 @@
           "summary": "Create Realtime Transcription Session",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/realtime/calls": {
@@ -61602,8 +61241,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/realtime/client_secrets": {
@@ -61630,8 +61268,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/realtime/transcription_sessions": {
@@ -61658,8 +61295,7 @@
           "summary": "Create Realtime Transcription Session",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/realtime/translations/calls": {
@@ -61691,8 +61327,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/realtime/translations/client_secrets": {
@@ -62140,8 +61775,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/realtime/calls": {
@@ -62161,8 +61795,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/realtime/client_secrets": {
@@ -62189,8 +61822,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/realtime/transcription_sessions": {
@@ -62217,8 +61849,7 @@
           "summary": "Create Realtime Transcription Session",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/realtime/translations/calls": {
@@ -62250,8 +61881,7 @@
           "summary": "Proxy Realtime Calls",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/realtime/translations/client_secrets": {
@@ -62699,8 +62329,7 @@
           "summary": "Create Realtime Client Secret",
           "tags": [
             "realtime"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -63685,8 +63314,7 @@
           "summary": "Get Scim Base",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Groups": {
@@ -63779,8 +63407,7 @@
           "summary": "Get Groups",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "post": {
           "description": "Create a group according to SCIM v2 protocol",
@@ -63843,8 +63470,7 @@
           "summary": "Create Group",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Groups/{group_id}": {
@@ -63901,8 +63527,7 @@
           "summary": "Delete Group",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "get": {
           "description": "Get a single group by ID according to SCIM v2 protocol",
@@ -63964,8 +63589,7 @@
           "summary": "Get Group",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "patch": {
           "description": "Patch a group according to SCIM v2 protocol",
@@ -64037,8 +63661,7 @@
           "summary": "Patch Group",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "put": {
           "description": "Update a group according to SCIM v2 protocol",
@@ -64110,8 +63733,7 @@
           "summary": "Update Group",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/ResourceTypes": {
@@ -64164,8 +63786,7 @@
           "summary": "Get Resource Types",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/ResourceTypes/{resource_type_id}": {
@@ -64227,8 +63848,7 @@
           "summary": "Get Resource Type",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Schemas": {
@@ -64281,8 +63901,7 @@
           "summary": "Get Schemas",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Schemas/{schema_id}": {
@@ -64344,8 +63963,7 @@
           "summary": "Get Schema",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/ServiceProviderConfig": {
@@ -64400,8 +64018,7 @@
           "summary": "Get Service Provider Config",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Users": {
@@ -64494,8 +64111,7 @@
           "summary": "Get Users",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "post": {
           "description": "Create a user according to SCIM v2 protocol",
@@ -64558,8 +64174,7 @@
           "summary": "Create User",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/Users/{user_id}": {
@@ -64616,8 +64231,7 @@
           "summary": "Delete User",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "get": {
           "description": "Get a single user by ID according to SCIM v2 protocol",
@@ -64679,8 +64293,7 @@
           "summary": "Get User",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "patch": {
           "description": "Patch a user according to SCIM v2 protocol",
@@ -64752,8 +64365,7 @@
           "summary": "Patch User",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         },
         "put": {
           "description": "Update a user according to SCIM v2 protocol (full replacement)",
@@ -64825,8 +64437,7 @@
           "summary": "Update User",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/placeholders": {
@@ -64885,8 +64496,7 @@
           "summary": "List Placeholders",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       },
       "/scim/v2/placeholders/{user_id}/merge": {
@@ -64950,8 +64560,7 @@
           "summary": "Merge Placeholder",
           "tags": [
             "scim"
-          ],
-          "x-litellm-route-category": "scim"
+          ]
         }
       }
     }
@@ -65327,8 +64936,7 @@
           "summary": "Create Search Tool",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/search_tools/list": {
@@ -65355,8 +64963,7 @@
           "summary": "List Search Tools",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/search_tools/test_connection": {
@@ -65427,8 +65034,7 @@
           "summary": "Get Available Search Providers",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/search_tools/{search_tool_id}": {
@@ -65474,8 +65080,7 @@
           "summary": "Delete Search Tool",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Get detailed information about a specific search tool by ID.\n\nExample Request:\n```bash\ncurl -X GET \"http://localhost:4000/search_tools/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\"\n```\n\nExample Response:\n```json\n{\n    \"search_tool_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n    \"search_tool_name\": \"litellm-search\",\n    \"litellm_params\": {\n        \"search_provider\": \"perplexity\",\n        \"api_key\": \"sk-***\"\n    },\n    \"search_tool_info\": {\n        \"description\": \"Perplexity search tool\"\n    },\n    \"created_at\": \"2023-11-09T12:34:56.789Z\",\n    \"updated_at\": \"2023-11-09T12:34:56.789Z\"\n}\n```",
@@ -65519,8 +65124,7 @@
           "summary": "Get Search Tool Info",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update an existing search tool.\n\nExample Request:\n```bash\ncurl -X PUT \"http://localhost:4000/search_tools/123e4567-e89b-12d3-a456-426614174000\" \\\n    -H \"Authorization: Bearer <your_api_key>\" \\\n    -H \"Content-Type: application/json\" \\\n    -d '{\n        \"search_tool\": {\n            \"search_tool_name\": \"updated-search\",\n            \"litellm_params\": {\n                \"search_provider\": \"perplexity\",\n                \"api_key\": \"sk-new-key\"\n            },\n            \"search_tool_info\": {\n                \"description\": \"Updated search tool\"\n            }\n        }\n    }'\n```\n\nExample Response:\n```json\n{\n    \"search_tool_id\": \"123e4567-e89b-12d3-a456-426614174000\",\n    \"search_tool_name\": \"updated-search\",\n    \"litellm_params\": {\n        \"search_provider\": \"perplexity\",\n        \"api_key\": \"sk-new-key\"\n    },\n    \"search_tool_info\": {\n        \"description\": \"Updated search tool\"\n    },\n    \"created_at\": \"2023-11-09T12:34:56.789Z\",\n    \"updated_at\": \"2023-11-09T13:45:12.345Z\"\n}\n```",
@@ -65574,8 +65178,7 @@
           "summary": "Update Search Tool",
           "tags": [
             "search_tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -67977,8 +67580,7 @@
           "summary": "Cancel Refresh Schedule",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Read the schedule that refreshes cached skills from their remote Git sources.",
@@ -68003,8 +67605,7 @@
           "summary": "Get Refresh Schedule",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Refresh every cached skill from its stored remote Git source on an interval.\n\nEach run reads a source with the token `general_settings.skill_hub_refresh_tokens` holds for its Git host,\nand without credentials when the host has none, so a skill whose source needs a token the proxy was not\ngiven is skipped and stays on the manual refresh. A skill an admin approved from a member's submission is skipped too, so its\nsource cannot change what is served without a review. A new version is published only when the source\ncontent changed.",
@@ -68049,8 +67650,7 @@
           "summary": "Set Refresh Schedule",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills": {
@@ -68192,8 +67792,7 @@
           "summary": "List Skills",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/import": {
@@ -68256,8 +67855,7 @@
           "summary": "Import Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/scan": {
@@ -68401,8 +67999,7 @@
           "summary": "Remove Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "get": {
           "description": "Read one visible skill and its portable download URL.",
@@ -68448,8 +68045,7 @@
           "summary": "Get Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update supplied registry fields. Omitted metadata is retained, null clears it, and version defaults to a bump.",
@@ -68513,8 +68109,7 @@
           "summary": "Replace Skill Metadata",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/archive": {
@@ -68574,8 +68169,7 @@
           "summary": "Download Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/content": {
@@ -68614,8 +68208,7 @@
           "summary": "Skill Content",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/downloads/export": {
@@ -68663,8 +68256,7 @@
           "summary": "Export Skill Downloads",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/publish": {
@@ -68729,8 +68321,7 @@
           "summary": "Publish Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/refresh": {
@@ -68803,8 +68394,7 @@
           "summary": "Refresh Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/unpublish": {
@@ -68869,8 +68459,7 @@
           "summary": "Unpublish Skill",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/upload": {
@@ -69008,8 +68597,7 @@
           "summary": "List Skill Versions",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/versions/{version_id}": {
@@ -69066,8 +68654,7 @@
           "summary": "Get Skill Version",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/versions/{version_id}/archive": {
@@ -69125,8 +68712,7 @@
           "summary": "Download Skill Version",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{name}/versions/{version_id}/restore": {
@@ -69193,8 +68779,7 @@
           "summary": "Restore Skill Version",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/skills/{plugin_name}/downloads": {
@@ -69275,8 +68860,7 @@
           "summary": "Get Plugin Downloads",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions": {
@@ -69360,8 +68944,7 @@
           "summary": "List Submissions",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions/{submission_id}": {
@@ -69409,8 +68992,7 @@
           "summary": "Get Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update supplied proposal metadata. Omit/null version uses automatic versioning on approval.",
@@ -69466,8 +69048,7 @@
           "summary": "Edit Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions/{submission_id}/approve": {
@@ -69532,8 +69113,7 @@
           "summary": "Approve Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions/{submission_id}/archive": {
@@ -69582,8 +69162,7 @@
           "summary": "Download Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions/{submission_id}/reject": {
@@ -69648,8 +69227,7 @@
           "summary": "Reject Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/skill-hub/submissions/{submission_id}/scan": {
@@ -69697,8 +69275,7 @@
           "summary": "Get Skill Scan",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "post": {
           "description": "Start an optional scan of a pending submission. Scans never change approval decisions.",
@@ -69879,8 +69456,7 @@
           "summary": "Withdraw Submission",
           "tags": [
             "skill_hub"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -71010,8 +70586,7 @@
           "summary": "List Tools",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/policy": {
@@ -71058,8 +70633,7 @@
           "summary": "Update Tool Policy",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/policy/options": {
@@ -71086,8 +70660,7 @@
           "summary": "Get Tool Policy Options",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/spend": {
@@ -71162,8 +70735,7 @@
           "summary": "Get Tool Spend",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/{tool_name}": {
@@ -71211,8 +70783,7 @@
           "summary": "Get Tool",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/{tool_name}/detail": {
@@ -71260,8 +70831,7 @@
           "summary": "Get Tool Detail",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/{tool_name}/logs": {
@@ -71368,8 +70938,7 @@
           "summary": "Get Tool Usage Logs",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/v1/tool/{tool_name}/overrides": {
@@ -71451,8 +71020,7 @@
           "summary": "Delete Tool Policy Override",
           "tags": [
             "tools"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -71794,8 +71362,7 @@
           "summary": "Delete Vantage Settings",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vantage/dry-run": {
@@ -71842,8 +71409,7 @@
           "summary": "Vantage Dry Run Export",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vantage/export": {
@@ -71890,8 +71456,7 @@
           "summary": "Vantage Export",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vantage/init": {
@@ -71938,8 +71503,7 @@
           "summary": "Init Vantage Settings",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vantage/settings": {
@@ -71966,8 +71530,7 @@
           "summary": "Get Vantage Settings",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         },
         "put": {
           "description": "Update existing Vantage settings.\n\nAllows updating individual Vantage configuration fields without requiring all fields.\nOnly admin users can update Vantage settings.",
@@ -72012,8 +71575,7 @@
           "summary": "Update Vantage Settings",
           "tags": [
             "vantage"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -72177,8 +71739,7 @@
           "summary": "Vector Store List",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/create\n\nSupports target_model_names parameter for creating vector stores across multiple models:\n```json\n{\n    \"name\": \"my-vector-store\",\n    \"target_model_names\": \"gpt-4,gemini-2.0\"\n}\n```",
@@ -72201,8 +71762,7 @@
           "summary": "Vector Store Create",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}": {
@@ -72248,8 +71808,7 @@
           "summary": "Vector Store Delete",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Retrieve a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/retrieve",
@@ -72293,8 +71852,7 @@
           "summary": "Vector Store Retrieve",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Update a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/modify",
@@ -72338,8 +71896,7 @@
           "summary": "Vector Store Update",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files": {
@@ -72384,8 +71941,7 @@
           "summary": "Vector Store File List",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_create_v1_vector_stores__vector_store_id__files_post_2",
@@ -72428,8 +71984,7 @@
           "summary": "Vector Store File Create",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files/{file_id}": {
@@ -72483,8 +72038,7 @@
           "summary": "Vector Store File Delete",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "vector_store_file_retrieve_v1_vector_stores__vector_store_id__files__file_id__get_2",
@@ -72536,8 +72090,7 @@
           "summary": "Vector Store File Retrieve",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_update_v1_vector_stores__vector_store_id__files__file_id__post_2",
@@ -72589,8 +72142,7 @@
           "summary": "Vector Store File Update",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files/{file_id}/content": {
@@ -72644,8 +72196,7 @@
           "summary": "Vector Store File Content",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/search": {
@@ -72691,8 +72242,7 @@
           "summary": "Vector Store Search",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores": {
@@ -72795,8 +72345,7 @@
           "summary": "Vector Store List",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/create\n\nSupports target_model_names parameter for creating vector stores across multiple models:\n```json\n{\n    \"name\": \"my-vector-store\",\n    \"target_model_names\": \"gpt-4,gemini-2.0\"\n}\n```",
@@ -72819,8 +72368,7 @@
           "summary": "Vector Store Create",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}": {
@@ -72866,8 +72414,7 @@
           "summary": "Vector Store Delete",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Retrieve a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/retrieve",
@@ -72911,8 +72458,7 @@
           "summary": "Vector Store Retrieve",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Update a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/modify",
@@ -72956,8 +72502,7 @@
           "summary": "Vector Store Update",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files": {
@@ -73002,8 +72547,7 @@
           "summary": "Vector Store File List",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_create_vector_stores__vector_store_id__files_post_2",
@@ -73046,8 +72590,7 @@
           "summary": "Vector Store File Create",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files/{file_id}": {
@@ -73101,8 +72644,7 @@
           "summary": "Vector Store File Delete",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "vector_store_file_retrieve_vector_stores__vector_store_id__files__file_id__get_2",
@@ -73154,8 +72696,7 @@
           "summary": "Vector Store File Retrieve",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_update_vector_stores__vector_store_id__files__file_id__post_2",
@@ -73207,8 +72748,7 @@
           "summary": "Vector Store File Update",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files/{file_id}/content": {
@@ -73262,8 +72802,7 @@
           "summary": "Vector Store File Content",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/search": {
@@ -73309,8 +72848,7 @@
           "summary": "Vector Store Search",
           "tags": [
             "vector_store_files"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
@@ -73826,8 +73364,7 @@
           "summary": "List Vector Stores",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vector_store/delete": {
@@ -73872,8 +73409,7 @@
           "summary": "Delete Vector Store",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vector_store/info": {
@@ -73920,8 +73456,7 @@
           "summary": "Get Vector Store Info",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vector_store/list": {
@@ -73980,8 +73515,7 @@
           "summary": "List Vector Stores",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vector_store/new": {
@@ -74026,8 +73560,7 @@
           "summary": "New Vector Store",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       },
       "/vector_store/update": {
@@ -74072,8 +73605,7 @@
           "summary": "Update Vector Store",
           "tags": [
             "vector_store_management"
-          ],
-          "x-litellm-route-category": "management"
+          ]
         }
       }
     }
@@ -74311,8 +73843,7 @@
           "summary": "Index List",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create an index. Just writes the index to the database.\n\n```bash\ncurl -L -X POST 'http://0.0.0.0:4000/v1/indexes'         -H 'Content-Type: application/json'         -H \"Authorization: Bearer $LITELLM_MASTER_KEY\"         -d '{\n        \"index_name\": \"dall-e-3\",\n        \"litellm_params\": {\n            \"vector_store_index\": \"real-index-name\",\n            \"vector_store_name\": \"azure-ai-search\"\n        }\n    }'\n```",
@@ -74355,8 +73886,7 @@
           "summary": "Index Create",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores": {
@@ -74459,8 +73989,7 @@
           "summary": "Vector Store List",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/create\n\nSupports target_model_names parameter for creating vector stores across multiple models:\n```json\n{\n    \"name\": \"my-vector-store\",\n    \"target_model_names\": \"gpt-4,gemini-2.0\"\n}\n```",
@@ -74483,8 +74012,7 @@
           "summary": "Vector Store Create",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}": {
@@ -74530,8 +74058,7 @@
           "summary": "Vector Store Delete",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Retrieve a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/retrieve",
@@ -74575,8 +74102,7 @@
           "summary": "Vector Store Retrieve",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Update a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/modify",
@@ -74620,8 +74146,7 @@
           "summary": "Vector Store Update",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files": {
@@ -74666,8 +74191,7 @@
           "summary": "Vector Store File List",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_create_v1_vector_stores__vector_store_id__files_post",
@@ -74710,8 +74234,7 @@
           "summary": "Vector Store File Create",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files/{file_id}": {
@@ -74765,8 +74288,7 @@
           "summary": "Vector Store File Delete",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "vector_store_file_retrieve_v1_vector_stores__vector_store_id__files__file_id__get",
@@ -74818,8 +74340,7 @@
           "summary": "Vector Store File Retrieve",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_update_v1_vector_stores__vector_store_id__files__file_id__post",
@@ -74871,8 +74392,7 @@
           "summary": "Vector Store File Update",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/files/{file_id}/content": {
@@ -74926,8 +74446,7 @@
           "summary": "Vector Store File Content",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/v1/vector_stores/{vector_store_id}/search": {
@@ -74973,8 +74492,7 @@
           "summary": "Vector Store Search",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores": {
@@ -75077,8 +74595,7 @@
           "summary": "Vector Store List",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Create a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/create\n\nSupports target_model_names parameter for creating vector stores across multiple models:\n```json\n{\n    \"name\": \"my-vector-store\",\n    \"target_model_names\": \"gpt-4,gemini-2.0\"\n}\n```",
@@ -75101,8 +74618,7 @@
           "summary": "Vector Store Create",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}": {
@@ -75148,8 +74664,7 @@
           "summary": "Vector Store Delete",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "description": "Retrieve a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/retrieve",
@@ -75193,8 +74708,7 @@
           "summary": "Vector Store Retrieve",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "description": "Update a vector store.\n\nAPI Reference:\nhttps://platform.openai.com/docs/api-reference/vector-stores/modify",
@@ -75238,8 +74752,7 @@
           "summary": "Vector Store Update",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files": {
@@ -75284,8 +74797,7 @@
           "summary": "Vector Store File List",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_create_vector_stores__vector_store_id__files_post",
@@ -75328,8 +74840,7 @@
           "summary": "Vector Store File Create",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files/{file_id}": {
@@ -75383,8 +74894,7 @@
           "summary": "Vector Store File Delete",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "get": {
           "operationId": "vector_store_file_retrieve_vector_stores__vector_store_id__files__file_id__get",
@@ -75436,8 +74946,7 @@
           "summary": "Vector Store File Retrieve",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         },
         "post": {
           "operationId": "vector_store_file_update_vector_stores__vector_store_id__files__file_id__post",
@@ -75489,8 +74998,7 @@
           "summary": "Vector Store File Update",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/files/{file_id}/content": {
@@ -75544,8 +75052,7 @@
           "summary": "Vector Store File Content",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       },
       "/vector_stores/{vector_store_id}/search": {
@@ -75591,8 +75098,7 @@
           "summary": "Vector Store Search",
           "tags": [
             "vector_stores"
-          ],
-          "x-litellm-route-category": "inference"
+          ]
         }
       }
     }
