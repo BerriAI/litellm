@@ -80540,6 +80540,13 @@
         "cache_read_input_token_cost": 1.25e-07,
         "litellm_provider": "snowflake",
         "mode": "chat",
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "supports_function_calling": true,
         "supports_vision": true,
         "supports_prompt_caching": true,
@@ -80555,6 +80562,13 @@
         "cache_read_input_token_cost": 3e-08,
         "litellm_provider": "snowflake",
         "mode": "chat",
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_reasoning": true,
@@ -80568,6 +80582,13 @@
         "cache_read_input_token_cost": 1e-08,
         "litellm_provider": "snowflake",
         "mode": "chat",
+        "reasoning_effort_levels": [
+            "none",
+            "minimal",
+            "low",
+            "medium",
+            "high"
+        ],
         "supports_function_calling": true,
         "supports_system_messages": true,
         "supports_reasoning": true,

@@ -1264,6 +1264,50 @@ def test_a_cost_map_without_the_reasoning_flag_keeps_gpt_4_1_a_non_reasoning_mod
     assert "reasoning_effort" not in supported
 
 
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_reasoning_effort_the_cost_map_does_not_list_is_rejected_or_dropped() -> None:
+    litellm.register_model(
+        {
+            "snowflake/openai-next": {
+                "litellm_provider": "snowflake",
+                "mode": "chat",
+                "input_cost_per_token": 1e-06,
+                "output_cost_per_token": 1e-06,
+                "supports_reasoning": True,
+                "reasoning_effort_levels": ["low", "high"],
+            }
+        }
+    )
+
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort("openai-next", "medium", drop_params=False)
+    assert _mapped_reasoning_effort("openai-next", "medium", drop_params=True) is None
+    assert _mapped_reasoning_effort("openai-next", "high", drop_params=False) == "high"
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+@pytest.mark.parametrize("effort", ["xhigh", "max", "disable"])
+@pytest.mark.parametrize("model", ["openai-gpt-5", "openai-gpt-5-mini", "openai-gpt-5-nano"])
+def test_reasoning_effort_outside_the_documented_cortex_values_is_rejected(model: str, effort: str) -> None:
+    # Cortex REST API docs, 2026-12-28: none, minimal, low, medium, and high
+    with pytest.raises(litellm.UnsupportedParamsError):
+        _mapped_reasoning_effort(model, effort, drop_params=False)
+
+
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_reasoning_effort_object_is_sent_as_its_effort_string() -> None:
+    assert (
+        _mapped_reasoning_effort("openai-gpt-5", {"effort": "high", "summary": "auto"}, drop_params=False) == "high"
+    )
+
+
+def _mapped_reasoning_effort(model: str, effort: str | Mapping[str, str], drop_params: bool) -> object:
+    mapped: Final = litellm.get_optional_params(
+        model=model, custom_llm_provider="snowflake", reasoning_effort=effort, drop_params=drop_params
+    )
+    return mapped.get("reasoning_effort")
+
+
 def _tool_call_delta(index: int, name: str, arguments: str) -> dict[str, object]:
     return {
         "index": index,

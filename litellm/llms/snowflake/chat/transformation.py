@@ -18,7 +18,9 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 from typing_extensions import ReadOnly
 
+import litellm
 from litellm.constants import LITELLM_MODEL_PREFIX_HIDDEN_PARAM
+from litellm.exceptions import UnsupportedParamsError
 from litellm.litellm_core_utils.core_helpers import as_object_list, as_str_mapping, iter_items
 from litellm.litellm_core_utils.hidden_params import set_hidden_param
 from litellm.litellm_core_utils.model_cost_table import published
@@ -35,6 +37,11 @@ from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.anthropic.chat.handler import ModelResponseIterator as AnthropicStreamParser
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
 from litellm.llms.anthropic.common_utils import normalize_cache_control_in_anthropic_payload
+from litellm.llms.openai.chat.gpt_reasoning_transformation import (
+    OpenAIGPT5Config,
+    get_effort_level,
+    unsupported_reasoning_effort_message,
+)
 from litellm.llms.openai.chat.gpt_transformation import OpenAIChatCompletionStreamingHandler
 from litellm.types.llms.openai import (
     AllMessageValues,
@@ -133,6 +140,27 @@ def _is_openai_reasoning_model(name: str) -> bool:
     row: Final = as_str_mapping(published().get(f"snowflake/{name}")) or {}
     flag: Final = row.get("supports_reasoning")
     return flag if isinstance(flag, bool) else not name.startswith("openai-gpt-4")
+
+
+def _with_accepted_reasoning_effort(
+    params: Mapping[str, object], model: str, drop_params: bool
+) -> Mapping[str, object]:
+    effort: Final = get_effort_level(params.get("reasoning_effort"))
+    if effort is None:
+        return params
+    others: Final = {param: value for param, value in params.items() if param != "reasoning_effort"}
+    if not OpenAIGPT5Config.refuses_reasoning_effort_level(
+        f"snowflake/{model.lower().removeprefix('snowflake/')}", effort
+    ):
+        return {**others, "reasoning_effort": effort}
+    if drop_params:
+        return others
+    raise UnsupportedParamsError(
+        message=unsupported_reasoning_effort_message("reasoning_effort", effort, model),
+        llm_provider="snowflake",
+        model=model,
+        status_code=400,
+    )
 
 
 def _rewrite_full_cortex_endpoint_url(api_base: str, route: str) -> str | None:
@@ -318,6 +346,25 @@ class SnowflakeConfig(SnowflakeBaseConfig, OpenAIGPTConfig):
             else:
                 params.extend(_OPENAI_NON_REASONING_MODEL_PARAMS)
         return params
+
+    def map_openai_params(
+        self,
+        non_default_params: Mapping[str, object],
+        optional_params: dict[str, object],  # mutable-ok: SnowflakeBaseConfig.map_openai_params signature
+        model: str,
+        drop_params: bool,
+    ) -> dict[str, object]:  # mutable-ok: SnowflakeBaseConfig.map_openai_params signature
+        takes_effort: Final = "reasoning_effort" in self.get_supported_openai_params(model)
+        return super().map_openai_params(
+            non_default_params=(
+                _with_accepted_reasoning_effort(non_default_params, model, drop_params or litellm.drop_params is True)
+                if takes_effort
+                else non_default_params
+            ),
+            optional_params=optional_params,
+            model=model,
+            drop_params=drop_params,
+        )
 
     def get_complete_url(
         self,
