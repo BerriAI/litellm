@@ -1566,10 +1566,7 @@ async def test_a_chunk_hook_crash_after_the_stream_ended_logs_the_provider_call_
 
     assert (logged.provider_calls_started, len(logged.failures), len(rows)) == (1, 1, 1)
     failure: Final = logged.failures[0]
-    assert (failure["api_base"], failure["model"]) == (
-        _TEXT_COMPLETION_DEPLOYMENT["api_base"],
-        _TEXT_COMPLETION_DEPLOYMENT["model"],
-    )
+    assert (failure["api_base"], failure["model"]) == ("", _TEXT_COMPLETION_DEPLOYMENT["model"])
     assert (rows[0]["api_key"], rows[0]["team_id"], rows[0]["user"]) == (
         hashlib.sha256(_VIRTUAL_KEY.encode()).hexdigest(),
         "team-luna",
@@ -1678,8 +1675,8 @@ async def test_a_content_filter_block_on_a_messages_stream_logs_the_provider_cal
 
     assert events[-1]["error"]["message"] == "Content blocked: keyword 'cedar' detected"
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
-    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", f"{api_base}/v1/messages")]
-    assert logged.failures[0]["api_base"] == f"{api_base}/v1/messages"
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "")]
+    assert logged.failures[0]["api_base"] == ""
     assert rows[0]["completion_tokens"] > 0
 
 
@@ -1725,7 +1722,7 @@ async def test_a_provider_that_drops_a_messages_stream_logs_its_failure_once(
     await GLOBAL_LOGGING_WORKER.flush()
     assert "error" in events[-1]
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
-    assert [row["status"] for row in rows] == ["failure"]
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", f"{api_base}/v1/messages")]
 
 
 def _claude_at(server: TestServer) -> dict[str, object]:
@@ -1769,7 +1766,7 @@ async def test_a_guardrail_block_after_a_messages_stream_fell_back_bills_the_fal
     await GLOBAL_LOGGING_WORKER.flush()
     assert events[-1]["error"]["message"].startswith("Blocked entity detected: EMAIL_ADDRESS")
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (2, 0, 2)
-    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", f"{fallback['api_base']}/v1/messages")]
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "")]
     assert rows[0]["completion_tokens"] > 0
 
 
@@ -1794,10 +1791,8 @@ async def test_a_guardrail_block_at_the_end_of_a_responses_stream_logs_the_provi
 
     assert events[-1]["error"]["message"] == "cedar is not allowed"
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
-    assert [(row["status"], row["api_base"]) for row in rows] == [
-        ("failure", "https://responses.example.com/v1/responses")
-    ]
-    assert logged.failures[0]["api_base"] == "https://responses.example.com/v1/responses"
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "")]
+    assert logged.failures[0]["api_base"] == ""
     assert rows[0]["completion_tokens"] > 0
 
 
@@ -1966,10 +1961,10 @@ async def test_a_block_on_the_finish_frame_of_a_bridged_chat_stream_bills_the_re
     assert events[-1]["error"]["message"] == "the reply is not allowed"
     assert (logged.provider_calls_started, len(logged.successes), len(logged.failures)) == (1, 0, 1)
     assert [(row["status"], row["api_base"], row["prompt_tokens"], row["completion_tokens"]) for row in rows] == [
-        ("failure", "https://responses.example.com/v1/responses", 12, 4)
+        ("failure", "", 12, 4)
     ]
     assert rows[0]["spend"] > 0
-    assert logged.failures[0]["api_base"] == "https://responses.example.com/v1/responses"
+    assert logged.failures[0]["api_base"] == ""
 
 
 _CHAT_API_DEPLOYMENT: Final = MappingProxyType(
@@ -2000,17 +1995,12 @@ def _serve_the_full_reply_as_chat_events(respx_mock: respx.MockRouter) -> None:
 
 
 @pytest.mark.parametrize(
-    ("deployment", "provider_api_base", "route_type", "body"),
+    ("deployment", "route_type", "body"),
     [
-        (_CHAT_API_DEPLOYMENT, "https://chat.example.com/v1", "acompletion", _FOUR_TREES_STREAM),
-        (_TEXT_COMPLETION_DEPLOYMENT, "https://text-completion.example.com/v1", "acompletion", _FOUR_TREES_STREAM),
-        (_BRIDGED_DEPLOYMENT, "https://responses.example.com/v1/responses", "acompletion", _FOUR_TREES_STREAM),
-        (
-            _TEXT_COMPLETION_DEPLOYMENT,
-            "https://text-completion.example.com/v1",
-            "atext_completion",
-            _FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM,
-        ),
+        (_CHAT_API_DEPLOYMENT, "acompletion", _FOUR_TREES_STREAM),
+        (_TEXT_COMPLETION_DEPLOYMENT, "acompletion", _FOUR_TREES_STREAM),
+        (_BRIDGED_DEPLOYMENT, "acompletion", _FOUR_TREES_STREAM),
+        (_TEXT_COMPLETION_DEPLOYMENT, "atext_completion", _FOUR_TREES_AS_A_TEXT_COMPLETION_STREAM),
     ],
     ids=["chat", "text-completion-model", "bridged", "completions-route"],
 )
@@ -2020,7 +2010,6 @@ async def test_a_content_filter_block_mid_stream_logs_the_provider_call_it_made_
     monkeypatch: pytest.MonkeyPatch,
     respx_mock: respx.MockRouter,
     deployment: Mapping[str, object],
-    provider_api_base: str,
     route_type: Literal["acompletion", "atext_completion"],
     body: Mapping[str, object],
 ) -> None:
@@ -2039,8 +2028,8 @@ async def test_a_content_filter_block_mid_stream_logs_the_provider_call_it_made_
         len(logged.successes),
         logged.failures_traced_as_provider_calls,
     ) == (1, 0, (True,))
-    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", provider_api_base)]
-    assert logged.failures[0]["api_base"] == provider_api_base
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "")]
+    assert logged.failures[0]["api_base"] == ""
     assert rows[0]["completion_tokens"] > 0
     assert rows[0]["spend"] > 0
 
@@ -2101,7 +2090,7 @@ async def test_a_content_filter_block_mid_stream_frees_its_least_busy_slot_and_t
         (span.status.status_code, (span.attributes or {}).get(Server.ADDRESS))
         for span in spans.get_finished_spans()
         if span.kind is SpanKind.CLIENT
-    ] == [(StatusCode.ERROR, "chat.example.com")]
+    ] == [(StatusCode.ERROR, None)]
 
 
 def _assert_billed_on_one_failure_row(
@@ -2548,8 +2537,8 @@ async def test_a_guardrail_cutting_a_stream_after_a_mid_stream_fallback_bills_wh
     assert [(failure["cache_hit"], failure["response_cost"] > 0) for failure in fallback] == [
         (False, not served_from_the_cache)
     ]
-    assert str(fallback[0]["api_base"]).startswith(_BRIDGED_DEPLOYMENT["api_base"])
-    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", fallback[0]["api_base"])]
+    assert sorted(failure["api_base"] for failure in logged.failures) == ["", _CUT_LUNA_API_BASE]
+    assert [(row["status"], row["api_base"]) for row in rows] == [("failure", "")]
     assert rows[0]["completion_tokens"] > 0
     assert rows[0]["spend"] == pytest.approx(sum(failure["response_cost"] for failure in logged.failures))
 
@@ -3973,7 +3962,7 @@ async def test_a_refused_chat_stream_logs_its_provider_call_without_the_deployme
     (refusal,) = failure_inputs.inputs
     logged_call: Final = {key: refusal.get(key) for key in ("api_key", "additional_args")}
     assert _LUNA_DEPLOYMENT_KEY not in json.dumps(logged_call, default=str)
-    assert refusal["standard_logging_object"]["api_base"] == _LUNA_API_BASE
+    assert refusal["standard_logging_object"]["api_base"] == ""
     assert LLMCallEvent.from_dict(refusal).reached_a_provider
 
 

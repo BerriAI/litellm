@@ -4388,6 +4388,7 @@ class Logging(LiteLLMLoggingBaseClass):
 
     def withhold_call_credentials(self) -> None:
         self.model_call_details["api_key"] = ""
+        self.model_call_details["litellm_params"]["api_base"] = ""
         self.model_call_details["additional_args"] = {}
         if self.log_raw_request_response is True or litellm.log_raw_request_response is True:
             self._log_raw_request_of_no_provider_call()
