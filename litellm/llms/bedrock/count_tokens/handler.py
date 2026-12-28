@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, ValidationError
 
 import litellm
 from litellm._logging import verbose_logger
+from litellm.anthropic_beta_headers_manager import abuild_with_beta_headers_config
 from litellm.litellm_core_utils.core_helpers import decoded_json_object
 from litellm.litellm_core_utils.optional_imports import ensure_optional_import
 from litellm.llms.bedrock.base_aws_llm import AwsAuthError, run_aws_signing
@@ -164,7 +165,7 @@ class BedrockCountTokensHandler(BedrockCountTokensConfig):
 
             verbose_logger.debug("Retrieved AWS region: %s", aws_region_name)
 
-            bedrock_request: Final = bedrock_request_of()
+            bedrock_request: Final = await abuild_with_beta_headers_config(bedrock_request_of)
 
             verbose_logger.debug("Transformed request: %s", bedrock_request)
 

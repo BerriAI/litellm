@@ -64,7 +64,8 @@ SECRET_QUESTION = "What is my favorite color? Answer with one word."
 REPLAY_ATTEMPTS: Final = 3
 
 ARITHMETIC_PROMPT = "What is 17 + 26? Answer with just the number."
-PERSON_PROMPT = "Invent a fictional person."
+PERSON: Final = {"name": "Mira Tolland", "age": 36}
+PERSON_PROMPT = f"Return the person whose name is exactly {PERSON['name']} and whose age is exactly {PERSON['age']}."
 CACHE_PREFIX_FACTS: Final = 600
 CACHE_ATTEMPTS: Final = 5
 
@@ -699,8 +700,7 @@ class TestTogetherChatCompletions:
             )
         )
         assert message.content, f"{HYBRID_REASONING_BACKEND} returned no content: {message}"
-        person = _Person.model_validate_json(message.content)
-        assert person.name, f"schema-shaped reply carries an empty name: {message.content!r}"
+        assert _Person.model_validate_json(message.content).model_dump() == PERSON
 
     @pytest.mark.covers("llm.chat_completions.together_ai.prompt_cache_5m.nonstream.cost_logged")
     @meta(

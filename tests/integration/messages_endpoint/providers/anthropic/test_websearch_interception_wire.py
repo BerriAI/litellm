@@ -510,3 +510,168 @@ def test_empty_exa_search_reaches_the_model_without_the_exa_response_envelope(ga
         assert envelope["requestId"] not in response.text, response.text
         targets: Final = tuple((request.method, urlsplit(request.target).path) for request in wire.drain())
         assert targets[-3:] == (("POST", "/v1/messages"), ("POST", "/exa/search"), ("POST", "/v1/messages")), targets
+
+
+def _anthropic_sse_reply(message_id: str, text: str) -> Reply:
+    frames: Final = (
+        f"event: message_start\ndata: {json.dumps({'type': 'message_start', 'message': {'id': message_id, 'type': 'message', 'role': 'assistant', 'model': 'claude-sonnet-4-5-20250929', 'content': [], 'stop_reason': None, 'stop_sequence': None, 'usage': {'input_tokens': 12, 'output_tokens': 1}}})}\n\n".encode(),
+        f"event: content_block_start\ndata: {json.dumps({'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'text', 'text': ''}})}\n\n".encode(),
+        f"event: content_block_delta\ndata: {json.dumps({'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': text}})}\n\n".encode(),
+        f"event: content_block_stop\ndata: {json.dumps({'type': 'content_block_stop', 'index': 0})}\n\n".encode(),
+        f"event: message_delta\ndata: {json.dumps({'type': 'message_delta', 'delta': {'stop_reason': 'end_turn', 'stop_sequence': None}, 'usage': {'output_tokens': 5}})}\n\n".encode(),
+        f"event: message_stop\ndata: {json.dumps({'type': 'message_stop'})}\n\n".encode(),
+    )
+    return Reply(status=200, content_type="text/event-stream", chunks=frames)
+
+
+def _streamed_text(events: tuple[tuple[str, dict[str, object]], ...]) -> str:
+    return "".join(
+        event["delta"]["text"]
+        for name, event in events
+        if name == "content_block_delta" and event["delta"]["type"] == "text_delta"
+    )
+
+
+def test_streamed_websearch_fallback_from_intercepted_to_non_intercepted_streams_once(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        parts: Final = urlsplit(request.target)
+        if parts.path == INVOKE_TARGET:
+            return Reply(status=403, body=json.dumps({"message": "AccessDeniedException"}).encode())
+        assert parts.path == "/v1/messages", request.target
+        body: Final = json.loads(request.body)
+        assert body.get("stream") is True, body
+        return _anthropic_sse_reply("msg_fallback_once", "Order 42 is ready.")
+
+    with wire_server(respond) as wire:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["model_list"] = [
+            *config["model_list"],
+            {
+                "model_name": "intercepted-primary",
+                "litellm_params": {
+                    "model": f"bedrock/{BEDROCK_MODEL}",
+                    "api_key": "synthetic-bedrock-token",
+                    "api_base": wire.url,
+                    "aws_region_name": "us-east-1",
+                    "aws_bedrock_runtime_endpoint": wire.url,
+                },
+            },
+            {
+                "model_name": "non-intercepted-fallback",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5-20250929",
+                    "api_base": wire.url,
+                    "api_key": "synthetic-anthropic-key",
+                },
+            },
+        ]
+        config["router_settings"] = {
+            **config.get("router_settings", {}),
+            "num_retries": 0,
+            "disable_cooldowns": True,
+            "fallbacks": [{"intercepted-primary": ["non-intercepted-fallback"]}],
+        }
+        config["litellm_settings"].update(
+            {
+                "callbacks": ["websearch_interception"],
+                "websearch_interception_params": {"enabled_providers": ["bedrock"]},
+            }
+        )
+        path: Final = tmp_path / "websearch-fallback.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+            response: Final = candidate.request(
+                "POST",
+                "/v1/messages",
+                {
+                    "model": "intercepted-primary",
+                    "max_tokens": 64,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Where is order 42?"}],
+                    "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                },
+            )
+        assert response.status_code == 200, response.text
+        events: Final = sse_events(response.text)
+        names: Final = [name for name, _ in events]
+        assert names.count("message_start") == 1, response.text
+        assert names.count("message_stop") == 1, response.text
+        assert _streamed_text(events) == "Order 42 is ready.", response.text
+        targets: Final = tuple(urlsplit(request.target).path for request in wire.drain())
+        assert targets == (INVOKE_TARGET, "/v1/messages"), targets
+
+
+def test_streamed_websearch_retry_within_mixed_group_streams_once(
+    gateway: Gateway, tmp_path: Path
+) -> None:
+    def respond(request: Request) -> Reply:
+        parts: Final = urlsplit(request.target)
+        if parts.path == INVOKE_TARGET:
+            return Reply(status=503, body=json.dumps({"message": "ServiceUnavailableException"}).encode())
+        assert parts.path == "/v1/messages", request.target
+        body: Final = json.loads(request.body)
+        assert body.get("stream") is True, body
+        return _anthropic_sse_reply("msg_retry_once", "Order 42 shipped.")
+
+    with wire_server(respond) as wire:
+        config: Final = yaml.safe_load(Path("tests/integration/proxy_config.yaml").read_text())
+        config["model_list"] = [
+            *config["model_list"],
+            {
+                "model_name": "mixed-websearch-group",
+                "litellm_params": {
+                    "model": f"bedrock/{BEDROCK_MODEL}",
+                    "api_key": "synthetic-bedrock-token",
+                    "api_base": wire.url,
+                    "aws_region_name": "us-east-1",
+                    "aws_bedrock_runtime_endpoint": wire.url,
+                    "order": 1,
+                },
+            },
+            {
+                "model_name": "mixed-websearch-group",
+                "litellm_params": {
+                    "model": "anthropic/claude-sonnet-4-5-20250929",
+                    "api_base": wire.url,
+                    "api_key": "synthetic-anthropic-key",
+                    "order": 2,
+                },
+            },
+        ]
+        config["router_settings"] = {
+            **config.get("router_settings", {}),
+            "num_retries": 2,
+            "enable_pre_call_checks": True,
+            "disable_cooldowns": True,
+        }
+        config["litellm_settings"].update(
+            {
+                "callbacks": ["websearch_interception"],
+                "websearch_interception_params": {"enabled_providers": ["bedrock"]},
+            }
+        )
+        path: Final = tmp_path / "websearch-retry.yaml"
+        path.write_text(yaml.safe_dump(config))
+        with owned_proxy(gateway, tmp_path, {}, config=path) as candidate:
+            response: Final = candidate.request(
+                "POST",
+                "/v1/messages",
+                {
+                    "model": "mixed-websearch-group",
+                    "max_tokens": 64,
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Where is order 42?"}],
+                    "tools": [{"type": "web_search_20250305", "name": "web_search"}],
+                },
+            )
+        assert response.status_code == 200, response.text
+        events: Final = sse_events(response.text)
+        names: Final = [name for name, _ in events]
+        assert names.count("message_start") == 1, response.text
+        assert names.count("message_stop") == 1, response.text
+        assert _streamed_text(events) == "Order 42 shipped.", response.text
+        targets: Final = tuple(urlsplit(request.target).path for request in wire.drain())
+        assert targets[0] == INVOKE_TARGET, targets
+        assert targets[-1] == "/v1/messages", targets
