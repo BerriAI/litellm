@@ -79,6 +79,7 @@ from litellm.proxy._types import (
 from litellm.proxy.hooks.parallel_request_limiter_v3 import PROXY_MaxParallelRequestsHandler_v3
 from litellm.proxy.utils import InternalUsageCache
 from litellm.proxy.deps.database import get_database
+from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup
 from litellm.proxy.spend_tracking.spend_tracking_utils import caller_session_for_accounting
 from litellm.proxy.auth.auth_checks import (
     OrganizationNotFoundError,
@@ -3618,6 +3619,54 @@ async def test_deferred_body_check_uses_only_the_authenticated_teams_deployments
         await user_api_key_auth(request=request, api_key="Bearer external-token")
     assert int(rejection.value.code) == 401
     assert "vertex_location" in str(rejection.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body_credential", [None, ""], ids=["null_body", "empty_body"])
+async def test_a_query_string_credential_name_hidden_behind_a_blank_body_one_is_refused(
+    monkeypatch: pytest.MonkeyPatch, body_credential: str | None
+) -> None:
+    """The vector store files list copies its query string over its data, so a blank body value must not
+    stand in for the credential the query string names."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=LitellmUserRoles.INTERNAL_USER)
+
+    router: Final = litellm.Router(model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}])
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/vector_stores/vs-1/files"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": route,
+            "headers": [],
+            "query_string": b"litellm_credential_name=team-b-key&custom_llm_provider=openai",
+            "route": SimpleNamespace(path="/v1/vector_stores/{vector_store_id}/files"),
+        },
+        receive=AsyncMock(
+            return_value={
+                "type": "http.request",
+                "more_body": False,
+                "body": json.dumps({"litellm_credential_name": body_credential}).encode(),
+            }
+        ),
+    )
+
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)
 
 
 @pytest.mark.asyncio
@@ -10721,6 +10770,8 @@ async def test_jwt_shaped_key_error_names_enable_jwt_auth_when_disabled():
     opaque_error = await _proxy_exception_for_key("not-a-jwt-at-all", {}, True)
     two_segment_error = await _proxy_exception_for_key("eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzdmMtMSJ9", {}, True)
 
+    assert "not-a-jwt-at-all" not in opaque_error.message
+    assert "Received=not-****-all" in opaque_error.message
     assert "enable_jwt_auth" not in opaque_error.message
     assert "enable_jwt_auth" not in two_segment_error.message
 
@@ -13303,8 +13354,12 @@ async def test_oauth2_proxy_identity_takes_the_internal_role_its_user_row_names(
         settings=settings,
     )
 
+    user_id: Final = headers.get("X-User")
     assert result == UserAPIKeyAuth(
-        user_id=headers.get("X-User"), user_email=headers.get("X-Email"), user_role=expected_role
+        user_id=user_id, user_email=headers.get("X-Email"), user_role=expected_role
+    ).model_copy(update={"via_trusted_header": True})
+    assert LiteLLMProxyRequestSetup.get_logged_api_key(result) == (
+        None if user_id is None else f"jwt-session-{user_id}"
     )
     assert len(lookups) == (1 if looked_up and database_connected else 0)
 
@@ -13395,3 +13450,68 @@ async def test_custom_auth_enforces_key_model_allowlist_when_common_checks_enabl
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"model": "unpinned", "litellm_credential_name": "team-b-key"},
+        {"model": "unpinned", "extra_body": {"litellm_credential_name": "team-b-key"}},
+        {"model": "unpinned", "fallbacks": [{"model": "unpinned", "litellm_credential_name": "team-b-key"}]},
+    ],
+    ids=["top_level", "extra_body", "fallback_target"],
+)
+@pytest.mark.parametrize(
+    ("role", "is_admitted"),
+    [
+        (LitellmUserRoles.PROXY_ADMIN, True),
+        (LitellmUserRoles.PROXY_ADMIN_VIEW_ONLY, False),
+        (LitellmUserRoles.INTERNAL_USER, False),
+        (None, False),
+    ],
+)
+async def test_only_a_proxy_admin_may_name_a_stored_credential_in_a_request_body(
+    monkeypatch: pytest.MonkeyPatch, body: Mapping[str, object], role: LitellmUserRoles | None, is_admitted: bool
+) -> None:
+    """A proxy admin can already attach any stored credential to a deployment, so naming one in a call
+    grants nothing new, while every other caller still needs the proxy-wide opt-in."""
+    from litellm.proxy.utils import ProxyLogging
+
+    async def authenticate(request: Request, api_key: str) -> UserAPIKeyAuth:
+        return UserAPIKeyAuth(api_key=api_key, user_role=role)
+
+    router: Final = litellm.Router(
+        model_list=[{"model_name": "unpinned", "litellm_params": {"model": "openai/gpt-5.4-nano"}}]
+    )
+    key_cache: Final = UserApiKeyCache()
+    attributes: Final = {
+        **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
+        "llm_router": router,
+        "llm_model_list": None,
+        "user_api_key_cache": key_cache,
+        "proxy_logging_obj": ProxyLogging(user_api_key_cache=key_cache),
+    }
+    for name, value in attributes.items():
+        monkeypatch.setattr(litellm.proxy.proxy_server, name, value)
+    route: Final = "/v1/chat/completions"
+    request: Final = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": route,
+            "headers": [],
+            "query_string": b"",
+            "route": SimpleNamespace(path=route),
+        },
+        receive=AsyncMock(return_value={"type": "http.request", "more_body": False, "body": json.dumps(body).encode()}),
+    )
+
+    if is_admitted:
+        identity: Final = await user_api_key_auth(request=request, api_key="Bearer external-token")
+        assert identity.user_role == LitellmUserRoles.PROXY_ADMIN
+        return
+    with pytest.raises(ProxyException) as rejection:
+        await user_api_key_auth(request=request, api_key="Bearer external-token")
+    assert int(rejection.value.code) == 401
+    assert "litellm_credential_name is not allowed in request body" in str(rejection.value)

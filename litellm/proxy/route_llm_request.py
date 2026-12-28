@@ -2,8 +2,9 @@ import asyncio
 import hashlib
 import json
 import math
+import re
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from types import MappingProxyType
@@ -17,6 +18,7 @@ from pydantic import BeforeValidator, TypeAdapter, ValidationError
 import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import AIOHTTP_KEEPALIVE_TIMEOUT, ROUTE_CALL_TYPE_METADATA_KEY
+from litellm.litellm_core_utils.clientside_credential_handler import is_blank_credential
 from litellm.litellm_core_utils.core_helpers import (
     as_object_list,
     as_str_mapping,
@@ -37,10 +39,11 @@ from litellm.proxy.openai_files_endpoints.common_utils import (
     carries_explicit_credentials,
     team_deployment_the_caller_may_use,
 )
-from litellm.router import model_info_is_active_for_environment, router_arguments
+from litellm.router import router_arguments
 from litellm.router_api import router_init_args
 from litellm.router_attempt import metadata_field
 from litellm.router_config import build_router_config
+from litellm.utils import get_deployment_order
 
 # Client-supplied params that make the router or the call path fabricate a
 # failure or a delay instead of calling the provider. The ``mock_testing_*``
@@ -88,6 +91,7 @@ def _async_endpoint(endpoint: object) -> Callable[..., Awaitable[object]]:
     return require_attributes(callable_of(endpoint), _AsyncEndpoint, "__call__")
 
 
+_REQUEST_FIELDS: Final = TypeAdapter(Mapping[str, object])
 _PER_REQUEST_ROUTER_SETTINGS: Final = (
     "fallbacks",
     "context_window_fallbacks",
@@ -148,33 +152,50 @@ async def _route_user_config_request(
 
 def _keeping_unbalanceable_deployments(router_config: Mapping[str, object]) -> Mapping[str, object]:
     """``router_config`` without the negative, infinite or NaN ``weight``, ``rpm`` or ``tpm`` values the
-    router refuses, so the request is served instead of failing. A deployment holding one is dropped when
-    its model group has a deployment without one that loads in this environment, and otherwise loses only
-    that value. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
+    router refuses, so the request is served instead of failing. A deployment holding one loses that value
+    and is ordered after every other deployment of its model group, so it is picked only when none of them
+    can take the request. A config that sets ``ignore_invalid_deployments`` itself is built as sent."""
     if router_config.get("ignore_invalid_deployments") is not None:
         return router_config
     deployments: Final = as_object_list(router_config.get("model_list")) or ()
     if not any(map(_has_unbalanceable_metric, deployments)):
         return router_config
-    balanceable_groups: Final = frozenset(
-        _model_group(deployment)
-        for deployment in deployments
-        if not _has_unbalanceable_metric(deployment) and _loads_in_this_environment(deployment)
-    )
+    unbalanceable_groups: Final = [
+        _model_group(deployment) for deployment in deployments if _has_unbalanceable_metric(deployment)
+    ]
     verbose_proxy_logger.warning(
         "user_config model groups %s hold a deployment with a negative, infinite or NaN weight, rpm or tpm. "
-        "It gets no traffic next to a deployment without one, and is served without that value otherwise. "
-        "Set it to 0 or more, or remove it.",
-        sorted({str(_model_group(deployment)) for deployment in deployments if _has_unbalanceable_metric(deployment)}),
+        "It is served without that value, and only when no other deployment of its model group can take the "
+        "request. Set it to 0 or more, or remove it.",
+        sorted(set(map(str, unbalanceable_groups))),
+    )
+    peer_order: Final = 1 + max(
+        (order for order in map(_deployment_order, deployments) if order is not None), default=0
     )
     return {
         **router_config,
+        "ignore_invalid_deployments": True,
         "model_list": [
-            _without_unbalanceable_metrics(deployment)
+            _ordered(_without_unbalanceable_metrics(deployment), peer_order + 1)
+            if _has_unbalanceable_metric(deployment)
+            else _ordered(deployment, peer_order)
+            if _model_group(deployment) in unbalanceable_groups and _deployment_order(deployment) is None
+            else deployment
             for deployment in deployments
-            if not _has_unbalanceable_metric(deployment) or _model_group(deployment) not in balanceable_groups
         ],
     }
+
+
+def _deployment_order(deployment: object) -> int | None:
+    stored: Final = as_str_mapping(deployment)
+    return None if stored is None else get_deployment_order(stored)
+
+
+def _ordered(deployment: object, order: int) -> object:
+    stored: Final = as_str_mapping(deployment)
+    if stored is None:
+        return deployment
+    return {**stored, "litellm_params": {**(as_str_mapping(stored.get("litellm_params")) or {}), "order": order}}
 
 
 def _unbalanceable_metrics(params: Mapping[str, object]) -> tuple[str, ...]:
@@ -185,16 +206,6 @@ def _has_unbalanceable_metric(deployment: object) -> bool:
     stored: Final = as_str_mapping(deployment) or {}
     litellm_params: Final = as_str_mapping(stored.get("litellm_params")) or {}
     return bool(_unbalanceable_metrics(stored) or _unbalanceable_metrics(litellm_params))
-
-
-def _loads_in_this_environment(deployment: object) -> bool:
-    """Whether the router loads ``deployment`` here. One whose ``supported_environments`` the router
-    refuses counts as loading, since the router build then fails on it either way."""
-    model_info: Final = as_str_mapping((as_str_mapping(deployment) or {}).get("model_info"))
-    try:
-        return model_info_is_active_for_environment(model_info=model_info)
-    except ValueError:
-        return True
 
 
 def _model_group(deployment: object) -> object:
@@ -352,11 +363,83 @@ def spend_endpoint(call_type: str, metadata: Mapping[str, object]) -> str | None
 _AVAILABLE_MODELS_HINT: Final = "Call `/v1/models` to view available models for your key."
 
 
+_LOCAL_STR_TUPLE_ADAPTER: Final[TypeAdapter[tuple[str, ...]]] = TypeAdapter(tuple[str, ...])
+_LOCAL_STR_DICT_ADAPTER: Final[TypeAdapter[Mapping[str, object]]] = TypeAdapter(Mapping[str, object])
+
+
+def _extract_str_keys(value: object) -> tuple[str, ...]:
+    try:
+        return tuple(_LOCAL_STR_DICT_ADAPTER.validate_python(value).keys())
+    except ValidationError:
+        pass
+    try:
+        return _LOCAL_STR_TUPLE_ADAPTER.validate_python(value)
+    except ValidationError:
+        return ()
+
+
+def _unmatched_local_mode_model(
+    *,
+    requested_model: object,
+    default_deployment: object,
+    patterns: object,
+) -> str | None:
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
+    if not is_local_mode_enabled() or default_deployment is not None or not isinstance(requested_model, str):
+        return None
+    if any(re.match(pattern, requested_model) for pattern in _extract_str_keys(patterns)):
+        return None
+    return requested_model
+
+
+def _sorted_string_names(names: object) -> tuple[str, ...]:
+    return tuple(sorted(_extract_str_keys(names)))
+
+
+def _visible_local_model_names(
+    names: object,
+    user_api_key_dict: UserAPIKeyAuth | None,
+) -> tuple[str, ...]:
+    all_names: Final = _sorted_string_names(names)
+    if user_api_key_dict is None:
+        return all_names
+    key_models: Final = _extract_str_keys(
+        user_api_key_dict.models  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped UserAPIKeyAuth.models
+    )
+    if not key_models or "all-proxy-models" in key_models or "*" in key_models:
+        return all_names
+    allowed: Final = frozenset(key_models)
+    return tuple(name for name in all_names if name in allowed)
+
+
 class ProxyModelNotFoundError(HTTPException):
-    def __init__(self, route: str, model_name: str, retryable_with_model_read_through: bool = True):
+    def __init__(
+        self,
+        route: str,
+        model_name: str,
+        retryable_with_model_read_through: bool = True,
+        available_models: Sequence[str] | None = None,
+    ):
+        from litellm.proxy.local_mode import (
+            format_local_model_not_found_hint,
+            is_local_mode_enabled,
+        )
+
         self.retryable_with_model_read_through: Final = retryable_with_model_read_through
-        self.spend_log_error_message: Final = f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
-        detail: Final = {"error": f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"}
+        use_local_hint: Final = available_models is not None and is_local_mode_enabled()
+        spend_msg: Final = (
+            format_local_model_not_found_hint(route, model_name, available_models)
+            if use_local_hint and available_models is not None
+            else f"{route}: Invalid model name passed in. {_AVAILABLE_MODELS_HINT}"
+        )
+        detail_msg: Final = (
+            spend_msg
+            if use_local_hint
+            else f"{route}: Invalid model name passed in model={model_name}. {_AVAILABLE_MODELS_HINT}"
+        )
+        self.spend_log_error_message: Final = spend_msg
+        detail: Final = {"error": detail_msg}
         super().__init__(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
@@ -1211,7 +1294,10 @@ async def _route_request_single_attempt(
         # Map generationConfig to config parameter for Google GenAI compatibility
         if "generationConfig" in data and "config" not in data:
             data["config"] = data.pop("generationConfig")
-    if "api_key" in data or "api_base" in data:
+    request_fields: Final = _REQUEST_FIELDS.validate_python(data)
+    if not is_blank_credential(request_fields.get("api_key")) or not is_blank_credential(
+        request_fields.get("api_base")
+    ):
         if llm_router is not None:
             return _named_endpoint(llm_router, route_type)(**data)
         else:
@@ -1397,6 +1483,25 @@ async def _route_request_single_attempt(
                 llm_router.settings().default_deployment is not None
                 or len(llm_router.registry().patterns().patterns) > 0
             ):
+                unmatched_local_model: Final = _unmatched_local_mode_model(
+                    requested_model=data["model"],  # pyright: ignore[reportUnknownArgumentType]  # legacy untyped data dict
+                    default_deployment=llm_router.settings().default_deployment,
+                    patterns=llm_router.registry().patterns().patterns,  # pyright: ignore[reportUnknownArgumentType, reportUnknownMemberType]  # legacy untyped router patterns
+                )
+                if unmatched_local_model is not None:
+                    if data["model"] in llm_router.registry().names(kind="deployment_names"):
+                        return _named_endpoint(llm_router, route_type)(**data, specific_deployment=True)
+                    local_route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+                    available_names: Final = _visible_local_model_names(
+                        router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+                        user_api_key_dict,
+                    )
+                    raise ProxyModelNotFoundError(
+                        route=local_route_name,
+                        model_name=unmatched_local_model,
+                        retryable_with_model_read_through=False,
+                        available_models=available_names,
+                    )
                 return _named_endpoint(llm_router, route_type)(**data)
             elif data["model"] in llm_router.registry().names(kind="deployment_names"):
                 # Only match deployment_names if no wildcard matched
@@ -1462,8 +1567,19 @@ async def _route_request_single_attempt(
         return direct_litellm_endpoint()(**direct_litellm_kwargs())
 
     # if no route found then it's a bad request
+    from litellm.proxy.local_mode import is_local_mode_enabled
+
     route_name: Final = ROUTE_ENDPOINT_MAPPING.get(route_type, route_type)
+    local_available_models: Final[tuple[str, ...] | None] = (
+        _visible_local_model_names(
+            router_model_names,  # pyright: ignore[reportUnknownArgumentType]  # legacy router_model_names union
+            user_api_key_dict,
+        )
+        if llm_router is not None and is_local_mode_enabled()
+        else None
+    )
     raise ProxyModelNotFoundError(
         route=route_name,
         model_name=data.get("model", ""),
+        available_models=local_available_models,
     )

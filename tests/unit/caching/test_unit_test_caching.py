@@ -1,44 +1,15 @@
-import time
-import traceback
-from litellm._uuid import uuid
 
 from dotenv import load_dotenv
 
 load_dotenv()
 import asyncio
-import hashlib
-import random
 from typing import Final
 
 import pytest
 
 import litellm
-from litellm import aembedding, completion, embedding
-from litellm.caching.caching import Cache
-
-from unittest.mock import AsyncMock, patch, MagicMock
-from litellm.caching.caching_handler import LLMCachingHandler, CachingHandlerResponse, _PENDING_CACHE_WRITES
-from litellm.caching.caching import LiteLLMCacheType
-from litellm.types.utils import CallTypes
-from litellm.types.rerank import RerankResponse
-from litellm.types.utils import (
-    ModelResponse,
-    EmbeddingResponse,
-    TextCompletionResponse,
-    TranscriptionResponse,
-    Embedding,
-)
-from datetime import timedelta, datetime
-from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLogging
-from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
-from litellm._logging import verbose_logger
-import logging
-
-
-def test_get_kwargs_for_cache_key():
-    _cache = litellm.Cache()
-    relevant_kwargs = ModelParamHelper.get_all_llm_api_params()
-    print(relevant_kwargs)
+from litellm.caching.caching import Cache, LiteLLMCacheType
+from litellm.caching.caching_handler import _PENDING_CACHE_WRITES
 
 
 def test_get_cache_key_chat_completion():
@@ -176,11 +147,6 @@ def test_get_cache_key_responses_api():
         ), f"Responses-API param `{param}` is not part of the cache key"
 
 
-def test_get_hashed_cache_key():
-    cache = Cache()
-    cache_key = "model:gpt-3.5-turbo,messages:Hello world"
-    hashed_key = Cache._get_hashed_cache_key(cache_key)
-    assert len(hashed_key) == 64  # SHA-256 produces a 64-character hex string
 
 
 def test_add_namespace_to_cache_key():

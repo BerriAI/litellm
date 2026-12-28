@@ -57,15 +57,3 @@ class VertexTextToSpeechAudioConfig(TypedDict, total=False):
     audioEncoding: str
     speakingRate: str
     sampleRateHertz: ReadOnly[int]
-
-
-class VertexTextToSpeechRequest(TypedDict, total=False):
-    """
-    Request body for Vertex AI Text-to-Speech API.
-
-    Reference: https://cloud.google.com/text-to-speech/docs/reference/rest/v1/text/synthesize
-    """
-
-    input: VertexTextToSpeechInput
-    voice: VertexTextToSpeechVoice
-    audioConfig: VertexTextToSpeechAudioConfig | None

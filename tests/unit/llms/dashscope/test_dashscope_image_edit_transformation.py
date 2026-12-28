@@ -1,6 +1,7 @@
 import base64
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Final
 
 import httpx
@@ -260,6 +261,85 @@ def test_three_images_are_accepted() -> None:
     assert content == [{"image": PNG_DATA_URI}] * 3 + [{"text": "p"}]
 
 
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+def test_json_image_references_reach_dashscope_as_input_images_and_stay_out_of_parameters(provider: str) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    hosted: Final = "https://images.example.com/circle.png"
+
+    litellm.image_edit(
+        model=f"{provider}/qwen-image-2.0",
+        image=None,
+        images=[{"image_url": PNG_DATA_URI}, {"image_url": hosted}],
+        prompt="p",
+        seed=7,
+        api_key="k",
+        client=_sync_client(seen),
+    )
+
+    (request,) = seen
+    body: Final = json.loads(request.content)
+    assert body["input"]["messages"][0]["content"] == [{"image": PNG_DATA_URI}, {"image": hosted}, {"text": "p"}]
+    assert body["parameters"] == {"seed": 7}
+
+
+def test_uploaded_images_come_before_json_image_references_and_share_the_three_image_limit() -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+    client: Final = _sync_client(seen)
+    reference: Final = {"image_url": "https://images.example.com/circle.png"}
+
+    litellm.image_edit(
+        model="dashscope/qwen-image-2.0", image=PNG, images=[reference], prompt="p", api_key="k", client=client
+    )
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=[PNG, PNG],
+            images=[reference, reference],
+            prompt="p",
+            api_key="k",
+            client=client,
+        )
+
+    (request,) = seen
+    assert json.loads(request.content)["input"]["messages"][0]["content"] == [
+        {"image": PNG_DATA_URI},
+        {"image": reference["image_url"]},
+        {"text": "p"},
+    ]
+    assert "at most 3 input images, got 4" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "images",
+    (
+        [{"file_id": "file-abc"}],
+        [{"image_url": ""}],
+        [{"image_url": 7}],
+        ["https://images.example.com/circle.png"],
+        {"image_url": "https://images.example.com/circle.png"},
+    ),
+)
+def test_a_json_image_reference_dashscope_cannot_load_is_refused_with_a_400_even_under_drop_params(
+    images: object,
+) -> None:
+    seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
+
+    with pytest.raises(litellm.BadRequestError) as refused:
+        litellm.image_edit(
+            model="dashscope/qwen-image-2.0",
+            image=None,
+            images=images,
+            prompt="p",
+            api_key="k",
+            drop_params=True,
+            client=_sync_client(seen),
+        )
+
+    assert refused.value.status_code == 400
+    assert "image_url" in str(refused.value)
+    assert seen == []
+
+
 def test_an_unsupported_openai_param_answers_400_and_is_dropped_under_drop_params() -> None:
     seen: Final[list[httpx.Request]] = []  # mutable-ok: request log
     client: Final = _sync_client(seen)
@@ -425,3 +505,51 @@ def test_a_deployment_token_price_keeps_the_shared_per_image_billing() -> None:
     )
 
     assert cost == pytest.approx(2 * prices.get("input_cost_per_image", 0.0) + prices["output_cost_per_image"])
+
+
+@pytest.mark.parametrize(
+    ("model", "output_cost_per_image"),
+    (
+        ("qwencloud/qwen-image-2.0", 0.035),
+        ("qwencloud/qwen-image-2.0-pro", 0.075),
+        ("qwencloud/qwen-image-3.0", 0.03),
+        ("qwen_ai_platform/qwen-image-2.0", 0.028671),
+        ("qwen_ai_platform/qwen-image-2.0-pro", 0.071676),
+        ("qwen_ai_platform/qwen-image-3.0", 0.024754),
+    ),
+)
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_an_alias_edit_with_no_deployment_price_is_billed_at_the_alias_row_image_price(
+    model: str, output_cost_per_image: float
+) -> None:
+    response: Final = litellm.ImageResponse(data=[{"url": EDITED_URL}, {"url": EDITED_URL}])
+
+    cost: Final = litellm.completion_cost(
+        completion_response=response,
+        model=model,
+        call_type="aimage_edit",
+        custom_llm_provider=model.split("/")[0],
+    )
+
+    assert cost == pytest.approx(2 * output_cost_per_image)
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.parametrize("model", ("qwen-image-2.0", "qwen-image-2.0-pro", "qwen-image-3.0", "qwen-image-3.0-pro"))
+@pytest.mark.usefixtures("local_model_cost_map")
+def test_every_image_model_row_lists_the_image_edits_endpoint(provider: str, model: str) -> None:
+    assert litellm.model_cost[f"{provider}/{model}"]["supported_endpoints"] == [
+        "/v1/images/generations",
+        "/v1/images/edits",
+    ]
+
+
+@pytest.mark.parametrize("provider", ("dashscope", "qwencloud", "qwen_ai_platform"))
+@pytest.mark.parametrize(
+    "matrix", ("provider_endpoints_support.json", "litellm/provider_endpoints_support_backup.json")
+)
+def test_the_provider_support_matrix_says_image_edits_are_supported(provider: str, matrix: str) -> None:
+    repo_root: Final = Path(litellm.__file__).parent.parent
+    endpoints: Final = json.loads((repo_root / matrix).read_text())["providers"][provider]["endpoints"]
+
+    assert endpoints["image_edits"] is True

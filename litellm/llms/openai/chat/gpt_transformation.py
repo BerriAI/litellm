@@ -35,7 +35,11 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     fill_empty_content_on_reasoning_only_assistant_messages,
     get_tool_call_names,
     hoist_images_from_tool_messages,
+    messages_with_file_parts_as_image_urls,
+    strip_litellm_response_only_fields,
+    strip_replayed_tool_call_response_only_fields,
     system_messages_first,
+    with_text_offsets_beside_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -120,18 +124,38 @@ def _pdf_data_url(url: str) -> str:
     return prefetched if prefetched is not None else convert_url_to_base64(url)
 
 
+def _resolved_openai_api_base(api_base: str | None) -> str | None:
+    return api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
+
+
 def targets_openai_hosted_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
     if custom_llm_provider != "openai":
         return False
-    resolved_api_base: Final = (
-        api_base or litellm.api_base or os.getenv("OPENAI_BASE_URL") or os.getenv("OPENAI_API_BASE")
-    )
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
     if not resolved_api_base:
         return True
     hostname: Final = urlparse(resolved_api_base).hostname
     if hostname is None:
         return True
     return hostname == "openai.com" or hostname.endswith(".openai.com")
+
+
+GEMINI_API_HOST: Final = "generativelanguage.googleapis.com"
+VERTEX_AI_GLOBAL_HOST: Final = "aiplatform.googleapis.com"
+VERTEX_AI_REGIONAL_HOST_SUFFIX: Final = "-aiplatform.googleapis.com"
+GENERIC_OPENAI_COMPATIBLE_PROVIDERS: Final = frozenset({"openai", "custom_openai"})
+
+
+def _targets_google_openai_compatible_endpoint(custom_llm_provider: str | None, api_base: str | None) -> bool:
+    if custom_llm_provider not in GENERIC_OPENAI_COMPATIBLE_PROVIDERS:
+        return False
+    resolved_api_base: Final = _resolved_openai_api_base(api_base)
+    if not resolved_api_base:
+        return False
+    hostname: Final = urlparse(resolved_api_base).hostname
+    if hostname is None:
+        return False
+    return hostname in (GEMINI_API_HOST, VERTEX_AI_GLOBAL_HOST) or hostname.endswith(VERTEX_AI_REGIONAL_HOST_SUFFIX)
 
 
 def _roles(messages: Sequence[AllMessageValues]) -> tuple[str, ...]:
@@ -554,6 +578,20 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
 
     # fmt: on
 
+    @staticmethod
+    def _without_litellm_reply_fields(message: AllMessageValues) -> AllMessageValues:
+        stripped: Final = strip_replayed_tool_call_response_only_fields(strip_litellm_response_only_fields(message))
+        return message if stripped == message else stripped
+
+    def _forwards_litellm_reply_fields(self, custom_llm_provider: str | None, api_base: str | None) -> bool:
+        """
+        A custom OpenAI-compatible endpoint can be another LiteLLM proxy, which needs a
+        replayed Claude turn's signed thinking_blocks, so only those routes keep them.
+        """
+        return custom_llm_provider == "custom_openai" or (
+            custom_llm_provider == "openai" and not self._targets_openai_hosted_endpoint(custom_llm_provider, api_base)
+        )
+
     def _transform_messages(
         self, messages: list[AllMessageValues], model: str, is_async: bool = False
     ) -> list[AllMessageValues] | Coroutine[object, object, list[AllMessageValues]]:
@@ -832,19 +870,32 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         request_params: Final = _OBJECT_MAPPING.validate_python(optional_params)
         request_litellm_params: Final = _OBJECT_MAPPING.validate_python(litellm_params)
+        custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
+        api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
+        endpoint_messages: Final = (
+            list(messages_with_file_parts_as_image_urls(messages))
+            if _targets_google_openai_compatible_endpoint(custom_llm_provider, api_base)
+            else messages
+        )
+        raw_transformed_messages: Final = self._transform_messages(
+            messages=list(
+                self._prompt_cache_breakpoints_as_cache_control(
+                    model,
+                    self._prompt_cache_ordered_messages(endpoint_messages, request_litellm_params),
+                    request_params,
+                    request_litellm_params,
+                )
+            ),
+            model=model,
+        )
+        cleaned_messages: Final = (
+            [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
+            if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
+            else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
+        )
         transformed_messages, tools = self._messages_and_tools_in_cache_mark_dialect(
             model=model,
-            messages=self._transform_messages(
-                messages=list(
-                    self._prompt_cache_breakpoints_as_cache_control(
-                        model,
-                        self._prompt_cache_ordered_messages(messages, request_litellm_params),
-                        request_params,
-                        request_litellm_params,
-                    )
-                ),
-                model=model,
-            ),
+            messages=cleaned_messages,
             tools=optional_params.get("tools", []),
             prompt_cache_options=_prompt_cache_options(request_params),
             litellm_params=request_litellm_params,
@@ -1121,6 +1172,12 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         """
         return self._fetch_model_ids(
             api_base=api_base, bearer_token=get_secret_str("OPENAI_API_KEY") if api_key is None else api_key
+        )
+
+    def lists_served_model_ids(self) -> bool:
+        return (
+            type(self).get_models is OpenAIGPTConfig.get_models
+            and type(self).discover_models is OpenAIGPTConfig.discover_models
         )
 
     def discover_models(

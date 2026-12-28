@@ -206,6 +206,19 @@ func resourceLiteLLMMCPServer() *schema.Resource {
 				Elem:        &schema.Schema{Type: schema.TypeString},
 				Description: "List of tool names allowed to be called on this MCP server",
 			},
+			"extra_headers": {
+				Type:        schema.TypeList,
+				Optional:    true,
+				Computed:    true,
+				Elem:        &schema.Schema{Type: schema.TypeString},
+				Description: "List of client request header names forwarded to this MCP server",
+			},
+			"allow_all_keys": {
+				Type:        schema.TypeBool,
+				Optional:    true,
+				Computed:    true,
+				Description: "Whether all virtual keys are allowed to access this MCP server without explicit MCP grants",
+			},
 			"command": {
 				Type:        schema.TypeString,
 				Optional:    true,

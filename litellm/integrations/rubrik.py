@@ -22,6 +22,7 @@ from litellm.integrations.custom_guardrail import (
     ModifyResponseException,
 )
 from litellm.litellm_core_utils.core_helpers import safe_deep_copy
+from litellm.litellm_core_utils.logging_utils import logged_request_messages
 from litellm.litellm_core_utils.model_param_helper import ModelParamHelper
 from litellm.litellm_core_utils.prompt_templates.common_utils import (
     convert_content_list_to_str,
@@ -708,16 +709,6 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
         return RubrikLogger._get_admin_metadata(request_data).get("rac_agent_id")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType, reportArgumentType]  # upstream helper takes and returns a bare dict; caller narrows to str
 
     @staticmethod
-    def _sanitize_proxy_server_request(proxy_server_request: Mapping[str, object] | str | None) -> object:
-        """Allowlist only routing fields (``url``, ``method``) when forwarding
-        ``proxy_server_request`` to an external webhook, dropping inbound
-        ``headers`` (Authorization, Cookie, x-api-key, ...) and the raw
-        request ``body`` so proxy credentials are not exfiltrated."""
-        if not isinstance(proxy_server_request, dict):
-            return proxy_server_request
-        return {key: proxy_server_request[key] for key in ("url", "method") if key in proxy_server_request}
-
-    @staticmethod
     def _resolve_model(request_data: _ResponseSource, call_details: _ModelSource) -> str:
         """Get the model name for the ModifyResponseException."""
         response: Final = request_data.get("response")
@@ -1069,7 +1060,7 @@ class RubrikLogger(CustomGuardrail, CustomBatchLogger):
             "startTime": _start,
             "endTime": _start,
             "completionStartTime": _start,
-            "messages": call_details.get("messages") or (),
+            "messages": logged_request_messages(call_details.get("messages")) or (),
             "metadata": cls._caller_metadata(user_api_key_dict),
             "status": "failure",
         }
