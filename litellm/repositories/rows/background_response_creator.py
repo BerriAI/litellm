@@ -27,7 +27,7 @@ class BackgroundResponseCreatorRowsRepository:
         return await self._repository.forget_creator(response_id)
 
     async def prune_creators(self, created_before: datetime) -> int:
-        return await self._repository.prune_creators(rust_database.utc(created_before))
+        return await self._repository.prune_creators(rust_database.utc_instant(created_before))
 
     async def register_creator(
         self, response_id: str, upstream_url: str, create_context: str, poll_lease_expires_at: datetime
@@ -40,7 +40,7 @@ class BackgroundResponseCreatorRowsRepository:
         return await self._repository.renew_lease(response_id, rust_database.utc(until))
 
     async def take_lease(self, response_id: str, now: datetime, until: datetime) -> int:
-        return await self._repository.take_lease(response_id, rust_database.utc(now), rust_database.utc(until))
+        return await self._repository.take_lease(response_id, rust_database.utc_instant(now), rust_database.utc(until))
 
     async def unleased_creators(
         self, created_after: datetime, now: datetime, *, use_writer: bool = False
@@ -48,8 +48,8 @@ class BackgroundResponseCreatorRowsRepository:
         from prisma.models import LiteLLM_BackgroundResponseCreator
 
         stored: Final = await self._repository.unleased_creators(
-            rust_database.utc(created_after),
-            rust_database.utc(now),
+            rust_database.utc_instant(created_after),
+            rust_database.utc_instant(now),
             use_writer=rust_database.read_from_writer(use_writer),
         )
         return [LiteLLM_BackgroundResponseCreator.model_validate_json(row) for row in stored]

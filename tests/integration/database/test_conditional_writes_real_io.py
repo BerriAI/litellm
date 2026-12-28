@@ -463,6 +463,38 @@ async def test_guardrail_overview_and_detail_keep_run_counts_before_latency_and_
 
 
 @pytest.mark.asyncio
+async def test_one_poller_can_take_an_expired_lease_one_microsecond_after_its_deadline(writer: str) -> None:
+    from litellm.repositories.rows import (
+        BackgroundInteractionSettlementRowsRepository,
+        BackgroundResponseCreatorRowsRepository,
+    )
+
+    owner: Final = uuid.uuid4().hex
+    deadline: Final = datetime(2025, 2, 3, 4, 5, 6, 120000, tzinfo=timezone.utc)
+    expired: Final = deadline + timedelta(microseconds=1)
+    renewal: Final = deadline + timedelta(minutes=1)
+    async with connected_proxy_database(writer) as client:
+        creators: Final = BackgroundResponseCreatorRowsRepository(client)
+        await creators.register_creator(owner, "https://example.invalid", "{}", deadline)
+        creator: Final = await creators.response_creator(owner)
+        assert creator is not None
+        start: Final = creator.created_at - timedelta(seconds=1)
+        assert owner not in {r.response_id for r in await creators.unleased_creators(start, deadline)}
+        assert await creators.take_lease(owner, deadline, renewal) == 0
+        assert owner in {r.response_id for r in await creators.unleased_creators(start, expired)}
+        assert await creators.take_lease(owner, expired, renewal) == 1
+        assert await creators.take_lease(owner, expired, renewal) == 0
+        assert owner not in {r.response_id for r in await creators.unleased_creators(start, expired)}
+
+        settlements: Final = BackgroundInteractionSettlementRowsRepository(client)
+        await settlements.register_interaction(owner, "test", "{}", deadline)
+        assert await settlements.claim_interaction(owner, "first", deadline, None) == 1
+        assert await settlements.claim_interaction(owner, "second", renewal, deadline) == 0
+        assert await settlements.claim_interaction(owner, "second", renewal, expired) == 1
+        assert await settlements.claim_interaction(owner, "third", renewal, expired) == 0
+
+
+@pytest.mark.asyncio
 async def test_a_failed_window_advance_rolls_back_linked_spend_but_replaying_a_paid_page_preserves_new_spend(
     writer: str,
 ) -> None:

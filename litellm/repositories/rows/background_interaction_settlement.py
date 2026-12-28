@@ -22,7 +22,7 @@ class BackgroundInteractionSettlementRowsRepository:
             interaction_id,
             claimed_by,
             rust_database.utc(now),
-            rust_database.utc(expired_before) if expired_before is not None else None,
+            rust_database.utc_instant(expired_before) if expired_before is not None else None,
         )
 
     async def interaction_settlement(
