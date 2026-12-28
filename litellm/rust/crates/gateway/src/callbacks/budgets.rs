@@ -60,7 +60,7 @@ pub(crate) fn counters(
         end_user,
     } = &**identity;
     let key = match credential {
-        Credential::MasterKey | Credential::Jwt { .. } => None,
+        Credential::MasterKey | Credential::DatabaseUnavailable | Credential::Jwt { .. } => None,
         Credential::Key { key, .. } => Some(key),
     };
     let token = identity.hash().map(ToString::to_string);

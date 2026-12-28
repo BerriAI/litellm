@@ -134,7 +134,7 @@ def test_flux2_image_edit_uses_all_reference_fields(model: str, max_reference_im
     ],
 )
 def test_flux2_image_edit_rejects_too_many_references(model: str, reference_images: int):
-    with pytest.raises(ValueError, match=f"at most {reference_images - 1} reference images"):
+    with pytest.raises(litellm.BadRequestError, match=f"at most {reference_images - 1} reference images"):
         AzureFoundryFlux2ImageEditConfig().transform_image_edit_request(
             model=model,
             prompt="Blend every reference",
@@ -162,8 +162,33 @@ def test_flux2_image_edit_reads_a_file_like_reference_image():
 
 
 def test_flux2_image_edit_rejects_a_reference_image_it_cannot_read():
-    with pytest.raises(ValueError, match="Unsupported image type: <class 'str'>"):
+    with pytest.raises(litellm.BadRequestError, match="Unsupported image type: <class 'str'>"):
         _flux2_reference_request("cat.png")
+
+
+@pytest.mark.parametrize(
+    ("prompt", "image", "message"),
+    [
+        (None, b"image", "requires a prompt"),
+        ("Add a red hat", None, "requires a(n|t least one) image"),
+        ("Add a red hat", [], "requires at least one image"),
+        ("Add a red hat", [b"image"] * 9, "at most 8 reference images"),
+        ("Add a red hat", 12345, "Unsupported image type: <class 'int'>"),
+    ],
+    ids=["missing-prompt", "missing-image", "empty-image-list", "too-many-images", "unreadable-image"],
+)
+def test_flux2_image_edit_reports_invalid_input_as_a_400(prompt: str | None, image: object, message: str):
+    with pytest.raises(litellm.BadRequestError, match=message) as error:
+        litellm.image_edit(
+            model="azure_ai/flux-2-pro",
+            prompt=prompt,
+            image=image,
+            api_base="https://example.services.ai.azure.com",
+            api_key="unused",
+        )
+
+    assert error.value.status_code == 400
+    assert error.value.llm_provider == "azure_ai"
 
 
 @pytest.mark.parametrize("dimensions", ({"size": "2048x1024"}, {"width": 2048, "height": 1024}, {"width": "2048", "height": "1024"}))

@@ -6,7 +6,7 @@ from typing import Final, cast
 
 from pydantic import TypeAdapter, ValidationError
 
-from litellm.constants import CONTROL_OPTIONS_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
+from litellm.constants import CONTROL_OPTIONS_KEY, SENT_SESSION_ID_PARAM_KEY, SESSION_ID_FROM_TRACE_ID_PARAM_KEY
 from litellm.litellm_core_utils.core_helpers import SupportsGet, normalize_drop_params, require_get
 from litellm.llms.openai.data_residency import infer_openai_data_residency
 from litellm.types.litellm_params import MAX_CONTROL_INT_DIGITS, ControlOptions
@@ -63,6 +63,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "client_side_timeout",
             "client_side_stream_ttft_timeout",
             "stream_ttft_timeout",
+            "keepalive_timeout",
             "gcs_bucket_name",
             "bucket_name",
             "s3_bucket_name",
@@ -92,6 +93,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "tpm_counts_cached_tokens",
             "use_xai_oauth",
             "chatgpt_auth_file",
+            "anthropic_auth_type",
             "github_copilot_auth_type",
             "litellm_credential_name",
             "github_copilot_host",
@@ -104,6 +106,7 @@ OPTIONAL_KWARGS_KEYS: Final = (
             "responses_api_version",
             "allowed_openai_params",
             PROVIDER_AFFINITY_HEADER_KWARG_KEY,
+            SENT_SESSION_ID_PARAM_KEY,
         }
     )
     | AWS_CREDENTIAL_KWARGS_KEYS
@@ -301,7 +304,7 @@ def get_litellm_params(
         "custom_prompt_dict": custom_prompt_dict,
         "litellm_metadata": litellm_metadata,
         "disable_add_transform_inline_image_block": disable_add_transform_inline_image_block,
-        "drop_params": normalize_drop_params(drop_params),
+        "drop_params": normalize_drop_params(drop_params, best_effort=kwargs.get("best_effort")),
         "prompt_id": prompt_id,
         "prompt_variables": prompt_variables,
         "async_call": async_call,

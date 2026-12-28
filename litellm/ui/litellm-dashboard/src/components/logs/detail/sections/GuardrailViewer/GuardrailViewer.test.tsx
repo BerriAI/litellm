@@ -69,6 +69,13 @@ const ranPostCall: Partial<GuardrailInformation> = {
   duration: 0.25,
 };
 
+const redactedContentFilter: Partial<GuardrailInformation> = {
+  guardrail_name: "cf-precall",
+  guardrail_provider: "litellm_content_filter",
+  guardrail_response: "redacted-by-litellm",
+  masked_entity_count: { blocked_word: 1 },
+};
+
 describe("GuardrailViewer", () => {
   beforeEach(() => {
     vi.resetModules();
@@ -102,6 +109,55 @@ describe("GuardrailViewer", () => {
     expect(badges.length).toBeGreaterThan(0);
     expect(badges[0]).toHaveClass("text-warning");
     expect(screen.queryByText("FAILED")).not.toBeInTheDocument();
+  });
+
+  it("shows no risk badge for a guardrail that reports no score, and keeps a reported score of 0", () => {
+    const data = [
+      makeGuardrailInformation({ guardrail_name: "model-armor-rail", guardrail_provider: "model_armor" }),
+      makeGuardrailInformation({
+        guardrail_name: "cf-rail",
+        guardrail_provider: "litellm_content_filter",
+        risk_score: 0,
+      }),
+    ];
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    expect(screen.getAllByText("Risk 0/10")).toHaveLength(1);
+  });
+
+  it("shows only a backend risk score on intervened and flagged rows, and none on a provider error", () => {
+    const contentFilterBlock: Partial<GuardrailInformation> = {
+      guardrail_name: "cf-block",
+      guardrail_status: "guardrail_intervened",
+      guardrail_provider: "litellm_content_filter",
+      risk_score: 10,
+    };
+    const codeExecutionBlock: Partial<GuardrailInformation> = {
+      guardrail_name: "code-block",
+      guardrail_status: "guardrail_intervened",
+      guardrail_provider: "block_code_execution",
+      confidence_score: 0.9,
+    };
+    const customCodeFlag: Partial<GuardrailInformation> = {
+      guardrail_name: "cc-flag",
+      guardrail_status: "guardrail_flagged",
+      guardrail_provider: "custom_code",
+      risk_score: 7,
+    };
+    const contentFilterError: Partial<GuardrailInformation> = {
+      guardrail_name: "cf-error",
+      guardrail_status: "guardrail_failed_to_respond",
+      guardrail_provider: "litellm_content_filter",
+      risk_score: 0,
+    };
+    const data = [contentFilterBlock, codeExecutionBlock, customCodeFlag, contentFilterError].map(
+      makeGuardrailInformation,
+    );
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    expect(screen.getAllByText(/^Risk \d/).map((badge) => badge.textContent)).toEqual(["Risk 10/10", "Risk 7/10"]);
+    expect(screen.getAllByText("INTERVENED")).toHaveLength(2);
+    expect(screen.getByText("FAILED")).toBeInTheDocument();
   });
 
   it("renders not_run as NOT RUN (muted) and keeps it out of the evaluated and passed counts", async () => {
@@ -238,6 +294,38 @@ describe("GuardrailViewer", () => {
     await waitFor(() => {
       expect(screen.queryByText("EMAIL_ADDRESS: 2")).not.toBeInTheDocument();
     });
+  });
+
+  it("expands a content-filter entry whose match_details and classification were redacted to a string", async () => {
+    const user = userEvent.setup();
+    const data = {
+      ...makeGuardrailInformation(redactedContentFilter),
+      match_details: "redacted-by-litellm",
+      classification: "redacted-by-litellm",
+    };
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("cf-precall"));
+
+    expect(screen.getByText("blocked_word: 1")).toBeInTheDocument();
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText("Classification")).not.toBeInTheDocument();
+  });
+
+  it("still renders structured match_details and classification after expanding", async () => {
+    const user = userEvent.setup();
+    const data = {
+      ...makeGuardrailInformation({ guardrail_name: "cf-precall", guardrail_provider: "litellm_content_filter" }),
+      match_details: [{ type: "blocked_word", detection_method: "keyword", action_taken: "MASK", snippet: "projectx" }],
+      classification: { category: "trade-secret", confidence: 0.9 },
+    };
+    renderWithProviders(<GuardrailViewer data={data} />);
+
+    await user.click(screen.getByText("cf-precall"));
+
+    expect(within(screen.getByRole("table")).getByText("MASK")).toBeInTheDocument();
+    expect(screen.getByText("trade-secret")).toBeInTheDocument();
+    expect(screen.getByText("90%")).toBeInTheDocument();
   });
 
   it("defaults to presidio provider when guardrail_provider is undefined", async () => {

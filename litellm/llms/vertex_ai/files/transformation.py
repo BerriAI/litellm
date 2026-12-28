@@ -92,6 +92,7 @@ from litellm.llms.vertex_ai.gemini.vertex_and_google_ai_studio_gemini import (
 )
 from litellm.llms.vertex_ai.gemini_embeddings.batch_embed_content_transformation import (
     embed_content_config_fields,
+    inputs_per_embedding,
     transform_openai_input_gemini_embed_content,
     vertex_batch_row_audio_track_extraction_enabled,
 )
@@ -110,7 +111,7 @@ from litellm.types.llms.openai import (
     OpenAIFilesPurpose,
     PathLike,
 )
-from litellm.types.llms.vertex_ai import GcsBucketResponse, GeminiEmbeddingElement, GeminiEmbeddingInput
+from litellm.types.llms.vertex_ai import GcsBucketResponse
 from litellm.types.utils import (
     Embedding,
     EmbeddingResponse,
@@ -726,30 +727,6 @@ def _is_responses_batch_entry(openai_entry: Mapping[str, object]) -> bool:
     return path == "responses" or path.endswith("/responses")
 
 
-def _own_embedding_input(
-    element: GeminiEmbeddingElement | list[str] | list[GeminiEmbeddingElement],
-) -> GeminiEmbeddingInput:
-    if isinstance(element, (str, list)):
-        return element
-    file_block_alone: Final[list[GeminiEmbeddingElement]] = [element]
-    return file_block_alone
-
-
-def _openai_embedding_input_elements(
-    embedding_input: GeminiEmbeddingInput,
-) -> tuple[GeminiEmbeddingInput, ...]:
-    """
-    Split an OpenAI `input` into the elements that each get their own embedding.
-
-    A string or a file content block is one embedding, a flat array is one embedding
-    per element, and a nested array is one combined embedding per inner array,
-    matching the online `batchEmbedContents` path.
-    """
-    if isinstance(embedding_input, list):
-        return tuple(_own_embedding_input(element) for element in embedding_input)
-    return (embedding_input,)
-
-
 def _vertex_batch_embeddings_key(custom_id: str, index: int, total: int) -> str:
     """
     The top-level `key` Vertex echoes back on an embeddings row.
@@ -825,7 +802,7 @@ def _openai_batch_jsonl_entry_to_vertex_embeddings_rows(
     if embedding_input is None:
         raise ValueError("`input` is required on /v1/embeddings batch requests, but was not provided")
 
-    elements = _openai_embedding_input_elements(embedding_input)
+    elements = inputs_per_embedding(embedding_input)
     if not elements:
         raise ValueError("`input` on /v1/embeddings batch requests must not be empty")
 

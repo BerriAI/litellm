@@ -1,9 +1,38 @@
 import React from "react";
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { renderWithProviders } from "@/../tests/test-utils";
 import userEvent from "@testing-library/user-event";
+import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import AgentsPanel from "./AgentsPanel";
+import { toAgent } from "@/components/agents/types";
 import * as networking from "@/components/networking";
+
+// The adapter's reset also runs on later renders, where it can drop a filter change.
+const render: typeof renderWithProviders = (ui, options) =>
+  renderWithProviders(ui, { resetUrlUpdateQueueOnMount: false, ...options });
+
+const uiConfig = vi.hoisted(() => ({ agent_discovery_enabled: false }));
+const configLoading = vi.hoisted(() => ({ current: false }));
+vi.mock("@/app/(dashboard)/hooks/uiConfig/useUIConfig", () => ({
+  useUIConfig: () => ({ data: configLoading.current ? undefined : uiConfig, isLoading: configLoading.current }),
+}));
+
+type DiscoveredProps = {
+  canWrite: boolean;
+  agents: { agent_name: string }[];
+  onOpenAgent: (agentId: string) => void;
+};
+
+vi.mock("./DiscoveredAgents", () => ({
+  DiscoveredAgents: ({ canWrite, agents, onOpenAgent }: DiscoveredProps) => (
+    <>
+      <div>{canWrite ? "Cloud inventory" : "Read-only cloud inventory"}</div>
+      <div>Linkable: {agents.map((a) => a.agent_name).join()}</div>
+      <button onClick={() => onOpenAgent("agent-1")}>Open match</button>
+    </>
+  ),
+}));
 
 vi.mock("@/components/networking", () => ({
   getAgentsList: vi.fn().mockResolvedValue({ agents: [] }),
@@ -14,15 +43,146 @@ vi.mock("./add_agent_form", () => ({
   default: () => <div data-testid="add-agent-form" />,
 }));
 
+vi.mock("./AgentChanges", () => ({
+  default: ({ onDeployed }: { onDeployed: (agentId: string) => void }) => (
+    <button onClick={() => onDeployed("agent-1")}>Deploy</button>
+  ),
+}));
+
 vi.mock("./agent_info", () => ({
   default: () => <div data-testid="agent-info" />,
 }));
 
 describe("AgentsPanel", () => {
   beforeEach(() => {
+    uiConfig.agent_discovery_enabled = false;
+    configLoading.current = false;
     // mockReset (not mockClear) so an unconsumed *Once queue cannot leak into the next test
     vi.mocked(networking.getAgentsList).mockReset().mockResolvedValue({ agents: [] });
     vi.mocked(networking.deleteAgentCall).mockReset().mockResolvedValue({});
+  });
+
+  it.each([
+    ["proxy_admin", false, "Cloud inventory"],
+    ["Admin", true, "Read-only cloud inventory"],
+  ])(
+    "switches %s (view only: %s) between registered and discovered agents",
+    async (userRole, isViewOnly, inventory) => {
+      uiConfig.agent_discovery_enabled = true;
+      const user = userEvent.setup();
+      render(<AgentsPanel accessToken="test-token" userRole={userRole} isViewOnly={isViewOnly} />);
+      await user.click(await screen.findByRole("tab", { name: "Discovered" }));
+      expect(await screen.findByText(inventory)).toBeVisible();
+      expect(screen.queryByRole("switch")).not.toBeInTheDocument();
+      await user.click(screen.getByRole("tab", { name: "Registered" }));
+      expect(await screen.findByRole("switch")).toBeVisible();
+    },
+  );
+
+  it("still links agents the health check hid", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const fields = {
+      agent_id: "agent-1",
+      agent_name: "billing-assistant",
+      litellm_params: {},
+      agent_card_params: {},
+      enabled: true,
+      execution_mode: "autonomous",
+      identity_managed: false,
+      jwt_auth_configured: false,
+    } as const;
+    const billing = toAgent(fields);
+    vi.mocked(networking.getAgentsList).mockImplementation(async (_, healthCheck) => ({
+      agents: healthCheck ? [] : [billing],
+    }));
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    await user.click(await screen.findByRole("switch"));
+    await waitFor(() => expect(screen.queryByText("billing-assistant")).not.toBeInTheDocument());
+    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    expect(await screen.findByText("Linkable: billing-assistant")).toBeVisible();
+  });
+
+  it("keeps change requests on the registered view when discovery is on too", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" proposerId="sam" />);
+    expect(await screen.findByRole("button", { name: "Deploy" })).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    expect(await screen.findByText("Cloud inventory")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Deploy" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "Registered" }));
+    expect(await screen.findByRole("button", { name: "Deploy" })).toBeVisible();
+  });
+
+  it("opens a discovered link without showing the registered agents first", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    configLoading.current = true;
+    const panel = <AgentsPanel accessToken="test-token" userRole="proxy_admin" />;
+    const { rerender } = render(panel, { searchParams: "?discovered=true" });
+    await waitFor(() => expect(networking.getAgentsList).toHaveBeenCalled());
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+    expect(screen.queryByText("Add New Agent")).not.toBeInTheDocument();
+    configLoading.current = false;
+    rerender(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    expect(await screen.findByText("Cloud inventory")).toBeVisible();
+  });
+
+  it("returns to the agent list after leaving an open agent for the discovered view", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const billing: Parameters<typeof toAgent>[0] = {
+      agent_id: "agent-1",
+      agent_name: "Billing",
+      litellm_params: { model: "gpt-4" },
+      agent_card_params: {},
+      enabled: true,
+      execution_mode: "autonomous",
+      identity_managed: false,
+      jwt_auth_configured: false,
+    };
+    vi.mocked(networking.getAgentsList).mockResolvedValue({ agents: [toAgent(billing)] });
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />);
+    await user.click(await screen.findByRole("button", { name: "agent-1" }));
+    expect(await screen.findByTestId("agent-info")).toBeVisible();
+    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    await user.click(await screen.findByRole("tab", { name: "Registered" }));
+    expect(await screen.findByRole("table")).toBeVisible();
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["the flag is off", false, "proxy_admin"],
+    ["the user is not an administrator", true, "internal_user"],
+  ])("hides discovery when %s", async (_, enabled, userRole) => {
+    uiConfig.agent_discovery_enabled = enabled;
+    render(<AgentsPanel accessToken="test-token" userRole={userRole} />, { searchParams: "?discovered=true" });
+    expect(await screen.findByRole("switch")).toBeVisible();
+    expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Discovered|Registered/ })).not.toBeInTheDocument();
+    expect(screen.queryByText("Cloud inventory")).not.toBeInTheDocument();
+  });
+
+  it("opens a matched agent on the Registered tab", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />, { searchParams: "?discovered=true" });
+    await user.click(await screen.findByRole("button", { name: "Open match" }));
+    expect(await screen.findByTestId("agent-info")).toBeVisible();
+    expect(screen.getByRole("tab", { name: "Registered" })).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("keeps the chosen tab in the URL", async () => {
+    uiConfig.agent_discovery_enabled = true;
+    const user = userEvent.setup();
+    const onUrlUpdate = vi.fn<OnUrlUpdateFunction>();
+    render(<AgentsPanel accessToken="test-token" userRole="proxy_admin" />, { onUrlUpdate });
+    expect(screen.getByRole("tab", { name: "Registered" })).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("tab", { name: "Discovered" }));
+    expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("?discovered=true");
+    expect(screen.getByRole("tab", { name: "Discovered" })).toHaveAttribute("aria-selected", "true");
+    await user.click(screen.getByRole("tab", { name: "Registered" }));
+    expect(onUrlUpdate.mock.lastCall?.[0].queryString).toBe("");
   });
 
   it("should render the Agents panel title", () => {
@@ -290,5 +450,17 @@ describe("AgentsPanel", () => {
     await act(async () => {
       resolveRefetch({ agents });
     });
+  });
+
+  it("closes the page of an agent once a change to it is deployed", async () => {
+    vi.mocked(networking.getAgentsList).mockResolvedValue({
+      agents: [{ agent_id: "agent-1", agent_name: "Invoice reader", litellm_params: {} }],
+    } as never);
+    render(<AgentsPanel accessToken="test-token" userRole="Admin" proposerId="sam" />);
+    await userEvent.click(await screen.findByText("agent-1"));
+
+    await userEvent.click(screen.getByRole("button", { name: "Deploy" }));
+
+    expect(screen.queryByTestId("agent-info")).not.toBeInTheDocument();
   });
 });
