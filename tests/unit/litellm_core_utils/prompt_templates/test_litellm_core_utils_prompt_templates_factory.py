@@ -5267,6 +5267,71 @@ def test_bedrock_tools_pt_keeps_anthropic_input_schema_tools():
     assert names == ["lookup"]
 
 
+@pytest.mark.parametrize("role", ["tool", "function"])
+@pytest.mark.parametrize(
+    ("payload", "expected_cache"),
+    [
+        pytest.param({"content": "file1"}, {}, id="string"),
+        pytest.param({"content": [{"type": "text", "text": "file1"}]}, {}, id="single-text"),
+        pytest.param({"content": [{"type": "text", "text": "file1", "cache_control": None}]}, {}, id="null-cache"),
+        pytest.param(
+            {"content": [{"type": "text", "text": "file1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+            {"cache_control": {"type": "ephemeral", "ttl": "1h"}},
+            id="block-cache",
+        ),
+        pytest.param(
+            {
+                "content": [{"type": "text", "text": "file1", "cache_control": {"type": "ephemeral", "ttl": "1h"}}],
+                "cache_control": {"type": "ephemeral", "ttl": "5m"},
+            },
+            {"cache_control": {"type": "ephemeral", "ttl": "5m"}},
+            id="message-cache-wins",
+        ),
+    ],
+)
+def test_anthropic_tool_result_text_stays_a_string_across_cache_breakpoints(
+    role: str, payload: Message, expected_cache: Message
+) -> None:
+    result: Final = convert_to_anthropic_tool_result(
+        {"role": role, "name": "read_file", "tool_call_id": "call_1", **payload}
+    )
+
+    assert result == {"type": "tool_result", "tool_use_id": "call_1", "content": "file1", **expected_cache}
+
+
+@pytest.mark.parametrize(
+    "blocks",
+    [
+        [{"type": "text", "text": "file1", "citations": [], "cache_control": {"type": "ephemeral"}}],
+        [{"type": "text", "text": "file1", "cache_control": {"type": "ephemeral"}}, {"type": "text", "text": "file2"}],
+    ],
+    ids=["metadata", "multiple-text"],
+)
+def test_anthropic_tool_result_keeps_structured_text_blocks(blocks: list[Message]) -> None:
+    result: Final = convert_to_anthropic_tool_result(
+        {"role": "tool", "tool_call_id": "call_1", "content": deepcopy(blocks)}
+    )
+
+    assert result == {"type": "tool_result", "tool_use_id": "call_1", "content": blocks}
+
+
+def test_anthropic_tool_result_keeps_file_data_in_a_document_block() -> None:
+    pdf: Final = "JVBERi0xLjQKJeLjz9MK"
+    result: Final = convert_to_anthropic_tool_result(
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": [{"type": "file", "file": {"file_data": f"data:application/pdf;base64,{pdf}"}}],
+        }
+    )
+
+    assert result == {
+        "type": "tool_result",
+        "tool_use_id": "call_1",
+        "content": [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": pdf}}],
+    }
+
+
 def test_convert_to_anthropic_tool_result_image_with_cache_control():
     """
     Test that cache_control is properly applied to image content in tool results.
