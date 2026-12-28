@@ -303,7 +303,6 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     click.echo(f"Connected {name}. Models: {', '.join(starmap(_served, chosen.items()))}. {_SYNC_HINT}")
     for model, wildcard in _replaced_wildcards(tuple(map(str.strip, models)), deployments, subscriptions):
         click.echo(f"{model} was served by the {wildcard} group. Requests for {model} now go only to {name}.")
-    click.echo("Anthropic decides which clients and models a subscription covers, and can answer 429 for one.")
 
 
 def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, paste: bool) -> None:

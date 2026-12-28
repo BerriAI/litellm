@@ -565,7 +565,7 @@ lite claude disconnect work                          # remove the credential and
 - The token lasts one year and Claude Code offers no way to refresh it, so run `reconnect` before it expires. The date shown counts from when you connected, so a token pasted later can expire sooner
 - `disconnect` does not revoke the token at Anthropic. Do that in your Claude account
 
-LiteLLM sends the token as a plain Bearer token and does not present itself as Claude Code. Anthropic decides which clients and models a subscription covers, and can answer 429 for one. Its terms also limit using or sharing a subscription outside its own apps, so check them before you connect one. For shared or production traffic use an Anthropic API key, Bedrock, Vertex AI or Microsoft Foundry.
+LiteLLM sends the token as a plain Bearer token and does not present itself as Claude Code. Each request says it comes from LiteLLM. Haiku 5.5, Sonnet 5.6, Opus 5.6 and `claude-fable-5` all answered this way on a Claude subscription when this was written. Anthropic decides what a plan covers, so a model outside yours returns its error as is. Its terms also limit using or sharing a subscription outside its own apps, so check them before you connect one. For shared or production traffic use an Anthropic API key, Bedrock, Vertex AI or Microsoft Foundry.
 
 To run Claude Code on your own subscription without storing a token, use `lite claude --subscription`. To pass one of the words above to Claude Code as a prompt, put `--` first, as in `lite claude -- status`.
 
