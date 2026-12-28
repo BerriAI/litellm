@@ -62,7 +62,7 @@ class GoogleImageGenConfig(BaseImageGenerationConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         params: Final = {key: value for key, value in non_default_params.items() if key not in optional_params}
-        image_params: Final = map_gemini_image_params(params, model, drop_params)
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "gemini")
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model, "gemini")
         image_config: Final = gemini_image_config(image_params)

@@ -61,10 +61,13 @@ ROW_CONFIG_TYPES: Final[Mapping[str, RowConfigType]] = MappingProxyType(
             MappingProxyType(
                 _prefixed(
                     "gemini",
+                    "image_aspect_ratios",
+                    "image_sizes",
                     "max_image_size",
                     "requires_thought_signature",
                     "supports_function_call_id",
                     "supports_integer_enums",
+                    "supports_custom_image_size",
                     "supports_penalty_parameters",
                     "supports_response_json_schema",
                     "uses_thinking_level",

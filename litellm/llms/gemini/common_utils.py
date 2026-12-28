@@ -347,6 +347,24 @@ def _gemini_max_image_size(model: str) -> object:
     )
 
 
+_NO_ROW: Final[Mapping[str, object]] = MappingProxyType({})
+
+
+def gemini_image_row(model: str, llm_provider: str) -> Mapping[str, object]:
+    name: Final = model.rsplit("/", 1)[-1]
+    catalog: Final = cast(  # cast-ok: the published catalog contains model rows
+        Mapping[str, Mapping[str, object]], model_cost_table.published()
+    )
+    return next(
+        (
+            with_row_configs(row, registered=_registered_fields(row))
+            for candidate in (f"{llm_provider}/{name}", model, name)
+            if (row := catalog.get(candidate)) is not None
+        ),
+        _NO_ROW,
+    )
+
+
 class GeminiError(BaseLLMException):
     pass
 

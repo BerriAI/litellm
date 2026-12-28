@@ -72,7 +72,7 @@ class GeminiImageEditConfig(BaseImageEditConfig):
         drop_params: bool,
     ) -> dict[str, object]:
         params: Final[Mapping[str, object]] = image_edit_optional_params
-        image_params: Final = map_gemini_image_params(params, model, drop_params)
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "gemini")
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model, "gemini")
         references: Final = image_reference_urls(params, drop_params)

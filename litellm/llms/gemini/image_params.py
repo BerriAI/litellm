@@ -13,18 +13,20 @@ from litellm.litellm_core_utils.core_helpers import camel_case_keys
 from litellm.llms.gemini.common_utils import (
     GEMINI_IMAGE_ASPECT_RATIOS,
     GEMINI_IMAGE_SIZE_TO_ASPECT_RATIO,
+    gemini_image_row,
     map_openai_size_to_gemini_image_config,
 )
 from litellm.types.images.main import IMAGE_CONFIG_FIELDS, UnsupportedImageParam
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
 
 _JSON_OBJECT: Final = TypeAdapter(Mapping[str, object], config=ConfigDict(hide_input_in_errors=True))
+_STRINGS: Final = TypeAdapter(tuple[str, ...])
 _EMPTY: Final[Mapping[str, object]] = MappingProxyType({})
 _FLAT_IMAGE_SETTINGS: Final = MappingProxyType(
     {"aspectRatio": ("aspectRatio", "aspect_ratio"), "imageSize": ("imageSize", "image_size")}
 )
-# Every form Google's 400s list as an accepted imageSize on some Gemini model (2026-12-28)
-_GEMINI_IMAGE_SIZE_TIERS: Final = frozenset(("512", "512P", "512PX", "1K", "2K", "4K", "8K"))
+_GEMINI_IMAGE_SIZE_TIERS: Final = ("512", "1K", "2K", "4K", "8K")
+_GEMINI_IMAGE_SIZE_ALIASES: Final = MappingProxyType({"512P": "512", "512PX": "512"})
 _GEMINI_IMAGE_SIZE_DIMENSIONS: Final = re.compile(r"[1-9][0-9]*x[1-9][0-9]*")
 _OPENAI_IMAGE_PARAM_NO_OPS: Final = MappingProxyType(
     {"background": ("auto", "opaque"), "moderation": ("auto",), "output_compression": (100,)}
@@ -97,19 +99,29 @@ def _flat_image_settings(params: Mapping[str, object]) -> Mapping[str, object]:
     }
 
 
-def _is_gemini_image_setting(field: str, value: object) -> bool:
+def _listed(row: Mapping[str, object], field: str, default: tuple[str, ...]) -> tuple[str, ...]:
+    values: Final = row.get(field)
+    return _STRINGS.validate_python(values) if isinstance(values, (list, tuple)) else default
+
+
+def _is_gemini_image_setting(field: str, value: object, row: Mapping[str, object]) -> bool:
     if not isinstance(value, str):
         return False
     if field == "aspectRatio":
-        return value in GEMINI_IMAGE_ASPECT_RATIOS
-    return value.upper() in _GEMINI_IMAGE_SIZE_TIERS or _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None
+        return value in _listed(row, "gemini_image_aspect_ratios", tuple(GEMINI_IMAGE_ASPECT_RATIOS))
+    if _GEMINI_IMAGE_SIZE_DIMENSIONS.fullmatch(value) is not None:
+        return row.get("gemini_supports_custom_image_size") is not False
+    tier: Final = _GEMINI_IMAGE_SIZE_ALIASES.get(value.upper(), value.upper())
+    return tier in _listed(row, "gemini_image_sizes", _GEMINI_IMAGE_SIZE_TIERS)
 
 
-def _usable_image_settings(config: Mapping[str, object], drop_params: bool) -> Mapping[str, object]:
+def _usable_image_settings(
+    config: Mapping[str, object], drop_params: bool, row: Mapping[str, object]
+) -> Mapping[str, object]:
     return {
         key: value
         for key, value in config.items()
-        if not drop_params or key not in _FLAT_IMAGE_SETTINGS or _is_gemini_image_setting(key, value)
+        if not drop_params or key not in _FLAT_IMAGE_SETTINGS or _is_gemini_image_setting(key, value, row)
     }
 
 
@@ -130,7 +142,7 @@ def _openai_image_param_rejection(params: Mapping[str, object]) -> UnsupportedIm
 
 
 def map_gemini_image_params(
-    params: Mapping[str, object], model: str, drop_params: bool
+    params: Mapping[str, object], model: str, drop_params: bool, llm_provider: str
 ) -> Mapping[str, object] | UnsupportedImageParam:
     image_configs: Final = tuple(
         (alias, _image_config_object(params[alias])) for alias in IMAGE_CONFIG_FIELDS if alias in params
@@ -145,12 +157,13 @@ def map_gemini_image_params(
     if openai_param_rejection is not None and not drop_params:
         return openai_param_rejection
     mapped_configs: Final = tuple(config for _, config in image_configs if config is not None)
+    row: Final = gemini_image_row(model, llm_provider) if drop_params else _EMPTY
     explicit_config: Final = _usable_image_settings(
-        dict(chain.from_iterable(config.items() for config in reversed(mapped_configs))), drop_params
+        dict(chain.from_iterable(config.items() for config in reversed(mapped_configs))), drop_params, row
     )
     return {
         **{key: value for key, value in (size_config or _EMPTY).items() if key not in explicit_config},
-        **_usable_image_settings(_flat_image_settings(params), drop_params),
+        **_usable_image_settings(_flat_image_settings(params), drop_params, row),
         **({"imageConfig": dict(explicit_config)} if explicit_config else {}),
     }
 

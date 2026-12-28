@@ -522,7 +522,7 @@ def test_gemini_edit_merges_size_image_config_and_flat_settings(
     assert _sent_edit_image_config(model, **params) == image_config
 
 
-@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize("model", ("gemini/gemini-unlisted-image", "vertex_ai/gemini-unlisted-image"))
 @pytest.mark.parametrize(
     ("params", "image_config"),
     (
@@ -535,3 +535,25 @@ def test_gemini_edit_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_unde
     model: str, params: Mapping[str, object], image_config: object
 ) -> None:
     assert _sent_edit_image_config(model, **params, drop_params=True) == image_config
+
+
+@pytest.mark.parametrize("model", ("gemini/gemini-listed-image", "vertex_ai/gemini-listed-image"))
+def test_gemini_edit_drops_a_setting_the_models_cost_map_row_does_not_list_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": model.split("/", 1)[0],
+            "mode": "image_generation",
+            "gemini_image_aspect_ratios": ["1:1"],
+            "gemini_image_sizes": ["1K"],
+            "gemini_supports_custom_image_size": False,
+        },
+    )
+
+    assert _sent_edit_image_config(model, aspect_ratio="1:8", image_size="1K", drop_params=True) == {"imageSize": "1K"}
+    assert _sent_edit_image_config(model, aspect_ratio="1:1", image_size="1536x1024", drop_params=True) == {
+        "aspectRatio": "1:1"
+    }

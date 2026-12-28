@@ -1350,6 +1350,18 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "gemini_supports_penalty_parameters": {"type": "boolean"},
             "gemini_uses_thinking_level": {"type": "boolean"},
             "gemini_max_image_size": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},
+            "gemini_image_sizes": {
+                "type": "array",
+                "items": {"type": "string", "enum": ["512", "1K", "2K", "4K", "8K"]},
+            },
+            "gemini_image_aspect_ratios": {
+                "type": "array",
+                "items": {
+                    "type": "string",
+                    "enum": ["1:1", "1:4", "1:8", "2:3", "3:2", "3:4", "4:1", "4:3", "4:5", "5:4", "8:1", "9:16", "16:9", "21:9"],
+                },
+            },
+            "gemini_supports_custom_image_size": {"type": "boolean"},
             "gemini_supports_integer_enums": {"type": "boolean"},
             "gemini_requires_thought_signature": {"type": "boolean"},
             "gemini_uses_v1alpha_api": {"type": "boolean"},

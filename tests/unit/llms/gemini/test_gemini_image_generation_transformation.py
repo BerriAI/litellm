@@ -600,7 +600,10 @@ def test_gemini_image_generation_merges_size_image_config_and_flat_settings(
     assert _sent_image_config(model, **params) == image_config
 
 
-@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+_UNLISTED_IMAGE_ROUTES: Final = ("gemini/gemini-unlisted-image", "vertex_ai/gemini-unlisted-image")
+
+
+@pytest.mark.parametrize("model", _UNLISTED_IMAGE_ROUTES)
 @pytest.mark.parametrize(
     ("params", "image_config"),
     (
@@ -612,15 +615,16 @@ def test_gemini_image_generation_merges_size_image_config_and_flat_settings(
         ({"size": "2048x2048", "aspect_ratio": "banana"}, {"aspectRatio": "1:1", "imageSize": "2K"}),
         ({"size": "2048x2048", "imageConfig": {"aspectRatio": "banana"}}, {"aspectRatio": "1:1", "imageSize": "2K"}),
         ({"image_size": "1536x1024", "aspect_ratio": "3:2"}, {"aspectRatio": "3:2", "imageSize": "1536x1024"}),
+        ({"image_size": "2k", "aspect_ratio": "1:8"}, {"aspectRatio": "1:8", "imageSize": "2k"}),
     ),
 )
-def test_gemini_image_generation_drops_an_aspect_ratio_or_image_size_gemini_cannot_take_under_drop_params(
+def test_gemini_image_generation_drops_only_a_malformed_setting_for_a_model_without_listed_limits(
     model: str, params: Mapping[str, object], image_config: object
 ) -> None:
     assert _sent_image_config(model, **params, drop_params=True) == image_config
 
 
-@pytest.mark.parametrize("model", _GEMINI_IMAGE_ROUTES)
+@pytest.mark.parametrize("model", _UNLISTED_IMAGE_ROUTES)
 def test_gemini_image_generation_sends_an_unknown_aspect_ratio_as_asked_without_drop_params(model: str) -> None:
     assert _sent_image_config(model, aspect_ratio="landscape_16_9", image_size="3K") == {
         "aspectRatio": "landscape_16_9",
@@ -628,18 +632,45 @@ def test_gemini_image_generation_sends_an_unknown_aspect_ratio_as_asked_without_
     }
 
 
-@pytest.mark.parametrize("prefix", ("gemini/", "vertex_ai/"))
+def _list_image_limits(monkeypatch: pytest.MonkeyPatch, model: str, aspect_ratios: tuple[str, ...]) -> None:
+    monkeypatch.setitem(
+        litellm.model_cost,
+        model,
+        {
+            "litellm_provider": model.split("/", 1)[0],
+            "mode": "image_generation",
+            "gemini_image_aspect_ratios": list(aspect_ratios),
+            "gemini_image_sizes": ["512", "1K", "2K"],
+            "gemini_supports_custom_image_size": False,
+        },
+    )
+
+
 @pytest.mark.parametrize(
-    ("model", "params", "image_config"),
+    ("params", "image_config"),
     (
-        ("gemini-2.5-flash-image", {"aspect_ratio": "1:8"}, {"aspectRatio": "1:8"}),
-        ("gemini-3-pro-image", {"aspect_ratio": "4:1", "image_size": "8K"}, {"aspectRatio": "4:1", "imageSize": "8K"}),
-        ("gemini-nano-banana-3", {"image_size": "512"}, {"imageSize": "512"}),
-        ("gemini-nano-banana-3", {"image_size": "2k"}, {"imageSize": "2k"}),
-        ("gemini-3.1-flash-image", {"image_size": "512px"}, {"imageSize": "512px"}),
+        ({"aspect_ratio": "1:8", "image_size": "4K"}, None),
+        ({"aspect_ratio": "16:9", "image_size": "2k"}, {"aspectRatio": "16:9", "imageSize": "2k"}),
+        ({"image_size": "512px"}, {"imageSize": "512px"}),
+        ({"image_size": "1536x1024"}, None),
+        ({"imageConfig": {"aspectRatio": "1:8", "imageSize": "8K"}}, None),
+        ({"size": "4096x4096", "image_size": "4K"}, {"aspectRatio": "1:1", "imageSize": "4K"}),
     ),
 )
-def test_gemini_image_generation_leaves_a_well_formed_setting_to_google_under_drop_params(
-    prefix: str, model: str, params: Mapping[str, object], image_config: object
+def test_gemini_image_generation_drops_a_setting_the_models_cost_map_row_does_not_list_under_drop_params(
+    monkeypatch: pytest.MonkeyPatch, params: Mapping[str, object], image_config: object
 ) -> None:
-    assert _sent_image_config(prefix + model, **params, drop_params=True) == image_config
+    _list_image_limits(monkeypatch, "gemini/gemini-listed-image", ("1:1", "16:9"))
+
+    assert _sent_image_config("gemini/gemini-listed-image", **params, drop_params=True) == image_config
+    assert _sent_image_config("gemini/gemini-listed-image", **params) is not None
+
+
+def test_gemini_image_generation_reads_the_limits_of_the_route_it_serves(monkeypatch: pytest.MonkeyPatch) -> None:
+    _list_image_limits(monkeypatch, "gemini/gemini-listed-image", ("1:1",))
+    _list_image_limits(monkeypatch, "vertex_ai/gemini-listed-image", ("1:1", "1:8"))
+
+    assert _sent_image_config("gemini/gemini-listed-image", aspect_ratio="1:8", drop_params=True) is None
+    assert _sent_image_config("vertex_ai/gemini-listed-image", aspect_ratio="1:8", drop_params=True) == {
+        "aspectRatio": "1:8"
+    }

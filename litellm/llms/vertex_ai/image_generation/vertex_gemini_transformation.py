@@ -79,7 +79,7 @@ class VertexAIGeminiImageGenerationConfig(BaseImageGenerationConfig, VertexLLM):
     ) -> dict[str, object]:
         requested: Final = _JSON_OBJECT.validate_python(non_default_params)
         params: Final = {key: value for key, value in requested.items() if key not in optional_params}
-        image_params: Final = map_gemini_image_params(params, model, drop_params)
+        image_params: Final = map_gemini_image_params(params, model, drop_params, "vertex_ai")
         if isinstance(image_params, UnsupportedImageParam):
             raise_unsupported_image_param(image_params, model, "vertex_ai")
         return map_gemini_image_tools_params(
