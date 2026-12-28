@@ -118,6 +118,7 @@ from litellm.proxy.proxy_server import app, budget_windows_absent_cache_key
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.redis.stores.cache_invalidation import PythonCaches
 from litellm.rust_bridge._rust import RedisStoreError
+from tests.unit.proxy.management_endpoints._prisma_rows import listed
 
 
 @pytest.mark.parametrize("value", ("false", 0, 1, [], {}))
@@ -7902,6 +7903,43 @@ def test_build_key_filter_conditions_agent_id_narrows_visibility():
         include_created_by_keys=False,
     )
     assert "agent_id" not in json.dumps(where_without)
+
+
+_ACCESS_GROUP_KEYS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "own": {"user_id": "alice", "team_id": None, "models": ["prod-models"]},
+        "own-other-model": {"user_id": "alice", "team_id": None, "models": ["gpt"]},
+        "admin-team": {"user_id": "bob", "team_id": "team-a", "models": ["gpt", "prod-models"]},
+        "admin-team-inherits": {"user_id": "bob", "team_id": "team-a", "models": ["all-team-models"]},
+        "stranger": {"user_id": "bob", "team_id": "team-b", "models": ["prod-models"]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("access_group", "expected"),
+    (
+        ("prod-models", {"own", "admin-team"}),
+        ("missing", set()),
+        (None, {"own", "own-other-model", "admin-team", "admin-team-inherits"}),
+    ),
+)
+def test_team_admin_lists_only_visible_keys_that_name_the_access_group(
+    access_group: str | None, expected: set[str]
+) -> None:
+    from litellm.proxy.management_endpoints.key_management_endpoints import _build_key_filter_conditions
+
+    where: Final = _build_key_filter_conditions(
+        user_id="alice",
+        team_id=None,
+        organization_id=None,
+        key_alias=None,
+        key_hash=None,
+        exclude_team_id=None,
+        admin_team_ids=["team-a"],
+        access_group=access_group,
+    )
+    assert listed(_ACCESS_GROUP_KEYS, where) == expected
 
 
 def test_build_key_filter_conditions_key_alias_narrows_team_admin_visibility():

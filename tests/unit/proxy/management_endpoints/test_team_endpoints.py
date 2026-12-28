@@ -100,6 +100,7 @@ from litellm.types.proxy.management_endpoints.team_endpoints import (
 from litellm.types.utils import StandardAuditLogPayload
 from tests._master_key import MASTER_KEY
 from tests.unit.proxy.db.fake_prisma_engine import statement_timeout_error, statement_timeout_reads
+from tests.unit.proxy.management_endpoints._prisma_rows import listed
 from tests.unit.proxy.management_endpoints.jwt_key_mapping_doubles import (
     CascadingJWTMappingTable,
     JWTMappingRow,
@@ -5052,6 +5053,44 @@ async def test_list_team_v2_search_builds_or_clause():
                 {"team_alias": {"contains": "platform", "mode": "insensitive"}},
             ]
         }
+
+
+_ACCESS_GROUP_TEAMS: Final[Mapping[str, Mapping[str, object]]] = MappingProxyType(
+    {
+        "named": {"organization_id": "org-1", "models": ["prod-models"]},
+        "named-with-others": {"organization_id": "org-1", "models": ["gpt", "prod-models"]},
+        "similar-name": {"organization_id": "org-1", "models": ["prod-models-eu"]},
+        "all-models": {"organization_id": "org-1", "models": ["all-proxy-models"]},
+        "other-org": {"organization_id": "org-2", "models": ["prod-models"]},
+    }
+)
+
+
+@pytest.mark.parametrize(
+    ("access_group", "expected"),
+    (
+        ("prod-models", {"named", "named-with-others"}),
+        ("missing", set()),
+        (None, {"named", "named-with-others", "similar-name", "all-models"}),
+    ),
+)
+@pytest.mark.parametrize("use_deleted_table", (False, True))
+@pytest.mark.asyncio
+async def test_org_admin_lists_only_their_teams_that_name_the_access_group(
+    access_group: str | None, expected: set[str], use_deleted_table: bool
+) -> None:
+    where: Final = await _build_team_list_where_conditions(
+        prisma_client=MagicMock(),
+        team_id=None,
+        team_alias=None,
+        organization_id=None,
+        user_id=None,
+        use_deleted_table=use_deleted_table,
+        org_admin_org_ids=["org-1"],
+        access_group=access_group,
+    )
+    assert where is not None
+    assert listed(_ACCESS_GROUP_TEAMS, where) == expected
 
 
 @pytest.mark.asyncio
