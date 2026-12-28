@@ -490,6 +490,10 @@ describe("provider_info_helpers", () => {
       expect(getPlaceholder("CYSUO")).toBe("cysuo/deepseek-v4.1-flash-1017");
     });
 
+    it("shows a Kie AI model example when the catalog is unavailable", () => {
+      expect(getPlaceholder("KIE")).toBe("kie/gpt-6.3-astra");
+    });
+
     it("should return a perplexity_orchestrator/ placeholder for the Perplexity Orchestrator provider", () => {
       expect(getPlaceholder(Providers.PERPLEXITY_ORCHESTRATOR)).toBe(
         "perplexity_orchestrator/anthropic/claude-sonnet-5-5",

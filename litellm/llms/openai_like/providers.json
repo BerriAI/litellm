@@ -472,5 +472,32 @@
       "/v1/chat/completions",
       "/v1/completions"
     ]
+  },
+  "kie": {
+    "base_url": "https://api.kie.ai/openai/v1",
+    "api_key_env": "KIE_API_KEY",
+    "api_base_env": "KIE_API_BASE",
+    "base_class": "openai_gpt",
+    "supported_endpoints": [
+      "/v1/chat/completions",
+      "/v1/responses",
+      "/v1/messages"
+    ],
+    "model_base_urls": {
+      "claude-*": "https://api.kie.ai/anthropic",
+      "grok-*": "https://api.kie.ai/xai/v1",
+      "gemini-4-neon": "https://api.kie.ai/gemini-4-neon-openai/v1",
+      "gemini-4-carbon": "https://api.kie.ai/gemini-4-carbon-openai/v1",
+      "gemini-4-argon": "https://api.kie.ai/gemini-4-argon-openai/v1",
+      "gemini-4-hydrogen": "https://api.kie.ai/gemini-4-hydrogen-openai/v1"
+    },
+    "special_handling": {
+      "explicit_responses_stream_false": true,
+      "rejects_native_responses_websocket": true
+    },
+    "provider_info": {
+      "supports_function_calling": true,
+      "supports_reasoning": true
+    }
   }
 }
