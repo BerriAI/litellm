@@ -29,8 +29,8 @@ const serverPrefixById = new Map([
   ["srv-2", "exa"],
 ]);
 
-function renderTable({ isAdmin = true, onEditClick = vi.fn(), onDeleteClick = vi.fn() } = {}) {
-  const deps = { isAdmin, serverPrefixById, onEditClick, onDeleteClick };
+function renderTable({ canUpdate = true, canDelete = true, onEditClick = vi.fn(), onDeleteClick = vi.fn() } = {}) {
+  const deps = { canUpdate, canDelete, serverPrefixById, onEditClick, onDeleteClick };
   render(
     <DataTable
       data={[mockToolset]}
@@ -68,13 +68,13 @@ describe("getMCPToolsetTableColumns", () => {
   });
 
   it("does not make the name clickable for non-admins", () => {
-    renderTable({ isAdmin: false });
+    renderTable({ canUpdate: false, canDelete: false });
     expect(screen.queryByRole("button", { name: /github-tools/ })).not.toBeInTheDocument();
   });
 
   it("copies the endpoint url and toolset id from the actions menu", async () => {
     const user = userEvent.setup();
-    renderTable({ isAdmin: false });
+    renderTable({ canUpdate: false, canDelete: false });
 
     await user.click(screen.getByTestId("toolset-actions-ts-1"));
     await user.click(await screen.findByTestId("toolset-action-copy-url"));
@@ -100,12 +100,25 @@ describe("getMCPToolsetTableColumns", () => {
 
   it("hides edit and delete from non-admins but keeps the copy actions", async () => {
     const user = userEvent.setup();
-    renderTable({ isAdmin: false });
+    renderTable({ canUpdate: false, canDelete: false });
 
     await user.click(screen.getByTestId("toolset-actions-ts-1"));
     expect(await screen.findByTestId("toolset-action-copy-url")).toBeInTheDocument();
     expect(screen.getByTestId("toolset-action-copy-id")).toBeInTheDocument();
     expect(screen.queryByTestId("toolset-action-edit")).not.toBeInTheDocument();
     expect(screen.queryByTestId("toolset-action-delete")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { canUpdate: true, canDelete: false, shown: ["toolset-action-edit"], hidden: "toolset-action-delete" },
+    { canUpdate: false, canDelete: true, shown: ["toolset-action-delete"], hidden: "toolset-action-edit" },
+  ])("offers $shown alone to someone who may do only that", async ({ canUpdate, canDelete, shown, hidden }) => {
+    const user = userEvent.setup();
+    renderTable({ canUpdate, canDelete });
+
+    expect(screen.queryByRole("button", { name: /github-tools/ }) !== null).toBe(canUpdate);
+    await user.click(screen.getByTestId("toolset-actions-ts-1"));
+    expect(await screen.findByTestId(shown[0])).toBeInTheDocument();
+    expect(screen.queryByTestId(hidden)).not.toBeInTheDocument();
   });
 });

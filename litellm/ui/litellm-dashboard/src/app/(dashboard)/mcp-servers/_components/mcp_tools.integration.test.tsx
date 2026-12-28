@@ -1,7 +1,7 @@
 import userEvent from "@testing-library/user-event";
 import { parseAsString, useQueryState } from "nuqs";
 import type { OnUrlUpdateFunction } from "nuqs/adapters/testing";
-import { describe, expect, it, vi, beforeEach } from "vitest";
+import { afterEach, describe, expect, it, vi, beforeEach } from "vitest";
 import MCPToolsViewer from "./mcp_tools";
 import { callMCPTool, listMCPTools } from "@/components/networking";
 import type { MCPTool } from "@/components/mcp_tools/types";
@@ -187,5 +187,26 @@ describe("MCPToolsViewer URL state", () => {
     fireEvent.change(searchBox, { target: { value: "" } });
 
     await waitFor(() => expect(onUrlUpdate.mock.calls.at(-1)?.[0].searchParams.has("tool_search")).toBe(false));
+  });
+});
+
+describe("MCPToolsViewer calling", () => {
+  const FROM_ROLE = { tools: [makeTool("search_docs", "Search the docs")] };
+  const VIEW_ONLY = /You can see this tool but not call it/;
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each([
+    { granted: { tools: [], error: "forbidden", status: 403 }, callable: false },
+    { granted: { ...FROM_ROLE, error: null }, callable: true },
+  ])("offers the call form when the person's own list answered: $callable", async ({ granted, callable }) => {
+    vi.mocked(listMCPTools).mockReset().mockResolvedValue(granted);
+    vi.stubGlobal("fetch", async () => Response.json(FROM_ROLE));
+
+    renderViewer({ ...M2M, managesServers: true }, "?tool=search_docs");
+    await screen.findByRole("heading", { level: 4, name: "search_docs" });
+
+    expect(screen.queryByRole("button", { name: "Call Tool" }) !== null).toBe(callable);
+    expect(screen.queryByText(VIEW_ONLY) === null).toBe(callable);
   });
 });
