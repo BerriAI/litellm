@@ -34,15 +34,14 @@ export default function UserConnectionsPanel() {
   const queryClient = useQueryClient();
   const { data, isLoading, isError, refetch } = useUserConnections();
   const [connectingCredential, setConnectingCredential] = useState<string | null>(null);
-  const [grant, setGrant] = useState<(ClaudeCodeGrant & { owner: string }) | null>(null);
+  const [grant, setGrant] = useState<(ClaudeCodeGrant & { owner: string; credential: string }) | null>(null);
   const [issuing, setIssuing] = useState(false);
   const connectClaude = async (name: string) => {
     if (!accessToken || issuing) return;
     setIssuing(true);
-    setGrant(null);
     try {
       const result = await claudeCodeConnectCall(accessToken, name);
-      setGrant({ ...result, owner: accessToken });
+      setGrant({ ...result, owner: accessToken, credential: name });
       await refreshConnections();
     } catch {
       toast.error(t("modelAdd.userConnectionsPanel.issueFailed"));
@@ -65,7 +64,7 @@ export default function UserConnectionsPanel() {
     try {
       await userConnectionDeleteCall(accessToken, credentialName);
       toast.success(t("modelAdd.userConnectionsPanel.disconnected"));
-      setGrant(null);
+      setGrant((shown) => (shown?.credential === credentialName ? null : shown));
       setConnectingCredential(null);
       await refreshConnections();
     } catch (error) {

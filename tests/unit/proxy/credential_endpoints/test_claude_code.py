@@ -168,3 +168,28 @@ def test_anthropic_error_after_keepalive_pings_reaches_claude_code_as_an_error_e
     event, data = frames[0].split("\n")
     assert event == "event: error", response.text
     assert json.loads(data.removeprefix("data: ")) == overloaded, response.text
+
+
+def test_personal_route_under_a_server_root_path_still_counts_as_client_oauth(monkeypatch):
+    from starlette.requests import Request
+
+    from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import anthropic_route_uses_client_oauth
+
+    monkeypatch.setattr("litellm.proxy.utils.get_server_root_path", lambda: "/gateway")
+
+    async def generic_anthropic_credentials(*_: object) -> None:
+        raise AssertionError("personal Claude Code traffic must not resolve the shared Anthropic credential")
+
+    monkeypatch.setattr(
+        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.anthropic_route_auth_header",
+        generic_anthropic_credentials,
+    )
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/gateway/anthropic/claude-code/personal/v1/messages",
+            "headers": [(b"authorization", b"Bearer sk-ant-oat01-subscription")],
+        }
+    )
+    assert asyncio.run(anthropic_route_uses_client_oauth(request, UserAPIKeyAuth(user_id="owner"))) is True

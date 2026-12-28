@@ -3742,7 +3742,8 @@ async def anthropic_route_auth_header() -> Mapping[str, str] | None:
 
 
 async def anthropic_route_uses_client_oauth(request: Request, user_api_key_dict: UserAPIKeyAuth) -> bool:
-    if request.url.path.startswith("/anthropic/claude-code/"):
+    route: Final = normalize_route_for_root_path(request.url.path) or request.url.path
+    if route.startswith("/anthropic/claude-code/"):
         return is_anthropic_oauth_key(request.headers.get("authorization"))
     await _upstream_headers_for_anthropic_route(request, user_api_key_dict, await anthropic_route_auth_header())
     return getattr(request.state, ANTHROPIC_CLIENT_OAUTH_STATE_KEY, False) is True
