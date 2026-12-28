@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import os
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, Protocol
@@ -190,15 +189,31 @@ def _scannable_part(item: object) -> object | None:
 def _scannable_file_data(file_data: str) -> str | None:
     """The text a file part's `file_data` gives the scanner, or None for encoded bytes it cannot read."""
 
-    header, separator, payload = file_data.partition(";base64,")
-    if not separator or not header.startswith("data:"):
+    header, separator, payload = file_data.partition(",")
+    media_type, *parameters = header.lower().removeprefix("data:").split(";")
+    if not separator or not header.lower().startswith("data:") or "base64" not in parameters:
         return file_data
-    if not header.removeprefix("data:").lower().startswith("text/"):
+    if not media_type.strip().startswith("text/"):
         return None
     try:
-        return base64.b64decode(payload, validate=True).decode("utf-8", errors="replace")
-    except binascii.Error:
+        decoded: Final = base64.b64decode(payload)
+    except ValueError:
         return file_data
+    return _decoded_text(decoded, _charset(parameters))
+
+
+def _charset(parameters: Sequence[str]) -> str:
+    declared: Final = (
+        value.strip() for name, _, value in (item.partition("=") for item in parameters) if name.strip() == "charset"
+    )
+    return next(declared, "utf-8")
+
+
+def _decoded_text(decoded: bytes, charset: str) -> str:
+    try:
+        return decoded.decode(charset, errors="replace")
+    except LookupError:
+        return decoded.decode("utf-8", errors="replace")
 
 
 def _scannable_text(content: object) -> str:
