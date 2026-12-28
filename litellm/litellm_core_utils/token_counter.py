@@ -2954,7 +2954,7 @@ def _format_type(props: object, indent: int) -> str:
         return f"{{\n{_format_object_parameters(props, indent + 2)}\n}}"
     elif type in ["integer", "number"]:
         if isinstance(enum, list):
-            return " | ".join([f'"{item}"' for item in enum])
+            return " | ".join([str(item) for item in enum])
         return "number"
     elif type == "boolean":
         return "boolean"

@@ -45,6 +45,7 @@ from litellm.litellm_core_utils.token_counter import (
     UnsupportedContentTypeError,
     _count_content_list,
     _encoding_count,
+    _format_type,
     _get_extrapolating_count_function,
     _get_tiktoken_count_function,
     _resolve_exact_count,
@@ -5421,3 +5422,9 @@ def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
     assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
         model="anthropic/kimi-k3", messages=[base_message]
     )
+
+
+def test_format_type_renders_numeric_enum_without_quotes() -> None:
+    assert _format_type({"type": "integer", "enum": [1, 2, 3]}, 0) == "1 | 2 | 3"
+    assert _format_type({"type": "number", "enum": [0.5, 1.5]}, 0) == "0.5 | 1.5"
+    assert _format_type({"type": "string", "enum": ["a", "b"]}, 0) == '"a" | "b"'
