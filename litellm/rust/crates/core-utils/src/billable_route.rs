@@ -132,12 +132,13 @@ const MANAGEMENT_APIS: [&[&str]; 24] = [
     &["fine_tunings"],
     &["deployment_jobs"],
 ];
-/// A provider API's resources sit right below its version (`v1`, `v1beta`, `v3.2`) or Azure's
-/// `openai`, or right below the first Vertex `projects/{project}/locations/{location}`. Matching
-/// only there keeps a model, deployment, project, or location the caller names
-/// (`/bedrock/model/files/converse`) from reading as a resource, and the Vertex pass-through replaces
-/// the project and location ids, so neither may move where the resource sits.
-const AZURE_OPENAI_ROOT: &str = "openai";
+/// A provider API's resources sit right below its version (`v1`, `v1beta`, `v3.2`), Azure's
+/// `openai`, or Gemini's OpenAI-compatible `v1beta/openai`, or right below the first Vertex
+/// `projects/{project}/locations/{location}`. Matching only there keeps a model, deployment,
+/// project, or location the caller names (`/watsonx/ml/v1/deployments/files/text/generation`) from
+/// reading as a resource, and the Vertex pass-through replaces the project and location ids, so
+/// neither may move where the resource sits.
+const OPENAI_ROOT: &str = "openai";
 const VERTEX_PROJECTS: &str = "projects";
 const VERTEX_LOCATIONS: &str = "locations";
 /// These pass-throughs fill in the root when the path has none (OpenAI adds `/v1`, Vertex adds
@@ -145,9 +146,15 @@ const VERTEX_LOCATIONS: &str = "locations";
 /// `/vertex_ai/cachedContents` a cache create upstream.
 const PREFIXES_THAT_FILL_IN_THE_ROOT: [&str; 4] =
     ["/openai", "/openai_passthrough", "/vertex_ai", "/vertex-ai"];
-/// The Bedrock pass-through reaches only the runtime and agent runtime APIs, so nothing below it is
-/// a management call, and a model alias there (`model/{alias}/converse`) may hold any segment.
-const PREFIXES_WITHOUT_A_MANAGEMENT_API: [&str; 1] = ["/bedrock"];
+/// The Bedrock pass-through reaches only the runtime and agent runtime APIs, where a model alias
+/// (`model/{alias}/converse`) may hold any segment, so only a batch job create or stop, which it
+/// answers with a 400 before AWS, reads as a management call there.
+const BEDROCK: &str = "/bedrock";
+const BEDROCK_BATCH_JOB: &str = "model-invocation-job";
+const BEDROCK_BATCH_JOB_STOP: &str = "stop";
+/// The NVIDIA NIM pass-through takes a model group from the front of the path, whose name may hold
+/// any segment (`v1/files`), and forwards only what follows it, so nothing below it is read.
+const NVIDIA_NIM: &str = "/nvidia_nim";
 /// Gemini's batch creates, `models/{model}:batchGenerateContent` and `:asyncBatchEmbedContent`.
 const GEMINI_BATCH_METHODS: [&str; 2] = ["batchGenerateContent", "asyncBatchEmbedContent"];
 /// `/openai_passthrough/{endpoint:path}` is registered ahead of `/{provider}/v1/files` and
@@ -204,11 +211,11 @@ fn is_plain_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~')
 }
 
-/// A pass-through decodes escapes, cuts at a `?` or `#`, resolves dot segments, and parses a first
-/// segment with a `:` as a URL scheme and a leading `//` as a host before it forwards, so only a
-/// path made of plain characters, with a `:` only in a last segment that is not also the first
-/// (Vertex and Gemini methods), is read as a management call. Any other path may reach somewhere
-/// other than it reads, and counts.
+/// A pass-through decodes escapes, cuts at a `?` or `#`, resolves dot segments, and may read a first
+/// segment with a `:`, or a leading `//`, as part of a URL before it forwards, so only a path made
+/// of plain characters, with a `:` only in a last segment that is not also the first (Vertex and
+/// Gemini methods), is read as a management call. Any other path may reach somewhere other than it
+/// reads, and counts.
 fn plain_parts(below_prefix: &str) -> Option<Vec<&str>> {
     let parts: Vec<&str> = below_prefix.split('/').collect();
     let (last, leading) = parts.split_last()?;
@@ -246,8 +253,8 @@ fn vertex_resource_position(parts: &[&str]) -> Option<usize> {
 }
 
 /// The root is read only at the start of the path (`v1/files`, `openai/v1/files`,
-/// `upload/v1beta/files`, `ml/v4/deployment_jobs`), so a model or deployment alias deeper in it
-/// (`models/openai/batches:rawPredict`) never reads as one.
+/// `upload/v1beta/files`, `v1beta/openai/files`, `ml/v4/deployment_jobs`), so a model or
+/// deployment alias deeper in it (`models/openai/batches:rawPredict`) never reads as one.
 fn is_resource_position(
     parts: &[&str],
     index: usize,
@@ -255,8 +262,8 @@ fn is_resource_position(
     vertex_resource: Option<usize>,
 ) -> bool {
     let below_a_leading_root = match index {
-        1 => is_api_version(parts[0]) || parts[0] == AZURE_OPENAI_ROOT,
-        2 => is_api_version(parts[1]),
+        1 => is_api_version(parts[0]) || parts[0] == OPENAI_ROOT,
+        2 => is_api_version(parts[1]) || (is_api_version(parts[0]) && parts[1] == OPENAI_ROOT),
         _ => false,
     };
     (index == 0 && fills_the_root) || below_a_leading_root || vertex_resource == Some(index)
@@ -270,10 +277,23 @@ fn starts_with_api(parts: &[&str], api: &[&str]) -> bool {
             .all(|(resource, part)| part.split(':').next() == Some(*resource))
 }
 
+fn calls_a_bedrock_batch_job(below_prefix: &str) -> bool {
+    plain_parts(below_prefix).is_some_and(|parts| match parts.as_slice() {
+        [job] => *job == BEDROCK_BATCH_JOB,
+        [job, _, stop] => *job == BEDROCK_BATCH_JOB && *stop == BEDROCK_BATCH_JOB_STOP,
+        _ => false,
+    })
+}
+
 fn calls_a_management_api(prefix: &str, below_prefix: &str) -> bool {
-    if PREFIXES_WITHOUT_A_MANAGEMENT_API.contains(&prefix) {
-        return false;
+    match prefix {
+        NVIDIA_NIM => false,
+        BEDROCK => calls_a_bedrock_batch_job(below_prefix),
+        _ => names_a_management_api(prefix, below_prefix),
     }
+}
+
+fn names_a_management_api(prefix: &str, below_prefix: &str) -> bool {
     let Some(parts) = plain_parts(below_prefix) else {
         return false;
     };
@@ -512,6 +532,28 @@ mod tests {
         "/nvidia_nim/files/v1/infer",
         Some((Category::Llm, "/nvidia_nim"))
     )]
+    #[case::nvidia_nim_model_group_named_like_a_versioned_file_api(
+        "/nvidia_nim/v1/files/v1/infer",
+        Some((Category::Llm, "/nvidia_nim"))
+    )]
+    #[case::nvidia_nim_model_group_named_like_a_versioned_batch_api(
+        "/nvidia_nim/v1/batches/v1/infer",
+        Some((Category::Llm, "/nvidia_nim"))
+    )]
+    #[case::gemini_openai_compatible_file_upload("/gemini/v1beta/openai/files", None)]
+    #[case::gemini_openai_compatible_batch_create("/gemini/v1beta/openai/batches", None)]
+    #[case::gemini_openai_compatible_batch_cancel(
+        "/gemini/v1beta/openai/batches/batch_abc/cancel",
+        None
+    )]
+    #[case::gemini_openai_compatible_inference(
+        "/gemini/v1beta/openai/responses",
+        Some((Category::Llm, "/responses"))
+    )]
+    #[case::openai_below_a_model_is_no_root(
+        "/gemini/v1beta/models/openai/files",
+        Some((Category::Llm, "/gemini"))
+    )]
     #[case::vertex_endpoint_named_like_a_resource(
         "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
         Some((Category::Llm, "/vertex_ai"))
@@ -598,8 +640,18 @@ mod tests {
         "/bedrock/model/v2/skills/invoke",
         Some((Category::Llm, "/bedrock"))
     )]
-    #[case::bedrock_job_path_keeps_counting(
-        "/bedrock/model-invocation-job",
+    #[case::bedrock_batch_job_create("/bedrock/model-invocation-job", None)]
+    #[case::bedrock_batch_job_stop("/bedrock/model-invocation-job/job_abc/stop", None)]
+    #[case::bedrock_model_below_a_batch_job_counts(
+        "/bedrock/model-invocation-job/model/claude/converse",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::bedrock_profile_below_a_batch_job_counts(
+        "/bedrock/model-invocation-job/application-inference-profile/converse",
+        Some((Category::Llm, "/bedrock"))
+    )]
+    #[case::bedrock_batch_job_through_a_dot_segment_counts(
+        "/bedrock/model-invocation-job/../model/claude/converse",
         Some((Category::Llm, "/bedrock"))
     )]
     #[case::inference_through_an_encoded_dot_segment(

@@ -131,6 +131,8 @@ def test_is_pure_asgi_not_base_http_middleware():
         ("/bedrock/model/files/converse", (BillableCategory.LLM, "/bedrock")),
         ("/watsonx/ml/v1/deployments/files/text/generation", (BillableCategory.LLM, "/watsonx")),
         ("/nvidia_nim/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
+        ("/nvidia_nim/v1/files/v1/infer", (BillableCategory.LLM, "/nvidia_nim")),
+        ("/bedrock/model-invocation-job/model/claude/converse", (BillableCategory.LLM, "/bedrock")),
         (
             "/vertex_ai/v1/projects/p/locations/us-central1/endpoints/datasets:rawPredict",
             (BillableCategory.LLM, "/vertex_ai"),
@@ -307,6 +309,11 @@ def test_classify_non_billable_returns_none(path: str):
         "/cohere/v1/finetuning/finetuned-models",
         "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs",
         "/vertex_ai/v1/projects/p/locations/us-central1/tuningJobs/123:cancel",
+        "/gemini/v1beta/openai/files",
+        "/gemini/v1beta/openai/batches",
+        "/gemini/v1beta/openai/batches/batch_abc/cancel",
+        "/bedrock/model-invocation-job",
+        "/bedrock/model-invocation-job/job_abc/stop",
     ],
 )
 def test_pass_through_batch_file_and_tuning_calls_do_not_count(path: str) -> None:
@@ -361,14 +368,17 @@ def test_classify_get_reads_are_not_billable(path: str):
 
 
 _PATH_PARAM: Final = re.compile(r"\{[^}]+\}")
-_PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API: Final = frozenset({"/bedrock"})
+_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS: Final = frozenset({"/bedrock", "/nvidia_nim"})
 _PREFIXES_AND_HOW_THEIR_CATCH_ALL_COUNTS: Final = (
     *(
         (prefix, None)
         for prefix in billable_route_passthrough_prefixes()
-        if prefix.count("/") == 1 and prefix not in _PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API
+        if prefix.count("/") == 1 and prefix not in _PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS
     ),
-    *((prefix, (BillableCategory.LLM, prefix)) for prefix in sorted(_PASSTHROUGH_PREFIXES_WITHOUT_A_MANAGEMENT_API)),
+    *(
+        (prefix, (BillableCategory.LLM, prefix))
+        for prefix in sorted(_PASSTHROUGH_PREFIXES_THAT_COUNT_FILE_AND_BATCH_PATHS)
+    ),
     ("/mcp", (BillableCategory.MCP, "/mcp")),
 )
 
