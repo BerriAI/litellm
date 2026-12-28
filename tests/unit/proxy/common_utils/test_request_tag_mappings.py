@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
-from typing import cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from typing import Final, cast
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import Request
@@ -17,6 +17,7 @@ from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 from litellm.proxy.litellm_pre_call_utils import LiteLLMProxyRequestSetup, add_litellm_data_to_request
 from litellm.redis.stores.auth_cache import AuthObject
 from litellm.types.proxy.request_tag_mappings import RequestTagMapping
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 
 def test_accounting_enrichment_without_request_state_preserves_legacy_metadata():
@@ -190,17 +191,15 @@ async def test_budgeted_mapper_requires_a_database():
     request = Request({"type": "http", "headers": [(b"baggage", b"service=a")]})
     config = {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True}]}
     with pytest.raises(ProxyException) as error:
-        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-            request, {}, config, None, MagicMock()
-        )
+        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, {}, config, None, MagicMock())
     assert error.value.code == "503"
 
 
 @pytest.mark.asyncio
-async def test_budgeted_mapper_answers_503_when_the_tag_budget_lookup_fails():
+async def test_budgeted_mapper_answers_503_when_the_tag_budget_lookup_fails(rust_auth_stores: RustAuthStores) -> None:
     request = Request({"type": "http", "headers": [(b"baggage", b"service=a")]})
     prisma_client = MagicMock()
-    prisma_client.db.litellm_tagtable.find_many = AsyncMock(side_effect=Exception("database unreachable"))
+    rust_auth_stores.tag.seed("app:a", RuntimeError("database unreachable"))
     config = {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True}]}
     with pytest.raises(ProxyException, match="could not read tag budgets") as error:
         await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
@@ -210,10 +209,12 @@ async def test_budgeted_mapper_answers_503_when_the_tag_budget_lookup_fails():
 
 
 @pytest.mark.asyncio
-async def test_budgeted_mapper_serves_through_a_db_outage_when_requests_are_allowed_on_db_unavailable():
+async def test_budgeted_mapper_serves_through_a_db_outage_when_requests_are_allowed_on_db_unavailable(
+    rust_auth_stores: RustAuthStores,
+) -> None:
     request = Request({"type": "http", "headers": [(b"baggage", b"service=a")]})
     prisma_client = MagicMock()
-    prisma_client.db.litellm_tagtable.find_many = AsyncMock(side_effect=Exception("database unreachable"))
+    rust_auth_stores.tag.seed("app:a", RuntimeError("database unreachable"))
     data = {"metadata": {}}
     config = {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True}]}
     with patch.dict("litellm.proxy.proxy_server.general_settings", {"allow_requests_on_db_unavailable": True}):
@@ -240,31 +241,31 @@ async def test_budgeted_mapper_rejects_a_tag_without_a_max_budget(budget_table):
     cache = await _cache_with_tag(LiteLLM_TagTable(tag_name="app:a", litellm_budget_table=budget_table))
     config = {"request_tag_mappings": [{"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True}]}
     with pytest.raises(ProxyException, match="app:a requires an existing tag budget") as error:
-        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-            request, data, config, MagicMock(), cache
-        )
+        await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, data, config, MagicMock(), cache)
     assert error.value.code == "400"
     assert data == {"metadata": {}}
 
 
 @pytest.mark.asyncio
-async def test_budgeted_mapper_admits_a_tag_with_a_max_budget_and_unbudgeted_rules_need_none():
+@pytest.mark.parametrize("cached", [False, True])
+async def test_budgeted_mapper_admits_a_tag_with_a_max_budget_and_unbudgeted_rules_need_none(
+    cached: bool, rust_auth_stores: RustAuthStores
+) -> None:
     request = Request({"type": "http", "headers": [(b"baggage", b"service=a,region=sg")]})
     data = {"metadata": {}}
-    cache = await _cache_with_tag(
-        LiteLLM_TagTable(
-            tag_name="app:a", litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa-budget", max_budget=1.0)
-        )
+    tag: Final = LiteLLM_TagTable(
+        tag_name="app:a", litellm_budget_table=LiteLLM_BudgetTable(budget_id="qa-budget", max_budget=1.0)
     )
+    if not cached:
+        rust_auth_stores.tag.seed(tag.tag_name, tag)
+    cache: Final = await _cache_with_tag(tag) if cached else UserApiKeyCache()
     config = {
         "request_tag_mappings": [
             {"key": "service", "tag_prefix": "app:", "require_budgeted_tag": True},
             {"key": "region", "tag_prefix": "region:"},
         ]
     }
-    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(
-        request, data, config, MagicMock(), cache
-    )
+    await LiteLLMProxyRequestSetup.apply_baggage_tag_mappings_pre_auth(request, data, config, MagicMock(), cache)
     assert data["metadata"]["tags"] == ["app:a", "region:sg"]
 
 

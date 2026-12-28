@@ -9,6 +9,7 @@ from litellm.proxy.agent_endpoints.auth.agent_access_groups import (
     resolve_agent_access_group_ceiling,
 )
 from litellm.types.agents import AgentResponse
+from tests.unit.proxy.rust_auth_stores import RustAuthStores
 
 _CARD: Final = {"name": "agent", "url": "http://localhost:9999", "version": "1.0.0"}
 
@@ -210,20 +211,16 @@ async def test_default_loader_returns_nothing_without_a_db(monkeypatch: pytest.M
 @pytest.mark.asyncio
 @pytest.mark.parametrize("strict", [False, True])
 async def test_authoritative_group_ceiling_propagates_policy_outages(
-    monkeypatch: pytest.MonkeyPatch, strict: bool
+    monkeypatch: pytest.MonkeyPatch, strict: bool, rust_auth_stores: RustAuthStores
 ) -> None:
-    from unittest.mock import AsyncMock, MagicMock
-
     from litellm.proxy import proxy_server
     from litellm.proxy.agent_endpoints.auth.agent_access_groups import _load_access_group
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
-    database: Final = MagicMock()
-    database.db.litellm_accessgrouptable.find_unique = AsyncMock(side_effect=RuntimeError("database unavailable"))
-    database.writer_db.litellm_accessgrouptable.find_unique = AsyncMock(
-        side_effect=RuntimeError("database unavailable")
-    )
-    monkeypatch.setattr(proxy_server, "prisma_client", database)
+    group: Final = _group("group", mcp_servers=("permitted",))
+    rust_auth_stores.access_group.side(not strict)["group"] = _group("group")
+    rust_auth_stores.access_group.side(strict)["group"] = RuntimeError("database unavailable")
+    monkeypatch.setattr(proxy_server, "prisma_client", object())
     monkeypatch.setattr(proxy_server, "user_api_key_cache", UserApiKeyCache())
     if strict:
         with pytest.raises(HTTPException) as failure:
@@ -231,3 +228,6 @@ async def test_authoritative_group_ceiling_propagates_policy_outages(
         assert failure.value.status_code == 503
     else:
         assert await _load_access_group("group") is None
+
+    rust_auth_stores.access_group.side(strict)["group"] = group
+    assert await _load_access_group("group", check_db_only=strict) == group

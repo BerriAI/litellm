@@ -1454,9 +1454,7 @@ async def test_an_opted_out_session_tool_list_still_narrows_an_open_server(world
 
 @pytest.mark.parametrize("role", [None, LitellmUserRoles.PROXY_ADMIN], ids=["user", "admin"])
 @pytest.mark.parametrize("grant", [g for g in USER_GRANTS if g not in ("nogrant", "optout", "unreadable")])
-async def test_a_session_grant_never_takes_access_away(
-    world: World, grant: str, role: LitellmUserRoles | None
-) -> None:
+async def test_a_session_grant_never_takes_access_away(world: World, grant: str, role: LitellmUserRoles | None) -> None:
     for team in TEAMS:
         world.team(f"team-{team}", team)
         world.stores.team.rows[f"team-{team}"] |= {"members_with_roles": [{"user_id": "alice", "role": "user"}]}
