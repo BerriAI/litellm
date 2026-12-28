@@ -104,8 +104,12 @@ return amount
 DEFAULT_MAX_BUDGET_PER_SESSION_TTL: Final = 3600
 
 
-def _named_session(session_id: object) -> str | None:
-    return None if session_id is None or session_id == "" else str(session_id)
+def _charged_session(metadata: Mapping[str, object]) -> str | None:
+    """The session a call is charged to: its session_id, or the one the caller's own metadata names when that is empty."""
+    session_id: Final = metadata.get("session_id")
+    requested: Final = (as_str_mapping(metadata.get("requester_metadata")) or {}).get("session_id")
+    charged: Final = requested if session_id in (None, "") and requested not in (None, "") else session_id
+    return None if charged is None else str(charged)
 
 
 class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
@@ -191,7 +195,7 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         try:
             litellm_params: Final = kwargs.get("litellm_params") or {}
             metadata: Final = litellm_params.get("metadata") or {}
-            session_id: Final = _named_session(metadata.get("session_id"))
+            session_id: Final = _charged_session(metadata)
             if session_id is None:
                 return
 
@@ -257,9 +261,9 @@ class _PROXY_MaxBudgetPerSessionHandler(CustomLogger):
         )
         return next(
             (
-                _named_session(metadata["session_id"])
-                for metadata in (as_str_mapping(data.get(bucket)) for bucket in buckets)
-                if metadata is not None and "session_id" in metadata
+                session_id
+                for bucket in buckets
+                if (session_id := _charged_session(as_str_mapping(data.get(bucket)) or {})) is not None
             ),
             None,
         )

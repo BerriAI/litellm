@@ -672,39 +672,58 @@ async def test_a_pass_through_call_is_refused_once_the_session_it_is_charged_to_
     assert "session-from-metadata" in str(exc_info.value.detail)
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "data",
-    [
-        {"metadata": {"session_id": "a-new-session"}, "litellm_metadata": {"session_id": ""}},
-        {"litellm_metadata": {"session_id": ""}},
-        {"metadata": {"session_id": ""}},
-    ],
-    ids=["body names a session", "litellm_metadata only", "metadata only"],
-)
-async def test_calls_with_an_empty_session_id_do_not_share_a_budget(data: dict[str, object]):
+async def _spend_then_ask_again(charged: dict[str, object], asked: dict[str, object]) -> None:
     handler: Final = PROXY_MaxBudgetPerSessionHandler(internal_usage_cache=InternalUsageCache(DualCache()))
-
     global_agent_registry.register_agent(_make_mock_agent(max_budget_per_session=1.0))
     try:
         await handler.async_log_success_event(
             {
                 "call_type": "aresponses",
                 "response_cost": 1.5,
-                "litellm_params": {"metadata": {"session_id": "", "agent_id": "agent-budget-123"}},
+                "litellm_params": {"metadata": {**charged, "agent_id": "agent-budget-123"}},
             },
             None,
             None,
             None,
         )
-        allowed: Final = await handler.async_pre_call_hook(
+        await handler.async_pre_call_hook(
             user_api_key_dict=UserAPIKeyAuth(api_key="<API_KEY>", agent_id="agent-budget-123"),
             cache=DualCache(),
-            data=data,
+            data=asked,
             call_type="aresponses",
         )
     finally:
         global_agent_registry.deregister_agent(agent_name="budget-agent")
 
-    assert allowed is None
-    assert await handler._get_current_spend(handler._make_cache_key("")) == 0
+
+def _body_session(session_id: str, litellm_session_id: str | None) -> dict[str, object]:
+    return {
+        "metadata": {"session_id": session_id},
+        "litellm_metadata": {
+            "session_id": litellm_session_id,
+            "requester_metadata": {"session_id": session_id},
+        },
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("litellm_session_id", ["", None])
+async def test_the_body_session_is_capped_on_its_own_when_litellm_metadata_names_none(litellm_session_id: str | None):
+    first: Final = _body_session("session-one", litellm_session_id)
+    second: Final = _body_session("session-two", litellm_session_id)
+
+    with pytest.raises(HTTPException) as exc_info:
+        await _spend_then_ask_again(charged=first["litellm_metadata"], asked=first)
+    await _spend_then_ask_again(charged=first["litellm_metadata"], asked=second)
+
+    assert exc_info.value.status_code == 429
+    assert "session-one" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket", ["metadata", "litellm_metadata"])
+async def test_an_empty_session_id_does_not_escape_the_cap(bucket: str):
+    with pytest.raises(HTTPException) as exc_info:
+        await _spend_then_ask_again(charged={"session_id": ""}, asked={bucket: {"session_id": ""}})
+
+    assert exc_info.value.status_code == 429
