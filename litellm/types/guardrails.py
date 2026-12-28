@@ -131,6 +131,7 @@ class SupportedGuardrailIntegrations(Enum):
     LITELLM_CONTENT_FILTER = "litellm_content_filter"
     MCP_SECURITY = "mcp_security"
     ONYX = "onyx"
+    OPAMI_PROTECT = "opami_protect"
     PROMPTGUARD = "promptguard"
     XECGUARD = "xecguard"
     PROMPT_SECURITY = "prompt_security"
