@@ -21,6 +21,10 @@ pub enum TierSuffix {
 }
 
 impl FlatKey {
+    pub fn is_latency_optimized(&self) -> bool {
+        self.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
+    }
+
     pub fn parse(key: &str) -> Option<Self> {
         let (rest, tier) = split_tier(key);
         let (base, suffix) = split_above(rest)?;

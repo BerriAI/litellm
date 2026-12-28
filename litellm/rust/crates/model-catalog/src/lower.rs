@@ -7,8 +7,7 @@ use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
     GuardrailUnit, InputUnit, Meter, OffPeak, OffPeakRates, OutputUnit, Price, Prices, Residency,
-    SearchContextSize, ServiceTier, TextUnit, TierScope, TokenKind, Uplift, WallClock,
-    WebSearchUnit, When,
+    SearchContextSize, TextUnit, TierScope, TokenKind, Uplift, WallClock, WebSearchUnit, When,
 };
 use litellm_cost::schedule::{Schedule, Window};
 
@@ -117,14 +116,8 @@ fn tiers_price(wire: &EntryWire, meter: &Meter) -> bool {
             && row
                 .prices
                 .iter()
-                .any(|price| price.flat.meter == *meter && !is_latency_optimized(&price.flat))
+                .any(|price| price.flat.meter == *meter && !price.flat.is_latency_optimized())
     })
-}
-
-/// Tiers never price a suffixed key, and a latency-optimized one in a tier was unread before that tier existed,
-/// so it leaves the row's flat prices standing as it did then
-fn is_latency_optimized(flat: &FlatKey) -> bool {
-    flat.tier == Some(TierSuffix::Service(ServiceTier::LatencyOptimized))
 }
 
 /// Whether Python ignores a flat price because the row has token tiers. A tier supplies input and
@@ -1350,6 +1343,31 @@ mod tests {
                 .copied(),
             priority_rate
         );
+    }
+
+    #[rstest]
+    fn a_registered_reasoning_map_naming_the_latency_tier_is_left_out_as_before_the_tier_existed() {
+        let Value::Object(fields) = json!({
+            "off_peak_pricing": {
+                "hours_utc": "01:00-02:00",
+                "input_cost_per_token": 1,
+                "output_cost_per_reasoning_token": 2,
+                "_registered_reasoning_by_tier": {"priority": 4, "latency_optimized": 9}
+            }
+        }) else {
+            panic!("entry must be an object")
+        };
+        let wire = EntryWire::read(&fields);
+
+        assert_eq!(wire.problems.len(), 1, "{:?}", wire.problems);
+        assert!(
+            wire.problems[0]
+                .path()
+                .ends_with("_registered_reasoning_by_tier")
+        );
+        let billed = billed_prices(&wire);
+        let rates = billed.for_prompt(1).off_peak().unwrap().rates();
+        assert!(rates.reasoning_by_tier.is_empty());
     }
 
     #[rstest]

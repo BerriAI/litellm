@@ -13,14 +13,10 @@ use crate::fallback::{CapabilityRules, FallbackGeneralizations, FallbackRule};
 use crate::model::Model;
 use crate::store::{Rows, Store};
 use crate::view::CatalogView;
-use crate::wire::{EntryWire, Fields};
+use crate::wire::{EntryWire, Fields, FlatKey};
 
 const SAMPLE_SPEC: &str = "sample_spec";
 const WEB_SEARCH_TOOL_PRICE: &str = "web_search_tool_cost_per_query";
-const LATENCY_OPTIMIZED_PRICES: [&str; 2] = [
-    "input_cost_per_token_latency_optimized",
-    "output_cost_per_token_latency_optimized",
-];
 /// The top-level key of the rules block, which is never a model row
 pub const FALLBACK_GENERALIZATIONS: &str = "fallback_generalizations";
 
@@ -625,8 +621,21 @@ fn unserved_latency_optimized_prices(model: &str, fields: &Fields) -> Vec<Error>
     else {
         return Vec::new();
     };
-    LATENCY_OPTIMIZED_PRICES
-        .iter()
+    let scheduled_keys = fields
+        .get("scheduled_pricing")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_object)
+        .flat_map(Fields::keys);
+    let latency_keys: BTreeSet<&str> = fields
+        .keys()
+        .chain(scheduled_keys)
+        .map(String::as_str)
+        .filter(|key| FlatKey::parse(key).is_some_and(|flat| flat.is_latency_optimized()))
+        .collect();
+    latency_keys
+        .into_iter()
         .flat_map(|key| price_paths(model, fields, key))
         .map(|path| {
             Error::new(
