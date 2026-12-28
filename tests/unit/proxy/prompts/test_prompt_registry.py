@@ -222,3 +222,9 @@ def test_remove_prompt_is_a_no_op_for_an_unknown_registry_key(isolated_callbacks
 )
 def test_parse_prompt_version_accepts_integers_and_json_strings(raw_version: object, expected: int | None) -> None:
     assert parse_prompt_version(raw_version) == expected
+
+
+@pytest.mark.parametrize("raw_version", ["²", "１²", "①"])
+def test_parse_prompt_version_ignores_digit_strings_int_cannot_parse(raw_version: str) -> None:
+    assert raw_version.isdigit()
+    assert parse_prompt_version(raw_version) is None
