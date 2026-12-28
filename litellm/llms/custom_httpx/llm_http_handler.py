@@ -1476,8 +1476,9 @@ class BaseLLMHTTPHandler:
                     "headers": signed[0],
                 },
             )
-            if litellm_params.get("_websearch_interception_converted_stream", False):
-                logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+            logging_obj.model_call_details["websearch_interception_converted_stream"] = bool(
+                litellm_params.get("_websearch_interception_converted_stream", False)
+            )
             return data, signed[0], signed[1]
 
         def dispatch_async(
