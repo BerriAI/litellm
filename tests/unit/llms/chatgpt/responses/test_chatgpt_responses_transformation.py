@@ -284,6 +284,26 @@ class TestChatGPTResponsesAPITransformation:
 
         assert request["parallel_tool_calls"] is parallel_tool_calls
 
+    def test_chatgpt_preserves_prompt_cache_keys(self) -> None:
+        """prompt_cache_key and prompt_cache_retention are first-class
+        Responses API params that the Codex backend reads from the request
+        body to serve prompt cache hits. The allowed-keys filter must not
+        drop them, or long sessions resend their full context uncached."""
+        config: Final = ChatGPTResponsesAPIConfig()
+        request: Final = config.transform_responses_api_request(
+            model="chatgpt/gpt-5.3-codex",
+            input="hi",
+            response_api_optional_request_params={
+                "prompt_cache_key": "session-123",
+                "prompt_cache_retention": "in",
+            },
+            litellm_params=GenericLiteLLMParams(),
+            headers={},
+        )
+
+        assert request["prompt_cache_key"] == "session-123"
+        assert request["prompt_cache_retention"] == "in"
+
     def test_chatgpt_responses_lite_restores_stripped_false(self) -> None:
         """Regression: a Responses-Lite request (codex >= 0.144, gpt-5.6-*)
         carries parallel_tool_calls=false; dropping it made the backend
