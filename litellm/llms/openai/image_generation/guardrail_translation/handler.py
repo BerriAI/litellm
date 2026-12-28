@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, ClassVar, Final
 from pydantic import TypeAdapter
 
 from litellm._logging import verbose_proxy_logger
-from litellm.litellm_core_utils.prompt_templates.common_utils import get_str_from_messages
+from litellm.litellm_core_utils.prompt_templates.common_utils import convert_content_list_to_str
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.llms.openai import AllMessageValues
 from litellm.types.utils import GenericGuardrailAPIInputs
@@ -23,6 +23,15 @@ if TYPE_CHECKING:
     from litellm.utils import ImageResponse
 
 _PROMPT_MESSAGES: Final = TypeAdapter(list[AllMessageValues] | None)
+
+
+def _message_text(message: AllMessageValues) -> str:
+    if message["role"] == "system" or message["role"] == "developer":
+        return convert_content_list_to_str(message)
+    content: Final = message.get("content")
+    if content is None or isinstance(content, str):
+        return content or ""
+    return "".join(part["text"] for part in content if part["type"] == "text")
 
 
 class OpenAIImageGenerationHandler(BaseTranslation):
@@ -64,7 +73,7 @@ class OpenAIImageGenerationHandler(BaseTranslation):
             messages: Final = (
                 _PROMPT_MESSAGES.validate_python(data.get("messages")) if self.prompt_is_mirrored_in_messages else None
             )
-            text: Final = get_str_from_messages(messages) if messages else prompt
+            text: Final = "".join(map(_message_text, messages)) if messages else prompt
             inputs: Final = GenericGuardrailAPIInputs(texts=[text])
             model: Final = data.get("model")
             if isinstance(model, str) and model:

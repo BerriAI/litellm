@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use std::num::NonZeroU64;
 
-use litellm_cost::call::{InferenceGeo, Speed};
+use litellm_cost::call::{CompletionWindow, InferenceGeo, Speed};
 use litellm_cost::money::{Multiplier, UnitPrice};
 use litellm_cost::price::{
     Adjustments, Band, BandEdge, Billing, CacheReadFallback, CacheReadMode, CacheTtl,
@@ -307,6 +307,14 @@ impl From<&EntryWire> for Adjustments {
                 (Uplift::Residency(Residency::Eu), wire.residency_uplift_eu),
                 (Uplift::Residency(Residency::Us), wire.residency_uplift_us),
                 (Uplift::FedrampEndpoint, wire.fedramp_uplift),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::TwoHours),
+                    wire.completion_window_discount_2h.map(Multiplier::from),
+                ),
+                (
+                    Uplift::CompletionWindow(CompletionWindow::EightHours),
+                    wire.completion_window_discount_8h.map(Multiplier::from),
+                ),
             ]
             .into_iter()
             .filter_map(|(uplift, factor)| Some((uplift, factor?)))
@@ -1322,6 +1330,24 @@ mod tests {
                 .get(&Uplift::FedrampEndpoint)
                 .map(Multiplier::get),
             Some(1.1)
+        );
+    }
+
+    #[rstest]
+    #[case::two_hours(CompletionWindow::TwoHours, Some(0.7))]
+    #[case::eight_hours_not_on_the_row(CompletionWindow::EightHours, None)]
+    fn a_completion_window_discount_is_an_adjustment_not_a_price(
+        #[case] window: CompletionWindow,
+        #[case] expected: Option<f64>,
+    ) {
+        let wire = wire(json!({"background_completion_window_discount_multiplier_2h": 0.7}));
+
+        assert_eq!(Prices::try_from(&wire).unwrap().iter().count(), 0);
+        assert_eq!(
+            Adjustments::from(&wire)
+                .get(&Uplift::CompletionWindow(window))
+                .map(Multiplier::get),
+            expected
         );
     }
 

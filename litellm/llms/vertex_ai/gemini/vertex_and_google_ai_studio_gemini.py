@@ -5,12 +5,12 @@ import json
 import re
 import threading
 import time
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache, partial, reduce
-from itertools import chain, repeat
+from itertools import accumulate, chain, repeat
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Optional, Protocol, Union, cast, get_args
 
@@ -94,6 +94,8 @@ from litellm.types.llms.vertex_ai import (
     GeminiImageURLListItem,
     GeminiThinkingConfig,
     GenerateContentResponseBody,
+    GroundingSegment,
+    GroundingSupport,
     HttpxContentType,
     HttpxPartType,
     LogprobsResult,
@@ -131,6 +133,7 @@ from ..common_utils import (
     build_vertex_schema_within,
     enums_fit,
     gemini_media_capability,
+    gemini_row_flag,
     has_bare_root_union,
     has_const,
     parameters_json_schema_for,
@@ -409,6 +412,44 @@ def _with_delta_images(choice: "StreamingChoices", images: tuple[ImageURLListIte
 def _candidate_finish_fields(candidate: Candidates) -> Mapping[str, str] | None:
     reason: Final = candidate.get("finishReason")
     return MappingProxyType({"native_finish_reason": reason}) if reason is not None else None
+
+
+def _char_offset(utf8_text: bytes, byte_offset: int) -> int:
+    return len(utf8_text[:byte_offset].decode(errors="ignore")) + max(0, byte_offset - len(utf8_text))
+
+
+def _segment_origin(utf8_text: bytes, segments: Sequence[GroundingSegment], piece_starts: Sequence[int]) -> int:
+    """
+    The byte of the answer that ``segments`` are counted from. Some Gemini models count
+    from the last text part when the answer has several, and a stream does not mark where
+    that part begins, only each segment's own text shows it.
+    """
+    placed: Final = tuple(
+        (segment.get("startIndex", 0), text.encode()) for segment in segments if (text := segment.get("text"))
+    )
+    if all(utf8_text.startswith(text, start) for start, text in placed):
+        return 0
+    return max(
+        (0, *reversed(piece_starts)),
+        key=lambda origin: sum(utf8_text.startswith(text, origin + start) for start, text in placed),
+    )
+
+
+def _own_origin(utf8_text: bytes, segment: GroundingSegment, piece_starts: Sequence[int], shared: int) -> int:
+    """
+    ``shared`` unless this segment's own text shows it is counted from another answer part:
+    with several cited parts, Gemini counts each part's segments from that part.
+    """
+    text: Final = segment.get("text", "").encode()
+    start: Final = segment.get("startIndex", 0)
+    if not text or utf8_text.startswith(text, shared + start):
+        return shared
+    return next((origin for origin in (0, *piece_starts) if utf8_text.startswith(text, origin + start)), shared)
+
+
+def _answer_pieces(parts: Sequence[HttpxPartType]) -> tuple[str, ...]:
+    contents: Final = (VertexGeminiConfig().get_assistant_content_message(parts=[part])[0] for part in parts)
+    return tuple(filter(None, contents))
 
 
 def _candidate_parts(candidate: Candidates) -> Sequence[HttpxPartType]:
@@ -1236,21 +1277,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         return cls._is_gemini_3_or_newer(model)
 
     @staticmethod
-    def _forward_gemini_function_call_id(model: str) -> bool:
+    def _forward_gemini_function_call_id(model: str, custom_llm_provider: str | None = None) -> bool:
         """
         Whether to include `id` on function_call / function_response parts.
 
         Gemini 3+ accepts (and returns) `id` for strict tool-call matching, on Vertex AI and
         Google AI Studio alike. Older Gemini models reject the field with HTTP 400.
         """
-        return VertexGeminiConfig._is_gemini_3_or_newer(model)
+        return gemini_row_flag(model, "gemini_supports_function_call_id", custom_llm_provider=custom_llm_provider)
 
     @classmethod
     def forward_gemini_function_call_id(
         cls,
         model: str,
+        custom_llm_provider: str | None = None,
     ) -> bool:
-        return cls._forward_gemini_function_call_id(model)
+        return cls._forward_gemini_function_call_id(model, custom_llm_provider)
 
     @classmethod
     def supports_multimodal_function_responses(cls, model: str, custom_llm_provider: str | None = None) -> bool:
@@ -1259,8 +1301,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         )
 
     def _supports_penalty_parameters(self, model: str) -> bool:
-        # Gemini 3 models do not support penalty parameters
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if not gemini_row_flag(model, "gemini_supports_penalty_parameters", custom_llm_provider=self._route):
             return False
         unsupported_models: Final = ["gemini-2.5-pro-preview-06-05"]
         if model in unsupported_models:
@@ -1349,7 +1390,9 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         if self._supports_penalty_parameters(model):
             supported_params.extend(["frequency_penalty", "presence_penalty"])
 
-        if supports_reasoning(model) or self._is_gemini_3_or_newer(model):
+        if supports_reasoning(model) or gemini_row_flag(
+            model, "gemini_uses_thinking_level", custom_llm_provider=self._route
+        ):
             supported_params.append("reasoning_effort")
             supported_params.append("thinking")
 
@@ -1968,7 +2011,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         # Automatically use responseJsonSchema for Gemini 2.0+ models
         # responseJsonSchema uses standard JSON Schema format and supports additionalProperties
         # For older models (Gemini 1.5), fall back to responseSchema (OpenAPI format)
-        use_json_schema: Final = supports_response_json_schema(model)
+        use_json_schema: Final = supports_response_json_schema(model, self._route)
 
         if not use_json_schema:
             # For responseSchema, remove 'additionalProperties' (not supported)
@@ -2008,7 +2051,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # - Requires propertyOrdering
                 optional_params["response_schema"] = with_enums_that_fit(
                     partial(self._map_response_schema, schema),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pin_consts and has_const(cast(JsonValue, schema)),  # cast-ok: response schemas are JSON
                 )
 
@@ -2033,9 +2077,11 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 return None
 
     @staticmethod
-    def _map_reasoning_effort(effort: str, model: str, reasoning_effort: object) -> GeminiThinkingConfig:
+    def _map_reasoning_effort(
+        effort: str, model: str, reasoning_effort: object, custom_llm_provider: str | None = None
+    ) -> GeminiThinkingConfig:
         include_thoughts: Final = VertexGeminiConfig._include_thoughts_requested_by_reasoning_effort(reasoning_effort)
-        if VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             return VertexGeminiConfig._map_reasoning_effort_to_thinking_level(effort, model, include_thoughts)
         return VertexGeminiConfig._map_reasoning_effort_to_thinking_budget(effort, model, include_thoughts)
 
@@ -2175,25 +2221,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 )
 
     @staticmethod
-    def _validate_thinking_level_conflicts(
-        optional_params: dict,
-    ) -> None:
-        """
-        Validate that thinking_level and thinking_budget are not both specified.
-        Called when setting thinking_level.
-        """
-        if "thinkingConfig" in optional_params:
-            existing_config: Final = optional_params["thinkingConfig"]
-            if "thinkingBudget" in existing_config:
-                raise litellm.utils.UnsupportedParamsError(
-                    message=(
-                        "Cannot specify both `thinking_level` and `thinking_budget` in the same request. "
-                        "For Gemini 3 models, use `thinking_level` instead of `thinking_budget`."
-                    ),
-                    status_code=400,
-                )
-
-    @staticmethod
     def _thinking_asks_for_thoughts(thinking_param: Mapping[str, object]) -> bool:
         display: Final = thinking_param.get("display")
         return isinstance(thinking_param.get("summary"), str) or (display is not None and display != "omitted")
@@ -2202,6 +2229,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _map_thinking_param(
         thinking_param: AnthropicThinkingParam,
         model: str | None = None,
+        custom_llm_provider: str | None = None,
     ) -> GeminiThinkingConfig:
         thinking_enabled: Final = thinking_param.get("type") == "enabled"
         thinking_budget: Final = thinking_param.get("budget_tokens")
@@ -2211,7 +2239,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         params: Final[GeminiThinkingConfig] = {}
 
         # For Gemini 3+ models, use thinkingLevel instead of thinkingBudget
-        if model and VertexGeminiConfig._is_gemini_3_or_newer(model):
+        if model and gemini_row_flag(model, "gemini_uses_thinking_level", custom_llm_provider=custom_llm_provider):
             if thinking_enabled:
                 if thinking_budget == 0:
                     params["includeThoughts"] = False
@@ -2464,7 +2492,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     allow_parameters_json_schema,
                     keep_search_tools_with_functions=keep_search_tools_with_functions,
                 ),
-                allow_integer_enums and self._is_gemini_3_or_newer(model),
+                allow_integer_enums
+                and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                 has_const(cast(JsonValue, request_params[param])),  # cast-ok: tools are JSON request data
             )
             for param in tool_params
@@ -2588,7 +2617,8 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         allow_parameters_json_schema,
                         keep_search_tools_with_functions=keeps_search_tools_with_functions,
                     ),
-                    allow_integer_enums and self._is_gemini_3_or_newer(model),
+                    allow_integer_enums
+                    and gemini_row_flag(model, "gemini_supports_integer_enums", custom_llm_provider=self._route),
                     pins_fit and has_const(cast(JsonValue, value)),  # cast-ok: tools are JSON request data
                 )
                 optional_params = self._add_tools_to_optional_params(optional_params, list(mapped_tools))
@@ -2629,7 +2659,10 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     )
                     optional_params["thinkingConfig"] = self._without_undeclared_thinking_level(
                         VertexGeminiConfig._map_reasoning_effort(
-                            effort=effort_value, model=model, reasoning_effort=value
+                            effort=effort_value,
+                            model=model,
+                            reasoning_effort=value,
+                            custom_llm_provider=self._route,
                         ),
                         model=model,
                         drop_params=drop_params,
@@ -2645,6 +2678,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 optional_params["thinkingConfig"] = VertexGeminiConfig._map_thinking_param(
                     cast(AnthropicThinkingParam, value),
                     model=model,
+                    custom_llm_provider=self._route,
                 )
             elif param == "modalities" and isinstance(value, list):
                 response_modalities = self.map_response_modalities(value)
@@ -2773,16 +2807,6 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         }
 
     _GEMINI_FINISH_REASON_KEYS: Final[frozenset[str]] = frozenset(get_args(GeminiFinishReason))
-
-    @staticmethod
-    def get_finish_reason_mapping() -> dict[str, OpenAIChatCompletionFinishReason]:
-        """
-        Return Dictionary of Gemini/Vertex AI finish reasons and their
-        OpenAI-compatible mappings.
-        """
-        from litellm.litellm_core_utils.core_helpers import _FINISH_REASON_MAP
-
-        return {k: v for k, v in _FINISH_REASON_MAP.items() if k in VertexGeminiConfig._GEMINI_FINISH_REASON_KEYS}
 
     def translate_exception_str(self, exception_string: str):
         if (
@@ -3598,16 +3622,22 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
     def _convert_grounding_metadata_to_annotations(
         grounding_metadata: list[dict],
         content_text: str | None,
+        piece_starts: Sequence[int] = (),
     ) -> list[ChatCompletionAnnotation]:
         """
         Convert Vertex AI grounding metadata to OpenAI-style annotations.
+
+        Gemini counts segment offsets in UTF-8 bytes of the answer, OpenAI annotations count characters.
         """
 
         annotations: Final[list[ChatCompletionAnnotation]] = []
+        utf8_text: Final = None if content_text is None else content_text.encode()
 
         for metadata in grounding_metadata:
             # Extract groundingSupports - these map text segments to sources
-            grounding_supports = metadata.get("groundingSupports", [])
+            grounding_supports = cast(  # cast-ok: Candidates types these supports, the caller only widens them
+                Sequence[GroundingSupport], metadata.get("groundingSupports", [])
+            )
             grounding_chunks = metadata.get("groundingChunks", [])
 
             # Build a map of chunk indices to web URIs
@@ -3620,6 +3650,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                         "title": web_data.get("title", ""),
                     }
 
+            shared_origin = (
+                0
+                if utf8_text is None
+                else _segment_origin(
+                    utf8_text, tuple(support.get("segment", {}) for support in grounding_supports), piece_starts
+                )
+            )
+
             # Process each grounding support to create annotations
             for support in grounding_supports:
                 segment = support.get("segment", {})
@@ -3629,15 +3667,20 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                 # Get the chunk indices for this support
                 chunk_indices = support.get("groundingChunkIndices", [])
 
-                if start_index is not None and end_index is not None and chunk_indices:
+                if isinstance(start_index, int) and isinstance(end_index, int) and chunk_indices:
+                    origin = 0 if utf8_text is None else _own_origin(utf8_text, segment, piece_starts, shared_origin)
                     for chunk_index in chunk_indices:
                         if chunk_index not in chunk_to_uri_map:
                             continue
                         uri_info = chunk_to_uri_map[chunk_index]
 
                         url_citation: ChatCompletionAnnotationURLCitation = {
-                            "start_index": start_index,
-                            "end_index": end_index,
+                            "start_index": start_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + start_index),
+                            "end_index": end_index
+                            if utf8_text is None
+                            else _char_offset(utf8_text, origin + end_index),
                             "url": uri_info["url"],
                             "title": uri_info["title"],
                         }
@@ -3659,6 +3702,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         wraps_raw_audio_as_wav: bool = False,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[list[dict[str, object]], list[dict[str, object]], list, list, int]:
         """
         Helper method to process candidates and extract metadata
@@ -3750,9 +3794,14 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
                     chat_completion_message["reasoning_content"] = reasoning_content
 
                 if candidate_grounding_metadata:
+                    pieces = (
+                        *streamed_answers.get(candidate.get("index", idx), ()),
+                        *_answer_pieces(candidate["content"]["parts"]),
+                    )
                     annotations = VertexGeminiConfig._convert_grounding_metadata_to_annotations(
                         grounding_metadata=candidate_grounding_metadata,
-                        content_text=content,
+                        content_text="".join(pieces),
+                        piece_starts=tuple(accumulate((len(piece.encode()) for piece in pieces[:-1]), initial=0)),
                     )
                     if annotations:
                         chat_completion_message["annotations"] = annotations
@@ -3866,6 +3915,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
         keeps_requested_audio_format: bool = False,
         *,
         streamed_function_calls: Mapping[int, Sequence[ArgumentsFragment]] = MappingProxyType({}),
+        streamed_answers: Mapping[int, Sequence[str]] = MappingProxyType({}),
     ) -> tuple[  # mutable-ok: mirrors override contract
         list[dict[str, object]],
         list[dict[str, object]],
@@ -3881,6 +3931,7 @@ class VertexGeminiConfig(VertexAIBaseConfig, BaseConfig):
             thought_signature_in_tool_call_id,
             keeps_requested_audio_format,
             streamed_function_calls=streamed_function_calls,
+            streamed_answers=streamed_answers,
         )
 
     def transform_response(
@@ -5090,6 +5141,9 @@ class ModelResponseIterator:
         self._web_search_calls_by_choice: Mapping[int, Mapping[str, ResponseFunctionWebSearch]] = MappingProxyType({})
         self._answer_offset: int = 0
         self._hop_answer_bytes: int = 0
+        self._streamed_answers: Final[  # mutable-ok: appending keeps the work per chunk constant on long answers
+            defaultdict[int, list[str]]
+        ] = defaultdict(list)
         self._held_thought_images: Mapping[int, tuple[ImageURLListItem, ...]] = MappingProxyType({})
         self._image_settled_indexes: frozenset[int] = frozenset()
 
@@ -5159,7 +5213,10 @@ class ModelResponseIterator:
             thought_signature_in_tool_call_id=self.thought_signature_in_tool_call_id,
             keeps_requested_audio_format=self._keeps_requested_audio_format,
             streamed_function_calls=streamed.fragments,
+            streamed_answers=self._streamed_answers,
         )
+        for idx, candidate in enumerate(streamed.candidates):
+            self._streamed_answers[candidate.get("index", idx)].extend(_answer_pieces(_candidate_parts(candidate)))
 
         # Track whether tool_calls have been seen across streaming chunks.
         # Gemini sends tool_calls and finishReason in separate chunks,
@@ -5254,6 +5311,18 @@ class ModelResponseIterator:
         if "usageMetadata" not in processed_chunk:
             return None
 
+        usage_metadata: Final = processed_chunk["usageMetadata"]
+        traffic_type: Final = usage_metadata.get("trafficType")
+        if traffic_type:
+            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
+
+        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
+        if service_tier:
+            setattr(model_response, "service_tier", service_tier)
+
+        if usage_metadata.keys().isdisjoint(UsageMetadata.__optional_keys__):
+            return None
+
         usage: Final = VertexGeminiConfig.calculate_usage(
             completion_response=processed_chunk,
             cache_creation_tokens=_cache_creation_tokens(self.logging_obj),
@@ -5262,14 +5331,6 @@ class ModelResponseIterator:
         VertexGeminiConfig.set_grounding_usage_counters(
             usage, self._grounding_through_this_hop(grounding_metadata), self._search_tool_call_queries
         )
-
-        traffic_type: Final = processed_chunk.get("usageMetadata", {}).get("trafficType")
-        if traffic_type:
-            model_response.hidden_params.setdefault("provider_specific_fields", {})["traffic_type"] = traffic_type
-
-        service_tier: Final = _response_service_tier(self.response_headers.get("x-gemini-service-tier"), traffic_type)
-        if service_tier:
-            setattr(model_response, "service_tier", service_tier)
 
         return usage
 
@@ -5632,6 +5693,8 @@ class ModelResponseIterator:
                 return self.chunk_parser(chunk=decoded)
 
     def _common_chunk_parsing_logic(self, chunk: str) -> Optional["ModelResponseStream"]:
+        if chunk.startswith(":") and not self._json_buffer:
+            return None
         try:
             chunk = litellm.CustomStreamWrapper.strip_sse_data_from_chunk(chunk) or ""
             if len(chunk) > 0:

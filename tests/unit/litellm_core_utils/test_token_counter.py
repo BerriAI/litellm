@@ -6,11 +6,12 @@ import copy
 import importlib
 import io
 import json
+import struct
 import sys
 import threading
 import time
 import wave
-from collections.abc import Callable, Collection, Iterator, Mapping, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from itertools import chain
@@ -19,6 +20,7 @@ from typing import Final, Literal, cast
 from unittest.mock import AsyncMock, MagicMock, patch, sentinel
 
 import anyio.to_thread
+import httpx
 import pytest
 import tiktoken
 from PIL import Image
@@ -29,6 +31,8 @@ import litellm.constants
 from litellm import decode, encode, get_modified_max_tokens
 from litellm import token_counter as token_counter_old
 from litellm.constants import (
+    DEFAULT_IMAGE_HEIGHT,
+    DEFAULT_IMAGE_WIDTH,
     HUGGINGFACE_TOKENIZER_LOAD_RETRY_SECONDS,
     PDF_MAX_XOBJECT_DRAWS_PER_PAGE,
     TOKEN_COUNTER_MAX_CONCURRENT_COUNTS,
@@ -49,6 +53,7 @@ from litellm.litellm_core_utils.token_counter import (
     deployment_input_tokens,
     estimate_image_tokens,
     estimate_media_block_tokens,
+    get_image_dimensions,
     has_only_text_content,
     high_detail_image_token_upper_bound,
     inline_pdf_token_delta,
@@ -57,6 +62,7 @@ from litellm.litellm_core_utils.token_counter import (
     messages_reach_token_count,
     offload_token_count,
     openai_tokenizer_encoding,
+    resize_image_high_res,
     split_embedding_input_tokens,
 )
 from litellm.litellm_core_utils.token_counter import token_counter as token_counter_new
@@ -1390,6 +1396,43 @@ def test_img_url_token_counter(img_url, monkeypatch):
     assert height is not None
 
 
+def _png_base64(width: int, height: int) -> str:
+    header: Final = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8 + struct.pack(">LL", width, height)
+    return base64.b64encode(header).decode()
+
+
+def test_get_image_dimensions_reads_base64_without_data_url_prefix() -> None:
+    assert get_image_dimensions(data=_png_base64(100, 200)) == (100, 200)
+
+
+def test_get_image_dimensions_raises_a_clear_error_when_url_fetch_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _refuse(client: object, url: str, **kwargs: object) -> httpx.Response:
+        raise httpx.ConnectError("connection refused")
+
+    monkeypatch.setattr("litellm.litellm_core_utils.token_counter.safe_get", _refuse)
+
+    with pytest.raises(ValueError, match="Could not fetch the image URL"):
+        get_image_dimensions(data="http://127.0.0.1:9/x.png")
+
+
+@pytest.mark.parametrize("prefix", ["", "data:image/png;base64,"])
+def test_get_image_dimensions_raises_for_truncated_image(prefix: str) -> None:
+    truncated: Final = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"\x00" * 4).decode()
+
+    with pytest.raises(struct.error):
+        get_image_dimensions(data=prefix + truncated)
+
+
+def test_high_detail_token_count_matches_for_base64_with_and_without_data_url_prefix() -> None:
+    encoded: Final = _png_base64(2000, 1000)
+
+    def _count(url: str) -> int:
+        content: Final = [{"type": "image_url", "image_url": {"url": url, "detail": "high"}}]
+        return token_counter_new(model="gpt-4o", messages=[{"role": "user", "content": content}])
+
+    assert _count(encoded) == _count(f"data:image/png;base64,{encoded}")
+
+
 def test_token_encode_disallowed_special():
     encode(model="gpt-3.5-turbo", text="Hello, world! <|endoftext|>")
     token_counter(model="gpt-3.5-turbo", text="Hello, world! <|endoftext|>")
@@ -2557,6 +2600,151 @@ def test_token_counter_with_tool_reference_block():
     assert tokens_empty >= 0
 
 
+@pytest.mark.parametrize("model", ["gpt-4o", "azure/gpt-4o", "openai/gpt-5.9"])
+@pytest.mark.parametrize("refusal", ["I cannot help with that request.", ""])
+def test_assistant_refusal_part_counts_like_the_same_words_in_a_text_part(refusal: str, model: str) -> None:
+    def history(part: Mapping[str, object]) -> list[dict[str, object]]:
+        return [
+            {"role": "user", "content": "A request"},
+            {"role": "assistant", "content": [part]},
+            {"role": "user", "content": "Please suggest a safe alternative."},
+        ]
+
+    as_refusal: Final = history({"type": "refusal", "refusal": refusal})
+    as_text: Final = token_counter_new(model=model, messages=history({"type": "text", "text": refusal}))
+
+    assert token_counter_new(model=model, messages=as_refusal) == as_text
+    assert messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text)
+    assert not messages_reach_token_count(model=model, messages=as_refusal, threshold=as_text + 1)
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "anthropic/claude-sonnet-4-5",
+        "gemini/gemini-2.5-flash",
+        "vertex_ai/gemini-2.5-pro",
+        "bedrock/anthropic.claude-3-5-sonnet-20240620-v1:0",
+        "",
+    ],
+)
+def test_refusal_part_stays_uncountable_for_a_model_whose_provider_is_not_sent_the_refusal_turn(model: str) -> None:
+    history: Final = [
+        {"role": "user", "content": "A request"},
+        {"role": "assistant", "content": [{"type": "refusal", "refusal": "I cannot help with that request."}]},
+        {"role": "user", "content": "Please suggest a safe alternative."},
+    ]
+
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        token_counter_new(model=model, messages=history)
+    with pytest.raises(UnsupportedContentTypeError, match="refusal"):
+        messages_reach_token_count(model=model, messages=history, threshold=1_000)
+
+
+def _history_with_assistant_parts(*parts: Mapping[str, object]) -> list[dict[str, object]]:
+    return [
+        {"role": "user", "content": "Which option is cheaper?"},
+        {"role": "assistant", "content": [*parts, {"type": "text", "text": "The second one."}]},
+        {"role": "user", "content": "Why?"},
+    ]
+
+
+_REASONING_SUMMARY: Final = "Compare both prices first."
+_REASONING_CONTENT: Final = "The second option costs less per unit."
+
+
+_REASONING_MODELS: Final = (
+    "mistral/mistral-small-latest",
+    "gemini/gemini-2.5-flash",
+    "anthropic/claude-sonnet-4-5",
+    "databricks/databricks-claude-sonnet-4",
+    "gpt-4o",
+    "",
+)
+_REASONING_ENCRYPTED_CONTENT: Final = "gAAAA" + "Q9xZ7bK2" * 2_000
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+@pytest.mark.parametrize(
+    "unsent_fields",
+    [
+        {"summary": [], "encrypted_content": _REASONING_ENCRYPTED_CONTENT},
+        {"content": [{"type": "reasoning_text", "text": _REASONING_CONTENT}], "status": "completed"},
+        {"text": "", "summary": None, "encrypted_content": _REASONING_CONTENT},
+        {},
+    ],
+)
+def test_reasoning_item_without_text_or_summary_adds_no_tokens(unsent_fields: Mapping[str, object], model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", **unsent_fields})
+    without: Final = token_counter_new(model=model, messages=_history_with_assistant_parts())
+
+    assert token_counter_new(model=model, messages=with_reasoning) == without
+    assert messages_reach_token_count(model=model, messages=with_reasoning, threshold=without)
+    assert not messages_reach_token_count(model=model, messages=with_reasoning, threshold=without + 1)
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+@pytest.mark.parametrize(
+    ("sent_fields", "carried_texts"),
+    [
+        ({"summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]}, [_REASONING_SUMMARY]),
+        ({"summary": _REASONING_SUMMARY}, [_REASONING_SUMMARY]),
+        (
+            {"summary": [{"type": "summary_text", "text": "", "signature": _REASONING_CONTENT}]},
+            [_REASONING_CONTENT],
+        ),
+        (
+            {"text": _REASONING_CONTENT, "summary": [{"type": "summary_text", "text": _REASONING_SUMMARY}]},
+            [_REASONING_CONTENT, _REASONING_SUMMARY],
+        ),
+    ],
+)
+def test_reasoning_item_counts_its_text_and_summary_and_nothing_else(
+    sent_fields: Mapping[str, object], carried_texts: Sequence[str], model: str
+) -> None:
+    replayed: Final = _history_with_assistant_parts(
+        {
+            "type": "reasoning",
+            "id": "rs_1",
+            "status": "completed",
+            "encrypted_content": _REASONING_ENCRYPTED_CONTENT,
+            **sent_fields,
+        }
+    )
+    sent_only: Final = token_counter_new(
+        model=model, messages=_history_with_assistant_parts({"type": "reasoning", **sent_fields})
+    )
+    carried: Final = token_counter_new(
+        model=model,
+        messages=_history_with_assistant_parts(*({"type": "text", "text": text} for text in carried_texts)),
+    )
+
+    assert token_counter_new(model=model, messages=replayed) == sent_only
+    assert sent_only >= carried
+    assert messages_reach_token_count(model=model, messages=replayed, threshold=sent_only)
+    assert not messages_reach_token_count(model=model, messages=replayed, threshold=sent_only + 1)
+
+
+@pytest.mark.parametrize("model", _REASONING_MODELS)
+def test_reasoning_item_with_only_a_text_counts_as_that_text(model: str) -> None:
+    with_reasoning: Final = _history_with_assistant_parts({"type": "reasoning", "id": "rs_1", "text": _REASONING_SUMMARY})
+    as_text: Final = _history_with_assistant_parts({"type": "text", "text": _REASONING_SUMMARY})
+
+    assert token_counter_new(model=model, messages=with_reasoning) == token_counter_new(model=model, messages=as_text)
+
+
+def test_reasoning_item_summary_padding_is_never_counted_as_free() -> None:
+    plain: Final = token_counter_new(model="gpt-4o", messages=_history_with_assistant_parts({"type": "reasoning"}))
+    padded: Final = token_counter_new(
+        model="gpt-4o",
+        messages=_history_with_assistant_parts(
+            {"type": "reasoning", "summary": [{"type": "summary_text", "text": "x"}] * 2_000}
+        ),
+    )
+
+    assert padded - plain >= 2_000
+
+
 def test_count_content_list_rejects_unknown_type():
     """
     An unrecognized content block type must raise, naming the type, so a
@@ -2924,6 +3112,14 @@ def test_anthropic_image_block_with_empty_base64_data():
         ),
         (
             {
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcp_1",
+                "content": {"type": "text", "text": "Streaming added."},
+            },
+            "Streaming added.",
+        ),
+        (
+            {
                 "type": "bash_code_execution_tool_result",
                 "tool_use_id": "srv_1",
                 "content": {
@@ -3007,6 +3203,31 @@ def test_token_counter_counts_server_tool_errors(tool: str) -> None:
         "content": {"type": f"{tool}_tool_result_error", "error_code": "unavailable"},
     }
     assert _count_content_list(len, [block], False, None) == len("unavailable")
+
+
+@pytest.mark.parametrize(
+    ("media", "expected"),
+    (
+        ({"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}}, None),
+        (
+            {"type": "document", "source": {"type": "text", "media_type": "text/plain", "data": "Streaming added."}},
+            len("Streaming added."),
+        ),
+    ),
+    ids=("image", "document"),
+)
+def test_token_counter_counts_a_single_media_block_in_a_tool_result_like_a_one_item_list(
+    media: Mapping[str, object], expected: int | None
+) -> None:
+    from litellm.constants import DEFAULT_IMAGE_TOKEN_COUNT
+    from litellm.litellm_core_utils.token_counter import _count_content_list
+
+    def count(content: object) -> int:
+        return _count_content_list(
+            len, [{"type": "mcp_tool_result", "tool_use_id": "mcp_1", "content": content}], True, None
+        )
+
+    assert count(media) == count([media]) == (DEFAULT_IMAGE_TOKEN_COUNT if expected is None else expected)
 
 
 @pytest.mark.parametrize(
@@ -4043,7 +4264,17 @@ def test_repricing_leaves_every_prompt_without_a_counted_readable_pdf_alone(
 
 
 @pytest.mark.parametrize(
-    ("width", "height", "expected"), [(256, 256, 262), (512, 512, 262), (768, 768, 772), (1024, 1024, 772)]
+    ("width", "height", "expected"),
+    [
+        (256, 256, 262),
+        (512, 512, 262),
+        (768, 768, 772),
+        (1024, 1024, 772),
+        (1000, 700, 772),
+        (700, 1000, 772),
+        (3000, 700, 772),
+        (2000, 1000, 1112),
+    ],
 )
 @pytest.mark.parametrize("detail", [None, "auto", "high"])
 def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, expected: int, detail: str | None) -> None:
@@ -4053,6 +4284,44 @@ def test_inline_auto_images_count_high_detail_tiles(width: int, height: int, exp
     messages = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
 
     assert token_counter_new(model="gpt-4o", messages=messages) == expected
+
+
+def _high_detail_image_tokens(model: str, width: int, height: int) -> int:
+    image_url: Final = {"url": _png_data_url(width, height), "detail": "high"}
+    with_image: Final = [{"role": "user", "content": [{"type": "image_url", "image_url": image_url}]}]
+    return token_counter_new(model=model, messages=with_image) - token_counter_new(
+        model=model, messages=[{"role": "user", "content": []}]
+    )
+
+
+@pytest.mark.parametrize("model", ["gpt-4o-2024-08-06", "gpt-4.1", "openai/gpt-4o", "azure/gpt-4o"])
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, 765), (700, 1000, 765), (769, 100, 425), (3000, 700, 765), (2000, 1000, 1105)],
+)
+def test_models_billed_at_native_size_do_not_upscale_small_images(
+    model: str, width: int, height: int, expected: int
+) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
+
+
+@pytest.mark.parametrize(
+    ("width", "height", "expected"),
+    [(1000, 700, (1000, 700)), (700, 1000, (700, 1000)), (3000, 700, (2000, 466)), (2000, 1000, (1536, 768))],
+)
+def test_resize_image_high_res_keeps_images_within_the_limits(
+    width: int, height: int, expected: tuple[int, int]
+) -> None:
+    assert resize_image_high_res(width=width, height=height) == expected
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["gpt-4.1-mini", "gpt-4o-mini", "gpt-5", "claude-haiku-4-5", "anthropic/claude-sonnet-4-5", "gemini/gemini-2.5-pro"],
+)
+@pytest.mark.parametrize(("width", "height", "expected"), [(1000, 700, 1105), (700, 1000, 1105), (769, 100, 765)])
+def test_other_models_keep_their_image_estimate(model: str, width: int, height: int, expected: int) -> None:
+    assert _high_detail_image_tokens(model, width, height) == expected
 
 
 @pytest.mark.parametrize("image_format", ["PNG", "JPEG", "GIF", "WEBP"])
@@ -5042,3 +5311,113 @@ def test_trim_messages_drops_an_older_audio_turn_that_no_longer_fits():
     trimmed: Final = litellm.utils.trim_messages(history, model="gpt-audio-1.5", max_tokens=500)
 
     assert trimmed == history[1:]
+
+
+@pytest.mark.parametrize("as_tuple", [False, True], ids=["list", "tuple"])
+def test_token_counter_counts_top_level_thinking_blocks(as_tuple: bool) -> None:
+    thinking_text: Final = "Let me check every single detail carefully before answering the question."
+    blocks: Final = (
+        ({"type": "thinking", "thinking": thinking_text},)
+        if as_tuple
+        else [{"type": "thinking", "thinking": thinking_text}]
+    )
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_thinking: Final = {**base_message, "thinking_blocks": blocks}
+    with_both: Final = {**with_thinking, "reasoning_content": thinking_text}
+
+    base_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[base_message])
+    thinking_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_thinking])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert thinking_count > base_count
+    assert both_count == thinking_count
+
+
+@pytest.mark.parametrize(
+    "thinking_blocks",
+    [
+        [{"type": "thinking", "thinking": "   ", "signature": "sig"}],
+        [{"type": "thinking", "thinking": "Summary.", "signature": "sig"}],
+    ],
+    ids=["whitespace_block", "shorter_block"],
+)
+def test_token_counter_counts_the_echoed_reasoning_content_once_beside_a_shorter_block(
+    thinking_blocks: list[dict[str, str]],
+) -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_both: Final = {**with_reasoning, "thinking_blocks": thinking_blocks}
+
+    reasoning_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_reasoning])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count == reasoning_count
+
+
+def test_token_counter_counts_reasoning_content_once_beside_blocks_with_no_thinking_text() -> None:
+    reasoning: Final = "Let me check every single detail carefully before answering the question."
+    with_reasoning: Final = {"role": "assistant", "content": "Done.", "reasoning_content": reasoning}
+    with_redacted: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "redacted_thinking", "data": "EmwKAhgBEgy3va3pzix/LafPsn4aDFIT2Xlxh0L5L8rLVyIw"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_redacted]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+def test_token_counter_never_counts_less_than_the_thinking_blocks() -> None:
+    thinking: Final = "Let me check every single detail carefully before answering the question."
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "Done.",
+        "thinking_blocks": [{"type": "thinking", "thinking": thinking}],
+    }
+    with_both: Final = {**with_blocks, "reasoning_content": "Checked."}
+
+    blocks_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_blocks])
+    both_count: Final = token_counter_new(model="anthropic/kimi-k3", messages=[with_both])
+
+    assert both_count >= blocks_count
+
+
+def test_token_counter_counts_reasoning_content_concatenated_from_the_blocks_once() -> None:
+    texts: Final = ("The sum checks out, so I am done", "next I write the answer")
+    with_blocks: Final = {
+        "role": "assistant",
+        "content": "391",
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+    with_concatenated_reasoning: Final = {**with_blocks, "reasoning_content": "".join(texts)}
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_concatenated_reasoning]) == token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_blocks]
+    )
+
+
+def test_token_counter_never_counts_less_than_reasoning_content_joined_from_the_blocks_with_newlines() -> None:
+    texts: Final = tuple(f"Step {step}: verify the partial sum" for step in range(1, 9))
+    reasoning: Final = "\n".join(texts)
+    with_reasoning: Final = {"role": "assistant", "content": "391", "reasoning_content": reasoning}
+    with_both: Final = {
+        **with_reasoning,
+        "thinking_blocks": [{"type": "thinking", "thinking": text, "signature": "sig"} for text in texts],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_both]) >= token_counter_new(
+        model="anthropic/kimi-k3", messages=[with_reasoning]
+    )
+
+
+@pytest.mark.parametrize("blank", ["   ", "\n" * 200], ids=["spaces", "newlines"])
+def test_token_counter_counts_whitespace_only_thinking_text(blank: str) -> None:
+    base_message: Final = {"role": "assistant", "content": "Done."}
+    with_blank_block: Final = {
+        **base_message,
+        "thinking_blocks": [{"type": "thinking", "thinking": blank, "signature": "sig"}],
+    }
+
+    assert token_counter_new(model="anthropic/kimi-k3", messages=[with_blank_block]) > token_counter_new(
+        model="anthropic/kimi-k3", messages=[base_message]
+    )

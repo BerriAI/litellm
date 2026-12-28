@@ -112,6 +112,7 @@ def openai_request_to_ir(request: OpenAIDecisionRequestBody) -> DecisionsIRReque
         input=openai_input_to_ir(request.input),
         audio=request.audio,
         videos=request.videos,
+        documents=request.documents,
         questions=tuple(_ir_question(question) for question in request.questions),
         safety_identifier=request.safety_identifier,
         prompt_cache_key=request.prompt_cache_key,
@@ -260,7 +261,7 @@ def _ir_answer(question: DecisionsIRQuestion, answer: OpenAIDecisionAnswer | Non
                 ),
             )
         case DecisionsIRBoxQuestion(), OpenAIBoxAnswer():
-            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence)
+            return DecisionsIRBoxAnswer(box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return DecisionsIRRefusal()
 
@@ -348,7 +349,7 @@ def _openai_answer(question: DecisionsIRQuestion, answer: DecisionsIRAnswer) -> 
         case DecisionsIRScoreQuestion(), DecisionsIRScoreAnswer():
             return _openai_score_answer(question, answer)
         case DecisionsIRBoxQuestion(), DecisionsIRBoxAnswer():
-            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence)
+            return OpenAIBoxAnswer(name=question.name, box=answer.box, confidence=answer.confidence, found=answer.found)
         case _:
             return OpenAIRefusalAnswer(name=question.name)
 
@@ -384,6 +385,7 @@ def ir_to_openai_response(
 class OpenAIDecisionsConfig(BaseDecisionsConfig):
     path = "/v1/decisions"
     supports_safety_identifier = True
+    safety_identifier_max_length = 128
     supports_prompt_cache = True
     supports_developer_and_system_messages = True
     supports_images = True
@@ -413,6 +415,9 @@ class OpenAIDecisionsConfig(BaseDecisionsConfig):
         return False
 
     def supports_video_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
+        return False
+
+    def supports_pdf_input(self, model: str, custom_llm_provider: str, deployment_flag: bool | None) -> bool:
         return False
 
     def transform_decisions_request(
