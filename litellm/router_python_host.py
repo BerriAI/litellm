@@ -123,6 +123,10 @@ class PythonHost:
         """The backoff of a sync endpoint's retry."""
         time.sleep(seconds)
 
+    def monotonic(self) -> float:
+        """The clock a sync call's ``total_timeout`` runs on."""
+        return time.monotonic()
+
     def dynamic(self) -> RouterDynamicConfig:
         """The process settings, read live on each access (``current_dynamic_config()`` takes a snapshot)."""
         return cast(RouterDynamicConfig, live_dynamic_config)  # cast-ok: the live view reads the same fields

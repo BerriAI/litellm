@@ -14,7 +14,7 @@ from litellm.integrations.custom_logger_v2.logger import CustomLoggerV2
 from litellm.litellm_core_utils.core_helpers import get_metadata_variable_name_from_kwargs
 from litellm.litellm_core_utils.get_llm_provider_logic import inferred_provider
 from litellm.litellm_core_utils.litellm_logging import Logging
-from litellm.llms.openai.common_utils import create_may_already_exist
+from litellm.llms.openai.common_utils import NON_IDEMPOTENT_CREATES, create_may_already_exist
 from litellm.types.integrations.custom_logger_v2 import Outcome
 from litellm.types.router import (
     FallbackSkipReason,
@@ -58,7 +58,7 @@ class AttemptedFallbackTargets:
         self._skip_reasons.setdefault(target, reason)
 
 
-def _check_stripped_model_group(model_group: str, fallback_key: str) -> bool:
+def _stripped_model_groups(model_group: str) -> frozenset[str]:
     """
     Handles wildcard routing scenario
 
@@ -69,18 +69,16 @@ def _check_stripped_model_group(model_group: str, fallback_key: str) -> bool:
     "openai/gpt-3.5-turbo"
 
     Returns:
-    - True if the stripped model group == fallback_key
+    - every fallback key that model_group matches once a provider prefix is stripped
     """
-    for provider in litellm.provider_list:
-        if isinstance(provider, Enum):
-            _provider = provider.value
-        else:
-            _provider = provider
-        if model_group.startswith(f"{_provider}/"):
-            stripped_model_group = model_group.replace(f"{_provider}/", "")
-            if stripped_model_group == fallback_key:
-                return True
-    return False
+    if "/" not in model_group:
+        return frozenset()
+    providers: Final = (
+        provider.value if isinstance(provider, Enum) else provider for provider in litellm.provider_list
+    )
+    return frozenset(
+        model_group.replace(f"{provider}/", "") for provider in providers if model_group.startswith(f"{provider}/")
+    )
 
 
 def _provider_prefixed_model_group(model_group: str, fallback_keys: Sequence[str]) -> str | None:
@@ -251,6 +249,7 @@ def get_fallback_model_group(
     fallback_model_group: list[str] | None = None
     fallback_keys: Final = tuple(next(iter(item)) for item in fallbacks if isinstance(item, dict) and item)
     prefixed_model_group: Final = _provider_prefixed_model_group(model_group, fallback_keys)
+    stripped_model_groups: Final = _stripped_model_groups(model_group)
     ## check for specific model group-specific fallbacks
     for idx, item in enumerate(fallbacks):
         if isinstance(item, dict):
@@ -260,9 +259,7 @@ def get_fallback_model_group(
             if fallback_key == model_group:  # check exact match
                 fallback_model_group = item[model_group]
                 break
-            elif fallback_key == prefixed_model_group or _check_stripped_model_group(
-                model_group=model_group, fallback_key=fallback_key
-            ):  # check generic fallback
+            elif fallback_key == prefixed_model_group or fallback_key in stripped_model_groups:
                 stripped_model_fallback = item[fallback_key]
             elif fallback_key == "*":  # check generic fallback
                 generic_fallback_idx = idx
@@ -317,11 +314,10 @@ PROVIDER_SCOPED_RESOURCE_FUNCTION_NAMES: Final = frozenset(
     }
 )
 PROVIDER_SCOPED_CREATION_FUNCTION_NAMES: Final = frozenset({"_acreate_file"})
-NON_IDEMPOTENT_CREATE_FUNCTION_NAMES: Final = frozenset({"_acreate_file", "_acreate_batch"})
 
 
-def is_create_that_may_already_exist(function_name: str, error: BaseException) -> bool:
-    return function_name in NON_IDEMPOTENT_CREATE_FUNCTION_NAMES and create_may_already_exist(error)
+def is_create_that_may_already_exist(endpoint: str, error: BaseException) -> bool:
+    return endpoint in NON_IDEMPOTENT_CREATES and create_may_already_exist(error)
 
 
 def log_create_not_resent(model_group: str | None) -> None:

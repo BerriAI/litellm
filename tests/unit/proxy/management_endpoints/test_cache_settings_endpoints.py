@@ -1205,7 +1205,9 @@ async def test_load_config_populates_redis_env_defaults_when_cache_params_only_s
     captured: list[dict[str, object]] = []
     config: Final = ProxyConfig()
 
-    def _capture_init_cache(cache_params: dict[str, object], enable_redis_auth_cache: bool = False) -> None:
+    def _capture_init_cache(
+        cache_params: dict[str, object], enable_redis_auth_cache: bool = False, *, attach: bool = True
+    ) -> None:
         captured.append(dict(cache_params))
 
     monkeypatch.setattr(config, "init_cache", _capture_init_cache)

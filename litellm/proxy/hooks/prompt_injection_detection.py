@@ -161,17 +161,15 @@ class _OPTIONAL_PromptInjectionDetection(CustomLogger):
             - check if user id part of blocked list
             """
             self.print_verbose("Inside Prompt Injection Detection Pre-Call Hook")
-            try:
-                assert call_type in [
-                    "acompletion",
-                    "completion",
-                    "text_completion",
-                    "embeddings",
-                    "image_generation",
-                    "moderation",
-                    "audio_transcription",
-                ]
-            except Exception:
+            if call_type not in [
+                "acompletion",
+                "completion",
+                "text_completion",
+                "embeddings",
+                "image_generation",
+                "moderation",
+                "audio_transcription",
+            ]:
                 self.print_verbose(
                     f"Call Type - {call_type}, not in accepted list - ['completion','embeddings','image_generation','moderation','audio_transcription']"
                 )

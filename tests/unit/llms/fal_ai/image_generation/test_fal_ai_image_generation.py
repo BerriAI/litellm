@@ -138,6 +138,53 @@ def test_fal_ai_seedream_and_flux_pro_models_post_to_the_endpoint_they_name(mode
     )
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "speridlabs/iris360-dev",
+        "speridlabs/iris360-dev/fast",
+        "speridlabs/iris360-pro",
+    ],
+)
+@pytest.mark.parametrize("api_base", [None, "https://fal.run", "https://fal.run/"])
+def test_fal_ai_model_without_its_own_config_posts_to_the_endpoint_it_names(
+    model: str, api_base: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FAL_AI_API_BASE", raising=False)
+    config: Final = get_fal_ai_image_generation_config(model)
+
+    assert (
+        config.get_complete_url(api_base=api_base, api_key=None, model=model, optional_params={}, litellm_params={})
+        == f"https://fal.run/{model}"
+    )
+
+
+def test_fal_ai_model_without_its_own_config_keeps_an_api_base_that_already_carries_a_path() -> None:
+    config: Final = get_fal_ai_image_generation_config("speridlabs/iris360-dev")
+
+    assert (
+        config.get_complete_url(
+            api_base="https://gateway.example.com/fal/speridlabs/iris360-dev/",
+            api_key=None,
+            model="speridlabs/iris360-dev",
+            optional_params={},
+            litellm_params={},
+        )
+        == "https://gateway.example.com/fal/speridlabs/iris360-dev"
+    )
+
+
+@pytest.mark.parametrize("model", ["speridlabs/iris360-dev/", "/speridlabs/iris360-dev", "speridlabs//iris360-dev"])
+def test_fal_ai_model_without_its_own_config_rejects_a_name_padded_with_slashes(
+    model: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("FAL_AI_API_BASE", raising=False)
+    config: Final = get_fal_ai_image_generation_config(model)
+
+    with pytest.raises(ValueError, match="model is required"):
+        config.get_complete_url(api_base=None, api_key=None, model=model, optional_params={}, litellm_params={})
+
+
 @pytest.fixture(autouse=True)
 def _vcr_outcome_gate(request, vcr):
     install_live_call_probe(request, vcr)

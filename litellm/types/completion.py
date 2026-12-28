@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Union
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Union
 
 from pydantic import ConfigDict, Field
 from typing_extensions import Required, TypedDict
@@ -206,6 +206,12 @@ class CompletionRequest(LiteLLMBaseModel):
     model_config = ConfigDict(protected_namespaces=(), extra="allow")
 
 
+class OptionalParamsForModelInfo(Protocol):
+    def __call__(
+        self, model_info: Mapping[str, object] | None, /, *, profile_model: str | None = None
+    ) -> Mapping[str, object]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class CompletionDispatchContext:
     _azure_detection_model: str
@@ -230,7 +236,7 @@ class CompletionDispatchContext:
     model: str
     model_response: ModelResponse
     optional_params: dict[str, object]
-    optional_params_for_model_info: Callable[[Mapping[str, object] | None], dict[str, object]]
+    optional_params_for_model_info: OptionalParamsForModelInfo
     organization: str | None
     provider_config: BaseConfig | None
     request_params: Mapping[str, object]

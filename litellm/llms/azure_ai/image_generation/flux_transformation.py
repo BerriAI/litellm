@@ -2,10 +2,20 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Final, Literal
 
-from litellm.exceptions import BadRequestError, UnsupportedParamsError
+import httpx
+from pydantic import TypeAdapter
+
+from litellm.exceptions import (
+    BadRequestError,
+    ContentPolicyViolationError,
+    UnsupportedParamsError,
+    error_response_without_credentials,
+)
 from litellm.litellm_core_utils.url_utils import join_api_base
 from litellm.llms.openai.image_generation import GPTImageGenerationConfig
 from litellm.types.llms.openai import OpenAIImageGenerationOptionalParams
+
+_JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 
 FLUX2_DROPPED_OPENAI_PARAMS: Final[tuple[OpenAIImageGenerationOptionalParams, ...]] = (
     "background",
@@ -69,6 +79,25 @@ class AzureFoundryFluxImageGenerationConfig(GPTImageGenerationConfig):
         """
         model_lower: Final = model.lower().replace(".", "-").replace("_", "-")
         return "flux-2" in model_lower or "flux2" in model_lower
+
+    @staticmethod
+    def raise_if_flux2_refused(model: str | None, raw_response: httpx.Response) -> None:
+        if model is None or not AzureFoundryFluxImageGenerationConfig.is_flux2_model(model):
+            return
+        if b"refusal" not in raw_response.content:
+            return
+        try:
+            body: Final = _JSON_OBJECT.validate_json(raw_response.content)
+        except ValueError:
+            return
+        if body.get("stop_reason") != "refusal":
+            return
+        raise ContentPolicyViolationError(
+            message=f"Azure AI refused to generate the image (stop_reason=refusal). Response: {raw_response.text}",
+            model=model,
+            llm_provider="azure_ai",
+            response=error_response_without_credentials(400, raw_response, "https://ai.azure.com/"),
+        )
 
     @staticmethod
     def get_flux2_provider_model_path(model: str) -> str:

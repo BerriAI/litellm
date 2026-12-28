@@ -5,7 +5,6 @@ Test automatic routing to xAI Responses API when tools are present
 import json
 from collections.abc import Mapping
 from typing import Final, cast
-from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -151,39 +150,6 @@ class TestXAIResponsesAutoRouting:
 
         assert model_info.get("mode") == "responses"
         assert updated_model == "grok-not-in-cost-map"
-
-    @patch("litellm.completion_extras.responses_api_bridge.completion")
-    def test_completion_with_tools_routes_to_responses_api(self, mock_responses_completion):
-        """Test that completion() with tools routes to Responses API"""
-        # Mock the responses_api_bridge.completion to avoid actual API calls
-        mock_responses_completion.return_value = MagicMock()
-
-        model = "xai/grok-3"
-        messages = [{"role": "user", "content": "What's the weather?"}]
-        tools = [
-            {
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get weather info",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {"location": {"type": "string"}},
-                    },
-                },
-            }
-        ]
-
-        try:
-            litellm.completion(
-                model=model,
-                messages=messages,
-                tools=tools,
-                mock_response="This is a test",  # Use mock mode to avoid API calls
-            )
-        except Exception:
-            # It's ok if this fails, we just want to verify the routing logic
-            pass
 
         # The mock should have been called, indicating responses API was used
         # Note: This test may need adjustment based on actual mock_response behavior

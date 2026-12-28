@@ -20,7 +20,7 @@ from typing_extensions import NotRequired, ReadOnly, TypedDict
 from litellm._logging import verbose_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.constants import GITHUB_COPILOT_DEFAULT_HOST, GITHUB_COPILOT_USER_SESSION_TTL_SECONDS
-from litellm.litellm_core_utils.asyncify import can_block_current_thread
+from litellm.litellm_core_utils.asyncify import can_block_current_thread, wait_for_a_human
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
 
 from .common_utils import (
@@ -199,13 +199,20 @@ class Authenticator:
             verbose_logger.warning("Ignoring %s, not a text access token: %s", self.access_token_file, e)
 
         if not can_block_current_thread():
+            from .github_host import SHARED_LOGIN_URL_ENV_VARS
+
             raise GetAccessTokenError(
                 message=(
                     "GitHub Copilot device-code login needs a human and cannot run inside a running event loop "
                     "or a worker thread (for example the LiteLLM proxy). Log in once outside the proxy with "
                     '`python -c "from litellm.llms.github_copilot.authenticator import Authenticator; '
                     'Authenticator().get_access_token()"` and mount the resulting access-token file into '
-                    "the proxy, or set GITHUB_COPILOT_TOKEN_DIR to a directory that already holds it."
+                    "the proxy, or set GITHUB_COPILOT_TOKEN_DIR to a directory that already holds it. The file "
+                    "does not record where the login happened. For a GHE.com login, run that command with "
+                    "GITHUB_COPILOT_DEVICE_CODE_URL=https://<tenant>.ghe.com/login/device/code and "
+                    "GITHUB_COPILOT_ACCESS_TOKEN_URL=https://<tenant>.ghe.com/login/oauth/access_token, and keep "
+                    f"{' or '.join(SHARED_LOGIN_URL_ENV_VARS)} set to that tenant on the proxy. Without them the "
+                    "login and the proxy both use github.com."
                 ),
                 status_code=401,
             )
@@ -213,7 +220,7 @@ class Authenticator:
         for attempt in range(3):
             verbose_logger.debug("Access token acquisition attempt %s/3", attempt + 1)
             try:
-                access_token = self._login()
+                access_token = wait_for_a_human(self._login)
                 try:
                     with open(self.access_token_file, "w") as f:
                         f.write(access_token)

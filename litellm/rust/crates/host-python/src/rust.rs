@@ -90,7 +90,9 @@ where
                 return Ok(RustPoll::Ready(self.take_result()?));
             }
             let (abort, registration) = AbortHandle::new_pair();
-            self.abort = Some(abort);
+            if let Some(previous) = self.abort.replace(abort) {
+                previous.abort();
+            }
             Ok(RustPoll::Suspend(
                 run_async_value(py, async move {
                     Abortable::new(future, registration)

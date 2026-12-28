@@ -75,6 +75,9 @@ const totals = (overrides: Partial<Totals> = {}): Totals => ({
   savings_estimated_turns: overrides.turns ?? 3073,
   savings_estimated_actual_spend: overrides.spend ?? 359.86,
   savings_estimated_classifier_cost: overrides.classifier_cost === undefined ? 6.146 : overrides.classifier_cost,
+  compared_routers_turns: overrides.turns ?? 3073,
+  compared_routers_spend: overrides.spend ?? 359.86,
+  compared_routers_classifier_cost: overrides.classifier_cost === undefined ? 6.146 : overrides.classifier_cost,
   classifier_cost: 6.146,
   saved_spend: 2174.59,
   baseline_spend: 2534.45,
@@ -109,6 +112,9 @@ const zeroTotals: Totals = {
   savings_estimated_turns: 0,
   savings_estimated_actual_spend: 0,
   savings_estimated_classifier_cost: 0,
+  compared_routers_turns: 0,
+  compared_routers_spend: 0,
+  compared_routers_classifier_cost: 0,
   classifier_cost: 0,
   saved_spend: 0,
   baseline_spend: 0,
@@ -178,6 +184,9 @@ describe("AutoRouterBenchmarksTab", () => {
       savings_estimated_turns: estimatedTurns,
       savings_estimated_actual_spend: actual,
       savings_estimated_classifier_cost: 0.1,
+      compared_routers_turns: estimatedTurns,
+      compared_routers_spend: actual,
+      compared_routers_classifier_cost: 0.1,
       saved_spend: saved,
       baseline_spend: estimatedTurns ? actual + (saved ?? 0) : null,
       saved_pct: pct,
@@ -260,20 +269,51 @@ describe("AutoRouterBenchmarksTab", () => {
     expect(screen.getAllByText("$10,126.28").length).toBeGreaterThan(0);
   });
 
-  it.each([null, undefined])(
-    "keeps eligible totals when the classification breakdown is %s",
-    (savings_estimated_classifier_cost) => {
-      const stats = totals({ savings_estimated_turns: 30, savings_estimated_classifier_cost });
-      mockHook({ data: response([group(stats)], stats) });
-      renderTab();
+  it("keeps eligible totals when the classification breakdown is unavailable", () => {
+    const stats = totals({ compared_routers_classifier_cost: null });
+    mockHook({ data: response([group(stats)], stats) });
+    renderTab();
 
-      expect(screen.getAllByText("Unavailable")).toHaveLength(2);
-      expect(screen.queryByText(/\/ 1K turns/)).not.toBeInTheDocument();
-      expect(screen.getByText("$359.86")).toBeInTheDocument();
-      expect(screen.getByText("$2,174.59")).toBeInTheDocument();
-      expect(screen.getByText(/some usage predates classification-cost tracking/)).toBeInTheDocument();
-    },
-  );
+    expect(screen.getAllByText("Unavailable")).toHaveLength(2);
+    expect(screen.queryByText(/\/ 1K turns/)).not.toBeInTheDocument();
+    expect(screen.getByText("$359.86")).toBeInTheDocument();
+    expect(screen.getByText("$2,174.59")).toBeInTheDocument();
+    expect(screen.getByText(/some usage predates classification-cost tracking/)).toBeInTheDocument();
+  });
+
+  it("shows what every request cost and what the compared requests cost when some have no savings estimate", () => {
+    const stats = totals({
+      turns: 20,
+      spend: 13,
+      savings_estimated_turns: 12,
+      savings_estimated_actual_spend: 6,
+      savings_estimated_classifier_cost: null,
+      compared_routers_turns: 20,
+      compared_routers_spend: 13,
+      compared_routers_classifier_cost: 1,
+      saved_spend: 18,
+      baseline_spend: 24,
+      saved_pct: 75,
+    });
+    mockHook({ data: response([], stats) });
+    renderTab();
+
+    expect(screen.getAllByRole("term").map((node) => node.textContent)).toEqual([
+      "Actual auto-router spend",
+      "LLM spend",
+      "Classification cost($50.00 / 1K turns)",
+      "Spend on compared requests",
+      "Estimated baseline spend",
+    ]);
+    expect(screen.getAllByRole("definition").map((node) => node.textContent)).toEqual([
+      "$13.00",
+      "$12.00",
+      "$1.00",
+      "$6.00",
+      "$24.00",
+    ]);
+    expect(screen.getByText(/Compared on 12 of 20 requests/)).toBeInTheDocument();
+  });
 
   it("labels selected-day money apart from whole-session metrics, with no savings-per-session tile", () => {
     mockHook({ data: response([group(), group({ router_name: "gpt-auto" })]) });

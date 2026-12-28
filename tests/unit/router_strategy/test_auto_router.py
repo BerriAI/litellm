@@ -1024,3 +1024,194 @@ class TestAutoRouterColdStartDoesNotBlockTheEventLoop:
         )
 
         assert result is not None
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("error", "expected_reason"),
+        [
+            (RuntimeError("private route utterance echoed in 503"), "classifier_error"),
+            (
+                LiteLLMTimeout(message="private route utterance timed out", model="embedding", llm_provider="openai"),
+                "timeout",
+            ),
+        ],
+    )
+    async def test_should_fall_back_to_default_model_when_cold_start_build_fails_and_recover(
+        self, error: Exception, expected_reason: str, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """A cold-start route layer build failure must fall back to default_model and recover on the next call."""
+        from collections.abc import Sequence
+
+        class RecoveringEmbeddingRouter(StubEmbeddingRouter):
+            def __init__(self, build_error: Exception) -> None:
+                super().__init__()
+                self.build_error: Final = build_error
+                self.fail_build = True
+
+            def embedding(self, input: Sequence[str], model: str) -> object:
+                if self.fail_build:
+                    raise self.build_error
+                return super().embedding(list(input), model)
+
+        embedding_router: Final = RecoveringEmbeddingRouter(error)
+        auto_router: Final = _auto_router(None, router=embedding_router)
+
+        with caplog.at_level("WARNING", logger="LiteLLM Router"):
+            failed_result: Final = await auto_router.async_pre_routing_hook(
+                model="my-auto-router",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "fix this stack trace"}],
+            )
+
+        assert failed_result is not None
+        assert failed_result.model == "fallback-model"
+        assert failed_result.routing_decision == {
+            "router_model_name": "my-auto-router",
+            "router_type": "semantic",
+            "routed_model": "fallback-model",
+            "cause": "semantic_error",
+            "classifier_model": auto_router.embedding_model,
+            "classifier_failure_reason": expected_reason,
+            "classifier_error_type": type(error).__name__,
+        }
+        assert "private route utterance" not in caplog.text
+        assert type(error).__name__ in caplog.text
+        assert auto_router.routelayer is None
+
+        embedding_router.fail_build = False
+        recovered_result: Final = await auto_router.async_pre_routing_hook(
+            model="my-auto-router",
+            request_kwargs={},
+            messages=[{"role": "user", "content": "fix this stack trace"}],
+        )
+
+        assert recovered_result is not None
+        assert recovered_result.model == "code-model"
+        assert recovered_result.routing_decision == {
+            "router_model_name": "my-auto-router",
+            "router_type": "semantic",
+            "routed_model": "code-model",
+            "cause": "semantic_match",
+            "classifier_model": auto_router.embedding_model,
+        }
+        assert auto_router.routelayer is not None
+
+    @pytest.mark.asyncio
+    async def test_should_replace_a_finished_failed_build_task_before_its_cleanup_callback_runs(self) -> None:
+        """Callers arriving before the failed task's done-callback runs must start and share one replacement build."""
+        import threading
+        from collections.abc import Sequence
+
+        class BlockingSuccessEmbeddingRouter(ThreadTrackingEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started: Final = threading.Event()
+                self.release: Final = threading.Event()
+
+            def embedding(self, input: Sequence[str], model: str) -> object:
+                self.started.set()
+                assert self.release.wait(timeout=5), "replacement build was not released"
+                return super().embedding(list(input), model)
+
+        async def _already_failed() -> object:
+            raise RuntimeError("stale build failure")
+
+        stale_failed_task: Final = asyncio.ensure_future(_already_failed())
+        with pytest.raises(RuntimeError, match="stale build failure"):
+            await stale_failed_task
+
+        embedding_router: Final = BlockingSuccessEmbeddingRouter()
+        auto_router: Final = _auto_router(None, router=embedding_router)
+        auto_router._routelayer_build_task = stale_failed_task
+
+        first_retry: Final = asyncio.ensure_future(
+            auto_router.async_pre_routing_hook(
+                model="my-auto-router",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "fix this stack trace"}],
+            )
+        )
+        second_retry: Final = asyncio.ensure_future(
+            auto_router.async_pre_routing_hook(
+                model="my-auto-router",
+                request_kwargs={},
+                messages=[{"role": "user", "content": "fix this stack trace"}],
+            )
+        )
+        try:
+            assert await asyncio.to_thread(embedding_router.started.wait, 5), "replacement build did not start"
+            replacement_task: Final = auto_router._routelayer_build_task
+            assert replacement_task is not None and replacement_task is not stale_failed_task
+            # Delayed cleanup callback from the failed task must not clear the replacement build.
+            auto_router._clear_build_task_on_failure(stale_failed_task)
+            assert auto_router._routelayer_build_task is replacement_task
+        finally:
+            embedding_router.release.set()
+
+        results: Final = await asyncio.gather(first_retry, second_retry)
+
+        assert len(embedding_router.embedding_call_threads) == _EMBEDDING_CALLS_PER_ROUTELAYER_BUILD
+        assert all(result is not None and result.model == "code-model" for result in results)
+        assert all(
+            result is not None
+            and result.routing_decision is not None
+            and result.routing_decision["cause"] == "semantic_match"
+            for result in results
+        )
+
+    @pytest.mark.asyncio
+    async def test_should_fall_back_for_concurrent_cold_start_burst_when_build_fails(self) -> None:
+        """Concurrent cold-start callers share one failing build and all fall back to default_model."""
+        import threading
+        from collections.abc import Sequence
+
+        class FailingBlockingEmbeddingRouter(StubEmbeddingRouter):
+            def __init__(self) -> None:
+                super().__init__()
+                self.started: Final = threading.Event()
+                self.release: Final = threading.Event()
+                self.attempts = 0
+
+            def embedding(self, input: Sequence[str], model: str) -> object:
+                self.attempts += 1
+                self.started.set()
+                assert self.release.wait(timeout=5), "failing build was not released"
+                raise RuntimeError("embedding backend 503")
+
+        embedding_router: Final = FailingBlockingEmbeddingRouter()
+        auto_router: Final = _auto_router(None, router=embedding_router)
+
+        tasks: Final = tuple(
+            asyncio.ensure_future(
+                auto_router.async_pre_routing_hook(
+                    model="my-auto-router",
+                    request_kwargs={},
+                    messages=[{"role": "user", "content": "fix this stack trace"}],
+                )
+            )
+            for _ in range(5)
+        )
+        try:
+            assert await asyncio.to_thread(embedding_router.started.wait, 5), "cold-start build did not start"
+            await asyncio.sleep(0)
+        finally:
+            embedding_router.release.set()
+
+        results: Final = await asyncio.gather(*tasks)
+
+        assert embedding_router.attempts == 1
+        assert all(result is not None and result.model == "fallback-model" for result in results)
+        assert all(
+            result is not None
+            and result.routing_decision
+            == {
+                "router_model_name": "my-auto-router",
+                "router_type": "semantic",
+                "routed_model": "fallback-model",
+                "cause": "semantic_error",
+                "classifier_model": auto_router.embedding_model,
+                "classifier_failure_reason": "classifier_error",
+                "classifier_error_type": "RuntimeError",
+            }
+            for result in results
+        )

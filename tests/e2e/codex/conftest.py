@@ -7,6 +7,7 @@ from typing import Final
 
 import pytest
 from cli_harness.rate_limiter import get_default_limiter
+from cli_harness.reruns import rerun_failed_assertions_once
 from codex.compat_results import pytest_runtest_makereport as pytest_runtest_makereport
 from codex.harness import CodexHarness, codex_harness
 from codex.setups import Deployment, ModelSetup
@@ -14,19 +15,12 @@ from e2e_config import PROXY_BASE_URL, unique_marker
 from lifecycle import ResourceManager
 from models import KeyGenerateBody, ModelInfoBody, ModelNewBody, TeamNewBody
 from proxy_client import ProxyClient
-from pydantic import TypeAdapter
 
 CODEX_DIR: Final = Path(__file__).resolve().parent
-ASSERTION_FAILURE: Final = "^(AssertionError|MissingFeature): "
-RERUN_PATTERNS: Final = TypeAdapter[list[str] | None](list[str] | None)
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    configured: Final = RERUN_PATTERNS.validate_python(config.getoption("only_rerun", default=None))
-    rerun_on: Final = (*(configured or ()), ASSERTION_FAILURE)
-    for item in items:
-        if CODEX_DIR in item.path.parents:
-            item.add_marker(pytest.mark.flaky(only_rerun=rerun_on))
+    rerun_failed_assertions_once(config, items, CODEX_DIR)
 
 
 @dataclass(frozen=True, slots=True)

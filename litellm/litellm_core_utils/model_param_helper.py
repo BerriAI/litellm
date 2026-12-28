@@ -26,7 +26,7 @@ from litellm._logging import verbose_logger
 from litellm.litellm_core_utils.secret_redaction import REDACTED
 from litellm.types.images.main import IMAGE_CONFIG_FIELDS
 from litellm.types.llms.anthropic import AnthropicMessagesRequest
-from litellm.types.llms.openai import OpenAIAudioTranscriptionOptionalParams
+from litellm.types.llms.openai import OpenAIAudioTranscriptionOptionalParams, ResponsesAPIOptionalRequestParams
 from litellm.types.rerank import RerankRequest
 
 
@@ -276,11 +276,12 @@ class ModelParamHelper:
         """
         Get the litellm supported responses API kwargs
 
-        This follows the OpenAI API Spec
+        This follows the OpenAI API Spec, plus the request fields litellm forwards that the installed
+        OpenAI SDK does not declare yet
         """
         non_streaming_params: set[str] = set(getattr(ResponseCreateParamsNonStreaming, "__annotations__", {}).keys())
         streaming_params: Final[set[str]] = set(getattr(ResponseCreateParamsStreaming, "__annotations__", {}).keys())
-        return non_streaming_params.union(streaming_params)
+        return non_streaming_params.union(streaming_params, ResponsesAPIOptionalRequestParams.__annotations__)
 
     @staticmethod
     def _get_litellm_supported_anthropic_messages_kwargs() -> frozenset[str]:

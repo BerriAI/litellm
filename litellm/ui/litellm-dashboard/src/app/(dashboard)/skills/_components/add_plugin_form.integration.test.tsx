@@ -125,7 +125,7 @@ describe("AddPluginForm", () => {
   it("switches unsupported import hosts to references and preserves source drafts", async () => {
     openImport();
     change("Registry name (optional)", "review");
-    const repository = "https://gitlab.com/team/repo";
+    const repository = "ssh://git@gitlab.com/team/repo";
     const archive = "https://artifacts.example.test/skill.zip";
     change("Source URL", repository);
     expect(screen.getByRole("radio", { name: "Use the external source" })).toBeChecked();
@@ -146,6 +146,20 @@ describe("AddPluginForm", () => {
       expect(importSkill).toHaveBeenCalledWith("sk-test", {
         name: "review",
         source: { source: "archive", url: archive },
+      }),
+    );
+  });
+
+  it("imports a local GitLab repository with optional token", async () => {
+    openImport("https://gitlab.local:8443/team/sub/skills");
+    expect(screen.getByRole("radio", { name: "GitLab" })).toBeChecked();
+    const testToken = "unit-test-" + "form-token";
+    change("Access token (optional)", testToken);
+    submit();
+    await waitFor(() =>
+      expect(importSkill).toHaveBeenCalledWith("sk-test", {
+        url: "https://gitlab.local:8443/team/sub/skills",
+        access_token: testToken,
       }),
     );
   });
