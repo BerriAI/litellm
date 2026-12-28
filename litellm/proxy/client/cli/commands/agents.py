@@ -2291,7 +2291,11 @@ class _ClaudeCommand(click.Command):
     """`lite claude connect` and its siblings run here. Everything else, `lite claude -- connect` too, goes to Claude."""
 
     def make_context(
-        self, info_name: str | None, args: list[str], parent: click.Context | None = None, **extra: object
+        self,
+        info_name: str | None,
+        args: list[str],  # mutable-ok: click's own signature, and its parser consumes this list
+        parent: click.Context | None = None,
+        **extra: object,  # kwargs-ok: click's own signature
     ) -> click.Context:
         if not args or args[0] not in _SUBSCRIPTION_COMMANDS:
             return super().make_context(info_name, args, parent, **extra)

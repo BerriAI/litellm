@@ -262,15 +262,19 @@ def test_disconnect_removes_only_its_own_models_before_the_credential() -> None:
 
 
 @responses.activate
-@pytest.mark.parametrize("action", ("reconnect", "disconnect"))
-def test_other_credentials_are_out_of_reach(action: str) -> None:
+@pytest.mark.parametrize(
+    "act",
+    (
+        lambda gateway: reconnect_subscription(gateway, _setup(TOKEN), "metered", paste=False),
+        lambda gateway: disconnect_subscription(gateway, "metered"),
+    ),
+    ids=("reconnect", "disconnect"),
+)
+def test_other_credentials_are_out_of_reach(act: Callable[[Gateway], None]) -> None:
     _proxy((_credential("metered", "api_key"),), (_model("a", "metered", "1"),))
 
     with pytest.raises(click.ClickException, match="No Claude subscription called metered"):
-        if action == "reconnect":
-            reconnect_subscription(_gateway(), _setup(TOKEN), "metered", paste=False)
-        else:
-            disconnect_subscription(_gateway(), "metered")
+        act(_gateway())
 
     assert _writes() == ()
 

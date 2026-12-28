@@ -87,7 +87,7 @@ class SetupToken:
 def printed_token(output: str) -> str | None:
     """The token `claude setup-token` printed, rejoined when the terminal wrapped it."""
     text: Final = _TERMINAL_CODES.sub("", output)
-    found: Final = frozenset("".join(match.split()) for match in _PRINTED_TOKEN.findall(text))
+    found: Final = frozenset("".join(match[1].split()) for match in _PRINTED_TOKEN.finditer(text))
     token: Final = next(iter(found), "")
     return token if len(found) == 1 and _TOKEN.fullmatch(token) else None
 
@@ -268,6 +268,15 @@ def _expiry(credential: _Credential, now: datetime) -> str:
     return f"expires by {expires.date().isoformat()}"
 
 
+def _status_line(credential: _Credential, deployments: Sequence[_Model], now: datetime) -> str:
+    models: Final = sorted(
+        deployment.model_name
+        for deployment in deployments
+        if deployment.litellm_params.litellm_credential_name == credential.credential_name
+    )
+    return f"{credential.credential_name}: {_expiry(credential, now)}, models: {', '.join(models) or 'none'}"
+
+
 def show_status(gateway: Gateway, now: datetime) -> None:
     try:
         subscriptions: Final = gateway.subscriptions()
@@ -277,12 +286,7 @@ def show_status(gateway: Gateway, now: datetime) -> None:
     if not subscriptions:
         click.echo("No Claude subscription is connected. Run `lite claude connect`.")
     for credential in subscriptions:
-        models: Final = sorted(
-            deployment.model_name
-            for deployment in deployments
-            if deployment.litellm_params.litellm_credential_name == credential.credential_name
-        )
-        click.echo(f"{credential.credential_name}: {_expiry(credential, now)}, models: {', '.join(models) or 'none'}")
+        click.echo(_status_line(credential, deployments, now))
 
 
 def _gateway(ctx: click.Context) -> Gateway:
