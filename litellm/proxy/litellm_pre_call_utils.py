@@ -20,6 +20,7 @@ from typing import (
     TypeAlias,
     cast,  # noqa: TID251  # narrows untyped deployment and credential payloads
 )
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from weakref import WeakSet
 
 from fastapi import HTTPException, Request, status
@@ -66,6 +67,7 @@ from litellm.constants import (
     UI_SESSION_TOKEN_TEAM_ID,
     USAGE_BASED_ROUTING_COUNTED_TOKENS_METADATA_KEY,
     VECTOR_STORE_CALLER_METADATA_KWARG,
+    WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX,
     X_LITELLM_DISABLE_CALLBACKS,
 )
 from litellm.cost.shared.guardrail_cost import object_mapping
@@ -2365,8 +2367,8 @@ def clean_headers(
         elif forward_llm_provider_auth_headers and header_lower in _SPECIAL_HEADERS_CACHE:
             if header_lower == "authorization":
                 continue
-            # Never forward x-litellm-api-key (it's for proxy auth only)
-            if header_lower == "x-litellm-api-key":
+            # Never forward the litellm key or the Claude Code connection token (proxy auth only)
+            if header_lower in ("x-litellm-api-key", "x-litellm-claude-connection-token"):
                 continue
             clean_headers[header] = value
         elif header_lower not in _SPECIAL_HEADERS_CACHE:
@@ -2444,10 +2446,24 @@ def redact_credential_headers(headers: Mapping[str, str]) -> Mapping[str, str]:
         header: (
             REDACTED_HEADER_VALUE
             if _is_credential_header(header) or matches_proxy_key_header(header, custom)
+            else _without_subprotocol_api_keys(value)
+            if header.lower() == "sec-websocket-protocol"
             else value
         )
         for header, value in headers.items()
     }
+
+
+def _without_subprotocol_api_keys(protocols: str) -> str:
+    entries: Final = tuple(map(str.strip, protocols.split(",")))
+    if not any(entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX) for entry in entries):
+        return protocols
+    return ", ".join(
+        f"{WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX}{REDACTED_HEADER_VALUE}"
+        if entry.startswith(WEBSOCKET_SUBPROTOCOL_API_KEY_PREFIX)
+        else entry
+        for entry in entries
+    )
 
 
 def matches_proxy_key_header(header: str, configured: object) -> bool:
@@ -3325,18 +3341,6 @@ class LiteLLMProxyRequestSetup:
     _merge_tags = merge_tags
 
     @staticmethod
-    def add_team_based_callbacks_from_config(
-        team_id: str,
-        proxy_config: ProxyConfig,
-    ) -> TeamCallbackMetadata | None:
-        """
-        Add team-based callbacks from the config
-        """
-        return _kept_team_callback_settings(
-            LiteLLMProxyRequestSetup.team_callbacks_from_config(team_id=team_id, proxy_config=proxy_config)
-        )
-
-    @staticmethod
     def team_callbacks_from_config(
         team_id: str,
         proxy_config: ProxyConfig,
@@ -3711,7 +3715,7 @@ def _forwards_llm_provider_auth_headers(general_settings: Mapping[str, object] |
 
 
 def _cleaned_request_headers(
-    request: Request,
+    request: HTTPConnection,
     general_settings: Mapping[str, object] | None,
     *,
     allow_client_message_redaction_opt_out: bool,
@@ -3758,6 +3762,40 @@ def logging_safe_request_headers(
             ),
         )
     )
+
+
+class GuardrailRequestContext(TypedDict):
+    url: ReadOnly[str]
+    method: ReadOnly[str]
+    headers: ReadOnly[Mapping[str, str]]
+
+
+def _url_with_redacted_query_values(request: HTTPConnection) -> str:
+    parts: Final = urlsplit(str(request.url))
+    redacted_query: Final = urlencode(
+        [(name, REDACTED_HEADER_VALUE) for name, _ in parse_qsl(parts.query, keep_blank_values=True)], safe="*"
+    )
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, redacted_query, parts.fragment))
+
+
+def guardrail_request_context(
+    request: HTTPConnection,
+    general_settings: Mapping[str, object] | None,
+    user_api_key_dict: UserAPIKeyAuth,
+) -> GuardrailRequestContext:
+    from litellm.proxy.auth.user_api_key_auth import is_iap_authenticated
+
+    headers: Final = _cleaned_request_headers(
+        request,
+        general_settings,
+        allow_client_message_redaction_opt_out=_key_or_team_allows_client_message_redaction_opt_out(user_api_key_dict),
+        iap_authenticated=is_iap_authenticated(request),
+    )
+    return {
+        "url": _url_with_redacted_query_values(request),
+        "method": request.method if isinstance(request, Request) else "GET",
+        "headers": _logging_safe_headers_from(headers),
+    }
 
 
 async def add_litellm_data_to_request(
@@ -5838,10 +5876,16 @@ _ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
     )
 )
 _NATIVE_MESSAGES_ANTHROPIC_API_HEADER_PROVIDERS: Final = ",".join(
-    (LlmProviders.AZURE_AI.value, LlmProviders.DATABRICKS.value)
+    (
+        LlmProviders.AZURE_AI.value,
+        LlmProviders.DATABRICKS.value,
+        LlmProviders.OPENCODE.value,
+        LlmProviders.OPENCODE_GO.value,
+    )
 )
 _ANTHROPIC_OAUTH_CREDENTIAL_PROVIDERS: Final = ",".join(sorted(ANTHROPIC_OAUTH_FORWARD_PROVIDERS))
 _CHATGPT_OAUTH_CREDENTIAL_PROVIDERS: Final = LlmProviders.CHATGPT.value
+_OPENCODE_PROVIDERS: Final = ",".join((LlmProviders.OPENCODE.value, LlmProviders.OPENCODE_GO.value))
 
 
 def forwarded_client_headers_stamp(
@@ -5882,6 +5926,9 @@ def add_provider_specific_headers_to_request(
         for header, value in headers.items()
         if header.lower().startswith(TYPESAFE_DANGER_ZONE_HEADER_PREFIX)
     }
+    opencode_session_headers: Final = {
+        header: value for header, value in headers.items() if header.lower() == "x-opencode-session" and value.strip()
+    }
 
     scoped_headers: Final = [
         scoped_header
@@ -5906,6 +5953,7 @@ def add_provider_specific_headers_to_request(
             ProviderSpecificHeader(
                 custom_llm_provider=LlmProviders.TYPESAFE.value, extra_headers=typesafe_danger_zone_headers
             ),
+            ProviderSpecificHeader(custom_llm_provider=_OPENCODE_PROVIDERS, extra_headers=opencode_session_headers),
             ProviderSpecificHeader(
                 custom_llm_provider=_CHATGPT_OAUTH_CREDENTIAL_PROVIDERS,
                 extra_headers=chatgpt_oauth_credential_headers,

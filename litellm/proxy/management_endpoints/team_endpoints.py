@@ -166,6 +166,7 @@ from litellm.proxy.hooks.model_max_budget_limiter import (
     entries_outranked_by,
     entry_names_model,
     is_enforced_budget_entry,
+    model_entries_displaced_by,
     proxy_routed_models,
     resolve_model_budget,
 )
@@ -1794,11 +1795,12 @@ def _check_team_model_budget_update_authority(
             _check_existing_model_cap_kept(entry=entry, cap_entry=entry, proposed=proposed, existing=existing)
             if is_enforced_budget_entry(existing) or not is_enforced_budget_entry(proposed):
                 continue
-        governing = resolve_model_budget(model=entry, model_max_budget=existing_model_max_budget, team_id=data.team_id)
-        if governing is not None and entry_names_model(entry=governing.budget_model, model=entry):
-            _check_existing_model_cap_kept(
-                entry=entry, cap_entry=governing.budget_model, proposed=proposed, existing=governing.budget_config
-            )
+        _check_displaced_model_caps_kept(
+            entry=entry,
+            proposed=proposed,
+            existing_model_max_budget=existing_model_max_budget,
+            routed_models=routed_models,
+        )
         _check_new_entry_outranks_no_cap(
             entry=entry,
             existing_model_max_budget=existing_model_max_budget,
@@ -1820,6 +1822,24 @@ def _check_existing_model_cap_kept(entry: str, cap_entry: str, proposed: BudgetC
             )
         },
     )
+
+
+def _check_displaced_model_caps_kept(
+    entry: str,
+    proposed: BudgetConfig,
+    existing_model_max_budget: Mapping[str, object],
+    routed_models: RoutedModels,
+) -> None:
+    """A new entry takes over the requests of each model entry it is resolved ahead of, so it must not be looser."""
+    displaced_caps: Final = (
+        (displaced, _existing_model_cap(existing_model_max_budget[displaced]))
+        for displaced in model_entries_displaced_by(
+            entry=entry, model_max_budget=existing_model_max_budget, routed_models=routed_models
+        )
+    )
+    for displaced, cap in displaced_caps:
+        if cap is not None:
+            _check_existing_model_cap_kept(entry=entry, cap_entry=displaced, proposed=proposed, existing=cap)
 
 
 def _check_new_entry_outranks_no_cap(
@@ -3112,25 +3132,28 @@ async def update_team(
         org_id_to_check: Final[object] = _as_object(
             data.organization_id if data.organization_id is not None else existing_team_row.organization_id
         )
-        org_allocation: _OrgAllocation | None = None  # rebind-ok: set once the org check ran
-        if org_id_to_check is not None and isinstance(org_id_to_check, str) and prisma_client is not None:
-            org_table: Final = await get_org_object(
+        org_table: Final = (
+            await get_org_object(
                 org_id=org_id_to_check,
                 user_api_key_cache=user_api_key_cache,
                 prisma_client=prisma_client,
                 include_budget_table=True,
             )
-            if org_table is not None:
-                await _check_org_team_limits(
-                    org_table=org_table,
-                    data=data,
-                    prisma_client=prisma_client,
-                    llm_router=llm_router,
-                )
-                if _requests_guaranteed_throughput(data):
-                    org_allocation = _OrgAllocation(  # rebind-ok: set once the org check ran
-                        org_table=org_table, data=data
-                    )
+            if isinstance(org_id_to_check, str) and prisma_client is not None
+            else None
+        )
+        if org_table is not None:
+            await _check_org_team_limits(
+                org_table=org_table,
+                data=data,
+                prisma_client=prisma_client,
+                llm_router=llm_router,
+            )
+        org_allocation: Final = (
+            _OrgAllocation(org_table=org_table, data=data)
+            if org_table is not None and _requests_guaranteed_throughput(data)
+            else None
+        )
 
         # A team admin grows its own team's spend ceiling only when granted raise_max_budget, and then
         # within the org limits _check_org_team_limits() enforced above. Org admins are governed by those alone.
@@ -7366,19 +7389,6 @@ async def ui_view_teams(
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Error searching teams: {e}")
-
-
-def add_new_models_to_team(team_obj: LiteLLM_TeamTable, new_models: list[str]) -> list[str]:
-    """
-    Add new models to a team's allowed model list.
-    """
-    current_models = team_obj.models
-    if current_models is not None and len(current_models) == 0:  # implies all model access
-        current_models = [SpecialModelNames.all_proxy_models.value]
-    else:
-        current_models = team_obj.models
-    updated_models: Final = list(set(current_models + new_models))
-    return updated_models
 
 
 @router.post(

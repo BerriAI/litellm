@@ -619,6 +619,31 @@ def test_a_wildcard_routes_codex_priority_orders_the_models_it_expands_to() -> N
     ]
 
 
+def test_a_wildcard_routes_codex_priority_orders_an_alias_of_a_model_only_it_serves() -> None:
+    router: Final = litellm.Router(
+        model_list=[
+            {"model_name": "claude-first", "litellm_params": {"model": "anthropic/claude-x"}},
+            {
+                "model_name": "in-house-coder",
+                "litellm_params": {"model": "openai/gpt-5.4-mini"},
+                "model_info": {"codex_priority": 5},
+            },
+            {"model_name": "openai/*", "litellm_params": {"model": "openai/*"}, "model_info": {"codex_priority": 0}},
+        ],
+        model_group_alias={"wild-alias": "openai/gpt-x", "named-alias": "in-house-coder"},
+    )
+    listing, entries = _chat_listing("claude-first", "named-alias", "in-house-coder", "wild-alias")
+
+    body: Final = json.loads(codex_model_list_body(listing, entries, router))
+
+    assert [(entry["slug"], entry["priority"]) for entry in body["models"]] == [
+        ("wild-alias", 0),
+        ("named-alias", 1),
+        ("in-house-coder", 2),
+        ("claude-first", 3),
+    ]
+
+
 def test_a_paused_wildcard_deployment_does_not_choose_the_order_of_the_models_it_expands_to() -> None:
     router: Final = litellm.Router(
         model_list=[
