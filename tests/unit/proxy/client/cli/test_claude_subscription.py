@@ -9,7 +9,7 @@ import responses
 from click.testing import CliRunner
 
 from litellm.proxy.client.cli.commands.claude_subscription import (
-    DEFAULT_MODEL,
+    DEFAULT_MODELS,
     Gateway,
     SetupToken,
     connect_subscription,
@@ -66,10 +66,10 @@ def _credential(
     }
 
 
-def _model(name: str, credential: str | None, model_id: str) -> dict[str, object]:
+def _model(name: str, credential: str | None, model_id: str, upstream: str | None = None) -> dict[str, object]:
     return {
         "model_name": name,
-        "litellm_params": {"model": f"anthropic/{name}", "litellm_credential_name": credential},
+        "litellm_params": {"model": f"anthropic/{upstream or name}", "litellm_credential_name": credential},
         "model_info": {"id": model_id},
     }
 
@@ -126,7 +126,7 @@ def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
 
     credential, *models = _writes()
     ids: Final = [body["model_info"]["id"] for _, _, body in models if isinstance(body, dict)]
-    assert len(set(ids)) == 1
+    assert len(set(ids)) == len(DEFAULT_MODELS)
     assert credential == (
         "POST",
         "/credentials",
@@ -140,13 +140,14 @@ def test_connect_stores_the_token_once_and_adds_models_that_only_refer_to_it(
             "credential_values": {"anthropic_auth_type": "claude_subscription", "api_key": TOKEN},
         },
     )
-    assert [body["model_name"] for _, _, body in models if isinstance(body, dict)] == [DEFAULT_MODEL]
-    assert all(
-        isinstance(body, dict)
-        and body["litellm_params"] == {"model": f"anthropic/{body['model_name']}", "litellm_credential_name": "work"}
-        for _, _, body in models
-    )
-    assert TOKEN not in capsys.readouterr().out
+    assert [(body["model_name"], body["litellm_params"]) for _, _, body in models if isinstance(body, dict)] == [
+        ("claude-subscription-haiku", {"model": "anthropic/claude-haiku-5-5", "litellm_credential_name": "work"}),
+        ("claude-subscription-sonnet", {"model": "anthropic/claude-sonnet-5-6", "litellm_credential_name": "work"}),
+        ("claude-subscription-opus", {"model": "anthropic/claude-opus-5-6", "litellm_credential_name": "work"}),
+    ]
+    printed: Final = capsys.readouterr().out
+    assert "claude-subscription-sonnet (claude-sonnet-5-6)" in printed
+    assert TOKEN not in printed
 
 
 @responses.activate
@@ -179,23 +180,24 @@ def test_connect_saves_nothing_without_a_setup_token(pasted: str) -> None:
 
 @responses.activate
 def test_a_second_account_joins_the_first() -> None:
-    _proxy((_credential("first"),), (_model(DEFAULT_MODEL, "first", "1"),))
+    _proxy((_credential("first"),), tuple(_model(model, "first", model) for model in DEFAULT_MODELS))
     responses.post(f"{PROXY}/credentials", json={"success": True})
     responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
 
     connect_subscription(_gateway(), _setup(TOKEN), "second", (), paste=False)
 
-    added: Final = _writes()[1][2]
-    assert isinstance(added, dict) and added["model_name"] == DEFAULT_MODEL
-    assert added["litellm_params"]["litellm_credential_name"] == "second"
+    added: Final = [body for _, _, body in _writes()[1:] if isinstance(body, dict)]
+    assert [body["model_name"] for body in added] == list(DEFAULT_MODELS)
+    assert {body["litellm_params"]["litellm_credential_name"] for body in added} == {"second"}
 
 
 @responses.activate
-def test_connect_never_joins_a_metered_group_by_default_or_signs_in_first() -> None:
-    _proxy(models=(_model(DEFAULT_MODEL, None, "1"),))
+@pytest.mark.parametrize("taken", tuple(DEFAULT_MODELS))
+def test_connect_never_joins_a_metered_group_by_default_or_signs_in_first(taken: str) -> None:
+    _proxy(models=(_model(taken, None, "1"),))
     setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
 
-    with pytest.raises(click.ClickException, match="already uses another credential"):
+    with pytest.raises(click.ClickException, match=f"{taken} on this proxy already uses another credential"):
         connect_subscription(_gateway(), setup, "work", (), paste=False)
 
     assert _writes() == ()
@@ -203,14 +205,113 @@ def test_connect_never_joins_a_metered_group_by_default_or_signs_in_first() -> N
 
 @responses.activate
 def test_an_explicit_model_joins_a_metered_group() -> None:
-    model: Final = DEFAULT_MODEL
+    model: Final = "claude-sonnet-5-6"
     _proxy(models=(_model(model, None, "1"),))
     responses.post(f"{PROXY}/credentials", json={"success": True})
     responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
 
     connect_subscription(_gateway(), _setup(TOKEN), "work", (model,), paste=False)
 
-    assert [path for _, path, _ in _writes()] == ["/credentials", "/model/new"]
+    _, added = _writes()
+    assert added == (
+        "POST",
+        "/model/new",
+        {
+            "model_name": model,
+            "litellm_params": {"model": f"anthropic/{model}", "litellm_credential_name": "work"},
+            "model_info": added[2]["model_info"],
+        },
+    )
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("asked", "public", "upstream"),
+    (
+        ("claude-fable-5", "claude-fable-5", "anthropic/claude-fable-5"),
+        ("anthropic/claude-fable-5", "anthropic/claude-fable-5", "anthropic/claude-fable-5"),
+        ("fast=claude-haiku-5-5", "fast", "anthropic/claude-haiku-5-5"),
+        ("fast = anthropic/claude-haiku-5-5", "fast", "anthropic/claude-haiku-5-5"),
+    ),
+    ids=("bare", "provider-prefixed", "own-name", "own-name-prefixed"),
+)
+def test_a_chosen_model_keeps_its_public_name_and_reaches_anthropic_under_one_prefix(
+    asked: str, public: str, upstream: str
+) -> None:
+    _proxy()
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", (asked,), paste=False)
+
+    added: Final = [body for _, _, body in _writes()[1:] if isinstance(body, dict)]
+    assert [(body["model_name"], body["litellm_params"]["model"]) for body in added] == [(public, upstream)]
+
+
+@responses.activate
+@pytest.mark.parametrize("asked", ("", "=claude-haiku-5-5", "anthropic/", "fast=anthropic/"))
+def test_a_model_option_naming_no_model_saves_nothing(asked: str) -> None:
+    _proxy()
+    setup: Final = SetupToken(sign_in=_never("signed in"), paste=_never("asked to paste"), now=lambda: NOW)
+
+    with pytest.raises(click.ClickException, match="names no model"):
+        connect_subscription(_gateway(), setup, "work", (asked,), paste=False)
+
+    assert _writes() == ()
+
+
+@responses.activate
+def test_a_subscription_joins_a_metered_group_on_request_and_disconnect_leaves_the_metered_deployment() -> None:
+    group: Final = "anthropic/claude-fable-5"
+    metered: Final = _model(group, None, "metered")
+    _proxy(models=(metered,))
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", (group,), paste=False)
+
+    joined: Final = _writes()[1][2]
+    assert isinstance(joined, dict)
+    assert (joined["model_name"], joined["litellm_params"]) == (
+        group,
+        {"model": "anthropic/claude-fable-5", "litellm_credential_name": "work"},
+    )
+    mine: Final = str(joined["model_info"]["id"])
+    responses.reset()
+    _proxy((_credential("work"),), (metered, _model(group, "work", mine)))
+    responses.post(f"{PROXY}/model/delete", json={"message": "deleted"})
+    responses.delete(f"{PROXY}/credentials/work", json={"success": True})
+
+    disconnect_subscription(_gateway(), "work")
+
+    assert [(path, body) for _, path, body in _writes()] == [
+        ("/model/delete", {"id": mine}),
+        ("/credentials/work", None),
+    ]
+
+
+@responses.activate
+@pytest.mark.parametrize(
+    ("groups", "warned"),
+    (
+        (("anthropic/*",), True),
+        (("*",), True),
+        (("openai/*",), False),
+        (("anthropic/*", "anthropic/claude-fable-5"), False),
+    ),
+    ids=("provider-wildcard", "catch-all", "other-provider", "already-served-by-name"),
+)
+def test_connect_says_when_a_chosen_name_leaves_a_metered_wildcard_group(
+    groups: tuple[str, ...], warned: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _proxy(models=tuple(_model(group, None, group) for group in groups))
+    responses.post(f"{PROXY}/credentials", json={"success": True})
+    responses.post(f"{PROXY}/model/new", json={"model_id": "new"})
+
+    connect_subscription(_gateway(), _setup(TOKEN), "work", ("anthropic/claude-fable-5",), paste=False)
+
+    notice: Final = f"anthropic/claude-fable-5 was served by the {groups[0]} group. Requests for anthropic/claude-fable-5 now go only to work."
+    assert (notice in capsys.readouterr().out) is warned
 
 
 @responses.activate
@@ -403,13 +504,13 @@ def test_status_lists_each_subscription_with_its_models_and_expiry(capsys: pytes
             _credential("by-hand"),
             _credential("metered", "api_key"),
         ),
-        (_model("b", "current", "1"), _model("a", "current", "2")),
+        (_model("b", "current", "1"), _model("a", "current", "2", upstream="claude-opus-5-6")),
     )
 
     show_status(_gateway(), NOW)
 
     assert capsys.readouterr().out.splitlines() == [
-        "current: expires by 2030-01-31, models: a, b",
+        "current: expires by 2030-01-31, models: a (claude-opus-5-6), b",
         "old: expired, run `lite claude reconnect old`, models: none",
         "by-hand: expiry unknown, models: none",
     ]

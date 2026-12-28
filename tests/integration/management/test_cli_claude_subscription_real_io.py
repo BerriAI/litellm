@@ -73,36 +73,42 @@ def _stored(name: str) -> list[dict[str, JsonValue]]:
 
 
 def _models_on(gateway: Gateway, name: str) -> list[JsonValue]:
-    return [
-        model["model_name"]
+    return sorted(
+        f"{model['model_name']} -> {model['litellm_params']['model']}"
         for model in gateway.get("/v1/model/info")["data"]
         if model["litellm_params"].get("litellm_credential_name") == name
-    ]
+    )
 
 
 def test_one_command_connects_reconnects_and_disconnects_a_claude_subscription(
     gateway: Gateway, tmp_path: Path
 ) -> None:
     name: Final = f"subscription-{uuid.uuid4().hex}"
-    model: Final = "claude-haiku-4-5"
+    models: Final = [
+        "claude-subscription-haiku -> anthropic/claude-haiku-5-5",
+        "claude-subscription-opus -> anthropic/claude-opus-5-6",
+        "claude-subscription-sonnet -> anthropic/claude-sonnet-5-6",
+    ]
 
     _install_claude(tmp_path / "bin", FIRST_TOKEN)
-    code, output = _lite_claude(gateway, tmp_path, "connect", name, "--model", model)
+    code, output = _lite_claude(gateway, tmp_path, "connect", name)
     assert code == 0 and f"Connected {name}" in output and "-first" not in output, output
     first: Final = _stored(name)
     assert len(first) == 1 and FIRST_TOKEN not in str(first[0]["credential_values"]), first
-    assert eventually(lambda: _models_on(gateway, name), bool) == [model]
+    assert eventually(lambda: _models_on(gateway, name), lambda found: len(found) == len(models)) == models
     listed: Final = gateway.request("GET", "/credentials")
     assert name in listed.text and FIRST_TOKEN not in listed.text
 
     code, output = _lite_claude(gateway, tmp_path, "status")
-    assert code == 0 and f"{name}: expires by " in output and f"models: {model}" in output, output
+    assert code == 0 and f"{name}: expires by " in output and "claude-subscription-opus (claude-opus-5-6)" in output, (
+        output
+    )
 
     _install_claude(tmp_path / "bin", SECOND_TOKEN)
     code, output = _lite_claude(gateway, tmp_path, "reconnect", name)
     assert code == 0 and "-second" not in output, output
     assert _stored(name) != first
-    assert _models_on(gateway, name) == [model]
+    assert _models_on(gateway, name) == models
 
     code, output = _lite_claude(gateway, tmp_path, "disconnect", name)
     assert code == 0, output

@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from itertools import starmap
 from types import MappingProxyType
 from typing import Final
 from urllib.parse import urlsplit
@@ -23,9 +24,16 @@ from ...models import ModelsManagementClient
 from .auth import cli_context_obj
 
 DEFAULT_NAME: Final = "claude-subscription"
-DEFAULT_MODEL: Final = "claude-haiku-4-5"
+DEFAULT_MODELS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        "claude-subscription-haiku": "claude-haiku-5-5",
+        "claude-subscription-sonnet": "claude-sonnet-5-6",
+        "claude-subscription-opus": "claude-opus-5-6",
+    }
+)
 SETUP_TOKEN_LIFETIME: Final = timedelta(days=365)
 _AUTH_TYPE: Final = "claude_subscription"
+_PROVIDER: Final = "anthropic/"
 _EXPIRES_AT: Final = "claude_subscription_expires_at"
 _MODEL_IDS: Final = "claude_subscription_model_ids"
 _SYNC_HINT: Final = "Every LiteLLM worker sees it within about a minute."
@@ -68,6 +76,7 @@ class _Credentials(BaseModel):
 class _ModelParams(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    model: str | None = None
     litellm_credential_name: str | None = None
 
 
@@ -219,10 +228,35 @@ def _values(token: str) -> Mapping[str, object]:
     return {"anthropic_auth_type": _AUTH_TYPE, "api_key": token}
 
 
+def _public_and_upstream(model: str) -> tuple[str, str]:
+    """`NAME` serves the Claude model of that name, `NAME=CLAUDE_MODEL` serves another one under NAME."""
+    public, _, upstream = (part.strip() for part in model.partition("="))
+    served: Final = (upstream or public).removeprefix(_PROVIDER)
+    if not public or not served:
+        raise click.ClickException(f"`--model {model}` names no model. Use NAME or NAME=CLAUDE_MODEL.")
+    return public, served
+
+
 def _shared_with_other_billing(model: str, deployments: Sequence[_Model], subscriptions: frozenset[str]) -> bool:
     return any(
         deployment.model_name == model and deployment.litellm_params.litellm_credential_name not in subscriptions
         for deployment in deployments
+    )
+
+
+def _replaced_wildcards(
+    models: Sequence[str], deployments: Sequence[_Model], subscriptions: frozenset[str]
+) -> tuple[tuple[str, str], ...]:
+    """Each model no group serves by name yet, with the wildcard group on other billing that serves it until now."""
+    names: Final = frozenset(deployment.model_name for deployment in deployments)
+    return tuple(
+        (model, deployment.model_name)
+        for model in models
+        if model not in names
+        for deployment in deployments
+        if "*" in deployment.model_name
+        and deployment.litellm_params.litellm_credential_name not in subscriptions
+        and re.fullmatch(re.escape(deployment.model_name).replace(r"\*", ".*"), model)
     )
 
 
@@ -240,12 +274,16 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     subscriptions: Final = frozenset(
         credential.credential_name for credential in existing if credential.is_subscription
     )
-    if not models and _shared_with_other_billing(DEFAULT_MODEL, deployments, subscriptions):
+    chosen: Final = dict(map(_public_and_upstream, models)) or DEFAULT_MODELS
+    taken: Final = next(
+        (model for model in chosen if not models and _shared_with_other_billing(model, deployments, subscriptions)),
+        None,
+    )
+    if taken is not None:
         raise click.ClickException(
-            f"{DEFAULT_MODEL} on this proxy already uses another credential. "
-            f"Pass `--model {DEFAULT_MODEL}` to share that name with it, or choose another model."
+            f"{taken} on this proxy already uses another credential. "
+            f"Pass `--model {taken}` to share that name with it, or choose another model."
         )
-    chosen: Final = tuple(models) or (DEFAULT_MODEL,)
     token: Final = _new_token(setup, paste)
     ids: Final = tuple(str(uuid.uuid4()) for _ in chosen)
     try:
@@ -253,19 +291,19 @@ def connect_subscription(gateway: Gateway, setup: SetupToken, name: str, models:
     except _API_ERRORS as error:
         raise _failure(error) from None
     try:
-        for model, model_id in zip(chosen, ids):
+        for (model, upstream), model_id in zip(chosen.items(), ids):
             gateway.models.new(
-                model, {"model": f"anthropic/{model}", "litellm_credential_name": name}, {"id": model_id}
+                model, {"model": f"{_PROVIDER}{upstream}", "litellm_credential_name": name}, {"id": model_id}
             )
     except _API_ERRORS as error:
         raise click.ClickException(
             f"{_failure(error).message} {name} is saved but not every model was added. "
             f"Run `lite claude disconnect {name}` and connect again."
         ) from None
-    click.echo(f"Connected {name}. Models: {', '.join(chosen)}. {_SYNC_HINT}")
-    click.echo(
-        "Anthropic decides which clients may use a subscription. It can answer 429 for a model outside Claude Code."
-    )
+    click.echo(f"Connected {name}. Models: {', '.join(starmap(_served, chosen.items()))}. {_SYNC_HINT}")
+    for model, wildcard in _replaced_wildcards(tuple(map(str.strip, models)), deployments, subscriptions):
+        click.echo(f"{model} was served by the {wildcard} group. Requests for {model} now go only to {name}.")
+    click.echo("Anthropic decides which clients and models a subscription covers, and can answer 429 for one.")
 
 
 def reconnect_subscription(gateway: Gateway, setup: SetupToken, name: str, *, paste: bool) -> None:
@@ -325,9 +363,14 @@ def _expiry(credential: _Credential, now: datetime) -> str:
     return f"expires by {expires.date().isoformat()}"
 
 
+def _served(model: str, upstream: str | None) -> str:
+    name: Final = (upstream or model).removeprefix(_PROVIDER)
+    return model if name == model.removeprefix(_PROVIDER) else f"{model} ({name})"
+
+
 def _status_line(credential: _Credential, deployments: Sequence[_Model], now: datetime) -> str:
     models: Final = sorted(
-        deployment.model_name
+        _served(deployment.model_name, deployment.litellm_params.model)
         for deployment in deployments
         if deployment.litellm_params.litellm_credential_name == credential.credential_name
     )
@@ -369,14 +412,20 @@ def claude_subscription_group() -> None:
 @claude_subscription_group.command()
 @click.argument("name", default=DEFAULT_NAME)
 @click.option(
-    "--model", "models", multiple=True, help=f"Claude model to add, {DEFAULT_MODEL} by default. Repeat for several."
+    "--model",
+    "models",
+    multiple=True,
+    help=(
+        f"Claude model to add under its own name, instead of {', '.join(DEFAULT_MODELS)}. "
+        "NAME=CLAUDE_MODEL adds it under another name. Repeat for several."
+    ),
 )
 @click.option("--paste", is_flag=True, help=_PASTE_HELP)
 @click.pass_context
 def connect(ctx: click.Context, name: str, models: tuple[str, ...], paste: bool) -> None:
-    """Sign in with Claude Code and add the subscription to LiteLLM as a model.
+    """Sign in with Claude Code and add the subscription to LiteLLM as models.
 
-    Connect a second account under another NAME to share the same model between them.
+    Connect a second account under another NAME to share the same models between them.
     """
     connect_subscription(_gateway(ctx), OFFICIAL_SETUP_TOKEN, name, models, paste=paste)
 
