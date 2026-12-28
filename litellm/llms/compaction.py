@@ -6,14 +6,12 @@ from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
 
 from pydantic import TypeAdapter
 
-from litellm.types.llms.openai import AllMessageValues
-
 if TYPE_CHECKING:
     from litellm.router_api import RoutingContext
 
 CompactionProtocol: TypeAlias = Literal["chat", "messages"]
 _MAPPING: Final = TypeAdapter(Mapping[str, object])
-_MESSAGES: Final = TypeAdapter(list[AllMessageValues])
+_MESSAGES: Final = TypeAdapter(list[dict[str, object]])
 
 
 class NativeCompactionProvider(Protocol):
@@ -41,7 +39,7 @@ async def dispatch(
         )
     response: Final = await router.acompletion(
         model=str(payload["model"]),
-        messages=_MESSAGES.validate_python(payload["messages"]),
+        messages=_MESSAGES.validate_python(payload["messages"]),  # pyright: ignore[reportArgumentType]  # validating as AllMessageValues leaves one-shot iterators in content
         stream=False,
         **MappingProxyType(
             {key: value for key, value in payload.items() if key not in ("model", "messages", "stream")}
