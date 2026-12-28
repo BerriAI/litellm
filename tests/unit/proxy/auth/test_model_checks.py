@@ -195,6 +195,25 @@ def test_get_team_models_drops_group_name_that_is_not_a_deployed_model():
     assert result == ["member-a"]
 
 
+@pytest.mark.parametrize(
+    ("proxy_model_list", "resolved"),
+    [(["beta-models", "member-a", "unrelated"], ["beta-models", "member-a"]), (["member-a", "unrelated"], ["member-a"])],
+    ids=["group-name-is-also-deployed", "group-name-is-not-deployed"],
+)
+def test_get_team_models_resolves_the_same_names_from_a_prebuilt_deployed_name_set(
+    proxy_model_list: list[str], resolved: list[str]
+) -> None:
+    from litellm.proxy.auth.model_checks import get_team_models
+
+    result = get_team_models(
+        team_models=["beta-models"],
+        proxy_model_list=proxy_model_list,
+        model_access_groups={"beta-models": ["member-a"]},
+        deployed_model_names=frozenset(proxy_model_list),
+    )
+    assert result == resolved
+
+
 def test_get_key_models_does_not_mutate_input():
     """
     get_key_models must not mutate user_api_key_dict.models in-place.
@@ -3346,6 +3365,20 @@ def test_a_custom_llm_provider_that_keeps_the_deployment_prefix_lists_only_ids_t
         listed_id: _model_the_server_received(router, openai_compatible_server, listed_id)
         for listed_id in _v1_models(router, model_name)
     } == {listed_org_id: _SERVED_ORG_ID}
+
+
+def test_a_blank_custom_llm_provider_lists_the_same_reachable_ids_as_an_unset_one(
+    openai_compatible_server: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import litellm
+
+    monkeypatch.setattr(litellm, "check_provider_endpoint", True)
+    router: Final = _wildcard_router("openai/*", "openai/*", custom_llm_provider="")
+
+    assert {
+        listed_id: _model_the_server_received(router, openai_compatible_server, listed_id)
+        for listed_id in _v1_models(router, "openai/*")
+    } == {"openai/openai/gpt-oss-20b": _SERVED_ORG_ID, "openai/Qwen/Qwen3-8B": _SERVED_HUB_ID}
 
 
 def test_a_static_catalog_id_stored_with_the_provider_prefix_still_lists_and_reaches_its_model(

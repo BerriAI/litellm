@@ -11,7 +11,7 @@ import string
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import partial
@@ -23,6 +23,7 @@ from pydantic import TypeAdapter, ValidationError
 
 from litellm._logging import verbose_proxy_logger
 from litellm.constants import DEFAULT_MAX_RECURSE_DEPTH
+from litellm.exceptions import BlockedPiiEntityError, GuardrailRaisedException, ModifyResponseException
 from litellm.llms.base_llm.guardrail_translation.base_translation import BaseTranslation
 from litellm.types.utils import GenericGuardrailAPIInputs
 
@@ -1622,8 +1623,145 @@ def _guardrailed_fields(
     return (*text, *polished_field, *entry_fields)
 
 
-def _guardrailed_response_fields(
+def _drops_only(copied: str, said: str) -> bool:
+    bare: Final = said.strip(_WORD_END_MARKS)
+    return copied in (said, said.lower(), bare, bare.lower())
+
+
+def _says_the_same(copy: str, scanned: str) -> bool:
+    """True when the copy only drops capitals or sentence marks, so a scan of it can find nothing new"""
+    copied: Final = _tokens(copy)
+    spoken: Final = _tokens(scanned)
+    if not all(word.strip(_WORD_END_MARKS) for word in copied):
+        return len(copied) == len(spoken) and all(word in (said, said.lower()) for word, said in zip(copied, spoken))
+    worded: Final = tuple(said for said in spoken if said.strip(_WORD_END_MARKS))
+    return len(copied) == len(worded) and all(map(_drops_only, copied, worded))
+
+
+def _word_changes(sent: str, returned: str) -> tuple[tuple[str, str], ...]:
+    originals: Final = _tokens(sent)
+    changes: Final = _aligned_texts(originals, _tokens(returned), keep_added=False)
+    return tuple((word, change) for word, change in zip(originals, changes) if word.strip(_WORD_END_MARKS))
+
+
+def _hides_as_well(word: str, shown: str, other: str) -> bool:
+    """True when the shown form of a word hides it, or the other form never did, or both are the same edit"""
+    return _changed(word, shown) or shown.casefold() == other.casefold() or other.casefold() == word.casefold()
+
+
+def _hides_all(sent: str, shown: str, other: str) -> bool:
+    """True when every word of the sent copy that the other text hides is hidden in the shown text too"""
+    return all(
+        _hides_as_well(word, kept, mask)
+        for (word, kept), (_, mask) in zip(_word_changes(sent, shown), _word_changes(sent, other), strict=True)
+    )
+
+
+def _hidden_by_either(word: str, kept: str, scanned: str, said: frozenset[str]) -> str:
+    """One word as its own scan shows it, as the only edit made to it, or empty when the edits differ or may show a word"""
+    edits: Final = {change for change in (kept, scanned) if _changed(word, change)}
+    if not edits:
+        return scanned
+    edit: Final = next(iter(edits))
+    plain: Final = len(edits) == 1 and len(_tokens(edit)) <= 1 and not said & frozenset(_normalized((edit,)))
+    return edit if plain else ""
+
+
+def _unplaced_repeats(said: tuple[str, ...], reply: str, aligned: tuple[str, ...]) -> frozenset[str]:
+    """Words said more than once that a reply with a different word count hid somewhere, so which one it hid is a guess"""
+    if len(_tokens(reply)) == len(said):
+        return frozenset()
+    times: Final = Counter(said)
+    return frozenset(
+        word for word, shown in zip(said, _normalized(aligned)) if times[word] > 1 and word and shown != word
+    )
+
+
+def _may_misplace(
+    repeats: frozenset[str], originals: tuple[str, ...], shown: tuple[str, ...], other: tuple[str, ...]
+) -> bool:
+    """True when the reply still shows a repeated word that it hid somewhere and the other scan hid somewhere too"""
+    said: Final = _normalized(originals)
+    still_shown: Final = frozenset(
+        word for word, original, kept in zip(said, originals, shown) if word in repeats and not _changed(original, kept)
+    )
+    return any(
+        _changed(original, hidden) for word, original, hidden in zip(said, originals, other) if word in still_shown
+    )
+
+
+def _confirmed(sent: str, carried: str, own: str) -> str:
+    """A copy in another form keeps what it carried unless its own scan hides more, and hides what either one hid"""
+    originals: Final = _tokens(sent)
+    kept: Final = _aligned_texts(originals, _tokens(carried), keep_added=False)
+    scanned: Final = _aligned_texts(originals, _tokens(own), keep_added=False)
+    said: Final = _normalized(originals)
+    unplaced_kept: Final = _unplaced_repeats(said, carried, kept)
+    unplaced_scanned: Final = _unplaced_repeats(said, own, scanned)
+    if _hides_all(sent, carried, own):
+        return _with_tokens(sent, iter(kept)) if _may_misplace(unplaced_kept, originals, kept, scanned) else carried
+    if _hides_all(sent, own, carried):
+        return _with_tokens(sent, iter(scanned)) if _may_misplace(unplaced_scanned, originals, scanned, kept) else own
+    unplaced: Final = unplaced_kept | unplaced_scanned
+    hidden: Final = partial(_hidden_by_either, said=frozenset(said))
+    return _with_tokens(
+        sent,
+        (
+            "" if word in unplaced and not _changed(original, shown) else shown
+            for word, original, shown in zip(said, originals, map(hidden, originals, kept, scanned))
+        ),
+    )
+
+
+def _refuses(error: Exception) -> bool:
+    """True when the guardrail turned the text down, False when the scan itself broke or timed out"""
+    if isinstance(error, (GuardrailRaisedException, ModifyResponseException, BlockedPiiEntityError)):
+        return True
+    status: Final = getattr(error, "status_code", None)
+    return isinstance(status, int) and 400 <= status < 500 and status not in (408, 429)
+
+
+async def _scanned_alone(
+    scan: Callable[[tuple[str, ...]], Awaitable[tuple[str, ...]]], text: str, required: bool = False
+) -> str | None:
+    """What the guardrail shows for one copy, or None when the scan of a copy the reply can do without breaks"""
+    try:
+        replies: Final = await scan((text,))
+    except Exception as error:
+        if required or _refuses(error):
+            raise
+        verbose_proxy_logger.warning(
+            "OpenAI Audio Transcription: guardrail failed on a transcript copy, returning it empty: %s",
+            error,
+        )
+        return None
+    return (await asyncio.to_thread(_applied_texts, (text,), replies, 0, None))[0]
+
+
+def _carried_texts(
     response: "TranscriptionResponse", sent_texts: tuple[str, ...], returned_texts: tuple[str, ...]
+) -> tuple[tuple[str, ...], frozenset[int], frozenset[int]]:
+    """The text for each copy, the copies the guardrail never saw as worded, and those it saw only in another form"""
+    source: Final = _source_index(sent_texts, returned_texts)
+    word_list: Final = len(sent_texts) - 1 if _field_texts(response, "words", "word") else None
+    applied: Final = _applied_texts(sent_texts, returned_texts, source, word_list)
+    if not 0 < len(returned_texts) < sum(map(bool, sent_texts)):
+        return applied, frozenset(), frozenset()
+    written: Final = _written_indexes(returned_texts, source)
+    omitted: Final = frozenset(
+        index
+        for index, (sent, text) in enumerate(zip(sent_texts, applied))
+        if index not in written and _holds_letters(text) and sent.strip() != sent_texts[source].strip()
+    )
+    reworded: Final = frozenset(index for index in omitted if not _says_the_same(sent_texts[index], sent_texts[source]))
+    return applied, reworded, omitted - reworded
+
+
+def _guardrailed_response_fields(
+    response: "TranscriptionResponse",
+    sent_texts: tuple[str, ...],
+    returned_texts: tuple[str, ...],
+    applied: tuple[str, ...],
 ) -> tuple[tuple[str, object], ...]:
     spacing: Final = _reply_spacing(sent_texts, returned_texts)
     if len(returned_texts) == sum(map(bool, sent_texts)) < len(sent_texts):
@@ -1634,10 +1772,7 @@ def _guardrailed_response_fields(
             ((next(filled) if text else text, False) for text in sent_texts),
             spacing,
         )
-    source: Final = _source_index(sent_texts, returned_texts)
-    word_list: Final = len(sent_texts) - 1 if _field_texts(response, "words", "word") else None
-    applied: Final = _applied_texts(sent_texts, returned_texts, source, word_list)
-    written: Final = _written_indexes(returned_texts, source)
+    written: Final = _written_indexes(returned_texts, _source_index(sent_texts, returned_texts))
     return _guardrailed_fields(
         response,
         sent_texts[0],
@@ -1722,18 +1857,43 @@ class OpenAIAudioTranscriptionHandler(BaseTranslation):
                     request_data["litellm_metadata"] = user_metadata
 
             sent_texts: Final = (original_text, *_polished_text(response), *_joined_entry_texts(response))
-            inputs: Final = GenericGuardrailAPIInputs(texts=list(sent_texts))
-            # Include model information from the response if available
-            if hasattr(response, "model") and response.model:
-                inputs["model"] = response.model
-            guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
-                inputs=inputs,
-                request_data=request_data,
-                input_type="response",
-                logging_obj=litellm_logging_obj,
+            guardrail_request: Final = request_data
+
+            async def scan(texts: tuple[str, ...]) -> tuple[str, ...]:
+                inputs: Final = GenericGuardrailAPIInputs(texts=list(texts))
+                # Include model information from the response if available
+                if hasattr(response, "model") and response.model:
+                    inputs["model"] = response.model
+                guardrailed_inputs: Final = await guardrail_to_apply.apply_guardrail(
+                    inputs=inputs,
+                    request_data=guardrail_request,
+                    input_type="response",
+                    logging_obj=litellm_logging_obj,
+                )
+                return tuple(guardrailed_inputs.get("texts") or ())
+
+            async def rescanned(index: int, text: str) -> str:
+                return await _scanned_alone(scan, text, required=index == 0) or ""
+
+            async def confirmed(index: int, carried_text: str) -> str:
+                own: Final = await _scanned_alone(scan, sent_texts[index], required=index == 0)
+                return "" if own is None else await asyncio.to_thread(_confirmed, sent_texts[index], carried_text, own)
+
+            returned_texts: Final = await scan(sent_texts)
+            carried, unscanned, reformed = await asyncio.to_thread(_carried_texts, response, sent_texts, returned_texts)
+            applied: Final = tuple(
+                [
+                    await rescanned(index, text)
+                    if index in unscanned
+                    else await confirmed(index, text)
+                    if index in reformed
+                    else text
+                    for index, text in enumerate(carried)
+                ]
             )
-            returned_texts: Final = tuple(guardrailed_inputs.get("texts") or ())
-            fields: Final = await asyncio.to_thread(_guardrailed_response_fields, response, sent_texts, returned_texts)
+            fields: Final = await asyncio.to_thread(
+                _guardrailed_response_fields, response, sent_texts, returned_texts, applied
+            )
             for field, value in fields:
                 response[field] = value
 

@@ -81,6 +81,22 @@ class UpdateCredentialItem(LiteLLMBaseModel):
     credential_values_to_delete: tuple[str, ...] | None = None
 
 
+class ClaudeCodeIdentity(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    account_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class ClaudeCodeConnectionRequest(ClaudeCodeIdentity):
+    action: Literal["connect", "check"]
+
+
+class ClaudeCodeConnectionResponse(LiteLLMBaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    connected: bool
+
+
 class UserProviderConnection(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
@@ -89,6 +105,7 @@ class UserProviderConnection(LiteLLMBaseModel):
     connected: bool
     github_login: str | None = None
     connected_at: str | None = None
+    auth_type: str | None = None
 
 
 class UserProviderConnectionsResponse(LiteLLMBaseModel):

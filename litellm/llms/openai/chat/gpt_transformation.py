@@ -38,6 +38,7 @@ from litellm.litellm_core_utils.prompt_templates.common_utils import (
     strip_litellm_response_only_fields,
     strip_replayed_tool_call_response_only_fields,
     system_messages_first,
+    with_text_offsets_beside_thinking_blocks,
 )
 from litellm.litellm_core_utils.prompt_templates.image_handling import (
     async_convert_url_to_base64,
@@ -862,7 +863,7 @@ class OpenAIGPTConfig(BaseLLMModelInfo, BaseConfig):
         custom_llm_provider: Final = _litellm_params_str(request_litellm_params, "custom_llm_provider")
         api_base: Final = _litellm_params_str(request_litellm_params, "api_base")
         cleaned_messages: Final = (
-            raw_transformed_messages
+            [with_text_offsets_beside_thinking_blocks(message) for message in raw_transformed_messages]
             if self._forwards_litellm_reply_fields(custom_llm_provider, api_base)
             else [self._without_litellm_reply_fields(message) for message in raw_transformed_messages]
         )

@@ -310,6 +310,37 @@ def test_a_restore_brings_back_the_earlier_session_limits_and_trace_rule() -> No
     assert result.litellm_params == {"model": "m", "api_key": SECRET, **earlier}
 
 
+@pytest.mark.parametrize("name", ["max_iterations", "max_budget_per_session"])
+@pytest.mark.parametrize("number", ["+5", ".5", "5.", "+.5", "1e+2"])
+def test_a_restore_brings_back_a_session_limit_however_its_number_is_written(name: str, number: str) -> None:
+    written, plain = agent(litellm_params={"model": "m", name: number}), agent(litellm_params={"model": "m", name: 7})
+    for live, source in ((written, plain), (plain, written)):
+        result: Final = restored(live, source)
+        assert isinstance(result, AgentSnapshot), result
+        assert result.litellm_params == source.litellm_params
+
+
+@pytest.mark.parametrize("name", ["max_iterations", "max_budget_per_session"])
+@pytest.mark.parametrize("odd", ["os.environ/X", "hello", ["a"], {"a": 1}])
+@pytest.mark.parametrize("other", [{"set": 7}, {}])
+def test_a_session_limit_that_is_no_number_does_not_block_the_rest_of_a_restore(
+    name: str, odd: object, other: Mapping[str, object]
+) -> None:
+    limit: Final = {name: other["set"]} if other else {}
+    for now, then in (({name: odd}, limit), (limit, {name: odd})):
+        live: Final = agent(
+            agent_card_params=card(description="new"), litellm_params={"model": "new", "api_key": SECRET, **now}
+        )
+        source: Final = agent(
+            agent_card_params=card(description="old"), litellm_params={"model": "old", "api_key": "old", **then}
+        )
+        result: Final = restored(live, source)
+        assert isinstance(result, AgentSnapshot), result
+        assert result == agent(
+            agent_card_params=card(description="old"), litellm_params={"model": "old", "api_key": SECRET, **now}
+        )
+
+
 @given(agents)
 def test_restoring_the_current_version_changes_nothing(live: AgentSnapshot) -> None:
     result: Final = restored(live, live)

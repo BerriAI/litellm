@@ -25,6 +25,9 @@ const providerLabel = (provider: string): string =>
   Object.entries(Providers).find(([key]) => key.toLowerCase() === provider.toLowerCase())?.[1] ??
   provider;
 
+const isGatewayGrant = (connection: UserProviderConnection): boolean =>
+  connection.auth_type === "claude_subscription_per_user";
+
 export default function UserConnectionsPanel() {
   const { t } = useTranslation();
   const { accessToken } = useAuthorized();
@@ -68,6 +71,41 @@ export default function UserConnectionsPanel() {
     } catch (error) {
       toast.error(t("modelAdd.userConnectionsPanel.disconnectFailed"));
     }
+  };
+
+  const connectedLabel = (connection: UserProviderConnection): string => {
+    if (isGatewayGrant(connection)) {
+      return t("modelAdd.userConnectionsPanel.granted");
+    }
+    if (connection.provider === "anthropic") {
+      return t("modelAdd.userConnectionsPanel.claudeConnected");
+    }
+    return t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login });
+  };
+
+  const renderAction = (connection: UserProviderConnection) => {
+    if (connection.connected) {
+      return (
+        <Button variant="outline" size="sm" onClick={() => disconnect(connection.credential_name)}>
+          {t("modelAdd.userConnectionsPanel.disconnect")}
+        </Button>
+      );
+    }
+    if (isGatewayGrant(connection)) {
+      return (
+        <Button size="sm" disabled={issuing} onClick={() => connectClaude(connection.credential_name)}>
+          {t("modelAdd.userConnectionsPanel.connect")}
+        </Button>
+      );
+    }
+    if (connection.provider === "anthropic") {
+      return <span>{t("modelAdd.userConnectionsPanel.claudeConnect")}</span>;
+    }
+    return (
+      <Button size="sm" onClick={() => setConnectingCredential(connection.credential_name)}>
+        {t("modelAdd.userConnectionsPanel.connect")}
+      </Button>
+    );
   };
 
   return (
@@ -139,34 +177,12 @@ export default function UserConnectionsPanel() {
               <TableCell>{providerLabel(connection.provider)}</TableCell>
               <TableCell>
                 {connection.connected ? (
-                  <Badge>
-                    {connection.provider === "anthropic"
-                      ? t("modelAdd.userConnectionsPanel.granted")
-                      : t("modelAdd.userConnectionsPanel.connectedAs", { login: connection.github_login })}
-                  </Badge>
+                  <Badge>{connectedLabel(connection)}</Badge>
                 ) : (
                   <Badge variant="outline">{t("modelAdd.userConnectionsPanel.notConnected")}</Badge>
                 )}
               </TableCell>
-              <TableCell className="text-right">
-                {connection.connected ? (
-                  <Button variant="outline" size="sm" onClick={() => disconnect(connection.credential_name)}>
-                    {t("modelAdd.userConnectionsPanel.disconnect")}
-                  </Button>
-                ) : (
-                  <Button
-                    size="sm"
-                    disabled={issuing}
-                    onClick={() =>
-                      connection.provider === "anthropic"
-                        ? connectClaude(connection.credential_name)
-                        : setConnectingCredential(connection.credential_name)
-                    }
-                  >
-                    {t("modelAdd.userConnectionsPanel.connect")}
-                  </Button>
-                )}
-              </TableCell>
+              <TableCell className="text-right">{renderAction(connection)}</TableCell>
             </TableRow>
           ))}
         </TableBody>

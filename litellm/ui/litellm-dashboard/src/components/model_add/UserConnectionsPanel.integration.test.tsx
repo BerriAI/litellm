@@ -32,6 +32,26 @@ function renderPanel() {
 }
 
 describe("UserConnectionsPanel", () => {
+  it("shows the local connection command without offering GitHub sign-in for Claude", async () => {
+    vi.mocked(userConnectionsListCall).mockResolvedValue({
+      connections: [
+        {
+          credential_name: "personal",
+          provider: "anthropic",
+          connected: false,
+          github_login: null,
+          connected_at: null,
+        },
+        { credential_name: "linked", provider: "anthropic", connected: true, github_login: null, connected_at: null },
+      ],
+    });
+    renderPanel();
+    expect(await screen.findByText(/lite credentials connect --claude-code/)).toBeInTheDocument();
+    expect(screen.getByText("Linked to Claude Code")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Disconnect" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Connect" })).not.toBeInTheDocument();
+  });
+
   it("shows an error state with retry instead of an empty list when the query fails", async () => {
     vi.mocked(userConnectionsListCall).mockRejectedValue(new Error("boom"));
     renderPanel();
@@ -56,6 +76,7 @@ it("issues a gateway token once and keeps Claude sign-in in the client", async (
   const route = {
     credential_name: "personal",
     provider: "anthropic",
+    auth_type: "claude_subscription_per_user",
     connected: false,
     github_login: null,
     connected_at: null,

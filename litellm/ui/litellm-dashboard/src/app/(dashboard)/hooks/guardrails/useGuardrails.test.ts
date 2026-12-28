@@ -3,11 +3,11 @@ import { renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React, { ReactNode } from "react";
 import { useGuardrails } from "./useGuardrails";
-import { getGuardrailsList } from "@/components/networking";
+import { getUsableGuardrailsList } from "@/components/networking";
 
 // Mock the networking function
 vi.mock("@/components/networking", () => ({
-  getGuardrailsList: vi.fn(),
+  getUsableGuardrailsList: vi.fn(),
 }));
 
 // Mock useAuthorized hook - we can override this in individual tests
@@ -60,7 +60,7 @@ describe("useGuardrails", () => {
 
   it("should return guardrail names when query is successful", async () => {
     // Mock successful API call
-    (getGuardrailsList as any).mockResolvedValue(mockGuardrailsResponse);
+    (getUsableGuardrailsList as any).mockResolvedValue(mockGuardrailsResponse);
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 
@@ -76,16 +76,16 @@ describe("useGuardrails", () => {
 
     expect(result.current.data?.guardrails.map((g) => g.guardrail_name)).toEqual(expectedGuardrailNames);
     expect(result.current.error).toBeNull();
-    expect(getGuardrailsList).toHaveBeenCalledWith("test-access-token");
-    expect(getGuardrailsList).toHaveBeenCalledTimes(1);
+    expect(getUsableGuardrailsList).toHaveBeenCalledWith("test-access-token");
+    expect(getUsableGuardrailsList).toHaveBeenCalledTimes(1);
   });
 
-  it("should handle error when getGuardrailsList fails", async () => {
+  it("should handle error when getUsableGuardrailsList fails", async () => {
     const errorMessage = "Failed to fetch guardrails";
     const testError = new Error(errorMessage);
 
     // Mock failed API call
-    (getGuardrailsList as any).mockRejectedValue(testError);
+    (getUsableGuardrailsList as any).mockRejectedValue(testError);
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 
@@ -100,8 +100,8 @@ describe("useGuardrails", () => {
 
     expect(result.current.error).toEqual(testError);
     expect(result.current.data).toBeUndefined();
-    expect(getGuardrailsList).toHaveBeenCalledWith("test-access-token");
-    expect(getGuardrailsList).toHaveBeenCalledTimes(1);
+    expect(getUsableGuardrailsList).toHaveBeenCalledWith("test-access-token");
+    expect(getUsableGuardrailsList).toHaveBeenCalledTimes(1);
   });
 
   it("should not execute query when accessToken is missing", async () => {
@@ -125,7 +125,7 @@ describe("useGuardrails", () => {
     expect(result.current.isFetched).toBe(false);
 
     // API should not be called
-    expect(getGuardrailsList).not.toHaveBeenCalled();
+    expect(getUsableGuardrailsList).not.toHaveBeenCalled();
   });
 
   it("should not execute query when userId is missing", async () => {
@@ -149,7 +149,7 @@ describe("useGuardrails", () => {
     expect(result.current.isFetched).toBe(false);
 
     // API should not be called
-    expect(getGuardrailsList).not.toHaveBeenCalled();
+    expect(getUsableGuardrailsList).not.toHaveBeenCalled();
   });
 
   it("should not execute query when userRole is missing", async () => {
@@ -173,7 +173,7 @@ describe("useGuardrails", () => {
     expect(result.current.isFetched).toBe(false);
 
     // API should not be called
-    expect(getGuardrailsList).not.toHaveBeenCalled();
+    expect(getUsableGuardrailsList).not.toHaveBeenCalled();
   });
 
   it("should not execute query when all auth values are missing", async () => {
@@ -197,12 +197,12 @@ describe("useGuardrails", () => {
     expect(result.current.isFetched).toBe(false);
 
     // API should not be called
-    expect(getGuardrailsList).not.toHaveBeenCalled();
+    expect(getUsableGuardrailsList).not.toHaveBeenCalled();
   });
 
   it("should execute query when all auth values are present", async () => {
     // Mock successful API call
-    (getGuardrailsList as any).mockResolvedValue(mockGuardrailsResponse);
+    (getUsableGuardrailsList as any).mockResolvedValue(mockGuardrailsResponse);
 
     // Ensure all auth values are present (already set in beforeEach)
     const { result } = renderHook(() => useGuardrails(), { wrapper });
@@ -212,13 +212,13 @@ describe("useGuardrails", () => {
       expect(result.current.isLoading).toBe(false);
     });
 
-    expect(getGuardrailsList).toHaveBeenCalledWith("test-access-token");
-    expect(getGuardrailsList).toHaveBeenCalledTimes(1);
+    expect(getUsableGuardrailsList).toHaveBeenCalledWith("test-access-token");
+    expect(getUsableGuardrailsList).toHaveBeenCalledTimes(1);
   });
 
   it("should return empty array when API returns empty guardrails", async () => {
     // Mock API returning empty guardrails array
-    (getGuardrailsList as any).mockResolvedValue({ guardrails: [] });
+    (getUsableGuardrailsList as any).mockResolvedValue({ guardrails: [] });
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 
@@ -229,14 +229,14 @@ describe("useGuardrails", () => {
     });
 
     expect(result.current.data?.guardrails).toEqual([]);
-    expect(getGuardrailsList).toHaveBeenCalledWith("test-access-token");
+    expect(getUsableGuardrailsList).toHaveBeenCalledWith("test-access-token");
   });
 
   it("should handle network timeout error", async () => {
     const timeoutError = new Error("Network timeout");
 
     // Mock network timeout
-    (getGuardrailsList as any).mockRejectedValue(timeoutError);
+    (getUsableGuardrailsList as any).mockRejectedValue(timeoutError);
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 
@@ -256,7 +256,7 @@ describe("useGuardrails", () => {
     const expectedNames = ["custom-guardrail-1", "custom-guardrail-2"];
 
     // Mock API call with custom data
-    (getGuardrailsList as any).mockResolvedValue(customGuardrailsResponse);
+    (getUsableGuardrailsList as any).mockResolvedValue(customGuardrailsResponse);
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 
@@ -281,7 +281,7 @@ describe("useGuardrails", () => {
         { guardrail_name: "optional-guard-b" },
       ],
     };
-    (getGuardrailsList as any).mockResolvedValue(mockMixedResponse);
+    (getUsableGuardrailsList as any).mockResolvedValue(mockMixedResponse);
 
     const { result } = renderHook(() => useGuardrails(), { wrapper });
 

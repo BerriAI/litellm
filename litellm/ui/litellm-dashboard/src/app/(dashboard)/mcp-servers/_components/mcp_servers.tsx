@@ -35,7 +35,7 @@ import { MCPToolsetsTab } from "./MCPToolsetsTab";
 import CreateMCPServer from "./CreateMCPServer";
 import ImportMCPServers from "./ImportMCPServers";
 import MCPServerCard from "./MCPServerCard";
-import { mcpPageAccess } from "./mcpAccess";
+import { canDeleteServer, groupsForNewServer, mcpPageAccess } from "./mcpAccess";
 import { useMcpStdioEnabled } from "./StdioAvailability";
 import { MCPServerView } from "./mcp_server_view";
 import type {
@@ -173,7 +173,18 @@ function PermissionsUnavailable({ shown }: { shown: boolean }) {
 const useMcpAccess = (userRole: string | null, isViewOnly: boolean) => {
   const { permissions, rolesEnabled, isError } = useMyPermissions();
   const access = mcpPageAccess(userRole, permissions, { isViewOnly, rolesEnabled });
-  return { ...access, permissions, permissionsUnavailable: isError };
+  const newServer = rolesEnabled && !isError ? { editable: groupsForNewServer(access) } : {};
+  const canAddServer = isError ? access.isAdmin : access.canAddServer;
+  const canViewActivity = rolesEnabled && access.canViewActivity;
+  const deletesAny = access.isAdmin && !isViewOnly;
+  const offersDelete = (server: MCPServer): boolean => {
+    if (server.is_config) return false;
+    return deletesAny || canDeleteServer(server, permissions);
+  };
+  const permissionsUnavailable = isError;
+  const remoteOnly = newServer.editable?.has("proxy_admin") === false;
+  const granted = { canAddServer, canViewActivity, deletesAny, newServer, offersDelete, remoteOnly };
+  return { ...access, ...granted, permissions, permissionsUnavailable };
 };
 
 // The routes that add or change servers refuse everyone else, so nobody else is offered their controls
@@ -369,6 +380,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
       refetch();
     } catch (error) {
       console.error("Error deleting the mcp server:", error);
+      if (!access.deletesAny) toast.fromError(error);
     } finally {
       setIsDeletingServer(false);
       setIsDeleteModalOpen(false);
@@ -428,7 +440,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
             {t("mcpServers.servers.header.myConnections")}
           </Link>
         )}
-        {isAdmin || controlPlane ? (
+        {access.canAddServer || controlPlane ? (
           <>
             <ControlPlaneActionTooltip
               reason={writeDenied ? t("controlPlane.requiresScope", { scope: "proxy:write" }) : undefined}
@@ -499,15 +511,21 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           <TabsTrigger value="network-settings" className="flex-none rounded-none px-4 py-2">
             {t("mcpServers.servers.tabs.networkSettings")}
           </TabsTrigger>
-
-          <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
-            {t("mcpServers.servers.tabs.submitted")}
-          </TabsTrigger>
         </>
+      )}
+      {access.canReadSubmissions && !controlPlane && (
+        <TabsTrigger value="submitted" className="flex-none rounded-none px-4 py-2">
+          {t("mcpServers.servers.tabs.submitted")}
+        </TabsTrigger>
       )}
       {canViewLiveConnections && !controlPlane && (
         <TabsTrigger value="connections" className="flex-none rounded-none px-4 py-2">
           {t("mcpServers.servers.tabs.liveConnections")}
+        </TabsTrigger>
+      )}
+      {access.canViewActivity && (
+        <TabsTrigger value="activity" className="flex-none rounded-none px-4 py-2">
+          {t("mcpServers.servers.tabs.activity")}
         </TabsTrigger>
       )}
     </TabsList>
@@ -525,6 +543,8 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
         />
         <CreateMCPServer
           userRole={userRole}
+          addsDirectly={access.canAddServer}
+          {...access.newServer}
           userID={userID}
           accessToken={accessToken}
           onCreateSuccess={handleCreateSuccess}
@@ -551,6 +571,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           open={isImportVisible}
           onClose={() => setImportVisible(false)}
           onImported={() => refetch()}
+          showsRefusal={access.remoteOnly}
         />
         <MCPDiscovery
           isVisible={isDiscoveryVisible}
@@ -568,6 +589,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
           accessToken={accessToken}
           onInstalled={refetch}
           canInstall={canWriteServers(userRole, isViewOnly)}
+          remoteOnly={access.remoteOnly}
           existing={mcpServers ?? []}
           accessGroups={uniqueMcpAccessGroups}
           onAddClient={(client) => {
@@ -734,11 +756,7 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
                           }
                           onByokConnect={!controlPlane && server.is_byok ? () => setByokModalServer(server) : undefined}
                           onOpenFillFields={() => setEnvVarsModalServer(server)}
-                          onDelete={
-                            isAdmin && !isViewOnly && !server.is_config
-                              ? () => handleDelete(server.server_id)
-                              : undefined
-                          }
+                          onDelete={access.offersDelete(server) ? () => handleDelete(server.server_id) : undefined}
                           onAddOAuthClient={vendorClient.addClientFor(server)}
                           stdioEnabled={stdioEnabled}
                         />
@@ -754,7 +772,13 @@ const MCPServers: React.FC<MCPServerProps> = ({ accessToken, userRole, userID, i
               <MCPToolsetsTab accessToken={accessToken} userRole={userRole} />
             </TabsContent>
           ) : (
-            <MCPManagementTabPanels accessToken={accessToken} userRole={userRole} isViewOnly={isViewOnly} />
+            <MCPManagementTabPanels
+              accessToken={accessToken}
+              userRole={userRole}
+              isViewOnly={isViewOnly}
+              access={access}
+              userId={userID}
+            />
           )}
         </Tabs>
 
