@@ -166,17 +166,12 @@ def _not_org_admin() -> AbstractContextManager[object]:
 
 
 def _wire_team_create_tx(prisma_client):
-    """`/team/new` inserts the team and mirrors it onto the access groups in one transaction,
-    so a mocked client has to hand its team table back out of `db.tx()`.
-
-    A `/team/new` carrying members then adds them under the team's advisory lock, and those
-    writes run on that lock's transaction, so `tx()` has to hand back the mocked tables too
-    for the per-table assertions on `prisma_client.db.*` to keep seeing them."""
-
     @asynccontextmanager
     async def _tx():
         yield SimpleNamespace(
             litellm_teamtable=prisma_client.db.litellm_teamtable,
+            litellm_usertable=prisma_client.db.litellm_usertable,
+            litellm_teammembership=prisma_client.db.litellm_teammembership,
             litellm_objectpermissiontable=prisma_client.db.litellm_objectpermissiontable,
             litellm_mcpservertable=prisma_client.db.litellm_mcpservertable,
             litellm_budgettable=prisma_client.db.litellm_budgettable,

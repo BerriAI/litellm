@@ -2183,6 +2183,14 @@ async def new_team(
                 await _recheck_org_guaranteed_throughput_locked(tx, guaranteed_org, data)
             team_row: Final = await database_rows.TeamRowsRepository(tx).create_team(team_creation_data)
             affected_access_groups: Final = await reconcile_team_access_group_membership(tx, team_row.team_id)
+            await _add_team_members_to_team(
+                data=TeamMemberAddRequest(team_id=data.team_id, member=members_with_roles),
+                complete_team_data=team_row,
+                prisma_client=prisma_client,
+                user_api_key_dict=user_api_key_dict,
+                litellm_proxy_admin_name=litellm_proxy_admin_name,
+                creation_tx=tx,
+            )
 
         await invalidate_access_group_caches(affected_access_groups)
         created_member_budget_id: Final = (
@@ -2193,19 +2201,6 @@ async def new_team(
                 budget_id=created_member_budget_id,
                 user_api_key_cache=user_api_key_cache,
             )
-
-        ## ADD TEAM ID TO USER TABLE ##
-        team_member_add_request: Final = TeamMemberAddRequest(
-            team_id=data.team_id,
-            member=members_with_roles,
-        )
-        await _add_team_members_to_team(
-            data=team_member_add_request,
-            complete_team_data=team_row,
-            prisma_client=prisma_client,
-            user_api_key_dict=user_api_key_dict,
-            litellm_proxy_admin_name=litellm_proxy_admin_name,
-        )
 
         if is_audit_logging_enabled():
             created_team_snapshot: Final = complete_team_data.model_copy(
@@ -3598,15 +3593,14 @@ async def _add_team_members_to_team(
     prisma_client: PrismaClient,
     user_api_key_dict: UserAPIKeyAuth,
     litellm_proxy_admin_name: str,
+    *,
+    creation_tx: database_transactions.QueryTransaction | None = None,
 ) -> tuple["prisma_models.LiteLLM_TeamTable", list[LiteLLM_UserTable], list[LiteLLM_TeamMembership]]:
     """Add team members to the team, under the team's advisory lock.
 
-    The lock (``lock_team``, keyed on the team id) is taken first, and the
-    team is re-read under it before any write, so a delete that already committed is
-    visible here before this call writes anything: the user and membership writes only
-    happen once the re-read proves the team is still live. /team/delete takes the same
-    lock around its own sweep-and-delete, so the two can never interleave; whichever
-    acquires the lock first runs to completion before the other's re-read can proceed.
+    Access group reconciliation already locked the newly created team. A later
+    member add must take the same lock as /team/delete and re-read the roster under
+    it. If deletion committed first, the add must stop before writing any user.
 
     Every existing user row the request names is locked through ``lock_roster_users`` before
     the first member write, so a list of members never waits on a SCIM group push in a cycle.
@@ -3619,13 +3613,13 @@ async def _add_team_members_to_team(
     hold every connection waiting on the lock while the holder waits for a free one.
     """
     gone_detail: Final[_ErrorDetail] = {"error": f"Team={data.team_id} was deleted while this member add was running"}
-    async with database_transactions.transaction(prisma_client) as tx:
-        await database_rows.TeamMembershipRowsRepository(tx).lock_team(data.team_id)
-
-        locked_members: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, data.team_id)
-        if locked_members is None:
-            raise HTTPException(status_code=404, detail=gone_detail)
-        complete_team_data.members_with_roles = locked_members
+    async with database_transactions.write_scope(creation_tx if creation_tx is not None else prisma_client) as tx:
+        if creation_tx is None:
+            await database_rows.TeamMembershipRowsRepository(tx).lock_team(data.team_id)
+            locked_members: Final = await TeamRepository(prisma_client).get_members_with_roles_locked(tx, data.team_id)
+            if locked_members is None:
+                raise HTTPException(status_code=404, detail=gone_detail)
+            complete_team_data.members_with_roles = locked_members
         await _lock_requested_member_rows(tx, (data.member,) if isinstance(data.member, Member) else data.member)
 
         updated_users, updated_team_memberships = await _process_team_members(
