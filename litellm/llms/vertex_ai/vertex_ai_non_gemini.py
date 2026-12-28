@@ -18,6 +18,7 @@ from litellm.llms.vertex_ai.credentials_source import (
     load_vertex_credentials_source,
     raise_vertex_credentials_failure,
 )
+from litellm.llms.vertex_ai.vertex_llm_base import VertexBase
 from litellm.types.llms.vertex_ai import *
 from litellm.utils import CustomStreamWrapper, ModelResponse, Usage
 
@@ -64,6 +65,7 @@ class TextStreamer:
 
 
 _CREDENTIALS_MAPPING: Final = TypeAdapter(dict[str, object])
+_CREDENTIALS_LOADER: Final = VertexBase()
 
 
 def _call_credentials_source(vertex_credentials: object) -> VertexCredentialsSource | None:
@@ -144,19 +146,13 @@ def completion(
 
         source: Final = _call_credentials_source(vertex_credentials)
         if source is not None:
-            import google.oauth2.service_account
-
             if not isinstance(source, VertexCredentialsJson):
                 raise_vertex_credentials_failure(source)
 
-            creds = build_vertex_credentials(
-                source,
-                lambda info: google.oauth2.service_account.Credentials.from_service_account_info(
-                    info, scopes=["https://www.googleapis.com/auth/cloud-platform"]
-                ),
-            )
+            creds = build_vertex_credentials(source, _CREDENTIALS_LOADER.credentials_from_json)
         else:
             creds, _ = google.auth.default(quota_project_id=vertex_project)
+        sdk_credentials: Final = cast(Credentials, creds)
 
         if _vertex_llm_model_object is None:
             print_verbose(
@@ -165,7 +161,7 @@ def completion(
             vertexai.init(
                 project=vertex_project,
                 location=vertex_location,
-                credentials=cast(Credentials, creds),
+                credentials=sdk_credentials,
             )
 
         ## Load Config
@@ -228,6 +224,7 @@ def completion(
                 endpoint_name=model,
                 project=vertex_project,
                 location=vertex_location,
+                credentials=sdk_credentials,
             )
             request_str += f"llm_model = aiplatform.PrivateEndpoint(endpoint_name={model}, project={vertex_project}, location={vertex_location})\n"
         else:  # assume vertex model garden on public endpoint

@@ -3,10 +3,13 @@ import logging
 from collections.abc import Mapping
 from typing import Final
 
+import google.oauth2.credentials
 import pytest
 import vertexai
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
+from google.auth import identity_pool
+from google.cloud import aiplatform
 
 import litellm
 
@@ -93,3 +96,76 @@ def test_vertex_init_runs_on_the_call_s_credentials_before_the_host_default(
         _complete_on_the_legacy_route(call_credentials)
 
     assert init_accounts == [expected_account]
+
+
+AUTHORIZED_USER: Final = {
+    "type": "authorized_user",
+    "client_id": "<client id>",
+    "client_secret": "<client secret>",
+    "refresh_token": "<caller refresh token>",
+}
+WORKLOAD_IDENTITY: Final = {
+    "type": "external_account",
+    "audience": "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/pool/providers/caller",
+    "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+    "token_url": "https://sts.googleapis.com/v1/token",
+    "credential_source": {"file": "/var/run/caller-oidc-token"},
+}
+
+
+def _use_a_host_service_account(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    host_key_file: Final = tmp_path / "host-adc.json"
+    host_key_file.write_text(json.dumps(_service_account(HOST_ACCOUNT)))
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(host_key_file))
+    monkeypatch.delenv("VERTEXAI_CREDENTIALS", raising=False)
+
+
+@pytest.mark.parametrize("as_json_string", [False, True], ids=["mapping", "json_string"])
+@pytest.mark.parametrize(
+    ("login", "expected_type"),
+    [
+        (AUTHORIZED_USER, google.oauth2.credentials.Credentials),
+        (WORKLOAD_IDENTITY, identity_pool.Credentials),
+    ],
+    ids=["authorized_user", "workload_identity"],
+)
+def test_a_non_service_account_login_reaches_vertex_init_as_the_call_s_credential(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, login: Mapping[str, object], expected_type: type, as_json_string: bool
+) -> None:
+    _use_a_host_service_account(tmp_path, monkeypatch)
+    init_credentials: Final[list[object]] = []
+
+    def stop_at_init(*, credentials: object, **_: object) -> None:
+        init_credentials.append(credentials)
+        raise _InitReached
+
+    monkeypatch.setattr(vertexai, "init", stop_at_init)
+
+    with pytest.raises(litellm.APIConnectionError):
+        _complete_on_the_legacy_route(json.dumps(login) if as_json_string else login)
+
+    assert [type(credentials) for credentials in init_credentials] == [expected_type]
+
+
+def test_a_private_endpoint_is_built_with_the_call_s_own_credentials(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _use_a_host_service_account(tmp_path, monkeypatch)
+    monkeypatch.setattr(vertexai, "init", lambda **_: None)
+    endpoint_accounts: Final[list[str]] = []
+
+    def stop_at_endpoint(*, credentials: object = None, **_: object) -> None:
+        endpoint_accounts.append(getattr(credentials, "service_account_email", ""))
+        raise _InitReached
+
+    monkeypatch.setattr(aiplatform, "PrivateEndpoint", stop_at_endpoint)
+
+    with pytest.raises(litellm.APIConnectionError):
+        litellm.completion(
+            model="vertex_ai/private",
+            model_id="1234567890",
+            messages=[{"role": "user", "content": "hi"}],
+            vertex_credentials=_service_account(CALLER_ACCOUNT),
+            vertex_project="p",
+            vertex_location="us-central1",
+        )
+
+    assert endpoint_accounts == [CALLER_ACCOUNT]
