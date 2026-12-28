@@ -259,6 +259,30 @@ class CallerCredentialAuthenticationError(AuthenticationError):
     missing or rejected (e.g. a per-user OAuth connection). Scoped to one
     caller's credential, so routers must not cool down the shared deployment."""
 
+    def __init__(
+        self,
+        message: object,
+        llm_provider: object,
+        model: object,
+        response: httpx.Response | None = None,
+        litellm_debug_info: str | None = None,
+        max_retries: int | None = None,
+        num_retries: int | None = None,
+        body: Mapping[str, object] | None = None,
+        error_type: str | None = None,
+    ) -> None:
+        super().__init__(
+            message=message,
+            llm_provider=llm_provider,
+            model=model,
+            response=response,
+            litellm_debug_info=litellm_debug_info,
+            max_retries=max_retries,
+            num_retries=num_retries,
+            body=body,
+        )
+        self.type = error_type if error_type is not None else self.type
+
 
 class DeploymentCredentialAuthenticationError(AuthenticationError):
     pass
