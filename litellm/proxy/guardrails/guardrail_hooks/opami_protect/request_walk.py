@@ -585,9 +585,11 @@ def _run_by_this_proxy(payload: Mapping[str, object]) -> str | None:
         is_web_search_tool_responses,
     )
     from litellm.llms.litellm_proxy.skills.constants import LITELLM_SKILL_ID_PREFIX
+    from litellm.responses.additional_tools import additional_tools_in_input
 
     configured: Final = litellm.logging_callback_manager.callback_is_active
-    tools: Final = tuple(filter(None, map(as_object, as_array(payload.get("tools")) or ())))
+    listed: Final = (*(as_array(payload.get("tools")) or ()), *additional_tools_in_input(payload.get("input")))
+    tools: Final = tuple(filter(None, map(as_object, listed)))
     types: Final = tuple(tool.get("type") for tool in tools)
     if "file_search" in types:
         return "the `file_search` tool"

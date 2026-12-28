@@ -440,8 +440,8 @@ class _StreamRestorer:
 def _hides_before_every_call(mode: GuardrailEventHooks | Sequence[GuardrailEventHooks] | Mode | None) -> bool:
     if mode is None:
         return True
-    chosen: Final = (*mode.tags.values(), mode.default) if isinstance(mode, Mode) else (mode,)
-    named: Final = tuple((hooks,) if isinstance(hooks, str) else tuple(hooks) for hooks in chosen if hooks)
+    chosen: Final = (*mode.tags.values(), *filter(None, (mode.default,))) if isinstance(mode, Mode) else (mode,)
+    named: Final = tuple((hooks,) if isinstance(hooks, str) else tuple(hooks) for hooks in chosen)
     return bool(named) and all(GuardrailEventHooks.pre_call in hooks for hooks in named)
 
 
@@ -508,7 +508,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
         )
         if not _hides_before_every_call(event_hook):
             raise ValueError("Opami Protect hides nothing without `pre_call`: set `mode` to [pre_call, post_call].")
-        if isinstance(event_hook, Mode) and not (event_hook.default and all(event_hook.tags.values())):
+        if isinstance(event_hook, Mode) and not event_hook.default:
             verbose_proxy_logger.warning(
                 "Opami Protect: requests that no tag of `mode` gives a mode are not protected; "
                 "set `default` to [pre_call, post_call]."

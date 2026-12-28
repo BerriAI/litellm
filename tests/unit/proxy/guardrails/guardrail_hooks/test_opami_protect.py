@@ -282,6 +282,7 @@ def test_settings_fall_back_to_the_environment_and_the_hosted_api(monkeypatch):
         ({"mode": "pre-call"}, "pre-call"),
         ({"mode": {"tags": {"eu": "pre_call"}, "default": "post_call"}}, "`pre_call`"),
         ({"mode": {"tags": {}}}, "`pre_call`"),
+        ({"mode": {"tags": {"eu": "pre_call", "off": []}, "default": "pre_call"}}, "`pre_call`"),
         ({"default_on": "maybe"}, "default_on"),
         ({"timeout": "soon"}, "timeout"),
         ({"api_key": 5}, "api_key"),
@@ -320,9 +321,8 @@ def test_another_guardrail_with_a_bad_setting_is_still_skipped(monkeypatch, para
     [
         ({"tags": {"eu": ["pre_call", "post_call"]}, "default": "pre_call"}, False),
         ({"tags": {"eu": "pre_call"}}, True),
-        ({"tags": {"eu": "pre_call", "us": []}, "default": "pre_call"}, True),
     ],
-    ids=["every_request", "no_default", "empty_tag"],
+    ids=["every_request", "no_default"],
 )
 def test_a_mode_by_tag_that_leaves_requests_unprotected_starts_with_a_warning(monkeypatch, mode, warned):
     warnings: list[str] = []
@@ -417,7 +417,13 @@ async def test_the_request_headers_litellm_copies_into_metadata_are_not_checked(
 async def test_the_callers_own_metadata_headers_are_checked(monkeypatch, route):
     api = FakeOpami()
     proxy = Proxy(monkeypatch, _guardrail(api), route)
-    scope = {"type": "http", "method": "POST", "path": route, "query_string": b"", "headers": [(b"host", b"proxy.test")]}
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": route,
+        "query_string": b"",
+        "headers": [(b"host", b"proxy.test")],
+    }
     data = await add_litellm_data_to_request(
         data={**_chat("Hello"), "metadata": {"headers": {"note": "Ana Silva"}}},
         request=Request({**scope, "scheme": "https", "server": ("proxy.test", 443), "root_path": ""}),
@@ -1918,6 +1924,7 @@ _FILE_SEARCH: Final = {"tools": [{"type": "file_search", "vector_store_ids": ["v
         (None, "aresponses", {"extra_body": _FILE_SEARCH}, "file_search"),
         (None, "acompletion", _FILE_SEARCH, "file_search"),
         (None, "anthropic_messages", _FILE_SEARCH, "file_search"),
+        (None, "aresponses", {"input": [{"type": "additional_tools", **_FILE_SEARCH}]}, "file_search"),
         (WebSearchInterceptionLogger, "aresponses", {"tools": [{"type": "web_search"}]}, "web search"),
         (WebSearchInterceptionLogger, "acompletion", {"web_search_options": {}}, "web search"),
         (
