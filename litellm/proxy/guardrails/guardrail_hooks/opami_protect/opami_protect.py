@@ -141,11 +141,23 @@ def _placeholders() -> Mapping[str, object]:
     )
 
 
-def _withhold(data: MutableRequest) -> None:
+def _stamped_user(data: Mapping[str, object], user_api_key_dict: UserAPIKeyAuth) -> str | None:
+    """The key hash LiteLLM wrote into `user` itself. Anything else there is the caller's own text."""
+    from litellm.proxy.litellm_pre_call_utils import (
+        _stampable_key_hash,  # pyright: ignore[reportPrivateUsage]  # the rule for what LiteLLM stamps
+    )
+
+    if litellm.overwrite_user_with_key_hash is not True:
+        return None
+    key_hash: Final = _stampable_key_hash(user_api_key_dict)
+    return key_hash if key_hash == data.get("user") else None
+
+
+def _withhold(data: MutableRequest, key_hash: str | None) -> None:
     """LiteLLM logs a refused request as it stands, so its text is taken out first."""
-    key_hash: Final = ("user",) if litellm.overwrite_user_with_key_hash is True else ()
+    kept: Final = () if key_hash is None else ("user",)
     for name, placeholder in _placeholders().items():
-        if data.get(name) is not None and name not in key_hash:
+        if data.get(name) is not None and name not in kept:
             data[name] = placeholder  # rebind-ok: LiteLLM logs this same object
     _update_logged_copies(data)
 
@@ -539,9 +551,9 @@ class OpamiProtectGuardrail(CustomGuardrail):
         except Exception:  # noqa: BLE001  # fail closed: any other failure must refuse the request
             raise self._refusal("the API could not be reached or its answer could not be read") from None
 
-    def _locate(self, data: MutableRequest) -> tuple[Sequence[Slot], Sequence[Slot]]:
-        stamped: Final = litellm.overwrite_user_with_key_hash is True
-        key_hash: Final = data.pop("user", None) if stamped else None
+    def _locate(self, data: MutableRequest, key_hash: str | None) -> tuple[Sequence[Slot], Sequence[Slot]]:
+        if key_hash is not None:
+            del data["user"]  # rebind-ok: put back below
         try:
             visible, privileged = locate_request_texts(data)
         except RequestTooDeep:
@@ -551,16 +563,17 @@ class OpamiProtectGuardrail(CustomGuardrail):
                 data["user"] = key_hash  # rebind-ok: put back as it was
         return (*visible, *_history_refusals(data)), privileged
 
-    async def _hide(self, data: MutableRequest) -> Mapping[str, str]:
+    async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth) -> Mapping[str, str]:
+        key_hash: Final = _stamped_user(data, user_api_key_dict)
         try:
-            return await self._hide_texts(data)
+            return await self._hide_texts(data, key_hash)
         except BaseException:
-            _withhold(data)
+            _withhold(data, key_hash)
             raise
 
-    async def _hide_texts(self, data: MutableRequest) -> Mapping[str, str]:
+    async def _hide_texts(self, data: MutableRequest, key_hash: str | None) -> Mapping[str, str]:
         """Writes the labelled texts into `data` and returns what may be restored in the answer."""
-        visible, privileged = self._locate(data)
+        visible, privileged = self._locate(data, key_hash)
         slots: Final = (*privileged, *visible)
         if not slots:
             return MappingProxyType({})
@@ -613,7 +626,7 @@ class OpamiProtectGuardrail(CustomGuardrail):
         if not self._runs(data, GuardrailEventHooks.pre_call):
             return data
         self._drop_ref(data)
-        values: Final = await self._hide(data)
+        values: Final = await self._hide(data, user_api_key_dict)
         if values and self._runs(data, GuardrailEventHooks.post_call):
             ref: Final = uuid.uuid4().hex
             self._tables.set_cache(ref, _Issued(values))  # pyright: ignore[reportUnknownMemberType]  # untyped cache

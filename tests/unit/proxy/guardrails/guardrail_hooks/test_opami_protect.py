@@ -44,6 +44,7 @@ from litellm.types.utils import (
     TextCompletionResponse,
 )
 
+KEY_HASH: Final = "ab" * 32
 NAMES: Final = MappingProxyType(
     {
         "Ana Silva": "PERSON",
@@ -385,16 +386,43 @@ async def test_only_the_texts_and_their_table_are_sent_to_the_api(monkeypatch):
     }
 
 
+def _stamping_proxy(monkeypatch: pytest.MonkeyPatch, api: "FakeOpami") -> Proxy:
+    """A proxy that overwrites `user` with the hash of the authenticated virtual key."""
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions", key=KEY_HASH)
+    proxy.auth = proxy.auth.model_copy(update={"via_virtual_key": True})
+    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
+    return proxy
+
+
 @pytest.mark.asyncio
 async def test_a_key_hash_that_litellm_puts_in_user_is_not_sent_to_the_api(monkeypatch):
     api = FakeOpami()
-    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
-    monkeypatch.setattr(litellm, "overwrite_user_with_key_hash", True)
 
-    sent = await proxy.hide({**_chat("hello"), "user": "hash-of-a-key"})
+    sent = await _stamping_proxy(monkeypatch, api).hide({**_chat("hello"), "user": KEY_HASH})
 
     assert api.texts == ["hello"]
-    assert sent["user"] == "hash-of-a-key"
+    assert sent["user"] == KEY_HASH
+
+
+@pytest.mark.asyncio
+async def test_a_callers_own_user_value_is_hidden_although_keys_are_stamped(monkeypatch):
+    api = FakeOpami()
+
+    sent = await _stamping_proxy(monkeypatch, api).hide({**_chat("hello"), "user": "ana@example.com"})
+
+    assert "ana@example.com" in "".join(api.texts)
+    assert "ana@example.com" not in sent["user"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user, logged", [(KEY_HASH, KEY_HASH), ("ana@example.com", "[withheld by Opami Protect]")])
+async def test_a_refused_request_keeps_only_a_stamped_user(monkeypatch, user, logged):
+    data = {**_chat("hello"), "user": user}
+
+    with pytest.raises(GuardrailRaisedException):
+        await _stamping_proxy(monkeypatch, FakeOpami(statuses=[500])).hide(data)
+
+    assert data["user"] == logged
 
 
 @pytest.mark.asyncio
