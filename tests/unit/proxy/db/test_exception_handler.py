@@ -1274,6 +1274,7 @@ def test_native_write_replay_requires_proof_the_statement_never_ran(
 def test_optional_query_outage_does_not_authorize_replaying_a_write(unavailable: bool) -> None:
     failure: Final = QueryFailure("query failed")
     failure.unavailable = unavailable
+    failure.kind = "unreachable" if unavailable else "data_rejected"
     failure.sqlstate = None if unavailable else "23505"
     failure.requeue_safe = False
     failure.transaction_expired = False

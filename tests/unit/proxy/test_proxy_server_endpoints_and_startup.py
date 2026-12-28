@@ -2590,6 +2590,8 @@ def _unreachable_pool_failure(pool: str) -> Exception:
     if pool == "Prisma":
         return httpx.ConnectError("All connection attempts failed")
     failure: Final = RustDatabaseFailure("database query failed: connection refused")
+    failure.sqlstate = None
+    failure.kind = "unreachable"
     failure.unavailable = True
     failure.tls_rejected = pool == "Rust TLS"
     return failure

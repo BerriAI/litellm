@@ -153,6 +153,8 @@ def _rust_pool(ping: AsyncMock) -> MagicMock:
 
 def _rust_failure(message: str, *, tls_rejected: bool = False) -> RustDatabaseFailure:
     failure: Final = RustDatabaseFailure(message)
+    failure.sqlstate = None
+    failure.kind = "unreachable"
     failure.unavailable = True
     failure.tls_rejected = tls_rejected
     return failure

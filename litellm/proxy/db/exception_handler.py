@@ -399,7 +399,7 @@ class PrismaDBExceptionHandler:
         the engine down and open yet more connections against it) nor a
         rejection of the rows being written."""
         if isinstance(e, RustDatabaseFailure):
-            return getattr(e, "kind", None) == "capacity"
+            return e.kind == "capacity"
         try:
             import prisma
         except ImportError:
