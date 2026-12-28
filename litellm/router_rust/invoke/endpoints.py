@@ -12,6 +12,7 @@ dotted path to one (``vector_stores.main.asearch``), looked up when it is called
 import asyncio
 import copy
 import dataclasses
+import inspect
 import threading
 import time
 import uuid
@@ -68,6 +69,7 @@ from litellm.router_strategy.complexity_router.context_compaction import (
 )
 from litellm.router_utils.dynamic_queue_router import DynamicQueueRouter, bound_request_queue
 from litellm.router_utils.endpoint_eligibility import endpoint_for_call
+from litellm.router_utils.wildcard_credential_scope import own_credentials_refusal
 from litellm.types.llms.anthropic import ANTHROPIC_API_HEADERS
 from litellm.vector_stores.search_query import store_search_params
 
@@ -1056,6 +1058,10 @@ def attempt_call(
 ) -> AttemptCall:
     """``authenticated`` is the request before a fallback's own params went over it, the only place the
     virtual key's cache controls are read from."""
+    credential_refusal: Final = own_credentials_refusal(deployment, core.configured_deployment, request)
+    if credential_refusal is not None:
+        log_refused_pick(request, credential_refusal)
+        raise credential_refusal
     params, merged_request, ignored = with_model_cache_controls(
         as_dict(deployment.get("litellm_params")), request, authenticated
     )
@@ -1525,6 +1531,22 @@ async def log_refused_call(call: AttemptCall, refused: Exception) -> None:
     logging_obj: Final = call.kwargs.get("litellm_logging_obj")
     if isinstance(logging_obj, LiteLLMLogging):
         await async_log_rejection_before_provider_call(logging_obj, refused)
+
+
+def log_refused_pick(request: Mapping[str, object], error: BaseException) -> None:
+    """A refused pick is logged to the request's logging object (`_async_get_available_deployment`)."""
+    dispatch: Final[object] = getattr(request.get("litellm_logging_obj"), "dispatch_failure_handlers", None)
+    if not callable(dispatch):
+        return
+    import asyncio
+    import traceback
+
+    trace: Final = "Traceback (most recent call last):\n" + "".join(
+        traceback.format_exception(type(error), error, error.__traceback__)
+    )
+    pending: Final[object] = dispatch(exception=error, traceback_exception=trace, prefer_async_handlers=True)
+    if inspect.isawaitable(pending):
+        _ = asyncio.ensure_future(pending)
 
 
 def stamp_error(
@@ -2843,7 +2865,7 @@ class RustEndpoints:
                 errors.append(error)
                 return None
 
-        deployments: Final = list(healthy) if isinstance(healthy, Sequence) else [healthy]
+        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,), kwargs)
         if not deployments:
             raise Exception("No healthy deployments found.")  # noqa: TRY002  # as the Python router
         results: Final = await asyncio.gather(*(try_retrieve(as_dict(d)) for d in deployments), return_exceptions=True)
@@ -2891,6 +2913,15 @@ class RustEndpoints:
     async def acreate_file(self, model: str, **kwargs: object) -> object:  # kwargs-ok: the request
         return await self._core.drive(PLANS["acreate_file"], {**kwargs, "model": model})
 
+    def _credential_scoped(
+        self, deployments: Iterable[object], request: Mapping[str, object]
+    ) -> list[object]:  # mutable-ok: the fan-outs take a list
+        return [
+            deployment
+            for deployment in deployments
+            if own_credentials_refusal(as_dict(deployment), self._core.configured_deployment, request) is None
+        ]
+
     async def create_file_everywhere(self, kwargs: Mapping[str, object], requested: str, specific: object) -> object:
         """`_acreate_file`: create the file on every healthy deployment of the group."""
         from litellm.litellm_core_utils import batch_utils
@@ -2915,7 +2946,7 @@ class RustEndpoints:
             batch_upload=is_batch_upload(request),
             batch_api=True,
         )
-        deployments: Final = list(healthy) if isinstance(healthy, Sequence) else [healthy]
+        deployments: Final = self._credential_scoped(healthy if isinstance(healthy, Sequence) else (healthy,), request)
         routing: Final = await self._target_routing(
             request,
             tuple(target for target in dict.fromkeys(target_model_names) if target != requested),
