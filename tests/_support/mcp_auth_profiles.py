@@ -56,12 +56,14 @@ class ProfileUpstream:
         only_accepts: str | None = None,
         times_out: bool = False,
         fails_with: int | None = None,
+        refuses_with: int = 401,
     ) -> None:
         self.requests: Final[list[tuple[str, str | None]]] = []  # mutable-ok: the fake records what it was sent
         self._unauthorized_calls = unauthorized_calls
         self._only_accepts: Final = only_accepts
         self._times_out: Final = times_out
         self._fails_with: Final = fails_with
+        self._refuses_with: Final = refuses_with
 
     def __call__(self, request: httpx2.Request) -> httpx2.Response:
         if request.method != "POST":
@@ -75,7 +77,7 @@ class ProfileUpstream:
             self.requests.append((payload["method"], authorization))
             return httpx2.Response(self._fails_with, headers={"retry-after": "0"})
         if self._only_accepts is not None and authorization != self._only_accepts:
-            return httpx2.Response(401)
+            return httpx2.Response(self._refuses_with)
         self.requests.append((payload["method"], authorization))
         if "id" not in payload:
             return httpx2.Response(202)
@@ -148,7 +150,7 @@ def tickets_server(
             "url": "https://tickets.example.com/mcp",
             "auth_type": MCPAuth.bearer_token,
             "authentication_token": DEFAULT_CREDENTIAL,
-            "additional_auth": parsed or None,
+            "auth_profiles": parsed or None,
             "allow_all_keys": True,
             "mcp_info": {"tools_list_cache_ttl_seconds": 60},
             **overrides,

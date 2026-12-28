@@ -18,11 +18,14 @@ import logging
 # this file is to test litellm/proxy
 
 import asyncio
+import functools
 
 load_dotenv()
 
 import pytest
 import litellm
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Span, StatusCode
 
 from litellm.proxy.proxy_server import (
     LitellmUserRoles,
@@ -51,9 +54,15 @@ from litellm.proxy.management_helpers.audit_logs import (
     track_audit_task,
 )
 from litellm.proxy._types import LiteLLM_AuditLogs, LitellmTableNames, UserAPIKeyAuth
+from litellm._internal_context import set_request_parent_otel_span
 from litellm._logging import verbose_proxy_logger
+from litellm._service_logger import ServiceLogging
 from litellm.caching.caching import DualCache
 from litellm.integrations.custom_logger import CustomLogger
+from litellm.integrations.otel import OpenTelemetryV2Config
+from litellm.integrations.otel.logger import OpenTelemetryV2
+from litellm.integrations.otel.plumbing.providers import build_tracer_provider
+from litellm.proxy.db.native_database import ServiceLoggingEvents
 from litellm.rust_bridge._rust import RustDatabaseFailure
 from litellm.types.utils import StandardAuditLogPayload
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1180,6 +1189,161 @@ async def test_audit_callbacks_do_not_count_toward_the_waiting_write_limit(
 
     assert export.await_count == 5
     assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_a_burst_of_audit_writes_larger_than_the_waiting_limit_is_all_stored_when_the_database_is_healthy(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
+    )
+    with patch("litellm.proxy.management_helpers.audit_logs._MAX_PENDING_AUDIT_WRITES", 2):
+        await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+        await drain_audit_tasks()
+
+    assert sorted(row["id"] for row in audit_log_store.rows) == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_audit_writes_that_waited_behind_an_insert_are_stored_together_in_the_next_one(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
+    )
+    audit_log_store.during_attempt = functools.partial(asyncio.sleep, 0)
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+
+    assert audit_log_store.attempts == 2, "one insert for the first write, one for the four that waited behind it"
+    assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(5)]
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_simultaneous_requests_share_an_audit_insert_that_shows_in_the_trace_of_each_of_them(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+    rejected: bool,
+) -> None:
+    config: Final = OpenTelemetryV2Config(exporter="in_memory")
+    exporter: Final = InMemorySpanExporter()
+    tracer_provider: Final = build_tracer_provider(config, exporter=exporter)
+    otel_logger: Final = OpenTelemetryV2(config=config, tracer_provider=tracer_provider)
+    service_logging: Final = ServiceLogging()
+    database_events: Final = ServiceLoggingEvents(
+        loop=asyncio.get_running_loop(), service_logging=lambda: service_logging
+    )
+
+    async def report_the_insert_as_the_rust_pool_does() -> None:
+        failure: Final = "value rejected" if rejected and audit_log_store.attempts == 2 else None
+        database_events.record("insert_audit_log", "LiteLLM_AuditLog", "insert", 1_767_225_600.0, 0.02, failure)
+        await asyncio.sleep(0)
+        if failure is not None:
+            raise _database_failure(failure)
+
+    async def change_made_by_a_request(n: int, span: Span) -> None:
+        set_request_parent_otel_span(span)
+        await create_audit_log_for_update(
+            _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        )
+
+    audit_log_store.during_attempt = report_the_insert_as_the_rust_pool_does
+    request_spans: Final = tuple(tracer_provider.get_tracer("requests").start_span(f"request {n}") for n in range(4))
+
+    with patch("litellm.service_callback", [otel_logger]):
+        await asyncio.gather(*(change_made_by_a_request(n, span) for n, span in enumerate(request_spans)))
+        await asyncio.sleep(0)
+
+    requests: Final = [span.get_span_context().trace_id for span in request_spans]
+    inserts: Final = tuple(
+        (span.context.trace_id, span.status.status_code is StatusCode.ERROR) for span in exporter.get_finished_spans()
+    )
+    assert [row["id"] for row in audit_log_store.rows] == [f"audit-{n}" for n in range(4)]
+    assert audit_log_store.attempts == (5 if rejected else 2), "the three writes that waited share one insert"
+    assert [trace_id for trace_id, failed in inserts if not failed] == requests
+    assert [trace_id for trace_id, failed in inserts if failed] == (requests[1:] if rejected else [])
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_writes_the_database_saved_before_their_grouped_insert_failed_are_not_counted_as_lost(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    async def save_the_grouped_insert_but_lose_its_reply() -> None:
+        await asyncio.sleep(0)
+        if audit_log_store.attempts == 2:
+            raise _database_failure(unavailable=True)
+        if audit_log_store.attempts > 2:
+            raise _duplicate_id_failure()
+
+    audit_log_store.during_attempt = save_the_grouped_insert_but_lose_its_reply
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(4)
+    )
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+    await _wait_for_audit_retries()
+
+    assert audit_log_store.attempts == 5, "each write of the failed grouped insert is tried once more"
+    assert audit_failure_metric.callback_names == []
+
+
+@pytest.mark.asyncio
+async def test_each_failed_insert_during_a_database_outage_uses_up_an_attempt_of_the_oldest_waiting_write_only(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    async def fail_the_grouped_insert_and_the_one_after_it() -> None:
+        await asyncio.sleep(0)
+        if audit_log_store.attempts in (2, 3):
+            raise _database_failure(unavailable=True)
+
+    audit_log_store.during_attempt = fail_the_grouped_insert_and_the_one_after_it
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(5)
+    )
+
+    with patch("litellm.proxy.management_helpers.audit_logs._AUDIT_WRITE_RETRY_DELAYS_SECONDS", ()):
+        await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+        await _wait_for_audit_retries()
+
+    assert [row["id"] for row in audit_log_store.rows] == ["audit-0", "audit-3", "audit-4"]
+    assert audit_log_store.attempts == 5, "after a failed insert each one carries a single write until one works"
+    assert audit_failure_metric.callback_names == ["audit_log_database"] * 2
+
+
+@pytest.mark.asyncio
+async def test_a_row_the_database_rejects_does_not_lose_the_writes_stored_in_the_same_insert(
+    audit_log_store: FakeAuditLogStore,
+    audit_failure_metric: _RecordedFailureMetric,
+) -> None:
+    async def reject_the_grouped_insert() -> None:
+        await asyncio.sleep(0)
+        if audit_log_store.attempts == 2:
+            raise _database_failure(unavailable=False)
+
+    audit_log_store.during_attempt = reject_the_grouped_insert
+    writes: Final = tuple(
+        _audit_log(datetime(2026, 1, 1, tzinfo=timezone.utc), {"n": n}).model_copy(update={"id": f"audit-{n}"})
+        for n in range(3)
+    )
+
+    await asyncio.gather(*(create_audit_log_for_update(write) for write in writes))
+    await _wait_for_audit_retries()
+
+    assert sorted(row["id"] for row in audit_log_store.rows) == [f"audit-{n}" for n in range(3)]
     assert audit_failure_metric.callback_names == []
 
 

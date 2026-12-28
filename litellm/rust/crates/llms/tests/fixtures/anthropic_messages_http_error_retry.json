@@ -26,6 +26,11 @@
       "expected": true
     },
     {
+      "name": "invalid_redacted_thinking_data",
+      "error_text": "messages.3.content.0: Invalid `data` in `redacted_thinking` block",
+      "expected": true
+    },
+    {
       "name": "tool_turn_must_start_with_thinking",
       "error_text": "{\"message\":\"messages.1.content.0.type: Expected `thinking` or `redacted_thinking`, but found `tool_use`. When `thinking` is enabled, a final `assistant` message must start with a thinking block (preceeding the lastmost set of `tool_use` and `tool_result` blocks). We recommend you include thinking blocks from previous turns. To avoid this requirement, disable `thinking`. Please consult our documentation at https://docs.claude.com/en/docs/build-with-claude/extended-thinking\"}",
       "expected": false
