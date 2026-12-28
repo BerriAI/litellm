@@ -479,7 +479,7 @@ def _create_http_app(
             if result.structured_content is not None
             else [block.model_dump(mode="json") for block in result.content]
         )
-        output: Final = json.dumps(_redact(value)).replace(
+        output: Final = json.dumps(json.loads(json.dumps(value), object_hook=_redacted)).replace(
             caller.get().headers["authorization"].partition(" ")[2], "[redacted]"
         )
         view: Final = _SETTINGS.validate_python(args.get("response", {})).get(
@@ -511,7 +511,8 @@ def _create_http_app(
 
 
 def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    if not args.keys() <= {"path", "body", "query", "response"}:
+    wrappers: Final = tuple(args.get(key, {}) for key in ("path", "query", "body"))
+    if not args.keys() <= {"path", "body", "query", "response"} or not all(isinstance(item, dict) for item in wrappers):
         return args
     return MappingProxyType(
         {
@@ -522,12 +523,8 @@ def _arguments(args: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
     )
 
 
-def _redact(value: JsonValue) -> JsonValue:
-    if isinstance(value, list):
-        return [_redact(item) for item in value]
-    if isinstance(value, dict):
-        return {key: "[redacted]" if _SECRET.search(key) else _redact(item) for key, item in value.items()}
-    return value
+def _redacted(fields: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
+    return {key: "[redacted]" if _SECRET.search(key) else item for key, item in fields.items()}
 
 
 def _profile(response: "httpx2.Response", tool: str | None) -> Authorization:
@@ -551,10 +548,12 @@ def _transport_security() -> "TransportSecuritySettings":
 
     configured_url: Final = os.environ.get("LITELLM_MCP_PUBLIC_URL") or os.environ.get("PROXY_BASE_URL", "")
     public_url: Final = urlsplit(configured_url)
-    invalid: Final = public_url.scheme != "https" or not public_url.hostname or public_url.username
+    loopback: Final = public_url.hostname in ("localhost", "127.0.0.1", "::1")
+    scheme: Final = "https" if loopback and public_url.scheme == "http" else public_url.scheme
+    invalid: Final = scheme != "https" or not public_url.hostname or public_url.username
     if configured_url and invalid:
         raise ValueError("Expected an HTTPS gateway origin")
-    origin: Final = f"https://{public_url.netloc}"
+    origin: Final = f"{public_url.scheme}://{public_url.netloc}"
     return TransportSecuritySettings(
         allowed_hosts=["localhost:*", "127.0.0.1:*", "[::1]:*", *([public_url.netloc] if configured_url else [])],
         allowed_origins=[

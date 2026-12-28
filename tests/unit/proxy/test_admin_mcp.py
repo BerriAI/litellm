@@ -415,6 +415,22 @@ def test_invalid_public_origin_fails_startup(
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
+def test_loopback_http_public_origin_starts(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LITELLM_MCP_PUBLIC_URL", "http://localhost:4000")
+    with TestClient(management_app, base_url="http://localhost:4000") as client:
+        response: Final = client.post(
+            "/admin/mcp",
+            headers={
+                "Authorization": "Bearer " + "admin-a",
+                "Accept": "application/json, text/event-stream",
+                "Origin": "http://localhost:4000",
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+    assert response.status_code == 200, response.text
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_public_host_and_origin_are_checked(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("PROXY_BASE_URL", "https://gateway.example.com")
     headers: Final = {"Authorization": "Bearer admin-a", "Accept": "application/json, text/event-stream"}
@@ -802,7 +818,11 @@ async def test_new_management_route_uses_the_same_discovery_and_resource_permiss
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")
 def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_fallback,create_fallback")
+    monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "get_fallback,create_fallback,search")
+
+    @management_app.get("/search", openapi_extra=route_category(RouteCategory.MANAGEMENT))
+    async def search(query: str) -> dict[str, object]:
+        return {"query": query, "items": [{"api_key": "private"}]}
 
     @management_app.get("/fallback/{model:path}", openapi_extra=route_category(RouteCategory.MANAGEMENT))
     async def get_fallback(model: str, fallback_type: str) -> dict[str, str]:
@@ -829,6 +849,7 @@ def test_embedded_management_tool_dispatch(management_app: FastAPI, monkeypatch:
         assert invoke("get_fallback", {"model": "provider/model", "fallback_type": "general"}) == {
             "model": "provider/model", "type": "general",
         }
+        assert invoke("search", {"query": "github"}) == {"query": "github", "items": [{"api_key": "[redacted]"}]}
 
 
 @pytest.mark.skipif(sys.version_info < (3, 12), reason="Admin MCP requires Python 3.12+")

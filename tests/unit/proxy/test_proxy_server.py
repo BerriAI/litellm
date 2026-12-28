@@ -146,6 +146,7 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
     import httpx2
 
     from litellm.proxy.middleware.in_flight_requests_middleware import InFlightRequestsMiddleware
+    from litellm.proxy.route_metadata import RouteCategory, route_category
     from litellm.proxy.shutdown.graceful_shutdown_manager import GracefulShutdownManager
 
     monkeypatch.setenv("LITELLM_ADMIN_TOOLS", "list_teams")
@@ -160,7 +161,9 @@ async def test_proxy_shutdown_drains_active_admin_tool_before_closing_connector(
             "admin_mcp_permissions": {"tools": ["list_teams"], "action_allowed": True},
         }
 
-    @admin_mcp_proxy.get("/team/list", operation_id="list_team_team_list_get")
+    @admin_mcp_proxy.get(
+        "/team/list", operation_id="list_team_team_list_get", openapi_extra=route_category(RouteCategory.MANAGEMENT)
+    )
     async def list_teams() -> dict[str, object]:
         started.set()
         await release.wait()
