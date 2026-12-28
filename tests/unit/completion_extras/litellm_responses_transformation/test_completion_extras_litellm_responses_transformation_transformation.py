@@ -9686,3 +9686,36 @@ def test_bridge_adds_the_clock_and_deadline_only_for_a_backend_that_takes_persis
     assert cast(Mapping[str, object], request["reasoning"]).get("experimental") == persistent["experimental"]
     assert any(tool.get("type") == "clock" for tool in sent_tools) is adds_persistent_requirements
     assert bool(timing_items) is adds_persistent_requirements
+
+
+def test_streamed_bedrock_reasoning_signature_carries_its_origin_so_it_replays_only_to_that_model():
+    from litellm.completion_extras.litellm_responses_transformation.transformation import (
+        OpenAiResponsesToChatCompletionStreamIterator,
+        reasoning_origin_for,
+    )
+    from litellm.litellm_core_utils.prompt_templates.common_utils import encrypted_reasoning_signature
+
+    encrypted: Final = "gAAAA-bedrock-reasoning"
+    origin: Final = reasoning_origin_for("bedrock", "us.openai.gpt-5.6-sol")
+    assert origin is not None
+    done: Final = {
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": {
+            "type": "reasoning",
+            "id": "rs_bedrock",
+            "encrypted_content": encrypted,
+            "summary": [{"type": "summary_text", "text": "Oslo is colder."}],
+        },
+    }
+    result: Final = OpenAiResponsesToChatCompletionStreamIterator(
+        streaming_response=None, sync_stream=True, streams_reasoning_signatures=True, reasoning_origin=origin
+    ).chunk_parser(done)
+    assert result.choices[0].delta.thinking_blocks == [
+        {
+            "type": "thinking",
+            "thinking": "Oslo is colder.",
+            "signature": encrypted_reasoning_signature(f"{origin}{encrypted}"),
+            "index": 0,
+        }
+    ]

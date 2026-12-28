@@ -923,6 +923,7 @@ def _reasoning_done_thinking_blocks(
 def _reasoning_done_stream_chunk(
     chunk: _StreamEvent,
     summary_streamed_outputs: frozenset[int | None],
+    reasoning_origin: str | None = None,
 ) -> ModelResponseStream | None:
     event_type: Final = chunk.get("type")
     event_name: Final = (
@@ -934,9 +935,14 @@ def _reasoning_done_stream_chunk(
     )
     if event_name != ResponsesAPIStreamEvents.OUTPUT_ITEM_DONE:
         return None
-    item: Final = as_str_mapping(chunk.get("item"))
-    if item is None or item.get("type") != "reasoning":
+    untagged_item: Final = as_str_mapping(chunk.get("item"))
+    if untagged_item is None or untagged_item.get("type") != "reasoning":
         return None
+    item: Final = (
+        untagged_item
+        if reasoning_origin is None
+        else as_str_mapping(_reasoning_output_item_with_origin(dict(untagged_item), reasoning_origin)) or untagged_item
+    )
     output_index: Final = _stream_output_index(chunk)
     signed_blocks: Final = _reasoning_done_thinking_blocks(item, output_index, output_index in summary_streamed_outputs)
     if not signed_blocks:
@@ -3170,7 +3176,7 @@ class OpenAiResponsesToChatCompletionStreamIterator(BaseModelResponseIterator):
         self._remember_served_service_tier(event)
         self._remember_message_phase(event)
         reasoning_chunk: Final = (
-            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs)
+            _reasoning_done_stream_chunk(event, self._summary_streamed_outputs, self._reasoning_origin)
             if self._streams_reasoning_signatures
             else None
         )

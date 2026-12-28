@@ -127,17 +127,26 @@ function extractToolCallsFromResponse(responseData: LoggedResponse | null | unde
   return [];
 }
 
-function toolCallsFromOutput(output: any[]): ToolCall[] {
-  return output
-    .filter((item: any) => item.type === "function_call")
-    .map((item: any) => ({
-      id: item.call_id || "",
-      type: "function",
-      function: {
-        name: item.name || "",
-        arguments: item.arguments || "{}",
-      },
-    }));
+interface ResponsesFunctionCallItem {
+  type: "function_call";
+  call_id?: string;
+  name?: string;
+  arguments?: string;
+}
+
+function isResponsesFunctionCallItem(item: unknown): item is ResponsesFunctionCallItem {
+  return typeof item === "object" && item !== null && (item as { type?: unknown }).type === "function_call";
+}
+
+function toolCallsFromOutput(output: readonly unknown[]): ToolCall[] {
+  return output.filter(isResponsesFunctionCallItem).map((item) => ({
+    id: item.call_id || "",
+    type: "function",
+    function: {
+      name: item.name || "",
+      arguments: item.arguments || "{}",
+    },
+  }));
 }
 
 /**
