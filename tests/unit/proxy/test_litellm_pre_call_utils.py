@@ -15593,3 +15593,30 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+@pytest.mark.asyncio
+async def test_the_stored_login_owner_is_matched_against_the_authenticated_user():
+    request = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/responses",
+            "query_string": b"",
+            "headers": [(b"x-attribution", b"alice")],
+            "client": ("127.0.0.1", 1),
+        }
+    )
+    updated = await add_litellm_data_to_request(
+        data={"model": "sub", "input": "hello", "secret_fields": {"authenticated_user_id": "alice"}},
+        request=request,
+        user_api_key_dict=UserAPIKeyAuth(api_key="hashed-key", user_id="bob"),
+        proxy_config=MagicMock(),
+        general_settings={
+            "user_header_mappings": [{"header_name": "x-attribution", "litellm_user_role": "internal_user"}]
+        },
+        version="test-version",
+    )
+
+    assert updated["litellm_metadata"]["user_api_key_user_id"] == "alice"
+    assert updated["secret_fields"]["authenticated_user_id"] == "bob"

@@ -39,6 +39,7 @@ from ..common_utils import (
     get_chatgpt_default_instructions,
     strip_chatgpt_client_credential_headers,
 )
+from ..login_owner import chatgpt_owner_error, has_unverified_chatgpt_owner
 
 if TYPE_CHECKING:
     from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
@@ -94,6 +95,8 @@ class ChatGPTResponsesAPIConfig(OpenAIResponsesAPIConfig):
                 **get_chatgpt_default_headers(client_credential.access_token, client_credential.account_id, session_id),
                 **strip_chatgpt_client_credential_headers(headers),
             }
+        if has_unverified_chatgpt_owner(litellm_params):
+            raise chatgpt_owner_error(model)
         authenticator: Final = resolve_chatgpt_authenticator(litellm_params, self.authenticator)
         safe_headers: Final = strip_chatgpt_client_credential_headers(headers)
         configured_api_key: Final = litellm_params.api_key if litellm_params is not None else None

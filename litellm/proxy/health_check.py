@@ -701,9 +701,10 @@ async def _run_model_health_check(model: dict):
         model_info, litellm_params
     )
     timeout: Final = model_info.get("health_check_timeout") or HEALTH_CHECK_TIMEOUT_SECONDS
-    probe_params: Final = (
-        {**litellm_params, "model_info": {"mode": model_info["mode"]}} if "mode" in model_info else litellm_params
-    )
+    probe_params: Final = {
+        **{key: value for key, value in litellm_params.items() if key != "chatgpt_owner_user_id"},
+        **({"model_info": {"mode": model_info["mode"]}} if "mode" in model_info else {}),
+    }
 
     return await run_with_timeout(
         litellm.ahealth_check(

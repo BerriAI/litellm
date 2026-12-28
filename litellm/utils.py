@@ -2668,6 +2668,17 @@ _SYNC_RETRIES_NEED_TENACITY: Final = (
 )
 
 
+def _open_owned_chatgpt_login(
+    kwargs: dict[str, object],  # mutable-ok: the @client wrapper rewrites the call's own kwargs
+) -> None:
+    if kwargs.get("chatgpt_owner_user_id") is None:
+        return
+    from litellm.llms.chatgpt.login_owner import verify_chatgpt_login_owner
+
+    if verify_chatgpt_login_owner(kwargs):
+        kwargs.pop("chatgpt_owner_user_id")
+
+
 def client(original_function):
     from litellm.litellm_core_utils.core_helpers import max_retries_per_request_hit
 
@@ -2734,6 +2745,7 @@ def client(original_function):
 
             ## LOAD CREDENTIALS
             load_credentials_from_list(kwargs, call_type)
+            _open_owned_chatgpt_login(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import attach_github_copilot_user_session
 
             attach_github_copilot_user_session(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
@@ -3016,6 +3028,7 @@ def client(original_function):
             kwargs["litellm_logging_obj"] = logging_obj
             ## LOAD CREDENTIALS
             kwargs.update(await acredential_updates(kwargs, call_type))  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]  # kwargs is the untyped request dict
+            _open_owned_chatgpt_login(kwargs)  # pyright: ignore[reportUnknownArgumentType]  # kwargs is the untyped request dict
             from litellm.llms.github_copilot.per_user_auth import (
                 aattach_github_copilot_user_session,
                 github_copilot_shared_login_api_base,

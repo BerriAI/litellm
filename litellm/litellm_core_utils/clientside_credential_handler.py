@@ -25,7 +25,10 @@ clientside_credential_keys: Final = ["api_key", "api_base", "base_url"]
 # mint a federation token there even when WIF is configured only through ANTHROPIC_* env vars (which
 # cannot be cleared from litellm_params).
 DISABLE_WORKLOAD_IDENTITY_PARAM: Final = "anthropic_disable_workload_identity_federation"
-_SERVER_OWNED_IDENTITY_CLEAR_ON_BASE_OVERRIDE: Final = tuple(sorted(server_owned_wif_litellm_params))
+# chatgpt_owner_user_id is a restriction rather than a credential, so clearing it would open the stored login.
+_SERVER_OWNED_IDENTITY_CLEAR_ON_BASE_OVERRIDE: Final = tuple(
+    sorted(name for name in server_owned_wif_litellm_params if name != "chatgpt_owner_user_id")
+)
 
 
 def _admin_config_fields_to_clear_on_base_override() -> list[str]:

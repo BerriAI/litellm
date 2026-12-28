@@ -509,6 +509,7 @@ from litellm.llms.anthropic.messages.convertible_blocks import (
 )
 from litellm.llms.anthropic.messages.native.handler import native_messages_config
 from litellm.llms.anthropic.messages.native.utils import native_messages_to_send
+from litellm.llms.chatgpt.login_owner import warn_about_shared_chatgpt_logins
 from litellm.llms.custom_httpx.aiohttp_pool_diagnostics import build_pool_wait_trace_config
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler, exclude_rsa_key_exchange_and_chacha20
 from litellm.llms.custom_httpx.httpx_handler import HTTPHandler as JwksHTTPHandler
@@ -8414,6 +8415,7 @@ class ProxyConfig:
             }
         )
         self._jwt_auth_off_by_the_file = self.settings.get("enable_jwt_auth") is not True
+        warn_about_shared_chatgpt_logins(router.registry().deployments())
         return router, router.registry().deployments(), self.settings
 
     async def _init_non_llm_configs(self, config: dict, config_file_path: str | None = None):
@@ -8894,6 +8896,7 @@ class ProxyConfig:
 
         if llm_router is not None:
             llm_model_list = llm_router.registry().deployments()
+            warn_about_shared_chatgpt_logins(llm_model_list)
 
         if config_data is not None:
             self._add_callbacks_from_db_config(config_data)

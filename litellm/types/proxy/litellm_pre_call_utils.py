@@ -24,5 +24,6 @@ class SecretFields(TypedDict):
     """
 
     raw_headers: dict
+    authenticated_user_id: NotRequired[ReadOnly[str | None]]
     user_provider_credentials: NotRequired[ReadOnly[Mapping[str, Mapping[str, str]]]]
     user_provider_credentials_user_id: NotRequired[ReadOnly[str]]

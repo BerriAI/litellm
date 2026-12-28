@@ -17,6 +17,7 @@ from ..common_utils import (
     get_chatgpt_request_credential,
     strip_chatgpt_client_credential_headers,
 )
+from ..login_owner import chatgpt_owner_error, has_unverified_chatgpt_owner
 from .streaming_utils import ChatGPTToolCallNormalizer
 
 
@@ -56,6 +57,8 @@ class ChatGPTConfig(OpenAIConfig):
         client_credential: Final = get_chatgpt_request_credential(litellm_params)
         if client_credential is not None:
             return chatgpt_client_api_base(api_base), client_credential.access_token, custom_llm_provider
+        if has_unverified_chatgpt_owner(litellm_params):
+            return api_base or self.api_base_without_login(), None, custom_llm_provider
         if api_key:
             return api_base or self.api_base_without_login(), api_key, custom_llm_provider
         authenticator: Final = resolve_chatgpt_authenticator(litellm_params, self.authenticator)
@@ -93,6 +96,8 @@ class ChatGPTConfig(OpenAIConfig):
                 ),
                 **strip_chatgpt_client_credential_headers(headers),
             )
+        if has_unverified_chatgpt_owner(litellm_params):
+            raise chatgpt_owner_error(model)
         authenticator: Final = resolve_chatgpt_authenticator(litellm_params, self.authenticator)
         resolved_api_key: Final = (
             self._get_access_token_or_raise(authenticator, model, "chatgpt")

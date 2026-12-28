@@ -41662,6 +41662,11 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /**
+             * Chatgpt Owner User Id
+             * @description LiteLLM user who owns this deployment's stored ChatGPT login. Other users must send their own ChatGPT login.
+             */
+            chatgpt_owner_user_id?: string | null;
             /** Check Provider Endpoint */
             check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */
@@ -60290,6 +60295,11 @@ export interface components {
              * @description Path to a ChatGPT OAuth auth.json for this deployment.
              */
             chatgpt_auth_file?: string | null;
+            /**
+             * Chatgpt Owner User Id
+             * @description LiteLLM user who owns this deployment's stored ChatGPT login. Other users must send their own ChatGPT login.
+             */
+            chatgpt_owner_user_id?: string | null;
             /** Check Provider Endpoint */
             check_provider_endpoint?: boolean | null;
             /** Citation Cost Per Token */

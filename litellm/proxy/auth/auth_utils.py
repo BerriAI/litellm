@@ -1366,7 +1366,13 @@ def _data_source_parameters(litellm_params: Mapping[str, object]) -> tuple[Mappi
 def _reject_request_credential_params(litellm_params: Mapping[str, object], *, manages_deployments: bool) -> None:
     if manages_deployments:
         reject_server_owned_wif_fields(
-            MappingProxyType({key: value for key, value in litellm_params.items() if key != "chatgpt_auth_file"})
+            MappingProxyType(
+                {
+                    key: value
+                    for key, value in litellm_params.items()
+                    if key not in ("chatgpt_auth_file", "chatgpt_owner_user_id")
+                }
+            )
         )
     else:
         reject_server_owned_wif_params(litellm_params)

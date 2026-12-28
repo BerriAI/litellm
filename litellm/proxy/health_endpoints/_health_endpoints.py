@@ -2764,7 +2764,7 @@ async def test_model_connection(
                 {
                     key: value
                     for key, value in _OBJECT_MAPPING.validate_python(request_litellm_params).items()
-                    if key != "chatgpt_auth_file"
+                    if key not in ("chatgpt_auth_file", "chatgpt_owner_user_id")
                 }
             )
         )
@@ -2833,7 +2833,9 @@ async def test_model_connection(
                 _OBJECT_MAPPING.validate_python(request_litellm_params),
                 _OBJECT_MAPPING.validate_python(litellm_params),
             ),
-            "secret_fields": SecretFields(raw_headers=RedactedDict(raw_headers)),
+            "secret_fields": SecretFields(
+                raw_headers=RedactedDict(raw_headers), authenticated_user_id=user_api_key_dict.authenticated_user_id
+            ),
         }
 
         result: Final = await run_with_timeout(

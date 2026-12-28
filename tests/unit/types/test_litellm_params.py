@@ -104,6 +104,7 @@ CONNECTION_NAMES: Final = (
     "configurable_clientside_auth_params",
     "use_xai_oauth",
     "chatgpt_auth_file",
+    "chatgpt_owner_user_id",
     "fireworks_forward_user_id",
     "aws_batch_role_arn",
     "aws_bedrock_control_plane_endpoint",
