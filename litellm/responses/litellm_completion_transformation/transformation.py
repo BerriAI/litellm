@@ -2377,6 +2377,7 @@ class LiteLLMCompletionResponsesConfig:
                 else empty_user_turn_replay_text(request_kwargs.get("user_continue_message"))
             ),
             keep_tool_references=chat_config_builds_anthropic_request(_resolved_chat_config(model, provider)),
+            keep_uploaded_audio=litellm.supports_audio_input(model, provider),
         )
         chat_completion_session: Final = (
             await lookup(previous_response_id)

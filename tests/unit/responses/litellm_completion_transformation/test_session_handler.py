@@ -3905,36 +3905,47 @@ def test_a_stored_turn_whose_input_resent_an_older_models_remote_mcp_turn_replay
     assert [message["thinking_blocks"] for message in assistants] == [blocks[-1:]]
 
 
+_SAVED_AUDIO: Final = {"type": "input_audio", "file_id": "file-abc123", "format": {"type": "wav"}}
+
+
+def _saved_tool_output(output: object) -> dict[str, object]:
+    return {"type": "function_call_output", "call_id": "call_recording", "output": output}
+
+
 @pytest.mark.parametrize(
-    ("stored_output", "replayed_content"),
+    ("stored_input", "replayed_content"),
     [
-        (
-            [
-                {"type": "input_text", "text": "Recording attached"},
-                {"type": "input_audio", "file_id": "file-abc123", "format": {"type": "wav"}},
-            ],
-            "Recording attached",
-        ),
-        (
-            [{"type": "input_audio", "file_id": "file-abc123"}],
-            '[{"type": "input_audio", "file_id": "file-abc123"}]',
-        ),
-        (
-            {"type": "input_audio", "file_id": "file-abc123"},
-            '{"type": "input_audio", "file_id": "file-abc123"}',
-        ),
+        ([_saved_tool_output([{"type": "input_text", "text": "Recording attached"}, _SAVED_AUDIO])], "Recording attached"),
+        ([_saved_tool_output([_SAVED_AUDIO])], json.dumps([_SAVED_AUDIO])),
+        ([_saved_tool_output(_SAVED_AUDIO)], json.dumps(_SAVED_AUDIO)),
+        (_saved_tool_output([{"type": "input_text", "text": "Recording attached"}, _SAVED_AUDIO]), "Recording attached"),
     ],
 )
 def test_stored_tool_output_holding_an_uploaded_audio_id_is_replayed_without_a_file_part(
-    stored_output: object, replayed_content: str
+    stored_input: object, replayed_content: str
 ) -> None:
     """Claude and Groq answer 400 to a file part, so a text-only follow-up must not resend the saved audio as one."""
     history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
         spend_log={},
-        proxy_server_request_dict={
-            "input": [{"type": "function_call_output", "call_id": "call_recording", "output": stored_output}]
-        },
+        proxy_server_request_dict={"input": stored_input},
         chat_completion_message_history=[],
     )
 
     assert history == [{"role": "tool", "content": replayed_content, "tool_call_id": "call_recording"}], history
+
+
+def test_stored_uploaded_audio_id_is_replayed_as_a_file_to_a_model_that_takes_audio() -> None:
+    history: Final = ResponsesSessionHandler.extend_chat_completion_message_with_spend_log_payload(
+        spend_log={},
+        proxy_server_request_dict={"input": [_saved_tool_output([_SAVED_AUDIO])]},
+        chat_completion_message_history=[],
+        keep_uploaded_audio=True,
+    )
+
+    assert history == [
+        {
+            "role": "tool",
+            "content": [{"type": "file", "file": {"file_id": "file-abc123", "format": "wav"}}],
+            "tool_call_id": "call_recording",
+        }
+    ], history
