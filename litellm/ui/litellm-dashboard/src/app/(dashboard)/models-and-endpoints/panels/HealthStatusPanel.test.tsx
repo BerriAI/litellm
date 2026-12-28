@@ -1,7 +1,9 @@
 /* @vitest-environment jsdom */
-import { render } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, waitFor } from "@testing-library/react";
 import { withNuqsTestingAdapter } from "nuqs/adapters/testing";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ReactNode } from "react";
+import { describe, expect, it, vi } from "vitest";
 import HealthStatusPanel from "./HealthStatusPanel";
 
 const mockHealthCheckComponent = vi.fn((_props: { all_models_on_proxy?: string[] }) => null);
@@ -12,38 +14,45 @@ vi.mock("@/components/model_dashboard/HealthCheckComponent", () => ({
   },
 }));
 
-vi.mock("@/app/(dashboard)/models-and-endpoints/utils/modelDataTransformer", () => ({
-  transformModelData: () => ({ data: [] }),
+const deployments = Array.from({ length: 120 }, (_, index) => ({
+  model_name: "gpt-4",
+  litellm_params: { model: "openai/gpt-4" },
+  model_info: { id: `deployment-id-${index}` },
 }));
 
-const mockUseModelsInfo = vi.fn();
-vi.mock("@/app/(dashboard)/hooks/models/useModels", () => ({ useModelsInfo: () => mockUseModelsInfo() }));
+vi.mock("@/components/networking", () => ({
+  modelInfoCall: async (...args: [string, string, string, number, number]) => {
+    const [page, size] = args.slice(3) as [number, number];
+    return {
+      data: deployments.slice((page - 1) * size, page * size),
+      total_count: deployments.length,
+      current_page: page,
+      total_pages: Math.ceil(deployments.length / size),
+      size,
+    };
+  },
+}));
 vi.mock("@/app/(dashboard)/hooks/models/useModelCostMap", () => ({ useModelCostMap: () => ({ data: {} }) }));
 vi.mock("@/app/(dashboard)/hooks/teams/useTeams", () => ({ useTeams: () => ({ data: [] }) }));
-vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({ default: () => ({ accessToken: "123" }) }));
+vi.mock("@/app/(dashboard)/hooks/useAuthorized", () => ({
+  default: () => ({ accessToken: "123", userId: "admin", userRole: "Admin" }),
+}));
+
+const NuqsWrapper = withNuqsTestingAdapter();
+const wrapper = ({ children }: { children: ReactNode }) => (
+  <QueryClientProvider client={new QueryClient()}>
+    <NuqsWrapper>{children}</NuqsWrapper>
+  </QueryClientProvider>
+);
 
 describe("HealthStatusPanel", () => {
-  beforeEach(() => {
-    mockHealthCheckComponent.mockClear();
-  });
+  it("passes the deployment id of every model on the proxy, not only the current page", async () => {
+    render(<HealthStatusPanel />, { wrapper });
 
-  it("passes deployment ids (not model names) to HealthCheckComponent as all_models_on_proxy", () => {
-    mockUseModelsInfo.mockReturnValue({
-      data: {
-        data: [
-          { model_name: "gpt-4", model_info: { id: "deployment-id-1" } },
-          { model_name: "gpt-4", model_info: { id: "deployment-id-2" } },
-        ],
-        total_count: 2,
-      },
-      isLoading: false,
-    });
-
-    render(<HealthStatusPanel />, { wrapper: withNuqsTestingAdapter() });
-
-    expect(mockHealthCheckComponent).toHaveBeenCalled();
-    const props = mockHealthCheckComponent.mock.calls[0][0];
-    expect(props.all_models_on_proxy).toEqual(["deployment-id-1", "deployment-id-2"]);
-    expect(props.all_models_on_proxy).not.toContain("gpt-4");
+    await waitFor(() =>
+      expect(mockHealthCheckComponent.mock.lastCall?.[0].all_models_on_proxy).toEqual(
+        deployments.map((deployment) => deployment.model_info.id),
+      ),
+    );
   });
 });

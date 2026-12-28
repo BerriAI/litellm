@@ -4,7 +4,7 @@ import { useCallback, useMemo, useState } from "react";
 import type { PaginationState } from "@tanstack/react-table";
 import HealthCheckComponent from "@/components/model_dashboard/HealthCheckComponent";
 import { getDisplayModelName } from "@/components/view_model/model_name_display";
-import { useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
+import { useAllDeploymentIds, useModelsInfo } from "@/app/(dashboard)/hooks/models/useModels";
 import { useModelCostMap } from "@/app/(dashboard)/hooks/models/useModelCostMap";
 import { useTeams } from "@/app/(dashboard)/hooks/teams/useTeams";
 import useAuthorized from "@/app/(dashboard)/hooks/useAuthorized";
@@ -20,6 +20,7 @@ export default function HealthStatusPanel() {
   const { openModel } = useModelDetailRouting();
   const [pagination, setPagination] = useState<PaginationState>({ pageIndex: 0, pageSize: HEALTH_PAGE_SIZE });
   const { data: healthModelDataResponse, isLoading } = useModelsInfo(pagination.pageIndex + 1, pagination.pageSize);
+  const allDeploymentIds = useAllDeploymentIds();
 
   const getProviderFromModel = useCallback(
     (model: string) => {
@@ -38,19 +39,11 @@ export default function HealthStatusPanel() {
     return transformModelData(healthModelDataResponse, getProviderFromModel);
   }, [healthModelDataResponse, getProviderFromModel]);
 
-  const healthModelIdsOnProxy = useMemo<string[]>(
-    () =>
-      healthModelDataResponse?.data
-        ?.map((model: any) => model.model_info?.id)
-        .filter((id: string | undefined): id is string => Boolean(id)) ?? [],
-    [healthModelDataResponse?.data],
-  );
-
   return (
     <HealthCheckComponent
       accessToken={accessToken}
       modelData={processedHealthModelData}
-      all_models_on_proxy={healthModelIdsOnProxy}
+      all_models_on_proxy={allDeploymentIds}
       getDisplayModelName={getDisplayModelName}
       setSelectedModelId={openModel}
       teams={teams ?? null}

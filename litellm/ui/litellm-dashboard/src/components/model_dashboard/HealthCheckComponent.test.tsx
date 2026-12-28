@@ -183,7 +183,7 @@ describe("HealthCheckComponent", () => {
       expect(mockIndividualModelHealthCheckCall).not.toHaveBeenCalledWith("token", "id-alpha");
     });
 
-    it("falls back to every model on the page when nothing is selected", async () => {
+    it("runs every model on the proxy when nothing is selected", async () => {
       await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: bothIds, rowCount: 2 });
 
       await act(async () => {
@@ -195,6 +195,71 @@ describe("HealthCheckComponent", () => {
 
       expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledWith("token", "id-alpha");
       expect(mockIndividualModelHealthCheckCall).toHaveBeenCalledWith("token", "id-beta");
+    });
+
+    describe("with more models than the concurrency limit", () => {
+      const manyIds = Array.from({ length: 25 }, (_, index) => `id-${index}`);
+      const manyModels = { data: manyIds.map((id) => makeModel(id)) };
+
+      const holdHealthChecks = () => {
+        const pending: (() => void)[] = [];
+        mockIndividualModelHealthCheckCall.mockImplementation(
+          () => new Promise((resolve) => pending.push(() => resolve({ healthy_count: 1, unhealthy_count: 0 }))),
+        );
+        return pending;
+      };
+
+      const checkedIds = () => mockIndividualModelHealthCheckCall.mock.calls.map(([, modelId]) => modelId);
+
+      it("checks models on other pages too, at most 10 at a time", async () => {
+        const pending = holdHealthChecks();
+        await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: manyIds, rowCount: 25 });
+        const user = userEvent.setup();
+
+        await user.click(screen.getByTestId("run-health-checks"));
+        expect(checkedIds()).toHaveLength(10);
+
+        await act(async () => pending[0]());
+        expect(checkedIds()).toHaveLength(11);
+
+        for (let index = 1; index < manyIds.length; index += 1) {
+          await act(async () => pending[index]());
+        }
+        expect(checkedIds()).toEqual(manyIds);
+        expect(screen.getByTestId("run-health-checks")).toBeEnabled();
+      });
+
+      it("starts every selected check at once", async () => {
+        holdHealthChecks();
+        await renderHealthCheck({ modelData: manyModels, allModelsOnProxy: [...manyIds, "id-other"], rowCount: 26 });
+        const user = userEvent.setup();
+
+        await user.click(screen.getByTestId("datatable-select-all"));
+        await user.click(screen.getByTestId("run-health-checks"));
+
+        expect(checkedIds().sort()).toEqual([...manyIds].sort());
+      });
+
+      it("does not allow a second run after changing the page mid-run", async () => {
+        holdHealthChecks();
+        await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: manyIds, rowCount: 120 });
+        const user = userEvent.setup();
+
+        await user.click(screen.getByTestId("run-health-checks"));
+        await user.click(screen.getByTestId("pagination-next"));
+
+        expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+      });
+    });
+
+    it("cannot run all checks until the proxy's models are known", async () => {
+      await renderHealthCheck({ modelData: twoModels, allModelsOnProxy: [], rowCount: 2 });
+      const user = userEvent.setup();
+
+      expect(screen.getByTestId("run-health-checks")).toBeDisabled();
+
+      await user.click(screen.getByTestId("datatable-select-row-id-beta"));
+      expect(screen.getByTestId("run-health-checks")).toBeEnabled();
     });
 
     it("treats a full page selection as running everything", async () => {

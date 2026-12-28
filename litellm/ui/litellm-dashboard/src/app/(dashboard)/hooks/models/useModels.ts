@@ -105,6 +105,7 @@ const AUTO_ROUTER_MODEL_PREFIX = "auto_router/";
 const AUTO_ROUTER_LOOKUP_PAGE_SIZE = 1000;
 const NO_AUTO_ROUTERS: ReadonlySet<string> = new Set<string>();
 const NO_DEPLOYMENTS: AutoRouterDeployment[] = [];
+const NO_DEPLOYMENT_IDS: string[] = [];
 
 export interface AutoRouterCandidateDeployment {
   model_name?: string | null;
@@ -306,6 +307,11 @@ export const usePlainChatModelGroups = (): ReadonlySet<string> =>
 
 export const usePlainChatModelDeployments = (): AutoRouterDeployment[] =>
   useDeployments(selectPlainChatModelDeployments).data ?? NO_DEPLOYMENTS;
+
+const selectDeploymentIds = (deployments: AutoRouterDeployment[]): string[] =>
+  deployments.map(({ model_info }) => model_info?.id).filter((id): id is string => Boolean(id));
+
+export const useAllDeploymentIds = (): string[] => useDeployments(selectDeploymentIds).data ?? NO_DEPLOYMENT_IDS;
 
 export const useAutoRouters = (): UseQueryResult<AutoRouterDeployment[], Error> =>
   useDeployments(selectAutoRouterDeployments);

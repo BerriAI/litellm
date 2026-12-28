@@ -28,6 +28,8 @@ interface LatestHealthCheck {
   error_message?: string | null;
 }
 
+const MAX_CONCURRENT_HEALTH_CHECKS = 10;
+
 const STATUS_TO_ERROR: Record<string, string> = {
   "400": "BadRequestError",
   "401": "AuthenticationError",
@@ -167,6 +169,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   const controlPlane = useControlPlane();
   const [modelHealthStatuses, setModelHealthStatuses] = useState<{ [key: string]: HealthStatus }>({});
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({});
+  const [isBulkRunActive, setIsBulkRunActive] = useState(false);
   const [errorModalVisible, setErrorModalVisible] = useState(false);
   const [selectedErrorDetails, setSelectedErrorDetails] = useState<{
     modelName: string;
@@ -349,7 +352,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
 
     setModelHealthStatuses((prev) => ({ ...prev, ...loadingStatuses }));
 
-    const healthCheckPromises = modelsToCheck.map(async (modelId) => {
+    const checkModel = async (modelId: string) => {
       if (!accessToken) return;
 
       try {
@@ -400,9 +403,17 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
           },
         }));
       }
-    });
+    };
 
-    await Promise.allSettled(healthCheckPromises);
+    const queue = modelsToCheck.values();
+    const workerCount = selectedModelIds.length > 0 ? modelsToCheck.length : MAX_CONCURRENT_HEALTH_CHECKS;
+    setIsBulkRunActive(true);
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        for (const modelId of queue) await checkModel(modelId);
+      }),
+    );
+    setIsBulkRunActive(false);
 
     try {
       if (!accessToken) return;
@@ -494,7 +505,8 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
   );
 
   const isPartialSelection = selectedModelIds.length > 0 && selectedModelIds.length < all_models_on_proxy.length;
-  const anyCheckRunning = Object.values(modelHealthStatuses).some((status) => status.loading);
+  const anyCheckRunning = isBulkRunActive || Object.values(modelHealthStatuses).some((status) => status.loading);
+  const hasModelsToCheck = selectedModelIds.length > 0 || all_models_on_proxy.length > 0;
 
   return (
     <div>
@@ -520,7 +532,7 @@ const HealthCheckComponent: React.FC<HealthCheckComponentProps> = ({
                 variant="outline"
                 size="sm"
                 onClick={runAllHealthChecks}
-                disabled={anyCheckRunning || Boolean(controlPlane)}
+                disabled={anyCheckRunning || !hasModelsToCheck || Boolean(controlPlane)}
                 data-testid="run-health-checks"
               >
                 {isPartialSelection
