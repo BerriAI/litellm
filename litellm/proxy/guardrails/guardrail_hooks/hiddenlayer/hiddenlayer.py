@@ -204,7 +204,9 @@ def _scannable_file_data(file_data: str) -> str | None:
 
 def _charset(parameters: Sequence[str]) -> str:
     declared: Final = (
-        value.strip() for name, _, value in (item.partition("=") for item in parameters) if name.strip() == "charset"
+        value.strip().strip("\"'")
+        for name, _, value in (item.partition("=") for item in parameters)
+        if name.strip() == "charset"
     )
     return next(declared, "utf-8")
 
@@ -212,7 +214,7 @@ def _charset(parameters: Sequence[str]) -> str:
 def _decoded_text(decoded: bytes, charset: str) -> str:
     try:
         return decoded.decode(charset, errors="replace")
-    except LookupError:
+    except (LookupError, ValueError):
         return decoded.decode("utf-8", errors="replace")
 
 
