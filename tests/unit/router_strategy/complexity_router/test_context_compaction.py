@@ -81,6 +81,9 @@ def make_router(
         context_window_fallbacks=[{"auto": ["large"]}] if context_fallback else [])
 
 
+PIXEL: Final = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+
+
 def exchange(surface: Surface, phase: str) -> list[dict[str, object]]:
     identifier: Final = f"{phase}-call"
     result: Final = f"{phase} result"
@@ -286,16 +289,24 @@ async def test_responses_compaction_keeps_cache_markers_out_of_the_compactor_req
         {"type": "input_text", "text": "Project code MAPLE-47. Background detail. " * 30, "cache_control": {"type": "ephemeral"}}
         for _ in range(5)
     ]}
+    tool_output: Final = {"type": "function_call_output", "call_id": "prefix-call", "output": [
+        {"type": "input_text", "text": "prefix result"},
+        {"type": "input_image", "image_url": f"data:image/png;base64,{PIXEL}", "cache_control": {"type": "ephemeral"}},
+    ]}
     sent: Final = {**payload, "input": [
-        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code") else item
+        marked if item.get("role") == "user" and str(item.get("content")).startswith("Project code")
+        else tool_output if item.get("call_id") == "prefix-call" and item.get("type") == "function_call_output"
+        else item
         for item in payload["input"]
     ]}
     assert marked in sent["input"]
+    assert tool_output in sent["input"]
     compactor, answer = wire
     response: Final = await invoke(make_router(settings={"enable_context_window_escalation": True}), "responses", sent)
     assert compactor.call_count == answer.call_count == 1
     summarized: Final = compactor.calls[0].request.content.decode()
     assert "Background detail" in summarized
+    assert PIXEL in summarized
     assert "cache_control" not in summarized
     assert "MAPLE-47" in str(response)
 

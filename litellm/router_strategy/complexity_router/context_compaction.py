@@ -314,10 +314,12 @@ def _without_cache_markers(items: Sequence[Mapping[str, object]]) -> Sequence[Ma
     return [
         {
             **item,
-            "content": [{key: value for key, value in part.items() if key != "cache_control"} for part in parts],
+            **{
+                key: [{name: value for name, value in part.items() if name != "cache_control"} for part in parts]
+                for key in ("content", "output")
+                if (parts := _blocks(item, key))
+            },
         }
-        if (parts := _blocks(item))
-        else item
         for item in items
     ]
 
