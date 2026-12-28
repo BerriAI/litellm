@@ -11,7 +11,7 @@ import respx
 from pydantic import TypeAdapter
 
 import litellm
-from litellm.google_genai import agenerate_content, agenerate_content_stream
+from litellm.google_genai import agenerate_content, agenerate_content_stream, generate_content_stream
 from litellm.integrations.custom_logger import CustomLogger
 from litellm.litellm_core_utils.core_helpers import RESPONSE_COST_HEADER
 from litellm.litellm_core_utils.get_provider_specific_headers import ProviderSpecificHeaderUtils
@@ -1781,6 +1781,33 @@ async def test_opencode_go_generate_content_with_a_native_only_control_stays_nat
         ]
     assert route.call_count == 2
     assert [reply.model_dump(by_alias=True, exclude_none=True) for reply in replies] == [NATIVE_GEMINI_REPLY] * 2
+
+
+def test_opencode_go_synchronous_stream_stays_native_and_readable_with_for_when_the_cache_is_on(
+    opencode_catalog: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm, "cache", litellm.Cache(type="local"))
+    tools: Final = [{"functionDeclarations": [{"name": "lookup", "parameters": {"type": "object"}}]}]
+    with respx.mock(using="httpx") as transport:
+        route: Final = transport.post().mock(
+            return_value=httpx.Response(
+                200,
+                content=f"data: {json.dumps(NATIVE_GEMINI_REPLY)}\n\n".encode(),
+                headers={"content-type": "text/event-stream"},
+            )
+        )
+        chunks: Final = [
+            json.loads(chunk.decode().removeprefix("data: "))
+            for chunk in generate_content_stream(
+                model="opencode_go/fixture-gemini",
+                contents=[{"role": "user", "parts": [{"text": "ping"}]}],
+                tools=tools,
+                api_key="console-key",
+            )
+            if chunk.strip()
+        ]
+    assert chunks == [NATIVE_GEMINI_REPLY]
+    assert json.loads(route.calls.last.request.content)["tools"] == tools
 
 
 @pytest.mark.asyncio

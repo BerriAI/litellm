@@ -18,6 +18,7 @@ _THOUGHT_SIGNATURE_KEYS: Final = ("thoughtSignature", "thought_signature")
 _OBJECT_ENTRIES: Final = TypeAdapter(list[object])
 _SSE_DATA_PREFIX: Final = "data:"
 _DEFAULT_STREAM_ERROR_STATUS: Final = 500
+_ASYNC_ENTRYPOINT_MARKERS: Final = ("agenerate_content", "agenerate_content_stream")
 
 
 def _entries(value: object) -> Sequence[object] | None:
@@ -106,6 +107,14 @@ def _request_skips_response_cache(request_kwargs: Mapping[str, object]) -> bool:
     return request_kwargs.get("caching") is False or (
         controls.get("no-cache") is True and controls.get("no-store") is True
     )
+
+
+def _is_async_call(request_kwargs: Mapping[str, object]) -> bool:
+    logging_obj: Final = request_kwargs.get("litellm_logging_obj")
+    entrypoints: Final = as_str_mapping(
+        (as_str_mapping(getattr(logging_obj, "model_call_details", None)) or {}).get("litellm_params")
+    )
+    return entrypoints is not None and any(entrypoints.get(marker) is True for marker in _ASYNC_ENTRYPOINT_MARKERS)
 
 
 def _response_cache_serves(request_kwargs: Mapping[str, object]) -> bool:
@@ -197,7 +206,10 @@ class OpenCodeGoGoogleGenAIConfig(OpenCodeGoogleGenAIConfig):
     ) -> bool:
         """The native call has no response cache, so a request the response cache serves keeps the chat path
         OpenCode Go used before the native call, where a repeat is answered from the cache at no charge.
-        A request that sets a control only the native call forwards stays native and is not cached."""
-        return not _sets_native_only_control(request_kwargs, generation_config) and _response_cache_serves(
-            request_kwargs
+        A request that sets a control only the native call forwards stays native and is not cached, and so
+        does a synchronous SDK call, whose stream the chat path cannot return to a ``for`` loop."""
+        return (
+            _is_async_call(request_kwargs)
+            and not _sets_native_only_control(request_kwargs, generation_config)
+            and _response_cache_serves(request_kwargs)
         )
