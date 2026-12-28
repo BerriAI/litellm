@@ -1886,3 +1886,58 @@ async def test_media_at_a_known_position_stays_as_sent(monkeypatch):
     sent = await proxy.hide({"messages": [{"role": "user", "content": copy.deepcopy(blocks)}]})
 
     assert (sent["messages"][0]["content"], api.requests) == (blocks, [])
+
+
+def _tool_result(text: str) -> dict:
+    return {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": text}]}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "earlier",
+    [
+        {"role": "assistant", "content": "Ana Silva called"},
+        {"role": "tool", "tool_call_id": "c", "content": "Ana Silva"},
+        _tool_result("Ana Silva"),
+    ],
+    ids=["assistant_reply", "tool_message", "tool_result_block"],
+)
+async def test_the_users_spelling_beats_an_earlier_reply_or_tool_result(monkeypatch, earlier):
+    api = FakeOpami(names={**NAMES, "Ana": "PERSON"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    data = {"messages": [earlier, {"role": "user", "content": "Write to Ana"}]}
+
+    sent = await proxy.hide(data)
+    label = sent["messages"][1]["content"].removeprefix("Write to ")
+    answer = await proxy.restore(data, _reply(label))
+
+    assert answer.choices[0].message.content == "Ana"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "name, typed",
+    [("王伟", "请给王伟发邮件"), ("田中", "田中さんに送って"), ("สมชาย", "ส่งให้สมชายด้วย")],
+    ids=["chinese", "japanese", "thai"],
+)
+async def test_a_name_typed_without_spaces_counts_as_typed(monkeypatch, name, typed):
+    api = FakeOpami(names={name: "PERSON"})
+    proxy = Proxy(monkeypatch, _guardrail(api, restore_system_values=False), "/v1/chat/completions")
+    data = {"messages": [{"role": "system", "content": name}, {"role": "user", "content": typed}]}
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[PERSON_1]"))
+
+    assert answer.choices[0].message.content == name
+
+
+@pytest.mark.asyncio
+async def test_a_short_name_inside_a_longer_word_is_not_what_the_user_typed(monkeypatch):
+    api = FakeOpami(names={"Li": "PERSON", "Li Wei": "PERSON"})
+    proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions")
+    data = {"messages": [{"role": "system", "content": "Li"}, {"role": "user", "content": "Linda wrote to Li Wei"}]}
+
+    await proxy.hide(data)
+    answer = await proxy.restore(data, _reply("[PERSON_1]"))
+
+    assert answer.choices[0].message.content == "Li Wei"

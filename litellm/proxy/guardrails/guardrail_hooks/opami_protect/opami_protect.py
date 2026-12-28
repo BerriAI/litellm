@@ -127,10 +127,13 @@ _SENT_ON_PARAMS: Final = frozenset(
 )
 _SEALED: Final = 0  # identifiers and metadata: never restored
 _PRIVILEGED: Final = 1  # what only the application wrote
-_VISIBLE: Final = 2  # what the caller sees
-_CALLER_KEYS: Final = frozenset(
-    ("contents", "documents", "input", "messages", "prediction", "prompt", "query", "suffix")
-)
+_VISIBLE: Final = 2  # what the caller sees: replies, tool calls and tool results
+_USER: Final = 3  # what the user typed
+_USER_KEYS: Final = frozenset(("input", "prompt", "suffix"))  # typed by the user where no role says otherwise
+# No break inside a word. Scripts written without spaces (Thai, Lao, Myanmar, Khmer, Chinese, Japanese) are exempt.
+_SPACED_LETTER: Final = r"[^\W\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u2e80-\U0003ffff]"
+_WORD_BREAK: Final = rf"(?!(?<={_SPACED_LETTER})(?={_SPACED_LETTER}))"
+_CALLER_KEYS: Final = frozenset(("contents", "documents", "input", "messages", "prediction", "query"))
 _OPAQUE: Final = re.compile(r"[A-Za-z0-9+/_-]{32,}={0,2}")
 _BINARY_MEDIA: Final = re.compile(
     r"image/(bmp|gif|heic|heif|jpeg|jpg|png|tiff|webp)|audio/(aac|flac|m4a|mp3|mp4|mpeg|ogg|opus|pcm16|wav|webm)"
@@ -422,26 +425,38 @@ def _is_uuid(value: object) -> bool:
         return False
 
 
+def _typed(text: str, spellings: Sequence[str]) -> str | None:
+    """The spelling that stands first in `text` as words of its own, the longest where two start together."""
+    found: Final = tuple(
+        (match.start(), -len(spelling), spelling)
+        for spelling in spellings
+        if (match := re.search(f"{_WORD_BREAK}{re.escape(spelling)}{_WORD_BREAK}", text))
+    )
+    return min(found)[2] if found else None
+
+
 def _restorable(
     entries: Sequence[tuple[str, str]],
-    said: tuple[str, str],
-    caller: tuple[str, str],
+    said: Sequence[tuple[str, str]],
+    system: tuple[str, str],
     system_values: bool,
 ) -> Mapping[str, str]:
-    """What each label goes back to: the caller's own spelling where their texts name the person.
+    """What each label goes back to: the user's spelling, else another one the caller saw.
 
-    `said` holds every text a value may come back from, `caller` the part of it the caller can see, each
-    as sent and as hidden. `system_values` decides about values only the system prompt or a tool holds.
+    `said` holds what the user typed and then what else the caller sees, `system` what only the application
+    wrote, each as sent and as hidden. `system_values` decides about values only the latter holds.
     """
-    first: Final[dict[str, str]] = {}  # mutable-ok: first spelling of each label
-    own: Final[dict[str, str]] = {}  # mutable-ok: what the caller wrote, the longer form of a name
+    spellings: Final[dict[str, list[str]]] = {}  # mutable-ok: the spellings of each label, in order
     for label, spelling in entries:
-        if spelling in said[0]:
-            first.setdefault(label, spelling)
-        if spelling in caller[0] and label in caller[1] and own.get(label, "") in spelling:
-            own[label] = spelling
-    chosen: Final = {**first, **own} if system_values else own
-    return {label: value for label, value in chosen.items() if label != value and label in said[1]}
+        spellings.setdefault(label, []).append(spelling)
+    chosen: Final[dict[str, str]] = {}  # mutable-ok: filled label by label
+    for label, known in spellings.items():
+        typed = (_typed(plain, known) for plain, hidden in said if label in hidden)
+        fallback = (spelling for spelling in known if system_values and spelling in system[0] and label in system[1])
+        value = next(filter(None, itertools.chain(typed, fallback)), label)
+        if value != label:
+            chosen[label] = value
+    return chosen
 
 
 def _sendable(entry: _Entry) -> _Entry:
@@ -649,6 +664,8 @@ def _sink_of(name: str, position: str | None, sink: int) -> int:
     if position == "request":
         if name in ("metadata", "safety_identifier", "user"):
             return _SEALED
+        if name in _USER_KEYS:
+            return _USER
         return _VISIBLE if name in _CALLER_KEYS else _PRIVILEGED
     if name == "tools" and sink != _SEALED:
         return _PRIVILEGED
@@ -661,6 +678,17 @@ class _Node:
     write: Callable[[object], None] | None  # None for signed text, which cannot be rewritten
     position: str | None
     sink: int
+
+
+def _written_by(fields: Mapping[str, object], position: str | None, sink: int) -> int:
+    """Who wrote what this object holds, by its role or by the kind of part it is."""
+    kind: Final = str(fields.get("type") or "")
+    if position == "message":
+        role: Final = fields.get("role")
+        if role in PRIVILEGED_ROLES:
+            return _PRIVILEGED
+        return _USER if role == "user" or (role is None and kind in ("", "message")) else _VISIBLE
+    return _VISIBLE if sink == _USER and kind.endswith(("_output", "_result")) else sink
 
 
 def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_Node]:
@@ -678,7 +706,7 @@ def _children(node: _Node, skipped: frozenset[str] = frozenset()) -> Iterator[_N
     named: Final = frozenset(("name",)) if role in ("function", "tool") else frozenset[str]()
     protocol: Final = named if shape is None else shape.protocol | named
     holds: Final[Mapping[str, str]] = MappingProxyType({}) if shape is None else shape.holds
-    sink: Final = _PRIVILEGED if role in PRIVILEGED_ROLES else node.sink
+    sink: Final = _written_by(fields, node.position, node.sink)
     signed: Final = shape is not None and fields.get("type") == "thinking"
     owned: Final = _owned_params() if node.position == "request" else skipped
     for name, value in fields.items():
@@ -1021,10 +1049,8 @@ class OpamiProtectGuardrail(CustomGuardrail):
     def _keep_signed(self, _: str) -> None:
         raise self._refusal("a value to hide stands in a signed thinking block")
 
-    def _locate(
-        self, data: MutableRequest, key_hash: str | None
-    ) -> tuple[Sequence[Slot], Sequence[Slot], Sequence[Slot]]:
-        """The texts of a request: identifiers and metadata, what only the application wrote, what the caller sees."""
+    def _locate(self, data: MutableRequest, key_hash: str | None) -> Sequence[tuple[int, str, Callable[[str], None]]]:
+        """Every text of a request and who wrote it: the application's first, the caller's in request order."""
         # `user` holding the key hash is LiteLLM's own stamp; metadata is read by `_metadata_nodes`
         skipped: Final = frozenset(("metadata",) if key_hash is None else ("metadata", "user"))
         request: Final = _Node(data, None, "request", _PRIVILEGED)
@@ -1033,11 +1059,11 @@ class OpamiProtectGuardrail(CustomGuardrail):
             found: Final = tuple(itertools.chain.from_iterable(map(_strings, roots)))
         except RequestTooDeep:
             raise self._refusal("the request nests text too deep to check") from None
-        sealed, privileged, visible = (
-            tuple((str(node.value), node.write or self._keep_signed) for node in found if node.sink == sink)
-            for sink in (_SEALED, _PRIVILEGED, _VISIBLE)
+        order: Final = (_PRIVILEGED, _SEALED, _VISIBLE)
+        return tuple(
+            (node.sink, str(node.value), node.write or self._keep_signed)
+            for node in sorted(found, key=lambda node: order.index(min(node.sink, _VISIBLE)))
         )
-        return sealed, privileged, visible
 
     async def _hide(self, data: MutableRequest, user_api_key_dict: UserAPIKeyAuth, call_type: str) -> Mapping[str, str]:
         key_hash: Final = _stamped_user(data, user_api_key_dict)
@@ -1053,26 +1079,27 @@ class OpamiProtectGuardrail(CustomGuardrail):
 
     async def _hide_texts(self, data: MutableRequest, key_hash: str | None) -> Mapping[str, str]:
         """Writes the labelled texts into `data` and returns what may be restored in the answer."""
-        sealed, privileged, visible = self._locate(data, key_hash)
-        slots: Final = (*privileged, *sealed, *visible)
+        slots: Final = self._locate(data, key_hash)
         if not slots:
             return MappingProxyType({})
-        texts: Final = tuple(_readable(text) for text, _ in slots)
+        texts: Final = tuple(_readable(text) for _, text, _ in slots)
         replaced, entries = await self._detect_within_time(texts)
         checked: Final = tuple(map(self._checked, texts, replaced))
-        for (_, write), text, replacement in zip(slots, texts, checked):
+        for (_, _, write), text, replacement in zip(slots, texts, checked):
             if replacement != text:
                 write(replacement)
         _update_logged_copies(data)
-        shown: Final = len(privileged) + len(sealed)
+        written: Final = MappingProxyType(
+            {
+                sink: (
+                    SEPARATOR.join(text for (by, _, _), text in zip(slots, texts) if by == sink),
+                    SEPARATOR.join(text for (by, _, _), text in zip(slots, checked) if by == sink),
+                )
+                for sink in (_PRIVILEGED, _VISIBLE, _USER)
+            }
+        )
         values: Final = _restorable(
-            entries,
-            (
-                SEPARATOR.join((*texts[: len(privileged)], *texts[shown:])),
-                SEPARATOR.join((*checked[: len(privileged)], *checked[shown:])),
-            ),
-            (SEPARATOR.join(texts[shown:]), SEPARATOR.join(checked[shown:])),
-            self.restore_system_values,
+            entries, (written[_USER], written[_VISIBLE]), written[_PRIVILEGED], self.restore_system_values
         )
         plain: Final = SEPARATOR.join(text for text in texts if not _is_json_document(text))
         return MappingProxyType({label: _unescaped(value, plain) for label, value in values.items()})
