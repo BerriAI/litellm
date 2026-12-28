@@ -715,6 +715,32 @@ def test_a_model_without_media_resolution_gets_the_image_with_no_resolution_set(
     assert "mediaResolution" not in (result.get("generationConfig") or {})
 
 
+@pytest.mark.parametrize(
+    "model",
+    [
+        "lyria-3-clip-preview",
+        "lyria-3-pro-preview",
+        "lyria-3.5",
+        "lyria-4",
+        "gemini-omni-flash-preview",
+        "gemini-omni-1.1-flash",
+        "gemini-omni-1.2-flash",
+    ],
+)
+@pytest.mark.parametrize("detail", ["original", None])
+def test_ai_studio_models_that_refuse_per_image_resolution_get_the_image_unsized(model: str, detail: str | None) -> None:
+    result: Final = transform_request_body(
+        messages=_image_request(detail),
+        model=model,
+        optional_params={},
+        custom_llm_provider="gemini",
+        litellm_params={},
+        cached_content=None,
+    )
+
+    assert result["contents"][-1]["parts"][0] == {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
+
+
 _UNSIZED_IMAGE: Final = {"inline_data": {"data": "aW1hZ2U=", "mime_type": "image/png"}}
 _ULTRA_HIGH_IMAGE: Final = _UNSIZED_IMAGE | {"media_resolution": {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}}
 

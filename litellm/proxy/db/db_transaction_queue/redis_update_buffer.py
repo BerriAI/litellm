@@ -53,7 +53,7 @@ from litellm.proxy.db.db_transaction_queue.base_update_queue import service_logg
 from litellm.proxy.db.db_transaction_queue.daily_spend_update_queue import (
     DailySpendUpdateQueue,
 )
-from litellm.proxy.db.db_transaction_queue.spend_update_queue import SpendUpdateQueue
+from litellm.proxy.db.db_transaction_queue.spend_update_queue import ReadTagCreationTimes, SpendUpdateQueue
 from litellm.proxy.db.db_transaction_queue.tool_discovery_queue import (
     ToolDiscoveryQueue,
     aggregate_tool_discoveries,
@@ -288,6 +288,7 @@ class RedisUpdateBuffer:
         daily_agent_spend_update_queue: DailySpendUpdateQueue,
         daily_customer_member_spend_update_queue: DailySpendUpdateQueue,
         window_spend_update_queue: WindowSpendUpdateQueue | None = None,
+        hold_timed_tag_spend: bool = False,
     ):
         """
         Stores the in-memory spend updates to Redis
@@ -339,7 +340,9 @@ class RedisUpdateBuffer:
 
         # Get all transactions
         db_spend_update_transactions: Final = (
-            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions()
+            await spend_update_queue.flush_and_get_aggregated_db_spend_update_transactions(
+                hold_timed_tag_spend=hold_timed_tag_spend
+            )
         )
         daily_spend_update_transactions: Final = (
             await daily_spend_update_queue.flush_and_get_aggregated_daily_spend_update_transactions()
@@ -477,6 +480,42 @@ class RedisUpdateBuffer:
                     queue_size=queue_size,
                     service=service_types[i],
                 )
+
+    async def store_held_tag_spend_in_redis(
+        self, spend_update_queue: SpendUpdateQueue, read_tag_creation_times: ReadTagCreationTimes
+    ) -> None:
+        """The tag spend ``store_in_memory_spend_updates_in_redis`` held back, less what was billed before its
+        tag was created. It runs after every other entity's spend is in Redis, since the read can be slow."""
+        if self.buffer is None:
+            return
+        transactions: Final = await spend_update_queue.flush_held_tag_spend(read_tag_creation_times)
+        if not _has_spend_update_transactions(transactions):
+            return
+        try:
+            (pre_trim_len,) = await self.buffer.push_all(
+                [(REDIS_UPDATE_BUFFER_KEY, (safe_dumps(transactions),))],
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+                ttl=REDIS_TRANSACTION_BUFFER_TTL_SECONDS,
+            )
+        except Exception as e:  # noqa: BLE001  # the spend is already off the queue, so any failure must requeue it
+            verbose_proxy_logger.error(
+                "Spend tracking - failed to push tag spend to Redis, restoring it for the next tick. Error: %s", e
+            )
+            for tag_name, response_cost in (transactions.get("tag_list_transactions") or {}).items():
+                await spend_update_queue.add_update(
+                    SpendUpdateQueueItem(
+                        entity_type=Litellm_EntityType.TAG, entity_id=tag_name, response_cost=response_cost
+                    )
+                )
+            return
+        await self._emit_new_item_added_to_redis_buffer_event(
+            queue_size=_bounded_buffer_length(
+                redis_key=REDIS_UPDATE_BUFFER_KEY,
+                pre_trim_len=pre_trim_len,
+                max_len=REDIS_TRANSACTION_BUFFER_MAX_LEN,
+            ),
+            service=ServiceTypes.REDIS_SPEND_UPDATE_QUEUE,
+        )
 
     @staticmethod
     async def _restore_spend_updates_to_in_memory_queues(

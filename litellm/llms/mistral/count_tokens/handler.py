@@ -29,6 +29,7 @@ class MistralCountTokensHandler(MistralCountTokensConfig):
         instructions: str | None = None,
         text: Mapping[str, object] | None = None,
         tool_choice: JsonValue = None,
+        reasoning_effort: str | None = None,
     ) -> object:
         try:
             self.validate_request(model, input)
@@ -40,6 +41,7 @@ class MistralCountTokensHandler(MistralCountTokensConfig):
                 instructions=instructions,
                 text=text,
                 tool_choice=tool_choice,
+                reasoning_effort=reasoning_effort,
             )
         except ValueError as e:
             verbose_logger.error("Error in Mistral CountTokens handler: %s", e)
