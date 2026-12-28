@@ -914,14 +914,14 @@ class RouteChecks:
         return tuple(
             dict.fromkeys(
                 chain.from_iterable(
-                    RouteChecks._proxy_credential_forwarded_routes(forwarded)
+                    RouteChecks.proxy_credential_forwarded_routes(forwarded)
                     for forwarded in InitPassThroughEndpointHelpers.forwarded_routes(route)
                 )
             )
         )
 
     @staticmethod
-    def _proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
+    def proxy_credential_forwarded_routes(route: str) -> tuple[str, ...]:
         """
         ``route`` as a proxy-credential pass-through forwards it, percent-decoded then resolved, plus every
         further decoding of it, since the upstream may decode an escape the forwarder left in place.

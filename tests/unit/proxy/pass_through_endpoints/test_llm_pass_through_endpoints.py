@@ -52,6 +52,7 @@ from litellm.proxy._types import (
     SpecialHeaders,
     UserAPIKeyAuth,
 )
+from litellm.proxy.auth.auth_utils import fal_ai_models_in_route
 from litellm.proxy.auth.user_api_key_auth import user_api_key_auth
 from litellm.proxy.common_request_processing import OPENAI_LATE_SSE_FRAMING, ProxyBaseLLMRequestProcessing
 from litellm.proxy.proxy_server import UserApiKeyCache
@@ -12373,6 +12374,28 @@ class TestFalTargetSelection:
     def test_queue_base_override(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", "https://queue.example/base")
         assert str(_fal_target("fal-ai/trellis-2")) == "https://queue.example/base/fal-ai/trellis-2"
+
+    @pytest.mark.parametrize("queue_base", ("https://queue.fal.run", "https://queue.example/base"))
+    @pytest.mark.parametrize(
+        "endpoint",
+        (
+            "fal-ai/trellis-2",
+            "//acme/fal-ai/trellis-2",
+            "///acme/fal-ai/trellis-2",
+            "acme:fal-ai/trellis-2",
+            "https://acme/fal-ai/trellis-2",
+            "acme//x/../fal-ai/trellis-2",
+            "acme/%2e%2e/fal-ai/trellis-2",
+            "acme%2Ffal-ai/trellis-2",
+        ),
+    )
+    def test_auth_reads_the_endpoint_that_is_sent_to_fal(
+        self, monkeypatch: pytest.MonkeyPatch, queue_base: str, endpoint: str
+    ) -> None:
+        monkeypatch.setenv("FAL_AI_QUEUE_API_BASE", queue_base)
+        sent: Final = str(_fal_target(endpoint)).removeprefix(f"{queue_base}/")
+
+        assert f"fal_ai/{sent}" in fal_ai_models_in_route(f"/fal_ai/{endpoint}")
 
 
 class TestOpenRouterPassthroughRoute:
