@@ -510,7 +510,8 @@ class AzureBlobStorageLogger(CustomBatchLogger):
 
     async def _file_holds_this_log_or_a_later_one(self, item: AzureStorageLogQueueItem) -> bool:
         """Read before a retry, since another worker may have written the file after the failed try. A retry
-        never puts an older log back on top of a newer one, and a log that did land is not written twice"""
+        never puts an older log back on top of a newer one, and a log that did land is not written twice. A retry
+        whose read fails or is refused writes nothing, since it cannot tell"""
         ended: Final = item.payload.get("endTime", float("inf"))
         content: Final = await self._file_content_if_any(self._file_path_of(item))
         try:
@@ -520,7 +521,6 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         return isinstance(stored_ended, (int, float)) and stored_ended >= ended
 
     async def _file_content_if_any(self, file_path: str) -> bytes | None:
-        """None when there is no file, or when an Entra ID identity that may write is not allowed to read"""
         if self.azure_storage_account_key:
             from azure.core.exceptions import ResourceNotFoundError
 
@@ -531,7 +531,7 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         try:
             return await self._download_file(file_path)
         except httpx.HTTPStatusError as error:
-            if error.response.status_code in (403, 404):
+            if error.response.status_code == 404:
                 return None
             raise
 

@@ -1287,23 +1287,19 @@ async def test_log_kept_for_a_retry_is_dropped_once_a_newer_log_of_the_same_file
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("data_lake", ["entra"], indirect=True)
-async def test_identity_that_may_write_but_not_read_still_retries_and_keeps_the_newer_log_of_a_file(data_lake):
-    """The read before a retry is refused, so the retry goes ahead, and the worker's own queue still stops its
-    older log from replacing the newer one it wrote"""
+async def test_worker_drops_its_older_log_of_a_file_it_wrote_since_without_reading_the_file(data_lake):
     data_lake.refuses_reads = True
     logger: Final = _logger_holding_a_token()
     older, newer = _two_logs_of_one_file()
-    data_lake.busy_once.extend(["call-1.json", "chatcmpl-1.json"])
-    logger.log_queue.extend([older, *(_queued_log(kwargs, payload) for kwargs, payload in _chat_events("chatcmpl-1"))])
+    data_lake.busy_once.append("call-1.json")
+    logger.log_queue.append(older)
     await logger.flush_queue()
 
     logger.log_queue.append(newer)
     await logger.flush_queue()
 
-    assert {
-        file_path: json.loads(content).get("status", "retried") for file_path, content in data_lake.files.items()
-    } == {"call-1.json": "success", "chatcmpl-1.json": "retried"}
-    assert _file_names(data_lake.created) == ["call-1.json", "chatcmpl-1.json", "call-1.json", "chatcmpl-1.json"]
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert data_lake.asked_for == []
     assert logger.log_queue == []
 
 
