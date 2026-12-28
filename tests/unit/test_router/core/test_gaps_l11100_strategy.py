@@ -6,10 +6,13 @@ holds and when it is released, the licensed capability ceiling, and the adaptive
 inputs and post-call hooks.
 """
 
+from collections.abc import Mapping
+from types import MappingProxyType
 from typing import Final
 
 import pytest
 
+import litellm
 from litellm.router_api import ChangeSet
 from litellm.types.router import Deployment
 from tests.unit.test_router.core.gaps_l11100_helpers import (
@@ -204,7 +207,7 @@ def test_set_model_list_drops_the_strategy_routers_of_the_old_list(make_core: Ma
     core: Final = make_core(
         model_list=[
             *PLAIN,
-            complexity_marker("smart", "m1"),
+            complexity_marker("smart", "m1", config={"tiers": TIERS, "adaptive": True}),
             marker("q", "m2", "auto_router/quality_router", quality_router_default_model="big"),
         ]
     )
@@ -212,6 +215,7 @@ def test_set_model_list_drops_the_strategy_routers_of_the_old_list(make_core: Ma
     core.set_model_list(list(PLAIN))  # pyright: ignore[reportAttributeAccessIssue]
 
     assert registered_tags(core, "complexity") == {}
+    assert registered_tags(core, "adaptive") == {}
     assert registered_tags(core, "quality") == {}
 
 
@@ -326,9 +330,18 @@ def test_a_failed_edit_without_ignore_invalid_deployments_raises_and_keeps_the_r
 # --- the adaptive router -------------------------------------------------------------------------------
 
 
-def _adaptive_list() -> list[dict[str, object]]:  # mutable-ok: a model_list
+TOP_LEVEL_DEPLOYMENT_FIELDS: Final = pytest.mark.parametrize(
+    "top_level",
+    [{}, {"rpm": 10}, {"tpm": 1000}, {"blocked": False}],
+    ids=["no-top-level-field", "rpm", "tpm", "blocked"],
+)
+
+
+def _adaptive_list(
+    top_level: Mapping[str, object] = MappingProxyType({}), name: str = "ar", models: tuple[str, ...] = ("x", "y", "z")
+) -> list[dict[str, object]]:  # mutable-ok: a model_list
     return [
-        adaptive_marker("ar", "ar1", ["x", "y", "z"]),
+        {**adaptive_marker(name, "ar1", list(models)), **top_level},
         deployment(
             "x",
             "x",
@@ -428,11 +441,245 @@ def test_an_upsert_that_turns_adaptive_off_releases_the_adaptive_companion(make_
     assert registered_tags(core, "adaptive") == {}
 
 
-def test_editing_an_adaptive_router_rebuilds_it(make_core: MakeCore) -> None:
-    core: Final = make_core(model_list=_adaptive_list())
+@TOP_LEVEL_DEPLOYMENT_FIELDS
+def test_editing_an_adaptive_router_rebuilds_it(make_core: MakeCore, top_level: Mapping[str, object]) -> None:
+    core: Final = make_core(model_list=_adaptive_list(top_level))
 
-    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["y"]))]))  # pyright: ignore[reportArgumentType]
+    core.apply(ChangeSet(upsert=[Deployment(**{**adaptive_marker("ar", "ar1", ["y"]), **top_level})]))  # pyright: ignore[reportArgumentType]  # a model_list entry
 
     registry: Final = core.registry().plugins("adaptive")
     assert registered_tags(core, "adaptive") == {"ar": [()]}
     assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
+
+
+@TOP_LEVEL_DEPLOYMENT_FIELDS
+@pytest.mark.parametrize(
+    "resent", [MappingProxyType({}), MappingProxyType({"rpm": 20})], ids=["same-deployment", "new-rpm"]
+)
+def test_an_upsert_that_leaves_the_adaptive_config_alone_keeps_the_router_and_what_it_learned(
+    make_core: MakeCore, host: ScriptedHost, top_level: Mapping[str, object], resent: Mapping[str, object]
+) -> None:
+    from litellm.router_strategy.adaptive_router.hooks import AdaptiveRouterPostCallHook
+
+    core: Final = make_core(model_list=_adaptive_list(top_level))
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+
+    core.apply(ChangeSet(upsert=[Deployment(**_adaptive_list({**top_level, **resent})[0])]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+    learners: Final = [
+        callback.adaptive_router
+        for callback in host.lists["callbacks"]
+        if isinstance(callback, AdaptiveRouterPostCallHook)
+    ]
+    assert len(learners) == 1
+    assert learners[0] is learning
+
+
+@pytest.mark.asyncio
+async def test_an_upsert_edit_keeps_a_tagged_adaptive_router_serving_untagged_requests(make_core: MakeCore) -> None:
+    candidates: Final = _adaptive_list()[1:]
+    core: Final = make_core(
+        model_list=[
+            adaptive_marker("ar", "ar-a", ["x", "y"], tags=["team-a"]),
+            adaptive_marker("ar", "ar-b", ["y"], tags=["team-b"]),
+            *candidates,
+        ]
+    )
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar-a", ["x"], tags=["team-a"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "x"
+
+
+@TOP_LEVEL_DEPLOYMENT_FIELDS
+@pytest.mark.asyncio
+async def test_renaming_an_adaptive_router_stops_serving_its_old_name(
+    make_core: MakeCore, top_level: Mapping[str, object]
+) -> None:
+    core: Final = make_core(model_list=_adaptive_list(top_level))
+
+    core.apply(ChangeSet(upsert=[Deployment(**{**adaptive_marker("renamed", "ar1", ["x", "y"]), **top_level})]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="renamed", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] in {"x", "y"}
+    with pytest.raises(litellm.BadRequestError):
+        await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert registered_tags(core, "adaptive") == {"renamed": [()]}
+
+
+@pytest.mark.asyncio
+async def test_set_model_list_renaming_an_adaptive_router_stops_serving_its_old_name(
+    make_core: MakeCore, host: ScriptedHost
+) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+
+    core.set_model_list(_adaptive_list(name="renamed", models=("x", "y")))  # pyright: ignore[reportAttributeAccessIssue]
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="renamed", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] in {"x", "y"}
+    with pytest.raises(litellm.BadRequestError):
+        await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert registered_tags(core, "adaptive") == {"renamed": [()]}
+    assert _hook_counts(host)[0] == 1
+
+
+def test_set_model_list_rebuilds_an_edited_adaptive_router(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+
+    core.set_model_list(_adaptive_list(models=("y",)))  # pyright: ignore[reportAttributeAccessIssue]
+
+    registry: Final = core.registry().plugins("adaptive")
+    assert registered_tags(core, "adaptive") == {"ar": [()]}
+    assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
+
+
+@pytest.mark.asyncio
+async def test_set_model_list_keeps_an_edited_tagged_adaptive_router_serving_untagged_requests(
+    make_core: MakeCore,
+) -> None:
+    candidates: Final = _adaptive_list()[1:]
+    team_b: Final = adaptive_marker("ar", "ar-b", ["y"], tags=["team-b"])
+    core: Final = make_core(
+        model_list=[adaptive_marker("ar", "ar-a", ["x", "y"], tags=["team-a"]), team_b, *candidates]
+    )
+
+    core.set_model_list([adaptive_marker("ar", "ar-a", ["x"], tags=["team-a"]), team_b, *candidates])  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    messages: Final = [{"role": "user", "content": "hello"}]
+    served: Final = await core.acompletion(model="ar", messages=messages)  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "x"
+
+
+def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_repriced(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    marker_and_x: Final = _adaptive_list()[:2]
+
+    core.set_model_list([*marker_and_x, deployment("y", "y", model_info={"input_cost_per_token": 0.75})])  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy.model_to_cost == {"x": 0.5, "y": 0.75}
+
+
+def test_set_model_list_rebuilds_an_adaptive_router_whose_candidate_model_was_removed(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    marker_and_x: Final = _adaptive_list()[:2]
+
+    core.set_model_list(marker_and_x)  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy.model_to_cost == {"x": 0.5}
+
+
+def test_set_model_list_keeps_an_adaptive_router_whose_candidate_deployments_were_only_reordered(
+    make_core: MakeCore,
+) -> None:
+    ar_marker: Final = adaptive_marker("ar", "ar1", ["x"])
+    cheap_x: Final = deployment("x", "x-cheap", model_info={"input_cost_per_token": 0.1})
+    pricey_x: Final = deployment("x", "x-pricey", model_info={"input_cost_per_token": 0.3})
+    core: Final = make_core(model_list=[ar_marker, cheap_x, pricey_x])
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+
+    core.set_model_list([ar_marker, pricey_x, cheap_x])  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+
+
+def test_set_model_list_keeps_an_unchanged_adaptive_router_and_what_it_learned(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+
+    core.set_model_list(_adaptive_list())  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+
+
+def test_a_failed_set_model_list_rename_keeps_the_adaptive_router_and_what_it_learned(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    learning: Final = core.registry().plugins("adaptive")["ar"][0].strategy
+    out_of_range_quality_tier: Final = [
+        adaptive_marker("renamed", "ar1", ["x", "y"]),
+        deployment("x", "x", model_info={"adaptive_router_preferences": {"quality_tier": 9}}),
+        deployment("y", "y"),
+    ]
+
+    with pytest.raises(ValueError, match="quality_tier"):
+        core.set_model_list(out_of_range_quality_tier)  # pyright: ignore[reportAttributeAccessIssue]
+
+    assert registered_tags(core, "adaptive") == {"ar": [()]}
+    assert core.registry().plugins("adaptive")["ar"][0].strategy is learning
+
+
+def test_set_model_list_sends_adaptive_feedback_to_the_complexity_router_that_now_routes(make_core: MakeCore) -> None:
+    smart: Final = [*PLAIN, complexity_marker("smart", "m1", config={"tiers": TIERS, "adaptive": True})]
+    core: Final = make_core(model_list=smart)
+
+    core.set_model_list(list(smart))  # pyright: ignore[reportAttributeAccessIssue]
+
+    routing: Final = core.registry().plugins("complexity")["smart"][0].strategy.adaptive_router
+    assert routing is not None
+    assert core.registry().plugins("adaptive")["smart"][0].strategy is routing
+
+
+def _two_adaptive_routers(name: str = "ar") -> list[dict[str, object]]:  # mutable-ok: a model_list
+    return [*_adaptive_list(name=name, models=("x", "y")), adaptive_marker("br", "br1", ["w"]), deployment("w", "w")]
+
+
+def _w_with_quality_tier(tier: int) -> dict[str, object]:  # mutable-ok: a model_list entry
+    return deployment("w", "w", model_info={"adaptive_router_preferences": {"quality_tier": tier}})
+
+
+@pytest.mark.asyncio
+async def test_renaming_an_adaptive_router_serves_it_when_another_routers_model_no_longer_builds(
+    make_core: MakeCore,
+) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    core.apply(ChangeSet(upsert=[Deployment(**_w_with_quality_tier(9))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("renamed", "ar1", ["x", "y"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    served: Final = await core.acompletion(model="renamed", messages=[{"role": "user", "content": "hello"}])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] in {"x", "y"}
+    assert registered_tags(core, "adaptive") == {"renamed": [()], "br": [()]}
+
+
+def test_set_model_list_keeps_an_unchanged_adaptive_router_whose_model_no_longer_builds(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    learning: Final = core.registry().plugins("adaptive")["br"][0].strategy
+    renamed_with_w_unbuildable: Final = [
+        *_adaptive_list(name="renamed", models=("x", "y")),
+        adaptive_marker("br", "br1", ["w"]),
+        _w_with_quality_tier(9),
+    ]
+
+    core.set_model_list(renamed_with_w_unbuildable)  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    assert registered_tags(core, "adaptive") == {"renamed": [()], "br": [()]}
+    assert core.registry().plugins("adaptive")["br"][0].strategy is learning
+
+
+def test_editing_one_adaptive_router_keeps_another_repriced_router_and_what_it_learned(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_two_adaptive_routers())
+    learning: Final = core.registry().plugins("adaptive")["br"][0].strategy
+    core.apply(ChangeSet(upsert=[Deployment(**deployment("w", "w", model_info={"input_cost_per_token": 0.75}))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["y"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+
+    registry: Final = core.registry().plugins("adaptive")
+    assert registry["ar"][0].strategy.model_to_cost == {"y": 0.25}
+    assert registry["br"][0].strategy is learning
+
+
+@pytest.mark.asyncio
+async def test_a_router_from_init_adaptive_router_deployment_outlives_model_list_changes(make_core: MakeCore) -> None:
+    core: Final = make_core(model_list=_adaptive_list())
+    core.init_adaptive_router_deployment(Deployment(**adaptive_marker("ad", "m", ["y"])))  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]  # an old public member
+
+    core.apply(ChangeSet(upsert=[Deployment(**adaptive_marker("ar", "ar1", ["x"]))]))  # pyright: ignore[reportArgumentType]  # a model_list entry
+    core.set_model_list(_adaptive_list(name="renamed"))  # pyright: ignore[reportAttributeAccessIssue]  # a surface member
+
+    served: Final = await core.acompletion(model="ad", messages=[{"role": "user", "content": "hello"}])  # pyright: ignore[reportAttributeAccessIssue]  # endpoint method
+    assert served._hidden_params["model_id"] == "y"
+    assert registered_tags(core, "adaptive") == {"ad": [()], "renamed": [()]}

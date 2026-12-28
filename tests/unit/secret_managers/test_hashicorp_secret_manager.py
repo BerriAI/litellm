@@ -17,10 +17,15 @@ from pydantic import JsonValue, TypeAdapter
 
 import litellm.proxy.proxy_server
 from litellm.secret_managers.hashicorp_secret_manager import HashicorpSecretManager
+from litellm.secret_managers.main import read_fresh_secret_from_manager, read_secret_from_manager
+from litellm.types.secret_managers.main import KeyManagementSettings
 
 VAULT_ADDR: Final = "http://vault.test:8200"
 LOGIN_RESPONSE: Final = {"auth": {"client_token": "hvs.login-token", "lease_duration": 3600}}
 SECRET_RESPONSE: Final = {"data": {"data": {"key": "sk-from-vault", "password": "pw-from-vault"}}}
+PRIMARY_RESPONSE: Final = {
+    "data": {"data": {"api_key": "decoy", "FIRST_KEY": "first-value", "WANTED_KEY": "wanted-value"}}
+}
 _JSON_OBJECT: Final = TypeAdapter(dict[str, JsonValue])
 
 NAMESPACE_ENV_VARS: Final = ("HCP_VAULT_NAMESPACE", "HCP_VAULT_LOGIN_NAMESPACE", "HCP_VAULT_SECRET_NAMESPACE")
@@ -32,6 +37,7 @@ PARITY_ENV_VARS: Final = (
     "HCP_VAULT_SECRET_NAMESPACE",
     "HCP_VAULT_MOUNT_NAME",
     "HCP_VAULT_PATH_PREFIX",
+    "HCP_VAULT_DATA_KEY",
     "HCP_VAULT_APPROLE_ROLE_ID",
     "HCP_VAULT_APPROLE_SECRET_ID",
     "HCP_VAULT_APPROLE_MOUNT_PATH",
@@ -47,7 +53,7 @@ def _build_manager(monkeypatch: pytest.MonkeyPatch, env: Mapping[str, str]) -> H
     monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
     for name in NAMESPACE_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
-    for name in ("HCP_VAULT_CLIENT_CERT", "HCP_VAULT_CLIENT_KEY", "HCP_VAULT_CERT_ROLE"):
+    for name in ("HCP_VAULT_CLIENT_CERT", "HCP_VAULT_CLIENT_KEY", "HCP_VAULT_CERT_ROLE", "HCP_VAULT_DATA_KEY"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HCP_VAULT_ADDR", VAULT_ADDR)
     monkeypatch.delenv("HCP_VAULT_TOKEN", raising=False)
@@ -156,6 +162,95 @@ def test_sync_read_caches_per_data_key_for_the_same_secret_path(monkeypatch: pyt
     assert manager.sync_read_secret("DB_CREDS") == "sk-from-vault"
     assert manager.sync_read_secret("DB_CREDS", optional_params=password_params) == "pw-from-vault"
     assert manager.sync_read_secret("DB_CREDS") == "sk-from-vault"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_hcp_vault_data_key_names_the_field_read_and_written_unless_team_settings_override_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_DATA_KEY": " password "})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    secret_url: Final = f"{VAULT_ADDR}/v1/secret/data/DB_CREDS"
+    respx.get(secret_url).respond(json=SECRET_RESPONSE)
+    write_route: Final = respx.post(secret_url).respond(json={"data": {"version": 1}})
+    fields: Final = SECRET_RESPONSE["data"]["data"]
+
+    assert manager.sync_read_secret("DB_CREDS") == fields["password"]
+    assert (
+        manager.sync_read_secret("DB_CREDS", optional_params={"secret_manager_settings": {"data": "key"}})
+        == fields["key"]
+    )
+    await manager.async_write_secret("DB_CREDS", "value-mock")
+    assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"password": "value-mock"}}
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_primary_secret_name_reads_each_reference_from_its_own_field_of_the_global_primary_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(
+        monkeypatch,
+        {
+            "HCP_VAULT_SECRET_NAMESPACE": "teams/team-a",
+            "HCP_VAULT_PATH_PREFIX": "litellm",
+            "HCP_VAULT_DATA_KEY": "api_key",
+        },
+    )
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    primary_route: Final = respx.get(f"{VAULT_ADDR}/v1/teams/team-a/secret/data/litellm/provider-keys").respond(
+        json=PRIMARY_RESPONSE
+    )
+    team_params: Final = {"secret_manager_settings": {"namespace": "teams/team-b", "mount": "kv", "data": "api_key"}}
+    fields: Final = PRIMARY_RESPONSE["data"]["data"]
+
+    wanted: Final = manager.sync_read_secret("WANTED_KEY", primary_secret_name="provider-keys")
+    first: Final = await manager.async_read_secret(
+        "FIRST_KEY", optional_params=team_params, primary_secret_name="provider-keys"
+    )
+    absent: Final = manager.sync_read_secret("ABSENT_KEY", primary_secret_name="provider-keys")
+
+    assert (wanted, first, absent) == (fields["WANTED_KEY"], fields["FIRST_KEY"], None)
+    assert primary_route.call_count == 1
+
+
+@respx.mock
+def test_a_fresh_read_of_a_reference_in_the_primary_secret_sees_the_rotated_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(primary_secret_name="provider-keys"))
+    _ = _build_manager(monkeypatch, {})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    route: Final = respx.get(f"{VAULT_ADDR}/v1/secret/data/provider-keys").mock(
+        side_effect=[
+            httpx.Response(200, json={"data": {"data": {"REDIS_PASSWORD": "before-rotation"}}}),
+            httpx.Response(200, json={"data": {"data": {"REDIS_PASSWORD": "after-rotation"}}}),
+        ]
+    )
+
+    first: Final = read_secret_from_manager("REDIS_PASSWORD")
+    cached: Final = read_secret_from_manager("REDIS_PASSWORD")
+    fresh: Final = read_fresh_secret_from_manager("REDIS_PASSWORD")
+
+    assert (first, cached, fresh, route.call_count) == ("before-rotation", "before-rotation", "after-rotation", 2)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_a_description_never_replaces_the_value_stored_under_that_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    manager: Final = _build_manager(monkeypatch, {"HCP_VAULT_DATA_KEY": "description"})
+    respx.post(f"{VAULT_ADDR}/v1/auth/approle/login").respond(json=LOGIN_RESPONSE)
+    write_route: Final = respx.post(f"{VAULT_ADDR}/v1/secret/data/DB_CREDS").respond(json={"data": {"version": 1}})
+
+    await manager.async_write_secret("DB_CREDS", "value-mock", description="Rotated from OLD_CREDS")
+
+    assert _JSON_OBJECT.validate_json(write_route.calls.last.request.content) == {"data": {"description": "value-mock"}}
 
 
 @pytest.mark.asyncio

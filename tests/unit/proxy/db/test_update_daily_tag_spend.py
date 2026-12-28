@@ -5,7 +5,7 @@ import pytest
 
 from litellm.proxy._types import DailyTagSpendTransaction
 from litellm.proxy.db.db_spend_update_writer import DBSpendUpdateWriter
-from litellm.proxy.db.rollup_lock_timeout import ROLLUP_LOCK_TIMEOUT_SQL
+from litellm.proxy.db.rollup_lock_timeout import rollup_lock_timeout_sql
 from litellm.proxy.utils import update_daily_tag_spend
 
 
@@ -87,7 +87,7 @@ async def test_daily_tag_spend_retries_then_succeeds():
     upsert_outcomes = iter([httpx.ConnectError("x"), httpx.ConnectError("x"), httpx.ConnectError("x"), 1])
 
     async def execute_raw(query: str, *args: object) -> int:
-        if query == ROLLUP_LOCK_TIMEOUT_SQL:
+        if query == rollup_lock_timeout_sql():
             return 0
         outcome = next(upsert_outcomes)
         if isinstance(outcome, Exception):
@@ -130,7 +130,7 @@ async def test_daily_tag_spend_retries_then_succeeds():
             daily_spend_transactions=daily_spend_transactions,
         )
 
-    upsert_attempts = [c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != ROLLUP_LOCK_TIMEOUT_SQL]
+    upsert_attempts = [c for c in prisma_client.db.execute_raw.await_args_list if c.args[0] != rollup_lock_timeout_sql()]
     assert len(upsert_attempts) == 4
     assert sleep_mock.await_count == 3
     # The batch is one statement, so the successful attempt is a single call carrying

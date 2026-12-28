@@ -13,6 +13,7 @@ from litellm.secret_managers.main import get_secret_str
 
 if TYPE_CHECKING:
     from litellm.llms.base_llm.embedding.transformation import BaseEmbeddingConfig
+    from litellm.llms.base_llm.image_edit.transformation import BaseImageEditConfig
     from litellm.llms.base_llm.image_generation.transformation import (
         BaseImageGenerationConfig,
     )
@@ -226,6 +227,20 @@ def get_dashscope_family_image_generation_config(
     )
 
     return DashScopeImageGenerationConfig()
+
+
+def get_dashscope_family_image_edit_config(custom_llm_provider: str) -> "BaseImageEditConfig":
+    if custom_llm_provider == "qwencloud":
+        from litellm.llms.dashscope.qwencloud import QwenCloudImageEditConfig
+
+        return QwenCloudImageEditConfig()
+    if custom_llm_provider == "qwen_ai_platform":
+        from litellm.llms.dashscope.qwen_ai_platform import QwenAIPlatformImageEditConfig
+
+        return QwenAIPlatformImageEditConfig()
+    from litellm.llms.dashscope.image_edit.transformation import DashScopeImageEditConfig
+
+    return DashScopeImageEditConfig()
 
 
 def get_dashscope_family_video_config(
