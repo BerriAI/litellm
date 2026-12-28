@@ -676,6 +676,25 @@ def test_azure_image_generation_with_api_key_keeps_api_key_header(
     assert logging_obj.pre_call.call_args.kwargs["additional_args"]["headers"]["api-key"] == "***REDACTED***"
 
 
+def test_azure_image_generation_sends_the_entra_token_only_as_the_bearer_header(
+    respx_mock: respx.MockRouter, no_ambient_azure_credentials: None
+) -> None:
+    api_base = "https://my-resource.openai.azure.com"
+    route = _mock_image_generation_route(respx_mock, api_base, "gpt-image-2")
+
+    litellm.image_generation(
+        model="azure/gpt-image-2",
+        prompt="a cat",
+        api_base=api_base,
+        api_version="2025-04-01-preview",
+        azure_ad_token="test-entra-token",
+    )
+
+    request = route.calls.last.request
+    assert request.headers["Authorization"] == "Bearer test-entra-token"
+    assert json.loads(request.content) == {"prompt": "a cat"}
+
+
 @pytest.fixture
 def fake_default_azure_credential(monkeypatch: pytest.MonkeyPatch):
     built_credentials = []

@@ -13,8 +13,10 @@ from typing import Final, cast
 import httpx
 import pytest
 from pydantic import TypeAdapter
+from typing_extensions import override
 
 import litellm
+from litellm.integrations.custom_logger import CustomLogger
 from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
 
 PNG_BYTES = b"\x89PNG\r\n\x1a\nfakepng"
@@ -24,6 +26,7 @@ _JSON_OBJECT: Final = TypeAdapter(dict[str, object])
 def _capture_image_edit_request(captured):
     def respond(request):
         captured["content_type"] = request.headers.get("content-type")
+        captured["authorization"] = request.headers.get("authorization")
         captured["body"] = request.content
         return httpx.Response(200, json={"created": 1712697600, "data": [{"b64_json": "aW1n"}]})
 
@@ -470,3 +473,77 @@ async def test_aimage_edit_with_image_references_and_an_uploaded_mask_stays_mult
     content_type: Final = cast(str, captured["content_type"])
     assert content_type.startswith("multipart/form-data"), content_type
     assert _multipart_file_parts(content_type, cast(bytes, captured["body"])) == (("mask", PNG_BYTES),)
+
+
+class _PreCallLogger(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.optional_params: dict[str, object] = {}
+
+    @override
+    def log_pre_api_call(self, model: str, messages: object, kwargs: Mapping[str, object]) -> None:
+        self.optional_params = _JSON_OBJECT.validate_python(kwargs["optional_params"])
+
+
+_ENTRA_CREDENTIALS: Final = {
+    "azure_ad_token": "test-entra-token",
+    "client_secret": "test-entra-secret",
+    "azure_password": "test-entra-password",
+}
+
+
+@pytest.mark.parametrize("extra_body", [None, {**_ENTRA_CREDENTIALS, "quality_level": "high"}])
+def test_image_edit_sends_azure_entra_credentials_only_as_the_bearer_header(
+    monkeypatch: pytest.MonkeyPatch, no_ambient_azure_credentials: None, extra_body: dict[str, object] | None
+) -> None:
+    """regression for #62079: Azure answers 400 Unknown parameter when azure_ad_token is a form field."""
+    logger: Final = _PreCallLogger()
+    monkeypatch.setattr(litellm, "callbacks", [logger])
+    captured: Final[dict[str, object]] = {}  # mutable-ok: the MockTransport callback records the request
+    client: Final = HTTPHandler(
+        client=httpx.Client(transport=httpx.MockTransport(_capture_image_edit_request(captured)))
+    )
+
+    litellm.image_edit(
+        model="azure/gpt-image-2",
+        image=PNG_BYTES,
+        prompt="add a hat",
+        api_base="https://resource.example.openai.azure.com",
+        api_version="2025-04-01-preview",
+        azure_ad_token="test-entra-token",
+        client=client,
+        seed=42,
+        extra_body=extra_body,
+    )
+
+    provider_fields: Final = {"seed": "42"} if extra_body is None else {"seed": "42", "quality_level": "high"}
+    assert captured["authorization"] == "Bearer test-entra-token"
+    assert _multipart_text_fields(cast(str, captured["content_type"]), cast(bytes, captured["body"])) == {
+        "prompt": "add a hat",
+        **provider_fields,
+    }
+    assert logger.optional_params == provider_fields
+
+
+@pytest.mark.asyncio
+async def test_aimage_edit_keeps_azure_entra_credentials_out_of_a_json_body(
+    no_ambient_azure_credentials: None,
+) -> None:
+    """regression for #62079: an edit made of image references goes out as JSON, also without the credentials."""
+    captured: Final[dict[str, object]] = {}  # mutable-ok: the MockTransport callback records the request
+    client: Final = AsyncHTTPHandler(transport=httpx.MockTransport(_capture_image_edit_request(captured)))
+
+    await litellm.aimage_edit(
+        image=None,
+        images=[dict(reference) for reference in _IMAGE_REFERENCES],
+        model="azure/gpt-image-2",
+        prompt="add a hat",
+        api_base="https://resource.example.openai.azure.com",
+        api_version="2025-04-01-preview",
+        azure_ad_token="test-entra-token",
+        client=client,
+        extra_body=dict(_ENTRA_CREDENTIALS),
+    )
+
+    assert captured["authorization"] == "Bearer test-entra-token"
+    assert _sent_json_body(captured) == {"prompt": "add a hat", "images": list(_IMAGE_REFERENCES)}
