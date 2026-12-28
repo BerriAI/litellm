@@ -117,7 +117,9 @@ class _DataLakeFileClient(Protocol):
 
     async def append_data(self, *, data: bytes, offset: int, length: int) -> object: ...
 
-    async def flush_data(self, *, position: int, offset: int) -> object: ...
+    async def flush_data(
+        self, *, position: int, offset: int, etag: str | None = None, match_condition: object = None
+    ) -> object: ...
 
 
 class _DataLakeDirectoryClient(Protocol):
@@ -179,9 +181,10 @@ _etag_of_the_file_just_created: Final[ContextVar[str | None]] = ContextVar(
 
 @contextmanager
 def _writing_to(date_folder: str | None, may_replace: str | None = None) -> Generator[None, None, None]:
-    """A retried log keeps the date folder of its first try, and creates its file only if storage still holds what
-    that try left: no file, or the empty file with the ETag `may_replace`. Neither is an argument of the upload
-    methods, so a subclass that overrides one with its earlier signature still works"""
+    """A retried log keeps the date folder of its first try. It creates its file only if storage still holds what
+    that try left (no file, or the empty file with the ETag `may_replace`) and flushes only if the file is still
+    the one it created. Neither is an argument of the upload methods, so a subclass that overrides one with its
+    earlier signature still works"""
     folder: Final = _date_folder_of_the_log_being_uploaded.set(date_folder)
     condition: Final = _file_a_retry_may_replace.set(may_replace)
     _ = _etag_of_the_file_just_created.set(None)
@@ -620,10 +623,12 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         """Helper method to flush the data"""
         try:
             verbose_logger.debug("Flushing data at position %s", position)
+            created_etag: Final = _etag_of_the_file_just_created.get()
             headers: Final = {
                 "x-ms-version": AZURE_STORAGE_MSFT_VERSION,
                 "Content-Length": "0",
                 "Authorization": f"Bearer {self.azure_auth_token}",
+                **({"If-Match": created_etag} if created_etag and _file_a_retry_may_replace.get() else {}),
             }
             response: Final = await client.patch(f"{base_url}?action=flush&position={position}", headers=headers)
             response.raise_for_status()
@@ -818,4 +823,9 @@ class AzureBlobStorageLogger(CustomBatchLogger):
         etag: Final = (as_str_mapping(created) or {}).get("etag")
         _ = _etag_of_the_file_just_created.set(etag if isinstance(etag, str) else None)
         await file_client.append_data(data=content, offset=0, length=len(content))
-        await file_client.flush_data(position=len(content), offset=0)
+        if may_replace is None or not isinstance(etag, str):
+            await file_client.flush_data(position=len(content), offset=0)
+            return
+        await file_client.flush_data(
+            position=len(content), offset=0, etag=etag, match_condition=MatchConditions.IfNotModified
+        )

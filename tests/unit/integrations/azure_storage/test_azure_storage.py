@@ -870,6 +870,8 @@ class _DataLakeOverRest:
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
         self.create_reply_lost_once: Final[list[str]] = []
+        self.pending: Final[dict[str, bytes]] = {}
+        self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
         self.hangs: Final = asyncio.Event()
         self.answers = True
 
@@ -894,12 +896,17 @@ class _DataLakeOverRest:
     async def patch(self, url: str, headers: dict[str, str], data: str | None = None) -> httpx.Response:
         file_path: Final = _file_a_url_names(url)
         if data is None:
-            self.etags[file_path] = f'"flushed-{len(self.created)}"'
+            if "If-Match" in headers and headers["If-Match"] != self.etags.get(file_path):
+                return httpx.Response(412, request=httpx.Request("PATCH", url))
+            self.files[file_path] = self.pending.pop(file_path)
+            self.etags[file_path] = f'"flushed-{len(self.created)}-{len(self.files[file_path])}"'
         elif file_path.rsplit("/", 1)[-1] in self.append_fails_once:
             self.append_fails_once.remove(file_path.rsplit("/", 1)[-1])
             return httpx.Response(503, request=httpx.Request("PATCH", url))
         else:
-            self.files[file_path] = data.encode()
+            if self.before_append_once:
+                await asyncio.create_task(self.before_append_once.pop()())
+            self.pending[file_path] = data.encode()
         return httpx.Response(202, request=httpx.Request("PATCH", url))
 
     async def get(self, url: str, headers: dict[str, str]) -> httpx.Response:
@@ -927,6 +934,8 @@ class _DataLakeOverSdk:
         self.busy_once: Final[list[str]] = []
         self.append_fails_once: Final[list[str]] = []
         self.create_reply_lost_once: Final[list[str]] = []
+        self.pending: Final[dict[str, bytes]] = {}
+        self.before_append_once: Final[list[Callable[[], Coroutine[object, object, None]]]] = []
 
     def get_file_system_client(self, *, file_system: str) -> "_DataLakeOverSdk":
         return self
@@ -966,10 +975,17 @@ class _SdkFile:
         if self.file_path.rsplit("/", 1)[-1] in self.store.append_fails_once:
             self.store.append_fails_once.remove(self.file_path.rsplit("/", 1)[-1])
             raise RuntimeError("503 ServerBusy")
-        self.files[self.file_path] = data
+        if self.store.before_append_once:
+            await asyncio.create_task(self.store.before_append_once.pop()())
+        self.store.pending[self.file_path] = data
 
-    async def flush_data(self, *, position: int, offset: int) -> None:
-        self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}"'
+    async def flush_data(
+        self, *, position: int, offset: int, etag: str | None = None, match_condition: MatchConditions | None = None
+    ) -> None:
+        if match_condition is MatchConditions.IfNotModified and etag != self.store.etags.get(self.file_path):
+            raise ResourceModifiedError(self.file_path)
+        self.files[self.file_path] = self.store.pending.pop(self.file_path)
+        self.store.etags[self.file_path] = f'"flushed-{len(self.store.created)}-{len(self.files[self.file_path])}"'
 
     async def download_file(self) -> "_SdkFile":
         if self.file_path not in self.files:
@@ -1346,6 +1362,37 @@ async def test_retry_does_not_replace_what_another_worker_wrote_to_the_file_sinc
 
     assert data_lake.files == stored
     assert json.loads(next(iter(stored.values())))["id"] == "call-1"
+    assert worker.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_retry_does_not_flush_over_a_log_another_worker_wrote_after_the_retry_created_the_file(data_lake):
+    """The newer log's first upload replaces the file between the retry's create and its flush"""
+    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    data_lake.busy_once.append("call-1.json")
+    worker.log_queue.append(older)
+    await worker.flush_queue()
+    other_worker.log_queue.append(newer)
+    data_lake.before_append_once.append(other_worker.flush_queue)
+
+    await worker.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["success"]
+    assert worker.log_queue == []
+
+
+@pytest.mark.asyncio
+async def test_first_upload_is_flushed_without_a_condition_as_before(data_lake):
+    worker, other_worker = _logger_holding_a_token(), _logger_holding_a_token()
+    older, newer = _two_logs_of_one_file()
+    worker.log_queue.append(older)
+    other_worker.log_queue.append(newer)
+    data_lake.before_append_once.append(other_worker.flush_queue)
+
+    await worker.flush_queue()
+
+    assert [json.loads(content)["status"] for content in data_lake.files.values()] == ["failure"]
     assert worker.log_queue == []
 
 

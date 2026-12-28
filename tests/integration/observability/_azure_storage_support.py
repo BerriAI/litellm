@@ -19,6 +19,7 @@ ACCOUNT: Final = "litellmaudit"
 FILE_SYSTEM: Final = "litellm-logs"
 SINK_HOSTS: Final = (f"{ACCOUNT}.dfs.core.localhost", f"{ACCOUNT}.blob.core.localhost")
 ACCOUNT_KEY: Final = base64.b64encode(b"synthetic-account-key-for-integration-tests").decode()
+CONDITION_NOT_MET: Final = b'{"error":{"code":"ConditionNotMet","message":"The condition specified using HTTP conditional header(s) is not met."}}'
 AUTHENTICATION_FAILED: Final = (
     b'{"error":{"code":"AuthenticationFailed","message":"Server failed to authenticate the request. '
     b'Make sure the value of Authorization header is formed correctly including the signature."}}'
@@ -185,13 +186,13 @@ class RecordingDataLakeSink:
                 return Reply(
                     status=409,
                     headers={"x-ms-error-code": "PathAlreadyExists"},
-                    body=b'{"error":{"code":"PathAlreadyExists"}}',
+                    body=b'{"error":{"code":"PathAlreadyExists","message":"The specified path already exists."}}',
                 )
             if "if-match" in only_if and only_if["if-match"] != self.etags.get(path):
                 return Reply(
                     status=412,
                     headers={"x-ms-error-code": "ConditionNotMet"},
-                    body=b'{"error":{"code":"ConditionNotMet"}}',
+                    body=CONDITION_NOT_MET,
                 )
             self.pending[path] = bytearray()
             self.etags[path] = f'"0x{self.attempt_count:X}"'
@@ -202,6 +203,9 @@ class RecordingDataLakeSink:
             self.pending[path].extend(request.body)
             return Reply(status=202, headers=stamp, body=b"", content_type=empty)
         assert query.get("action") == "flush", request.target
+        if_match: Final = next((value for name, value in request.headers.items() if name.lower() == "if-match"), None)
+        if if_match is not None and if_match != self.etags.get(path):
+            return Reply(status=412, headers={"x-ms-error-code": "ConditionNotMet"}, body=CONDITION_NOT_MET)
         assert int(query["position"]) == len(self.pending[path]), request.target
         self.files[path] = bytes(self.pending.pop(path))
         self.flush_count[path] = self.flush_count.get(path, 0) + 1
