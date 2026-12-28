@@ -68,7 +68,7 @@ describe("toast", () => {
     });
 
     it("titles an existing organization member from the raw response text", () => {
-      const message = "User already in organization. Member: user_id=u1, user_email=None";
+      const message = "User is already a member of this organization";
       const type = "organization_member_already_in_organization";
       toast.fromError(JSON.stringify({ error: { message, type, param: "member", code: "400" } }));
       expect(sonner.error).toHaveBeenCalledWith("Already Exists", { description: message, duration: 6000 });

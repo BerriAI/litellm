@@ -1521,9 +1521,9 @@ async def organization_member_add(
         if members and not updated_organization_memberships:
             raise ProxyException(
                 message=(
-                    "All users are already in organization"
+                    "All users are already members of this organization"
                     if isinstance(data.member, list)
-                    else f"User already in organization. Member: user_id={data.member.user_id}, user_email={data.member.user_email}"
+                    else "User is already a member of this organization"
                 ),
                 type=ProxyErrorTypes.organization_member_already_in_organization,
                 param="member",

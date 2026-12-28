@@ -2683,7 +2683,6 @@ async def test_adding_an_existing_member_is_a_400_that_keeps_their_role(
         await _add_org_members(monkeypatch, tables, member={"role": "org_admin", **member}, **budget)
 
     _assert_already_in_organization(exc_info.value)
-    assert all(identity in exc_info.value.message for identity in member.values())
     assert [(row.user_id, row.user_role) for row in tables.memberships] == [("u1", "internal_user")]
     assert tables.budgets == ()
 
