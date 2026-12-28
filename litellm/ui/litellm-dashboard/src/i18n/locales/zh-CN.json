@@ -549,6 +549,7 @@
         "actions": "操作"
       },
       "noneFound": "未找到",
+      "model": "模型",
       "possible": "可能",
       "unchecked": "无法检查",
       "versioned": "{{name}}（版本 {{version}}）",
