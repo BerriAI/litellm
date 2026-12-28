@@ -10641,13 +10641,10 @@ async def update_daily_tag_spend(
 
 
 def _rollup_batch_never_applied(e: Exception) -> bool:
-    """True when a drained rollup batch provably never reached its rows: Postgres had no
-    connection for it (53300), was unreachable or refusing connections (P1001, 57P03), or
-    cancelled it under ``lock_timeout`` before it took the row lock (55P03). In each case
-    re-sending the batch cannot double-count, so it is requeued."""
+    """Requeue increments only if the write was never sent or PostgreSQL aborted the rollup transaction."""
     return (
-        PrismaDBExceptionHandler.is_database_capacity_error(e)
-        or db_write_never_sent(e)
+        _rollup_failure_stops_job(e)
+        or isinstance(e, database_transactions.WriteConflict)
         or PrismaDBExceptionHandler.is_lock_timeout_error(e)
     )
 
@@ -10760,7 +10757,7 @@ async def _run_spend_logs_job(
                     *prisma_client.tool_usage_transactions,
                 ]
             verbose_proxy_logger.warning(
-                "Spend tracking - database unavailable or rollup row lock timed out during tool usage "
+                "Spend tracking - database unavailable or rollup transaction aborted during tool usage "
                 "flush, requeued %s tool usage transactions for the next flush: %s",
                 len(tool_usage_to_process),
                 tool_tracking_err,
@@ -10792,7 +10789,7 @@ async def _run_spend_logs_job(
                     *prisma_client.model_usage_transactions,
                 ]
             verbose_proxy_logger.warning(
-                "Spend tracking - database unavailable or rollup row lock timed out during model usage "
+                "Spend tracking - database unavailable or rollup transaction aborted during model usage "
                 "flush, requeued %s model usage transactions for the next flush: %s",
                 len(model_usage_to_process),
                 model_usage_err,

@@ -4,38 +4,18 @@ from __future__ import annotations
 
 import os
 import uuid
-from collections.abc import Generator
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Final
-from urllib.parse import urlsplit
 
 import httpx
-import psycopg
 import pytest
-from psycopg import sql
 
 from tests.integration._support.client import Gateway, eventually, object_value
-from tests.integration._support.database import scratch_database
+from tests.integration._support.database import refusing_connections, scratch_database
 from tests.integration._support.process import owned_proxy_process
 
 WORKERS: Final = 2
 REQUESTS_DURING_REFUSAL: Final = 12
-
-
-@contextmanager
-def _refusing_connections(database_url: str) -> Generator[None]:
-    name: Final = urlsplit(database_url).path.removeprefix("/")
-    allow: Final = sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS {}")
-    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as admin:
-        admin.execute(allow.format(sql.Identifier(name), sql.Literal(False)))
-        try:
-            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (name,))
-            with pytest.raises(psycopg.OperationalError, match="is not currently accepting connections"):
-                psycopg.connect(database_url)
-            yield
-        finally:
-            admin.execute(allow.format(sql.Identifier(name), sql.Literal(True)))
 
 
 def _update_member(gateway: Gateway, team_id: str, user_id: str) -> httpx.Response:
@@ -69,7 +49,7 @@ def test_a_member_update_answers_503_while_the_database_refuses_connections_and_
         before: Final = _update_member(proxy, team_id, user_id)
         assert before.status_code == 200, before.text
 
-        with _refusing_connections(database_url):
+        with refusing_connections(database_url, admin_url=os.environ["DATABASE_URL"]):
             refused: Final = tuple(_update_member(proxy, team_id, user_id) for _ in range(REQUESTS_DURING_REFUSAL))
         assert [
             (response.status_code, object_value(object_value(response.json())["error"])["type"]) for response in refused

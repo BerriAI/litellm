@@ -407,9 +407,11 @@ class PrismaDBExceptionHandler:
 
     @staticmethod
     def is_database_not_accepting_connections_error(e: Exception) -> bool:
-        """True iff Postgres refused the connection because it is starting up, shutting
-        down or in crash recovery (SQLSTATE 57P03). The refusal comes before any statement
-        runs, so nothing the write carried was applied."""
+        """A startup refusal precedes every statement. Only a fatal 55000 signals a refused connection."""
+        if isinstance(e, RustDatabaseFailure):
+            return e.sqlstate == _NOT_ACCEPTING_CONNECTIONS_SQLSTATE or (
+                e.sqlstate == "55000" and e.kind == "unreachable"
+            )
         try:
             import prisma
         except ImportError:
@@ -885,8 +887,10 @@ def db_write_never_sent(e: Exception) -> bool:
     """Whether the database could not take the write at all, because the client had no query engine to send it
     to (ClientNotConnectedError, NotConnectedError, ConnectError), it was unreachable (P1001), refusing connections
     (57P03) or full (53300, P2024), so even a non-idempotent write can be sent again."""
+    if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
+        return True
     if isinstance(e, RustDatabaseFailure):
-        return e.sqlstate in {"53300", "57P03"} or (e.sqlstate is None and e.requeue_safe and not e.transaction_expired)
+        return e.sqlstate == "53300" or (e.sqlstate is None and e.requeue_safe and not e.transaction_expired)
     if isinstance(e, DB_RETRY_SAFE_ERROR_TYPES):
         return True
     try:
@@ -898,8 +902,6 @@ def db_write_never_sent(e: Exception) -> bool:
         prisma.errors.ClientNotConnectedError, prisma.engine.errors.NotConnectedError
     )
     if isinstance(e, unsent_types):
-        return True
-    if PrismaDBExceptionHandler.is_database_not_accepting_connections_error(e):
         return True
     if PrismaDBExceptionHandler.is_database_capacity_error(e):
         return True

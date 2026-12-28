@@ -6,6 +6,7 @@ from typing import Final, LiteralString
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import psycopg
+import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
 from pydantic import JsonValue, TypeAdapter
@@ -35,6 +36,22 @@ def scratch_database(prefix: str = "integration") -> Generator[str]:
             yield urlunsplit(urlsplit(os.environ["DATABASE_URL"])._replace(path=f"/{name}"))
         finally:
             admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@contextmanager
+def refusing_connections(database_url: str, *, admin_url: str) -> Generator[None]:
+    name: Final = urlsplit(database_url).path.removeprefix("/")
+    allow: Final = sql.SQL("ALTER DATABASE {} WITH ALLOW_CONNECTIONS {}")
+    with psycopg.connect(admin_url, autocommit=True) as admin:
+        assert admin.info.dbname != name
+        admin.execute(allow.format(sql.Identifier(name), sql.Literal(False)))
+        try:
+            admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (name,))
+            with pytest.raises(psycopg.OperationalError, match="is not currently accepting connections"):
+                psycopg.connect(database_url)
+            yield
+        finally:
+            admin.execute(allow.format(sql.Identifier(name), sql.Literal(True)))
 
 
 @contextmanager

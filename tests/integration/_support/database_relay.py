@@ -276,11 +276,12 @@ class ChunkScanner(Protocol):
 
 
 class DroppedConnectionRelay:
-    def __init__(self, upstream_host: str, upstream_port: int, trigger: bytes) -> None:
+    def __init__(self, upstream_host: str, upstream_port: int, trigger: bytes, *, on_reply: bool = False) -> None:
         self.port: Final = allocate_port()
         self._upstream_host: Final = upstream_host
         self._upstream_port: Final = upstream_port
         self._trigger: Final = trigger
+        self._from_client: Final = not on_reply
         self._server: Final = LoopbackServer(self.port, self._serve)
         self._loop: Final = self._server.loop
         self._armed: Final = threading.Event()
@@ -310,12 +311,12 @@ class DroppedConnectionRelay:
     async def _serve(self, client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
 
-        async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
-            scanner: Final = self._scanner(inspect)
+        async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, from_client: bool) -> None:
+            scanner: Final = self._scanner(from_client)
             try:
                 while chunk := await reader.read(65536):
                     matched: Final = scanner.feed(chunk)
-                    if inspect and self._armed.is_set() and matched:
+                    if from_client == self._from_client and self._armed.is_set() and matched:
                         if self._once.is_set():
                             self._armed.clear()
                         self.dropped.set()
@@ -579,10 +580,12 @@ def execution_counting_relay(
 
 
 @contextmanager
-def dropped_connection_relay(database_url: str, trigger: bytes) -> Generator[tuple[DroppedConnectionRelay, str]]:
+def dropped_connection_relay(
+    database_url: str, trigger: bytes, *, on_reply: bool = False
+) -> Generator[tuple[DroppedConnectionRelay, str]]:
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
-    relay: Final = DroppedConnectionRelay(parts.hostname, parts.port, trigger)
+    relay: Final = DroppedConnectionRelay(parts.hostname, parts.port, trigger, on_reply=on_reply)
     try:
         relay.start()
         yield relay, _relayed_url(database_url, relay.port)
