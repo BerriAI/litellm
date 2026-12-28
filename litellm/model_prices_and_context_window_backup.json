@@ -162244,6 +162244,7 @@
         "cache_read_input_token_cost": 7e-08,
         "supports_function_calling": true,
         "supports_reasoning": true,
+        "opencode_supports_thinking_content_parts": true,
         "reasoning_effort_levels": [
             "none",
             "high"
