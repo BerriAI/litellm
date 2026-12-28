@@ -752,7 +752,7 @@ async def test_listing_wait_extends_only_for_fetch_and_join(monkeypatch: pytest.
 async def test_queued_same_session_request_survives_extended_holder_deadline(
     monkeypatch: pytest.MonkeyPatch, queue_before_extend: bool
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import SessionQueue, header_deadline
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, header_deadline, session_turn
     from litellm.proxy.proxy_server import _stream_mcp_asgi_response
 
     loop: Final = asyncio.get_running_loop()
@@ -760,7 +760,7 @@ async def test_queued_same_session_request_survives_extended_holder_deadline(
     offset: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
 
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     session_lock: Final = asyncio.Lock()
     holder_acquired: Final = asyncio.Event()
     allow_extend: Final = asyncio.Event()
@@ -769,7 +769,7 @@ async def test_queued_same_session_request_survives_extended_holder_deadline(
     waiter_queued: Final = asyncio.Event()
 
     async def tool_handler(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             holder_acquired.set()
             await allow_extend.wait()
             deadline: Final = header_deadline(scope)
@@ -782,7 +782,7 @@ async def test_queued_same_session_request_survives_extended_holder_deadline(
 
     async def ping_handler(scope: Scope, receive: Receive, send: Send) -> None:
         waiter_queued.set()
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"pong", "more_body": False})
 
@@ -821,7 +821,7 @@ async def test_queued_same_session_request_survives_extended_holder_deadline(
 async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import SessionQueue, header_deadline
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, header_deadline, session_turn
     from litellm.proxy.proxy_server import _stream_mcp_asgi_response
 
     loop: Final = asyncio.get_running_loop()
@@ -829,7 +829,7 @@ async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
     offset: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
 
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     session_lock: Final = asyncio.Lock()
     first_extended: Final = asyncio.Event()
     first_done: Final = asyncio.Event()
@@ -839,7 +839,7 @@ async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
     third_queued: Final = asyncio.Event()
 
     async def first_tool(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             deadline: Final = header_deadline(scope)
             assert deadline is not None
             deadline.extend(48.0, listing=False)
@@ -850,7 +850,7 @@ async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
 
     async def second_tool(scope: Scope, receive: Receive, send: Send) -> None:
         second_queued.set()
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             deadline: Final = header_deadline(scope)
             assert deadline is not None
             deadline.extend(60.0, listing=False)
@@ -861,7 +861,7 @@ async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
 
     async def third_ping(scope: Scope, receive: Receive, send: Send) -> None:
         third_queued.set()
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             await send({"type": "http.response.start", "status": 200, "headers": []})
             await send({"type": "http.response.body", "body": b"three", "more_body": False})
 
@@ -896,7 +896,7 @@ async def test_queued_second_slow_tool_extends_own_deadline_and_propagates(
 async def test_queued_request_behind_unextended_hang_keeps_30s_guard(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import SessionQueue, header_deadline
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, header_deadline, session_turn
     from litellm.proxy.proxy_server import _stream_mcp_asgi_response
 
     loop: Final = asyncio.get_running_loop()
@@ -904,18 +904,18 @@ async def test_queued_request_behind_unextended_hang_keeps_30s_guard(
     offset: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
 
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     session_lock: Final = asyncio.Lock()
     holder_entered: Final = asyncio.Event()
     waiter_entered: Final = asyncio.Event()
 
     async def hung_handler(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             holder_entered.set()
             await asyncio.Future()
 
     async def queued_hung_handler(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             waiter_entered.set()
             await asyncio.Future()
 
@@ -944,7 +944,7 @@ async def test_queued_request_behind_unextended_hang_keeps_30s_guard(
 async def test_hang_after_queueing_behind_slow_tool_times_out_30s_after_its_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import SessionQueue, header_deadline
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, header_deadline, session_turn
     from litellm.proxy.proxy_server import _stream_mcp_asgi_response
 
     loop: Final = asyncio.get_running_loop()
@@ -952,14 +952,14 @@ async def test_hang_after_queueing_behind_slow_tool_times_out_30s_after_its_turn
     offset: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: real_time() + offset[0])
 
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     session_lock: Final = asyncio.Lock()
     tool_extended: Final = asyncio.Event()
     tool_done: Final = asyncio.Event()
     hang_started: Final = asyncio.Event()
 
     async def slow_tool(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             deadline: Final = header_deadline(scope)
             assert deadline is not None
             deadline.extend(240.0)
@@ -969,7 +969,7 @@ async def test_hang_after_queueing_behind_slow_tool_times_out_30s_after_its_turn
             await send({"type": "http.response.body", "body": b"tool-ok", "more_body": False})
 
     async def hang(scope: Scope, receive: Receive, send: Send) -> None:
-        async with queue.turn(session_lock, header_deadline(scope), None):
+        async with session_turn(session_lock, holders, "session", header_deadline(scope)):
             hang_started.set()
             await asyncio.Future()
 
@@ -1006,18 +1006,18 @@ async def test_hang_after_queueing_behind_slow_tool_times_out_30s_after_its_turn
 async def test_every_request_queued_behind_a_slow_tool_gets_30s_from_its_own_turn(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionQueue
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 
     loop: Final = asyncio.get_running_loop()
     now: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: now[0])
     lock: Final = asyncio.Lock()
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     tool, second, third = MCPHeaderDeadline(), MCPHeaderDeadline(), MCPHeaderDeadline()
     finish: Final = {id(d): asyncio.Event() for d in (tool, second, third)}
 
     async def hold(deadline: MCPHeaderDeadline, timeout: float | None = None) -> None:
-        async with queue.turn(lock, deadline, None):
+        async with session_turn(lock, holders, "session", deadline):
             if timeout is not None:
                 deadline.extend(timeout)
             await finish[id(deadline)].wait()
@@ -1050,23 +1050,23 @@ async def test_every_request_queued_behind_a_slow_tool_gets_30s_from_its_own_tur
 async def test_hang_after_a_finished_slow_tool_does_not_keep_the_next_request_past_30s(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionQueue
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 
     loop: Final = asyncio.get_running_loop()
     now: Final = [0.0]
     monkeypatch.setattr(loop, "time", lambda: now[0])
     lock: Final = asyncio.Lock()
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     tool: Final = MCPHeaderDeadline()
-    async with queue.turn(lock, tool, None):
+    async with session_turn(lock, holders, "session", tool):
         tool.extend(240.0)
 
     now[0] = 50.0
-    async with queue.turn(lock, MCPHeaderDeadline(), None):
+    async with session_turn(lock, holders, "session", MCPHeaderDeadline()):
         ping: Final = MCPHeaderDeadline()
 
         async def queued() -> None:
-            async with queue.turn(lock, ping, None):
+            async with session_turn(lock, holders, "session", ping):
                 pass
 
         waiting: Final = asyncio.create_task(queued())
@@ -1076,75 +1076,73 @@ async def test_hang_after_a_finished_slow_tool_does_not_keep_the_next_request_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("cancelled", "runs"), [(7, False), ("7", True), (8, True), (None, True)])
-async def test_only_the_cancelled_request_is_dropped_from_the_queue(cancelled: str | int | None, runs: bool) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionQueue
+@pytest.mark.parametrize(("answered_at", "queued_until"), [(0.0, 32.0), (29.0, 32.0), (31.0, 300.0), (None, 300.0)])
+async def test_only_a_call_still_unanswered_at_30s_gives_the_request_behind_it_more_time(
+    monkeypatch: pytest.MonkeyPatch, answered_at: float | None, queued_until: float
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 
+    loop: Final = asyncio.get_running_loop()
+    now: Final = [0.0]
+    monkeypatch.setattr(loop, "time", lambda: now[0])
     lock: Final = asyncio.Lock()
-    queue: Final = SessionQueue()
-    ran: Final[list[int]] = []
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    slow, queued = MCPHeaderDeadline(), MCPHeaderDeadline()
 
-    async def call(request_id: int) -> None:
-        async with queue.turn(lock, MCPHeaderDeadline(), request_id):
-            ran.append(request_id)
+    async def wait_in_line() -> None:
+        async with session_turn(lock, holders, "session", queued):
+            pass
 
-    async with queue.turn(lock, MCPHeaderDeadline(), 1):
-        queued: Final = [asyncio.create_task(call(7)), asyncio.create_task(call(9))]
+    async with session_turn(lock, holders, "session", slow):
+        slow.extend(240.0)
+        now[0] = 2.0
+        queued = MCPHeaderDeadline()
+        waiting: Final = asyncio.create_task(wait_in_line())
         await asyncio.sleep(0)
-        queue.cancel(cancelled)
-    dropped, _ = await asyncio.gather(*queued, return_exceptions=True)
-    assert ran == ([7, 9] if runs else [9])
-    assert getattr(dropped, "status_code", None) == (None if runs else 504)
-    assert not lock.locked()
-    await call(7)
-    assert ran[-1] == 7
+        if answered_at is not None:
+            now[0] = answered_at
+            answered: Final = loop.create_future()
+            answered.set_result(None)
+            await slow.wait(answered)
+        assert queued.end == queued_until
+    await waiting
 
 
 @pytest.mark.asyncio
-async def test_a_queued_request_that_reuses_a_request_id_can_still_be_cancelled() -> None:
-    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionQueue
+async def test_request_arriving_as_one_turn_hands_over_to_the_next_waits_for_the_next(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 
+    loop: Final = asyncio.get_running_loop()
+    monkeypatch.setattr(loop, "time", lambda: 0.0)
     lock: Final = asyncio.Lock()
-    queue: Final = SessionQueue()
-    ran: Final[list[str]] = []
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
+    release: Final = asyncio.Event()
+    arriving: Final = MCPHeaderDeadline()
 
-    async def call(name: str) -> None:
-        async with queue.turn(lock, MCPHeaderDeadline(), 7):
-            ran.append(name)
-            queue.cancel(7)
+    async def take_turn(deadline: MCPHeaderDeadline, timeout: float) -> None:
+        async with session_turn(lock, holders, "session", deadline):
+            deadline.extend(timeout)
+            await release.wait()
 
-    async with queue.turn(lock, MCPHeaderDeadline(), 1):
-        queued: Final = [asyncio.create_task(call("first")), asyncio.create_task(call("retry"))]
+    async with session_turn(lock, holders, "session", MCPHeaderDeadline()):
+        following: Final = asyncio.create_task(take_turn(MCPHeaderDeadline(), 240.0))
         await asyncio.sleep(0)
-    _, retry = await asyncio.gather(*queued, return_exceptions=True)
-    assert ran == ["first"]
-    assert isinstance(retry, HTTPException)
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [("7", 7), ('"7"', "7"), ("true", None), ("null", None), ("[7]", None), ('{"a": 7}', None)],
-)
-def test_only_strings_and_integers_are_request_ids(raw: str, expected: str | int | None) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import cancelled_request_id, request_id
-
-    assert request_id(f'{{"id": {raw}}}'.encode()) == expected
-    assert cancelled_request_id(f'{{"params": {{"requestId": {raw}}}}}'.encode()) == expected
-
-
-@pytest.mark.parametrize("body", [b"", b"[]", b'{"id"', b'{"params": []}', b"{}"])
-def test_a_malformed_body_has_no_request_id(body: bytes) -> None:
-    from litellm.proxy.mcp_server.scope_challenge import cancelled_request_id, request_id
-
-    assert request_id(body) is None
-    assert cancelled_request_id(body) is None
+        last: Final = asyncio.create_task(take_turn(arriving, 1.0))
+    assert not lock.locked()
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    assert arriving.end == 300.0
+    release.set()
+    await asyncio.gather(following, last)
 
 
 @pytest.mark.asyncio
 async def test_cancelled_queued_waiter_cleans_up_without_releasing_holder_lock() -> None:
-    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, SessionQueue
+    from litellm.proxy.mcp_server.scope_challenge import MCPHeaderDeadline, session_turn
 
-    queue: Final = SessionQueue()
+    holders: Final[dict[str, MCPHeaderDeadline]] = {}
     session_lock: Final = asyncio.Lock()
     holder_acquired: Final = asyncio.Event()
     release_holder: Final = asyncio.Event()
@@ -1152,13 +1150,13 @@ async def test_cancelled_queued_waiter_cleans_up_without_releasing_holder_lock()
     waiter_deadline: Final = MCPHeaderDeadline()
 
     async def holder() -> None:
-        async with queue.turn(session_lock, holder_deadline, None):
+        async with session_turn(session_lock, holders, "session", holder_deadline):
             holder_deadline.extend(60.0, listing=False)
             holder_acquired.set()
             await release_holder.wait()
 
     async def waiter() -> None:
-        async with queue.turn(session_lock, waiter_deadline, None):
+        async with session_turn(session_lock, holders, "session", waiter_deadline):
             pass
 
     holder_task: Final = asyncio.create_task(holder())

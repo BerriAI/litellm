@@ -4059,7 +4059,7 @@ async def test_stateful_mcp_lock_does_not_leak_when_auth_context_missing():
         assert session_id not in mcp_server._stateful_session_locks, (
             "lock entry must be cleaned up for untracked stateful session"
         )
-        assert session_id not in mcp_server._stateful_session_queues
+        assert session_id not in mcp_server._stateful_session_holders
     finally:
         mcp_server._stateful_session_auth_contexts.pop(session_id, None)
         mcp_server._stateful_session_owners.pop(session_id, None)
@@ -12702,86 +12702,6 @@ async def test_stateful_cancellation_does_not_wait_for_call_or_change_its_auth(p
                     if not task.done():
                         task.cancel()
                         await asyncio.gather(task, return_exceptions=True)
-    finally:
-        mcp_server._remove_stateful_session_tracking(session_id)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("padding", [0, 10_000])
-@pytest.mark.parametrize(("cancelled", "reaches_the_server"), [("write", False), ("other", True)])
-async def test_cancelled_call_queued_behind_a_slow_one_never_runs(
-    padding: int, cancelled: str, reaches_the_server: bool
-) -> None:
-    from litellm.proxy.mcp_server import server as mcp_server
-
-    session_id: Final = "queued-cancellation-session"
-    owner: Final = UserAPIKeyAuth(api_key="owner-key", user_id="owner")
-    lock: Final = asyncio.Lock()
-    mcp_server._stateful_session_auth_contexts[session_id] = mcp_server.MCPAuthenticatedUser(user_api_key_auth=owner)
-    mcp_server._stateful_session_owners[session_id] = mcp_server._owner_fingerprint_for(owner)
-    mcp_server._stateful_session_locks[session_id] = lock
-    seen: Final[list[str]] = []
-
-    async def handle(scope, receive, send):
-        body = b""
-        while True:
-            message = await receive()
-            body += message.get("body", b"")
-            if not message.get("more_body", False):
-                break
-        seen.append(json.loads(body)["method"])
-
-    def post(payload: dict[str, object]) -> "asyncio.Task[None]":
-        body: Final = json.dumps(payload).encode()
-        chunks: Final = [body[i : i + 4096] for i in range(0, len(body), 4096)]
-        messages: Final = iter(
-            {"type": "http.request", "body": chunk, "more_body": i < len(chunks) - 1} for i, chunk in enumerate(chunks)
-        )
-        scope: Final = {
-            "type": "http",
-            "method": "POST",
-            "path": "/mcp",
-            "headers": [(b"mcp-session-id", session_id.encode())],
-        }
-
-        async def receive():
-            return next(messages)
-
-        return asyncio.create_task(mcp_server.handle_streamable_http_mcp(scope, receive, AsyncMock()))
-
-    try:
-        with (
-            patch.object(
-                mcp_server,
-                "extract_mcp_auth_context",
-                new_callable=AsyncMock,
-                return_value=(owner, None, None, None, None, {}),
-            ),
-            patch.object(mcp_server, "_SESSION_MANAGERS_INITIALIZED", True),
-            patch.object(mcp_server.session_manager_stateful, "handle_request", side_effect=handle),
-            patch.object(mcp_server.session_manager_stateful, "_server_instances", {session_id: MagicMock()}),
-        ):
-            async with lock:
-                write: Final = post(
-                    {
-                        "method": "tools/call",
-                        "params": {"name": "write", "arguments": {"text": "x" * padding}},
-                        "jsonrpc": "2.0",
-                        "id": "write",
-                    }
-                )
-                for _ in range(100):
-                    await asyncio.sleep(0.01)
-                    if lock._waiters:
-                        break
-                await asyncio.wait_for(
-                    post({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": cancelled}}),
-                    timeout=2.0,
-                )
-                assert seen == ["notifications/cancelled"]
-            outcome: Final = (await asyncio.gather(write, return_exceptions=True))[0]
-        assert seen[1:] == (["tools/call"] if reaches_the_server else [])
-        assert isinstance(outcome, HTTPException) is not reaches_the_server
     finally:
         mcp_server._remove_stateful_session_tracking(session_id)
 

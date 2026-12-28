@@ -7,7 +7,6 @@ import contextlib
 from collections.abc import AsyncGenerator, Callable, Mapping
 from typing import TYPE_CHECKING, Final, TypeVar
 
-from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -43,24 +42,6 @@ def request_method(body: bytes) -> str | None:
     return method if isinstance(method, str) else None
 
 
-def _request_id(value: object) -> str | int | None:
-    return value if isinstance(value, (str, int)) and not isinstance(value, bool) else None
-
-
-def request_id(body: bytes) -> str | int | None:
-    try:
-        return _request_id(_REQUEST.validate_json(body).get("id"))
-    except ValidationError:
-        return None
-
-
-def cancelled_request_id(body: bytes) -> str | int | None:
-    try:
-        return _request_id(_REQUEST.validate_python(_REQUEST.validate_json(body).get("params")).get("requestId"))
-    except ValidationError:
-        return None
-
-
 def is_tool_call_request(body: bytes) -> bool:
     return request_method(body) == "tools/call"
 
@@ -73,12 +54,16 @@ HEADER_DEADLINE_KEY: Final = "litellm.mcp.header_deadline"
 
 
 class MCPHeaderDeadline:
-    """When a request that has sent no response headers fails: 30s after it arrives, or 30s past the work it waits for."""
+    """When a request that has sent no response headers fails: 30s after it arrives, or 30s past the work it waits for.
+
+    A call that answers within 30s keeps its session busy without giving the requests behind it more time.
+    """
 
     def __init__(self) -> None:
         self._initial = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
         self._own_end = self._initial
         self._has_upstream_timeout = False
+        self._answered_in_time = False
         self._holder: Callable[[], MCPHeaderDeadline | None] | None = None
 
     @property
@@ -90,7 +75,7 @@ class MCPHeaderDeadline:
 
     @property
     def extended(self) -> bool:
-        return self.end > self._initial
+        return not self._answered_in_time and self.end > self._initial
 
     def extend(self, timeout: float, *, listing: bool = False) -> None:
         now: Final = asyncio.get_running_loop().time()
@@ -104,8 +89,9 @@ class MCPHeaderDeadline:
         self._holder = holder
 
     def start_turn(self) -> None:
-        if self.extended:
-            self._own_end = asyncio.get_running_loop().time() + _HEADER_TIMEOUT
+        now: Final = asyncio.get_running_loop().time()
+        if now >= self._initial:
+            self._own_end = now + _HEADER_TIMEOUT
         self._holder = None
 
     async def wait(self, ready: asyncio.Future[_T]) -> _T:
@@ -116,49 +102,23 @@ class MCPHeaderDeadline:
                 raise asyncio.TimeoutError
             # The end can move while we sleep, but never to less than 30s from now.
             await asyncio.wait({ready}, timeout=min(remaining, _HEADER_TIMEOUT))
+        self._answered_in_time = loop.time() < self._initial
         return ready.result()
 
 
-class SessionQueue:
-    """One session's requests, which run one at a time.
-
-    A request queued behind a slow call waits as long as that call may take, and never runs once its client cancels it.
-    """
-
-    def __init__(self) -> None:
-        self._holder: MCPHeaderDeadline | None = None
-        self._waiting: dict[str | int, MCPHeaderDeadline] = {}  # mutable-ok: only requests waiting right now
-        self._cancelled: set[MCPHeaderDeadline] = set()  # mutable-ok: only requests waiting right now
-
-    @contextlib.asynccontextmanager
-    async def turn(
-        self, lock: asyncio.Lock, deadline: MCPHeaderDeadline | None, request_id: str | int | None
-    ) -> AsyncGenerator[None]:
-        request: Final = MCPHeaderDeadline() if deadline is None else deadline
-        if lock.locked():
-            request.queue_behind(lambda: self._holder)
-        if request_id is not None:
-            self._waiting[request_id] = request
-        try:
-            await lock.acquire()
-        finally:
-            if request_id is not None and self._waiting.get(request_id) is request:
-                del self._waiting[request_id]
-            cancelled: Final = request in self._cancelled
-            self._cancelled.discard(request)
-        try:
-            if cancelled:
-                raise HTTPException(status_code=504, detail="MCP request was cancelled before it started")
-            request.start_turn()
-            self._holder = request
-            yield
-        finally:
-            lock.release()
-
-    def cancel(self, request_id: str | int | None) -> None:
-        waiting: Final = self._waiting.get(request_id) if request_id is not None else None
-        if waiting is not None:
-            self._cancelled.add(waiting)
+@contextlib.asynccontextmanager
+async def session_turn(
+    lock: asyncio.Lock,
+    holders: dict[str, MCPHeaderDeadline],  # mutable-ok: records whose turn it is
+    session_id: str,
+    deadline: MCPHeaderDeadline | None,
+) -> AsyncGenerator[None]:
+    turn: Final = MCPHeaderDeadline() if deadline is None else deadline
+    turn.queue_behind(lambda: holders.get(session_id))
+    async with lock:
+        turn.start_turn()
+        holders[session_id] = turn
+        yield
 
 
 def header_deadline(scope: Mapping[str, object]) -> MCPHeaderDeadline | None:
