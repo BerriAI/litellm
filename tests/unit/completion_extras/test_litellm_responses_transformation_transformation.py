@@ -258,3 +258,52 @@ def test_translate_responses_chunk_passthrough_chat_completion_chunk():
     assert result.choices[0].delta.content == "Hi! How can I help?"
     assert result.choices[0].finish_reason is None
 
+
+
+def test_transform_request_strips_azure_auth_params_from_extra_body():
+    """Azure Entra auth params parked in extra_body must not reach the
+    upstream Responses request body, from either extra_body source."""
+    handler = LiteLLMResponsesTransformationHandler()
+
+    class MockLoggingObj:
+        pass
+
+    result = handler.transform_request(
+        model="gpt-5.4",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {"azure_ad_token": "eyJ...", "custom_key": "kept"}
+        },
+        litellm_params={
+            "custom_llm_provider": "azure",
+            "azure_ad_token": "eyJ...",
+            "extra_body": {"client_secret": "secret", "other_key": "also-kept"},
+        },
+        headers={},
+        litellm_logging_obj=MockLoggingObj(),
+    )
+
+    assert result["extra_body"] == {"other_key": "also-kept", "custom_key": "kept"}
+    # Top-level auth fields stay intact for header generation downstream.
+    assert result["azure_ad_token"] == "eyJ..."
+
+
+def test_transform_request_strips_azure_auth_params_for_azure_model_prefix():
+    """Without an explicit provider, an azure/ model prefix still strips."""
+    handler = LiteLLMResponsesTransformationHandler()
+
+    class MockLoggingObj:
+        pass
+
+    result = handler.transform_request(
+        model="azure/gpt-5.4",
+        messages=[{"role": "user", "content": "hi"}],
+        optional_params={
+            "extra_body": {"tenant_id": "t", "client_id": "c", "custom_key": "kept"}
+        },
+        litellm_params={},
+        headers={},
+        litellm_logging_obj=MockLoggingObj(),
+    )
+
+    assert result["extra_body"] == {"custom_key": "kept"}
