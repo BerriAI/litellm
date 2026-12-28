@@ -858,6 +858,8 @@ def anthropic_messages_handler(
         # This is set in the async wrapper above when stream=True is converted to stream=False
         if kwargs.get("_websearch_interception_converted_stream", False):
             litellm_logging_obj.model_call_details["websearch_interception_converted_stream"] = True
+        else:
+            litellm_logging_obj.model_call_details["websearch_interception_converted_stream"] = False
 
     if litellm_params.mock_response and isinstance(litellm_params.mock_response, str):
         return mock_response(

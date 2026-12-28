@@ -66,6 +66,7 @@ from litellm.llms.bedrock.common_utils import (
     strip_bedrock_runtime_route_suffix,
 )
 from litellm.llms.openai.responses.transformation import OpenAIResponsesAPIConfig
+from litellm.responses.additional_tools import additional_tools_in_input
 from litellm.secret_managers.main import get_secret_str
 from litellm.types.llms.bedrock import AwsAuthParams
 from litellm.types.llms.openai import ResponseInputParam, ResponsesAPIOptionalRequestParams
@@ -230,14 +231,32 @@ def _with_tools_dropped(
     return {**without_tools, "tools": list(kept)} if kept else without_tools
 
 
+def _tool_choice_without_dropped_tools(tool_choice: object, dropped_types: Sequence[str]) -> object | None:
+    choice: Final = _json_object(tool_choice)
+    if choice is None:
+        return tool_choice
+    if choice.get("type") in dropped_types:
+        return None
+    allowed: Final = _as_object_sequence(choice.get("tools"))
+    if choice.get("type") != "allowed_tools" or allowed is None:
+        return tool_choice
+    kept: Final = [tool for tool in allowed if _web_search_type(tool) not in dropped_types]
+    if len(kept) == len(allowed):
+        return tool_choice
+    return {**choice, "tools": kept} if kept else None
+
+
 def _without_tool_choice_the_dropped_tools_leave_unusable(
-    params: Mapping[str, object], dropped_types: Sequence[str]
+    params: Mapping[str, object], dropped_types: Sequence[str], input: object
 ) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
-    tool_choice: Final = _json_object(params.get("tool_choice"))
-    names_dropped_tool: Final = tool_choice is not None and tool_choice.get("type") in dropped_types
-    if "tools" in params and not names_dropped_tool:
-        return dict(params)
-    return {key: value for key, value in params.items() if key != "tool_choice"}
+    tool_choice: Final = _tool_choice_without_dropped_tools(params.get("tool_choice"), dropped_types)
+    has_usable_tool: Final = "tools" in params or any(
+        _web_search_type(tool) is None for tool in additional_tools_in_input(input)
+    )
+    without_tool_choice: Final = {key: value for key, value in params.items() if key != "tool_choice"}
+    if has_usable_tool and tool_choice is not None:
+        return {**without_tool_choice, "tool_choice": tool_choice}
+    return without_tool_choice
 
 
 def _as_object_sequence(value: object) -> Sequence[object] | None:
@@ -274,7 +293,7 @@ def _web_search_types_drop_params_may_drop(params: Mapping[str, object], drop_pa
 
 
 def _without_web_search_the_region_rejects(
-    params: Mapping[str, object], region: str | None, dropped_types: Sequence[str]
+    params: Mapping[str, object], region: str | None, dropped_types: Sequence[str], input: object
 ) -> dict[str, object]:  # mutable-ok: becomes the request params handed to the OpenAI transform
     tools: Final = _as_object_sequence(params.get("tools")) if dropped_types else None
     if tools is None or region is None or region in BEDROCK_RUNTIME_WEB_SEARCH_REGIONS:
@@ -287,6 +306,7 @@ def _without_web_search_the_region_rejects(
             BEDROCK_RUNTIME_SUPPORTED_RESPONSE_TOOL_TYPES - {"web_search"},
         ),
         dropped_types,
+        input,
     )
 
 
@@ -512,7 +532,7 @@ class BedrockOpenAIResponsesConfig(BaseAWSLLM, OpenAIResponsesAPIConfig):
             model=_without_chat_completions_route(model),
             input=normalized_input,
             response_api_optional_request_params=_without_web_search_the_region_rejects(
-                response_api_optional_request_params, source_region, droppable_web_search
+                response_api_optional_request_params, source_region, droppable_web_search, normalized_input
             ),
             litellm_params=litellm_params,
             headers=headers,

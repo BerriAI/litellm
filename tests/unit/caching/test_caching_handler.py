@@ -4578,6 +4578,46 @@ def test_sync_cached_stream_keeps_response_text_out_of_original_response(monkeyp
     assert "ZEBRA" not in str(recorder.cache_hit_original_responses[0]), recorder.cache_hit_original_responses
 
 
+class _VectorCountingTextRenders(list[float]):
+    def __init__(self, values: list[float]) -> None:
+        super().__init__(values)
+        self.text_renders = 0
+
+    def __repr__(self) -> str:
+        self.text_renders += 1
+        return super().__repr__()
+
+
+class _StoreHoldingOneEmbeddingEntry(InMemoryCache):
+    def __init__(self, entry: dict[str, object]) -> None:
+        super().__init__()
+        self._entry: Final = entry
+
+    def get_cache(self, key: str, **kwargs: object) -> object:
+        return self._entry
+
+
+def test_sync_embedding_cache_hit_renders_each_cached_vector_to_text_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    vector: Final = _VectorCountingTextRenders([0.25, 0.5])
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(
+        {
+            "object": "list",
+            "model": "text-embedding-3-small",
+            "data": [{"object": "embedding", "index": 0, "embedding": vector}],
+            "usage": {"prompt_tokens": 1, "total_tokens": 1},
+        }
+    )
+    monkeypatch.setattr(litellm, "cache", cache)
+    monkeypatch.setattr(litellm, "callbacks", [])
+
+    hit: Final = embedding(model="text-embedding-3-small", input=["hello"], caching=True)
+
+    assert hit._hidden_params["cache_hit"] is True
+    assert hit.data[0]["embedding"] is vector
+    assert vector.text_renders == 1, f"a sync cache hit turned the cached vector into text {vector.text_renders} times"
+
+
 @pytest.mark.asyncio
 async def test_cached_async_text_completion_stream_replays_text_completion_chunks(monkeypatch) -> None:
     monkeypatch.setattr(litellm, "cache", Cache(type="local"))
@@ -4654,3 +4694,39 @@ async def test_cached_async_text_completion_stream_keeps_cache_headers_and_logs_
     assert hit._hidden_params["cache_key"]
     assert logged_on_disconnect is True
     assert logged.cache_hits == [False, True]
+
+
+def test_sync_cache_hit_that_fails_to_convert_keeps_the_cached_entry_in_original_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entry_with_unreadable_usage: Final = {
+        "object": "list",
+        "model": "text-embedding-3-small",
+        "data": [{"object": "embedding", "index": 0, "embedding": [0.25, 0.5]}],
+        "usage": "not a usage object",
+    }
+    cache: Final = Cache(type=LiteLLMCacheType.LOCAL)
+    cache.cache = _StoreHoldingOneEmbeddingEntry(entry_with_unreadable_usage)
+    monkeypatch.setattr(litellm, "cache", cache)
+    logging_obj: Final = LiteLLMLogging(
+        model="text-embedding-3-small",
+        messages=[],
+        stream=False,
+        call_type="embedding",
+        start_time=datetime.now(),
+        litellm_call_id="failed-conversion",
+        function_id="failed-conversion",
+    )
+    handler: Final = LLMCachingHandler(original_function=embedding, request_kwargs={}, start_time=datetime.now())
+
+    with pytest.raises(Exception, match="Invalid response object"):
+        handler.sync_get_cache(
+            model="text-embedding-3-small",
+            original_function=embedding,
+            logging_obj=logging_obj,
+            start_time=datetime.now(),
+            call_type="embedding",
+            kwargs={"model": "text-embedding-3-small", "input": ["hello"], "caching": True},
+        )
+
+    assert logging_obj.model_call_details["original_response"] == str(entry_with_unreadable_usage)

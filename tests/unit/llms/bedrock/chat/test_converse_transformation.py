@@ -16499,3 +16499,20 @@ async def test_a_fake_streamed_converse_reply_is_billed_at_the_latency_bedrock_s
     assert chunks[-1].usage.cost == pytest.approx(
         9 * row["input_cost_per_token_latency_optimized"] + 12 * row["output_cost_per_token_latency_optimized"]
     )
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-luna",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.6-terra",
+        "arn:aws:bedrock:ap-south-1:123456789012:inference-profile/in.openai.gpt-5.5",
+        "in.openai.gpt-5.5",
+        "ap-south-1/in.openai.gpt-5.5",
+    ],
+)
+def test_india_openai_profile_keeps_the_converse_route_its_us_profile_has(model: str) -> None:
+    us_model: Final = model.replace("ap-south-1", "us-east-1").replace("in.openai", "us.openai")
+    assert BedrockModelInfo.get_bedrock_route(us_model) == "converse"
+    assert BedrockModelInfo.get_bedrock_route(f"bedrock/{model}") == "converse"
+    assert BedrockModelInfo.get_bedrock_route(model) == "converse"
