@@ -1,6 +1,6 @@
 import json
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Final
 from unittest.mock import AsyncMock
 
@@ -277,6 +277,7 @@ class _FakePrisma:
         )
         self.writer_db = self.db
         self.lose_commit_response = lose_commit_response
+        self.tx_duration = timedelta(0)
         self.tx_count = 0
         self.locks: list[str] = []
 
@@ -284,13 +285,17 @@ class _FakePrisma:
         return data
 
     @asynccontextmanager
-    async def tx(self):
+    async def tx(self, *, timeout: timedelta = timedelta(seconds=5), max_wait: timedelta = timedelta(seconds=2)):
         self.tx_count += 1
         tx = _Tx(self.db)
         users = dict(self.db.litellm_usertable.rows)
         organization_memberships = list(self.db.litellm_organizationmembership.rows)
         try:
+            if self.tx_duration > max_wait:
+                raise RuntimeError("no connection became free in time")
             yield tx
+            if self.tx_duration > timeout:
+                raise RuntimeError("the transaction ran out of time")
         except BaseException:
             self.db.litellm_usertable.rows = users
             self.db.litellm_organizationmembership.rows = organization_memberships
@@ -925,11 +930,12 @@ async def test_strict_bulk_create_row_refused_for_its_organization_uses_no_licen
 
 
 class _LaggingReplica:
-    """The same database, where organizations created a moment ago have not arrived yet."""
+    """The same database, where the latest changes to organizations and teams have not arrived yet."""
 
-    def __init__(self, writer: _Db) -> None:
+    def __init__(self, writer: _Db, teams: list[LiteLLM_TeamTable] | None = None) -> None:
         self._writer = writer
         self.litellm_organizationtable = _OrganizationTable(frozenset())
+        self.litellm_teamtable = _TeamTable(teams or [])
 
     def __getattr__(self, name: str) -> object:
         return getattr(self._writer, name)
@@ -947,6 +953,31 @@ async def test_strict_bulk_create_finds_an_organization_the_read_replica_does_no
 
     assert [(row.success, row.error) for row in response.data] == [(True, None)]
     assert prisma.writer_db.litellm_organizationmembership.saved() == {("u1", "org-a", "internal_user")}
+
+
+@pytest.mark.asyncio
+async def test_strict_bulk_create_uses_the_organization_a_team_moved_into_before_the_read_replica_shows_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prisma: Final = _FakePrisma(teams=[_org_team()], organization_ids=frozenset({"org-a"}))
+    prisma.db = _LaggingReplica(prisma.writer_db, teams=[_team("t-a")])
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+
+    response: Final = await _run(prisma, [{"user_id": "u1", "teams": ["t-a"]}])
+
+    assert [(row.success, row.teams, row.error) for row in response.data] == [(True, ("t-a",), None)]
+    assert prisma.writer_db.litellm_organizationmembership.saved() == {("u1", "org-a", "internal_user")}
+
+
+@pytest.mark.asyncio
+async def test_strict_bulk_create_waits_for_a_slow_database(monkeypatch: pytest.MonkeyPatch) -> None:
+    prisma: Final = _FakePrisma(organization_ids=frozenset({"org-a"}))
+    prisma.tx_duration = timedelta(seconds=30)
+    monkeypatch.setitem(proxy_server.general_settings, "strict_organization_membership", True)
+
+    response: Final = await _run(prisma, [{"user_id": "u1", "organizations": ["org-a"]}])
+
+    assert [(row.success, row.error) for row in response.data] == [(True, None)]
 
 
 @pytest.mark.asyncio

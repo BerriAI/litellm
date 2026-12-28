@@ -8,7 +8,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from itertools import chain
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, TypeVar
@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     from litellm.proxy.common_utils.user_api_key_cache import UserApiKeyCache
 
 BULK_NEW_USER_CONCURRENCY: Final = 10
+_BATCH_TX_TIMEOUT: Final = timedelta(seconds=60)
 
 TeamRole: TypeAlias = Literal["user", "admin"]
 KeyGenerator: TypeAlias = Callable[..., Awaitable[object]]
@@ -322,10 +323,13 @@ async def _existing_user_conflicts(
     )
 
 
-async def _load_teams(prisma_client: PrismaClient, team_ids: frozenset[str]) -> Mapping[str, LiteLLM_TeamTable]:
+async def _load_teams(
+    prisma_client: PrismaClient, team_ids: frozenset[str], use_writer: bool
+) -> Mapping[str, LiteLLM_TeamTable]:
     if not team_ids:
         return MappingProxyType({})
-    rows: Final = await TeamRepository(prisma_client).table.find_many(where={"team_id": {"in": sorted(team_ids)}})
+    team_table: Final = TeamRepository(prisma_client, use_writer=use_writer).table
+    rows: Final = await team_table.find_many(where={"team_id": {"in": sorted(team_ids)}})
     return MappingProxyType({row.team_id: LiteLLM_TeamTable.model_validate(row.model_dump()) for row in rows})
 
 
@@ -354,7 +358,7 @@ async def _unusable_teams(
 ) -> tuple[Mapping[str, LiteLLM_TeamTable], Mapping[str, str]]:
     """Load every referenced team once and explain, per team id, why rows naming it cannot proceed."""
     team_ids: Final = frozenset(team.team_id for user in pending for team in user.teams)
-    teams: Final = await _load_teams(prisma_client, team_ids)
+    teams: Final = await _load_teams(prisma_client, team_ids, use_writer=strict)
     permission_errors: Final = await asyncio.gather(
         *(_team_permission_error(team, user_api_key_dict, strict, admin_scope) for team in teams.values())
     )
@@ -559,7 +563,7 @@ async def _insert_batch(
     if not memberships:
         await _user_table(prisma_client).create_many(data=payloads)
         return
-    async with prisma_client.tx() as tx:
+    async with prisma_client.tx(timeout=_BATCH_TX_TIMEOUT, max_wait=_BATCH_TX_TIMEOUT) as tx:
         await _user_tx_db(tx).create_many(data=payloads)
         await _organization_membership_tx_db(tx).create_many(data=memberships)
 
