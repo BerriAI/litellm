@@ -1340,15 +1340,14 @@ def is_request_body_safe(
             _reject_url_valued_fallback_target(target)
     for user_config_params in _iter_user_config_litellm_params(request_body.get("user_config")):
         _reject_client_chosen_federation(user_config_params, manages_deployments=manages_deployments)
-    if not admits_stored_credential_name:
-        _reject_user_config_credential_names(
-            request_body,
-            general_settings,
-            llm_router,
-            manages_deployments=manages_deployments,
-            opt_in_groups=opt_in_groups,
-            defer_model_checks=defer_model_checks,
-        )
+    _reject_user_config_credential_names(
+        {} if admits_stored_credential_name else request_body,
+        general_settings,
+        llm_router,
+        manages_deployments=manages_deployments,
+        opt_in_groups=opt_in_groups,
+        defer_model_checks=defer_model_checks,
+    )
     litellm_params: Final = _coerce_metadata_to_dict(request_body.get("litellm_params"))
     if litellm_params is not None:
         _reject_request_credential_params(litellm_params, manages_deployments=manages_deployments)
@@ -1612,33 +1611,24 @@ async def pre_db_read_auth_checks(
     )
     request.state.deferred_model_body_check = defer_model_checks  # rebind-ok: hand state to auth
     request.state.stored_credential_name_rejection = None  # rebind-ok: hand state to auth
-    body_fields: Final = request_fields_for_body_check(request, request_data)
-    body_model: Final = request_data.get("model") or _model_from_route_path(route) or ""
+    check_body: Final = partial(
+        is_request_body_safe,
+        request_body=request_fields_for_body_check(request, request_data),
+        general_settings=general_settings,
+        llm_router=llm_router,
+        model=request_data.get("model") or _model_from_route_path(route) or "",
+        route=route,
+        defer_model_checks=defer_model_checks,
+        defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+    )
     try:
-        is_request_body_safe(
-            request_body=body_fields,
-            general_settings=general_settings,
-            llm_router=llm_router,
-            model=body_model,
-            route=route,
-            defer_model_checks=defer_model_checks,
-            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-        )
+        check_body()
     except StoredCredentialNameRejected as rejection:
         if not defer_team_checks:
             raise
         # Only a proxy admin may name a stored credential, and the caller's role is known after the key lookup.
         request.state.stored_credential_name_rejection = str(rejection)  # rebind-ok: hand state to auth
-        is_request_body_safe(
-            request_body=body_fields,
-            general_settings=general_settings,
-            llm_router=llm_router,
-            model=body_model,
-            route=route,
-            defer_model_checks=defer_model_checks,
-            defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
-            admits_stored_credential_name=True,
-        )
+        check_body(admits_stored_credential_name=True)
 
     # Check 3. Check if IP address is allowed
     is_valid_ip, passed_in_ip = _check_valid_ip(
