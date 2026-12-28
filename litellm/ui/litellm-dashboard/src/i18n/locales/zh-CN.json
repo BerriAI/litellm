@@ -531,11 +531,8 @@
         "unmatched": "未匹配",
         "removed": "已移除"
       },
-      "accounts": "账户",
-      "accountsFailed_one": "账户，{{count}} 个失败",
-      "accountsFailed_other": "账户，{{count}} 个失败",
-      "sync": "同步",
-      "syncAccount": "同步 {{name}}",
+      "accounts": "云账户",
+      "sync": "立即扫描",
       "pause": "暂停",
       "resume": "恢复",
       "scanning": "扫描",
@@ -567,29 +564,29 @@
         "days": "{{count}} 天前"
       },
       "status": {
-        "synced": "{{ago}}已同步",
-        "syncing": "正在同步",
+        "synced": "{{ago}}已扫描",
+        "syncing": "正在扫描",
         "paused": "已暂停",
-        "neverSynced": "尚未同步",
-        "cancelled": "同步已取消",
+        "neverSynced": "尚未扫描",
+        "cancelled": "扫描已取消",
         "throttled": "请求受限，{{time}} 重试",
         "autoPaused": {
           "limit": "已暂停：智能体过多",
-          "crash": "已暂停：同步反复崩溃"
+          "crash": "已暂停：扫描反复崩溃"
         }
       },
       "failure": {
         "denied": "访问被拒绝",
         "throttled": "请求受限",
-        "timeout": "同步超时",
+        "timeout": "扫描超时",
         "invalid": "无法读取云端响应",
         "scope": "未找到账户或项目",
         "limit": "智能体过多",
-        "crash": "同步崩溃",
+        "crash": "扫描崩溃",
         "internal": "网关错误",
         "transient": "云服务不可用"
       },
-      "queued": "将于 {{time}} 同步",
+      "queued": "将于 {{time}} 扫描",
       "errors": {
         "invalid_input": "网关拒绝了请求",
         "scanning_stopped": "扫描已关闭",
@@ -611,6 +608,13 @@
         "noMatch": "没有匹配的智能体",
         "scanning": "正在扫描你的账户",
         "scanFailed": "无法扫描你的账户"
+      },
+      "accountsHint": "LiteLLM 会扫描这些账户中的智能体。",
+      "problem": {
+        "one": "无法扫描 {{name}}",
+        "many": "无法扫描 {{count}} 个账户",
+        "denied": "访问被拒绝。请检查凭据 {{credential}} 是否有权列出智能体。",
+        "view": "查看账户"
       }
     },
     "killSwitchConfig": {

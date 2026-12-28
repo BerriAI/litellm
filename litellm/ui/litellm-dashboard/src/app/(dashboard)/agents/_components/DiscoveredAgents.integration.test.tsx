@@ -20,6 +20,7 @@ const aws = {
   region: "us-east-1",
   project: null,
   name: "AWS Production",
+  credential_name: "aws-production",
   scope: "111122223333/us-east-1",
   state: "active",
   revision: 1,
@@ -42,6 +43,7 @@ const azure = {
   region: null,
   project: "finance",
   name: "Azure Finance",
+  credential_name: "azure-finance",
   scope: "contoso/finance",
 };
 const vertex = {
@@ -52,6 +54,7 @@ const vertex = {
   region: "us-central1",
   project: "contoso-ml",
   name: "Vertex Support",
+  credential_name: "vertex-support",
   scope: "contoso-ml/us-central1",
 };
 const never = { ...aws, result: null, successful_finish: null, attempted: null };
@@ -415,9 +418,22 @@ describe("Loading the list", () => {
     open();
     await rowOf("a");
     server.answer = () => Response.json({ detail: "no" }, { status });
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Scan now" }));
     expect(await screen.findByText("You no longer have access")).toBeVisible();
     expect(screen.queryByText("a", { selector: "span[title]" })).not.toBeInTheDocument();
+  });
+
+  it("closes the accounts panel when access is lost, so the message is not behind it", async () => {
+    const server = serve({ listed: many });
+    open();
+    await rowOf("a");
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Cloud accounts" }));
+    await user.click(await screen.findByRole("button", { name: /^Actions for / }));
+    server.answer = () => failure("unavailable", 401);
+    await user.click(await screen.findByRole("menuitem", { name: "Scan now" }));
+    expect(await screen.findByText("You no longer have access")).toBeVisible();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
 
@@ -469,7 +485,7 @@ describe("Before there is anything to show", () => {
     open();
     expect(await screen.findByText("Couldn't scan your accounts")).toBeVisible();
     const table = screen.getByRole("table");
-    await userEvent.setup().click(within(table).getByRole("button", { name: "Accounts" }));
+    await userEvent.setup().click(within(table).getByRole("button", { name: "Cloud accounts" }));
     expect(within(await screen.findByRole("dialog")).getByText("Access denied")).toBeVisible();
   });
 
@@ -485,7 +501,7 @@ describe("Scanning from the table", () => {
     const server = serve({ sources: [aws, { ...azure, state: "paused" }, vertex], listed: [agent("a")] });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Scan now" }));
     await waitFor(() =>
       expect(server.requests.filter((r) => r.endsWith("/sync"))).toEqual([
         "POST /sources/aws/sync",
@@ -505,7 +521,7 @@ describe("Scanning from the table", () => {
     });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
+    await userEvent.setup().click(screen.getByRole("button", { name: "Scan now" }));
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith(words));
   });
 
@@ -517,8 +533,8 @@ describe("Scanning from the table", () => {
     });
     open();
     await rowOf("a");
-    await userEvent.setup().click(screen.getByRole("button", { name: "Sync" }));
-    const words = `Will sync at ${new Date(later).toLocaleTimeString()}`;
+    await userEvent.setup().click(screen.getByRole("button", { name: "Scan now" }));
+    const words = `Will scan at ${new Date(later).toLocaleTimeString()}`;
     await waitFor(() => expect(toast.info).toHaveBeenCalledWith(words));
   });
 
@@ -526,7 +542,7 @@ describe("Scanning from the table", () => {
     serve({ stopped: true, listed: [agent("a")] });
     open();
     expect(await screen.findByRole("alert")).toHaveTextContent("Scanning is off");
-    expect(screen.getByRole("button", { name: "Sync" })).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("button", { name: "Scan now" })).toHaveAttribute("aria-disabled", "true");
     await userEvent.setup().click(screen.getByRole("button", { name: "Turn on" }));
     await waitFor(() => expect(screen.queryByText("Scanning is off")).not.toBeInTheDocument());
   });
@@ -535,11 +551,11 @@ describe("Scanning from the table", () => {
     serve({ stopped: true, listed: [agent("a")] });
     open({ canWrite: false });
     await rowOf("a");
-    expect(screen.queryByRole("button", { name: /^(Sync|Turn on|Add )/ })).not.toBeInTheDocument();
-    await userEvent.setup().click(screen.getByRole("button", { name: "Accounts" }));
+    expect(screen.queryByRole("button", { name: /^(Scan now|Turn on|Add )/ })).not.toBeInTheDocument();
+    await userEvent.setup().click(screen.getByRole("button", { name: "Cloud accounts" }));
     const panel = await screen.findByRole("dialog");
     expect(within(panel).queryByRole("switch")).not.toBeInTheDocument();
-    expect(within(panel).queryByRole("button", { name: /Sync|Pause|Resume/ })).not.toBeInTheDocument();
+    expect(within(panel).queryByRole("button", { name: /Actions for|Scan now|Pause|Resume/ })).not.toBeInTheDocument();
   });
 
   it("is worded in Chinese", async () => {
@@ -548,8 +564,44 @@ describe("Scanning from the table", () => {
     serve({ listed: [agent("a")] });
     open();
     await rowOf("a");
-    expect(screen.getByRole("button", { name: "同步" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "立即扫描" })).toBeVisible();
     expect(screen.getByRole("textbox", { name: "搜索智能体或账户" })).toBeVisible();
+  });
+});
+
+describe("Accounts that could not be read", () => {
+  const broken = (over: object, error: string) => ({ ...over, result: "failed", error, stale: "failed" });
+
+  it.each([
+    ["one account", [broken(aws, "timeout"), azure], ["Couldn't scan AWS Production", "Scan timed out"]],
+    [
+      "a denied account",
+      [broken(aws, "denied")],
+      ["Access denied. Check that the aws-production credential can list agents."],
+    ],
+    [
+      "several accounts",
+      [broken(aws, "denied"), broken(azure, "timeout"), vertex],
+      ["Couldn't scan 2 accounts", "AWS Production, Azure Finance"],
+    ],
+  ])("are named in an alert for %s, which opens the accounts", async (_, sources, words) => {
+    serve({ sources, listed: [agent("a")] });
+    open();
+    const alert = await screen.findByRole("alert");
+    for (const text of words) expect(alert).toHaveTextContent(text);
+    await userEvent.setup().click(within(alert).getByRole("button", { name: "View accounts" }));
+    expect(await screen.findByRole("dialog", { name: "Cloud accounts" })).toBeVisible();
+  });
+
+  it("drops the alert once nothing is failing", async () => {
+    const server = serve({ sources: [broken(aws, "timeout")], listed: [agent("a")] });
+    open();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Couldn't scan AWS Production");
+    server.sources = [aws];
+    const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 10 * 60_000);
+    fireEvent(document, new Event("visibilitychange"));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    clock.mockRestore();
   });
 });
 
