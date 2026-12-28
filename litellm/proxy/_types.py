@@ -828,6 +828,7 @@ class LiteLLMRoutes(enum.Enum):
         "/spend/logs/v2",
         "/spend/logs/ui",
         "/spend/logs/ui/{request_id}",
+        "/spend/logs/ui/{request_id:path}",
         "/spend/logs/session/ui",
         "/key/spend/report",
         "/user/spend/report",
@@ -3362,6 +3363,10 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
     mcp_remove_single_server_prefix: bool = Field(
         default=False,
         description="When true, single-server MCP gateway endpoints (/mcp/{server} and /{server}/mcp) omit the LiteLLM server prefix from listed tool, prompt, resource, and resource-template names. Aggregate /mcp, x-mcp-servers header-scoped requests, multi-server selections, access-group endpoints, and /mcp/proxy keep prefixes. Off by default.",
+    )
+    mcp_user_permissions_mode: Literal["additive", "restrictive"] | None = Field(
+        None,
+        description="How a user's MCP grants combine with their team's: 'additive' adds the user's servers, toolsets, access groups and tools to what the team grants, while 'restrictive' (also when unset) lets them only narrow it. The key's own scope, and the limits of the end user, the agent, and the key's organization, still apply. With 'additive', a proxy admin sees every server, unless their key or sign-in session is limited to a team or to specific servers. When require_key_mcp_access_defined is on, a key with no MCP grants of its own gets none of its user's either.",
     )
     require_key_mcp_access_defined: bool | None = Field(
         None,

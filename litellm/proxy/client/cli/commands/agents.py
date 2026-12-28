@@ -1129,6 +1129,7 @@ class _CopilotLimits(LiteLLMBaseModel):
     model_config = ConfigDict(frozen=True)
 
     max_output_tokens: int
+    max_context_window_tokens: int
 
 
 class _CopilotCapabilities(LiteLLMBaseModel):
@@ -1177,12 +1178,29 @@ def copilot_providers_path(env: Mapping[str, str], config: str, *, home: Callabl
     return root / f"{COPILOT_PROVIDERS_FILE_PREFIX}{hashlib.sha256(config.encode()).hexdigest()[:16]}.json"
 
 
+def _copilot_capabilities(model: ListedModel) -> _CopilotCapabilities | None:
+    """The output cap, with a context window that still holds the whole prompt beside it.
+
+    Copilot CLI sets the output cap aside from the context window before it sends anything, and for a model id it
+    knows it takes that window from its own catalog. A cap as large as the window leaves no room for the prompt, and
+    Copilot CLI then exits without sending a request. A model with no known prompt limit gets no cap.
+    """
+    if model.max_input_tokens is None or model.max_output_tokens is None:
+        return None
+    return _CopilotCapabilities(
+        limits=_CopilotLimits(
+            max_output_tokens=model.max_output_tokens,
+            max_context_window_tokens=model.max_input_tokens + model.max_output_tokens,
+        )
+    )
+
+
 def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> str:
     """The providers file that lists the proxy's models in Copilot CLI's /model picker.
 
     Copilot CLI runs apiKeyCommand for the key, so the file holds no secret: the command prints the key
     `lite copilot` already exports for the session. The output cap goes under capabilities, where Copilot CLI
-    only uses it to decide when to summarize a long session. As maxOutputTokens it would be sent as max_tokens
+    only uses it to decide when to summarize a long session, next to a context window that fits the prompt and the cap. As maxOutputTokens it would be sent as max_tokens
     on every request, and a provider rejects one above its own limit.
     """
     config: Final = _CopilotProviders(
@@ -1199,9 +1217,7 @@ def copilot_providers_config(base_url: str, models: Sequence[ListedModel]) -> st
                 id=m.id,
                 provider=COPILOT_PROVIDER_NAME,
                 maxPromptTokens=m.max_input_tokens,
-                capabilities=_CopilotCapabilities(limits=_CopilotLimits(max_output_tokens=m.max_output_tokens))
-                if m.max_output_tokens is not None
-                else None,
+                capabilities=_copilot_capabilities(m),
             )
             for m in models
         ),

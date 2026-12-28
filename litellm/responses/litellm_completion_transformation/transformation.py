@@ -533,6 +533,11 @@ def _responses_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
     )
 
 
+def _responses_audio_file_part(item: Mapping[str, object]) -> _ResponsesFilePart:
+    audio_format: Final = as_str_mapping(item.get("format"))
+    return _responses_file_part(item if audio_format is None else {**item, "format": audio_format.get("type")})
+
+
 def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | None:
     kind: Final = item.get("type")
     if kind in ("input_image", "image_url", "computer_screenshot") and any(key in item for key in ("image_url", "url")):
@@ -541,6 +546,8 @@ def decode_responses_media(item: Mapping[str, object]) -> _ResponsesMediaPart | 
         return image if (image_url if isinstance(image_url, str) else image_url["url"]) else None
     if kind == "input_audio" and "input_audio" in item:
         return _responses_audio_part(item)
+    if kind == "input_audio" and item.get("file_id"):
+        return _responses_audio_file_part(item)
     if kind in ("input_file", "file"):
         nested: Final = item.get("file")
         declared: Final = any(
@@ -1033,6 +1040,31 @@ def _reasoning_items_before_text_and_a_client_tool_call(input_items: Sequence[Ma
         if item.get("type") == "reasoning"
         and _is_assistant_text_item(following)
         and text_runs_end_in_a_client_tool_call[index + 1]
+    )
+
+
+def _reasoning_items_of_a_text_only_answer(input_items: Sequence[Mapping[str, object]]) -> frozenset[int]:
+    def _is_reasoning_or_text(item: Mapping[str, object]) -> bool:
+        return item.get("type") == "reasoning" or _is_assistant_text_item(item)
+
+    def _answer_ends_in_a_client_tool_call(rest_of_answer_does: bool, item: Mapping[str, object]) -> bool:
+        return rest_of_answer_does if _is_reasoning_or_text(item) else item.get("type") in _TOOL_CALL_ITEM_TYPES
+
+    def _text_follows_in_answer(text_follows_next_item: bool, item: Mapping[str, object]) -> bool:
+        return _is_assistant_text_item(item) or (item.get("type") == "reasoning" and text_follows_next_item)
+
+    answers_end_in_a_client_tool_call: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _answer_ends_in_a_client_tool_call, initial=False)
+    )[:0:-1]
+    text_follows_in_answer: Final[tuple[bool, ...]] = tuple(
+        accumulate(reversed(input_items), _text_follows_in_answer, initial=False)
+    )[:0:-1]
+    return frozenset(
+        index
+        for index, item in enumerate(input_items)
+        if item.get("type") == "reasoning"
+        and text_follows_in_answer[index]
+        and not answers_end_in_a_client_tool_call[index]
     )
 
 
@@ -2510,7 +2542,10 @@ class LiteLLMCompletionResponsesConfig:
         blocks to their history. It writes several blocks in a row with no step
         between them and rejects a turn resent without any of them, so its own
         turns keep every block. A turn an older Claude model wrote is still read
-        as one that may hold a remote MCP step.
+        as one that may hold a remote MCP step, except for a reasoning item of
+        an answer that is only text. That item is replayed the same with or without a
+        remote MCP tool, since this model also rejects a block it did not see on
+        an earlier turn of the same chat.
 
         ``target_writes_thinking_blocks_apart`` is on for a Claude model that
         does not bind thinking blocks. It never writes two of them in a row, so
@@ -2549,6 +2584,11 @@ class LiteLLMCompletionResponsesConfig:
                 if replay_reasoning and target_writes_thinking_blocks_apart
                 else frozenset[int]()
             )
+            reasoning_items_of_a_text_only_answer: Final = (
+                _reasoning_items_of_a_text_only_answer(input_items)
+                if replay_reasoning and request_has_remote_mcp and target_binds_thinking_blocks
+                else frozenset[int]()
+            )
             for index, (turn, _input) in enumerate(zip(turns, input_items, strict=True)):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
@@ -2576,6 +2616,7 @@ class LiteLLMCompletionResponsesConfig:
                     and request_has_remote_mcp
                     and target_binds_thinking_blocks
                     and _input.get("type") == "reasoning"
+                    and index not in reasoning_items_of_a_text_only_answer
                     and _are_written_by_a_model_that_does_not_bind_them(chat_completion_messages)
                 )
                 if (
