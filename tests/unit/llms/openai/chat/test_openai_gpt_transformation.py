@@ -1,6 +1,7 @@
 """
 Tests for OpenAI GPT transformation (litellm/llms/openai/chat/gpt_transformation.py)
 """
+
 import asyncio
 import base64
 import copy
@@ -61,9 +62,7 @@ class TestOpenAIGPTConfig:
         be included in supported params so it reaches OpenAI and SpendLogs.
         """
         # responses/gpt-4.1-mini should support 'user' just like gpt-4.1-mini
-        supported_params = self.config.get_supported_openai_params(
-            "responses/gpt-4.1-mini"
-        )
+        supported_params = self.config.get_supported_openai_params("responses/gpt-4.1-mini")
         assert "user" in supported_params
 
         supported_params = self.config.get_supported_openai_params("responses/gpt-4o")
@@ -80,9 +79,7 @@ class TestOpenAIGPTConfig:
         """
         # Both should have the same supported params
         regular_params = self.config.get_supported_openai_params("gpt-4.1-mini")
-        responses_params = self.config.get_supported_openai_params(
-            "responses/gpt-4.1-mini"
-        )
+        responses_params = self.config.get_supported_openai_params("responses/gpt-4.1-mini")
 
         # 'user' should be in both
         assert "user" in regular_params
@@ -100,9 +97,7 @@ class TestOpenAIGPTConfig:
             "tool_choice",
         ]
 
-        supported_params = self.config.get_supported_openai_params(
-            "responses/gpt-4.1-mini"
-        )
+        supported_params = self.config.get_supported_openai_params("responses/gpt-4.1-mini")
 
         for param in base_expected_params:
             assert param in supported_params, f"Expected '{param}' in supported params"
@@ -212,9 +207,7 @@ class TestGetOptionalParamsIntegration:
         reasoning_effort must be forwarded so the server decides support."""
         from litellm.llms.openai.openai import OpenAIConfig
 
-        supported_params = OpenAIConfig().get_supported_openai_params(
-            "my-claude-alias"
-        )
+        supported_params = OpenAIConfig().get_supported_openai_params("my-claude-alias")
         assert "reasoning_effort" in supported_params
 
     def test_reasoning_effort_not_supported_for_known_non_reasoning_models(self):
@@ -223,9 +216,7 @@ class TestGetOptionalParamsIntegration:
 
         config = OpenAIConfig()
         assert "reasoning_effort" not in config.get_supported_openai_params("gpt-4o")
-        assert "reasoning_effort" not in config.get_supported_openai_params(
-            "responses/gpt-4.1-mini"
-        )
+        assert "reasoning_effort" not in config.get_supported_openai_params("responses/gpt-4.1-mini")
 
     def test_reasoning_effort_not_inherited_by_openai_compatible_subclasses(self):
         """Providers subclassing either openai config keep their own reasoning_effort gating
@@ -238,12 +229,8 @@ class TestGetOptionalParamsIntegration:
         class InheritingGPTConfig(OpenAIGPTConfig):
             pass
 
-        assert "reasoning_effort" not in InheritingDispatcherConfig().get_supported_openai_params(
-            "some-unknown-model"
-        )
-        assert "reasoning_effort" not in InheritingGPTConfig().get_supported_openai_params(
-            "some-unknown-model"
-        )
+        assert "reasoning_effort" not in InheritingDispatcherConfig().get_supported_openai_params("some-unknown-model")
+        assert "reasoning_effort" not in InheritingGPTConfig().get_supported_openai_params("some-unknown-model")
 
     def test_reasoning_effort_forwarded_in_optional_params_for_unknown_model_alias(
         self,
@@ -279,9 +266,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         Test that chunk_parser preserves the usage field from streaming chunks.
 
         """
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         usage_chunk = {
             "id": "gen-123",
@@ -329,9 +314,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         """OpenAI-compatible upstreams serve a service_tier on every streamed
         chunk; chunk_parser must keep it on the emitted ModelResponseStream so
         disconnect billing and the reassembled response see the served tier."""
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         tiered_chunk = {
             "id": "gen-123",
@@ -359,9 +342,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         ends the stream (https://github.com/BerriAI/litellm/issues/25492)."""
         from litellm.llms.openai.common_utils import OpenAIError
 
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         error_chunk = {
             "error": {
@@ -384,14 +365,10 @@ class TestOpenAIChatCompletionStreamingHandler:
         "invalid_api_key") or none at all; those must map to 500, not crash."""
         from litellm.llms.openai.common_utils import OpenAIError
 
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         with pytest.raises(OpenAIError) as excinfo:
-            handler.chunk_parser(
-                {"error": {"message": "engine crashed", "code": "server_error"}}
-            )
+            handler.chunk_parser({"error": {"message": "engine crashed", "code": "server_error"}})
         assert excinfo.value.status_code == 500
         assert "engine crashed" in excinfo.value.message
 
@@ -408,9 +385,7 @@ class TestOpenAIChatCompletionStreamingHandler:
     def test_chunk_parser_tolerates_null_error_field(self):
         """A chunk that carries "error": null alongside real data must parse
         normally, not raise."""
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         chunk = {
             "id": "gen-123",
@@ -432,9 +407,7 @@ class TestOpenAIChatCompletionStreamingHandler:
 
     def test_chunk_parser_without_usage(self):
         """Test that chunk_parser works normally for chunks without usage."""
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         chunk = {
             "id": "gen-123",
@@ -466,9 +439,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         Regression test for: Streaming responses with delta.reasoning field
         coming back empty when using openai/ or hosted_vllm/ providers.
         """
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         # Simulate a chunk with reasoning field (as returned by GLM-5)
         chunk = {
@@ -492,9 +463,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         parsed_chunk = handler.chunk_parser(chunk)
 
         # Verify that reasoning was mapped to reasoning_content
-        assert (
-            parsed_chunk.choices[0].delta.reasoning_content == "The capital of France"
-        )
+        assert parsed_chunk.choices[0].delta.reasoning_content == "The capital of France"
         # Verify that the original 'reasoning' field was removed
         assert not hasattr(parsed_chunk.choices[0].delta, "reasoning")
 
@@ -502,9 +471,7 @@ class TestOpenAIChatCompletionStreamingHandler:
         """
         Test that chunks without reasoning field still work correctly.
         """
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         # Simulate a chunk without reasoning field
         chunk = {
@@ -542,9 +509,7 @@ class TestOpenAIChatCompletionStreamingHandler:
 
         Regression test for: KeyError: 'id' when using MiniMax m2.5 model
         """
-        handler = OpenAIChatCompletionStreamingHandler(
-            streaming_response=None, sync_stream=True
-        )
+        handler = OpenAIChatCompletionStreamingHandler(streaming_response=None, sync_stream=True)
 
         # Simulate a chunk without 'id' field (as returned by MiniMax)
         chunk = {
@@ -661,9 +626,7 @@ class TestGPT5ReasoningEffortPreservation:
         map_openai_params normalizes all dicts to string. Full dict is restored in main.py
         when routing to Responses API (test_gpt_5_4_responses_bridge_preserves_reasoning_summary_dict).
         """
-        non_default_params = {
-            "reasoning_effort": {"effort": "high", "summary": "detailed"}
-        }
+        non_default_params = {"reasoning_effort": {"effort": "high", "summary": "detailed"}}
         optional_params = {}
 
         self.config.map_openai_params(
@@ -678,9 +641,7 @@ class TestGPT5ReasoningEffortPreservation:
 
     def test_reasoning_effort_dict_with_generate_summary_normalized(self):
         """Test that reasoning_effort dict with 'generate_summary' is normalized for Chat Completions API."""
-        non_default_params = {
-            "reasoning_effort": {"effort": "medium", "generate_summary": "auto"}
-        }
+        non_default_params = {"reasoning_effort": {"effort": "medium", "generate_summary": "auto"}}
         optional_params = {}
 
         self.config.map_openai_params(
@@ -722,9 +683,7 @@ class TestGPT5ReasoningEffortPreservation:
         """
         import litellm
 
-        non_default_params = {
-            "reasoning_effort": {"effort": "xhigh", "summary": "detailed"}
-        }
+        non_default_params = {"reasoning_effort": {"effort": "xhigh", "summary": "detailed"}}
         optional_params = {}
 
         with pytest.raises(litellm.utils.UnsupportedParamsError):
@@ -737,9 +696,7 @@ class TestGPT5ReasoningEffortPreservation:
 
     def test_reasoning_effort_dict_xhigh_dropped_when_requested(self):
         """xhigh-dict with drop_params=True: reasoning_effort is dropped."""
-        non_default_params = {
-            "reasoning_effort": {"effort": "xhigh", "summary": "detailed"}
-        }
+        non_default_params = {"reasoning_effort": {"effort": "xhigh", "summary": "detailed"}}
         optional_params = {}
 
         self.config.map_openai_params(
@@ -753,9 +710,7 @@ class TestGPT5ReasoningEffortPreservation:
 
     def test_reasoning_effort_dict_none_passed_through_for_gpt5_4_with_tools(self):
         """none-dict with tools on gpt-5.4: reasoning_effort is passed through (routing to Responses at completion level)."""
-        tools = [
-            {"type": "function", "function": {"name": "test", "description": "test"}}
-        ]
+        tools = [{"type": "function", "function": {"name": "test", "description": "test"}}]
         non_default_params = {
             "reasoning_effort": {"effort": "none", "summary": "detailed"},
             "tools": tools,
@@ -866,63 +821,34 @@ class TestCacheControlPreservationForCustomEndpoint:
         )
 
     def test_predicate_openai_provider_custom_api_base_preserves(self):
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint(
-                "openai", "http://localhost:4000/v1"
-            )
-            is True
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("openai", "http://localhost:4000/v1") is True
 
     def test_predicate_real_openai_no_api_base_strips(self):
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint("openai", None)
-            is False
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("openai", None) is False
 
     def test_predicate_explicit_openai_host_strips(self):
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint(
-                "openai", "https://api.openai.com/v1"
-            )
-            is False
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("openai", "https://api.openai.com/v1") is False
 
     def test_predicate_non_openai_provider_strips(self):
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint(
-                "deepseek", "https://api.deepseek.com"
-            )
-            is False
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("deepseek", "https://api.deepseek.com") is False
 
     def test_predicate_resolves_openai_base_url_env(self, monkeypatch):
         monkeypatch.setenv("OPENAI_BASE_URL", "http://localhost:4000/v1")
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint("openai", None)
-            is True
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("openai", None) is True
 
     def test_predicate_resolves_openai_api_base_env(self, monkeypatch):
         monkeypatch.setenv("OPENAI_API_BASE", "http://localhost:4000/v1")
-        assert (
-            self.config._should_preserve_cache_control_for_endpoint("openai", None)
-            is True
-        )
+        assert self.config._should_preserve_cache_control_for_endpoint("openai", None) is True
 
     def test_predicate_lookalike_host_is_not_treated_as_openai(self):
         assert (
-            self.config._should_preserve_cache_control_for_endpoint(
-                "openai", "https://api.openai.com.evil.example/v1"
-            )
+            self.config._should_preserve_cache_control_for_endpoint("openai", "https://api.openai.com.evil.example/v1")
             is True
         )
 
     def test_predicate_openai_subdomain_strips(self):
         assert (
-            self.config._should_preserve_cache_control_for_endpoint(
-                "openai", "https://eu.api.openai.com/v1"
-            )
-            is False
+            self.config._should_preserve_cache_control_for_endpoint("openai", "https://eu.api.openai.com/v1") is False
         )
 
     def test_transform_request_preserves_for_custom_api_base(self):
@@ -945,9 +871,7 @@ class TestCacheControlPreservationForCustomEndpoint:
                 "cache_control": {"type": "ephemeral"},
             }
         ]
-        body = self._transform(
-            "openai", "http://localhost:4000/v1", optional_params={"tools": tools}
-        )
+        body = self._transform("openai", "http://localhost:4000/v1", optional_params={"tools": tools})
         assert "cache_control" in body["tools"][0]
 
     @pytest.mark.asyncio
@@ -1229,9 +1153,7 @@ class TestToolChoiceWithoutToolsDropped:
         assert "tool_choice" not in body
 
     def test_drops_named_function_tool_choice_without_tools(self):
-        body = self._transform(
-            {"tool_choice": {"type": "function", "function": {"name": "get_weather"}}}
-        )
+        body = self._transform({"tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
         assert "tool_choice" not in body
 
     def test_drops_tool_choice_but_keeps_empty_tools_array(self):
@@ -1336,12 +1258,24 @@ async def test_openai_media_download_preserves_supported_chat_fields(
     text_part: Final = {"type": "text", "text": "What is the first page of the PDF?"}
     audio_part: Final = {"type": "input_audio", "input_audio": {"data": "YXVkaW8=", "format": "wav"}}
     media_parts: Final = [
-        {"type": "file", "file": {
-            "file_id": pdf_url, "format": "application/pdf", "detail": "high", "video_metadata": {"fps": 2},
-        }},
-        {"type": "image_url", "image_url": {
-            "url": image_url, "format": "image/png", "detail": "high", "video_metadata": {"fps": 2},
-        }},
+        {
+            "type": "file",
+            "file": {
+                "file_id": pdf_url,
+                "format": "application/pdf",
+                "detail": "high",
+                "video_metadata": {"fps": 2},
+            },
+        },
+        {
+            "type": "image_url",
+            "image_url": {
+                "url": image_url,
+                "format": "image/png",
+                "detail": "high",
+                "video_metadata": {"fps": 2},
+            },
+        },
         audio_part,
     ]
     tool_call: Final = {
@@ -1350,7 +1284,8 @@ async def test_openai_media_download_preserves_supported_chat_fields(
     }
     messages: Final = (
         [tool_call, {"role": "tool", "tool_call_id": "call_asset", "content": [text_part, *media_parts]}]
-        if tool_result else [{"role": "user", "content": [text_part, *media_parts]}]
+        if tool_result
+        else [{"role": "user", "content": [text_part, *media_parts]}]
     )
     if sync_mode:
         litellm.completion(model="gpt-4o", messages=messages, api_key="sk-openai-test")
@@ -1371,22 +1306,20 @@ async def test_openai_media_download_preserves_supported_chat_fields(
         audio_part,
     ]
     expected_messages: Final = (
-        [tool_call, {"role": "tool", "tool_call_id": "call_asset", "content": [text_part]},
-         {"role": "user", "content": expected_content}]
-        if tool_result else [{"role": "user", "content": expected_content}]
+        [
+            tool_call,
+            {"role": "tool", "tool_call_id": "call_asset", "content": [text_part]},
+            {"role": "user", "content": expected_content},
+        ]
+        if tool_result
+        else [{"role": "user", "content": expected_content}]
     )
     assert json.loads(chat.calls[0].request.content)["messages"] == expected_messages
 
 
-
 _PDF_BYTES: Final = b"%PDF-1.7\nmock-pdf"
-_DOWNLOADED_PDF_PART: Final = {
-    "type": "file",
-    "file": {
-        "file_data": f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}",
-        "filename": "my_file.pdf",
-    },
-}
+_PDF_DATA_URL: Final = f"data:application/pdf;base64,{base64.b64encode(_PDF_BYTES).decode('utf-8')}"
+_DOWNLOADED_PDF_PART: Final = {"type": "file", "file": {"file_data": _PDF_DATA_URL, "filename": "my_file.pdf"}}
 
 
 def _pdf_url_part(url: str) -> dict[str, object]:
@@ -1403,7 +1336,9 @@ def _tool_result_messages(*content: object) -> list[dict[str, object]]:
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "fetch_report", "arguments": "{}"}}],
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "fetch_report", "arguments": "{}"}}
+            ],
         },
         {"role": "tool", "tool_call_id": "call_1", "content": list(content)},
     ]
@@ -1436,7 +1371,10 @@ _ONCE_URL: Final = "https://files.example.test/download-once.pdf"
             [
                 *_tool_result_messages(_SUMMARIZE)[:2],
                 {"role": "tool", "tool_call_id": "call_1", "content": [_SUMMARIZE]},
-                {"role": "user", "content": [{"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY}, _DOWNLOADED_PDF_PART]},
+                {
+                    "role": "user",
+                    "content": [{"type": "text", "text": TOOL_RESULT_MEDIA_BOUNDARY}, _DOWNLOADED_PDF_PART],
+                },
             ],
             id="tool_result",
         ),
@@ -1779,7 +1717,10 @@ _PARITY_URL: Final = "https://files.example.test/parity.pdf"
             [
                 {
                     "role": "user",
-                    "content": [_SUMMARIZE, {"type": "file", "file": {"file_id": _PARITY_URL, "filename": "report.pdf"}}],
+                    "content": [
+                        _SUMMARIZE,
+                        {"type": "file", "file": {"file_id": _PARITY_URL, "filename": "report.pdf"}},
+                    ],
                 }
             ],
             id="named_file",
@@ -2011,6 +1952,171 @@ def test_vision_with_custom_model_preserves_base64_image_in_request(respx_mock: 
     }
 
 
+@pytest.mark.parametrize("model", ["custom_openai/gemini-3.8-flash", "openai/gemini-3.8-flash"])
+@pytest.mark.parametrize(
+    ("api_base", "sent_pdf_part"),
+    [
+        pytest.param(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="gemini_openai_compatible",
+        ),
+        pytest.param(
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_global_openai_compatible",
+        ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/openapi",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_regional_openai_compatible",
+        ),
+        pytest.param(
+            "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890",
+            {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}},
+            id="vertex_ai_tuned_model_endpoint",
+        ),
+        pytest.param("https://gateway.example.test/v1", _DOWNLOADED_PDF_PART, id="other_openai_compatible"),
+        pytest.param(
+            "https://aiplatform.googleapis.com.gateway.example.test/v1/projects/p/locations/global/endpoints/openapi",
+            _DOWNLOADED_PDF_PART,
+            id="google_lookalike_host",
+        ),
+    ],
+)
+def test_completion_sends_a_tool_result_pdf_as_an_image_url_only_to_googles_openai_compatible_endpoints(
+    respx_mock: respx.MockRouter, model: str, api_base: str, sent_pdf_part: dict[str, object]
+) -> None:
+    route: Final = respx_mock.post(f"{api_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model=model,
+        api_base=api_base,
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["role"] == "user"
+    assert sent_turn["content"][-1] == sent_pdf_part
+
+
+def test_hosted_vllm_keeps_sending_videos_as_video_url_on_a_vertex_ai_host(respx_mock: respx.MockRouter) -> None:
+    vertex_endpoint: Final = (
+        "https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/endpoints/1234567890"
+    )
+    video_data_url: Final = f"data:video/mp4;base64,{base64.b64encode(b'not really a video').decode()}"
+    route: Final = respx_mock.post(f"{vertex_endpoint}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="hosted_vllm/qwen3-vl",
+        api_base=vertex_endpoint,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Where was this clip filmed?"},
+                    {"type": "file", "file": {"file_data": video_data_url}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"][-1] == {
+        "type": "video_url",
+        "video_url": {"url": video_data_url},
+    }
+
+
+def test_transform_request_does_not_take_a_schemeless_api_base_for_googles_endpoint() -> None:
+    transformed: Final = OpenAIGPTConfig().transform_request(
+        model="gemini-3.8-flash",
+        messages=[{"role": "user", "content": [_SUMMARIZE, _DOWNLOADED_PDF_PART]}],
+        optional_params={},
+        litellm_params={"custom_llm_provider": "openai", "api_base": "generativelanguage.googleapis.com/v1beta/openai"},
+        headers={},
+    )
+
+    assert transformed["messages"][0]["content"][-1] == _DOWNLOADED_PDF_PART
+
+
+def test_completion_finds_googles_endpoint_through_openai_base_url(
+    respx_mock: respx.MockRouter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    monkeypatch.setenv("OPENAI_BASE_URL", gemini_base)
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_key="fake-key",
+        messages=_tool_result_messages(_SUMMARIZE, _DOWNLOADED_PDF_PART),
+    )
+
+    sent_turn: Final = json.loads(route.calls[0].request.content)["messages"][-1]
+    assert sent_turn["content"][-1] == {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+
+
+def test_completion_sends_every_inline_file_to_googles_endpoint_as_an_image_url(respx_mock: respx.MockRouter) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    csv_data_url: Final = f"data:text/csv;base64,{base64.b64encode(b'codeword,HERON-4410').decode()}"
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gemini_base,
+        api_key="fake-key",
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is the codeword?"},
+                    {"type": "file", "file": {"file_data": csv_data_url, "filename": "codes.csv"}},
+                ],
+            }
+        ],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"] == [
+        {"type": "text", "text": "What is the codeword?"},
+        {"type": "image_url", "image_url": {"url": csv_data_url}},
+    ]
+
+
+@pytest.mark.usefixtures("pdf_urls_reachable")
+def test_completion_sends_a_pdf_url_to_googles_endpoint_as_an_image_url_once_downloaded(
+    respx_mock: respx.MockRouter,
+) -> None:
+    gemini_base: Final = "https://generativelanguage.googleapis.com/v1beta/openai"
+    pdf_url: Final = "https://files.example.test/report.pdf"
+    respx_mock.get(pdf_url).mock(
+        return_value=Response(200, content=_PDF_BYTES, headers={"content-type": "application/pdf"})
+    )
+    route: Final = respx_mock.post(f"{gemini_base}/chat/completions").mock(
+        return_value=Response(200, json=_OPENAI_CHAT_REPLY)
+    )
+
+    litellm.completion(
+        model="openai/gemini-3.8-flash",
+        api_base=gemini_base,
+        api_key="fake-key",
+        messages=[{"role": "user", "content": [_pdf_url_part(pdf_url)]}],
+    )
+
+    assert json.loads(route.calls[0].request.content)["messages"][0]["content"] == [
+        {"type": "image_url", "image_url": {"url": _PDF_DATA_URL}}
+    ]
+
+
 class TestToolMessageImageHoisting:
     """transform_request moves tool-message images into a following user message
     (OpenAI-compatible APIs only accept text in role:"tool" messages)."""
@@ -2030,9 +2136,7 @@ class TestToolMessageImageHoisting:
             {
                 "role": "assistant",
                 "content": None,
-                "tool_calls": [
-                    {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
-                ],
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}],
             },
             {
                 "role": "tool",
@@ -2243,7 +2347,9 @@ class TestOpenAIPromptCacheBreakpointChatPath:
         assert request["messages"][0]["content"] == [
             {"type": "text", "text": "sys", "prompt_cache_breakpoint": self.EXPLICIT}
         ]
-        assert request["messages"][1]["content"] == [{"type": "text", "text": "hi", "prompt_cache_breakpoint": self.EXPLICIT}]
+        assert request["messages"][1]["content"] == [
+            {"type": "text", "text": "hi", "prompt_cache_breakpoint": self.EXPLICIT}
+        ]
         assert request["extra_body"] == {"prompt_cache_options": self.EXPLICIT}
         assert "prompt_cache_options" not in request
 
@@ -2268,7 +2374,12 @@ class TestOpenAIPromptCacheBreakpointChatPath:
                 {"role": "assistant", "content": "ok", **marked, "tool_calls": [{**call, **marked}]},
                 {"role": "tool", "tool_call_id": "c1", "content": "done"},
             ],
-            optional_params={"tools": [{"type": "function", "function": {**function, **marked}}, {"type": "function", "function": function, **marked}]},
+            optional_params={
+                "tools": [
+                    {"type": "function", "function": {**function, **marked}},
+                    {"type": "function", "function": function, **marked},
+                ]
+            },
             litellm_params={"custom_llm_provider": "openai", "drop_params": drop_params},
             headers={},
         )
@@ -2379,7 +2490,6 @@ class TestChatCompletionsClientBreakpointUnderDropParams:
                 "content": [{"type": "text", "text": "Describe this", "prompt_cache_breakpoint": {"mode": "explicit"}}],
             }
         ]
-
 
     @pytest.mark.parametrize("stray_part", ["Answer briefly", None], ids=["string", "null"])
     def test_drop_params_leaves_a_part_that_is_not_an_object_for_openai_to_reject(self, stray_part: object):
@@ -2503,9 +2613,7 @@ class TestToolSchemaCombinatorFlatteningForOpenAI:
                 "parameters": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]},
             },
         }
-        request = self._transform(
-            self.config, "gpt-4o", {"custom_llm_provider": "openai", "api_base": None}, [tool]
-        )
+        request = self._transform(self.config, "gpt-4o", {"custom_llm_provider": "openai", "api_base": None}, [tool])
         assert request["tools"][0] is tool
 
     @pytest.mark.asyncio
@@ -2670,9 +2778,27 @@ def _developer_message_after_a_user_turn() -> list[dict[str, str]]:
 @pytest.mark.parametrize(
     ("config", "custom_llm_provider", "api_base", "declared", "expected_roles"),
     [
-        (OpenAIGPTConfig(), "openai", "https://api.openai.com/v1", False, ["system", "user", "assistant", "system", "user"]),
-        (OpenAIGPT5Config(), "openai", "https://api.openai.com/v1", False, ["system", "user", "assistant", "system", "user"]),
-        (OpenAIGPTConfig(), "openai", "http://vllm.internal:8000/v1", None, ["system", "user", "assistant", "system", "user"]),
+        (
+            OpenAIGPTConfig(),
+            "openai",
+            "https://api.openai.com/v1",
+            False,
+            ["system", "user", "assistant", "system", "user"],
+        ),
+        (
+            OpenAIGPT5Config(),
+            "openai",
+            "https://api.openai.com/v1",
+            False,
+            ["system", "user", "assistant", "system", "user"],
+        ),
+        (
+            OpenAIGPTConfig(),
+            "openai",
+            "http://vllm.internal:8000/v1",
+            None,
+            ["system", "user", "assistant", "system", "user"],
+        ),
         (OpenAIGPTConfig(), "openai", "http://vllm.internal:8000/v1", False, ["system", "user", "assistant", "user"]),
         (OpenAIGPTConfig(), "groq", None, None, ["system", "user", "assistant", "system", "user"]),
         (OpenAIGPTConfig(), "groq", None, False, ["system", "user", "assistant", "user"]),
@@ -2696,7 +2822,10 @@ def test_translate_developer_role_hoists_a_later_developer_message_only_for_a_mo
         model_info=None,
     )
     assert [message["role"] for message in messages] == expected_roles
-    assert "Answer with exactly one word." in [message["content"] for message in messages if message["role"] == "system"][-1]
+    assert (
+        "Answer with exactly one word."
+        in [message["content"] for message in messages if message["role"] == "system"][-1]
+    )
 
 
 @pytest.mark.parametrize("role", [["user"], {"name": "user"}])
@@ -2736,7 +2865,10 @@ def test_completion_leaves_the_callers_closing_developer_message_unchanged_on_a_
         {"role": "assistant", "content": "Send it."},
         {
             "role": "developer",
-            "content": [{"type": "text", "text": "Look at this."}, {"type": "image_url", "image_url": "data:image/png;base64,aW1hZ2U="}],
+            "content": [
+                {"type": "text", "text": "Look at this."},
+                {"type": "image_url", "image_url": "data:image/png;base64,aW1hZ2U="},
+            ],
         },
     ]
     sent: Final = copy.deepcopy(messages)
@@ -2776,13 +2908,31 @@ _REMINDER_AS_USER_TURN: Final = _reminder_as_user_turn({"type": "text", "text": 
     ("messages", "expected"),
     [
         pytest.param(
-            [_LEADING_SYSTEM, _FIRST_USER_TURN, _ASSISTANT_TURN, {"role": "system", "content": "Reply in French."}, _NEXT_USER_TURN],
+            [
+                _LEADING_SYSTEM,
+                _FIRST_USER_TURN,
+                _ASSISTANT_TURN,
+                {"role": "system", "content": "Reply in French."},
+                _NEXT_USER_TURN,
+            ],
             [_LEADING_SYSTEM, _FIRST_USER_TURN, _ASSISTANT_TURN, _REMINDER_AS_USER_TURN, _NEXT_USER_TURN],
             id="string-content",
         ),
         pytest.param(
-            [_LEADING_SYSTEM, _FIRST_USER_TURN, _ASSISTANT_TURN, {"role": "system", "content": [_CACHED_REMINDER_PART]}, _NEXT_USER_TURN],
-            [_LEADING_SYSTEM, _FIRST_USER_TURN, _ASSISTANT_TURN, _reminder_as_user_turn(_CACHED_REMINDER_PART), _NEXT_USER_TURN],
+            [
+                _LEADING_SYSTEM,
+                _FIRST_USER_TURN,
+                _ASSISTANT_TURN,
+                {"role": "system", "content": [_CACHED_REMINDER_PART]},
+                _NEXT_USER_TURN,
+            ],
+            [
+                _LEADING_SYSTEM,
+                _FIRST_USER_TURN,
+                _ASSISTANT_TURN,
+                _reminder_as_user_turn(_CACHED_REMINDER_PART),
+                _NEXT_USER_TURN,
+            ],
             id="list-content-keeps-cache-control",
         ),
         pytest.param(
@@ -2791,7 +2941,13 @@ _REMINDER_AS_USER_TURN: Final = _reminder_as_user_turn({"type": "text", "text": 
             id="closing-after-the-assistant",
         ),
         pytest.param(
-            [_LEADING_SYSTEM, _FIRST_USER_TURN, _TOOL_CALL_TURN, {"role": "system", "content": "Reply in French."}, _TOOL_RESULT],
+            [
+                _LEADING_SYSTEM,
+                _FIRST_USER_TURN,
+                _TOOL_CALL_TURN,
+                {"role": "system", "content": "Reply in French."},
+                _TOOL_RESULT,
+            ],
             [_LEADING_SYSTEM, _FIRST_USER_TURN, _TOOL_CALL_TURN, _TOOL_RESULT, _REMINDER_AS_USER_TURN],
             id="between-a-tool-call-and-its-result",
         ),
@@ -2900,7 +3056,13 @@ def test_completion_sends_a_later_system_message_as_a_user_turn_to_a_system_firs
     litellm.completion(
         model="hosted_vllm/Qwen/Qwen3.8-27B",
         api_base="http://vllm.internal:8000/v1",
-        messages=[_LEADING_SYSTEM, _FIRST_USER_TURN, _ASSISTANT_TURN, {"role": "system", "content": "Reply in French."}, _NEXT_USER_TURN],
+        messages=[
+            _LEADING_SYSTEM,
+            _FIRST_USER_TURN,
+            _ASSISTANT_TURN,
+            {"role": "system", "content": "Reply in French."},
+            _NEXT_USER_TURN,
+        ],
         model_info=_SYSTEM_FIRST_DEPLOYMENT,
     )
     sent: Final = json.loads(chat.calls.last.request.content)["messages"]
@@ -3212,9 +3374,7 @@ def test_custom_api_base_preserves_litellm_reply_fields_for_proxy_forwarding(
             },
             id="legacy-function-call",
         ),
-        pytest.param(
-            {"role": "assistant", "content": "4", "reasoning_content": _REPLAYED_REASONING}, id="answer-text"
-        ),
+        pytest.param({"role": "assistant", "content": "4", "reasoning_content": _REPLAYED_REASONING}, id="answer-text"),
         pytest.param({"role": "assistant"}, id="no-content-and-no-reasoning"),
     ],
 )
@@ -3236,7 +3396,10 @@ def test_an_assistant_turn_with_an_answer_or_tool_call_reaches_the_server_as_sen
             "https://generativelanguage.googleapis.com/v1beta/openai/models",
         ),
         ("http://gw.test:8317/subpath/v1/chat/completions", "http://gw.test:8317/subpath/v1/models"),
-        ("http://gw.test:8317/subpath/v1?api-version=2025-01", "http://gw.test:8317/subpath/v1/models?api-version=2025-01"),
+        (
+            "http://gw.test:8317/subpath/v1?api-version=2025-01",
+            "http://gw.test:8317/subpath/v1/models?api-version=2025-01",
+        ),
     ],
 )
 def test_openai_discover_models_preserves_subpath_and_query_params(

@@ -73,6 +73,40 @@ def _one_page_pdf_message() -> list[dict[str, object]]:
     ]
 
 
+@pytest.mark.parametrize(
+    "request_wide_resolution",
+    [
+        {"media_resolution": "high"},
+        {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}},
+        {"extra_body": {"generationConfig": {"mediaResolution": "MEDIA_RESOLUTION_HIGH"}}},
+    ],
+    ids=["media-resolution-param", "generation-config", "extra-body-generation-config"],
+)
+def test_a_gemini_pdf_under_a_request_wide_high_resolution_reserves_what_a_high_detail_file_part_does(
+    request_wide_resolution: dict[str, object],
+) -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    messages: Final = _one_page_pdf_message()
+    file_part: Final = messages[0]["content"][0]
+    high_detail_messages: Final = [
+        {**messages[0], "content": [{**file_part, "file": {**file_part["file"], "detail": "high"}}, *messages[0]["content"][1:]]}
+    ]
+    default_tokens: Final = count_input_tokens_for_model(request_body={"messages": messages}, model=model)
+    high_detail_tokens: Final = count_input_tokens_for_model(request_body={"messages": high_detail_messages}, model=model)
+
+    assert default_tokens is not None and high_detail_tokens is not None and high_detail_tokens > default_tokens
+    assert (
+        count_input_tokens_for_model(request_body={"messages": messages, **request_wide_resolution}, model=model)
+        == high_detail_tokens
+    )
+    assert (
+        count_input_tokens_for_model(
+            request_body={"messages": high_detail_messages, **request_wide_resolution}, model=model
+        )
+        == high_detail_tokens
+    )
+
+
 def _router(*deployments: tuple[str, str]) -> Router:
     return Router(
         model_list=[
@@ -719,3 +753,21 @@ def test_input_audio_requests_reserve_at_least_the_serialised_fallback() -> None
     )
     assert text_count is not None
     assert text_count < fallback, "a text-only request must not be floored"
+
+
+def test_a_request_wide_high_media_resolution_keeps_the_audio_reservation_floor() -> None:
+    model: Final = "gemini/gemini-3.8-flash"
+    audio_b64: Final = base64.b64encode(bytes(range(256)) * 400).decode()
+    audio_messages: Final = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Transcribe this recording."},
+                {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}},
+            ],
+        }
+    ]
+
+    assert count_input_tokens_for_model(
+        request_body={"messages": audio_messages, "media_resolution": "MEDIA_RESOLUTION_HIGH"}, model=model
+    ) == count_input_tokens_for_model(request_body={"messages": audio_messages}, model=model)

@@ -39,6 +39,7 @@ from litellm.litellm_core_utils.deployment_pricing import (
 from litellm.litellm_core_utils.prompt_templates.tpm_media_utils import split_media_for_tpm
 from litellm.litellm_core_utils.token_counter import (
     deployment_openai_model,
+    inline_pdf_token_delta,
     messages_contain_input_audio_content_blocks,
     pdf_page_pricing,
     reads_pdf_pages,
@@ -276,6 +277,31 @@ def _as_object(value: object) -> object:
     return value
 
 
+_HIGH_MEDIA_RESOLUTIONS: Final = frozenset({"high", "media_resolution_high"})
+
+
+def _generation_configs(request_body: Mapping[str, object]) -> Iterator[Mapping[str, object]]:
+    extra_body: Final = as_str_mapping(request_body.get("extra_body")) or {}
+    bodies: Final = (request_body, extra_body)
+    yield from bodies
+    for body in bodies:
+        yield as_str_mapping(body.get("generationConfig")) or {}
+        yield as_str_mapping(body.get("generation_config")) or {}
+
+
+def _asks_high_media_resolution(request_body: Mapping[str, object]) -> bool:
+    asked: Final = chain.from_iterable(
+        (config.get("media_resolution"), config.get("mediaResolution")) for config in _generation_configs(request_body)
+    )
+    return any(isinstance(value, str) and value.lower() in _HIGH_MEDIA_RESOLUTIONS for value in asked)
+
+
+def _high_media_resolution_pdf_tokens(request_body: Mapping[str, object], model: str, messages: object) -> int:
+    if not _asks_high_media_resolution(request_body) or pdf_page_pricing(model) != "gemini":
+        return 0
+    return inline_pdf_token_delta(model, messages, "gemini_high")
+
+
 def count_input_tokens_for_model(request_body: dict, model: str, served_models: Sequence[str] = ()) -> int | None:
     try:
         if "messages" in request_body:
@@ -286,7 +312,7 @@ def count_input_tokens_for_model(request_body: dict, model: str, served_models: 
                     messages=request_body.get("messages") or (),
                     tools=request_body.get("tools"),
                     tool_choice=request_body.get("tool_choice"),
-                )
+                ) + _high_media_resolution_pdf_tokens(request_body, model, messages)
             except ValueError:
                 return _count_text_tokens(model=model, text=messages)
             # this reservation prices audio tokens at the text rate, so audio keeps the larger serialized reservation
