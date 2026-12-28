@@ -10,7 +10,7 @@ import re
 import traceback
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
@@ -43,7 +43,8 @@ from litellm.integrations.prometheus import PrometheusLogger
 from litellm.litellm_core_utils.litellm_logging import Logging as LiteLLMLoggingObj
 from litellm.llms.bedrock.common_utils import BedrockError
 from litellm.llms.eu_jev.common_utils import eu_jev_scoped_model, eu_jev_upstream_body
-from litellm.passthrough.main import raise_for_provider_status
+from litellm.passthrough.main import AsyncPassthroughStreamingResponse, raise_for_provider_status
+from litellm.proxy import proxy_server
 from litellm.proxy._types import (
     AwsErrorTypeProxyException,
     LiteLLM_JWTAuth,
@@ -2929,19 +2930,11 @@ class TestVLLMProxyRoute:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream_options", [None, {"include_usage": True}])
-    @patch(  # test-quality-ok: patching litellm internal for unit test isolation
-        "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.is_passthrough_request_using_router_model",
-        return_value=True,
-    )
-    @patch(
-        "litellm.proxy.proxy_server.general_settings", {}
-    )  # test-quality-ok: the proxy config surface for always_include_stream_usage
-    @patch(
-        "litellm.proxy.proxy_server.llm_router"
-    )  # test-quality-ok: patching litellm internal for unit test isolation
     async def test_vllm_proxy_route_closes_the_upstream_stream_when_the_client_disconnects(
-        self, mock_llm_router, mock_is_router, stream_options
+        self, stream_options, monkeypatch
     ):
+        from litellm.proxy import proxy_server
+
         closed = []
 
         class UpstreamStream(httpx.AsyncByteStream):
@@ -2952,26 +2945,37 @@ class TestVLLMProxyRoute:
             async def aclose(self) -> None:
                 closed.append(True)
 
-        body = {"model": "router-model", "messages": [{"role": "user", "content": "Hi"}], "stream": True}
-        mock_request = MagicMock(spec=Request)
-        mock_request.method = "POST"
-        mock_request.headers = {"content-type": "application/json"}
-        mock_request.query_params = {}
-        mock_llm_router.resolved_litellm_models = MagicMock(return_value=("hosted_vllm/Qwen/Qwen2.5-0.5B-Instruct",))
-        mock_llm_router.allm_passthrough_route = AsyncMock(
-            return_value=httpx.Response(200, stream=UpstreamStream(), headers={"content-type": "text/event-stream"})
-        )
+        body = {
+            "model": "router-model",
+            "messages": [{"role": "user", "content": "Hi"}],
+            "stream": True,
+            **({"stream_options": stream_options} if stream_options else {}),
+        }
+        logging_obj = MagicMock()
+        logging_obj.async_flush_passthrough_collected_chunks = AsyncMock()
 
-        with patch(  # test-quality-ok: patching litellm internal for unit test isolation
-            "litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints.get_request_body",
-            return_value={**body, **({"stream_options": stream_options} if stream_options else {})},
-        ):
-            result = await vllm_proxy_route(
-                endpoint="/chat/completions",
-                request=mock_request,
-                fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        async def upstream_response() -> httpx.Response:
+            return httpx.Response(
+                200,
+                stream=UpstreamStream(),
+                headers={"content-type": "text/event-stream"},
+                request=httpx.Request("POST", "https://up.test/v1/chat/completions"),
             )
+
+        async def answer(**kwargs):
+            return await AsyncPassthroughStreamingResponse(
+                response=upstream_response(), litellm_logging_obj=logging_obj, provider_config=MagicMock()
+            )
+
+        monkeypatch.setattr(proxy_server, "general_settings", {})
+        monkeypatch.setattr(proxy_server, "llm_router", _router_answering(answer))
+
+        result = await vllm_proxy_route(
+            endpoint="/chat/completions",
+            request=_relay_request(body=json.dumps(body).encode()),
+            fastapi_response=Response(),
+            user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+        )
         await anext(result.body_iterator)
         await result.body_iterator.aclose()
 
@@ -8551,6 +8555,754 @@ class TestAnthropicProxyRouteCallerAuthHeaders:
         assert "authorization" not in sent
 
 
+def _router_answering(
+    answer: Callable[..., Awaitable[object]],
+    models: Sequence[tuple[str, str]] = (("gpt-5", "azure/gpt-5"), ("router-model", "hosted_vllm/Qwen/Qwen3-0.6B")),
+    custom_llm_provider: str | None = None,
+) -> litellm.Router:
+    """A real router whose deployment call is answered by ``answer`` instead of the network."""
+    router: Final = litellm.Router(
+        model_list=[
+            {
+                "model_name": name,
+                "litellm_params": {
+                    "model": model,
+                    "api_key": "k",
+                    "api_base": "https://up.test",
+                    "custom_llm_provider": custom_llm_provider,
+                },
+            }
+            for name, model in models
+        ],
+        num_retries=0,
+    )
+    router.allm_passthrough_route = answer
+    return router
+
+
+def _relay_request(
+    content_type: str = "application/json",
+    query: str = "",
+    headers: Mapping[str, str] = MappingProxyType({}),
+    body: bytes = b"{}",
+) -> Request:
+    async def receive() -> dict[str, object]:
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    return Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/azure/openai/v1/responses",
+            "query_string": query.encode(),
+            "headers": [
+                (name.encode(), value.encode("latin-1"))
+                for name, value in {"content-type": content_type, **headers}.items()
+            ],
+            "client": ("127.0.0.1", 51234),
+            "server": ("proxy.test", 4000),
+            "scheme": "http",
+        },
+        receive,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _DeploymentRoute:
+    path: str
+    group: str
+    model: str
+    upstream_url: str
+    body: Mapping[str, object]
+
+
+_CHAT_MESSAGES: Final = ({"role": "user", "content": "hi"},)
+_DEPLOYMENT_ROUTES: Final = (
+    pytest.param(
+        _DeploymentRoute(
+            path="/vllm/v1/chat/completions",
+            group="grp",
+            model="hosted_vllm/served-model",
+            upstream_url="https://up.test/v1/chat/completions",
+            body={"model": "grp", "messages": _CHAT_MESSAGES},
+        ),
+        id="vllm",
+    ),
+    pytest.param(
+        _DeploymentRoute(
+            path="/azure/openai/deployments/grp/chat/completions?api-version=2025-04-01-preview",
+            group="grp",
+            model="azure/served-model",
+            upstream_url="https://up.test/openai/deployments/served-model/chat/completions",
+            body={"messages": _CHAT_MESSAGES},
+        ),
+        id="azure_path",
+    ),
+    pytest.param(
+        _DeploymentRoute(
+            path="/azure/openai/v1/responses",
+            group="grp",
+            model="azure/served-model",
+            upstream_url="https://up.test/openai/v1/responses",
+            body={"model": "grp", "input": "hi"},
+        ),
+        id="azure_body",
+    ),
+    pytest.param(
+        _DeploymentRoute(
+            path="/azure_ai/grp/v1/chat/completions",
+            group="grp",
+            model="azure_ai/served-model",
+            upstream_url="https://up.test/v1/chat/completions",
+            body={"model": "grp", "messages": _CHAT_MESSAGES},
+        ),
+        id="azure_ai",
+    ),
+    pytest.param(
+        _DeploymentRoute(
+            path="/nvidia_nim/grp/v1/infer",
+            group="grp",
+            model="nvidia_nim/served-model",
+            upstream_url="https://up.test/v1/infer",
+            body={"input": ["hi"]},
+        ),
+        id="nvidia_nim",
+    ),
+)
+
+
+@pytest.fixture
+def serve_deployment(monkeypatch: pytest.MonkeyPatch) -> Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]:
+    from litellm.proxy import proxy_server
+
+    def serve(route: _DeploymentRoute, caller: UserAPIKeyAuth) -> TestClient:
+        monkeypatch.setattr(
+            proxy_server,
+            "llm_router",
+            litellm.Router(
+                model_list=[
+                    {
+                        "model_name": group,
+                        "litellm_params": {"model": model, "api_base": "https://up.test", "api_key": "k"},
+                    }
+                    for group, model in {"grp": f"{route.model}-unaliased", route.group: route.model}.items()
+                ],
+                num_retries=0,
+            ),
+        )
+        monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        monkeypatch.setitem(proxy_server.app.dependency_overrides, user_api_key_auth, lambda: caller)
+        return TestClient(proxy_server.app)
+
+    return serve
+
+
+class _RequestHook(CustomLogger):
+    def __init__(self, on_request: Callable[[dict[str, object]], dict[str, object] | None]) -> None:
+        super().__init__()
+        self.on_request: Final = on_request
+        self.failures: tuple[Exception, ...] = ()
+
+    async def async_pre_call_hook(
+        self, user_api_key_dict: UserAPIKeyAuth, cache: DualCache, data: dict[str, object], call_type: str
+    ) -> dict[str, object] | None:
+        return self.on_request(data)
+
+    async def async_post_call_failure_hook(
+        self,
+        request_data: dict[str, object],
+        original_exception: Exception,
+        user_api_key_dict: UserAPIKeyAuth,
+        traceback_str: str | None = None,
+    ) -> None:
+        self.failures = (*self.failures, original_exception)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_stops_a_request_a_pre_call_hook_refuses(
+    route: _DeploymentRoute,
+    stream: bool,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def refuse(data: dict[str, object]) -> None:
+        raise HTTPException(status_code=400, detail={"error": "blocked by policy"})
+
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "callbacks", [_RequestHook(refuse)])
+
+    with respx.mock(assert_all_called=False) as upstream:
+        sent: Final = upstream.route().mock(return_value=httpx.Response(200, json={}))
+        response: Final = client.post(route.path, json={**route.body, "stream": stream})
+
+    assert response.status_code == 400
+    assert "blocked by policy" in response.text
+    assert not sent.called
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_sends_the_body_a_pre_call_hook_rewrote(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def rewrite(data: dict[str, object]) -> dict[str, object]:
+        return {**data, "json": {**data["json"], "user": "masked"}}
+
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "callbacks", [_RequestHook(rewrite)])
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        response: Final = client.post(route.path, json=dict(route.body))
+
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert json.loads(sent.calls.last.request.content)["user"] == "masked"
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_enforces_the_requests_per_minute_limit_of_the_key(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.utils import InternalUsageCache
+    from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
+
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key=f"hashed-{uuid.uuid4().hex}", rpm_limit=1))
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [limiter.native_logger])
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        statuses: Final = tuple(client.post(route.path, json=dict(route.body)).status_code for _ in range(2))
+
+    assert statuses == (200, 429)
+    assert sent.call_count == 1
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_reports_a_provider_error_to_the_failure_hook_and_relays_it_unchanged(
+    route: _DeploymentRoute,
+    stream: bool,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_body: Final = b'{"error":"caf\xe9 not found"}'
+    hook: Final = _RequestHook(lambda data: None)
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(
+                404, content=provider_body, headers={"content-type": "application/json", "x-request-id": "r-1"}
+            )
+        )
+        response: Final = client.post(route.path, json={**route.body, "stream": stream})
+
+    assert (response.status_code, response.content) == (404, provider_body)
+    assert response.headers["x-request-id"] == "r-1"
+    assert response.headers["x-litellm-call-id"]
+    assert [failure.response.status_code for failure in hook.failures] == [404]
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_relays_a_late_provider_error_when_keepalives_are_on(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider_error: Final = {"error": f"nope-{uuid.uuid4().hex}"}
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+
+    async def late(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.3)
+        return httpx.Response(404, json=provider_error)
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(side_effect=late)
+        response: Final = client.post(route.path, json={**route.body, "stream": True})
+
+    assert provider_error["error"] in response.text
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_applies_the_enforced_params_of_the_proxy(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    monkeypatch.setitem(proxy_server.general_settings, "enforced_params", ["user"])
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+
+    with respx.mock(assert_all_called=False) as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(return_value=httpx.Response(200, json={}))
+        response: Final = client.post(route.path, json=dict(route.body))
+
+    assert "param=user" in response.text
+    assert not sent.called
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_keeps_the_caller_key_out_of_the_recorded_request(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+    recorded: Final[list[str]] = []
+
+    def record(data: dict[str, object]) -> None:
+        recorded.append(repr((data["request_headers"], data["proxy_server_request"])))
+
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "callbacks", [_RequestHook(record)])
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        client.post(
+            route.path,
+            json=dict(route.body),
+            headers={"authorization": f"Bearer {caller_key}", "x-pass-x-label": "kept"},
+        )
+
+    assert len(recorded) == 1
+    assert "x-pass-x-label" in recorded[0]
+    assert caller_key not in recorded[0]
+    assert sent.calls.last.request.headers["x-label"] == "kept"
+    assert caller_key not in repr(sent.calls.last.request.headers)
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_follows_the_alias_of_the_key_in_the_provider_url(
+    route: _DeploymentRoute, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]
+) -> None:
+    client: Final = serve_deployment(
+        replace(route, group="served-group"), UserAPIKeyAuth(api_key="hashed", aliases={"grp": "served-group"})
+    )
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        response: Final = client.post(route.path, json=dict(route.body))
+
+    assert response.status_code == 200
+    assert sent.called
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_answers_a_request_that_turns_streaming_off(
+    route: _DeploymentRoute, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]
+) -> None:
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        response: Final = client.post(route.path, json={**route.body, "stream": False})
+
+    assert (response.status_code, response.json()) == (200, {"ok": True})
+    assert json.loads(sent.calls.last.request.content)["stream"] is False
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_relays_the_provider_stream_byte_for_byte(
+    route: _DeploymentRoute, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]
+) -> None:
+    events: Final = b'data: {"id":"1","choices":[]}\n\ndata: [DONE]\n\n'
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(
+                200, content=events, headers={"content-type": "text/event-stream", "x-request-id": "r-1"}
+            )
+        )
+        response: Final = client.post(route.path, json={**route.body, "stream": True})
+
+    assert (response.status_code, response.content) == (200, events)
+    assert response.headers["content-type"].startswith("text/event-stream")
+    assert response.headers["x-request-id"] == "r-1"
+
+
+_LENGTH_OF_THE_PROVIDER_BODY: Final = "999"
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_stream_leaves_framing_headers_to_the_proxy(
+    route: _DeploymentRoute, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]
+) -> None:
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(
+                200,
+                content=b"data: [DONE]\n\n",
+                headers={
+                    "content-type": "text/event-stream",
+                    "content-length": _LENGTH_OF_THE_PROVIDER_BODY,
+                    "server": "provider",
+                    "date": "Thu, 01 Jan 1970 00:00:00 GMT",
+                },
+            )
+        )
+        response: Final = client.post(route.path, json={**route.body, "stream": True})
+
+    assert response.content == b"data: [DONE]\n\n"
+    assert not {"content-length", "server", "date"} & set(response.headers)
+    assert response.headers["content-type"].startswith("text/event-stream")
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_names_the_rate_limit_fallback_in_the_provider_url(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+    from litellm.proxy.utils import InternalUsageCache
+    from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
+
+    client: Final = serve_deployment(
+        replace(route, group="fallback-group"),
+        UserAPIKeyAuth(api_key=f"hashed-{uuid.uuid4().hex}", metadata={"model_rpm_limit": {"grp": 1}}),
+    )
+    monkeypatch.setattr(proxy_server.llm_router, "fallbacks", [{"grp": ["fallback-group"]}])
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [limiter.native_logger])
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith="https://up.test/").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        statuses: Final = tuple(client.post(route.path, json=dict(route.body)).status_code for _ in range(2))
+
+    assert statuses == (200, 200)
+    assert str(sent.calls.last.request.url).startswith(route.upstream_url)
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_names_the_router_settings_alias_of_the_key_in_the_provider_url(
+    route: _DeploymentRoute, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient]
+) -> None:
+    client: Final = serve_deployment(
+        replace(route, group="served-group"),
+        UserAPIKeyAuth(api_key="hashed", router_settings={"model_group_alias": {"grp": "served-group"}}),
+    )
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith="https://up.test/").mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        response: Final = client.post(route.path, json=dict(route.body))
+
+    assert response.status_code == 200
+    assert str(sent.calls.last.request.url).startswith(route.upstream_url)
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_serves_the_named_deployment_when_a_completion_model_is_configured(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    client: Final = serve_deployment(replace(route, group="other"), UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setitem(proxy_server.general_settings, "completion_model", "other")
+    served: Final[list[object]] = []
+    monkeypatch.setattr(litellm, "callbacks", [_RequestHook(lambda data: served.append(data["model"]))])
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith="https://up.test/").mock(return_value=httpx.Response(200, json={"ok": True}))
+        response: Final = client.post(route.path, json=dict(route.body))
+
+    assert response.status_code == 200
+    assert served == ["grp"]
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_checks_enforced_params_against_the_body_the_caller_sent(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy import proxy_server
+
+    monkeypatch.setattr(proxy_server, "premium_user", True)
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed", metadata={"enforced_params": ["user"]}))
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        with_user: Final = client.post(route.path, json={**route.body, "user": "u1"})
+        without_user: Final = client.post(route.path, json=dict(route.body))
+
+    assert with_user.status_code == 200
+    assert "param=user" in without_user.text
+    assert sent.call_count == 1
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_forwards_a_prefixed_cookie_and_records_it_redacted(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded: Final[list[str]] = []
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(
+        litellm, "callbacks", [_RequestHook(lambda data: recorded.append(repr(data["proxy_server_request"])))]
+    )
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        client.post(route.path, json=dict(route.body), headers={"x-pass-cookie": "sticky=node-1"})
+
+    assert sent.calls.last.request.headers["cookie"] == "sticky=node-1"
+    assert len(recorded) == 1
+    assert "x-pass-cookie" in recorded[0]
+    assert "node-1" not in recorded[0]
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_frees_the_parallel_request_slot_after_a_stream_it_cannot_log(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.utils import InternalUsageCache
+    from tests._support.rust_parallel_request_limiter import RustParallelRequestLimiter
+
+    client: Final = serve_deployment(
+        route, UserAPIKeyAuth(api_key=f"hashed-{uuid.uuid4().hex}", max_parallel_requests=1)
+    )
+    limiter: Final = RustParallelRequestLimiter(internal_usage_cache=InternalUsageCache(DualCache()))
+    monkeypatch.setattr(litellm, "callbacks", [limiter.native_logger])
+    monkeypatch.setattr(proxy_server.proxy_logging_obj, "proxy_hook_mapping", {"parallel_request_limiter": limiter})
+
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(
+            side_effect=lambda _: httpx.Response(200, content=b"", headers={"content-type": "text/event-stream"})
+        )
+        statuses: Final = tuple(
+            client.post(route.path, json={**route.body, "stream": True}).status_code for _ in range(2)
+        )
+
+    assert statuses == (200, 200)
+
+
+class _SuccessLog(CustomLogger):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logged: Final[asyncio.Queue[dict[str, object]]] = asyncio.Queue()
+
+    async def async_log_success_event(self, kwargs, response_obj, start_time, end_time) -> None:
+        self.logged.put_nowait(kwargs)
+
+
+async def _logged_call(
+    route: _DeploymentRoute, answer: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
+) -> dict[str, object]:
+    success: Final = _SuccessLog()
+    monkeypatch.setattr(litellm, "callbacks", [success])
+    transport: Final = httpx.ASGITransport(app=proxy_server.app)
+    with respx.mock as upstream:
+        upstream.post(url__startswith="https://up.test/").mock(return_value=httpx.Response(200, json=answer))
+        async with httpx.AsyncClient(transport=transport, base_url="http://proxy.test") as client:
+            response: Final = await client.post(route.path, json=dict(route.body))
+        assert response.status_code == 200, response.text
+        return await asyncio.wait_for(success.logged.get(), timeout=20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/vllm/v1/responses", "/azure/openai/v1/responses"])
+async def test_deployment_route_logs_the_tokens_of_a_responses_api_answer(
+    path: str, serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient], monkeypatch
+) -> None:
+    provider: Final = "hosted_vllm" if path.startswith("/vllm") else "azure"
+    route: Final = _DeploymentRoute(
+        path=path, group="grp", model=f"{provider}/served-model", upstream_url="", body={"model": "grp", "input": "hi"}
+    )
+    serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    answer: Final = {
+        "id": "resp_1",
+        "object": "response",
+        "created_at": 1,
+        "status": "completed",
+        "model": "served-model",
+        "output": [],
+        "parallel_tool_calls": True,
+        "tool_choice": "auto",
+        "tools": [],
+        "usage": {"input_tokens": 5, "output_tokens": 3, "total_tokens": 8},
+    }
+
+    logged: Final = (await _logged_call(route, answer, monkeypatch))["standard_logging_object"]
+
+    assert (logged["prompt_tokens"], logged["completion_tokens"], logged["total_tokens"]) == (5, 3, 8)
+
+
+@pytest.mark.asyncio
+async def test_deployment_route_logs_the_tokens_of_a_rerank_answer(
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    route: Final = _DeploymentRoute(
+        path="/azure_ai/grp/v2/rerank",
+        group="grp",
+        model="azure_ai/served-model",
+        upstream_url="",
+        body={"model": "grp", "query": "q", "documents": ["a"]},
+    )
+    serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    answer: Final = {
+        "id": "rerank-1",
+        "results": [{"index": 0, "relevance_score": 0.5}],
+        "meta": {"tokens": {"input_tokens": 9}, "billed_units": {"search_units": 1}},
+    }
+
+    logged: Final = (await _logged_call(route, answer, monkeypatch))["standard_logging_object"]
+
+    assert logged["prompt_tokens"] == 9
+
+
+_CHAT_ANSWER: Final = {
+    "id": "chatcmpl-1",
+    "object": "chat.completion",
+    "created": 1,
+    "model": "served-model",
+    "choices": [{"index": 0, "message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+    "usage": {"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+async def test_deployment_route_logs_the_spend_metadata_of_the_key(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.litellm_core_utils.core_helpers import get_litellm_metadata_from_kwargs
+
+    serve_deployment(
+        route,
+        UserAPIKeyAuth(
+            api_key="hashed", metadata={"spend_logs_metadata": {"cost_center": "7"}}, end_user_max_budget=42.0
+        ),
+    )
+
+    metadata: Final = get_litellm_metadata_from_kwargs(await _logged_call(route, _CHAT_ANSWER, monkeypatch))
+
+    assert metadata["spend_logs_metadata"] == {"cost_center": "7"}
+    assert metadata["user_api_end_user_max_budget"] == 42.0
+
+
+@pytest.mark.asyncio
+async def test_deployment_route_keeps_the_prompt_out_of_the_recorded_request_when_messages_are_redacted(
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt: Final = f"prompt-{uuid.uuid4().hex}"
+    route: Final = replace(
+        _DEPLOYMENT_ROUTES[0].values[0], body={"model": "grp", "messages": [{"role": "user", "content": prompt}]}
+    )
+    serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "turn_off_message_logging", True)
+
+    logged: Final = await _logged_call(route, _CHAT_ANSWER, monkeypatch)
+
+    assert prompt not in repr(logged["litellm_params"]["proxy_server_request"])
+
+
+@pytest.mark.parametrize("route", _DEPLOYMENT_ROUTES)
+def test_deployment_route_sends_the_key_of_the_deployment_when_provider_keys_are_forwarded(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller_key: Final = f"caller-{uuid.uuid4().hex}"
+    client: Final = serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setitem(proxy_server.general_settings, "forward_llm_provider_auth_headers", True)
+
+    with respx.mock as upstream:
+        sent: Final = upstream.post(url__startswith=route.upstream_url).mock(
+            return_value=httpx.Response(200, json={"ok": True})
+        )
+        client.post(
+            route.path, json=dict(route.body), headers={"authorization": "Bearer proxy", "x-api-key": caller_key}
+        )
+
+    assert caller_key not in repr(sent.calls.last.request.headers.raw)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", [route for route in _DEPLOYMENT_ROUTES if route.id != "vllm"])
+async def test_deployment_route_reports_a_caller_that_leaves_during_keepalive_pings(
+    route: _DeploymentRoute,
+    serve_deployment: Callable[[_DeploymentRoute, UserAPIKeyAuth], TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hook: Final = _RequestHook(lambda data: None)
+    serve_deployment(route, UserAPIKeyAuth(api_key="hashed"))
+    monkeypatch.setattr(litellm, "callbacks", [hook])
+    monkeypatch.setattr(litellm, "sse_keepalive_ping_interval_seconds", 0.05)
+    pinged: Final = asyncio.Event()
+    sent_body: Final = iter(({"type": "http.request", "body": json.dumps({**route.body, "stream": True}).encode()},))
+    path, _, query = route.path.partition("?")
+
+    async def silent(_: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(60)
+        return httpx.Response(200)
+
+    async def receive() -> dict[str, object]:
+        message: Final = next(sent_body, None)
+        if message is not None:
+            return message
+        await pinged.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message: dict[str, object]) -> None:
+        if message.get("body"):
+            pinged.set()
+
+    scope: Final = {
+        "type": "http",
+        "method": "POST",
+        "path": path,
+        "raw_path": path.encode(),
+        "query_string": query.encode(),
+        "headers": [(b"content-type", b"application/json")],
+        "client": ("127.0.0.1", 1),
+        "server": ("proxy.test", 80),
+        "scheme": "http",
+        "root_path": "",
+        "http_version": "1.1",
+    }
+    with respx.mock as upstream:
+        upstream.post(url__startswith=route.upstream_url).mock(side_effect=silent)
+        await asyncio.wait_for(proxy_server.app(scope, receive, send), timeout=20)
+
+    assert [failure.status_code for failure in hook.failures] == [499]
+
+
 class TestPassthroughRouterModelBudgetReservation:
     """
     Router-model passthrough on /vllm and /azure must thread the calling key's
@@ -8574,12 +9326,8 @@ class TestPassthroughRouterModelBudgetReservation:
             end_user_max_budget=42.0,
         )
 
-    def _request(self) -> MagicMock:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.headers = {"content-type": "application/json"}
-        request.query_params = {}
-        return request
+    def _request(self) -> Request:
+        return _relay_request()
 
     def _install_recording_router(self, monkeypatch, body: dict) -> list[dict]:
         import litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints as ep
@@ -8587,15 +9335,14 @@ class TestPassthroughRouterModelBudgetReservation:
 
         captured: list[dict] = []
 
-        class RecordingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                captured.append(kwargs)
-                return httpx.Response(200, json={"ok": True})
+        async def answer(**kwargs):
+            captured.append(kwargs)
+            return httpx.Response(200, json={"ok": True})
 
         async def fake_get_request_body(_request):
             return body
 
-        monkeypatch.setattr(proxy_server, "llm_router", RecordingRouter())
+        monkeypatch.setattr(proxy_server, "llm_router", _router_answering(answer))
         monkeypatch.setattr(ep, "get_request_body", fake_get_request_body)
         monkeypatch.setattr(
             ep,
@@ -8691,19 +9438,18 @@ class TestAzureRouterModelStreamingDispatch:
 
         from litellm.litellm_core_utils.add_retry_fallback_headers import prepare_response_for_header_attachment
 
-        class StreamingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                streaming_response = await AsyncPassthroughStreamingResponse(
-                    response=_upstream_response(),
-                    litellm_logging_obj=logging_obj,
-                    provider_config=MagicMock(),
-                )
-                return prepare_response_for_header_attachment(streaming_response)
+        async def answer(**kwargs):
+            streaming_response = await AsyncPassthroughStreamingResponse(
+                response=_upstream_response(),
+                litellm_logging_obj=logging_obj,
+                provider_config=MagicMock(),
+            )
+            return prepare_response_for_header_attachment(streaming_response)
 
         async def fake_get_request_body(_request):
             return {"model": "gpt-5", "stream": True}
 
-        monkeypatch.setattr(proxy_server, "llm_router", StreamingRouter())
+        monkeypatch.setattr(proxy_server, "llm_router", _router_answering(answer))
         monkeypatch.setattr(ep, "get_request_body", fake_get_request_body)
         monkeypatch.setattr(
             ep,
@@ -8761,18 +9507,17 @@ class TestAzureRouterModelStreamingKeepalive:
         logging_obj = MagicMock()
         logging_obj.async_flush_passthrough_collected_chunks = AsyncMock()
 
-        class StreamingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                return await AsyncPassthroughStreamingResponse(
-                    response=_upstream_response(),
-                    litellm_logging_obj=logging_obj,
-                    provider_config=MagicMock(),
-                )
+        async def answer(**kwargs):
+            return await AsyncPassthroughStreamingResponse(
+                response=_upstream_response(),
+                litellm_logging_obj=logging_obj,
+                provider_config=MagicMock(),
+            )
 
         async def fake_get_request_body(_request):
             return {"model": "gpt-5", "stream": True}
 
-        monkeypatch.setattr(proxy_server, "llm_router", StreamingRouter())
+        monkeypatch.setattr(proxy_server, "llm_router", _router_answering(answer))
         monkeypatch.setattr(ep, "get_request_body", fake_get_request_body)
         monkeypatch.setattr(
             ep,
@@ -8834,12 +9579,8 @@ class TestAzureRouterModelStreamingKeepalive:
 
 
 class TestRouterModelRelayUpstreamContract:
-    def _request(self, content_type: str) -> MagicMock:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.headers = {"content-type": content_type}
-        request.query_params = {}
-        return request
+    def _request(self, content_type: str) -> Request:
+        return _relay_request(content_type)
 
     def _install_router(self, monkeypatch, router, body: dict) -> None:
         import litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints as ep
@@ -8862,12 +9603,11 @@ class TestRouterModelRelayUpstreamContract:
         )
 
     def _recording_router(self, captured: list[dict]):
-        class RecordingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                captured.append(kwargs)
-                return httpx.Response(200, json={"ok": True})
+        async def answer(**kwargs):
+            captured.append(kwargs)
+            return httpx.Response(200, json={"ok": True})
 
-        return RecordingRouter()
+        return _router_answering(answer)
 
     @pytest.mark.parametrize(
         ("route", "endpoint", "model"),
@@ -8884,11 +9624,13 @@ class TestRouterModelRelayUpstreamContract:
         endpoint: str,
         model: str,
     ) -> None:
-        router: Final = MagicMock()
-        router.allm_passthrough_route = AsyncMock(return_value=httpx.Response(200, json={"ok": True}))
-        self._install_router(monkeypatch, router, {"model": model, "messages": [{"role": "user", "content": "hi"}]})
-        request: Final = self._request("application/json")
-        request.headers = {"content-type": "application/json", "x-pass-x-label": "café ☕".encode().decode("latin-1")}
+        captured: list[dict] = []
+        self._install_router(
+            monkeypatch,
+            self._recording_router(captured),
+            {"model": model, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        request: Final = _relay_request(headers={"x-pass-x-label": "café ☕".encode().decode("latin-1")})
 
         await route(
             endpoint=endpoint,
@@ -8897,7 +9639,7 @@ class TestRouterModelRelayUpstreamContract:
             user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
         )
 
-        assert router.allm_passthrough_route.await_args.kwargs["request_headers"]["x-pass-x-label"] == "café ☕"
+        assert captured[0]["request_headers"]["x-pass-x-label"] == "café ☕"
 
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_the_json_body_when_the_content_type_carries_a_charset(self, monkeypatch):
@@ -8935,17 +9677,16 @@ class TestRouterModelRelayUpstreamContract:
     ):
         upstream_body = {"error": {"code": "DeploymentNotFound", "message": "The API deployment does not exist."}}
 
-        class RejectingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                upstream_request = httpx.Request(
-                    "POST", "https://my-azure.openai.azure.com/openai/deployments/gpt-5/chat/completions"
-                )
-                upstream = httpx.Response(
-                    404, json=upstream_body, headers={"x-ms-request-id": "req-1"}, request=upstream_request
-                )
-                raise httpx.HTTPStatusError("404", request=upstream_request, response=upstream)
+        async def answer(**kwargs):
+            raise _status_error(
+                404,
+                json.dumps(upstream_body).encode(),
+                {"x-ms-request-id": "req-1"},
+                "https://my-azure.openai.azure.com/openai/deployments/gpt-5/chat/completions",
+                raise_for_provider_status,
+            )
 
-        self._install_router(monkeypatch, RejectingRouter(), {"model": "gpt-5", "stream": False})
+        self._install_router(monkeypatch, _router_answering(answer), {"model": "gpt-5", "stream": False})
 
         result = await azure_proxy_route(
             endpoint="openai/deployments/gpt-5/chat/completions",
@@ -8965,14 +9706,13 @@ class TestRouterModelRelayUpstreamContract:
 
         reason: Final = "Failed to get Azure AD token: AADSTS7000215: Invalid client secret provided."
 
-        class EntraRejectingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                try:
-                    raise EntraRejectionError(status_code=401, message=reason)
-                except EntraRejectionError as rejection:
-                    raise BaseLLMException(status_code=401, message=str(rejection)) from rejection
+        async def answer(**kwargs):
+            try:
+                raise EntraRejectionError(status_code=401, message=reason)
+            except EntraRejectionError as rejection:
+                raise BaseLLMException(status_code=401, message=str(rejection)) from rejection
 
-        self._install_router(monkeypatch, EntraRejectingRouter(), {"model": "gpt-5", "stream": False})
+        self._install_router(monkeypatch, _router_answering(answer), {"model": "gpt-5", "stream": False})
 
         with pytest.raises(ProxyException) as excinfo:
             await azure_proxy_route(
@@ -8993,11 +9733,10 @@ class TestRouterModelRelayUpstreamContract:
             "presented assertion issuer 'https://oidc.build.internal:8443/realms/ci'."
         )
 
-        class EntraRejectingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                raise EntraRejectionError(status_code=401, message=reason)
+        async def answer(**kwargs):
+            raise EntraRejectionError(status_code=401, message=reason)
 
-        self._install_router(monkeypatch, EntraRejectingRouter(), {"model": "gpt-5", "stream": False})
+        self._install_router(monkeypatch, _router_answering(answer), {"model": "gpt-5", "stream": False})
 
         with pytest.raises(ProxyException) as excinfo:
             await azure_proxy_route(
@@ -9017,13 +9756,12 @@ class TestRouterModelRelayUpstreamContract:
 
         upstream_failure: Final = BaseLLMException(status_code=500, message="Connection reset by Azure")
 
-        class FailingRouter:
-            async def allm_passthrough_route(self, **kwargs):
-                raise upstream_failure
+        async def answer(**kwargs):
+            raise upstream_failure
 
-        self._install_router(monkeypatch, FailingRouter(), {"model": "gpt-5", "stream": False})
+        self._install_router(monkeypatch, _router_answering(answer), {"model": "gpt-5", "stream": False})
 
-        with pytest.raises(BaseLLMException) as excinfo:
+        with pytest.raises(ProxyException) as excinfo:
             await azure_proxy_route(
                 endpoint="openai/deployments/gpt-5/chat/completions",
                 request=self._request("application/json"),
@@ -9031,7 +9769,7 @@ class TestRouterModelRelayUpstreamContract:
                 user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
             )
 
-        assert excinfo.value is upstream_failure
+        assert (excinfo.value.code, excinfo.value.message) == ("500", "Connection reset by Azure")
 
     @pytest.mark.asyncio
     async def test_azure_relay_keeps_entra_throttling_the_oidc_token_exchange_as_a_429(self, monkeypatch):
@@ -9066,14 +9804,15 @@ class TestRouterModelRelayUpstreamContract:
             deployment_route: Final = respx.post(url__startswith="https://litellm-qa.openai.azure.com").mock(
                 return_value=httpx.Response(200, json={"ok": True})
             )
-            response: Final = await azure_proxy_route(
-                endpoint="openai/deployments/gpt-5/chat/completions",
-                request=self._request("application/json"),
-                fastapi_response=MagicMock(spec=Response),
-                user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
-            )
+            with pytest.raises(HTTPException) as throttled:
+                await azure_proxy_route(
+                    endpoint="openai/deployments/gpt-5/chat/completions",
+                    request=self._request("application/json"),
+                    fastapi_response=MagicMock(spec=Response),
+                    user_api_key_dict=UserAPIKeyAuth(api_key="hashed-token"),
+                )
 
-        assert (response.status_code, response.headers.get("retry-after")) == (429, "7")
+        assert (throttled.value.status_code, httpx.Headers(throttled.value.headers).get("retry-after")) == (429, "7")
         assert not deployment_route.called
 
     @pytest.mark.asyncio
@@ -9081,8 +9820,6 @@ class TestRouterModelRelayUpstreamContract:
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         from azure.core.exceptions import ClientAuthenticationError
-
-        from litellm.llms.base_llm.chat.transformation import BaseLLMException
 
         def rejected_token() -> str:
             raise ClientAuthenticationError(message="AADSTS7000215: Invalid client secret provided.")
@@ -9119,7 +9856,7 @@ class TestRouterModelRelayUpstreamContract:
             unreachable_route: Final = respx.post(
                 url__startswith="https://litellm-qa-unreachable.openai.azure.com"
             ).mock(side_effect=httpx.ConnectError("Connection refused"))
-            with pytest.raises(BaseLLMException) as excinfo:
+            with pytest.raises(ProxyException) as excinfo:
                 await azure_proxy_route(
                     endpoint="openai/deployments/gpt-5/chat/completions",
                     request=self._request("application/json"),
@@ -9128,7 +9865,8 @@ class TestRouterModelRelayUpstreamContract:
                 )
 
         assert unreachable_route.called
-        assert excinfo.value.status_code == 500
+        assert excinfo.value.code == "500"
+        assert "Connection refused" in excinfo.value.message
 
 
 NIM_INFER_BODY = {
@@ -9140,31 +9878,24 @@ NIM_INFER_BODY = {
 
 
 class TestNvidiaNimProxyRoute:
-    def _request(self) -> MagicMock:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.headers = {"content-type": "application/json"}
-        request.query_params = {}
-        return request
+    def _request(self) -> Request:
+        return _relay_request()
 
     def _recording_router(self, captured: list[dict], deployments: dict[str, str]):
-        class RecordingRouter:
-            def get_model_list(self):
-                return [{"model_name": name, "litellm_params": {"model": model}} for name, model in deployments.items()]
+        async def answer(**kwargs):
+            captured.append(kwargs)
+            return httpx.Response(
+                200, json={"data": [{"index": 0, "bounding_boxes": {}}]}, headers={"x-nim-request": "r1"}
+            )
 
-            async def allm_passthrough_route(self, **kwargs):
-                captured.append(kwargs)
-                return httpx.Response(
-                    200, json={"data": [{"index": 0, "bounding_boxes": {}}]}, headers={"x-nim-request": "r1"}
-                )
-
-        return route_entry_points_to_stubs(RecordingRouter())
+        return _router_answering(answer, tuple(deployments.items()))
 
     async def _relay(self, llm_router, endpoint: str, body: dict, user_api_key_dict=None) -> Response:
         return await relay_nvidia_nim_request(
             llm_router=llm_router,
             endpoint=endpoint,
             request=self._request(),
+            fastapi_response=Response(),
             request_body=dict(body),
             user_api_key_dict=user_api_key_dict or UserAPIKeyAuth(api_key="hashed-token"),
         )
@@ -9213,23 +9944,15 @@ class TestNvidiaNimProxyRoute:
     async def test_custom_llm_provider_marks_a_deployment_as_nim_without_the_model_prefix(self):
         captured: list[dict] = []
 
-        class ProviderRouter:
-            def get_model_list(self):
-                return [
-                    {
-                        "model_name": "page-elements",
-                        "litellm_params": {
-                            "model": "nvidia/nemoretriever-page-elements-v2",
-                            "custom_llm_provider": "nvidia_nim",
-                        },
-                    }
-                ]
+        async def answer(**kwargs):
+            captured.append(kwargs)
+            return httpx.Response(200, json={"data": []})
 
-            async def allm_passthrough_route(self, **kwargs):
-                captured.append(kwargs)
-                return httpx.Response(200, json={"data": []})
+        router = _router_answering(
+            answer, (("page-elements", "nvidia/nemoretriever-page-elements-v2"),), custom_llm_provider="nvidia_nim"
+        )
 
-        await self._relay(route_entry_points_to_stubs(ProviderRouter()), "page-elements/v1/infer", NIM_INFER_BODY)
+        await self._relay(router, "page-elements/v1/infer", NIM_INFER_BODY)
 
         assert captured[0]["model"] == "page-elements"
 
@@ -9286,24 +10009,17 @@ class TestNvidiaNimProxyRoute:
     async def test_upstream_rejection_is_relayed_with_its_status_body_and_headers(self):
         upstream_body = {"detail": "input[0].url must be a data URL"}
 
-        class RejectingRouter:
-            def get_model_list(self):
-                return [
-                    {
-                        "model_name": "nim-page-elements",
-                        "litellm_params": {"model": "nvidia_nim/nvidia/nemoretriever-page-elements-v2"},
-                    }
-                ]
-
-            async def allm_passthrough_route(self, **kwargs):
-                upstream_request = httpx.Request("POST", "http://nim.internal:8000/v1/infer")
-                upstream = httpx.Response(
-                    422, json=upstream_body, headers={"x-nim-request": "r2"}, request=upstream_request
-                )
-                raise httpx.HTTPStatusError("422", request=upstream_request, response=upstream)
+        async def answer(**kwargs):
+            raise _status_error(
+                422,
+                json.dumps(upstream_body).encode(),
+                {"x-nim-request": "r2"},
+                "http://nim.internal:8000/v1/infer",
+                raise_for_provider_status,
+            )
 
         result = await self._relay(
-            route_entry_points_to_stubs(RejectingRouter()),
+            _router_answering(answer, (("nim-page-elements", "nvidia_nim/nvidia/nemoretriever-page-elements-v2"),)),
             "nim-page-elements/v1/infer",
             {"input": [{"type": "image_url", "url": "x"}]},
         )
@@ -10290,24 +11006,12 @@ async def test_bedrock_native_count_tokens_keeps_a_mantle_deployment_pinned_to_i
     assert [call.request.url.host for call in respx_mock.calls] == [private_host]
 
 
-class _AzureGroupRouter:
-    def __init__(self, captured: list[dict]) -> None:
-        self.captured = captured
-        route_entry_points_to_stubs(self)
-
-    def get_model_names(self, team_id=None):
-        return ["gpt", "other-group"]
-
-    def get_model_list(self, model_name=None, team_id=None):
-        rows = [
-            {"model_name": "gpt", "litellm_params": {"model": "azure_ai/gpt-5.4-mini", "api_key": "k"}},
-            {"model_name": "other-group", "litellm_params": {"model": "azure/gpt-5.4", "api_key": "k"}},
-        ]
-        return [row for row in rows if model_name is None or row["model_name"] == model_name]
-
-    async def allm_passthrough_route(self, **kwargs):
-        self.captured.append(kwargs)
+def _azure_group_router(captured: list[dict]) -> litellm.Router:
+    async def answer(**kwargs):
+        captured.append(kwargs)
         return httpx.Response(200, json={"ok": True})
+
+    return _router_answering(answer, (("gpt", "azure_ai/gpt-5.4-mini"), ("other-group", "azure/gpt-5.4")))
 
 
 class TestAzureRelayDeploymentSegment:
@@ -10317,8 +11021,8 @@ class TestAzureRelayDeploymentSegment:
     def test_models_served_by_group_resolves_each_deployment_to_its_model_name(self):
         from litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints import _models_served_by_group
 
-        assert _models_served_by_group(_AzureGroupRouter([]), "gpt") == frozenset({"gpt-5.4-mini"})
-        assert _models_served_by_group(_AzureGroupRouter([]), "missing-group") == frozenset()
+        assert _models_served_by_group(_azure_group_router([]), "gpt") == frozenset({"gpt-5.4-mini"})
+        assert _models_served_by_group(_azure_group_router([]), "missing-group") == frozenset()
 
     def _install(self, monkeypatch, body: dict) -> list[dict]:
         import litellm.proxy.pass_through_endpoints.llm_passthrough_endpoints as ep
@@ -10329,16 +11033,12 @@ class TestAzureRelayDeploymentSegment:
         async def fake_get_request_body(_request):
             return body
 
-        monkeypatch.setattr(proxy_server, "llm_router", _AzureGroupRouter(captured))
+        monkeypatch.setattr(proxy_server, "llm_router", _azure_group_router(captured))
         monkeypatch.setattr(ep, "get_request_body", fake_get_request_body)
         return captured
 
     def _request(self) -> Request:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.headers = {"content-type": "application/json"}
-        request.query_params = {}
-        return request
+        return _relay_request()
 
     @pytest.mark.asyncio
     async def test_azure_relay_rejects_a_deployment_the_group_does_not_serve(self, monkeypatch):
@@ -10386,29 +11086,16 @@ async def _azure_relay_json_upstream() -> httpx.Response:
 _AZURE_RELAY_GROUP_MODELS: Final = (("gpt-5.4", "azure/gpt-5.4-primary"), ("azure-gpt-5.4", "azure/gpt-5.4-fallback"))
 
 
-class _AzureBodyModelGroupRouter:
-    def __init__(
-        self,
-        captured: list[dict],
-        upstream: _AzureRelayUpstream = _azure_relay_json_upstream,
-        group_models: tuple[tuple[str, str], ...] = _AZURE_RELAY_GROUP_MODELS,
-    ) -> None:
-        self.captured = captured
-        self.upstream = upstream
-        self.rows = [
-            {"model_name": group, "litellm_params": {"model": model, "api_key": "k"}} for group, model in group_models
-        ]
-        route_entry_points_to_stubs(self)
+def _azure_body_model_group_router(
+    captured: list[dict],
+    upstream: _AzureRelayUpstream = _azure_relay_json_upstream,
+    group_models: tuple[tuple[str, str], ...] = _AZURE_RELAY_GROUP_MODELS,
+) -> litellm.Router:
+    async def answer(**kwargs):
+        captured.append(kwargs)
+        return await upstream()
 
-    def get_model_names(self, team_id=None):
-        return [row["model_name"] for row in self.rows]
-
-    def get_model_list(self, model_name=None, team_id=None):
-        return [row for row in self.rows if model_name is None or row["model_name"] == model_name]
-
-    async def allm_passthrough_route(self, **kwargs):
-        self.captured.append(kwargs)
-        return await self.upstream()
+    return _router_answering(answer, group_models)
 
 
 class TestAzureBodyModelGroupRelay:
@@ -10427,17 +11114,15 @@ class TestAzureBodyModelGroupRelay:
         async def fake_get_request_body(_request: Request) -> dict:
             return body
 
-        monkeypatch.setattr(proxy_server, "llm_router", _AzureBodyModelGroupRouter(captured, upstream, group_models))
+        monkeypatch.setattr(
+            proxy_server, "llm_router", _azure_body_model_group_router(captured, upstream, group_models)
+        )
         monkeypatch.setattr(ep, "get_request_body", fake_get_request_body)
         monkeypatch.delenv("AZURE_API_BASE", raising=False)
         return captured
 
     def _request(self, content_type: str = "application/json") -> Request:
-        request = MagicMock(spec=Request)
-        request.method = "POST"
-        request.headers = {"content-type": content_type}
-        request.query_params = {"api-version": "2025-03-01-preview"}
-        return request
+        return _relay_request(content_type, query="api-version=2025-03-01-preview")
 
     @pytest.mark.asyncio
     async def test_responses_body_naming_a_model_group_is_relayed_through_the_router(self, monkeypatch):
@@ -10458,7 +11143,7 @@ class TestAzureBodyModelGroupRelay:
         assert relay["model"] == "gpt-5.4"
         assert relay["endpoint"] == "openai/v1/responses"
         assert relay["json"] == body
-        assert relay["request_query_params"] == {"api-version": "2025-03-01-preview"}
+        assert dict(relay["request_query_params"]) == {"api-version": "2025-03-01-preview"}
         assert relay["stream"] is False
 
     @pytest.mark.asyncio

@@ -26,7 +26,7 @@ from weakref import WeakSet
 from fastapi import HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, QueryParams
 from starlette.requests import HTTPConnection
 from typing_extensions import ReadOnly, TypedDict
 
@@ -610,6 +610,7 @@ LITELLM_METADATA_ROUTES: Final = (
     "/systemone",
     "/extraction",
 )
+_DEPLOYMENT_PASS_THROUGH_PREFIXES: Final = ("/azure/", "/azure_ai/", "/vllm/", "/nvidia_nim/")
 
 CURSOR_CHAT_COMPLETIONS_ROUTE: Final = "/cursor/chat/completions"
 
@@ -1295,10 +1296,16 @@ def is_cursor_responses_request(route: str, body: Mapping[str, object]) -> bool:
     return CURSOR_CHAT_COMPLETIONS_ROUTE in route and not is_chat_completions_body(body)
 
 
+def is_deployment_pass_through_call(route: str, call: Mapping[str, object]) -> bool:
+    return route.startswith(_DEPLOYMENT_PASS_THROUGH_PREFIXES) and isinstance(
+        call.get("request_query_params"), QueryParams
+    )
+
+
 def metadata_variable_name_for_request(
     route: str, body: Mapping[str, object]
 ) -> Literal["metadata", "litellm_metadata"]:
-    if is_cursor_responses_request(route, body):
+    if is_cursor_responses_request(route, body) or is_deployment_pass_through_call(route, body):
         return "litellm_metadata"
     return metadata_variable_name_for_route(route)
 
@@ -3674,9 +3681,18 @@ def refresh_proxy_server_request_body_snapshot(
         | _TRANSPORT_ONLY_CREDENTIAL_KEYS
         | _CALLBACK_CREDENTIAL_KEYS
     )
-    body: Final = {
+    fields: Final = {
         k: v for k, v in without_server_streaming_classification(data).items() if k not in _body_snapshot_exclude
     }
+    relayed_headers: Final = as_str_mapping(fields.get("request_headers"))
+    body: Final = (
+        fields
+        if relayed_headers is None
+        else {
+            **fields,
+            "request_headers": redact_credential_headers({name: str(value) for name, value in relayed_headers.items()}),
+        }
+    )
     proxy_server_request["body"] = body
     blank_fields: Final = frozenset(key for key, value in body.items() if is_blank_configurable_credential(key, value))
     if blank_fields:
@@ -4389,7 +4405,7 @@ async def add_litellm_data_to_request(
     # loop through each enforced param
     # example enforced_params ['user', 'metadata', 'metadata.generation_name']
     _enforced_params_check(
-        request_body=data,
+        request_body=_with_relayed_fields(data) if route_type == "allm_passthrough_route" else data,
         general_settings=general_settings,
         user_api_key_dict=user_api_key_dict,
         premium_user=premium_user,
@@ -5311,6 +5327,11 @@ def check_if_token_is_service_account(valid_token: UserAPIKeyAuth) -> bool:
         if "service_account_id" in valid_token.metadata:
             return True
     return False
+
+
+def _with_relayed_fields(call: Mapping[str, object]) -> Mapping[str, object]:
+    """A pass-through ``call`` with the fields of the provider body it carries, which are what the caller sent."""
+    return {**call, **(as_str_mapping(call.get("json")) or as_str_mapping(call.get("data")) or {})}
 
 
 def _enforced_params_check(
