@@ -2569,6 +2569,75 @@ class TestCiscoAIDefenseReasoningOutputBypass:
         assert "123-45-6789" not in repr(result)
         assert "sig-from-claude" not in repr(result)
 
+    @pytest.mark.asyncio
+    async def test_post_call_redact_drops_a_readable_reasoning_summary(self):
+        g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="stop",
+                    message=Message(
+                        role="assistant",
+                        content="done",
+                        provider_specific_fields={
+                            "reasoning_details": [
+                                {"type": "reasoning.summary", "summary": "hidden SSN 123-45-6789", "index": 0}
+                            ]
+                        },
+                    ),
+                )
+            ]
+        )
+        post_mock = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
+
+        with _patch_inspection_post(g, post_mock):
+            result = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "think"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        assert result.choices[0].message.content == "[REDACTED]"
+        assert "123-45-6789" not in repr(result)
+
+    @pytest.mark.asyncio
+    async def test_post_call_redact_leaves_an_encrypted_only_tool_call_reply_alone(self):
+        g = _make_guardrail(event_hook="post_call", on_flagged_action="monitor")
+        encrypted_detail = {"type": "reasoning.encrypted", "data": "opaque-provider-blob", "index": 0}
+        response = ModelResponse(
+            choices=[
+                Choices(
+                    index=0,
+                    finish_reason="tool_calls",
+                    message=Message(
+                        role="assistant",
+                        content=None,
+                        tool_calls=[
+                            {
+                                "id": "call_weather",
+                                "type": "function",
+                                "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                            }
+                        ],
+                        provider_specific_fields={"reasoning_details": [encrypted_detail]},
+                    ),
+                )
+            ]
+        )
+        post_mock = AsyncMock(return_value=_redact_response(sanitized_text="[REDACTED]"))
+
+        with _patch_inspection_post(g, post_mock):
+            result = await g.async_post_call_success_hook(
+                data={"messages": [{"role": "user", "content": "weather in Paris?"}]},
+                user_api_key_dict=UserAPIKeyAuth(),
+                response=response,
+            )
+
+        message = result.choices[0].message
+        assert message.content is None
+        assert message.provider_specific_fields == {"reasoning_details": [encrypted_detail]}
+
 
 class TestCiscoAIDefenseStreamingBypass:
 

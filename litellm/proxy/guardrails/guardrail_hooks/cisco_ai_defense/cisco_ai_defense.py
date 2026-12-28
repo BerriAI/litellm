@@ -19,7 +19,7 @@ request is sent with the ``X-Cisco-AI-Defense-API-Key`` header.
 
 import json
 import os
-from collections.abc import AsyncIterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import chain
@@ -1706,7 +1706,7 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
         """Remove preserved reasoning fields and expose the sanitized text."""
         provider_fields: Final = as_str_mapping(getattr(message, "provider_specific_fields", None))
         nested_details: Final = None if provider_fields is None else provider_fields.get("reasoning_details")
-        if not cls._extract_message_reasoning_parts(message) and not nested_details:
+        if not cls._extract_message_reasoning_parts(message) and not any(cls._readable_reasoning_texts(nested_details)):
             return False
         setattr(message, "content", replacement_text)
         if nested_details is not None and provider_fields is not None and isinstance(message, Message):
@@ -2174,6 +2174,14 @@ class CiscoAIDefenseGuardrail(CiscoAIDefenseMcpMixin, CustomGuardrail):
                 if isinstance(value, str) and value:
                     parts.append(value)
         return parts
+
+    @classmethod
+    def _readable_reasoning_texts(cls, details: object) -> Iterator[str]:
+        for detail in details if isinstance(details, list) else ():
+            for key in ("text", "summary"):
+                value = cls._field(detail, key)
+                if isinstance(value, str) and value:
+                    yield value
 
     @staticmethod
     def _field(obj: object, key: str) -> object:
