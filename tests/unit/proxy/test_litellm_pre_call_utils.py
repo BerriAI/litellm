@@ -1353,6 +1353,24 @@ async def test_caller_credential_fields_leave_out_a_blank_api_key_or_organizatio
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "sent,expected",
+    [
+        ({}, ()),
+        ({"aws_region_name": "us-west-2", "aws_access_key_id": None}, ("aws_access_key_id", "aws_region_name")),
+        ({"extra_body": {"aws_session_token": None}}, ("extra_body.aws_session_token",)),
+    ],
+    ids=["no-aws-field", "root-fields", "extra-body-field"],
+)
+async def test_caller_aws_fields_name_every_aws_field_the_caller_sent(
+    sent: dict[str, object], expected: tuple[str, ...]
+) -> None:
+    updated: Final = await _request_data_added_by_the_proxy(sent, {}, {})
+
+    assert updated["proxy_server_request"]["caller_aws_fields"] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "request_headers,expected",
     [({}, ()), ({"x-caller-trace": "trace-1"}, ("headers",))],
     ids=["user-information-only", "user-information-and-caller-header"],
@@ -15607,3 +15625,15 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+def test_clean_headers_never_forwards_the_claude_code_connection_token():
+    headers = Headers({"x-litellm-claude-connection-token": "grant", "content-type": "application/json"})
+    result = clean_headers(
+        headers=headers,
+        litellm_key_header_name="x-litellm-api-key",
+        forward_llm_provider_auth_headers=True,
+        authenticated_with_header="authorization",
+    )
+    assert "x-litellm-claude-connection-token" not in result
+    assert result.get("content-type") == "application/json"

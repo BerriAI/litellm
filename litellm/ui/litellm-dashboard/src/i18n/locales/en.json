@@ -18494,6 +18494,8 @@
         "memberRemoveFailed": "Failed to remove team member",
         "settingsUpdated": "Team settings updated successfully",
         "invalidSecretManagerJson": "Invalid JSON in secret manager settings",
+        "reenterMaskedSecret": "This edit would send a masked secret manager credential. Enter the credential again, then save",
+        "nullMetadataValue": "A new null in Metadata cannot be saved for this team. Remove the field or give it a value",
         "invalidPerModelEstimatesJson": "Invalid JSON in estimated output tokens per model",
         "adminEditingDisabledTitle": "Team admins cannot edit team settings on this proxy",
         "adminEditingDisabledDescription": "Ask a proxy admin to enable fields under Settings > UI > Team admin editable fields."
@@ -21135,6 +21137,12 @@
       "addSubmit": "Add Credential"
     },
     "userConnectionsPanel": {
+      "claudeCode": "Claude Code per user",
+      "markerHelp": "Use a name with letters, digits, underscores, or hyphens. Each user connects in Your connections and signs in to their own Claude Code client. No shared key is needed.",
+      "granted": "Gateway access enabled",
+      "instructions": "Sign in with claude auth login. Set the base URL and put both headers on separate lines in ANTHROPIC_CUSTOM_HEADERS. Remove API keys, auth tokens, and apiKeyHelper overrides. Copy the connection token now. To replace it, disconnect and reconnect.",
+      "issueFailed": "Could not enable Claude Code access.",
+      "done": "Done",
       "claudeConnected": "Linked to Claude Code",
       "claudeConnect": "Run lite credentials connect --claude-code with this credential name in your terminal.",
       "disconnected": "Account disconnected",

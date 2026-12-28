@@ -4378,7 +4378,11 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        post?: never;
+        /**
+         * Connect Claude Code
+         * @description Issue a new personal gateway grant. Sign in separately in the official Claude Code client.
+         */
+        post: operations["connect_claude_code_credentials__credential_name__user_connection_post"];
         /**
          * Delete User Connection
          * @description Disconnect the calling user's per-user credential. Idempotent.
@@ -34263,6 +34267,13 @@ export interface components {
             /** Connected */
             connected: boolean;
         };
+        /** ClaudeCodeGrant */
+        ClaudeCodeGrant: {
+            /** Base Path */
+            base_path: string;
+            /** Connection Token */
+            connection_token: string;
+        };
         /**
          * Click
          * @description A click action.
@@ -35673,6 +35684,8 @@ export interface components {
             litellm_settings?: {
                 [key: string]: unknown;
             } | null;
+            /** @description Log levels per facility (access, database, proxy, router, sdk, server). Unset keeps today's levels */
+            logging_settings?: components["schemas"]["LoggingSettings"] | null;
             /**
              * Model List
              * @description List of supported models on the server, with model-specific configs
@@ -43925,6 +43938,11 @@ export interface components {
             /** Path */
             path: string;
         };
+        /**
+         * LogFacility
+         * @enum {string}
+         */
+        LogFacility: "access" | "database" | "proxy" | "router" | "sdk" | "server";
         /** LoggingCallbackStatus */
         LoggingCallbackStatus: {
             /** Callbacks */
@@ -43936,6 +43954,24 @@ export interface components {
              * @enum {string}
              */
             status?: "healthy" | "unhealthy";
+        };
+        /**
+         * LoggingSettings
+         * @description The ``logging_settings`` block of the proxy config. Every field unset keeps today's levels.
+         */
+        LoggingSettings: {
+            /**
+             * Facilities
+             * @description Per-facility levels: access, database, proxy, router, sdk, server.
+             */
+            facilities?: {
+                [key: string]: "DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL";
+            };
+            /**
+             * Level
+             * @description Level for every facility without a level of its own. Unset keeps LITELLM_LOG and --debug.
+             */
+            level?: ("DEBUG" | "INFO" | "WARNING" | "ERROR" | "CRITICAL") | null;
         };
         /**
          * Logprob
@@ -59317,6 +59353,8 @@ export interface components {
         };
         /** UserProviderConnection */
         UserProviderConnection: {
+            /** Auth Type */
+            auth_type?: string | null;
             /** Connected */
             connected: boolean;
             /** Connected At */
@@ -67749,6 +67787,42 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    connect_claude_code_credentials__credential_name__user_connection_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                credential_name: string;
+            };
+            cookie?: never;
+        };
+        /** @description Omit the body or send an empty object. No user ID or OAuth credentials are accepted. */
+        requestBody?: {
+            content: {
+                "application/json": Record<string, never>;
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaudeCodeGrant"];
                 };
             };
             /** @description Validation Error */
