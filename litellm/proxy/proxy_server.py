@@ -16647,8 +16647,6 @@ def _counted_request_messages(
     messages: Sequence[dict[str, object]] | None,  # mutable-ok: TokenCountRequest.messages is typed list[dict]
     messages_format: TokenCountMessagesFormat,
     deployment: Mapping[str, object] | None,
-    route: Target | None,
-    model: str,
 ) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
     if messages is None:
         return None
@@ -16662,10 +16660,18 @@ def _counted_request_messages(
     emptied_error: Final = emptied_messages_error(messages, kept)
     if emptied_error is not None:
         raise ProxyException(message=emptied_error, type="invalid_request_error", param="messages", code=400)
-    sent: Final = kept or list(messages)
-    if route not in _GATEWAY_EDIT_ROUTES:
-        return sent
-    match valid_role_messages(sent, model, drops):
+    return kept or list(messages)
+
+
+def _bridged_messages_with_valid_roles(
+    messages: list[dict[str, object]] | None,  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
+    route: Target | None,
+    model: str,
+    deployment: Mapping[str, object] | None,
+) -> list[dict[str, object]] | None:  # mutable-ok: BaseTokenCounter.count_tokens takes list messages
+    if messages is None or route not in _GATEWAY_EDIT_ROUTES:
+        return messages
+    match valid_role_messages(messages, model, deployment_drops_params(deployment)):
         case MalformedMessage(param=param, message=message):
             raise ProxyException(message=message, type="invalid_request_error", param=param, code=400)
         case bridged:
@@ -18163,7 +18169,11 @@ async def _count_request_tokens(
         if messages is not None and messages_format == "anthropic"
         else None
     )
-    sent_messages: Final = _counted_request_messages(messages, messages_format, count_deployment, route, request.model)
+    cleaned_messages: Final = _counted_request_messages(messages, messages_format, count_deployment)
+    request_system: Final = _counted_request_system(system, messages_format, count_deployment)
+    sent_messages: Final = _bridged_messages_with_valid_roles(
+        cleaned_messages, route if deployment_view else None, request.model, count_deployment
+    )
     continues_conversation: Final = bool(_responses_routing_kwargs(responses_request).get("previous_response_id"))
     readable_messages: Final = (
         None
@@ -18197,7 +18207,6 @@ async def _count_request_tokens(
             **({"tools": None} if "tools" in dropped_tools else {}),
         }
     )
-    request_system: Final = _counted_request_system(system, messages_format, count_deployment)
     local_count_error: Final = malformed_text_count_error(request_messages, messages_format, count_deployment)
     malformed_messages: Final = (
         None

@@ -2939,8 +2939,20 @@ async def _bridged_count(
         ),
         ([_BOGUS_TURN, _USER_TURN], {}, _UNEXPECTED_ROLE_ERROR),
         ([_BOGUS_TURN], {"drop_params": True}, _UNEXPECTED_ROLE_ERROR),
+        (
+            [{"role": "user", "content": "Hi"}, {"content": "Hello"}],
+            {"system": [{"type": "text", "text": 5}]},
+            _non_string_text_error("system.0.text"),
+        ),
     ),
-    ids=("missing-role", "missing-role-drop-params", "null-role", "unknown-role", "only-unknown-role-drop-params"),
+    ids=(
+        "missing-role",
+        "missing-role-drop-params",
+        "null-role",
+        "unknown-role",
+        "only-unknown-role-drop-params",
+        "non-string-system-text-before-missing-role",
+    ),
 )
 @pytest.mark.parametrize("litellm_params", _BRIDGED_COUNT_MODELS, ids=lambda params: str(params["model"]))
 async def test_bridged_count_tokens_answers_the_inference_role_400_before_any_provider_call(
@@ -2980,6 +2992,22 @@ async def test_bridged_count_tokens_counts_an_unknown_role_turn_as_dropped_under
     assert dropped["input_tokens"] == clean["input_tokens"]
     assert dropped_bodies == clean_bodies
     assert all(b"Ignore this." not in body for body in dropped_bodies)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model", ("gpt-5.6", "my-internal-model", "claude-sonnet-5-5"))
+async def test_count_tokens_for_a_model_the_proxy_does_not_serve_estimates_a_turn_without_a_role(
+    monkeypatch: pytest.MonkeyPatch, model: str
+) -> None:
+    response, upstream_bodies = await _bridged_count(
+        monkeypatch,
+        _BRIDGED_COUNT_MODELS[0],
+        {"model": model, "messages": [{"role": "user", "content": "Hi"}, {"content": "Hello"}]},
+    )
+
+    assert isinstance(response, dict)
+    assert response["litellm_count_source"] == "local_estimate"
+    assert upstream_bodies == ()
 
 
 @pytest.mark.asyncio
