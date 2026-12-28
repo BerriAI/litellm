@@ -1503,6 +1503,7 @@ def test_on_linux_codex_is_written_for_a_login_only_when_the_token_file_holds_it
 
 _DOCS_URL: Final = f"{GATEWAY}/docs/mcp"
 _DOCS_TOOL_APPROVAL: Final = '[mcp_servers.docs.tools.search]\napproval_mode = "approve"\n'
+_DOCS_RULES: Final = "[[mcp_servers.docs.rules]]\nallow = false\n\n[[mcp_servers.docs.rules]]\nallow = true\n"
 _OTHER_SERVER: Final = '[mcp_servers.github]\ncommand = "gh-mcp"\n'
 _OTHER_TABLE: Final = '[tui]\ntheme = "dark"\n'
 
@@ -1540,7 +1541,7 @@ def test_a_codex_entry_whose_tables_are_split_around_another_server_is_refused_a
         pytest.param(("docs", _OTHER_SERVER, _DOCS_TOOL_APPROVAL), id="sub-table after the next server"),
         pytest.param(("docs", _OTHER_TABLE, _OTHER_SERVER), id="servers around another table"),
         pytest.param((_OTHER_SERVER, _OTHER_TABLE, "docs", _DOCS_TOOL_APPROVAL), id="entry last"),
-        pytest.param(("docs", "[[mcp_servers.docs.rules]]\nallow = true\n", _OTHER_TABLE), id="array of tables"),
+        pytest.param(("docs", _DOCS_RULES, _OTHER_TABLE), id="array of tables"),
     ],
 )
 def test_a_refresh_keeps_every_other_codex_table_and_a_rerun_writes_the_same_bytes(
@@ -1816,6 +1817,11 @@ def test_a_codex_file_that_is_not_utf8_is_refused_instead_of_being_rewritten_in_
         pytest.param("\n\n# my notes on github\n" + _OTHER_SERVER, id="above another server"),
         pytest.param(_DOCS_TOOL_APPROVAL + "\n# my notes on the next table\n" + _OTHER_TABLE, id="below a sub-table"),
         pytest.param("\n# a closing note\n", id="at the end of the file"),
+        pytest.param(_DOCS_RULES + "\n# my notes on the next table\n" + _OTHER_TABLE, id="below an array of tables"),
+        pytest.param(
+            _DOCS_RULES + '[mcp_servers.docs.rules.match]\ntool = "search"\n\n# my notes\n' + _OTHER_TABLE,
+            id="below a table inside an array of tables",
+        ),
     ],
 )
 def test_a_comment_the_user_wrote_under_a_refreshed_codex_entry_stays_where_it_was(

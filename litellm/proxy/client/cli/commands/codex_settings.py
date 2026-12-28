@@ -239,14 +239,19 @@ def _replanted(fields: Mapping[str, object]) -> Mapping[str, object]:
     return {key: _without_layout(item) for key, item in fields.items()}
 
 
+def _table_written_last(entry: Table) -> Table:
+    table = entry  # rebind-ok: walks down the nested tables, since recursion is banned here
+    while isinstance(last := next((item for _, item in reversed(table.value.body)), None), (Table, AoT)):
+        table = last if isinstance(last, Table) else last.body[-1]
+    return table
+
+
 def _comments_below(entry: object) -> str:
     """Comments under an entry's last value belong to that entry in tomlkit, though the user wrote them above the
     next table, so a rewritten entry carries them over."""
     if not isinstance(entry, Table):
         return ""
-    items: Final = tuple(item for _, item in entry.value.body)
-    if items and isinstance(items[-1], Table):
-        return _comments_below(items[-1])
+    items: Final = tuple(item for _, item in _table_written_last(entry).value.body)
     below: Final = reversed(tuple(takewhile(lambda item: isinstance(item, (Comment, Whitespace)), reversed(items))))
     comments: Final = "".join(item.as_string() for item in dropwhile(lambda item: isinstance(item, Whitespace), below))
     return comments.rstrip()
