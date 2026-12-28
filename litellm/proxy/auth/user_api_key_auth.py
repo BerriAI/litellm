@@ -121,6 +121,7 @@ from litellm.proxy.auth.auth_object_prefetch import (
 )
 from litellm.proxy.auth.auth_utils import (
     GOOGLE_NATIVE_MODEL_PATH_PARAM,
+    StoredCredentialNameRejected,
     abbreviate_api_key,
     bearer_credential,
     checks_team_s3_buckets_in_handler,
@@ -3056,6 +3057,10 @@ async def run_centralized_common_checks(
         user_custom_auth,
     )
 
+    is_proxy_admin: Final = user_api_key_auth_obj.user_role == LitellmUserRoles.PROXY_ADMIN
+    stored_credential_name_rejection: Final = getattr(request.state, "stored_credential_name_rejection", None)
+    if not sub_call and isinstance(stored_credential_name_rejection, str) and not is_proxy_admin:
+        raise StoredCredentialNameRejected(stored_credential_name_rejection)
     if not sub_call and getattr(request.state, "deferred_model_body_check", False) is True:
         body_model: Final = request_data.get("model")
         is_request_body_safe(
@@ -3066,6 +3071,7 @@ async def run_centralized_common_checks(
             route=route,
             team_id=user_api_key_auth_obj.team_id,
             defer_s3_buckets=checks_team_s3_buckets_in_handler(request),
+            admits_stored_credential_name=is_proxy_admin,
         )
 
     # Public routes (e.g. /health/liveness) are exempt from
