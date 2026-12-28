@@ -4,7 +4,8 @@ from fastapi import Depends, HTTPException, status
 
 from litellm.proxy.agent_sessions.caller import Admin, caller_kind
 from litellm.proxy.agent_sessions.dependencies import Caller
-from litellm.proxy.services.runtime import SERVICES
+from litellm.proxy.services.connections import PersonalKeys
+from litellm.proxy.services.runtime import PERSONAL_KEYS, SERVICES
 from litellm.repositories.service_repository import ServiceRepository
 
 
@@ -19,5 +20,10 @@ def _services() -> ServiceRepository:
     return SERVICES
 
 
+def _personal_keys() -> PersonalKeys:
+    return PERSONAL_KEYS
+
+
 AdminOnly: TypeAlias = Annotated[Admin, Depends(_admin)]
 Stored: TypeAlias = Annotated[ServiceRepository, Depends(_services)]
+Keys: TypeAlias = Annotated[PersonalKeys, Depends(_personal_keys)]

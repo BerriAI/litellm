@@ -4,7 +4,7 @@ use litellm_repositories::{ServiceDefinition, ServiceRepository};
 use pyo3::{exceptions::PyValueError, prelude::*};
 use serde_json::value::RawValue;
 
-use super::json_list;
+use super::{json, json_list};
 use crate::db::{RustDatabase, map_error};
 
 /// A service as Python describes it, its settings and key placements as JSON text.
@@ -128,6 +128,26 @@ impl RustServiceRepository {
             py,
             crate::db::for_caller(py, async move {
                 json_list(&repository.find(names.as_deref()).await.map_err(map_error)?)
+            })?,
+        )
+    }
+
+    /// What the teams this person is in are given.
+    fn find_for_person<'py>(
+        &self,
+        py: Python<'py>,
+        user_id: String,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let repository = Arc::clone(&self.0);
+        crate::execution::run_async_value(
+            py,
+            crate::db::for_caller(py, async move {
+                json(Some(
+                    &repository
+                        .find_for_person(&user_id)
+                        .await
+                        .map_err(map_error)?,
+                ))
             })?,
         )
     }

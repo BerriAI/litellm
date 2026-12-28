@@ -47,7 +47,7 @@ from litellm.proxy._types import ProxyException, UserAPIKeyAuth
 from litellm.proxy.common_utils.callback_utils import (
     get_metadata_variable_name_from_kwargs,
 )
-from litellm.types.proxy.services import SERVICE_PATH_PREFIX
+from litellm.types.proxy.services import SERVICE_PATH_PREFIX, SERVICES_ROUTE
 from litellm.types.router import Deployment
 
 _FORM_CONTENT_TYPES: Final[frozenset[str]] = frozenset({"application/x-www-form-urlencoded", "multipart/form-data"})
@@ -957,6 +957,11 @@ def is_assemblyai_upload(route: str, content_type: str) -> bool:
     )
 
 
+def holds_a_persons_service_key(route: str) -> bool:
+    """The body is a secret, so auth never parses it into the request data that logs and callbacks see."""
+    return route.startswith(f"{SERVICES_ROUTE}/") and route.endswith("/connection")
+
+
 def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
     """Identify bodies auth must preserve byte for byte for the upstream service."""
     if route.startswith(
@@ -966,6 +971,8 @@ def is_opaque_pass_through_request(route: str, content_type: str) -> bool:
             f"{SERVICE_PATH_PREFIX}/",
         )
     ):
+        return True
+    if holds_a_persons_service_key(route):
         return True
     if is_assemblyai_upload(route, content_type):
         return True

@@ -1,0 +1,26 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT credential_b64 FROM \"LiteLLM_UserProviderCredentials\" WHERE id = 'conn-other'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "credential_b64",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"LiteLLM_UserProviderCredentials\"",
+            "name": "credential_b64"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "34b7b9e0efe5d22057694625e21eefa0221d2c44d377b99e090516d55daf69b7"
+}
