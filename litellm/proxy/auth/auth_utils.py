@@ -904,8 +904,12 @@ def runs_as_comma_batch(route: str | None, body_skips_batch: bool) -> bool:
 
 
 def parsed_body_skips_comma_batch(request: Request) -> bool:
+    from litellm.proxy.litellm_pre_call_utils import is_cursor_responses_request
+
     body: Final = safe_get_request_parsed_body(request)
-    return body is not None and ("api_key" in body or "api_base" in body)
+    return body is not None and (
+        "api_key" in body or "api_base" in body or is_cursor_responses_request(get_request_route(request), body)
+    )
 
 
 def _batch_members(models: tuple[str, ...], runs_as_batch: bool) -> tuple[str, ...]:
@@ -1647,8 +1651,8 @@ def without_unopted_aws_fields(
 def deployment_reads_aws_fields(deployment: Deployment | None) -> bool:
     if deployment is None:
         return True
-    provider: Final = deployment.litellm_params.custom_llm_provider or inferred_provider(
-        deployment.litellm_params.model
+    provider: Final = _deployment_provider(
+        {"custom_llm_provider": deployment.litellm_params.custom_llm_provider, "model": deployment.litellm_params.model}
     )
     return provider is None or provider in _AWS_CREDENTIAL_READING_OR_FORWARDING_PROVIDERS
 

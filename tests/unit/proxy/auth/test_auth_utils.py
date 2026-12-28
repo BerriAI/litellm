@@ -6426,18 +6426,32 @@ def test_carries_aws_credential_or_region_ignores_bodies_without_one(body: dict[
 
 
 @pytest.mark.parametrize(
-    "serving_model, overrides",
-    [(None, True), ("openai/gpt-5.6", False), ("bedrock/us.anthropic.claude-haiku-5-5", True)],
-    ids=["unknown_deployment", "openai_deployment", "bedrock_deployment"],
+    "serving_model, declared_provider, overrides",
+    [
+        (None, None, True),
+        ("openai/gpt-5.6", None, False),
+        ("bedrock/us.anthropic.claude-haiku-5-5", None, True),
+        ("langfuse/bedrock/us.anthropic.claude-haiku-5-5", "langfuse", True),
+        ("langfuse/openai/gpt-5.6", "langfuse", False),
+    ],
+    ids=[
+        "unknown_deployment",
+        "openai_deployment",
+        "bedrock_deployment",
+        "prompt_managed_bedrock_deployment",
+        "prompt_managed_openai_deployment",
+    ],
 )
 def test_aws_fields_count_as_client_overrides_unless_the_serving_deployment_ignores_them(
-    serving_model: str | None, overrides: bool
+    serving_model: str | None, declared_provider: str | None, overrides: bool
 ) -> None:
     deployment: Final = (
         None
         if serving_model is None
         else Deployment(
-            model_name="served", litellm_params=LiteLLM_Params(model=serving_model), model_info=ModelInfo(id="d")
+            model_name="served",
+            litellm_params=LiteLLM_Params(model=serving_model, custom_llm_provider=declared_provider),
+            model_info=ModelInfo(id="d"),
         )
     )
 

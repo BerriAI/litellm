@@ -500,6 +500,9 @@ def _handler_served_models(
     )
 
 
+_COMPLETION_MODEL_KINDS: Final[frozenset[InferenceModelKind]] = frozenset(("completion", "image_edit"))
+
+
 async def body_check_served_models(
     request_data: Mapping[str, object],
     valid_token: UserAPIKeyAuth,
@@ -517,7 +520,9 @@ async def body_check_served_models(
     selected: Final = (
         request_data.get("model"),
         cli_model,
-        general_settings.get("completion_model"),
+        general_settings.get("completion_model")
+        if dispatch is None or dispatch.kind in _COMPLETION_MODEL_KINDS
+        else None,
     )
     group_alias: Final = router_settings.get("model_group_alias")
     served: Final = (

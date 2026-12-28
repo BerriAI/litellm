@@ -3730,22 +3730,27 @@ async def test_body_aws_fields_are_checked_against_every_model_the_key_can_be_se
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "query_string, body_fields, body_model, is_allowed",
+    "route, query_string, body_fields, body_model, is_allowed",
     [
-        (b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),
-        (b"", (("api_key", "<API_KEY>"),), "haiku,us", True),
-        (b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
+        ("/v1/chat/completions", b"api_key=<API_KEY>", (), "openai/gpt-5.6,pinned-bedrock", False),
+        ("/v1/chat/completions", b"", (("api_key", "<API_KEY>"),), "haiku,us", True),
+        ("/v1/chat/completions", b"", (("api_base", "https://caller.example.com/v1"),), "haiku,us", True),
+        ("/cursor/chat/completions", b"", (("messages", None), ("input", "hi")), "haiku,us", True),
+        ("/cursor/chat/completions", b"", (), "openai/gpt-5.6,pinned-bedrock", False),
     ],
     ids=[
         "query_api_key_leaves_the_batch_split",
         "body_api_key_serves_a_comma_named_group_whole",
         "body_api_base_serves_a_comma_named_group_whole",
+        "cursor_responses_body_serves_a_comma_named_group_whole",
+        "cursor_chat_body_leaves_the_batch_split",
     ],
 )
 async def test_the_comma_batch_judgement_follows_the_request_body_the_router_reads(
     monkeypatch: pytest.MonkeyPatch,
+    route: str,
     query_string: bytes,
-    body_fields: tuple[tuple[str, str], ...],
+    body_fields: tuple[tuple[str, str | None], ...],
     body_model: str,
     is_allowed: bool,
 ) -> None:
@@ -3782,7 +3787,6 @@ async def test_the_comma_batch_judgement_follows_the_request_body_the_router_rea
     }
     for name, attribute in attributes.items():
         monkeypatch.setattr(litellm.proxy.proxy_server, name, attribute)
-    route: Final = "/v1/chat/completions"
     request: Final = Request(
         {
             "type": "http",
@@ -3975,15 +3979,18 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "route_path, query_string, image_generation_model, model_alias_map, is_allowed",
+    "route_path, query_string, general_settings, model_alias_map, is_allowed",
     [
-        ("/v1/images/generations", b"", "pinned-bedrock", {}, False),
-        ("/v1/images/generations", b"", "region-optin", {}, True),
-        ("/v1/images/generations", b"", "region-optin", {"region-optin": "pinned-bedrock"}, False),
-        ("/v1/images/generations", b"model=region-optin", "pinned-bedrock", {}, True),
-        ("/v1/images/edits", b"", "pinned-bedrock", {}, False),
-        ("/v1/images/edits", b"model=region-optin", "pinned-bedrock", {}, True),
-        ("/v1/chat/completions", b"", "pinned-bedrock", {}, True),
+        ("/v1/images/generations", b"", {"image_generation_model": "pinned-bedrock"}, {}, False),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {}, True),
+        ("/v1/images/generations", b"", {"image_generation_model": "region-optin"}, {"region-optin": "pinned-bedrock"}, False),
+        ("/v1/images/generations", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, True),
+        ("/v1/images/edits", b"", {"image_generation_model": "pinned-bedrock"}, {}, False),
+        ("/v1/images/edits", b"model=region-optin", {"image_generation_model": "pinned-bedrock"}, {}, True),
+        ("/v1/chat/completions", b"", {"image_generation_model": "pinned-bedrock"}, {}, True),
+        ("/v1/images/generations", b"", {"completion_model": "pinned-bedrock"}, {}, True),
+        ("/v1/images/edits", b"", {"completion_model": "pinned-bedrock"}, {}, False),
+        ("/v1/chat/completions", b"", {"completion_model": "pinned-bedrock"}, {}, False),
     ],
     ids=[
         "generation_default_pinned",
@@ -3993,13 +4000,16 @@ async def test_body_aws_fields_are_judged_against_the_url_model_the_handler_serv
         "edit_default_pinned",
         "edit_url_model_outranks_pinned_default",
         "chat_does_not_serve_the_image_default",
+        "generation_does_not_serve_the_chat_default",
+        "edit_serves_the_chat_default",
+        "chat_serves_the_chat_default",
     ],
 )
 async def test_body_aws_fields_are_judged_against_the_image_generation_model_the_handler_serves(
     monkeypatch: pytest.MonkeyPatch,
     route_path: str,
     query_string: bytes,
-    image_generation_model: str,
+    general_settings: Mapping[str, str],
     model_alias_map: Mapping[str, str],
     is_allowed: bool,
 ) -> None:
@@ -4018,7 +4028,7 @@ async def test_body_aws_fields_are_judged_against_the_image_generation_model_the
     key_cache: Final = UserApiKeyCache()
     attributes: Final = {
         **_proxy_attrs_for_centralized_checks(user_custom_auth=authenticate),
-        "general_settings": {"image_generation_model": image_generation_model},
+        "general_settings": dict(general_settings),
         "llm_router": litellm.Router(
             model_list=[
                 {"model_name": "pinned-bedrock", "litellm_params": bedrock_params},
