@@ -157,6 +157,22 @@ def _gemini_turn(*parts: object) -> dict[str, object]:
             id="responses-function-call-output",
         ),
         pytest.param(
+            {"input": [{"role": "user", "content": [{"type": "input_audio", "file_id": _MANAGED_UPLOAD}]}]},
+            id="responses-input-audio",
+        ),
+        pytest.param(
+            {
+                "input": [
+                    {
+                        "type": "function_call_output",
+                        "call_id": "call_1",
+                        "output": [{"type": "input_audio", "file_id": _MANAGED_UPLOAD}],
+                    }
+                ]
+            },
+            id="responses-function-call-output-audio",
+        ),
+        pytest.param(
             _user_turn({"type": "image", "source": {"type": "url", "url": _MANAGED_UPLOAD}}), id="anthropic-image"
         ),
         pytest.param(

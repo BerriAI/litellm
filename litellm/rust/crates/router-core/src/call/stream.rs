@@ -324,7 +324,7 @@ fn content_policy_targets(
 ) -> Option<Option<Vec<FallbackTarget>>> {
     lists
         .content_policy
-        .map(|list| list.lookup_groups(lookup, lists.keys))
+        .map(|list| list.lookup_groups(lookup, &lists.keys))
 }
 
 /// The router's `default_fallbacks`, which Python folds into its `fallbacks` as `{"*": [...]}`: a
@@ -346,7 +346,7 @@ fn regular_targets(
     let defaults = folded_defaults(snapshot, request);
     lists
         .fallbacks
-        .and_then(|list| list.lookup_groups(lookup, lists.keys))
+        .and_then(|list| list.lookup_groups(lookup, &lists.keys))
         .or_else(|| (!defaults.is_empty()).then(|| named(defaults)))
 }
 
@@ -865,7 +865,7 @@ fn regular_fallback_available(
     }
     if lists
         .fallbacks
-        .is_some_and(|list| list.is_client_side(lists.keys))
+        .is_some_and(|list| list.is_client_side(&lists.keys))
     {
         return true;
     }
@@ -903,7 +903,7 @@ fn context_window_takeover_available(
     let lookup = origin.lookup(snapshot, request);
     let matched = lists
         .context_window
-        .and_then(|list| list.lookup_groups(&lookup, lists.keys));
+        .and_then(|list| list.lookup_groups(&lookup, &lists.keys));
     let chain = match matched {
         Some(chain) => chain,
         None => {
@@ -914,9 +914,9 @@ fn context_window_takeover_available(
                         .unwrap_or(snapshot.settings.max_fallbacks);
             }
             match lists.fallbacks {
-                Some(list) if list.is_client_side(lists.keys) => list.as_chain(),
+                Some(list) if list.is_client_side(&lists.keys) => list.as_chain(),
                 Some(list) => list
-                    .lookup_groups(&lookup, lists.keys)
+                    .lookup_groups(&lookup, &lists.keys)
                     .unwrap_or_else(|| default_targets(snapshot, request)),
                 None => default_targets(snapshot, request),
             }
@@ -942,7 +942,7 @@ fn context_window_fallback_available(
     lists.context_window.is_some_and(|list| {
         origin.has_unattempted(
             &origin.tried(request),
-            list.lookup_groups(&lookup, lists.keys),
+            list.lookup_groups(&lookup, &lists.keys),
         )
     })
 }

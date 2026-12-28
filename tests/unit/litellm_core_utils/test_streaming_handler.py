@@ -14000,3 +14000,83 @@ def test_time_to_first_token_is_still_recorded_at_the_role_chunk_that_opens_a_st
         )
         == _KEEPALIVE_ARRIVAL_TIMES[0]
     )
+
+
+_LATER_STREAM_FIRST_TOKEN_ARRIVED_AT: Final = _STREAM_ENDED_AT + datetime.timedelta(seconds=4)
+
+
+def _first_token_time_after_a_later_stream_of_the_same_request(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool, first_stream_missed_its_deadline: bool
+) -> datetime.datetime | None:
+    import litellm.litellm_core_utils.streaming_handler as streaming_handler
+
+    clock: Final = _ControlledClock()
+    monkeypatch.setattr(streaming_handler, "datetime", clock)
+    monkeypatch.setattr(litellm, "disable_streaming_logging", True)
+    logging_obj: Final = Logging(
+        model="claude-opus-5-6",
+        messages=[{"role": "user", "content": "Hey"}],
+        stream=True,
+        call_type="completion",
+        start_time=_STREAM_STARTED_AT,
+        litellm_call_id="12345",
+        function_id="1245",
+    )
+
+    def later_stream() -> Iterator[ModelResponseStream]:
+        clock.current = _LATER_STREAM_FIRST_TOKEN_ARRIVED_AT
+        yield _stream_chunk({"content": "It is raining in Paris"})
+        yield _stream_chunk({}, finish_reason="stop")
+
+    first_stream: Final = _timed_first_token_stream(
+        clock, [_EMPTY_REASONING_KEEPALIVE, _EMPTY_REASONING_KEEPALIVE], {"content": "Let me check"}
+    )
+    for chunks in (first_stream, later_stream()):
+        if chunks is not first_stream and first_stream_missed_its_deadline:
+            logging_obj.clear_completion_start_time()
+
+        async def upstream(chunks: Iterator[ModelResponseStream] = chunks) -> AsyncIterator[ModelResponseStream]:
+            for chunk in chunks:
+                yield chunk
+
+        wrapper = CustomStreamWrapper(
+            completion_stream=chunks if sync_mode else upstream(),
+            model="claude-opus-5-6",
+            custom_llm_provider="anthropic",
+            logging_obj=logging_obj,
+        )
+        if sync_mode:
+            for _ in wrapper:
+                pass
+        else:
+
+            async def drain(wrapper: CustomStreamWrapper = wrapper) -> None:
+                async for _ in wrapper:
+                    pass
+
+            asyncio.run(drain())
+    return logging_obj.completion_start_time
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_stays_at_the_first_stream_when_a_later_stream_of_the_same_request_follows(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_after_a_later_stream_of_the_same_request(
+            monkeypatch, sync_mode=sync_mode, first_stream_missed_its_deadline=False
+        )
+        == _FIRST_TOKEN_ARRIVED_AT
+    )
+
+
+@pytest.mark.parametrize("sync_mode", [True, False], ids=["sync", "async"])
+def test_time_to_first_token_moves_to_the_later_stream_once_the_first_stream_time_was_cleared(
+    monkeypatch: pytest.MonkeyPatch, sync_mode: bool
+) -> None:
+    assert (
+        _first_token_time_after_a_later_stream_of_the_same_request(
+            monkeypatch, sync_mode=sync_mode, first_stream_missed_its_deadline=True
+        )
+        == _LATER_STREAM_FIRST_TOKEN_ARRIVED_AT
+    )

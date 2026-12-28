@@ -71,6 +71,7 @@ class TextCompletionStreamWrapper:
         self.on_close: Callable[[], None] | None = None
         self.on_aclose: Callable[[], Awaitable[None]] | None = None
         self._closer: Final = AsyncStreamCloser()
+        self.replays_cached_stream: Final = cached_stream is not None
         if cached_stream is not None:
             self._hidden_params: Final = cached_stream.hidden_params
             self.chunks: Final = cached_stream.chunks
