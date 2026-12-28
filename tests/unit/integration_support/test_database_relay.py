@@ -78,3 +78,22 @@ def test_statement_scanner_matches_bound_parameter_markers() -> None:
         b"B", b"\x00s2\x00\x00\x00\x00\x01" + len(TRIGGER).to_bytes(4, "big") + TRIGGER + b"\x00\x00"
     )
     assert tuple(scanner.feed(STARTUP + bind)) == (frozenset({TRIGGER}),)
+    assert scanner.executions == 0
+
+
+def test_an_outage_can_target_a_reused_query_prepared_before_it_was_armed() -> None:
+    scanner: Final = StatementMarkerScanner((TRIGGER, b"another query"))
+    assert not scanner.executed(STARTUP + PARSE)
+    assert scanner.executed(BIND)
+    assert not scanner.executed(BIND[:-1])
+    assert scanner.executed(BIND[-1:])
+    assert not scanner.executed(_message(b"C", b"Ss1\x00") + BIND)
+    assert scanner.executed(_message(b"Q", b"another query\x00"))
+
+
+def test_unnamed_bind_uses_only_the_current_query() -> None:
+    scanner: Final = StatementMarkerScanner((TRIGGER,))
+    unnamed: Final = _message(b"P", b"\x00" + TRIGGER + b"\x00\x00\x00")
+    bind: Final = _message(b"B", b"\x00" * 8)
+    assert scanner.executed(STARTUP + unnamed + bind)
+    assert not scanner.executed(_message(b"P", b"\x00SELECT 1\x00\x00\x00") + bind)

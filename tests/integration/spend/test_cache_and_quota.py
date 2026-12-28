@@ -219,7 +219,7 @@ def test_key_budget_at_boundary_blocks_provider_then_explicit_reset_restores(gat
         assert upstream.get("/__observations").json()["requests"] == []
 
 
-RESET_SWEEP_QUERY: Final = b'"LiteLLM_VerificationToken"."budget_reset_at" < $'
+RESET_SWEEP_QUERY: Final = (b'"LiteLLM_VerificationToken"."budget_reset_at" < $', b"AND r.budget_reset_at < (")
 
 
 @pytest.mark.covers("quota_management.budget.key.scheduled_reset_survives_transient_db_outage")

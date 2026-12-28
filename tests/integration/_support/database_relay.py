@@ -15,7 +15,12 @@ OUTAGE_SECONDS: Final = 10.0
 
 class DatabaseRelay:
     def __init__(
-        self, upstream_host: str, upstream_port: int, trigger: bytes, *, outage_seconds: float | None = OUTAGE_SECONDS
+        self,
+        upstream_host: str,
+        upstream_port: int,
+        trigger: bytes | tuple[bytes, ...],
+        *,
+        outage_seconds: float | None = OUTAGE_SECONDS,
     ) -> None:
         self.port: Final = allocate_port()
         self._upstream_host: Final = upstream_host
@@ -56,11 +61,16 @@ class DatabaseRelay:
             self.reconnected.set()
         server_reader, server_writer = await asyncio.open_connection(self._upstream_host, self._upstream_port)
         self._writers = (*self._writers, client_writer, server_writer)
+        matches: Final = (
+            TriggerScanner(self._trigger).feed
+            if isinstance(self._trigger, bytes)
+            else StatementMarkerScanner(self._trigger).executed
+        )
 
         async def forward(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, inspect: bool) -> None:
             try:
                 while chunk := await reader.read(65536):
-                    if inspect and self._armed.is_set() and not self.tripped.is_set() and self._trigger in chunk:
+                    if inspect and matches(chunk) and self._armed.is_set() and not self.tripped.is_set():
                         self._tripped_at = time.monotonic()
                         self.tripped.set()
                         self._drop_all()
@@ -160,6 +170,11 @@ class StatementMarkerScanner:
         self._startup = True
         self.executions = 0
 
+    def executed(self, chunk: bytes) -> bool:
+        before: Final = self.executions
+        tuple(self.feed(chunk))
+        return self.executions > before
+
     def feed(self, chunk: bytes) -> Generator[frozenset[bytes]]:
         self._buffer += chunk
         while len(self._buffer) >= (4 if self._startup else 5):
@@ -178,17 +193,18 @@ class StatementMarkerScanner:
             if message[:1] == b"P":
                 name, _, query = payload.partition(b"\x00")
                 matches: Final = self._matches(query.split(b"\x00", 1)[0])
-                if name:
-                    self._statements[name] = matches
+                self._statements[name] = matches
                 yield matches
             elif message[:1] == b"B":
                 fields: Final = payload.split(b"\x00", 2)
                 prepared: Final = self._statements.get(fields[1], frozenset()) if len(fields) > 1 else frozenset()
-                bound: Final = prepared | self._matches(payload)
-                self.executions += bool(bound)
-                yield bound
+                self.executions += bool(prepared)
+                yield prepared | self._matches(payload)
             elif message[:1] == b"Q":
-                yield self._matches(payload)
+                self._statements.pop(b"", None)
+                simple: Final = self._matches(payload)
+                self.executions += bool(simple)
+                yield simple
             elif message[:1] == b"C" and payload[:1] == b"S":
                 self._statements.pop(payload[1:].split(b"\x00", 1)[0], None)
 
@@ -247,7 +263,7 @@ class TriggerScanner:
 
     def feed(self, chunk: bytes) -> bool:
         window: Final = self._tail + chunk
-        self._tail = window[-(len(self._trigger) - 1) :]
+        self._tail = window[1 - len(self._trigger) :] if len(self._trigger) > 1 else b""
         return self._trigger in window
 
 
@@ -517,8 +533,9 @@ def _relayed_url(database_url: str, port: int) -> str:
 
 @contextmanager
 def database_relay(
-    database_url: str, trigger: bytes, *, outage_seconds: float | None = OUTAGE_SECONDS
+    database_url: str, trigger: bytes | tuple[bytes, ...], *, outage_seconds: float | None = OUTAGE_SECONDS
 ) -> Generator[tuple[DatabaseRelay, str]]:
+    """Drop connections on raw bytes or on a query matching any SQL marker in a tuple."""
     parts: Final = urlsplit(database_url)
     assert parts.hostname is not None and parts.port is not None, database_url
     relay: Final = DatabaseRelay(parts.hostname, parts.port, trigger, outage_seconds=outage_seconds)
