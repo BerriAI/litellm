@@ -4,11 +4,11 @@
   <a href="../README.md">English</a> | <b>简体中文</b> | <a href="./README_ja.md">日本語</a>
 </p>
 <h4 align="center">
-  <a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">AI Gateway 文档</a> |
-  <a href="https://docs.litellm.ai/docs/providers" target="_blank">支持的模型提供商</a> |
-  <a href="https://docs.litellm.ai/rust-migration" target="_blank">Rust 快速路径</a> |
-  <a href="https://docs.litellm.ai/docs/benchmarks" target="_blank">性能基准</a> |
-  <a href="https://www.litellm.ai/ai-gateway" target="_blank">官网</a>
+  <a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">AI Gateway 文档</a> |
+  <a href="https://docs.litellm.ai/docs/providers?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">支持的模型提供商</a> |
+  <a href="https://docs.litellm.ai/rust-migration?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">Rust 快速路径</a> |
+  <a href="https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">性能基准</a> |
+  <a href="https://www.litellm.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh" target="_blank">官网</a>
 </h4>
 
 ---
@@ -20,7 +20,7 @@ LiteLLM 是一个开源、可自托管的 AI Gateway（代理服务）和 Python
 - **统一接口**：一套 API 适配 100+ 模型提供商，无需在多套 SDK 间切换。
 - **Rust 快速路径高性能**：在 50 RPS 全功能生产基准测试（1,000 个虚拟密钥、预算限流、80 个部署）下，LiteLLM Rust 路径中位延迟仅 **0.9 ms**、p99 **1.8 ms**、峰值内存 **357 MiB**（完整配置与原始数据见 [BerriAI/ai-gateway-bench](https://github.com/BerriAI/ai-gateway-bench)）。
 - **企业级治理开箱即用**：虚拟密钥、按密钥/用户/团队的预算与 RPM/TPM 限流、Redis 多副本共享状态、故障自动冷却与重试、Guardrails 安全护栏、Spend 日志与 Web 管理后台。
-- **MCP 与编码 Agent 支持**：内置 [MCP Gateway](https://docs.litellm.ai/docs/mcp) 和 [A2A Gateway](https://docs.litellm.ai/docs/a2a)，可直接作为 Claude Code、Cursor、Codex、OpenHands、CrewAI、Aider 等工具的统一模型网关。
+- **MCP 与编码 Agent 支持**：内置 [MCP Gateway](https://docs.litellm.ai/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) 和 [A2A Gateway](https://docs.litellm.ai/docs/a2a?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)，可直接作为 Claude Code、Cursor、Codex、OpenHands、CrewAI、Aider 等工具的统一模型网关。
 
 ---
 
@@ -142,21 +142,21 @@ print(response.choices[0].message.content)
 
 | 提供商 | 模型前缀 | 环境变量 | 提供商文档 |
 | --- | --- | --- | --- |
-| DeepSeek | `deepseek/` | `DEEPSEEK_API_KEY` | [DeepSeek 文档](https://docs.litellm.ai/docs/providers/deepseek) |
-| 通义千问 Qwen (DashScope / QwenCloud) | `dashscope/` 或 `qwencloud/` | `DASHSCOPE_API_KEY` | [DashScope 文档](https://docs.litellm.ai/docs/providers/dashscope) |
-| Kimi (Moonshot AI) | `moonshot/` | `MOONSHOT_API_KEY` | [Moonshot 文档](https://docs.litellm.ai/docs/providers/moonshot) |
-| 智谱 GLM (Z.AI) | `zai/` | `ZAI_API_KEY` | [Z.AI 文档](https://docs.litellm.ai/docs/providers/zai) |
-| 火山引擎 Volcengine (豆包) | `volcengine/` | `VOLCENGINE_API_KEY` 或 `ARK_API_KEY` | [Volcengine 文档](https://docs.litellm.ai/docs/providers/volcano) |
-| MiniMax | `minimax/` | `MINIMAX_API_KEY` | [MiniMax 文档](https://docs.litellm.ai/docs/providers/minimax) |
+| DeepSeek | `deepseek/` | `DEEPSEEK_API_KEY` | [DeepSeek 文档](https://docs.litellm.ai/docs/providers/deepseek?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
+| 通义千问 Qwen (DashScope / QwenCloud) | `dashscope/` 或 `qwencloud/` | `DASHSCOPE_API_KEY` | [DashScope 文档](https://docs.litellm.ai/docs/providers/dashscope?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
+| Kimi (Moonshot AI) | `moonshot/` | `MOONSHOT_API_KEY` | [Moonshot 文档](https://docs.litellm.ai/docs/providers/moonshot?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
+| 智谱 GLM (Z.AI) | `zai/` | `ZAI_API_KEY` | [Z.AI 文档](https://docs.litellm.ai/docs/providers/zai?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
+| 火山引擎 Volcengine (豆包) | `volcengine/` | `VOLCENGINE_API_KEY` 或 `ARK_API_KEY` | [Volcengine 文档](https://docs.litellm.ai/docs/providers/volcano?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
+| MiniMax | `minimax/` | `MINIMAX_API_KEY` | [MiniMax 文档](https://docs.litellm.ai/docs/providers/minimax?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh) |
 
 ---
 
 ## 更多文档与社区
 
 - [完整英文 README](../README.md)
-- [Docker 快速部署指南](https://docs.litellm.ai/docs/proxy/docker_quick_start)
-- [Kubernetes / Helm 生产部署](https://docs.litellm.ai/docs/proxy/deploy/helm)
-- [Rust 快速路径与性能基准](https://docs.litellm.ai/docs/benchmarks)
-- [MCP Gateway 接入文档](https://docs.litellm.ai/docs/mcp)
-- [Claude Code 接入指南](https://docs.litellm.ai/docs/tutorials/claude_responses_api)
+- [Docker 快速部署指南](https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
+- [Kubernetes / Helm 生产部署](https://docs.litellm.ai/docs/proxy/deploy/helm?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
+- [Rust 快速路径与性能基准](https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
+- [MCP Gateway 接入文档](https://docs.litellm.ai/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
+- [Claude Code 接入指南](https://docs.litellm.ai/docs/tutorials/claude_responses_api?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=zh)
 - [Discord 社区](https://discord.gg/wuPM9dRgDw) | [GitHub Issues](https://github.com/BerriAI/litellm/issues)

@@ -4,11 +4,11 @@
   <a href="../README.md">English</a> | <a href="./README_zh.md">简体中文</a> | <b>日本語</b>
 </p>
 <h4 align="center">
-  <a href="https://docs.litellm.ai/docs/simple_proxy" target="_blank">AI Gateway ドキュメント</a> |
-  <a href="https://docs.litellm.ai/docs/providers" target="_blank">対応プロバイダー一覧</a> |
-  <a href="https://docs.litellm.ai/rust-migration" target="_blank">Rust 高速パス</a> |
-  <a href="https://docs.litellm.ai/docs/benchmarks" target="_blank">ベンチマーク</a> |
-  <a href="https://www.litellm.ai/ai-gateway" target="_blank">公式サイト</a>
+  <a href="https://docs.litellm.ai/docs/simple_proxy?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja" target="_blank">AI Gateway ドキュメント</a> |
+  <a href="https://docs.litellm.ai/docs/providers?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja" target="_blank">対応プロバイダー一覧</a> |
+  <a href="https://docs.litellm.ai/rust-migration?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja" target="_blank">Rust 高速パス</a> |
+  <a href="https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja" target="_blank">ベンチマーク</a> |
+  <a href="https://www.litellm.ai/ai-gateway?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja" target="_blank">公式サイト</a>
 </h4>
 
 ---
@@ -20,7 +20,7 @@ LiteLLM は、OpenAI・Anthropic・Gemini・AWS Bedrock・Azure OpenAI・Vertex 
 - **統一 API**：プロバイダーごとの SDK や認証方式の違いを吸収し、モデル切り替えを容易にします。
 - **Rust 高速パスによる低レイテンシ**：50 RPS のフル機能本番ベンチマーク（1,000 仮想キー、予算・レート制限有効、80 デプロイメント）で、中央値オーバーヘッド **0.9 ms**、p99 **1.8 ms**、ピークメモリ **357 MiB** を記録しています（再現用マニフェストと生データは [BerriAI/ai-gateway-bench](https://github.com/BerriAI/ai-gateway-bench) で公開）。
 - **エンタープライズ向けガバナンス**：仮想キー、キー・ユーザー・チーム単位の予算と RPM/TPM 制限、Redis によるマルチレプリカ状態共有、自動フォールバックとクールダウン、ガードレール、コスト追跡、管理 UI を標準搭載。
-- **MCP・コーディングエージェント対応**：[MCP Gateway](https://docs.litellm.ai/docs/mcp) と [A2A Gateway](https://docs.litellm.ai/docs/a2a) を内蔵し、Claude Code・Cursor・Codex・OpenHands などの共通ゲートウェイとして利用できます。
+- **MCP・コーディングエージェント対応**：[MCP Gateway](https://docs.litellm.ai/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja) と [A2A Gateway](https://docs.litellm.ai/docs/a2a?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja) を内蔵し、Claude Code・Cursor・Codex・OpenHands などの共通ゲートウェイとして利用できます。
 
 ---
 
@@ -141,9 +141,9 @@ print(response.choices[0].message.content)
 ## 主要ドキュメント・リンク
 
 - [完全版 README（英語）](../README.md)
-- [Docker クイックスタート](https://docs.litellm.ai/docs/proxy/docker_quick_start)
-- [Kubernetes / Helm デプロイガイド](https://docs.litellm.ai/docs/proxy/deploy/helm)
-- [Rust 高速パスとベンチマーク](https://docs.litellm.ai/docs/benchmarks)
-- [MCP Gateway ドキュメント](https://docs.litellm.ai/docs/mcp)
-- [対応プロバイダー一覧](https://docs.litellm.ai/docs/providers)
+- [Docker クイックスタート](https://docs.litellm.ai/docs/proxy/docker_quick_start?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja)
+- [Kubernetes / Helm デプロイガイド](https://docs.litellm.ai/docs/proxy/deploy/helm?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja)
+- [Rust 高速パスとベンチマーク](https://docs.litellm.ai/docs/benchmarks?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja)
+- [MCP Gateway ドキュメント](https://docs.litellm.ai/docs/mcp?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja)
+- [対応プロバイダー一覧](https://docs.litellm.ai/docs/providers?utm_source=github&utm_medium=readme&utm_campaign=readme-i18n&utm_content=ja)
 - [Discord コミュニティ](https://discord.gg/wuPM9dRgDw) | [GitHub Issues](https://github.com/BerriAI/litellm/issues)
