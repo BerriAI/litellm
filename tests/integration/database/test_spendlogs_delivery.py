@@ -252,7 +252,7 @@ async def test_worker_rolls_back_destinations_and_parks_only_isolated_failure(
         assert delivery_database.execute(
             'SELECT DISTINCT state::text, attempts FROM "LiteLLM_SpendLogDelivery"'
         ).fetchall() == [("pending", 1)]
-        delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
+        _schedule_all(delivery_database, "2000-01-01")
         isolated: Final = await repository.apply_pending(apply, max_attempts=2)
         assert isolated.parked == ("bad",)
         applied: Final = await repository.apply_pending(apply, max_attempts=2)
@@ -297,7 +297,7 @@ async def test_a_locked_database_defers_new_and_retried_deliveries_for_seconds_w
                 """SELECT bool_and(next_attempt_at <= (NOW() AT TIME ZONE 'UTC') + interval '15 seconds')
                 FROM "LiteLLM_SpendLogDelivery" """
             ).fetchone() == (True,), "a lock timeout waits seconds however many attempts the delivery already spent"
-            delivery_database.execute('UPDATE "LiteLLM_SpendLogDelivery" SET next_attempt_at = CURRENT_TIMESTAMP')
+            _schedule_all(delivery_database, "2000-01-01")
     assert delivery_database.execute(
         'SELECT delivery_id, state::text, attempts, last_error FROM "LiteLLM_SpendLogDelivery" ORDER BY delivery_id'
     ).fetchall() == [("new", "pending", 0, "LockTimeout"), ("retried", "pending", 8, "LockTimeout")]
