@@ -8,7 +8,7 @@ license-files = ["LICENSE"]
 
 [build-system]
 requires = ["maturin==1.15.0"]
-build-backend = "runtime_backend"
+build-backend = "build_backend"
 backend-path = ["."]
 
 [tool.maturin]
@@ -31,7 +31,7 @@ include = [
 [tool.uv]
 cache-keys = [
     { file = "pyproject.toml" },
-    { file = "runtime_backend.py" },
+    { file = "build_backend.py" },
     { env = "MATURIN_PEP517_ARGS" },
     { file = "../../rust/rust-toolchain.toml" },
     { file = "../../rust/.cargo/config.toml" },
