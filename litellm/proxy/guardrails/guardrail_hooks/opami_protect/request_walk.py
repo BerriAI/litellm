@@ -528,14 +528,16 @@ def _strings(node: _Node, lists: int = 0, depth: int = 0) -> Iterator[_Node]:
         yield from _strings(child, nested, depth + 1)
 
 
-def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
-    """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`.
+def _proxy_headers(node: Mapping[str, object], holder: Mapping[str, object]) -> frozenset[str]:
+    """`headers` in this metadata, where it is LiteLLM's own copy of the request headers."""
+    headers: Final = as_object(node.get("headers"))
+    return frozenset(("headers",)) if headers is not None and headers == holder.get("headers") else frozenset()
 
-    Its `headers` key there is LiteLLM's own copy of the request headers.
-    """
+
+def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
+    """The caller's own metadata, which reaches the provider. LiteLLM lists it in `requester_metadata`."""
     own: Final = as_object(data.get("metadata"))
     secret: Final = _callback_params()
-    stamped_skip: Final = secret | {"headers"}
     for name in ("metadata", "litellm_metadata"):
         holder = as_object(data.get(name))
         if holder is None:
@@ -546,10 +548,11 @@ def _metadata_nodes(data: MutableRequest) -> Iterator[_Node]:
         requester = as_object(holder.get("requester_metadata"))
         if requester is None:
             continue
-        yield from _children(_Node(requester, _no_write, None, _SEALED), stamped_skip)
+        yield from _children(_Node(requester, _no_write, None, _SEALED), secret | _proxy_headers(requester, holder))
         if own is not None and own is not requester and _stamped(own):
             unsent = frozenset(key for key in own if key not in requester or own[key] != requester[key])
-            yield from _children(_Node(own, _no_write, None, _SEALED), unsent | stamped_skip)
+            skipped = unsent | secret | _proxy_headers(own, holder)
+            yield from _children(_Node(own, _no_write, None, _SEALED), skipped)
 
 
 def _has_key(value: object, names: Sequence[str], depth: int = 0) -> bool:

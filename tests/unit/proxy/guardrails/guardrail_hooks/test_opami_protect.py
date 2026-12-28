@@ -412,6 +412,27 @@ async def test_the_request_headers_litellm_copies_into_metadata_are_not_checked(
     assert any("Ana Silva" in text for text in api.texts)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/messages", "/v1/responses"])
+async def test_the_callers_own_metadata_headers_are_checked(monkeypatch, route):
+    api = FakeOpami()
+    proxy = Proxy(monkeypatch, _guardrail(api), route)
+    scope = {"type": "http", "method": "POST", "path": route, "query_string": b"", "headers": [(b"host", b"proxy.test")]}
+    data = await add_litellm_data_to_request(
+        data={**_chat("Hello"), "metadata": {"headers": {"note": "Ana Silva"}}},
+        request=Request({**scope, "scheme": "https", "server": ("proxy.test", 443), "root_path": ""}),
+        user_api_key_dict=proxy.auth,
+        proxy_config=ProxyConfig(),
+        general_settings={},
+        version="1",
+    )
+
+    await proxy.hide(data)
+
+    logged = data["litellm_metadata"]["requester_metadata"]["headers"]["note"]
+    assert (data["metadata"]["headers"]["note"], logged) == ("[PERSON_1]", "[PERSON_1]")
+
+
 def _stamping_proxy(monkeypatch: pytest.MonkeyPatch, api: "FakeOpami") -> Proxy:
     """A proxy that overwrites `user` with the hash of the authenticated virtual key."""
     proxy = Proxy(monkeypatch, _guardrail(api), "/v1/chat/completions", key=KEY_HASH)
