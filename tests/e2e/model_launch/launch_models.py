@@ -23,7 +23,9 @@ class LaunchModels(BaseModel):
 
     def launches(self, only: frozenset[LaunchRoute] | None = None) -> Iterator[tuple[str, LaunchRoute]]:
         for model, routes in self.models.items():
-            yield from ((model, route) for route in routes if only is None or route in only)
+            for route in routes:
+                if only is None or route in only:
+                    yield model, route
 
 
 LAUNCH_MODELS: Final = LaunchModels.model_validate_json(LAUNCH_MODELS_PATH.read_text())
