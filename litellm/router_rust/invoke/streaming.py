@@ -33,7 +33,6 @@ import dataclasses
 import functools
 import itertools
 import json
-import math
 import queue
 import threading
 import time
@@ -113,6 +112,7 @@ from litellm.llms.custom_httpx.first_output_deadline import (
 from litellm.llms.custom_httpx.stream_close import (
     AsyncStreamCleanup,
     AsyncStreamCloser,
+    FirstOutputWatch,
     SupportsAclose,
     SupportsClose,
     SyncStreamCleanup,
@@ -120,7 +120,6 @@ from litellm.llms.custom_httpx.stream_close import (
     aclose_if_supported,
     close_async_stream,
     close_if_supported,
-    first_output_read,
 )
 from litellm.responses.streaming_iterator import BaseResponsesAPIStreamingIterator
 from litellm.router_rust.invoke.slots import hold_slot_until_closed
@@ -282,7 +281,7 @@ class StreamAttempt:
             "fallback",
             self.op,
             request or self.request,
-            self.origin(),
+            {**self.origin(), "resumes_output": request is not None},
             trigger,
             caller_key_origin=self.caller_key_origin,
         )
@@ -448,14 +447,16 @@ _StepT = TypeVar("_StepT")
 
 
 async def _anext_before(
-    items: AsyncIterator[_ItemT], deadline: float, expired: Callable[[], MidStreamFallbackError]
-) -> tuple[_ItemT, bool]:
-    """``items``' next item and whether reading it disarmed the deadline (``first_output_arrived``), or
-    the router's expiry once ``deadline`` passes first. Any other error, a provider's own
-    ``TimeoutError`` included, propagates unchanged."""
+    items: AsyncIterator[_ItemT],
+    deadline: float,
+    expired: Callable[[], MidStreamFallbackError],
+    watch: FirstOutputWatch,
+) -> _ItemT:
+    """``items``' next item, or the router's expiry once ``deadline`` passes first. Any other error, a
+    provider's own ``TimeoutError`` included, propagates unchanged."""
     scope: Final = anyio.CancelScope(deadline=deadline)
-    with first_output_read(scope), scope:
-        return await items.__anext__(), scope.deadline == math.inf
+    with watch.read(scope), scope:
+        return await items.__anext__()
     raise expired()
 
 
@@ -465,15 +466,16 @@ async def _until_first_output(
     has_output: Callable[[_ItemT], bool],
     expired: Callable[[], MidStreamFallbackError],
 ) -> AsyncGenerator[_ItemT, None]:
+    watch: Final = FirstOutputWatch()
     while True:
         if deadline - anyio.current_time() <= 0:
             raise expired()
         try:
-            item, output_arrived = await _anext_before(items, deadline, expired)
+            item = await _anext_before(items, deadline, expired, watch)
         except StopAsyncIteration:
             return
         yield item
-        if output_arrived or has_output(item):
+        if watch.arrived or has_output(item):
             async for following in items:
                 yield following
             return
@@ -1890,13 +1892,8 @@ class FallbackAwareAnthropicMessagesStream:
 
         return partial_responses_incomplete_event_on_disconnect(self._source_iterator)
 
-    @contextlib.contextmanager
-    def opening_fallback(self) -> Generator[None]:
-        self._opens_fallback = True
-        try:
-            yield
-        finally:
-            self._opens_fallback = False
+    def await_fallback(self, awaited: bool) -> None:
+        self._opens_fallback = awaited
 
     @property
     def awaits_fallback(self) -> bool:
@@ -1992,18 +1989,83 @@ def _is_keepalive_frame(chunk: object) -> bool:
     return is_anthropic_ping_chunk(chunk) or _is_sse_comment_frame(chunk)
 
 
+_SSE_DEFAULT_EVENT_NAMES: Final = frozenset((b"", b"message"))
+
+
+def _sse_data_type(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_frame_event
+
+    event: Final = sse_frame_event(frame)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
+
+
+def _sse_named_event(frame: bytes) -> str | None:
+    from litellm.llms.anthropic.messages.native.streaming_iterator import sse_event_name
+
+    names: Final = tuple(name for name in map(sse_event_name, frame.splitlines()) if name is not None)
+    if names and names[-1] not in _SSE_DEFAULT_EVENT_NAMES:
+        return names[-1].decode("utf-8", "replace")
+    return None
+
+
+def _sse_frame_type(frame: bytes) -> str | None:
+    return _sse_named_event(frame) or _sse_data_type(frame)
+
+
 def _opens_message_start(chunk: object) -> bool:
     event: Final = as_str_mapping(chunk)
     if event is not None:
         return event.get("type") == "message_start"
-    return isinstance(chunk, (bytes, bytearray)) and chunk.startswith(
-        (
-            b"event: message_start\n",
-            b"event: message_start\r\n",
-            b"event:message_start\n",
-            b"event:message_start\r\n",
+    return (
+        isinstance(chunk, (bytes, bytearray))
+        and chunk.startswith(
+            (
+                b"event: message_start\n",
+                b"event: message_start\r\n",
+                b"event:message_start\n",
+                b"event:message_start\r\n",
+            )
         )
+        and _sse_frame_type(bytes(chunk)) == "message_start"
     )
+
+
+_RETRY_OUTPUT_FRAME_TYPES: Final = frozenset(
+    (
+        "content_block_start",
+        "content_block_delta",
+        "content_block_stop",
+        "message_delta",
+        "message_stop",
+    )
+)
+_RETRY_AWAITED_FRAME_TYPE_NAMES: Final = (
+    b"message_start",
+    *(frame_type.encode() for frame_type in _RETRY_OUTPUT_FRAME_TYPES),
+)
+
+
+def _names_no_awaited_frame_type(frame: bytes) -> bool:
+    return b"\\u" not in frame and not any(name in frame for name in _RETRY_AWAITED_FRAME_TYPE_NAMES)
+
+
+def _dispatches_no_sse_event(frame: bytes) -> bool:
+    return all(line.partition(b":")[0] != b"data" for line in frame.splitlines())
+
+
+def _awaited_frame_type(chunk: object) -> str | None:
+    if isinstance(chunk, (bytes, bytearray)):
+        frame: Final = bytes(chunk)
+        if _names_no_awaited_frame_type(frame):
+            return None
+        if _dispatches_no_sse_event(frame):
+            return "message_start" if _sse_named_event(frame) == "message_start" else None
+        data_type: Final = _sse_data_type(frame)
+        return "message_start" if data_type == "message_start" else _sse_named_event(frame) or data_type
+    event: Final = as_str_mapping(chunk)
+    event_type: Final = event.get("type") if event is not None else None
+    return event_type if isinstance(event_type, str) else None
 
 
 def _message_start_id(chunk: object) -> str | None:
@@ -2124,6 +2186,18 @@ def _stream_fallback_error_for_raised(
     if status_code is None or attempt.should_retry_status(status_code):
         return _stream_pre_content_error(error, model, llm_provider)
     return None
+
+
+def _anthropic_fallback_error_for_raised(
+    attempt: StreamAttempt, error: Exception, model: str, has_generated_content: bool
+) -> MidStreamFallbackError | None:
+    if (
+        not has_generated_content
+        and isinstance(error, litellm_exceptions.ContextWindowExceededError)
+        and attempt.policy().get("context_window_takeover") is True
+    ):
+        return _stream_pre_content_error(error, model)
+    return _stream_fallback_error_for_raised(attempt, error, model, has_generated_content)
 
 
 def _stream_commits_now(chunk: object, has_generated_content: bool, buffered_chunk_count: int) -> bool:
@@ -2324,15 +2398,19 @@ def wrap_anthropic_stream(
             for buffered_chunk in buffered:
                 yield buffered_chunk
         except Exception as stream_error:  # noqa: BLE001  # any raised provider error must reach the fallback gate
-            async for item in _anthropic_recover_stream_error(
+            recovery: Final = _anthropic_recover_stream_error(
                 attempt,
                 stream_error,
                 _AnthropicStreamProgress(has_generated_content, content_seen, message_start_sent, buffered),
                 model,
                 wrapper,
                 close_superseded,
-            ):
-                yield item
+            )
+            try:
+                async for item in recovery:
+                    yield item
+            finally:
+                await _aclose_taken_over(recovery)
         finally:
             await close_source(reads)
             await attempt.aclose_pod_lease()
@@ -2340,6 +2418,14 @@ def wrap_anthropic_stream(
     wrapper: Final = FallbackAwareAnthropicMessagesStream(stream_with_fallbacks(), source_iterator, attempt)
     attempt.hold_pod_lease()
     return wrapper
+
+
+async def _aclose_taken_over(recovery: AsyncGenerator[bytes, None]) -> None:
+    """Closes the retry or fallback a stream was reading before that stream's own close returns. Left to
+    the event loop, the attempt it holds would log its end, and record what it used, some time after the
+    request's failure was billed."""
+    with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+        await recovery.aclose()
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2371,7 +2457,7 @@ async def _anthropic_recover_stream_error(
     fallback_error: Final = (
         stream_error
         if isinstance(stream_error, MidStreamFallbackError)
-        else _stream_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content)
+        else _anthropic_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content)
     )
     if fallback_error is None:
         _raise_stream_failure(attempt, stream_error, not progress.content_seen)
@@ -2390,8 +2476,19 @@ async def _anthropic_recover_stream_error(
                 retried if isinstance(retried, Exception) else fallback_error, model, fallback_error.llm_provider
             )
         )
-        async for item in _anthropic_fallback_attempt(attempt, last_error, wrapper, progress.message_start_sent):
-            yield item
+        holds_preamble: Final = (
+            not progress.message_start_sent
+            and not isinstance(stream_error, MidStreamFallbackError)
+            and _stream_fallback_error_for_raised(attempt, stream_error, model, progress.has_generated_content) is None
+        )
+        fallback: Final = _anthropic_fallback_attempt(
+            attempt, last_error, wrapper, progress.message_start_sent, holds_preamble=holds_preamble
+        )
+        try:
+            async for item in fallback:
+                yield item
+        finally:
+            await _aclose_taken_over(fallback)
         return
     response, attempted, budget = retried
     inner: Final = response
@@ -2399,8 +2496,12 @@ async def _anthropic_recover_stream_error(
         inner.attempt.attempted_retries = attempted
         inner.attempt.explain_failure = attempt.explain_failure
         inner.attempt.committed_budget = budget
-    async for item in _anthropic_yield_recovered(inner, wrapper, progress.message_start_sent, (attempted, budget)):
-        yield item
+    retry: Final = _anthropic_yield_recovered(inner, wrapper, progress.message_start_sent, (attempted, budget))
+    try:
+        async for item in retry:
+            yield item
+    finally:
+        await _aclose_taken_over(retry)
 
 
 async def _anthropic_replayed_stream(response: object) -> AsyncGenerator[bytes, None]:
@@ -2450,13 +2551,13 @@ async def _anthropic_yield_recovered(
         else _anthropic_replayed_stream(recovered)
     )
     frames: Final = sse_frames(events) if message_start_sent else events
-    awaiting_repeat = message_start_sent  # rebind-ok: until the response's message_start or other output comes
+    awaiting_repeat = message_start_sent  # rebind-ok: until the response's first message output comes
     try:
         async for frame in frames:
             wrapper.follow_source_attribution()
-            repeats_message_start = awaiting_repeat and _opens_message_start(frame)
-            awaiting_repeat = awaiting_repeat and _is_keepalive_frame(frame)
-            if not repeats_message_start:
+            frame_type = _awaited_frame_type(frame) if awaiting_repeat else None
+            awaiting_repeat = awaiting_repeat and frame_type not in _RETRY_OUTPUT_FRAME_TYPES
+            if frame_type != "message_start":
                 yield frame
     finally:
         with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
@@ -2464,11 +2565,36 @@ async def _anthropic_yield_recovered(
             await aclose_if_supported(recovered)
 
 
+def _provider_stream(source: object) -> object:
+    stream = source  # rebind-ok: steps through each fallback wrapper to the stream it wraps
+    while isinstance(stream, FallbackAwareAnthropicMessagesStream):
+        stream = stream._source_iterator  # pyright: ignore[reportPrivateUsage]  # the stream it wraps
+    return stream
+
+
+async def _raise_a_held_error_frame(frame: bytes, source: object, model: str) -> None:
+    """Raises the error a fallback's frame before content carries, after closing that fallback as a
+    superseded attempt so its end-of-stream logging records the failure."""
+    from litellm.llms.anthropic.common_utils import anthropic_error_frame_exception
+    from litellm.llms.anthropic.messages.native.streaming_iterator import (
+        aclose_superseded_attempt,
+        parse_anthropic_error_event,
+    )
+
+    error_event: Final = parse_anthropic_error_event(frame)
+    if error_event is not None:
+        with anyio.CancelScope(shield=True), contextlib.suppress(BaseException):
+            await aclose_superseded_attempt(source)
+        raise _bridged_stream_failure(_provider_stream(source)) or anthropic_error_frame_exception(*error_event, model)
+
+
 async def _anthropic_fallback_attempt(
     attempt: StreamAttempt,
     e: MidStreamFallbackError,
     wrapper: FallbackAwareAnthropicMessagesStream,
     message_start_sent: bool,
+    *,
+    holds_preamble: bool,
 ) -> AsyncGenerator[bytes, None]:
     """Re-enters the fallback walk for a ``/v1/messages`` stream error and yields what the fallback produces."""
     trigger: Final = _fallback_trigger(
@@ -2476,14 +2602,35 @@ async def _anthropic_fallback_attempt(
     )
     trigger_message: Final = trigger.message if isinstance(trigger, MidStreamFallbackError) else None
     content_seen = False  # rebind-ok: set at the fallback's first chunk past message_start and pings
+    held: tuple[bytes, ...] = ()  # rebind-ok: the fallback's frames before content, dropped when it fails
+    holding = holds_preamble  # rebind-ok: cleared once a frame of the fallback reaches the client
+    wrapper.await_fallback(True)
     try:
-        with wrapper.opening_fallback():
-            fallback_response: Final = await attempt.fallback(trigger)
-        async for fallback_item in _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent):
-            content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
-            yield fallback_item
+        fallback_response: Final = await attempt.fallback(trigger)
+        wrapper.await_fallback(holding)
+        recovered: Final = _anthropic_yield_recovered(fallback_response, wrapper, message_start_sent)
+        try:
+            async for fallback_item in recovered:
+                if holding:
+                    await _raise_a_held_error_frame(fallback_item, fallback_response, e.model)
+                    if _is_anthropic_preamble_chunk(fallback_item) or _is_keepalive_frame(fallback_item):
+                        held = (*held, fallback_item)
+                        continue
+                    holding = False
+                    wrapper.await_fallback(False)
+                    for held_item in held:
+                        yield held_item
+                content_seen = content_seen or not _is_anthropic_preamble_chunk(fallback_item)
+                yield fallback_item
+        finally:
+            await _aclose_taken_over(recovered)
+        wrapper.await_fallback(False)
+        if holding:
+            for held_item in held:
+                yield held_item
     except Exception as fallback_error:  # noqa: BLE001  # as the Python wrapper: logged, then the stream's error raises
         verbose_router_logger.error("Anthropic messages streaming fallback also failed: %s", fallback_error)
+        wrapper.await_fallback(holding)
         _raise_stream_failure(attempt, fallback_error, not content_seen, trigger_message)
 
 
