@@ -305,6 +305,7 @@ from litellm.types.utils import (
     ModelResponse,
     ModelResponseStream,
     RawRequestTypedDict,
+    RebuiltStreamLogprobs,
     StandardBuiltInToolsParams,
     StandardCallbackDynamicParams,
     StandardLoggingAdditionalHeaders,
@@ -330,6 +331,7 @@ from litellm.types.videos.main import VideoObject
 from litellm.types.videos.utils import POLLED_VIDEO_STATUS_KWARG
 from litellm.utils import (
     get_base_model_from_metadata,
+    get_base_model_info_for_call,
     get_model_info_for_call,
     model_info_lookup_api_key,
     print_verbose,
@@ -1251,6 +1253,22 @@ def _guardrail_masked_logged_messages(run: _GuardrailHookRun) -> bool:
 def _guardrail_masked_reply(run: _GuardrailHookRun) -> bool:
     content: Final = run.hook_input.content
     return content is not None and (run.hook_input.served_text_differs or content_leaves(run.result) != content.reply)
+
+
+def _masked_reply_without_stream_logprobs(run: _GuardrailHookRun) -> object:
+    """A stream's rebuilt logprobs spell the reply as the model sent it, so they leave the log with the text a
+    guardrail masked."""
+    unmasked: Final = run.hook_input.unhooked_result
+    masked: Final = run.result
+    if not (
+        isinstance(masked, ModelResponse)
+        and isinstance(unmasked, ModelResponse)
+        and any(isinstance(getattr(choice, "logprobs", None), RebuiltStreamLogprobs) for choice in unmasked.choices)
+    ):
+        return masked
+    return masked.model_copy(
+        update={"choices": [choice.model_copy(update={"logprobs": None}) for choice in masked.choices]}
+    )
 
 
 def _loggable_messages(messages: object) -> _LoggableMessages | ValidationError:
@@ -3203,8 +3221,10 @@ class Logging(LiteLLMLoggingBaseClass):
         if run.hook_input.content is None:
             return run.details, run.result
         masked_reply: Final = _guardrail_masked_reply(run)
-        hooked_result: Final = run.result if masked_reply else run.hook_input.unhooked_result
-        logged_reply: Final = self._loggable_reply(run.result) if masked_reply else None
+        hooked_result: Final = (
+            _masked_reply_without_stream_logprobs(run) if masked_reply else run.hook_input.unhooked_result
+        )
+        logged_reply: Final = self._loggable_reply(hooked_result) if masked_reply else None
         logged_details: Final = run.details if logged_reply is None else _with_logged_reply(run.details, logged_reply)
         payload: Final = as_str_mapping(logged_details.get("standard_logging_object"))
         if payload is None or (not logged_messages and logged_reply is None):
@@ -9680,8 +9700,10 @@ class StandardLoggingPayloadSetup:
             model_cost_information = StandardLoggingModelInformation(model_map_key="", model_map_value=None)
         else:
             try:
-                _model_cost_information: Final = get_model_info_for_call(
-                    model=pricing_model_name or model_cost_name,
+                lookup_model: Final = pricing_model_name or model_cost_name
+                look_up: Final = get_base_model_info_for_call if lookup_model == base_model else get_model_info_for_call
+                _model_cost_information: Final = look_up(
+                    model=lookup_model,
                     custom_llm_provider=custom_llm_provider,
                     api_base=api_base,
                     api_key=api_key,

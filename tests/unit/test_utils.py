@@ -17,7 +17,7 @@ import time
 import uuid
 import wave
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Executor, Future, ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path, PurePath
@@ -31,6 +31,7 @@ import pytest
 import respx
 from jsonschema import Draft7Validator, validate
 from openai import OpenAI
+from typing_extensions import override
 
 import litellm
 from litellm._internal_context import is_internal_call
@@ -1414,6 +1415,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_bedrock_runtime_chat_completions_response_format": {"type": "boolean"},
             "supports_bedrock_runtime_chat_completions_inline_reasoning": {"type": "boolean"},
             "supports_bedrock_converse_tool_result_images": {"type": "boolean"},
+            "bedrock_supports_converse_tool_max_items_above_10000": {"type": "boolean"},
             "bedrock_supports_converse_ultrafast_service_tier": {"type": "boolean"},
             "bedrock_supports_converse_unsigned_reasoning_replay": {"type": "boolean"},
             "supports_bedrock_invoke_messages": {"type": "boolean"},
@@ -1431,6 +1433,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
             "supports_xhigh_reasoning_effort": {"type": "boolean"},
             "supports_max_reasoning_effort": {"type": "boolean"},
             "supports_persistent_reasoning": {"type": "boolean"},
+            "opencode_supports_thinking_content_parts": {"type": "boolean"},
             "reasoning_effort_levels": {
                 "type": "array",
                 "items": {"type": "string", "enum": ["none", "minimal", "low", "medium", "high", "xhigh", "max"]},
@@ -1473,6 +1476,7 @@ _COST_MAP_ROW_SCHEMA: Final = {
                 "type": "string",
                 "enum": ["low", "medium", "high", "max", "xhigh"],
             },
+            "bedrock_converse_supports_sampling_params": {"type": "boolean"},
             "bedrock_converse_supports_strict_tools": {"type": "boolean"},
             "bedrock_invoke_takes_openai_chat_body": {"type": "boolean"},
             "bedrock_supports_tool_call_streaming": {"type": "boolean"},
@@ -8880,6 +8884,108 @@ async def test_oidc_google_api_key_fails_closed_when_the_metadata_server_fails_a
     assert reference in caplog.text
     assert sent_while_failing == 0
     assert sent_after_recovery == [f"Bearer {recovered_token}"]
+
+
+class _FinishesBeforeItIsAwaited(Executor):
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        finished: Final[Future[object]] = Future()
+        try:
+            finished.set_result(fn(*args, **kwargs))
+        except Exception as error:
+            finished.set_exception(error)
+        return finished
+
+
+@pytest.mark.asyncio
+async def test_oidc_google_api_key_recovers_on_the_next_call_when_the_failed_metadata_fetch_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FinishesBeforeItIsAwaited())
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    recovered_token: Final = _google_id_token(audience, _CLOCK_START)
+
+    with respx.mock(assert_all_called=True) as upstream:
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[
+                httpx.Response(500, text="metadata server unavailable"),
+                httpx.Response(200, text=recovered_token),
+            ]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        await _ping_vllm_through("async", "vllm-sa")
+        sent_after_recovery: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, sent_after_recovery) == (2, [f"Bearer {recovered_token}"])
+
+
+class _FirstFetchFinishesBeforeItIsAwaited(Executor):
+    def __init__(self, later_fetches: Executor) -> None:
+        self._first: Final = _FinishesBeforeItIsAwaited()
+        self._later_fetches: Final = later_fetches
+        self._submitted: Final = itertools.count()
+
+    @override
+    def submit(self, fn: Callable[..., object], /, *args: object, **kwargs: object) -> Future[object]:
+        executor: Final = self._first if next(self._submitted) == 0 else self._later_fetches
+        return executor.submit(fn, *args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_a_call_joins_the_pending_oidc_google_metadata_fetch_that_replaced_one_finished_before_it_was_awaited(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm, "disable_aiohttp_transport", True)
+    monkeypatch.setattr(time, "time", lambda: _CLOCK_START)
+    audience, reference = _google_reference()
+    monkeypatch.setattr(litellm, "credential_list", [_vllm_credential(reference)])
+    token: Final = _google_id_token(audience, _CLOCK_START)
+    fetch_started: Final[queue.SimpleQueue[int]] = queue.SimpleQueue()
+    release: Final = threading.Event()
+
+    def held_token(_request: httpx.Request) -> httpx.Response:
+        fetch_started.put(threading.get_ident())
+        release.wait(timeout=30)
+        return httpx.Response(200, text=token)
+
+    async def join_once_the_retry_is_fetching(observer: Executor) -> object:
+        await asyncio.wait_for(asyncio.get_running_loop().run_in_executor(observer, fetch_started.get), timeout=30)
+        joiner: Final = asyncio.ensure_future(
+            acredential_updates({"model": _VLLM_MODEL, "litellm_credential_name": "vllm-sa"})
+        )
+        try:
+            for _ in range(100):
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        return (await joiner)["api_key"]
+
+    with (
+        ThreadPoolExecutor(max_workers=4) as workers,
+        ThreadPoolExecutor(max_workers=1) as observer,
+        respx.mock(assert_all_called=True) as upstream,
+    ):
+        monkeypatch.setattr("litellm.utils._OIDC_TOKEN_FETCH_EXECUTOR", _FirstFetchFinishesBeforeItIsAwaited(workers))
+        metadata: Final = upstream.get(_GOOGLE_METADATA_IDENTITY).mock(
+            side_effect=[httpx.Response(500, text="metadata server unavailable"), held_token, held_token]
+        )
+        chat: Final = upstream.post(_VLLM_CHAT_URL).respond(200, json=_VLLM_REPLY)
+        with pytest.raises(litellm.ServiceUnavailableError):
+            await _ping_vllm_through("async", "vllm-sa")
+        joined: Final = asyncio.ensure_future(join_once_the_retry_is_fetching(observer))
+        try:
+            await _ping_vllm_through("async", "vllm-sa")
+        finally:
+            release.set()
+        joined_with: Final = await joined
+        sent: Final = [call.request.headers["Authorization"] for call in chat.calls]
+
+    assert (metadata.call_count, joined_with, sent) == (2, token, [f"Bearer {token}"])
 
 
 @pytest.mark.asyncio
